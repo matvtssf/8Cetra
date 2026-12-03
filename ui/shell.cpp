@@ -28102,16 +28102,19 @@ bool MainWindow::openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error,
 
   // ---- THE PLAYBACK BRIDGE OPTIONS, from the decode's tables (docs/132 §4) --------------------------
   snes::NinSpcTargetOptions bridge;
-  bridge.logicalForByte = song.logicalForByte;
-  // The tables move into session members so the bridge's pointers outlive this route: every
-  // later `playback_.load(seq_, ...)` (an edit, a seek, a setting change) re-bridges through
-  // the controller's stored options without this route running again.
+  // The tables copy/move into session members BEFORE the bridge stores spans into them, so the
+  // spans outlive this route: every later `playback_.load(seq_, ...)` (an edit, a seek, a setting
+  // change) re-bridges through the controller's stored options without this route running again.
+  snesNinSpcLogicalForByte_ = song.logicalForByte;
   snesNinSpcProgramMap_ = std::move(song.programMap);
   snesNinSpcSlotMap_ = std::move(song.slotToArticulation);
+  snesNinSpcPanTable_ = song.probe.panTable;
+  snesNinSpcVolumeTable_ = song.probe.volumeTable;
+  bridge.logicalForByte = snesNinSpcLogicalForByte_;
   bridge.programMap = &snesNinSpcProgramMap_;
   bridge.slotToArticulation = &snesNinSpcSlotMap_;
-  bridge.panTable = song.probe.panTable;
-  bridge.volumeTable = song.probe.volumeTable;
+  bridge.panTable = snesNinSpcPanTable_;
+  bridge.volumeTable = snesNinSpcVolumeTable_;
   // THE PROFILE'S OWN PERCUSSION BASE: $D0 on SMW. The Standard default made every Earlier drum
   // note resolve to slot 6..15 and no kit program was ever emitted (the silent-drums defect).
   bridge.percussionStatusMin = song.probe.percussionStatusMin;

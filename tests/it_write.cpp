@@ -38,7 +38,9 @@
 #include "akseq/config/instrument_model.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/song_edit.h"
+#include "akseq/hub/hub_score.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/bank_pcm_material.h"
 #include "akseq/psf/psf_file.h"
 
 #include <algorithm>
@@ -330,19 +332,22 @@ struct ExportResult {
 ExportResult runExport(const Sequence& sequence, const akseq::play::AkaoBank& bank,
                        const akseq::config::InstrumentModel* model,
                        const akseq::edit::NoteVelocities* velocities = nullptr,
-                       const akseq::codec::it::WriteOptions& options = {}) {
+                       const akseq::codec::it::WriteOptions& options = {},
+                       const akseq::hub::HubScore* hub = nullptr) {
   ExportResult out;
   akseq::codec::it::WriteOptions writeOptions = options;
   if (writeOptions.songName.empty()) writeOptions.songName = "Fixture Song";
   akseq::base::Result<std::vector<std::uint8_t>> bytes =
-      akseq::codec::it::exportItFile(sequence, bank, model, velocities, writeOptions, &out.report);
+      akseq::codec::it::exportItFile(sequence, bank, model, velocities, writeOptions, &out.report,
+                                     hub);
   check(bytes.ok(), "exportItFile succeeds (error: " + bytes.error.detail + ")");
   if (bytes.ok()) out.bytes = std::move(bytes.value);
   // The module is built with its OWN report: `moduleFromSong` resets the report it is handed, and the report
   // this helper returns must be the one `exportItFile` filled (fileBytes included).
   akseq::codec::it::ExportReport moduleReport;
   akseq::base::Result<Module> module =
-      akseq::codec::it::moduleFromSong(sequence, bank, model, velocities, writeOptions, &moduleReport);
+      akseq::codec::it::moduleFromSong(sequence, bank, model, velocities, writeOptions,
+                                       &moduleReport, hub);
   check(module.ok(), "moduleFromSong succeeds (error: " + module.error.detail + ")");
   if (module.ok()) out.module = std::move(module.value);
   return out;
@@ -3357,6 +3362,175 @@ void testSuperFastPitchBendUsesGffAndOnsetPreBend() {
   }
 }
 
+// THE NATIVE SOURCE-PCM PITCH LAW. A `sourcePcm` row carries the tracker's own frames and its own rate/root
+// key; the articulation's `unityKey` is the PSX transcode's pitch-folded value and must not be re-used. A
+// 32 kHz row rooted at key 60 therefore plays C-5 (model key 72) at 32000 * 2^(12/12) = 64000.
+void testSourcePcmUsesNativePitchForC5Speed() {
+  const Sequence sequence = makeOneProgramSong(72);
+  akseq::play::AkaoBank bank = makeFixtureBank();
+  bank.sourcePcm.resize(1);
+  bank.sourcePcm[0].pcm.assign(64, 0);
+  bank.sourcePcm[0].sampleRate = 32000;
+  bank.sourcePcm[0].rootKey = 60;
+  bank.sourcePcm[0].tuneCents = 0;
+
+  const ExportResult result = runExport(sequence, bank, nullptr);
+  check(!result.module.samples.empty(), "the SourcePcm fixture produced a sample");
+  if (!result.module.samples.empty()) {
+    checkEq(result.module.samples[0].c5Speed, 64000,
+            "c5Speed follows the native SourcePcm rate/root key, not the articulation's folded unity key");
+  }
+
+  // Without native pitch metadata the articulation's own 44100 Hz law still decides.
+  const ExportResult fallback = runExport(sequence, makeFixtureBank(), nullptr);
+  check(!fallback.module.samples.empty(), "the fallback fixture produced a sample");
+  if (!fallback.module.samples.empty()) {
+    checkEq(fallback.module.samples[0].c5Speed, 44100,
+            "without native SourcePcm pitch the articulation's unity key is still the law");
+  }
+}
+
+// A TRACK ENVELOPE OVERRIDE MUST SURVIVE A MODEL AND A HUB (2026-12-02). The old condition skipped the
+// per-envelope variant whenever `model_ != nullptr` or the program's envelope merely matched a hub lane, so a
+// sequence's 0xAD..0xBF commands were silently dropped from every model-backed export.
+void testAdsrOverridesWorkWithNonNullModelAndHub() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 210;
+  sequence.noteCount = 1;
+  Track track;
+  track.endTick = 48;
+  track.reachedEnd = true;
+  track.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 0));
+  track.events.push_back(makeControl(0, 0xAD, Category::Control, "AdsrAttackRate", 20, 1));
+  track.events.push_back(makeNote(0, 72, 24, 2));
+  track.events.push_back(makeEnd(48, 3));
+  sequence.tracks.push_back(std::move(track));
+
+  akseq::config::InstrumentModel model = makeFixtureModel();
+  akseq::hub::HubScore hub;
+  hub.provenance.sourceDriver = "ff7";  // keeps the Mxx channel-volume lane on; only the envelope changes
+  const ExportResult result =
+      runExport(sequence, makeFixtureBank(), &model, nullptr, {}, &hub);
+  checkEq(result.report.trackEnvelopeVariants, 1,
+          "a track ADSR override still makes a variant when a model and hub are supplied");
+  checkEq(result.report.trackEnvelopeNotes, 1, "the note under the override uses the variant");
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(!rows.empty() && rows[0][0].instrument == 2,
+        "the note's instrument column names the override copy, not model instrument 1");
+}
+
+// vXX + Dxy ON A SINGLE-LANE SPC DRIVER. With no per-note velocity, no 0xA3 and no IT cut markers, FF4's
+// level is the note's own volume column and its 0xA9 fade is a run of Dxy volume slides. Mxx channel volume
+// stays for the sources that need a persistent channel state.
+void testSingleLaneSnesUsesVolumeColumnAndDxyFades() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 211;
+  sequence.noteCount = 1;
+  Track track;
+  track.endTick = 96;
+  track.reachedEnd = true;
+  track.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 0));
+  track.events.push_back(makeControl(0, 0xA8, Category::Control, "Expression", 32, 1));
+  track.events.push_back(makeNote(0, 72, 48, 2));
+  Event fade = makeControl(24, 0xA9, Category::Control, "ExpressionFade", 0, 3);
+  fade.raw[0] = 24;   // length: four rows at the writer's speed 6
+  fade.raw[1] = 127;  // target: a fade from expression 32 to full
+  track.events.push_back(fade);
+  track.events.push_back(makeEnd(96, 4));
+  sequence.tracks.push_back(std::move(track));
+
+  akseq::hub::HubScore hub;
+  hub.provenance.sourceDriver = "ff4";
+  const ExportResult result =
+      runExport(sequence, makeFixtureBank(), nullptr, nullptr, {}, &hub);
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 8, "the single-lane fixture produced enough rows");
+  if (rows.size() > 8) {
+    checkEq(rows[0][0].volume, 16,
+            "the note's volume column carries the track level (expression 32 -> IT 16)");
+    check(rows[0][0].effect != 13, "no Mxx channel-volume cell on a single-lane driver");
+    bool sawSlide = false;
+    bool sawChannelVolume = false;
+    for (int row = 1; row < static_cast<int>(rows.size()); ++row) {
+      if (rows[static_cast<std::size_t>(row)][0].effect == 4) sawSlide = true;   // Dxy
+      if (rows[static_cast<std::size_t>(row)][0].effect == 13) sawChannelVolume = true;  // Mxx
+    }
+    check(sawSlide, "the expression fade writes Dxy volume slides");
+    check(!sawChannelVolume, "the fade never falls back to persistent Mxx channel volume");
+  }
+}
+
+// THE PSX-ADPCM FALLBACK'S NATIVE PITCH. `buildBankPcmMaterial` decodes the row itself; the decoded frames
+// obey the SPU's 44100 Hz clock at the articulation's unity key, so the engine must be told that rather than
+// the hub's 32 kHz raw-BRR metadata.
+void testBankPcmMaterialSetsNativePitchForPsxAdpcm() {
+  akseq::play::AkaoBank bank = makeFixtureBank();
+  bank.articulations[0].unityKey = 69;
+  bank.articulations[0].fineTuneCents = -13;
+  const akseq::play::BankPcmMaterial material = akseq::play::buildBankPcmMaterial(bank);
+  check(!material.pcm.empty() && !material.pcm[0].empty(),
+        "the PSX-ADPCM fallback decodes the fixture run");
+  checkEq(static_cast<long long>(material.sources.size()), 1,
+          "one source row per articulation");
+  if (!material.sources.empty()) {
+    const akseq::play::SdspSampleSource& source = material.sources[0];
+    check(source.sourceRateHz == 44100.0, "the native PSX-ADPCM pitch is the SPU's 44100 Hz");
+    checkEq(source.rootKey, 69, "the native PSX-ADPCM root is the articulation's unity key");
+    checkEq(source.tuneCents, -13, "the native PSX-ADPCM tuning is the articulation's fine tune");
+  }
+}
+
+// A STATIC 0xA3 IS A MASTER VOLUME, NOT A DYNAMIC CHANNEL-VOLUME LANE. A single-lane SPC song that opens with
+// one unchanging 0xA3 must still use the note's volume column: the level scales into `vXX`, and an 0xA9 fade
+// stays Dxy. Only a 0xA3 that CHANGES forces persistent Mxx (the FF4/FF5/FF6/SD2 distinction).
+void testSingleLaneSnesWithStaticMasterVolumeUsesVxxAndDxy() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 212;
+  sequence.noteCount = 1;
+  Track track;
+  track.endTick = 96;
+  track.reachedEnd = true;
+  track.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 0));
+  track.events.push_back(makeControl(0, 0xA3, Category::Control, "Volume", 100, 1));
+  track.events.push_back(makeControl(0, 0xA8, Category::Control, "Expression", 32, 2));
+  track.events.push_back(makeNote(0, 72, 48, 3));
+  Event fade = makeControl(24, 0xA9, Category::Control, "ExpressionFade", 0, 4);
+  fade.raw[0] = 24;   // length: four rows at the writer's speed 6
+  fade.raw[1] = 127;  // target: a fade from expression 32 to full
+  track.events.push_back(fade);
+  track.events.push_back(makeEnd(96, 5));
+  sequence.tracks.push_back(std::move(track));
+
+  akseq::hub::HubScore hub;
+  hub.provenance.sourceDriver = "ff6";
+  const ExportResult result =
+      runExport(sequence, makeFixtureBank(), nullptr, nullptr, {}, &hub);
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 8, "the static-master-volume fixture produced enough rows");
+  if (rows.size() > 8) {
+    // (100 * 32 + 63) / 127 = 25, then (25 * 64 + 63) / 127 = 13. Without the static 0xA3 the same note
+    // reads expression 32 alone -> 16, so this asserts the master volume actually scaled the column.
+    checkEq(rows[0][0].volume, 13,
+            "the note's volume column carries the level scaled by the static 0xA3");
+    bool sawSlide = false;
+    bool sawChannelVolume = false;
+    for (int row = 0; row < static_cast<int>(rows.size()); ++row) {
+      if (rows[static_cast<std::size_t>(row)][0].effect == 4) sawSlide = true;   // Dxy
+      if (rows[static_cast<std::size_t>(row)][0].effect == 13) sawChannelVolume = true;  // Mxx
+    }
+    check(!sawChannelVolume, "a static 0xA3 writes no Mxx channel-volume cell");
+    checkEq(static_cast<int>(result.module.header.channelVolume[0]), 64,
+            "a static 0xA3 leaves the header channel volume at its default");
+    check(sawSlide, "the 0xA9 fade under a static 0xA3 writes Dxy volume slides");
+  }
+}
+
 int main() {
   checkTuningLaws();
   testStereoPlanarSampleRoundTrip();
@@ -3402,6 +3576,11 @@ int main() {
   testChannelVolumeNotSquaredAndDemotesPan();
   testOneWingedAngelChoirArticulationOverride();
   testSuperFastPitchBendUsesGffAndOnsetPreBend();
+  testSourcePcmUsesNativePitchForC5Speed();
+  testAdsrOverridesWorkWithNonNullModelAndHub();
+  testSingleLaneSnesUsesVolumeColumnAndDxyFades();
+  testSingleLaneSnesWithStaticMasterVolumeUsesVxxAndDxy();
+  testBankPcmMaterialSetsNativePitchForPsxAdpcm();
 
 #if AKSEQ_IT_PARSER_READY
   testParserRoundTrip();

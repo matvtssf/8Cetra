@@ -93,6 +93,7 @@ constexpr std::uint8_t effectByte(char letter) noexcept {
 
 constexpr std::uint8_t kEffectJump = effectByte('B');
 constexpr std::uint8_t kEffectBreak = effectByte('C');
+constexpr std::uint8_t kEffectVolumeSlide = effectByte('D');
 constexpr std::uint8_t kEffectGlide = effectByte('G');
 constexpr std::uint8_t kEffectVibrato = effectByte('H');
 // THE USER'S 2026-11-07 ASK: the vibrato rides Uxy — fine vibrato, whose depth nibble is four times
@@ -1280,9 +1281,24 @@ class SongBuilder {
       }
       const play::AkaoArticulation* articulation =
           i < bank_.articulations.size() ? &bank_.articulations[i] : nullptr;
-      sample.c5Speed = articulation != nullptr
-                           ? c5SpeedForUnity(articulation->unityKey, articulation->fineTuneCents)
-                           : 8363u;
+      const bool usedNativePcm = i < bank_.sourcePcm.size() && !bank_.sourcePcm[i].pcm.empty();
+      if (usedNativePcm && bank_.sourcePcm[i].sampleRate > 0 && bank_.sourcePcm[i].rootKey >= 0) {
+        const auto& srcPcm = bank_.sourcePcm[i];
+        const double semitones = (72.0 - static_cast<double>(srcPcm.rootKey)) +
+                                 static_cast<double>(srcPcm.tuneCents) / 100.0;
+        const double rate = static_cast<double>(srcPcm.sampleRate) * std::pow(2.0, semitones / 12.0);
+        if (!(rate >= 1.0)) {
+          sample.c5Speed = 1u;
+        } else if (rate > 9999999.0) {
+          sample.c5Speed = 9999999u;
+        } else {
+          sample.c5Speed = static_cast<std::uint32_t>(std::llround(rate));
+        }
+      } else {
+        sample.c5Speed = articulation != nullptr
+                             ? c5SpeedForUnity(articulation->unityKey, articulation->fineTuneCents)
+                             : 8363u;
+      }
       if (articulation != nullptr && articulation->percussionPan >= 0) {
         sample.hasDefaultPan = true;
         sample.defaultPan = clampInt(
@@ -1356,7 +1372,10 @@ class SongBuilder {
       std::vector<int> modelIndexToWritten(count, 0);
       instruments_.reserve(count);
       for (std::size_t i = 0; i < count; ++i) {
-        Instrument built = instrumentFromModel(model_->instruments[i]);
+        std::array<std::uint8_t, 8> effectiveAdsr{};
+        std::uint8_t fromModelEnvelopes = 0;
+        Instrument built =
+            instrumentFromModel(model_->instruments[i], effectiveAdsr, fromModelEnvelopes);
         int number = 0;
         for (std::size_t j = 0; j < instruments_.size(); ++j) {
           if (sameInstrument(instruments_[j], built)) {
@@ -1367,6 +1386,8 @@ class SongBuilder {
         if (number == 0) {
           number = static_cast<int>(instruments_.size()) + 1;
           instruments_.push_back(std::move(built));
+          instrumentEffectiveAdsr_.push_back(effectiveAdsr);
+          instrumentFromModelEnvelopes_.push_back(fromModelEnvelopes);
         } else {
           ++tally_.instrumentsDeduplicated;
         }
@@ -1451,7 +1472,8 @@ class SongBuilder {
             break;
           }
         }
-        applyEnvelopeFor(instrument, articulation, static_cast<int>(entry));
+        const std::array<std::uint8_t, 8> effectiveAdsr =
+            applyEnvelopeFor(instrument, articulation, static_cast<int>(entry));
         instrument.defaultPan = 128;
         instrument.globalVolume = 128;
         const int number = static_cast<int>(instruments_.size()) + 1;
@@ -1473,6 +1495,8 @@ class SongBuilder {
           }
         }
         instruments_.push_back(std::move(instrument));
+        instrumentEffectiveAdsr_.push_back(effectiveAdsr);
+        instrumentFromModelEnvelopes_.push_back(0);
         std::string regionText;
         for (const config::BankRegionLayout& candidate : layout.regions) {
           if (!regionText.empty()) regionText += ", ";
@@ -1553,14 +1577,17 @@ class SongBuilder {
         const std::string bankName = bank_.nameForArticulation(articulation);
         instrument.name = bankName.empty() ? "Articulation " + std::to_string(articulation + 1)
                                            : bankName;
-        applyAdsrEnvelope(instrument,
-                          articulation < bank_.articulations.size()
-                              ? &bank_.articulations[articulation]
-                              : nullptr);
+        const play::AkaoArticulation* artPtr =
+            articulation < bank_.articulations.size() ? &bank_.articulations[articulation] : nullptr;
+        applyAdsrEnvelope(instrument, artPtr);
+        const std::array<std::uint8_t, 8> effectiveAdsr =
+            effectiveAdsrFieldsForArticulation(artPtr);
         instrument.defaultPan = 128;
         instrument.globalVolume = 128;
         articulationToInstrument.emplace(articulation, static_cast<int>(instruments_.size()) + 1);
         instruments_.push_back(std::move(instrument));
+        instrumentEffectiveAdsr_.push_back(effectiveAdsr);
+        instrumentFromModelEnvelopes_.push_back(0);
       }
       // THE KIT PATH REUSES THESE (see `kitInstrumentForBankRow`): the no-model route has ALREADY written one
       // instrument per used articulation, kit rows included, so a percussion note must name that instrument
@@ -1638,7 +1665,9 @@ class SongBuilder {
                                   " of them carry a KEY MAP (more than one sample across the keyboard)");
   }
 
-  Instrument instrumentFromModel(const config::Instrument& source) {
+  Instrument instrumentFromModel(const config::Instrument& source,
+                                 std::array<std::uint8_t, 8>& effectiveAdsr,
+                                 std::uint8_t& fromModelEnvelopes) {
     Instrument instrument;
     instrument.present = true;
     instrument.name = source.name.empty() ? modelLabelForProgram(source.program) : source.name;
@@ -1691,17 +1720,20 @@ class SongBuilder {
                         instrument.panEnvelope, EnvelopeKind::Panning);
       copyModelEnvelope(source.envelopes.get(config::TrackerEnvelopeKind::Pitch),
                         instrument.pitchEnvelope, EnvelopeKind::Pitch);
+      effectiveAdsr = {};
+      fromModelEnvelopes = 1;
     } else {
       // The volume envelope is the bank articulation's ADSR: the Player sounds this program through it, so
       // the written module's note-offs must release through it too.
       instrument.panEnvelope.enabled = false;
       instrument.pitchEnvelope.enabled = false;
       const std::size_t articulation = resolveArticulation(source.program);
-      applyEnvelopeFor(instrument,
-                       articulation < bank_.articulations.size()
-                           ? &bank_.articulations[articulation]
-                           : nullptr,
-                       source.program);
+      effectiveAdsr = applyEnvelopeFor(instrument,
+                                       articulation < bank_.articulations.size()
+                                           ? &bank_.articulations[articulation]
+                                           : nullptr,
+                                       source.program);
+      fromModelEnvelopes = 0;
     }
 
     const bool hasKit = !source.drumRecords.empty();
@@ -1808,11 +1840,14 @@ class SongBuilder {
         static_cast<double>(record.attenuation) / (127.0 * 128.0);
     instrument.globalVolume = clampInt(
         static_cast<int>(std::lround(128.0 * (1.0 - attenuationFraction))), 0, 128);
-    applyAdsrEnvelope(instrument, articulation < bank_.articulations.size()
-                                      ? &bank_.articulations[articulation]
-                                      : nullptr);
+    const play::AkaoArticulation* artPtr =
+        articulation < bank_.articulations.size() ? &bank_.articulations[articulation] : nullptr;
+    applyAdsrEnvelope(instrument, artPtr);
+    const std::array<std::uint8_t, 8> effectiveAdsr = effectiveAdsrFieldsForArticulation(artPtr);
     const int number = static_cast<int>(instruments_.size()) + 1;
     instruments_.push_back(std::move(instrument));
+    instrumentEffectiveAdsr_.push_back(effectiveAdsr);
+    instrumentFromModelEnvelopes_.push_back(0);
     drumInstruments_.emplace(articulation, number);
     ++tally_.drumInstruments;
     return number;
@@ -1876,8 +1911,12 @@ class SongBuilder {
       instrument.keyboardSample[static_cast<std::size_t>(key)] = sampleNumber;
     }
     applyAdsrEnvelope(instrument, &bank_.articulations[row]);
+    const std::array<std::uint8_t, 8> effectiveAdsr =
+        effectiveAdsrFieldsForArticulation(&bank_.articulations[row]);
     const int number = static_cast<int>(instruments_.size()) + 1;
     instruments_.push_back(std::move(instrument));
+    instrumentEffectiveAdsr_.push_back(effectiveAdsr);
+    instrumentFromModelEnvelopes_.push_back(0);
     drumInstruments_.emplace(row, number);
     ++tally_.drumInstruments;
     ++tally_.bankKitInstruments;
@@ -1929,6 +1968,13 @@ class SongBuilder {
     variant.name = name + " short";
 
     instruments_.push_back(std::move(variant));
+    const std::size_t baseIndex = static_cast<std::size_t>(baseNumber - 1);
+    instrumentEffectiveAdsr_.push_back(
+        baseIndex < instrumentEffectiveAdsr_.size() ? instrumentEffectiveAdsr_[baseIndex]
+                                                    : std::array<std::uint8_t, 8>{});
+    instrumentFromModelEnvelopes_.push_back(
+        baseIndex < instrumentFromModelEnvelopes_.size() ? instrumentFromModelEnvelopes_[baseIndex]
+                                                         : static_cast<std::uint8_t>(0));
     instrumentReleaseSeconds_.push_back(0.0);  // a short copy ends itself; it never asks for a release
     instrumentSelfEnds_.push_back(0);
     const int number = static_cast<int>(instruments_.size());
@@ -2056,6 +2102,13 @@ class SongBuilder {
             ? instrumentSelfEnds_[static_cast<std::size_t>(baseNumber - 1)]
             : static_cast<char>(0);
     instruments_.push_back(std::move(variant));
+    const std::size_t baseIndex = static_cast<std::size_t>(baseNumber - 1);
+    instrumentEffectiveAdsr_.push_back(
+        baseIndex < instrumentEffectiveAdsr_.size() ? instrumentEffectiveAdsr_[baseIndex]
+                                                    : std::array<std::uint8_t, 8>{});
+    instrumentFromModelEnvelopes_.push_back(
+        baseIndex < instrumentFromModelEnvelopes_.size() ? instrumentFromModelEnvelopes_[baseIndex]
+                                                         : static_cast<std::uint8_t>(0));
     instrumentReleaseSeconds_.push_back(releaseSec);
     instrumentSelfEnds_.push_back(selfEnds);
     const int number = static_cast<int>(instruments_.size());
@@ -2146,10 +2199,29 @@ class SongBuilder {
     return found != hubEnvelopes_.end() ? &found->second : nullptr;
   }
 
+  // The ADSR fields an articulation actually contributes: its own stated register when it has one, else the
+  // register decoded from the SPU envelope. `applyEnvelopeFor` returns this so the writer can compare a note's
+  // track register against the instrument it is really playing.
+  [[nodiscard]] static std::array<std::uint8_t, 8> effectiveAdsrFieldsForArticulation(
+      const play::AkaoArticulation* articulation) noexcept {
+    if (articulation == nullptr) return {};
+    bool anyField = false;
+    for (std::uint8_t b : articulation->adsrFields) {
+      if (b != 0) {
+        anyField = true;
+        break;
+      }
+    }
+    return anyField ? articulation->adsrFields : play::fieldsFromRegister(articulation->adsr);
+  }
+
   // THE ONE PLACE THAT DECIDES WHICH ENVELOPE AN INSTRUMENT GETS. The bank's articulation is the source of
   // truth whenever it states anything; the hub's lane answers only for the transparent pair a bake writes, and
   // the count is reported so a module cannot take a converted envelope without saying so.
-  void applyEnvelopeFor(Instrument& instrument, const play::AkaoArticulation* articulation, int program) {
+  [[nodiscard]] std::array<std::uint8_t, 8> applyEnvelopeFor(Instrument& instrument,
+                                                            const play::AkaoArticulation* articulation,
+                                                            int program) {
+    const std::array<std::uint8_t, 8> applied = effectiveAdsrFieldsForArticulation(articulation);
     if (articulation != nullptr) {
       const std::array<std::uint8_t, 8>& fields = articulation->adsrFields;
       // The bake's own transparent pair (gc_bake_to_psx.cpp's `kTransparentAdsr`): instant attack, decay that
@@ -2167,18 +2239,12 @@ class SongBuilder {
           applyAdsrEnvelope(instrument, &overridden);
           ++tally_.hubEnvelopes;
           hubEnvelopePrograms_.insert(program);
-          return;
-        }
-      } else if (hub_ != nullptr) {
-        // A hub-baked bank already writes the hub ADSR lane into `art.adsrFields`, so the sequence's restated
-        // 0xAD..0xBF commands still represent that same hub envelope and must not trigger spurious " env" copies.
-        if (const std::array<std::uint8_t, 8>* hubFields = hubEnvelopeForProgram(program);
-            hubFields != nullptr && fields == *hubFields) {
-          hubEnvelopePrograms_.insert(program);
+          return *hubFields;
         }
       }
     }
     applyAdsrEnvelope(instrument, articulation);
+    return applied;
   }
 
   // ---- THE SEQUENCE'S OWN ENVELOPE: one instrument variant per distinct track register ------------
@@ -2189,7 +2255,7 @@ class SongBuilder {
   // the faithful spelling is a COPY of the instrument whose envelope is the overridden register — the same
   // technique `shortInstrumentFor` uses, cached per (base instrument, register) pair so a song with two or three
   // override states does not flood the instrument list.
-  static constexpr std::size_t kMaxEnvelopeVariants = 48;
+  static constexpr std::size_t kMaxEnvelopeVariants = 64;
 
   int envelopeVariantFor(int baseNumber, const std::array<std::uint8_t, 8>& fields) {
     if (baseNumber < 1 || static_cast<std::size_t>(baseNumber) > instruments_.size()) return baseNumber;
@@ -2212,6 +2278,8 @@ class SongBuilder {
     if (name.size() > 19) name.resize(19);
     variant.name = name + " env";
     instruments_.push_back(std::move(variant));
+    instrumentEffectiveAdsr_.push_back(fields);
+    instrumentFromModelEnvelopes_.push_back(0);
     const int number = static_cast<int>(instruments_.size());
     envelopeVariants_.emplace(key, number);
     ++tally_.envelopeVariants;
@@ -2357,6 +2425,51 @@ class SongBuilder {
     }
 
     grid_.assign(static_cast<std::size_t>(timing_.totalRows) * trackCount_, Cell{});
+
+    // vXX + Dxy VS Mxx. A single-lane SPC driver holds the track level per channel, and when the song states
+    // no per-note velocity and no DYNAMIC 0xA3, that level belongs in the note's own volume column, where an
+    // 0xA9 fade can be a Dxy slide rather than a persistent channel volume. A tick-0 0xA3 that never changes
+    // is a static master volume: it still scales the note's own volume column, so it does not force Mxx.
+    // Every other source keeps Mxx (FF7 One-Winged Angel, SMRPG/SD3, Lufia with velocities, N-SPC, N64,
+    // GC/Wii, FFX, IT round-trips).
+    bool hasPerNoteVelocity = false;
+    bool hasDynamicChannelVolume = false;
+    for (std::size_t t = 0; t < trackCount_; ++t) {
+      const std::int32_t loopEnd = t < trackLoopEnd_.size() ? trackLoopEnd_[t] : -1;
+      const bool hasCountedLoop = t < trackCountedLoops_.size() && trackCountedLoops_[t] > 0;
+      const bool onePassFromModel = loopEnd >= 0 && !hasCountedLoop && t < sequence_.tracks.size();
+      const std::vector<Event>& events =
+          onePassFromModel ? sequence_.tracks[t].events : timeline_.tracks[t].events;
+      int firstVol = -1;
+      for (const Event& event : events) {
+        if (event.category == Category::Note) {
+          if (event.velocity > 0 && event.velocity < 127) hasPerNoteVelocity = true;
+          if (!hasPerNoteVelocity && velocities_ != nullptr &&
+              velocities_->get(static_cast<std::uint8_t>(t), event.offset) !=
+                  edit::NoteVelocities::kDefault) {
+            hasPerNoteVelocity = true;
+          }
+        }
+        if (event.opcode == 0xA3) {
+          const int val = event.operand & 0x7F;
+          if (firstVol < 0) {
+            firstVol = val;
+          } else if (val != firstVol) {
+            hasDynamicChannelVolume = true;
+          }
+        }
+      }
+    }
+    bool isSingleLaneSnes = false;
+    if (hub_ != nullptr) {
+      const std::string& src = hub_->provenance.sourceDriver;
+      isSingleLaneSnes = src == "ff4" || src == "ff5" || src == "ff6" || src == "ct" ||
+                         src == "rd" || src == "sd2" || src == "bsgame";
+    }
+    useChannelVolumeMode_ =
+        !(isSingleLaneSnes && !hasPerNoteVelocity && !hasDynamicChannelVolume &&
+          !sequence_.itNoteCutMarkers);
+
     std::vector<PendingNote> pendingNotes;
     std::vector<TrackState> states(trackCount_);
 
@@ -2445,12 +2558,34 @@ class SongBuilder {
             break;
           case 0xA3:  // Volume
             track.volume = event.operand & 0x7F;
-            queueChannelVolume(t, combinedLevel(track.volume, track.expression), event.tick);
+            if (useChannelVolumeMode_) {
+              queueChannelVolume(t, combinedLevel(track.volume, track.expression), event.tick);
+            }
             break;
           case 0xA8:  // Expression
             track.expression = event.operand & 0x7F;
             track.expressionPoints[event.tick] = track.expression;
-            queueChannelVolume(t, combinedLevel(track.volume, track.expression), event.tick);
+            if (useChannelVolumeMode_) {
+              queueChannelVolume(t, combinedLevel(track.volume, track.expression), event.tick);
+            } else {
+              // A MID-NOTE expression change has no note to carry it in the volume column, so the current
+              // row's volume byte states the new level. A row that starts a note is left to `placeNote`.
+              const int row = rowForPlacement(event.tick);
+              bool noteOnRow = false;
+              for (const Event& other : events) {
+                if (other.tick < event.tick) continue;
+                if (other.tick > event.tick) break;
+                if (other.category == Category::Note && other.key >= 0) {
+                  noteOnRow = true;
+                  break;
+                }
+              }
+              if (!noteOnRow && event.tick < track.activeNoteEndTick && row >= 0 &&
+                  row < timing_.totalRows) {
+                grid_[cellIndex(t, row)].volume = static_cast<std::int16_t>(
+                    levelToItVolume(combinedLevel(track.volume, track.expression)));
+              }
+            }
             break;
           case 0xA9: {  // ExpressionFade: the Player's own step cues (player.cpp `case 0xA9`)
             // THE PLAYER'S LAW, as points: `steps = clamp(length, 1, 64)` cues at
@@ -3494,9 +3629,46 @@ class SongBuilder {
   void placeVolumeFade(std::size_t track, const TrackState& state, std::int32_t tick, int length) {
     const int startRow = rowForPlacement(tick);
     const int endRow = rowForPlacement(tick + length);
+    if (useChannelVolumeMode_) {
+      for (int row = startRow + 1; row <= endRow && row < timing_.totalRows; ++row) {
+        const std::int32_t rowTick = static_cast<std::int32_t>(row) * timing_.rowTicks;
+        queueChannelVolume(track, combinedLevel(state.volume, expressionAt(state, rowTick)), rowTick);
+      }
+      return;
+    }
+    // NO CHANNEL-VOLUME LANE: the fade is `Dxy` slides on the rows it covers. `state.expression` is the level
+    // in force when the fade started (the call site has already queued the step cues but not yet moved it to
+    // the target), so it is the slide's starting point.
+    int curVol = levelToItVolume(combinedLevel(state.volume, state.expression));
     for (int row = startRow + 1; row <= endRow && row < timing_.totalRows; ++row) {
       const std::int32_t rowTick = static_cast<std::int32_t>(row) * timing_.rowTicks;
-      queueChannelVolume(track, combinedLevel(state.volume, expressionAt(state, rowTick)), rowTick);
+      const int targetVol =
+          levelToItVolume(combinedLevel(state.volume, expressionAt(state, rowTick)));
+      const int delta = targetVol - curVol;
+      if (delta == 0) continue;
+      Cell& cell = grid_[cellIndex(track, row)];
+      if (cell.effect == kNone && timing_.speed > 1) {
+        const int absDelta = std::abs(delta);
+        const int slideTicks = std::max(timing_.speed - 1, 1);
+        // A fine slide moves n in one step; a normal slide moves n each of `slideTicks` ticks. Both are
+        // approximations of the source's linear ramp; pick the closer one, fine on a tie so it undershoots
+        // rather than overshoots.
+        const int fineN = std::min(absDelta, 14);
+        const int fineParam = delta < 0 ? (0xF0 | fineN) : ((fineN << 4) | 0x0F);
+        const int fineStep = fineN;
+        const int normalN = clampInt((absDelta + slideTicks / 2) / slideTicks, 1, 14);
+        const int normalParam = delta < 0 ? normalN : (normalN << 4);
+        const int normalStep = normalN * slideTicks;
+        const bool useFine = std::abs(absDelta - fineStep) <= std::abs(absDelta - normalStep);
+        const int param = useFine ? fineParam : normalParam;
+        const int actualStep = useFine ? fineStep : normalStep;
+        cell.effect = static_cast<std::int16_t>(kEffectVolumeSlide);
+        cell.param = static_cast<std::uint8_t>(param);
+        curVol += delta > 0 ? actualStep : -actualStep;
+      } else if (cell.volume == kNone) {
+        cell.volume = static_cast<std::int16_t>(clampInt(targetVol, 0, 64));
+        curVol = targetVol;
+      }
     }
   }
 
@@ -3837,11 +4009,17 @@ class SongBuilder {
       if (instrument > 0 && drum == nullptr && kitRow == nullptr && state.noAttack) {
         instrument = noAttackInstrumentFor(instrument, baseArticulation);
       }
-      if (instrument > 0 && drum == nullptr && kitRow == nullptr && state.adsrKnown && model_ == nullptr &&
-          hubEnvelopePrograms_.count(state.program) == 0) {
-        const std::array<std::uint8_t, 8> baseAdsr = baseAdsrFieldsForProgram(state.program);
-        const bool differs = baseArticulation >= bank_.articulations.size() || baseAdsr != state.adsr;
-        if (differs) {
+      const bool fromModelTrackerEnv =
+          instrument >= 1 &&
+          static_cast<std::size_t>(instrument) <= instrumentFromModelEnvelopes_.size() &&
+          instrumentFromModelEnvelopes_[static_cast<std::size_t>(instrument - 1)] != 0;
+      if (instrument > 0 && drum == nullptr && kitRow == nullptr && state.adsrKnown &&
+          !fromModelTrackerEnv) {
+        const std::array<std::uint8_t, 8> baseAdsr =
+            static_cast<std::size_t>(instrument) <= instrumentEffectiveAdsr_.size()
+                ? instrumentEffectiveAdsr_[static_cast<std::size_t>(instrument - 1)]
+                : baseAdsrFieldsForProgram(state.program);
+        if (baseAdsr != state.adsr) {
           const int variant = envelopeVariantFor(instrument, state.adsr);
           if (variant != instrument) {
             instrument = variant;
@@ -3925,6 +4103,12 @@ class SongBuilder {
       // emitted as persistent `Mxx` channel volume, so leave the note row's volume column empty (`kNone` =
       // play at sample default volume 64 scaled once by `Mxx` instead of squaring `(V * E)^2`).
       cell.volume = kNone;
+    }
+    if (!useChannelVolumeMode_) {
+      // The single-lane SPC law: the track's level rides the note's own volume column. `64` is the
+      // instrument's default, so a full-level note keeps the byte empty.
+      const int vol = levelToItVolume(combinedLevel(state.volume, expressionAt(state, event.tick)));
+      cell.volume = vol != 64 ? static_cast<std::int16_t>(vol) : kNone;
     }
     // THE GLIDE'S SECOND COLUMN, resolved now that the volume byte's fate is known. The volume column's
     // tone portamento is ITTECH.TXT's byte 193..202; 202 is the fastest slide the SlideTable holds (255),
@@ -4196,6 +4380,9 @@ class SongBuilder {
     }
     const int number = static_cast<int>(instruments_.size()) + 1;
     instruments_.push_back(std::move(fallback));
+    instrumentEffectiveAdsr_.push_back(effectiveAdsrFieldsForArticulation(
+        articulation < bank_.articulations.size() ? &bank_.articulations[articulation] : nullptr));
+    instrumentFromModelEnvelopes_.push_back(0);
     fallbackInstrumentBySample_.emplace(targetSample, number);
     ++tally_.fallbackInstruments;
     return number;
@@ -4587,6 +4774,17 @@ class SongBuilder {
   std::vector<Sample> samples_;
   std::vector<bool> sampleUngatedOneShot_;
   std::vector<Instrument> instruments_;
+  // PER WRITTEN INSTRUMENT: the effective ADSR fields its envelope was built from (the hub's lane when it
+  // replaced a transparent bake row, otherwise the articulation's own), and 1 when the envelope came from the
+  // MODEL's tracker data. `placeNote` compares a track register against the first and never second-guesses the
+  // second.
+  std::vector<std::array<std::uint8_t, 8>> instrumentEffectiveAdsr_;
+  std::vector<std::uint8_t> instrumentFromModelEnvelopes_;
+  // TRUE when the track's level is written as persistent `Mxx` channel volume. Cleared for a single-lane
+  // SPC driver with no per-note velocity and no DYNAMIC `0xA3` (a static master volume is folded into the
+  // volume column instead): there the level belongs in the volume column and `0xA9` fades become `Dxy`
+  // volume slides.
+  bool useChannelVolumeMode_ = true;
   std::vector<bool> usedArticulations_;  // the song's notes name these (user item 3); others are not written
   std::vector<double> instrumentReleaseSeconds_;  // per written instrument, from its simulated ADSR
   // PER WRITTEN INSTRUMENT: does its source envelope reach silence while the key is still down? The note-end

@@ -2609,6 +2609,11 @@ class MainWindow : public QMainWindow {
   // N-SPC document re-bridges through them without re-decoding.
   std::vector<std::int32_t> snesNinSpcProgramMap_;
   std::vector<std::int32_t> snesNinSpcSlotMap_;
+  // The decode's note tables, owned for the same reason: the bridge stores spans into them and
+  // every later `playback_.load` reads them after this route has returned.
+  std::array<std::int16_t, 256> snesNinSpcLogicalForByte_{};
+  std::array<std::uint8_t, 21> snesNinSpcPanTable_{};
+  std::array<std::uint8_t, 16> snesNinSpcVolumeTable_{};
   // THE SUZUKI SESSION TABLES (docs/134 section 6): the BANK's true row maps (programs and kit
   // note indices), which the Suzuki playback bridge's stored options point at — same ownership
   // rule as the N-SPC pair above.

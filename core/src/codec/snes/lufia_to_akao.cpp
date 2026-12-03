@@ -2,6 +2,7 @@
 
 #include "akseq/chip/psx_reverb.h"
 #include "akseq/codec/snes/akao_snes_v1.h"          // kBpmPerPeriod
+#include "akseq/codec/snes/akao_snes_v3_convert.h"  // kFf5*: the S-DSP -> SPU field laws
 #include "akseq/codec/snes/akao_snes_v4_convert.h"  // ff6SplitNoteLength / ff6Ff7NoteOpcode
 
 #include <algorithm>
@@ -36,7 +37,8 @@ using akseq::codec::akao::Track;
 // (key 52) resolved to model event 7 - the song's SECOND note (key 55) - which is the owner's "I tried
 // transposing a single note up from the piano roll and the second note moved".
 void pushSplitSpan(Track& dst, std::int32_t& tick, int ticks, std::uint8_t baseNote,
-                   bool isRest, bool isTie, int& currentOctave, std::uint32_t sourceBinding) {
+                   bool isRest, bool isTie, int& currentOctave, std::uint32_t sourceBinding,
+                   std::uint8_t noteVelocity = 0) {
   if (ticks <= 0) return;
   // NO OCTAVE EVENT IS EMITTED. Each note event carries its absolute `key` and the Player reads that key
   // directly; the former 0xA4 "octave" event was, to the Player, a PitchSlide (length = octave, 0 semitones)
@@ -69,6 +71,7 @@ void pushSplitSpan(Track& dst, std::int32_t& tick, int ticks, std::uint8_t baseN
         ev.category = Category::Note;
         ev.mnemonic = "note";
         ev.target = sourceBinding;  // the landed model event, for the note tools (0 = none)
+        if (noteVelocity > 0) ev.velocity = noteVelocity;
       }
       dst.events.push_back(std::move(ev));
       tick += dur;
@@ -144,8 +147,22 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
         (options.loopStartTick >= 0 && options.loopEndTick > options.loopStartTick);
     std::uint8_t prevDur = 24;
     std::uint8_t prevGate = 24;
+    std::uint8_t prevVel = 0x7F;
     std::int16_t prevNote = -1;
     bool prevTiedOut = false;
+
+    const auto pushControl = [&](std::uint8_t opcode, std::uint8_t value,
+                                 const char* mnemonic) {
+      Event c;
+      c.tick = tick;
+      c.opcode = opcode;
+      c.operandBytes = 1;
+      c.raw = {value, 0, 0};
+      c.operand = value;
+      c.category = Category::Control;
+      c.mnemonic = mnemonic;
+      dst.events.push_back(std::move(c));
+    };
 
     const auto advanceControlDur = [&](std::uint8_t dur) {
       if (dur == 0) return;
@@ -209,6 +226,7 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
         std::uint8_t note = 0;
         std::uint8_t dur = prevDur;
         std::uint8_t gate = prevGate;
+        std::uint8_t vel = prevVel;
         if (op < 0x80 && ev.operandBytes >= 2) {
           note = op;
           dur = ev.raw[0];
@@ -217,6 +235,10 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
           prevGate = gate;
         } else {
           note = static_cast<std::uint8_t>(op & 0x7F);
+        }
+        if (ev.operandBytes >= 3) {
+          vel = ev.raw[2];
+          if (op < 0x80) prevVel = vel;
         }
 
         const bool isPerc = (src.voiceKind == akao::VoiceKind::Percussion);
@@ -286,7 +308,12 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
             continue;
           }
           const int activeDur = (gate >= dur) ? dur : gate;
-          pushSplitSpan(dst, tick, activeDur, note, false, false, currentOctave, sourceBinding);
+          const std::uint8_t noteVelocity =
+              (isPerc && !isL2)
+                  ? static_cast<std::uint8_t>(127)
+                  : static_cast<std::uint8_t>(std::clamp<int>(vel & 0x7F, 1, 127));
+          pushSplitSpan(dst, tick, activeDur, note, false, false, currentOctave, sourceBinding,
+                        noteVelocity);
           ++notesEmitted;
           if (gate < dur) {
             pushSplitSpan(dst, tick, dur - gate, note, true, false, currentOctave, 0);
@@ -468,6 +495,42 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
               } else {
                 out.sequence.snesEcho.routingMask &= static_cast<std::uint8_t>(~(1u << tr));
               }
+            } else if (isL2 && sub == 0x08) {
+              // Lufia 2 $FF 08 adsr_ar: the S-DSP attack-rate nibble.
+              const std::uint8_t ar = static_cast<std::uint8_t>(arg & 0x0F);
+              pushControl(0xAD, kFf5AttackRateToFf7Exp[static_cast<std::size_t>(ar)],
+                          "AdsrAttackRate");
+              pushControl(0xB7,
+                          ar == 15 ? kFf5AttackModeLinear : kFf5AttackModeExponential,
+                          "AdsrAttackMode");
+            } else if (isL2 && sub == 0x09) {
+              // Lufia 2 $FF 09 adsr_dr.
+              pushControl(0xAE, kFf5DecayRateToFf7[static_cast<std::size_t>(arg & 0x07)],
+                          "AdsrDecayRate");
+            } else if (isL2 && sub == 0x0A) {
+              // Lufia 2 $FF 0A adsr_sl.
+              pushControl(0xAF, static_cast<std::uint8_t>(((arg & 0x07) * 2) + 1),
+                          "AdsrSustainLevel");
+            } else if (isL2 && sub == 0x0B) {
+              // Lufia 2 $FF 0B adsr_sr: mode plus rate, as the S-DSP holds on SR 0.
+              const std::uint8_t sr = static_cast<std::uint8_t>(arg & 0x1F);
+              pushControl(0xBB,
+                          sr == 0 ? kFf5SustainModeHold : kFf5SustainModeDecrease,
+                          "AdsrSustainMode");
+              pushControl(0xB1, kFf5SustainRateToFf7[static_cast<std::size_t>(sr)],
+                          "AdsrSustainRate");
+            } else if (!isL2 && sub == 0x0B) {
+              // Lufia 1 $FF 0B adsr_ar.
+              const std::uint8_t ar = static_cast<std::uint8_t>(arg & 0x0F);
+              pushControl(0xAD, kFf5AttackRateToFf7Exp[static_cast<std::size_t>(ar)],
+                          "AdsrAttackRate");
+              pushControl(0xB7,
+                          ar == 15 ? kFf5AttackModeLinear : kFf5AttackModeExponential,
+                          "AdsrAttackMode");
+            } else if (!isL2 && sub == 0x0C) {
+              // Lufia 1 $FF 0C adsr_dr. ($0D/$0E are the driver's buggy handlers, left skipped.)
+              pushControl(0xAE, kFf5DecayRateToFf7[static_cast<std::size_t>(arg & 0x07)],
+                          "AdsrDecayRate");
             } else if (isL2 ? (sub == 0x0D || sub == 0x0E || sub == 0x0F)
                             : (sub == 0x0F || sub == 0x10 || sub == 0x16)) {
               out.sequence.snesEcho.present = true;

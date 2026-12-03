@@ -454,6 +454,9 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
                             build.pushRaw(0xAD, Category::Control, "AdsrAttack",
                                           {kFf5AttackRateToFf7Exp[static_cast<std::size_t>(
                                               e.raw[0] & 0x0f)]});
+                            build.pushRaw(0xB7, Category::Control, "AdsrAttackMode",
+                                          {(e.raw[0] & 0x0f) == 15 ? kFf5AttackModeLinear
+                                                                   : kFf5AttackModeExponential});
                             break;
                         case 0xda:  // MEASURED: the S-DSP decay-rate nibble (bits 6-4 of ADSR1)
                             build.pushRaw(0xAE, Category::Control, "AdsrDecay",
@@ -473,6 +476,8 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
                                 const std::uint8_t sl = (e.raw[0] >> 5) & 0x07;
                                 build.pushRaw(0xAF, Category::Control, "AdsrSustainLevel",
                                               {static_cast<std::uint8_t>(sl * 2 + 1)});
+                                build.pushRaw(0xBB, Category::Control, "AdsrSustainMode",
+                                              {kFf5SustainModeHold});
                                 // THE OPERAND IS ORed INTO ADSR2 UNDER MASK $E0, which also
                                 // CLEARS the sustain rate (SMRPG $128C: AND #$E0 first). A
                                 // level-only write left the row's sustain rate running, so
@@ -487,11 +492,14 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
                             }
                             break;
                         }
-                        case 0xdc:  // MEASURED: the S-DSP sustain rate (ADSR2 low 5 bits)
+                        case 0xdc: {  // MEASURED: the S-DSP sustain rate (ADSR2 low 5 bits)
+                            const std::uint8_t sr = static_cast<std::uint8_t>(e.raw[0] & 0x1f);
+                            build.pushRaw(0xBB, Category::Control, "AdsrSustainMode",
+                                          {sr == 0 ? kFf5SustainModeHold : kFf5SustainModeDecrease});
                             build.pushRaw(0xB1, Category::Control, "AdsrSustainRate",
-                                          {kFf5SustainRateToFf7[static_cast<std::size_t>(
-                                              e.raw[0] & 0x1f)]});
+                                          {kFf5SustainRateToFf7[static_cast<std::size_t>(sr)]});
                             break;
+                        }
                         case 0xe2:  // volume: the driver's track volume, 0..127 — the old /2
                                     // halved every track for no measured reason
                             spcVolume = e.raw[0] & 0x7f;

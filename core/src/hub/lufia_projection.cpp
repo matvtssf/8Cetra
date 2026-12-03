@@ -177,22 +177,30 @@ void projectEnvelopeLane(const Sequence& sequence, std::size_t trackIndex, HubTr
     const std::string_view mnemonic(event.mnemonic != nullptr ? event.mnemonic : "");
     bool changed = false;
     if (mnemonic == "adsr_ar") {
-      adsr1 = static_cast<std::uint8_t>((adsr1 & 0xF0) | (event.raw[0] & 0x0F));
-      changed = true;
+      if (event.operandBytes >= 2) {
+        adsr1 = static_cast<std::uint8_t>((adsr1 & 0xF0) | (event.raw[1] & 0x0F));
+        changed = true;
+      }
     } else if (mnemonic == "adsr_dr") {
-      adsr1 = static_cast<std::uint8_t>(0x80 | ((event.raw[0] & 0x07) << 4) | (adsr1 & 0x0F));
-      changed = true;
+      if (event.operandBytes >= 2) {
+        adsr1 = static_cast<std::uint8_t>(0x80 | ((event.raw[1] & 0x07) << 4) | (adsr1 & 0x0F));
+        changed = true;
+      }
     } else if (mnemonic == "adsr_sl") {
       if (isL2) {
-        adsr2 = static_cast<std::uint8_t>((adsr2 & 0x1F) | ((event.raw[0] & 0x07) << 5));
-        changed = true;
+        if (event.operandBytes >= 2) {
+          adsr2 = static_cast<std::uint8_t>((adsr2 & 0x1F) | ((event.raw[1] & 0x07) << 5));
+          changed = true;
+        }
       } else {
         ++*buggySkips;  // L1 has no fixed $0A; an adsr_sl on L1 is the buggy handler
       }
     } else if (mnemonic == "adsr_sr") {
       if (isL2) {
-        adsr2 = static_cast<std::uint8_t>((adsr2 & 0xE0) | (event.raw[0] & 0x1F));
-        changed = true;
+        if (event.operandBytes >= 2) {
+          adsr2 = static_cast<std::uint8_t>((adsr2 & 0xE0) | (event.raw[1] & 0x1F));
+          changed = true;
+        }
       } else {
         ++*buggySkips;
       }

@@ -4400,12 +4400,12 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
       AkaoBank::SourcePcm& native = bank.sourcePcm.back();
       native = {};
       native.pcm = decoded.pcm;
-      native.looped = isLooped && sourceLoop > 0 && static_cast<std::size_t>(sourceLoop) < native.pcm.size();
+      native.looped = isLooped && static_cast<std::size_t>(sourceLoop) < native.pcm.size();
       native.loopStart = native.looped ? static_cast<std::uint32_t>(sourceLoop) : 0;
       native.loopEnd = native.looped ? static_cast<std::uint32_t>(native.pcm.size()) : 0;
-      native.sampleRate = 32000;  // the S-DSP's fixed rate; the row's own `storedRateHz` keeps the fold
-      native.rootKey = art.unityKey;
-      native.tuneCents = art.fineTuneCents;
+      native.sampleRate = 32000;
+      native.rootKey = row.rootKey;
+      native.tuneCents = row.fineCents;
     }
     bank.articulationNames.push_back(row.name);
     bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());

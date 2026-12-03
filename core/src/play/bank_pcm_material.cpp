@@ -137,6 +137,11 @@ BankPcmMaterial buildBankPcmMaterial(const AkaoBank& bank) {
 
     SdspSampleSource& source = material.sources[index];
     source.pcm = material.pcm[index];
+    if (articulation.unityKey >= 0) {
+      source.sourceRateHz = 44100.0;
+      source.rootKey = articulation.unityKey;
+      source.tuneCents = articulation.fineTuneCents;
+    }
     if (waveLoopEndSeen && waveLoopRepeat) {
       const std::size_t loopStartSample =
           loopStartSeen
