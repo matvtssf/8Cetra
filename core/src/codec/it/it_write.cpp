@@ -2648,6 +2648,10 @@ class SongBuilder {
         if (midSlur) continue;
         // THE SOURCE'S OWN CUT, and only that (`itNoteCutMarkers`): the IT import's `^^^` encoding.
         const bool cut = sequence_.itNoteCutMarkers && hasInstantReleaseNear(note.track, effectiveEndTick);
+        // Non-looped (one-shot) samples end naturally when the sample finishes (or when the next note on the
+        // channel triggers, NNA = cut), so do not emit `===`, `^^^`, `SCx`, or "short" copies unless an IT
+        // source explicitly stated a `^^^` cut.
+        if (!cut && notePlaysOneShotSample(note)) continue;
         // AN INSTRUMENT WHOSE SOURCE FADES TO SILENCE WHILE THE KEY IS HELD has no sustain point for a
         // `===` to release from (`applyAdsrEnvelope`'s second shape). The faithful spelling is the writer's
         // own per-length copy: its envelope follows the source's held curve and reaches silence at the
@@ -2946,6 +2950,22 @@ class SongBuilder {
   }
 
   // ---- helpers used by the placement pass -------------------------------------------------------
+
+  [[nodiscard]] bool notePlaysOneShotSample(const PendingNote& note) const noexcept {
+    if (note.instrument < 1 || static_cast<std::size_t>(note.instrument) > instruments_.size()) {
+      return false;
+    }
+    const Cell& cell = grid_[cellIndex(note.track, note.row)];
+    const int key = (cell.note >= kNoteMin && cell.note <= kNoteMax) ? static_cast<int>(cell.note) : note.key;
+    if (key < 0 || key >= kKeyboardKeys) return false;
+    const int sampleNumber =
+        instruments_[static_cast<std::size_t>(note.instrument - 1)]
+            .keyboardSample[static_cast<std::size_t>(key)];
+    if (sampleNumber < 1 || static_cast<std::size_t>(sampleNumber) > samples_.size()) {
+      return false;
+    }
+    return !samples_[static_cast<std::size_t>(sampleNumber - 1)].looped;
+  }
 
   [[nodiscard]] std::size_t cellIndex(std::size_t track, int row) const noexcept {
     return static_cast<std::size_t>(row) * trackCount_ + track;

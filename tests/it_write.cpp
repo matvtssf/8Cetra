@@ -2968,6 +2968,57 @@ void testDrumSampleDefaultPanWritten() {
   }
 }
 
+void testOneShotSampleSkipsNoteCuts() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x3;
+  sequence.id = 205;
+  sequence.noteCount = 2;
+
+  Track oneShotTrack;
+  oneShotTrack.endTick = 48;
+  oneShotTrack.reachedEnd = true;
+  oneShotTrack.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 0));
+  oneShotTrack.events.push_back(makeNote(0, 72, 24, 1));
+  oneShotTrack.events.push_back(makeEnd(48, 2));
+  sequence.tracks.push_back(std::move(oneShotTrack));
+
+  Track loopedTrack;
+  loopedTrack.endTick = 48;
+  loopedTrack.reachedEnd = true;
+  loopedTrack.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 1, 3));
+  loopedTrack.events.push_back(makeNote(0, 72, 24, 4));
+  loopedTrack.events.push_back(makeEnd(48, 5));
+  sequence.tracks.push_back(std::move(loopedTrack));
+
+  akseq::play::AkaoBank bank = makeHoldAtFullBank();
+  bank.samples.resize(64, 0);
+  // Articulation 0: one-shot (END without REPEAT -> sample.looped == false)
+  bank.samples[1] = 0x00;
+  bank.samples[17] = 0x01;
+  bank.articulations[0].spuStart = 0x1000;
+  bank.articulations[0].spuLoop = 0x1000;
+  bank.articulations[0].adsr.releaseShift = 0;
+
+  // Articulation 1: looped (END | REPEAT -> sample.looped == true)
+  bank.samples[33] = 0x00;
+  bank.samples[49] = 0x03;
+  akseq::play::AkaoArticulation loopedArt = bank.articulations[0];
+  loopedArt.spuStart = 0x1020;
+  loopedArt.spuLoop = 0x1030;
+  bank.articulations.push_back(loopedArt);
+  bank.programMap = {0, 1};
+
+  const ExportResult result = runExport(sequence, bank, nullptr);
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 4, "one-shot vs looped pattern has row 4");
+  if (rows.size() > 4) {
+    checkEq(rows[4][0].note, -1, "one-shot sample skips synthesized note off/cut at row 4");
+    checkEq(rows[4][0].effect, -1, "one-shot sample leaves effect column free at row 4");
+    checkEq(rows[4][1].note, static_cast<int>(kNoteCut), "looped sample still cuts at row 4");
+  }
+}
+
 int main() {
   checkTuningLaws();
   testStereoPlanarSampleRoundTrip();
@@ -3006,6 +3057,7 @@ int main() {
   testAudibleReleaseKeepsNoteOffWhileFastReleaseCuts();
   testPostNoteOffPitchResetIsOmitted();
   testDrumSampleDefaultPanWritten();
+  testOneShotSampleSkipsNoteCuts();
 
 #if AKSEQ_IT_PARSER_READY
   testParserRoundTrip();
