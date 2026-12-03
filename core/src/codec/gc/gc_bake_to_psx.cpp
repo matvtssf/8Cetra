@@ -362,6 +362,7 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
         articulation.drumUnityKey = articulation.unityKey;
         articulation.storedRateHz = static_cast<std::uint32_t>(std::lround(encodedRate));
         articulation.percussionIndex = static_cast<std::int16_t>(drumKey.key);
+        articulation.ungatedOneShot = !loopedSample;
         // The Pmap pan is normalised to -1..1 with 64 at centre in the hub (gc_audio_archive.h); the row
         // carries the driver-shadow spelling the Player reads (0..127, as the N64 bank writes it).
         articulation.percussionPan = static_cast<std::int16_t>(
@@ -802,6 +803,7 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
           art.percussionIndex = percIndex;
           art.drumUnityKey = baseUnity;
           art.percussionPan = percPan;
+          art.ungatedOneShot = !looped;
         }
 
         std::array<std::uint8_t, 16> stub{};
@@ -854,6 +856,7 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
         // every non-44.1 kHz drum at 44100 Hz.
         art.drumUnityKey = baseUnity;
         art.percussionPan = percPan;
+        art.ungatedOneShot = !looped;
       }
 
       out.bank.samples.insert(out.bank.samples.end(), stream.blocks.begin(), stream.blocks.end());

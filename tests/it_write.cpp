@@ -2971,18 +2971,21 @@ void testDrumSampleDefaultPanWritten() {
 void testOneShotSampleSkipsNoteCuts() {
   Sequence sequence;
   sequence.ppqn = 24;
-  sequence.trackBits = 0x3;
+  sequence.trackBits = 0x1F;
   sequence.id = 205;
-  sequence.noteCount = 2;
+  sequence.noteCount = 5;
 
-  Track oneShotTrack;
-  oneShotTrack.endTick = 48;
-  oneShotTrack.reachedEnd = true;
-  oneShotTrack.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 0));
-  oneShotTrack.events.push_back(makeNote(0, 72, 24, 1));
-  oneShotTrack.events.push_back(makeEnd(48, 2));
-  sequence.tracks.push_back(std::move(oneShotTrack));
+  // Track 0: gated one-shot (56 frames @ 44100 Hz = ~1.27 ms) whose note (24 ticks = 500 ms) outlasts the
+  // sample -> skips trailing cut.
+  Track longOneShotTrack;
+  longOneShotTrack.endTick = 48;
+  longOneShotTrack.reachedEnd = true;
+  longOneShotTrack.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 0));
+  longOneShotTrack.events.push_back(makeNote(0, 72, 24, 1));
+  longOneShotTrack.events.push_back(makeEnd(48, 2));
+  sequence.tracks.push_back(std::move(longOneShotTrack));
 
+  // Track 1: looped sample (0x03) -> still cuts at row 4.
   Track loopedTrack;
   loopedTrack.endTick = 48;
   loopedTrack.reachedEnd = true;
@@ -2991,31 +2994,115 @@ void testOneShotSampleSkipsNoteCuts() {
   loopedTrack.events.push_back(makeEnd(48, 5));
   sequence.tracks.push_back(std::move(loopedTrack));
 
+  // Track 2: gated long one-shot (~1016 ms) cut short by a 24-tick (500 ms) note -> MUST cut at row 4!
+  Track shortGatedOneShot;
+  shortGatedOneShot.endTick = 48;
+  shortGatedOneShot.reachedEnd = true;
+  shortGatedOneShot.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 2, 6));
+  shortGatedOneShot.events.push_back(makeNote(0, 72, 24, 7));
+  shortGatedOneShot.events.push_back(makeEnd(48, 8));
+  sequence.tracks.push_back(std::move(shortGatedOneShot));
+
+  // Track 3: ungated one-shot (GC Perc, ~1016 ms) with 24-tick (500 ms) note -> skips cut!
+  Track ungatedOneShotTrack;
+  ungatedOneShotTrack.endTick = 48;
+  ungatedOneShotTrack.reachedEnd = true;
+  ungatedOneShotTrack.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 3, 9));
+  ungatedOneShotTrack.events.push_back(makeNote(0, 72, 24, 10));
+  ungatedOneShotTrack.events.push_back(makeEnd(48, 11));
+  sequence.tracks.push_back(std::move(ungatedOneShotTrack));
+
+  // Track 4: sub-row SC3 on a short-gated one-shot colliding with a Pan (X) cell -> demotes pan to volume
+  // column (128..192) and writes SC3 in the effect column.
+  Track panCutCollisionTrack;
+  panCutCollisionTrack.endTick = 48;
+  panCutCollisionTrack.reachedEnd = true;
+  panCutCollisionTrack.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 2, 12));
+  panCutCollisionTrack.events.push_back(makeControl(0, 0xAA, Category::Control, "Pan", 64, 13));
+  panCutCollisionTrack.events.push_back(makeNote(0, 72, 27, 14));  // ends row 4 delay 3 (SC3)
+  panCutCollisionTrack.events.push_back(makeControl(24, 0xAA, Category::Control, "Pan", 35, 15));
+  panCutCollisionTrack.events.push_back(makeEnd(48, 16));
+  sequence.tracks.push_back(std::move(panCutCollisionTrack));
+
   akseq::play::AkaoBank bank = makeHoldAtFullBank();
-  bank.samples.resize(64, 0);
-  // Articulation 0: one-shot (END without REPEAT -> sample.looped == false)
+  // Layout:
+  //   0x00..0x20: 2-block short one-shot (END, no REPEAT) -> 56 frames @ 44100 Hz
+  //   0x20..0x40: 2-block looped sample (END | REPEAT)
+  //   0x40..0x1040: 256-block (~1016 ms @ 44100 Hz? 44100*1.016 = 44800 = 1600 blocks; let's use c5=8000 ->
+  //                 unityKey=101 -> 8246 Hz, 300 blocks = 8400 frames = ~1.019 s!)
+  constexpr std::size_t longOffset = 64;
+  constexpr std::size_t longBlocks = 300;
+  bank.samples.resize(longOffset + longBlocks * 16, 0);
   bank.samples[1] = 0x00;
   bank.samples[17] = 0x01;
   bank.articulations[0].spuStart = 0x1000;
   bank.articulations[0].spuLoop = 0x1000;
   bank.articulations[0].adsr.releaseShift = 0;
 
-  // Articulation 1: looped (END | REPEAT -> sample.looped == true)
   bank.samples[33] = 0x00;
   bank.samples[49] = 0x03;
   akseq::play::AkaoArticulation loopedArt = bank.articulations[0];
   loopedArt.spuStart = 0x1020;
   loopedArt.spuLoop = 0x1030;
   bank.articulations.push_back(loopedArt);
-  bank.programMap = {0, 1};
+
+  bank.samples[longOffset + longBlocks * 16 - 15] = 0x01;  // final END without REPEAT
+  akseq::play::AkaoArticulation longGatedArt = bank.articulations[0];
+  longGatedArt.spuStart = 0x1000u + static_cast<std::uint32_t>(longOffset);
+  longGatedArt.spuLoop = longGatedArt.spuStart;
+  longGatedArt.unityKey = 101;  // ~8246 Hz -> 8400 frames = ~1.019 s
+  bank.articulations.push_back(longGatedArt);
+
+  akseq::play::AkaoArticulation longUngatedArt = longGatedArt;
+  longUngatedArt.ungatedOneShot = true;
+  bank.articulations.push_back(longUngatedArt);
+
+  bank.programMap = {0, 1, 2, 3};
 
   const ExportResult result = runExport(sequence, bank, nullptr);
   const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
   check(rows.size() > 4, "one-shot vs looped pattern has row 4");
   if (rows.size() > 4) {
-    checkEq(rows[4][0].note, -1, "one-shot sample skips synthesized note off/cut at row 4");
-    checkEq(rows[4][0].effect, -1, "one-shot sample leaves effect column free at row 4");
+    checkEq(rows[4][0].note, -1, "one-shot finishing before note end skips trailing cut");
     checkEq(rows[4][1].note, static_cast<int>(kNoteCut), "looped sample still cuts at row 4");
+    checkEq(rows[4][2].note, static_cast<int>(kNoteCut), "short-gated long one-shot DOES cut at row 4");
+    checkEq(rows[4][3].note, -1, "ungated GC one-shot skips cut even when note < sample length");
+    checkEq(rows[4][4].effect, 19, "pan-colliding row gets SC3 effect");
+    checkEq(rows[4][4].param, 0xC3, "pan-colliding row param is SC3");
+    check(rows[4][4].volume >= 128 && rows[4][4].volume <= 192,
+          "pan displaced by SC3 moves into volume-column pan");
+  }
+}
+
+void testTransposeAndTuningPitchBendsWriteItSlides() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 206;
+  sequence.noteCount = 1;
+  Track track;
+  track.endTick = 72;
+  track.reachedEnd = true;
+  track.events.push_back(makeNote(0, 72, 24, 0));  // rows 0..3
+  track.events.push_back(makeControl(6, 0xD8, Category::Control, "Tuning",
+                                     static_cast<int>(static_cast<std::uint8_t>(static_cast<std::int8_t>(-6))), 1));
+  track.events.push_back(makeControl(12, 0xC0, Category::Control, "Transpose",
+                                     static_cast<int>(static_cast<std::uint8_t>(static_cast<std::int8_t>(-1))), 2));
+  track.events.push_back(makeControl(12, 0xD8, Category::Control, "Tuning", 0, 3));
+  track.events.push_back(makeControl(18, 0xC0, Category::Control, "Transpose", 0, 4));
+  // Post-note reset at tick 30 (row 5): must not emit orphan bend after note end.
+  track.events.push_back(makeControl(30, 0xD8, Category::Control, "Tuning", 4, 5));
+  track.events.push_back(makeEnd(72, 6));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 5, "transpose/tuning bend pattern has row 5");
+  if (rows.size() > 5) {
+    checkEq(rows[1][0].effect, 5, "row 1 writes E downward slide from 0xD8");
+    checkEq(rows[2][0].effect, 5, "row 2 writes E downward slide from 0xC0");
+    checkEq(rows[3][0].effect, 6, "row 3 writes F upward slide back to 0");
+    checkEq(rows[5][0].effect, -1, "post-note tuning write on row 5 emits no orphan slide");
   }
 }
 
@@ -3058,6 +3145,7 @@ int main() {
   testPostNoteOffPitchResetIsOmitted();
   testDrumSampleDefaultPanWritten();
   testOneShotSampleSkipsNoteCuts();
+  testTransposeAndTuningPitchBendsWriteItSlides();
 
 #if AKSEQ_IT_PARSER_READY
   testParserRoundTrip();

@@ -122,6 +122,10 @@ struct AkaoArticulation {
   // row through `programMap[kPercussionProgramBase + index]`; the field is carried so the interface can name
   // a row "Drum 3" without re-deriving it from the bank's vectors.
   std::int16_t percussionIndex = -1;
+  // True only for source instruments with no note-off envelope gate on one-shots (e.g. GameCube JAudio
+  // `Perc`/`Pmap` drumkits): non-looped hits ring until the waveform finishes rather than gating on a short
+  // written duration.
+  bool ungatedOneShot = false;
   // ---- AN OCTAVE-UP COPY OF ANOTHER ARTICULATION (the pitch-range extension, docs/127) ----
   //
   // The PSX/S-DSP pitch register tops out at 4x unity (+24 semitones). A note above that cannot be played

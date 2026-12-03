@@ -608,6 +608,15 @@ struct TrackState {
   // THE PLAYER'S SLUR LAW (player.cpp: `slurred = slurOfTrack && prevNoteEndOfTrack >= tick`, with
   // prevNoteEndOfTrack = noteTick + max(duration, 1)): a note is a glide target whenever the slur is
   // on AND the previous note on the track is still sounding — no "the run's first note attacks" rule.
+  // THE TRACK'S CONTINUOUS PITCH BEND LANE (0xC0 Transpose + 0xD8 Tuning from N64/source-byte imports):
+  // whole + fractional semitones at each tick, converted into note-onset transpose and IT Exx/Fxx slides.
+  struct PitchPoint {
+    std::int32_t tick = 0;
+    double semitones = 0.0;
+  };
+  double transposeSemitones = 0.0;
+  double tuningSemitones = 0.0;
+  std::vector<PitchPoint> pitchPoints;
   // THE NOTE'S SOUNDING END TICK on the track, for guarding `0xA4 PitchSlide` resets between notes.
   std::int32_t activeNoteEndTick = -1;
   std::int32_t prevNoteEnd = -1;
@@ -629,6 +638,8 @@ struct PendingNote {
   bool slurred = false;      // part of a 0xCC..0xCD run: a glide target, so no note-off at its end
   bool retriggerMember = false;  // a Qxy run member: its cell is removed, its off belongs to the run
   bool heldIntoGlide = false;    // the NEXT note glides from this one: no end-cut, it must keep sounding
+  double onsetPitchSemitones = 0.0;   // `0xC0 + 0xD8` semitone offset active at this note's onset
+  double initialPitchResidual = 0.0;  // sub-semitone part (-0.5..+0.5) not absorbed by onset key shift
 };
 
 // A RETRIGGER RUN (the user's 2026-11-07 report: drum rolls — the same note repeating quickly): at least
@@ -1229,6 +1240,8 @@ class SongBuilder {
     }
     articulationToSample_.assign(available, 0);
     samples_.reserve(count);
+    sampleUngatedOneShot_.clear();
+    sampleUngatedOneShot_.reserve(count);
     for (std::size_t i = 0; i < available && samples_.size() < ceiling; ++i) {
       if (i < usedArticulations_.size() && !usedArticulations_[i]) continue;
       Sample sample;
@@ -1270,6 +1283,7 @@ class SongBuilder {
             0, 64);
       }
       articulationToSample_[i] = static_cast<int>(samples_.size()) + 1;
+      sampleUngatedOneShot_.push_back(articulation != nullptr && articulation->ungatedOneShot);
       samples_.push_back(std::move(sample));
     }
     if (nativePcmRows != 0) {
@@ -2484,6 +2498,31 @@ class SongBuilder {
           case 0xB3:  // AdsrDefault: reload the current program's envelope — the bank row's, i.e. forget overrides
             track.adsrKnown = false;
             break;
+          case 0xC0: {  // Transpose (signed whole semitones + optional 1/16 semitone low nibble)
+            if (sequence_.itNoteCutMarkers) break;
+            track.transposeSemitones =
+                static_cast<double>(static_cast<std::int8_t>(event.raw[0])) +
+                (event.operandBytes >= 2 ? static_cast<double>(event.raw[1] & 0x0F) / 16.0 : 0.0);
+            const double total = track.transposeSemitones + track.tuningSemitones;
+            if (!track.pitchPoints.empty() && track.pitchPoints.back().tick == event.tick) {
+              track.pitchPoints.back().semitones = total;
+            } else {
+              track.pitchPoints.push_back({event.tick, total});
+            }
+            break;
+          }
+          case 0xD8: {  // Tuning (signed 1/128-octave = 12/128 semitone units)
+            if (sequence_.itNoteCutMarkers) break;
+            track.tuningSemitones =
+                static_cast<double>(static_cast<std::int8_t>(event.raw[0])) * (12.0 / 128.0);
+            const double total = track.transposeSemitones + track.tuningSemitones;
+            if (!track.pitchPoints.empty() && track.pitchPoints.back().tick == event.tick) {
+              track.pitchPoints.back().semitones = total;
+            } else {
+              track.pitchPoints.push_back({event.tick, total});
+            }
+            break;
+          }
           case 0xE8:  // Tempo: applied globally
           case 0xC8:
           case 0xC9:
@@ -2648,10 +2687,10 @@ class SongBuilder {
         if (midSlur) continue;
         // THE SOURCE'S OWN CUT, and only that (`itNoteCutMarkers`): the IT import's `^^^` encoding.
         const bool cut = sequence_.itNoteCutMarkers && hasInstantReleaseNear(note.track, effectiveEndTick);
-        // Non-looped (one-shot) samples end naturally when the sample finishes (or when the next note on the
-        // channel triggers, NNA = cut), so do not emit `===`, `^^^`, `SCx`, or "short" copies unless an IT
-        // source explicitly stated a `^^^` cut.
-        if (!cut && notePlaysOneShotSample(note)) continue;
+        // Non-looped (one-shot) samples end naturally when the note lasts at least as long as the sample
+        // (or when flagged `ungatedOneShot`, like GC JAudio Perc kits). If a gated one-shot is cut short
+        // before its sample finishes (e.g. a 121 ms gate on a 307 ms scream), keep the note off / cut.
+        if (!cut && oneShotFinishesNaturally(note, effectiveEndTick)) continue;
         // AN INSTRUMENT WHOSE SOURCE FADES TO SILENCE WHILE THE KEY IS HELD has no sustain point for a
         // `===` to release from (`applyAdsrEnvelope`'s second shape). The faithful spelling is the writer's
         // own per-length copy: its envelope follows the source's held curve and reaches silence at the
@@ -2738,6 +2777,14 @@ class SongBuilder {
           const int nextDelay = nextDelayed ? (nextCell.param & 0x0F) : 0;
           if (nextDelay <= endDelay) continue;
         }
+        if (!nextNoteHere && validSubDelay && !ownOnsetDelay &&
+            endCell.effect == static_cast<std::int16_t>(kEffectPan) && endCell.volume == kNone) {
+          // Move row pan to the free volume column so SCx can occupy the effect column without losing pan.
+          const int volPan = clampInt((static_cast<int>(endCell.param) * 64 + 127) / 255, 0, 64);
+          endCell.volume = static_cast<std::int16_t>(128 + volPan);
+          endCell.effect = kNone;
+          endCell.param = 0;
+        }
         const bool columnFree = endCell.effect == kNone;
         if (!nextNoteHere && columnFree && validSubDelay) {
           endCell.effect = static_cast<std::int16_t>(kEffectSpecial);
@@ -2777,6 +2824,124 @@ class SongBuilder {
             ++tally_.cuts;
           }
         }
+      }
+    }
+
+    // Pitch bends carried in `0xC0` (Transpose) + `0xD8` (Tuning) lanes (e.g. N64 compact MIDI pitch wheel):
+    // emit IT Exx / Fxx / EFx / FFx / EEx / FEx (or volume-column e/f fallback, demoting row pan to volume
+    // column when free) across each bent note's active rows without spilling past note end.
+    if (!sequence_.itNoteCutMarkers) {
+      const auto pitchOffsetAt = [](const std::vector<TrackState::PitchPoint>& points,
+                                    std::int32_t tick) -> double {
+        const auto it = std::upper_bound(
+            points.begin(), points.end(), tick,
+            [](std::int32_t value, const TrackState::PitchPoint& pt) { return value < pt.tick; });
+        if (it == points.begin()) return 0.0;
+        return std::prev(it)->semitones;
+      };
+      for (std::size_t i = 0; i < pendingNotes.size(); ++i) {
+        const PendingNote& note = pendingNotes[i];
+        if (note.retriggerMember) continue;
+        if (note.track >= states.size()) continue;
+        const std::vector<TrackState::PitchPoint>& points = states[note.track].pitchPoints;
+        if (points.empty()) continue;
+        const PendingNote* nextNote =
+            (i + 1 < pendingNotes.size() && pendingNotes[i + 1].track == note.track)
+                ? &pendingNotes[i + 1]
+                : nullptr;
+        const std::int32_t effectiveEndTick =
+            nextNote != nullptr ? std::min(note.endTick, nextNote->tick) : note.endTick;
+        if (effectiveEndTick <= note.tick) continue;
+
+        bool hasBendInsideNote = std::fabs(note.initialPitchResidual) >= (1.0 / 64.0);
+        if (!hasBendInsideNote) {
+          for (const TrackState::PitchPoint& pt : points) {
+            if (pt.tick > note.tick && pt.tick < effectiveEndTick) {
+              hasBendInsideNote = true;
+              break;
+            }
+          }
+        }
+        if (!hasBendInsideNote) continue;
+
+        const int slideTicks = std::max(timing_.speed - 1, 1);
+        const int lastActiveRow = std::min(timing_.totalRows - 1, timing_.rowFloorFor(effectiveEndTick - 1));
+        double currentSemitones = note.onsetPitchSemitones - note.initialPitchResidual;
+        int placed = 0;
+
+        for (int row = note.row; row <= lastActiveRow; ++row) {
+          const std::int32_t rowEndTick = std::min<std::int32_t>(
+              static_cast<std::int32_t>(row + 1) * timing_.rowTicks, effectiveEndTick);
+          if (rowEndTick <= note.tick) continue;
+          const double targetSemitones = pitchOffsetAt(points, rowEndTick - 1);
+          const double deltaUnits = (targetSemitones - currentSemitones) * 64.0;
+          const double absUnits = std::fabs(deltaUnits);
+          if (absUnits < 1.0) continue;
+
+          const bool up = deltaUnits > 0.0;
+          const std::uint8_t letter = up ? effectByte('F') : effectByte('E');
+
+          // Pick the best representation among extra-fine (0xE1..0xEF = n), fine (0xF1..0xFF = 4n),
+          // and normal (0x01..0xDF = 4*slideTicks*p, when speed > 1).
+          double bestUnits = 0.0;
+          std::uint8_t bestParam = 0;
+          double bestErr = absUnits + 1.0;
+
+          const int extraN = clampInt(static_cast<int>(std::lround(absUnits)), 1, 15);
+          const double extraErr = std::fabs(static_cast<double>(extraN) - absUnits);
+          if (extraErr < bestErr) {
+            bestErr = extraErr;
+            bestUnits = static_cast<double>(extraN);
+            bestParam = static_cast<std::uint8_t>(0xE0 | extraN);
+          }
+
+          const int fineN = clampInt(static_cast<int>(std::lround(absUnits / 4.0)), 1, 15);
+          const double fineUnits = 4.0 * static_cast<double>(fineN);
+          const double fineErr = std::fabs(fineUnits - absUnits);
+          if (fineErr < bestErr) {
+            bestErr = fineErr;
+            bestUnits = fineUnits;
+            bestParam = static_cast<std::uint8_t>(0xF0 | fineN);
+          }
+
+          if (timing_.speed > 1) {
+            const int normP = clampInt(
+                static_cast<int>(std::lround(absUnits / (4.0 * static_cast<double>(slideTicks)))),
+                1, 0xDF);
+            const double normUnits = 4.0 * static_cast<double>(slideTicks * normP);
+            const double normErr = std::fabs(normUnits - absUnits);
+            if (normErr < bestErr) {
+              bestErr = normErr;
+              bestUnits = normUnits;
+              bestParam = static_cast<std::uint8_t>(normP);
+            }
+          }
+          if (bestParam == 0 || bestUnits <= 0.0) continue;
+
+          Cell& bendCell = grid_[cellIndex(note.track, row)];
+          if (bendCell.effect == static_cast<std::int16_t>(kEffectPan) && bendCell.volume == kNone) {
+            const int volPan = clampInt((static_cast<int>(bendCell.param) * 64 + 127) / 255, 0, 64);
+            bendCell.volume = static_cast<std::int16_t>(128 + volPan);
+            bendCell.effect = kNone;
+            bendCell.param = 0;
+          }
+          if (bendCell.effect == kNone) {
+            bendCell.effect = static_cast<std::int16_t>(letter);
+            bendCell.param = bestParam;
+            currentSemitones += (up ? bestUnits : -bestUnits) / 64.0;
+            ++placed;
+          } else if (bendCell.volume == kNone && timing_.speed > 1 &&
+                     absUnits >= 8.0 * static_cast<double>(slideTicks)) {
+            const int v = clampInt(
+                static_cast<int>(std::lround(absUnits / (16.0 * static_cast<double>(slideTicks)))),
+                1, 9);
+            bendCell.volume = static_cast<std::int16_t>((up ? 115 : 105) + v);
+            const double appliedUnits = 16.0 * static_cast<double>(slideTicks * v);
+            currentSemitones += (up ? appliedUnits : -appliedUnits) / 64.0;
+            ++placed;
+          }
+        }
+        if (placed > 0) ++tally_.pitchBendRuns;
       }
     }
 
@@ -2951,20 +3116,33 @@ class SongBuilder {
 
   // ---- helpers used by the placement pass -------------------------------------------------------
 
-  [[nodiscard]] bool notePlaysOneShotSample(const PendingNote& note) const noexcept {
+  [[nodiscard]] bool oneShotFinishesNaturally(const PendingNote& note,
+                                              std::int32_t effectiveEndTick) const noexcept {
     if (note.instrument < 1 || static_cast<std::size_t>(note.instrument) > instruments_.size()) {
       return false;
     }
     const Cell& cell = grid_[cellIndex(note.track, note.row)];
     const int key = (cell.note >= kNoteMin && cell.note <= kNoteMax) ? static_cast<int>(cell.note) : note.key;
     if (key < 0 || key >= kKeyboardKeys) return false;
-    const int sampleNumber =
-        instruments_[static_cast<std::size_t>(note.instrument - 1)]
-            .keyboardSample[static_cast<std::size_t>(key)];
+    const auto& inst = instruments_[static_cast<std::size_t>(note.instrument - 1)];
+    const int sampleNumber = inst.keyboardSample[static_cast<std::size_t>(key)];
     if (sampleNumber < 1 || static_cast<std::size_t>(sampleNumber) > samples_.size()) {
       return false;
     }
-    return !samples_[static_cast<std::size_t>(sampleNumber - 1)].looped;
+    const std::size_t sampleIdx = static_cast<std::size_t>(sampleNumber - 1);
+    const Sample& sample = samples_[sampleIdx];
+    if (sample.looped) return false;
+    if (sampleIdx < sampleUngatedOneShot_.size() && sampleUngatedOneShot_[sampleIdx]) {
+      return true;
+    }
+    const int mappedNote = inst.keyboardNote[static_cast<std::size_t>(key)];
+    const double rateHz = static_cast<double>(std::max<std::uint32_t>(sample.c5Speed, 1u)) *
+                          std::pow(2.0, static_cast<double>(mappedNote - 60) / 12.0);
+    const double sampleSeconds = static_cast<double>(sample.lengthFrames) / std::max(rateHz, 1.0);
+    const double noteItTicks = static_cast<double>(effectiveEndTick - note.tick) /
+                               static_cast<double>(std::max(timing_.tickScale, 1));
+    const double noteSeconds = noteItTicks * (2.5 / static_cast<double>(itTempoAt(note.tick)));
+    return noteSeconds + 0.005 >= sampleSeconds;
   }
 
   [[nodiscard]] std::size_t cellIndex(std::size_t track, int row) const noexcept {
@@ -3243,9 +3421,24 @@ class SongBuilder {
       ++tally_.noteDelayConflicts;
     }
     if (row < 0 || row >= timing_.totalRows) return;
+    int noteKey = event.key;
+    double onsetPitchOffset = 0.0;
+    double initialPitchResidual = 0.0;
+    if (!sequence_.itNoteCutMarkers) {
+      onsetPitchOffset = state.transposeSemitones + state.tuningSemitones;
+      const bool melodicNote =
+          state.drumKit < 0 &&
+          !(track < sequence_.tracks.size() &&
+            sequence_.tracks[track].voiceKind == codec::akao::VoiceKind::Percussion);
+      if (melodicNote && std::fabs(onsetPitchOffset) > 1e-6) {
+        const int wholeShift = static_cast<int>(std::lround(onsetPitchOffset));
+        noteKey += wholeShift;
+        initialPitchResidual = onsetPitchOffset - static_cast<double>(wholeShift);
+      }
+    }
     // The IT-note mapping is it_bank.h's law (IT note + kItNoteModelKeyOffset == model key); the clamp is
     // the pattern cell's 0..119 space, and a model key outside it is counted rather than silently dropped.
-    const int rawNote = itNoteForModelKey(event.key);
+    const int rawNote = itNoteForModelKey(noteKey);
     const int clampedKey = clampInt(rawNote, kNoteMin, kNoteMax);
     if (clampedKey != rawNote) ++tally_.keysClamped;
 
@@ -3479,6 +3672,8 @@ class SongBuilder {
                           : instrumentForStreamNote(state.program, clampedKey);
     note.tick = event.tick;
     note.slurred = state.slur;
+    note.onsetPitchSemitones = onsetPitchOffset;
+    note.initialPitchResidual = initialPitchResidual;
     const std::int32_t audible = codec::akao::audibleTicksOfNote(events, eventIndex);
     note.endTick = event.tick + std::max<std::int32_t>(audible, 1);
     state.activeNoteEndTick = note.endTick;
@@ -4101,6 +4296,7 @@ class SongBuilder {
 
   Module module_;
   std::vector<Sample> samples_;
+  std::vector<bool> sampleUngatedOneShot_;
   std::vector<Instrument> instruments_;
   std::vector<bool> usedArticulations_;  // the song's notes name these (user item 3); others are not written
   std::vector<double> instrumentReleaseSeconds_;  // per written instrument, from its simulated ADSR
