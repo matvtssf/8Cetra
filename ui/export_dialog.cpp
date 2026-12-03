@@ -106,7 +106,7 @@ bool ExportLimitDialog::warnsFor(int channelBudget, int trackCount, long long es
   // request is about "more than 8 channels", and the FF7 host-image writer already REFUSES a kept-track model
   // above 24 through the encoder's own check — warning that it would "take the first 24" and then failing
   // would be two different answers to one question.
-  if (channelBudget > 0 && channelBudget < 24 && trackCount > channelBudget) return true;
+  if (channelBudget > 0 && channelBudget != 24 && trackCount > channelBudget) return true;
   // AND THE MEMORY HALF, with the same predicate the ARAM readout colours itself by — so the modal opens
   // exactly when a surface would already be showing red rather than inventing a second threshold.
   return aramBudgetState(estimatedAramBytes, aramLimitBytes) == AramBudgetState::OverLimit;
@@ -153,15 +153,17 @@ ExportLimitDialog::ExportLimitDialog(const Theme& theme, int channelBudget, int 
   cardLayout->setContentsMargins(16, 14, 16, 14);
   cardLayout->setSpacing(10);
 
-  // THE CHANNEL SENTENCE IS THE RED ONE: it is a hard architectural limit, not a number that could fit with a
-  // different arrangement. The Theme's `danger` is the same red the VU strip paints channels 9-24 with.
-  auto* channelNote = new QLabel(
-      text(kChannelsKey, {{"budget", std::to_string(channelBudget)},
-                          {"tracks", std::to_string(trackCount)}}),
-      card);
-  channelNote->setWordWrap(true);
-  channelNote->setStyleSheet(QStringLiteral("color: %1; font-weight: 600;").arg(theme_.danger.name()));
-  cardLayout->addWidget(channelNote);
+  // THE CHANNEL SENTENCE IS THE RED ONE: shown only when tracks actually exceed the target's channel budget.
+  if (channelBudget_ > 0 && trackCount_ > channelBudget_) {
+    auto* channelNote = new QLabel(
+        text(kChannelsKey, {{"budget", std::to_string(channelBudget)},
+                            {"tracks", std::to_string(trackCount)}}),
+        card);
+    channelNote->setObjectName(QStringLiteral("exportLimitChannels"));
+    channelNote->setWordWrap(true);
+    channelNote->setStyleSheet(QStringLiteral("color: %1; font-weight: 600;").arg(theme_.danger.name()));
+    cardLayout->addWidget(channelNote);
+  }
 
   // THE MEMORY SENTENCE, when the song is OVER the target's budget. Classified with the SAME
   // `aramBudgetState` the ARAM readout uses, so the modal and the meter cannot disagree about whether this

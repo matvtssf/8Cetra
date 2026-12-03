@@ -10671,7 +10671,13 @@ void MainWindow::onExportDialog() {
                                          : dialog.outputDriverId().toStdString();
     const akseq::config::MusicSystemDriver* target = akseq::config::driverById(chosenDriver);
     const int channelBudget = target != nullptr ? target->budget.channels : 0;
-    const long long aramLimit = target != nullptr ? static_cast<long long>(target->budget.aramBytes) : 0;
+    // Impulse Tracker is a PC software tracker with no hardware sample-RAM ceiling (its driver.h budget
+    // reflects only the PS1 fallback playback bar), so do not block IT exports with a 512 KiB ARAM check.
+    const bool hasHardwareAramCeiling =
+        target != nullptr &&
+        target->akaoVersion != akseq::config::AkaoVersion::ImpulseTracker;
+    const long long aramLimit =
+        hasHardwareAramCeiling ? static_cast<long long>(target->budget.aramBytes) : 0;
     const AramFigures figures = aramFigures();
     const int trackCount = static_cast<int>(seq_.tracks.size());
     if (ExportLimitDialog::warnsFor(channelBudget, trackCount, figures.used, aramLimit)) {
@@ -10685,7 +10691,8 @@ void MainWindow::onExportDialog() {
         return;
       }
       lastExportLimitSummary_ = limitDialog.summary();
-      if (limitDialog.decision() == ExportLimitDecision::Consolidate && channelBudget > 0) {
+      if (limitDialog.decision() == ExportLimitDecision::Consolidate && channelBudget > 0 &&
+          trackCount > channelBudget) {
         consolidationReport_ = akseq::codec::akao::ConsolidateReport{};
         consolidatedExportSeq_ =
             akseq::codec::akao::consolidateTracks(seq_, channelBudget, &consolidationReport_);
@@ -10700,7 +10707,7 @@ void MainWindow::onExportDialog() {
                     {"kept", std::to_string(consolidationReport_.notesKept)},
                     {"dropped", std::to_string(consolidationReport_.notesDropped)}}),
             9000);
-      } else {
+      } else if (channelBudget > 0 && trackCount > channelBudget) {
         // "Just take the first tracks": the writer truncates to the target's channel count and counts what it
         // leaves out (`SpcExportOptions::maxTracks`), so the model here stays the unedited one.
         statusBar()->showMessage(
@@ -16447,6 +16454,21 @@ std::vector<std::string> MainWindow::uiSelfTest() {
         knobsTransparent ? 1 : 0, tuneCapOk ? 1 : 0,
         (menusExist && clearBtnExists && clearSetsFlag && knobsTransparent && tuneCapOk) ? "PASS"
                                                                                          : "FAIL");
+  }
+  {
+    const bool it24Ok = !ExportLimitDialog::warnsFor(64, 24, 1532LL * 1024LL, 0);
+    const bool it65Warns = ExportLimitDialog::warnsFor(64, 65, 1532LL * 1024LL, 0);
+    ExportLimitDialog memOnlyDlg(theme_, 24, 8, 600LL * 1024LL, 512LL * 1024LL, this);
+    const bool memOnlyHidesChannels =
+        memOnlyDlg.findChild<QLabel*>(QStringLiteral("exportLimitChannels")) == nullptr;
+    ExportLimitDialog chanDlg(theme_, 8, 12, 32LL * 1024LL, 64LL * 1024LL, this);
+    const bool chanShowsChannelsAndBox =
+        chanDlg.findChild<QLabel*>(QStringLiteral("exportLimitChannels")) != nullptr &&
+        chanDlg.findChild<QCheckBox*>(QStringLiteral("exportLimitConsolidate")) != nullptr;
+    say("export limit preflight: it24=%d it65=%d memOnly=%d chanOver=%d (%s)",
+        it24Ok ? 1 : 0, it65Warns ? 1 : 0, memOnlyHidesChannels ? 1 : 0,
+        chanShowsChannelsAndBox ? 1 : 0,
+        (it24Ok && it65Warns && memOnlyHidesChannels && chanShowsChannelsAndBox) ? "PASS" : "FAIL");
   }
 
   // THE EDITING CHECKS RUN LAST: each one changes the model (a group drag, then a tab delete/re-add), so they must
@@ -22542,8 +22564,11 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     if (target.budget.channels > 0) {
       trackCount = std::max(trackCount, target.budget.channels + 8);
     }
-    return new ExportLimitDialog(theme_, target.budget.channels, trackCount, figures.used,
-                                 static_cast<long long>(target.budget.aramBytes), this);
+    const bool hasHardwareAramCeiling =
+        target.akaoVersion != akseq::config::AkaoVersion::ImpulseTracker;
+    const long long aramLimit =
+        hasHardwareAramCeiling ? static_cast<long long>(target.budget.aramBytes) : 0;
+    return new ExportLimitDialog(theme_, target.budget.channels, trackCount, figures.used, aramLimit, this);
   }
   if (which == QLatin1String("songlist")) {
     // THE N64 SET'S CATALOGUE FIRST: opening a miniUSF folder or a ROM raises this same modal (user report
