@@ -454,7 +454,9 @@ bool exportSf2(const std::string& path,
       // an arbitrary row -- the user's "everything's playing the same sounds". Resolve the way the
       // Player does (`articulationForProgram`, in range by construction) and take the model row's own id
       // only when the bank actually holds it.
-      std::size_t sampleIndex = bank.articulationForProgram(instrument.program);
+      std::size_t sampleIndex = sequence != nullptr
+                                    ? bank.articulationForProgram(instrument.program, sequence->id)
+                                    : bank.articulationForProgram(instrument.program);
       if (!instrument.samples.empty() && instrument.samples.front() >= 0 &&
           static_cast<std::size_t>(instrument.samples.front()) < samples.size()) {
         sampleIndex = static_cast<std::size_t>(instrument.samples.front());
@@ -521,7 +523,9 @@ bool exportSf2(const std::string& path,
       // is taken only when the bank holds it. The old `% samples.size()` turned a model describing more
       // instruments than the bank holds into presets that alias the same handful of rows, cycling —
       // "everything's playing the same sounds".
-      std::size_t instIndex = bank.articulationForProgram(static_cast<std::int32_t>(p));
+      std::size_t instIndex = sequence != nullptr
+                                  ? bank.articulationForProgram(static_cast<std::int32_t>(p), sequence->id)
+                                  : bank.articulationForProgram(static_cast<std::int32_t>(p));
       if (inst && !inst->samples.empty() && inst->samples.front() >= 0 &&
           static_cast<std::size_t>(inst->samples.front()) < samples.size()) {
         instIndex = static_cast<std::size_t>(inst->samples.front());

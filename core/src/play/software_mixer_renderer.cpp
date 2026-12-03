@@ -224,6 +224,84 @@ bool SoftwareMixerRenderer::configureFromPlan(const HubSchedule& schedule, std::
     engineConfig.samples = std::move(nativeSources);
     engineConfig.sampleIds = std::move(nativeSampleIds);
   } else {
+    std::vector<std::string> bankSampleIds;
+    std::string idPrefix;
+    for (const hub::HubSample& schedSample : schedule.samples) {
+      const std::size_t pos = schedSample.id.find(":smp:noatk:");
+      if (pos != std::string::npos) {
+        idPrefix = schedSample.id.substr(0, pos + 5);
+        break;
+      }
+    }
+    if (!idPrefix.empty()) {
+      const std::size_t baseCount = material_.pcm.size();
+      bankSampleIds.reserve(baseCount);
+      for (std::size_t r = 0; r < baseCount; ++r) {
+        bankSampleIds.push_back(idPrefix + std::to_string(r));
+      }
+      for (const hub::HubSample& schedSample : schedule.samples) {
+        const std::size_t pos = schedSample.id.find(":smp:noatk:");
+        if (pos == std::string::npos) continue;
+        const std::string tail = schedSample.id.substr(pos + 11);
+        if (tail.empty()) continue;
+        bool numeric = true;
+        std::size_t artIdx = 0;
+        for (char c : tail) {
+          if (c < '0' || c > '9') {
+            numeric = false;
+            break;
+          }
+          artIdx = artIdx * 10 + static_cast<std::size_t>(c - '0');
+          if (artIdx > 100000) {
+            numeric = false;
+            break;
+          }
+        }
+        if (!numeric || artIdx >= baseCount || material_.pcm[artIdx].empty()) continue;
+        std::size_t trimFrames = 0;
+        const SdspSampleSource& baseSource = material_.sources[artIdx];
+        if (baseSource.looped && baseSource.loopStartSamples > 0 &&
+            baseSource.loopStartSamples < material_.pcm[artIdx].size()) {
+          trimFrames = baseSource.loopStartSamples;
+        } else if (artIdx < bank_.articulations.size() &&
+                   bank_.articulations[artIdx].spuLoop > bank_.articulations[artIdx].spuStart) {
+          const std::size_t loopBytes =
+              bank_.articulations[artIdx].spuLoop - bank_.articulations[artIdx].spuStart;
+          trimFrames = (loopBytes / kPsxAdpcmBlockBytes) * kPsxAdpcmBlockSamples;
+        }
+        if (trimFrames == 0 || trimFrames >= material_.pcm[artIdx].size()) {
+          trimFrames = 0;
+        }
+        std::vector<std::int16_t> trimmedPcm(
+            material_.pcm[artIdx].begin() + static_cast<std::ptrdiff_t>(trimFrames),
+            material_.pcm[artIdx].end());
+        SdspSampleSource trimmedSource = baseSource;
+        trimmedSource.pcm = {};
+        if (trimmedSource.looped) {
+          trimmedSource.loopStartSamples =
+              trimmedSource.loopStartSamples > trimFrames ? trimmedSource.loopStartSamples - trimFrames : 0;
+          trimmedSource.loopEndSamples =
+              trimmedSource.loopEndSamples > trimFrames
+                  ? trimmedSource.loopEndSamples - trimFrames
+                  : trimmedPcm.size();
+          if (trimmedSource.loopEndSamples <= trimmedSource.loopStartSamples + 1) {
+            trimmedSource.looped = false;
+            trimmedSource.loopStartSamples = 0;
+            trimmedSource.loopEndSamples = trimmedPcm.size();
+          }
+        } else {
+          trimmedSource.loopStartSamples = 0;
+          trimmedSource.loopEndSamples = trimmedPcm.size();
+        }
+        material_.pcm.push_back(std::move(trimmedPcm));
+        material_.sources.push_back(trimmedSource);
+        bankSampleIds.push_back(schedSample.id);
+      }
+      for (std::size_t i = 0; i < material_.sources.size() && i < material_.pcm.size(); ++i) {
+        material_.sources[i].pcm = material_.pcm[i];
+      }
+      engineConfig.sampleIds = std::move(bankSampleIds);
+    }
     engineConfig.samples = material_.sources;
   }
   const bool configured = engine_.configure(engineConfig, schedule, error);

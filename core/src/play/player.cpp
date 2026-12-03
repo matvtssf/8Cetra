@@ -2549,15 +2549,9 @@ std::size_t Player::resolveProgram(std::int32_t program) const noexcept {
   }
   const std::size_t p = static_cast<std::size_t>(program < 0 ? 0 : program);
   if (!bank_ || bank_->empty()) return p % 6;
-  if (isOwa_ && p >= 53 && p <= 58 && bank_->articulationCount() >= 99) {
-    return 93 + (p - 53);
-  }
-  // ONE DERIVATION, IN THE BANK. `articulationForProgram` is `programMap` when the bank carries one
-  // (the FF4 bank does: its articulations are indexed by FF4 sample id) and the FF7 driver's own
-  // `program % articulationCount()` otherwise. It lives there rather than here because the interface
-  // needs the same answer to name a track row, and two copies of this rule is how a label and its audio
-  // come to disagree.
-  return bank_->articulationForProgram(program);
+  // ONE DERIVATION, IN THE BANK. `articulationForProgram` handles the One-Winged Angel choir override
+  // (id 82, programs 53..58 -> articulations 93..98), `programMap` when present, and `program % count`.
+  return bank_->articulationForProgram(program, isOwa_ ? 82 : 0);
 }
 
 std::size_t Player::resolveNoiseZoneForNote(std::size_t track, std::size_t artIndex, int key) noexcept {

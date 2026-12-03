@@ -657,9 +657,9 @@ void checkFixtureHeader(const ExportResult& result) {
   // forgets it, so a track's own 0xA3/0xA8 level is written as `Mxx` (set channel volume, persistent) and the volume
   // column stays reserved for a note's velocity.
   const std::uint8_t expectedOpening[] = {
-      0x81, 0x07, 0x3C, 0x01, 0x40,  // ch 0: note 60, instrument 1, volume 64 (that NOTE's level)
-      0x82, 0x08, 0x0D, 0x32,        // ch 1: M50 - the track's level as persistent channel volume
-      0x00                           // end of row 0
+      0x81, 0x03, 0x3C, 0x01,  // ch 0: note 60, instrument 1 (default level, no redundant v64)
+      0x82, 0x08, 0x0D, 0x32,  // ch 1: M50 - the track's level as persistent channel volume
+      0x00                     // end of row 0
   };
   const std::size_t openingAt = kFixturePatternOffset + 8;
   const std::size_t openingSize = sizeof(expectedOpening);
@@ -756,7 +756,7 @@ void checkFixtureCells(const ExportResult& result) {
   // -> rows 2 and 4 (channel 1 = the second track).
   checkEq(rows[0][0].note, 60, "track 0's first note is IT C-5 (model key 72 - 12)");
   checkEq(rows[0][0].instrument, 1, "track 0's first note selects instrument 1");
-  checkEq(rows[0][0].volume, 64, "track 0's first note has full volume");
+  checkEq(rows[0][0].volume, -1, "track 0's first note leaves volume column free (Mxx owns channel volume)");
   checkEq(rows[0][1].effect, 13, "track 1's Volume 100 is Mxx channel volume, not a note volume");
   checkEq(rows[0][1].param, 50, "the Mxx operand is IT volume 50");
   checkEq(rows[0][1].volume, -1, "the volume column stays free: it is a NOTE's level, not the channel's");
@@ -764,7 +764,9 @@ void checkFixtureCells(const ExportResult& result) {
   checkEq(rows[2][1].note, 48, "track 1's note at tick 12 -> row 2 (model key 60 -> IT note 48)");
   checkEq(rows[4][0].note, 62, "track 0's second note (model key 74 -> IT 62)");
   checkEq(rows[4][1].note, 50, "track 1's second note (model key 62 -> IT 50)");
-  checkEq(rows[4][1].volume, 25, "the Volume 50 at tick 24 folds to IT volume 25");
+  checkEq(rows[4][1].effect, 13, "the Volume 50 at tick 24 emits persistent Mxx channel volume");
+  checkEq(rows[4][1].param, 25, "the Volume 50 at tick 24 Mxx param is 25");
+  checkEq(rows[4][1].volume, -1, "the Volume 50 at tick 24 does NOT also populate note volume (no squaring)");
   // THE END POLICY: the fixture's all-zero ADSR register is NO information (an IT/N-SPC import's
   // banks look like this), so the ends RELEASE — `===` on the rounded rows (the user's report: reading
   // no-data as "fast release" chopped sustained notes). Track 1's first note ends at tick 23 -> row 4,
@@ -1490,7 +1492,7 @@ void testParserRoundTrip() {
     check(pattern.present, "parsed pattern is present");
     checkEq(pattern.cell(0, 0).note, 60, "parsed note at row 0");
     checkEq(pattern.cell(0, 0).instrument, 1, "parsed instrument at row 0");
-    checkEq(pattern.cell(0, 0).volume, 64, "parsed volume at row 0");
+    checkEq(pattern.cell(0, 0).volume, -1, "parsed volume at row 0 stays empty (default 64)");
     checkEq(pattern.cell(2, 1).note, 48, "parsed note at row 2 (tick 12)");
     checkEq(pattern.cell(4, 0).note, 62, "parsed note at row 4 (tick 24)");
     // Note ends release (`===`) under the no-information law: 23 -> row 4 (the next note's row, no
@@ -2000,8 +2002,10 @@ void testNoteInsideExpressionFadeUsesTheRampLevel() {
   const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
   check(rows.size() > 4, "the fade fixture produced a pattern long enough");
   if (rows.size() > 4) {
-    // Tick 24 is row 4 at speed 6. Expression 63 (127*24/48) x volume 127 -> level 63 -> IT volume 32.
-    checkEq(rows[4][0].volume, 32, "a note halfway through a fade-in carries the ramp's level (not 64)");
+    // Tick 24 is row 4 at speed 6. Expression 63 (127*24/48) x volume 127 -> level 63 -> IT M32 (single gain).
+    checkEq(rows[4][0].effect, 13, "a note halfway through a fade-in carries Mxx at the ramp's level");
+    checkEq(rows[4][0].param, 32, "a note halfway through a fade-in writes M32 (not 64)");
+    checkEq(rows[4][0].volume, -1, "the fade row's volume column stays free (never squared against M32)");
   }
 }
 
@@ -2035,19 +2039,36 @@ void testHoldAtFullNotesEndWithoutInventedCuts() {
   sequence.tracks.push_back(std::move(track));
 
   const ExportResult result = runExport(sequence, makeHoldAtFullBank(), nullptr);
-  check(result.report.shortInstruments >= 1,
-        "fast-release sub-row plucks under pan cells use a short envelope copy instead of slow release");
   const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
   check(rows.size() > 3, "the pan fixture produced a pattern long enough");
   if (rows.size() > 3) {
     for (int row = 0; row < 4; ++row) {
-      checkEq(rows[row][0].effect, 24, "row " + std::to_string(row) + " keeps its pan command (X)");
-      check(rows[row][0].instrument >= 2, "row " + std::to_string(row) + " uses the short envelope copy");
+      checkEq(rows[row][0].effect, 19, "row " + std::to_string(row) + " places SC2 in the effect column");
+      checkEq(rows[row][0].param, 0xC2, "row " + std::to_string(row) + " places exact tick 2 cut (SC2)");
+      check(rows[row][0].volume >= 128 && rows[row][0].volume <= 192,
+            "row " + std::to_string(row) + " moves pan into the free volume column");
       check(rows[row][0].note != 254, "row " + std::to_string(row) + " is not a note cut");
     }
   }
-  if (result.module.instruments.size() >= 2) {
-    const akseq::codec::it::Envelope& env = result.module.instruments[1].volumeEnvelope;
+
+  // When the volume column is ALREADY occupied by per-note velocity, pan cannot move there so the writer
+  // preserves `Xxx` and falls back to a per-length "short" envelope copy.
+  akseq::edit::NoteVelocities velocities;
+  for (int k = 0; k < 4; ++k) velocities.set(0, static_cast<std::uint32_t>(k * 2 + 1), 80);
+  const ExportResult occupied = runExport(sequence, makeHoldAtFullBank(), nullptr, &velocities);
+  check(occupied.report.shortInstruments >= 1,
+        "fast-release sub-row plucks under pan cells use a short envelope copy when volume column is taken");
+  const std::vector<LocalRow> occRows = unpackPattern(occupied.bytes, patternOffsetAt(occupied.bytes, 0));
+  check(occRows.size() > 3, "the occupied pan fixture produced a pattern long enough");
+  if (occRows.size() > 3) {
+    for (int row = 0; row < 4; ++row) {
+      checkEq(occRows[row][0].effect, 24, "occupied row " + std::to_string(row) + " keeps its pan command (X)");
+      check(occRows[row][0].instrument >= 2, "occupied row " + std::to_string(row) + " uses the short envelope copy");
+      check(occRows[row][0].note != 254, "occupied row " + std::to_string(row) + " is not a note cut");
+    }
+  }
+  if (occupied.module.instruments.size() >= 2) {
+    const akseq::codec::it::Envelope& env = occupied.module.instruments[1].volumeEnvelope;
     check(env.enabled, "the short copy carries a volume envelope");
     check(!env.sustainEnabled, "the short copy drops straight to zero without a sustain hold");
     check(env.pointCount >= 2 && env.points[static_cast<std::size_t>(env.pointCount - 1)].value == 0,
@@ -3106,6 +3127,168 @@ void testTransposeAndTuningPitchBendsWriteItSlides() {
   }
 }
 
+void testProgramChangeNoAttackTrimsPreLoopSample() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 207;
+  sequence.noteCount = 2;
+  Track track;
+  track.endTick = 96;
+  track.reachedEnd = true;
+  track.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 0));
+  track.events.push_back(makeNote(0, 72, 24, 1));
+  track.events.push_back(makeControl(48, 0xF2, Category::Control, "ProgramChangeNoAttack", 0, 2));
+  track.events.push_back(makeNote(48, 72, 24, 3));
+  track.events.push_back(makeEnd(96, 4));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  checkEq(static_cast<long long>(result.module.samples.size()), 2,
+          "0xF2 creates a second sample with the pre-loop region trimmed");
+  checkEq(static_cast<long long>(result.module.instruments.size()), 2,
+          "0xF2 creates a second instrument pointing to the trimmed sample");
+  if (result.module.samples.size() == 2) {
+    const auto& orig = result.module.samples[0];
+    const auto& trimmed = result.module.samples[1];
+    checkEq(static_cast<long long>(trimmed.lengthFrames),
+            static_cast<long long>(orig.lengthFrames - orig.loopBegin),
+            "trimmed sample length omits pre-loop region (28 frames)");
+    check(trimmed.looped, "trimmed sample stays looped");
+    checkEq(static_cast<long long>(trimmed.loopBegin), 0, "trimmed sample loop starts at frame 0");
+    checkEq(static_cast<long long>(trimmed.loopEnd), static_cast<long long>(trimmed.lengthFrames),
+            "trimmed sample loop ends at sample end");
+  }
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 8, "0xF2 pattern contains row 8");
+  if (rows.size() > 8) {
+    checkEq(rows[0][0].instrument, 1, "note under 0xA1 uses original instrument 1");
+    checkEq(rows[8][0].instrument, 2, "note under 0xF2 uses trimmed instrument 2");
+    checkEq(rows[8][0].effect, -1, "0xF2 does not consume the effect column with Oxx");
+  }
+}
+
+void testAdsrOverrideSeedsFromArticulationAndResetsOnProgramChange() {
+  akseq::play::AkaoBank bank = makeFixtureBank();
+  auto& reg = bank.articulations[0].adsr;
+  reg.attackShift = 10;
+  reg.attackStep = 2;
+  reg.decayShift = 6;
+  reg.sustainLevel = 15;  // hold at full (64/64)
+  reg.sustainShift = 31;  // held sustain
+  reg.sustainStep = 3;
+  reg.releaseShift = 14;
+  bank.articulations[0].adsrFields = akseq::play::fieldsFromRegister(reg);
+
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 208;
+  sequence.noteCount = 3;
+  Track track;
+  track.endTick = 144;
+  track.reachedEnd = true;
+  track.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 0));
+  // Partial override: change only attack rate via 0xAD; sustain level (15) must remain seeded from articulation!
+  track.events.push_back(makeControl(0, 0xAD, Category::Control, "AdsrAttackRate", 0, 1));
+  track.events.push_back(makeNote(0, 72, 24, 2));
+  // Next 0xA1 ProgramChange resets sequence ADSR overrides back to articulation defaults.
+  track.events.push_back(makeControl(48, 0xA1, Category::Control, "ProgramChange", 0, 3));
+  track.events.push_back(makeNote(48, 74, 24, 4));
+  track.events.push_back(makeEnd(144, 5));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, bank, nullptr);
+  checkEq(static_cast<long long>(result.module.instruments.size()), 2,
+          "seeded 0xAD override produces 1 variant while preserving base articulation sustain");
+  if (result.module.instruments.size() >= 2) {
+    const auto& env = result.module.instruments[1].volumeEnvelope;
+    check(env.enabled && env.sustainEnabled, "override envelope keeps sustain point enabled");
+    bool dippedLow = false;
+    for (int p = 0; p < env.pointCount - 1; ++p) {
+      if (env.points[static_cast<std::size_t>(p)].value < 32) dippedLow = true;
+    }
+    check(!dippedLow, "seeded 0xAD override holds sustain at full instead of dipping to unseeded 4/64");
+  }
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 8, "ADSR reset pattern contains row 8");
+  if (rows.size() > 8) {
+    checkEq(rows[0][0].instrument, 2, "note under 0xAD uses override variant 2");
+    checkEq(rows[8][0].instrument, 1, "note after fresh 0xA1 resets back to base instrument 1");
+  }
+}
+
+void testChannelVolumeNotSquaredAndDemotesPan() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 209;
+  sequence.noteCount = 2;
+  Track track;
+  track.endTick = 96;
+  track.reachedEnd = true;
+  track.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 0));
+  track.events.push_back(makeControl(0, 0xA3, Category::Control, "Volume", 50, 1));
+  track.events.push_back(makeControl(0, 0xAA, Category::Control, "Pan", 16, 2));
+  track.events.push_back(makeNote(0, 72, 24, 3));
+  track.events.push_back(makeControl(48, 0xAA, Category::Control, "Pan", 112, 4));
+  track.events.push_back(makeNote(48, 72, 24, 5));
+  track.events.push_back(makeEnd(96, 6));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 8, "channel volume pan-demotion pattern contains row 8");
+  if (rows.size() > 8) {
+    checkEq(rows[0][0].effect, 13, "row 0 places Mxx in effect column by demoting Xxx pan");
+    checkEq(rows[0][0].param, 25, "row 0 M25 sets half channel volume");
+    check(rows[0][0].volume >= 128 && rows[0][0].volume <= 192,
+          "row 0 Xxx pan moved to volume-column pXX instead of overwriting Mxx or squaring v25");
+  }
+}
+
+void testOneWingedAngelChoirArticulationOverride() {
+  akseq::play::AkaoBank bank;
+  bank.spuDest = 0x1000;
+  bank.sampleSize = 99 * 32;
+  bank.samples.assign(99 * 32, 0);
+  for (std::size_t i = 0; i < 99; ++i) {
+    const std::size_t base = i * 32;
+    for (std::size_t k = 2; k < 16; ++k) bank.samples[base + k] = static_cast<std::uint8_t>(i == 93 ? 0x22 : 0x11);
+    bank.samples[base + 16] = 0x00;
+    bank.samples[base + 17] = 0x03;
+    for (std::size_t k = 18; k < 32; ++k) bank.samples[base + k] = static_cast<std::uint8_t>(i == 93 ? 0x22 : 0x11);
+    akseq::play::AkaoArticulation art;
+    art.spuStart = 0x1000u + static_cast<std::uint32_t>(base);
+    art.spuLoop = art.spuStart + 16u;
+    art.unityKey = 72;
+    art.storedRateHz = 44100;
+    bank.articulations.push_back(art);
+    bank.articulationNames.push_back(i == 93 ? "OWA Choir 93" : ("Art " + std::to_string(i)));
+  }
+
+  Sequence sequence;
+  sequence.ppqn = 48;
+  sequence.id = 82;
+  sequence.trackBits = 0x1;
+  sequence.noteCount = 1;
+  Track track;
+  track.endTick = 96;
+  track.reachedEnd = true;
+  track.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 53, 0));
+  track.events.push_back(makeNote(0, 72, 48, 1));
+  track.events.push_back(makeEnd(96, 2));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, bank, nullptr);
+  check(!result.module.instruments.empty(), "OWA test produces an instrument");
+  if (!result.module.instruments.empty()) {
+    check(result.module.instruments[0].name == "OWA Choir 93",
+          "program 53 in sequence id 82 resolves to choir articulation 93 (got '" +
+              result.module.instruments[0].name + "')");
+  }
+}
+
 int main() {
   checkTuningLaws();
   testStereoPlanarSampleRoundTrip();
@@ -3146,6 +3329,10 @@ int main() {
   testDrumSampleDefaultPanWritten();
   testOneShotSampleSkipsNoteCuts();
   testTransposeAndTuningPitchBendsWriteItSlides();
+  testProgramChangeNoAttackTrimsPreLoopSample();
+  testAdsrOverrideSeedsFromArticulationAndResetsOnProgramChange();
+  testChannelVolumeNotSquaredAndDemotesPan();
+  testOneWingedAngelChoirArticulationOverride();
 
 #if AKSEQ_IT_PARSER_READY
   testParserRoundTrip();

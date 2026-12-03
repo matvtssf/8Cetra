@@ -407,6 +407,17 @@ std::size_t AkaoBank::articulationForProgram(std::int32_t program) const noexcep
   return p % articulations.size();
 }
 
+std::size_t AkaoBank::articulationForProgram(std::int32_t program,
+                                             std::uint16_t sequenceId) const noexcept {
+  const std::size_t p = static_cast<std::size_t>(program < 0 ? 0 : program);
+  if (articulations.empty()) return 0;
+  if (sequenceId == 82 && programMap.empty() && p >= 53 && p <= 58 &&
+      articulations.size() >= 99) {
+    return 93 + (p - 53);
+  }
+  return articulationForProgram(program);
+}
+
 std::string AkaoBank::nameForArticulation(std::size_t articulation) const {
   if (articulation >= articulationNames.size()) return {};
   return articulationNames[articulation];

@@ -9888,6 +9888,7 @@ std::vector<akseq::sf2::Sf2PcmSample> MainWindow::hubPcmSamples(std::vector<std:
   std::size_t missing = 0;
   for (std::size_t i = 0; i < hubSamples.size(); ++i) {
     const std::string& id = hubSamples[i].id;
+    const bool noAttack = id.find(":smp:noatk:") != std::string::npos;
     const std::size_t colon = id.rfind(':');
     bool numeric = colon != std::string::npos && colon + 1 < id.size();
     std::size_t index = 0;
@@ -9907,6 +9908,28 @@ std::vector<akseq::sf2::Sf2PcmSample> MainWindow::hubPcmSamples(std::vector<std:
     if (!akseq::sf2::decodeBankArticulationPcm(*bank, index, &row)) {
       ++missing;
       continue;
+    }
+    if (noAttack) {
+      std::size_t trim = 0;
+      if (row.loopRepeat && row.loopStart > 0 && row.loopStart < row.pcm.size()) {
+        trim = row.loopStart;
+      } else if (index < bank->articulations.size() &&
+                 bank->articulations[index].spuLoop > bank->articulations[index].spuStart) {
+        const std::size_t loopBytes =
+            bank->articulations[index].spuLoop - bank->articulations[index].spuStart;
+        trim = (loopBytes / 16u) * 28u;
+      }
+      if (trim > 0 && trim < row.pcm.size()) {
+        row.pcm.erase(row.pcm.begin(), row.pcm.begin() + static_cast<std::ptrdiff_t>(trim));
+        row.loopStart = row.loopStart > trim ? static_cast<std::uint32_t>(row.loopStart - trim) : 0u;
+        row.loopEnd = row.loopEnd > trim ? static_cast<std::uint32_t>(row.loopEnd - trim)
+                                       : static_cast<std::uint32_t>(row.pcm.size());
+        if (row.loopEnd <= row.loopStart + 1) {
+          row.loopRepeat = false;
+          row.loopStart = 0;
+          row.loopEnd = 0;
+        }
+      }
     }
     row.id = id;
     if (!hubSamples[i].name.empty()) row.name = hubSamples[i].name;
@@ -37914,7 +37937,7 @@ void MainWindow::pushTrackInstrumentNames() {
     // uses (map when present, the driver's modulo otherwise), so naming through it cannot disagree with the
     // audio, which is the property this branch exists for.
     if (playback_.bankWasOverridden() && bank != nullptr && program >= 0) {
-      const std::size_t articulation = bank->articulationForProgram(program);
+      const std::size_t articulation = bank->articulationForProgram(program, seq_.id);
       const std::string bankName = bank->nameForArticulation(articulation);
       if (!bankName.empty()) {
         names.push_back(bankName);

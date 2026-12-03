@@ -1162,6 +1162,83 @@ void testBakedLfoDensityFollowsTheOption() {
             std::to_string(wheelPoints[0]) + ")");
 }
 
+void testProjectionResolvesOwaChoirAndNoAttack() {
+  using namespace akseq::codec::akao;
+  akseq::play::AkaoBank bank;
+  bank.spuDest = 0x1000;
+  bank.sampleSize = 99 * 32;
+  bank.samples.assign(99 * 32, 0);
+  for (std::size_t i = 0; i < 99; ++i) {
+    const std::size_t base = i * 32;
+    bank.samples[base + 17] = 0x03;
+    akseq::play::AkaoArticulation art;
+    art.spuStart = 0x1000u + static_cast<std::uint32_t>(base);
+    art.spuLoop = art.spuStart + 16u;
+    art.unityKey = 72;
+    art.storedRateHz = 44100;
+    bank.articulations.push_back(art);
+    bank.articulationNames.push_back("Art " + std::to_string(i));
+  }
+
+  Sequence sequence;
+  sequence.ppqn = 48;
+  sequence.driver = SourceDriver::Akao;
+  sequence.id = 82;
+
+  Track choirTrack;
+  Event progChoir;
+  progChoir.tick = 0;
+  progChoir.opcode = 0xA1;
+  progChoir.category = Category::Control;
+  progChoir.operand = 53;
+  progChoir.operandBytes = 1;
+  progChoir.raw[0] = 53;
+  choirTrack.events.push_back(progChoir);
+  Event noteChoir;
+  noteChoir.tick = 0;
+  noteChoir.opcode = 0x50;
+  noteChoir.category = Category::Note;
+  noteChoir.key = 72;
+  noteChoir.duration = 48;
+  choirTrack.events.push_back(noteChoir);
+  choirTrack.endTick = 96;
+  sequence.tracks.push_back(std::move(choirTrack));
+
+  Track noAtkTrack;
+  Event progNoAtk;
+  progNoAtk.tick = 0;
+  progNoAtk.opcode = 0xF2;
+  progNoAtk.category = Category::Control;
+  progNoAtk.operand = 34;
+  progNoAtk.operandBytes = 1;
+  progNoAtk.raw[0] = 34;
+  noAtkTrack.events.push_back(progNoAtk);
+  Event noteNoAtk;
+  noteNoAtk.tick = 0;
+  noteNoAtk.opcode = 0x50;
+  noteNoAtk.category = Category::Note;
+  noteNoAtk.key = 72;
+  noteNoAtk.duration = 48;
+  noAtkTrack.events.push_back(noteNoAtk);
+  noAtkTrack.endTick = 96;
+  sequence.tracks.push_back(std::move(noAtkTrack));
+
+  akseq::hub::DocumentProjectionOptions options;
+  options.sourceDriver = "ff7";
+  const akseq::hub::DocumentProjectionResult projected =
+      akseq::hub::projectDocument(sequence, &bank, options);
+  check(projected.projected, "OWA hub projection succeeds: " + projected.reason);
+  if (!projected.projected || projected.score.tracks.size() < 2) return;
+  check(!projected.score.tracks[0].programs.empty() &&
+            projected.score.tracks[0].programs[0].instrumentId == "psx:art:93",
+        "sequence id 82 program 53 projects to choir instrument psx:art:93");
+  check(!projected.score.tracks[1].programs.empty() &&
+            projected.score.tracks[1].programs[0].instrumentId == "psx:art:noatk:34",
+        "0xF2 program 34 projects to trimmed no-attack instrument psx:art:noatk:34");
+  check(!projected.score.tracks[1].envelopes.empty(),
+        "0xF2 track seeds its articulation ADSR envelope in the hub");
+}
+
 }  // namespace
 
 int main() {
@@ -1178,6 +1255,7 @@ int main() {
   testWideSlideRaisesTheBendRangeInsteadOfBeingClamped();
   testVelocityLayersSurviveAsZones();
   testBakedLfoDensityFollowsTheOption();
+  testProjectionResolvesOwaChoirAndNoAttack();
   std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

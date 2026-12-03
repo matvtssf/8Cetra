@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -199,6 +200,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
   int drumKeysUnused = 0;
   int transposeEvents = 0;
   std::vector<std::pair<std::uint32_t, std::string>> drumKitInstruments;
+  std::set<std::size_t> noAttackArticulations;
   std::int32_t lengthTicks = 0;
 
   const bool expandPerTrack = needsPerTrackExpansion(sequence);
@@ -295,6 +297,8 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     int activeKit = -1;
     std::string lastMelodicInstrumentId;
     int lastMelodicProgram = -1;
+    std::size_t activeMelodicArticulation = 0;
+    bool hasMelodicArticulation = false;
     bool sawDrumNote = false;
     // THE TRANSPOSE IN FORCE (0xC0). The Player keeps it as a per-track offset and every later note sounds at
     // key + transpose (player.cpp: `transposeOfTrack`, applied through the render pitch). The hub's pitch IS the
@@ -484,28 +488,28 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
           }
           // PROGRAM ASSIGNMENT (schema v1, docs/189 P2): 0xA1's single operand byte is the
           // articulation/program number, and the id matches the instrument namespace this projection builds
-          // below. 0xF2 (ProgramChangeNoAttack) selects an instrument too but its no-attack semantic is not
-          // carried yet, so it is counted and named instead of being silently treated as an ordinary change.
-          if (event.opcode == 0xA1) {
+          // below. 0xF2 (ProgramChangeNoAttack) selects a trimmed no-attack instrument (pre-loop trimmed).
+          if (event.opcode == 0xA1 || event.opcode == 0xF2) {
+            const bool noAttack = event.opcode == 0xF2;
+            if (noAttack) ++noAttackProgramChanges;
             HubProgramChange change;
             change.tick = event.tick;
             change.program = (event.operandBytes == 0 && event.operand > 0) ? event.operand : static_cast<int>(event.raw[0]);
-            // THE PLAYER'S OWN DERIVATION, not the raw operand (docs/189 P4): a `ProgramChange` selects an
-            // articulation through the bank (`programMap`, else `program % articulationCount`). Naming the raw
-            // operand as "psx:art:<operand>" was wrong for every SNES family whose program numbers exceed the
-            // bank's rows - the plan then pointed at instrument ids that do not exist, and an engine could resolve
-            // no note. The id is the articulation the Player would sound, so the plan and the audio agree.
             if (bank != nullptr && !bank->empty()) {
-              change.instrumentId =
-                  "psx:art:" + std::to_string(bank->articulationForProgram(change.program));
-              // A PROGRAM THE BANK'S MAP DOES NOT ANSWER (2026-11-15). `articulationForProgram`'s last resort is
-              // `program % articulationCount`, which the Player uses for a bank with no map at all - but when the
-              // map EXISTS and says -1 for this program (a slot the builder could not tie to a sample) the modulo
-              // answers a DIFFERENT sample and nothing says so. That was Radical Dreamers' "all notes are one
-              // wrong instrument": its drum programs 64+k had no row until the bank built the kit, and the modulo
-              // pointed every hit at a random melodic row. The resolution is kept (the Player's law, so the plan
-              // and the audio still agree) and the gap is COUNTED and named below.
-              if (!programCoveredByBank(*bank, change.program)) ++programsUncovered;
+              const std::size_t row = bank->articulationForProgram(change.program, sequence.id);
+              const bool hasPreLoop =
+                  noAttack && row < bank->articulations.size() &&
+                  bank->articulations[row].spuLoop > bank->articulations[row].spuStart;
+              if (hasPreLoop) {
+                noAttackArticulations.insert(row);
+                change.instrumentId = "psx:art:noatk:" + std::to_string(row);
+              } else {
+                change.instrumentId = "psx:art:" + std::to_string(row);
+              }
+              const bool owaOverride =
+                  sequence.id == 82 && bank->programMap.empty() && change.program >= 53 &&
+                  change.program <= 58 && bank->articulations.size() >= 99;
+              if (!programCoveredByBank(*bank, change.program) && !owaOverride) ++programsUncovered;
             } else {
               change.instrumentId = "psx:art:" + std::to_string(change.program);
             }
@@ -520,8 +524,10 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
             // bank's articulation carries the S-DSP pair the cartridge's table holds, and without it the
             // engine sounds every note with whatever partial commands the stream happened to write.
             if (bank != nullptr && !bank->empty()) {
-              const std::size_t row = bank->articulationForProgram(change.program);
+              const std::size_t row = bank->articulationForProgram(melodicProgram, sequence.id);
               if (row < bank->articulations.size()) {
+                activeMelodicArticulation = row;
+                hasMelodicArticulation = true;
                 const play::AkaoArticulation& art = bank->articulations[row];
                 sustainLevelNibble = static_cast<std::uint8_t>(art.adsrFields[2] & 0x0Fu);
                 sustainRateInForce = art.adsrFields[3];
@@ -541,8 +547,6 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                 ++projectedEnvelopes;
               }
             }
-          } else if (event.opcode == 0xF2) {
-            ++noAttackProgramChanges;
           }
           // THE LEVEL LANES ARE PROJECTED (docs/189 P2b): the AKAO model's own level commands become hub control
           // points, in the same units the realization writes back - volume/expression 0..127, pan 0..127 with 64 as the
@@ -884,6 +888,30 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               ++projectedTypedPoints;
               break;
             }
+            case 0xB3: {
+              if (bank != nullptr && hasMelodicArticulation &&
+                  activeMelodicArticulation < bank->articulations.size()) {
+                const play::AkaoArticulation& art = bank->articulations[activeMelodicArticulation];
+                sustainLevelNibble = static_cast<std::uint8_t>(art.adsrFields[2] & 0x0Fu);
+                sustainRateInForce = art.adsrFields[3];
+                sustainModeInForce = art.adsrFields[6];
+                sustainModeExplicit = false;
+                HubAdsrLane resetLane = hub::envelopeLaneFromArticulation(art);
+                resetLane.tick = event.tick;
+                bool replaced = false;
+                for (HubAdsrLane& existing : track.envelopes) {
+                  if (existing.tick == event.tick) {
+                    existing = resetLane;
+                    replaced = true;
+                    break;
+                  }
+                }
+                if (!replaced) track.envelopes.push_back(resetLane);
+                ++projectedEnvelopes;
+                ++projectedTypedPoints;
+              }
+              break;
+            }
             default: break;
           }
           const std::string name = event.mnemonic != nullptr ? event.mnemonic : "";
@@ -1049,6 +1077,23 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
       score.samples.push_back(std::move(sample));
       ++projected;
     }
+    for (const std::size_t row : noAttackArticulations) {
+      if (row >= score.instruments.size() || row >= score.samples.size()) continue;
+      HubInstrument noAtkInst = score.instruments[row];
+      noAtkInst.id = "psx:art:noatk:" + std::to_string(row);
+      if (!noAtkInst.name.empty()) noAtkInst.name += " (no atk)";
+      for (HubRegion& region : noAtkInst.regions) {
+        region.sample = "psx:smp:noatk:" + std::to_string(row);
+      }
+      score.instruments.push_back(std::move(noAtkInst));
+
+      HubSample noAtkSample = score.samples[row];
+      noAtkSample.id = "psx:smp:noatk:" + std::to_string(row);
+      if (!noAtkSample.name.empty()) noAtkSample.name += " (no atk)";
+      noAtkSample.loop.start = 0;
+      noAtkSample.loop.end = 0;
+      score.samples.push_back(std::move(noAtkSample));
+    }
     // THE KIT INSTRUMENTS, after the bank's own rows (the samples above are what their regions name). One
     // instrument per kit table a track switched onto, one zone per USED record: the selector key (24 + record
     // index), the articulation's sample, the record's attenuation and pan, and the record's own sounding pitch
@@ -1136,8 +1181,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                    "default 1.0");
   if (noAttackProgramChanges > 0) {
     report.push_back(std::string(profile.label) + " projection: " + std::to_string(noAttackProgramChanges) +
-                     " 0xF2 ProgramChangeNoAttack event(s) select an instrument; their no-attack semantic is "
-                     "NOT carried by schema v1 (named, not silently treated as an ordinary change)");
+                     " 0xF2 ProgramChangeNoAttack event(s) projected as trimmed no-attack instrument(s)");
   }
   report.push_back(std::string(profile.label) + " projection: " + std::to_string(projected) +
                    " bank articulation(s) projected as instruments/samples");

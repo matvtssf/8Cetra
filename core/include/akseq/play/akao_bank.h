@@ -631,8 +631,10 @@ struct AkaoBank {
   // WHICH ARTICULATION A `ProgramChange` SELECTS. One derivation, used by the Player to sound a note and
   // by the interface to name the row that sounds it, so a label cannot disagree with the audio:
   // `programMap` when it has an entry, otherwise the FF7 driver's own `program % articulationCount()`.
-  // (The One-Winged Angel choir override is the Player's, because it needs the song, not the bank.)
+  // (The One-Winged Angel choir override is keyed by `sequenceId == 82` when passed; see overload below.)
   [[nodiscard]] std::size_t articulationForProgram(std::int32_t program) const noexcept;
+  [[nodiscard]] std::size_t articulationForProgram(std::int32_t program,
+                                                   std::uint16_t sequenceId) const noexcept;
 
   // The name for an articulation index, or an empty string when this bank does not carry one.
   [[nodiscard]] std::string nameForArticulation(std::size_t articulation) const;
