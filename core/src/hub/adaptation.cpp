@@ -1354,9 +1354,15 @@ AdaptationTargetLimits targetLimitsForDriver(std::string_view targetDriverId) {
          prof.engine == config::PlaybackEngine::Spu2 ||
          prof.engine == config::PlaybackEngine::Sdsp ||
          prof.engine == config::PlaybackEngine::NesApu ||
-         prof.engine == config::PlaybackEngine::N64Audio);
+         prof.engine == config::PlaybackEngine::N64Audio ||
+         drv->akaoVersion == config::AkaoVersion::ImpulseTracker);
   } else {
-    limits.monophonicTracks = true;
+    const std::string lower = normalizeLowerAscii(targetDriverId);
+    const bool polyTarget =
+        (lower == "midi" || lower == "mid" || lower == "sf2" || lower == "gc" ||
+         lower == "wii" || lower == "wiishop" || lower == "jaudio" ||
+         lower == "nds" || lower == "nitro" || lower == "2sf");
+    limits.monophonicTracks = !polyTarget;
   }
 
   limits.totalSampleRamBytes =
@@ -1472,7 +1478,7 @@ AdaptationAnalysis analyzeAdaptation(const HubScore& score, const play::AkaoBank
     a.tracks.push_back(std::move(ts));
   }
 
-  if (downgrade && a.limits.monophonicTracks && a.polyphonicTrackCount > 0) {
+  if (a.limits.monophonicTracks && a.polyphonicTrackCount > 0) {
     a.needsChordAdaptation = true;
     a.warnings.push_back(std::to_string(a.polyphonicTrackCount) +
                          " track(s) contain overlapping chord notes (naive mono split expands " +
@@ -1483,7 +1489,7 @@ AdaptationAnalysis analyzeAdaptation(const HubScore& score, const play::AkaoBank
 
   const int trackCap = a.limits.maxTracks;
   const int voiceCap = a.limits.maxVoices;
-  if (downgrade &&
+  if ((downgrade || a.needsChordAdaptation) &&
       ((trackCap > 0 && (a.sourceTrackCount > trackCap ||
                          (a.limits.monophonicTracks && a.naiveSplitLaneCount > trackCap))) ||
        (voiceCap > 0 && a.sourcePeakPolyphony > voiceCap))) {
@@ -1511,8 +1517,8 @@ AdaptationAnalysis analyzeAdaptation(const HubScore& score, const play::AkaoBank
                          std::to_string(a.limits.usableSampleRamBytes / 1024u) + " KiB).");
   }
 
-  a.needsAnyAdaptation = downgrade && (a.needsMultisampleBake || a.needsChordAdaptation ||
-                                       a.needsTrackDownmix || a.needsSampleOptimization);
+  a.needsAnyAdaptation = a.needsMultisampleBake || a.needsChordAdaptation ||
+                         a.needsTrackDownmix || a.needsSampleOptimization;
   return a;
 }
 

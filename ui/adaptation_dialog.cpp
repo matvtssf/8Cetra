@@ -660,6 +660,7 @@ void AdaptationDialog::recomputePreview() {
       QStringLiteral("color: %1; font-weight: 600;")
           .arg((result_.fitsRamLimit ? theme_.textPrimary : theme_.danger).name()));
 
+  ramMeter_->setVisible(lim.usableSampleRamBytes > 0);
   ramMeter_->setValues(result_.estimatedTargetSampleBytes, lim.usableSampleRamBytes);
 
   // Refresh per-sample estimated sizes column dynamically.

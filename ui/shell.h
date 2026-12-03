@@ -2791,8 +2791,15 @@ class MainWindow : public QMainWindow {
   bool maybeAdaptHubForTarget(akseq::hub::HubScore& hubScore,
                               std::shared_ptr<const akseq::play::AkaoBank>& bank,
                               const std::string& target, bool interactive, bool forceDialog);
+  bool applyAdaptedHubToSession(akseq::hub::HubScore adaptedHub,
+                                std::shared_ptr<const akseq::play::AkaoBank> adaptedBank,
+                                const std::string& target, bool bankOptimized);
+  void maybeOfferTargetAdaptation(const char* reason);
   akseq::hub::AdaptationOptions lastAdaptationOptions_;
   bool hasLastAdaptationOptions_ = false;
+  bool targetAdaptationApplied_ = false;
+  bool adaptationOfferedInCurrentChange_ = false;
+  std::string lastAdaptationModalDecision_;
   std::vector<std::string> adaptationReport_;
   static std::size_t applyProgramTransposeToSequence(akseq::codec::akao::Sequence& seq,
                                                      const std::map<int, int>& transpose,

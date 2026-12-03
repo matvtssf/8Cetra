@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -200,6 +201,81 @@ void testWiiShopLikeToFf7() {
     if (trackMaxPolyphony(t) > 1) allMono = false;
   }
   check(allMono, "wii->ff7: every FF7 track is strictly monophonic");
+}
+
+// THE USER'S Wii SHOP REPORT (2026-12-02). `SEQ_4` is 12 tracks / 1326 notes with 5 polyphonic tracks, and
+// converting it to Impulse Tracker — one note per channel — dropped 486 lower chord notes. IT is NOT a
+// hardware downgrade (its tier is Host, ABOVE the GameCube it came from), so `analyzeAdaptation`'s old
+// `downgrade && limits.monophonicTracks` gate never fired for gc/wii -> it and the Adaptation modal was
+// never offered. The gate now keys on the target's own track model: any polyphonic score bound for a
+// one-note-per-track writer needs the chord adaptation, whatever the hardware tiers say.
+void testWiiShopLikeToIt() {
+  const akseq::hub::AdaptationTargetLimits limits = akseq::hub::targetLimitsForDriver("it");
+  check(limits.monophonicTracks, "wii->it: IT target limits are monophonic (one note per channel)");
+  check(limits.maxTracks == 64, "wii->it: IT track ceiling is 64");
+  check(limits.usableSampleRamBytes == 0u, "wii->it: software mixer states no sample-RAM ceiling");
+
+  std::size_t totalNotes = 0;
+  const auto score = buildWiiShopLikeScore(totalNotes);
+  const auto analysis = akseq::hub::analyzeAdaptation(score, nullptr, "it");
+  check(analysis.sourceTrackCount == 12, "wii->it: 12 source tracks");
+  check(analysis.polyphonicTrackCount == 5, "wii->it: 5 polyphonic tracks");
+  check(analysis.sourcePeakPolyphony <= 17, "wii->it: global peak <= 17");
+  check(analysis.needsChordAdaptation,
+        "wii->it: needs chord adaptation although IT is not a hardware downgrade");
+  check(analysis.needsAnyAdaptation, "wii->it: the modal must be offered at target selection");
+  check(!analysis.needsSampleOptimization, "wii->it: no sample optimization (no memory ceiling to fit)");
+  check(!analysis.needsTrackDownmix, "wii->it: 26 naive lanes fit IT's 64 tracks, so no downmix");
+
+  const auto opts = akseq::hub::recommendedAdaptationOptions(analysis);
+  const auto res = akseq::hub::applyAdaptation(score, nullptr, "it", opts);
+  check(res.outputTrackCount == 26u, "wii->it: 26 output tracks (one lane per chord voice)");
+  check(res.fitsTrackLimit, "wii->it: 26 tracks fit the 64-track ceiling");
+  check(res.droppedNotes == 0u, "wii->it: zero dropped notes (the 486-note loss is gone)");
+  check(res.keptNotes == totalNotes, "wii->it: keptNotes equals totalNotes");
+  bool allMono = true;
+  for (const auto& t : res.score.tracks) {
+    if (trackMaxPolyphony(t) > 1) allMono = false;
+  }
+  check(allMono, "wii->it: every IT track is strictly monophonic");
+}
+
+// EVERY monophonic output driver, not only the hardware-downgrade ones. A song imported from a HOST driver
+// (midi / nds / gc) sits at or above every console target's tier, so `isHardwareDowngrade` answers "no
+// downgrade" for e.g. gc -> it or gc -> smw and the old gate stayed silent. gc is the control: it sounds
+// polyphonic tracks itself, so it must never ask for a chord adaptation.
+void testPolyphonicToAllMonophonicDrivers() {
+  const char* const polySources[] = {"midi", "nds", "gc"};
+  const char* const monoTargets[] = {"it",  "ff7", "ff8", "ff9", "ffx", "n64",
+                                     "ff4", "ff5", "ff6", "ct",  "smw"};
+  for (const char* source : polySources) {
+    // A two-track score whose first track holds a three-note chord: the simplest shape a
+    // one-note-per-track writer cannot hold.
+    akseq::hub::HubScore score;
+    score.provenance.sourceDriver = source;
+    score.timing.ticksPerQuarter = 48;
+    score.timing.lengthTicks = 192;
+    akseq::hub::HubTrack chords;
+    chords.id = 0;
+    chords.notes.push_back(akseq::hub::HubNote{0, 96, 60.0, 1.0, false});
+    chords.notes.push_back(akseq::hub::HubNote{0, 96, 64.0, 1.0, false});
+    chords.notes.push_back(akseq::hub::HubNote{0, 96, 67.0, 1.0, false});
+    score.tracks.push_back(std::move(chords));
+    akseq::hub::HubTrack melody;
+    melody.id = 1;
+    melody.notes.push_back(akseq::hub::HubNote{96, 48, 72.0, 1.0, false});
+    score.tracks.push_back(std::move(melody));
+
+    for (const char* target : monoTargets) {
+      const auto analysis = akseq::hub::analyzeAdaptation(score, nullptr, target);
+      const std::string label =
+          std::string(source) + "->" + target + ": polyphonic song asks for chord adaptation";
+      check(analysis.needsChordAdaptation, label.c_str());
+    }
+    const auto gcAnalysis = akseq::hub::analyzeAdaptation(score, nullptr, "gc");
+    const std::string gcLabel = std::string(source) + "->gc: polyphonic target never asks for chords";
+    check(!gcAnalysis.needsChordAdaptation, gcLabel.c_str());
+  }
 }
 
 void test24TrackToFf6Policies() {
@@ -396,6 +472,8 @@ void testHardwareDowngradeGating() {
 
 int main() {
   testWiiShopLikeToFf7();
+  testWiiShopLikeToIt();
+  testPolyphonicToAllMonophonicDrivers();
   test24TrackToFf6Policies();
   testSampleRamAutoFitAndPitch();
   testHardwareDowngradeGating();

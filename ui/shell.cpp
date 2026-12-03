@@ -15336,6 +15336,13 @@ void MainWindow::onDriverChange(const QString& driverId) {
   // converting a song from one driver's data to another's is migration, which is still a to-do — the same
   // boundary the deleted placeholder hint used to describe, now stated where it actually applies instead of
   // on a control that could not do anything.
+  // Restore lossless pre-adaptation base when changing output drivers so consecutive switches
+  // (e.g. GC -> FF6 -> IT or GC -> IT -> GC) always analyze and adapt from the unarranged source.
+  if (hasSong() && targetAdaptationApplied_ && hasUnarrangedBase_ && !undo_.canUndo()) {
+    captureOrRestoreUnarrangedBase();
+    targetAdaptationApplied_ = false;
+    undo_.reset(seq_);
+  }
   currentDriverId_ = picked;
   // AND THE PSF EXPORT'S DEFAULT MOVES WITH IT: a session in FF9 output mode exports FF9 by default (the
   // Export dialog is seeded from this id), which is the whole point of choosing the output driver.
@@ -22576,6 +22583,20 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     auto* dialog = new DriverChangeDialog(theme_, this);
     dialog->setDriverId(currentDriverId_);
     return dialog;
+  }
+  if (which == QLatin1String("adaptation")) {
+    const akseq::hub::HubScore& shotScore =
+        (hasUnarrangedBase_ && !unarrangedBaseHubScore_.tracks.empty()) ? unarrangedBaseHubScore_
+                                                                        : sessionHubScore_;
+    const akseq::play::AkaoBank* bankPtr =
+        (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_.get()
+                                                                      : playback_.bank();
+    const akseq::hub::AdaptationAnalysis shotAnalysis =
+        akseq::hub::analyzeAdaptation(shotScore, bankPtr, currentDriverId_);
+    const akseq::hub::AdaptationOptions shotOpts =
+        akseq::hub::recommendedAdaptationOptions(shotAnalysis);
+    return new akseq::ui::AdaptationDialog(theme_, shotScore, bankPtr, currentDriverId_, shotOpts, false,
+                                           this);
   }
   // THE EXPORT HARDWARE-LIMIT MODAL (docs/87 §3). Built from the SESSION's live target and figures, with a
   // track count one above the budget when the loaded song already fits — the photograph then shows the state
@@ -32328,6 +32349,8 @@ void MainWindow::clearUnarrangedBase() noexcept {
   unarrangedBaseHubDivergent_ = false;
   hasLastAdaptationOptions_ = false;
   lastAdaptationOptions_ = {};
+  targetAdaptationApplied_ = false;
+  lastAdaptationModalDecision_.clear();
   adaptationReport_.clear();
 }
 
@@ -32424,6 +32447,7 @@ bool MainWindow::maybeAdaptHubForTarget(akseq::hub::HubScore& hubScore,
       hasLastAdaptationOptions_ ? lastAdaptationOptions_
                                 : akseq::hub::recommendedAdaptationOptions(analysis);
   const akseq::play::AkaoBank* bankPtr = bank.get();
+  adaptationOfferedInCurrentChange_ = true;
   akseq::ui::AdaptationDialog dialog(theme_, hubScore, bankPtr, target, initialOpts, false, this);
   dialog.setAuditionCallback(
       [this, bankPtr, target](std::size_t artIdx,
@@ -32440,6 +32464,142 @@ bool MainWindow::maybeAdaptHubForTarget(akseq::hub::HubScore& hubScore,
   hasLastAdaptationOptions_ = true;
   adaptationReport_ = result.report;
   return true;
+}
+
+bool MainWindow::applyAdaptedHubToSession(akseq::hub::HubScore adaptedHub,
+                                          std::shared_ptr<const akseq::play::AkaoBank> adaptedBank,
+                                          const std::string& target,
+                                          bool bankOptimized) {
+  sessionHubScore_ = std::move(adaptedHub);
+  sessionHubAttempted_ = true;
+  sessionHubDivergent_ = true;
+  targetAdaptationApplied_ = true;
+
+  const akseq::hub::AdaptationTargetLimits lim = akseq::hub::targetLimitsForDriver(target);
+  akseq::hub::PsxRealizeOptions realizeOpts;
+  realizeOpts.sourceDriverId = driverId_;
+  realizeOpts.targetDriverId = target;
+  realizeOpts.bakeMultiSampleForTarget = false;
+  realizeOpts.splitPolyphonicTracks = false;
+  realizeOpts.maxTracks =
+      lim.maxTracks > 0 ? static_cast<std::size_t>(lim.maxTracks) : 63u;
+  const akseq::hub::PsxRealizeResult realized =
+      akseq::hub::realizePsxSequence(sessionHubScore_, realizeOpts);
+  if (realized.ok) {
+    seq_ = realized.sequence;
+    clearVelocityExtension();
+  }
+
+  const auto keepN64Native =
+      (!bankOptimized && target == "n64" && driverId_ == "n64" && !targetBankMapApplied_ &&
+       !sourceConvertActive_)
+          ? playback_.n64NativeBank()
+          : nullptr;
+  const auto keepGcNative =
+      (!bankOptimized && !targetBankMapApplied_ && !sourceConvertActive_)
+          ? playback_.gcNativeMaterial()
+          : nullptr;
+  if (bankOptimized || (keepGcNative == nullptr && keepN64Native == nullptr)) {
+    playback_.clearSdspMaterial();
+  }
+
+  auto hubSampleIdsCompatible = [&](const akseq::hub::HubScore& score) {
+    if (target == "gc") return true;
+    if (target == "it" && keepGcNative != nullptr && !keepGcNative->samples.empty()) return true;
+    for (const auto& sample : score.samples) {
+      if (sample.id.rfind("psx:smp:", 0) != 0) return false;
+    }
+    return true;
+  };
+  if (hubSampleIdsCompatible(sessionHubScore_)) {
+    playback_.setHubOverrideForNextLoad(sessionHubScore_);
+  }
+
+  std::shared_ptr<const akseq::play::AkaoBank> bankToLoad = std::move(adaptedBank);
+  if (bankToLoad == nullptr) {
+    bankToLoad = (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty())
+                     ? loadedSourceBank_
+                     : playback_.sharedBank();
+  }
+  if (bankToLoad != nullptr || keepGcNative != nullptr || keepN64Native != nullptr) {
+    std::string loadError;
+    if (playback_.load(seq_, flattened_, loadedPlaybackSeconds_, loadedFadeSeconds_, &loadError,
+                       bankToLoad, "adapted bank (" + target + ")", false, false,
+                       playback_.n64ReverbSystem(), playback_.n64ReverbPreset(), keepN64Native,
+                       keepGcNative, playback_.n64NotePoolSize())) {
+      clearAudioAlert();
+    }
+    if (instruments_ != nullptr) applyInstrumentPaneModel();
+    applyMixer();
+    applyMuteSolo();
+  }
+  undo_.reset(seq_);
+  refreshFromModel();
+  refreshSongPanel();
+  return true;
+}
+
+void MainWindow::maybeOfferTargetAdaptation(const char* reason) {
+  if (!hasSong()) return;
+  if (adaptationOfferedInCurrentChange_) return;
+  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) {
+    const akseq::driver::HubCarrierResult projected =
+        akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_));
+    if (projected.projected && !projected.score.tracks.empty()) {
+      sessionHubScore_ = projected.score;
+      sessionHubReport_ = projected.report;
+      sessionHubAttempted_ = true;
+    }
+  }
+  if (sessionHubScore_.tracks.empty()) {
+    lastAdaptationModalDecision_ = "skipped: no hub score";
+    return;
+  }
+
+  const std::string target = currentDriverId_;
+  std::shared_ptr<const akseq::play::AkaoBank> bank =
+      (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_
+                                                                   : playback_.sharedBank();
+  const akseq::hub::AdaptationAnalysis analysis =
+      akseq::hub::analyzeAdaptation(sessionHubScore_, bank.get(), target);
+
+  const std::string reasonStr = (reason != nullptr) ? std::string(reason) : std::string("driver change");
+  if (suppressModals_) {
+    if (!analysis.needsChordAdaptation) {
+      lastAdaptationModalDecision_ =
+          "skipped (" + reasonStr + "): headless run has no chord adaptation need";
+      return;
+    }
+    captureOrRestoreUnarrangedBase();
+    akseq::hub::HubScore workingHub = sessionHubScore_;
+    if (maybeAdaptHubForTarget(workingHub, bank, target, /*interactive=*/false,
+                               /*forceDialog=*/false)) {
+      applyAdaptedHubToSession(std::move(workingHub), bank, target, /*bankOptimized=*/false);
+      lastAdaptationModalDecision_ =
+          "auto-adapted chords (" + reasonStr + "): " + driverId_ + " -> " + target;
+    }
+    return;
+  }
+
+  if (!analysis.needsAnyAdaptation) {
+    lastAdaptationModalDecision_ =
+        "skipped (" + reasonStr + "): target '" + target + "' needs no adaptation";
+    return;
+  }
+  captureOrRestoreUnarrangedBase();
+  akseq::hub::HubScore workingHub = sessionHubScore_;
+  const std::shared_ptr<const akseq::play::AkaoBank> origBank = bank;
+  const bool accepted =
+      maybeAdaptHubForTarget(workingHub, bank, target, /*interactive=*/true, /*forceDialog=*/false);
+  if (accepted) {
+    const bool bankOptimized = (bank != origBank);
+    applyAdaptedHubToSession(std::move(workingHub), bank, target, bankOptimized);
+    lastAdaptationModalDecision_ =
+        "accepted (" + reasonStr + "): " + driverId_ + " -> " + target;
+  } else {
+    lastAdaptationModalDecision_ =
+        "cancelled (" + reasonStr + "): " + driverId_ + " -> " + target;
+  }
 }
 
 void MainWindow::openAdaptationDialog() {
@@ -32462,41 +32622,10 @@ void MainWindow::openAdaptationDialog() {
   std::shared_ptr<const akseq::play::AkaoBank> bank =
       (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_
                                                                    : playback_.sharedBank();
+  const std::shared_ptr<const akseq::play::AkaoBank> origBank = bank;
   if (!maybeAdaptHubForTarget(workingHub, bank, currentDriverId_, true, true)) return;
-  sessionHubScore_ = std::move(workingHub);
-  sessionHubAttempted_ = true;
-  sessionHubDivergent_ = true;
-  akseq::hub::PsxRealizeOptions realizeOpts;
-  realizeOpts.sourceDriverId = driverId_;
-  realizeOpts.targetDriverId = currentDriverId_;
-  realizeOpts.bakeMultiSampleForTarget = false;
-  realizeOpts.splitPolyphonicTracks = false;
-  const akseq::hub::PsxRealizeResult realized =
-      akseq::hub::realizePsxSequence(sessionHubScore_, realizeOpts);
-  if (realized.ok) {
-    seq_ = realized.sequence;
-  }
-  if (bank != nullptr) {
-    playback_.clearSdspMaterial();
-    auto hubIdsArePsx = [](const akseq::hub::HubScore& score) {
-      for (const auto& sample : score.samples) {
-        if (sample.id.rfind("psx:smp:", 0) != 0) return false;
-      }
-      return true;
-    };
-    if (hubIdsArePsx(sessionHubScore_)) {
-      playback_.setHubOverrideForNextLoad(sessionHubScore_);
-    }
-    std::string loadError;
-    playback_.load(seq_, flattened_, loadedPlaybackSeconds_, loadedFadeSeconds_, &loadError, bank,
-                   "adapted bank (" + currentDriverId_ + ")");
-    if (instruments_ != nullptr) applyInstrumentPaneModel();
-    applyMixer();
-    applyMuteSolo();
-  }
-  undo_.reset(seq_);
-  refreshFromModel();
-  refreshSongPanel();
+  const bool bankOptimized = (bank != origBank);
+  applyAdaptedHubToSession(std::move(workingHub), bank, currentDriverId_, bankOptimized);
 }
 
 std::size_t MainWindow::applyProgramTransposeToSequence(
@@ -32818,45 +32947,46 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
 // a new translation question, and its import modal answered for the import, not for this target.
 void MainWindow::maybeOfferTargetLibraryMapping(const char* reason, bool legacyImportAlreadyMapped) {
   if (!hasSong()) return;
-  // A HEADLESS RUN NEVER AUTO-ANSWERS A MAP. The modal question is a USER gesture; a check that wants the
-  // mapping asks for it by name (`mapLoadedSongIntoOutputTarget`, or the `--selftest-mapping-matrix` sweep).
-  // Without this guard every existing selftest that loads a cross-system source silently converted it
-  // (measured: the NES import's ff9-target case replaced its 49-voice bank with the 20-row FF9 library and
-  // failed a check that was green before this round). `suppressModals_` is the project's one "no user can
-  // click this" switch, already true for every `--selftest-*`/`--report`/`--export-psf` run.
-  if (suppressModals_) {
-    lastMappingModalDecision_ =
-        "not auto-answered: a check run never maps without asking by name (PASS)";
-    return;
-  }
-  const std::string source = driverId_;
-  const std::string target = currentDriverId_;
-  if (target == source) {
-    lastMappingModalDecision_ =
-        "skipped: " + source + " -> " + target + " is the same music system (PASS)";
-    return;
-  }
-  if (target == "it") {
-    lastMappingModalDecision_ = "skipped: " + source +
-                                " -> it; Impulse Tracker output is the mapping exception (its sound library "
-                                "is the module's own samples, not a game's)";
-    return;
-  }
-  if (legacyImportAlreadyMapped && target == "ff7" &&
-      (source == "ff8" || source == "ff9" || source == "ff4" || source == "ff5" || source == "ff6" ||
-       source == "ff1" || source == "ff2" || source == "ff3")) {
-    lastMappingModalDecision_ = "skipped: the " + source +
-                                " import's own mapping modal already maps into FF7's samples (PASS)";
-    return;
-  }
-  const bool applied = mapLoadedSongIntoOutputTarget(reason);
-  if (targetBankModalOffered_) {
-    lastMappingModalDecision_ =
-        applied ? ("shown: " + source + " -> " + target + " mapped onto the target library (PASS)")
-                : ("shown: " + source + " -> " + target + " modal answered, no mapping applied: " +
-                   targetBankMappingSummary_);
-  } else {
-    lastMappingModalDecision_ = "not offered: " + targetBankMappingSummary_;
+  adaptationOfferedInCurrentChange_ = false;
+  do {
+    if (suppressModals_) {
+      lastMappingModalDecision_ =
+          "not auto-answered: a check run never maps without asking by name (PASS)";
+      break;
+    }
+    const std::string source = driverId_;
+    const std::string target = currentDriverId_;
+    if (target == source) {
+      lastMappingModalDecision_ =
+          "skipped: " + source + " -> " + target + " is the same music system (PASS)";
+      break;
+    }
+    if (target == "it") {
+      lastMappingModalDecision_ = "skipped: " + source +
+                                  " -> it; Impulse Tracker output is the mapping exception (its sound library "
+                                  "is the module's own samples, not a game's)";
+      break;
+    }
+    if (legacyImportAlreadyMapped && target == "ff7" &&
+        (source == "ff8" || source == "ff9" || source == "ff4" || source == "ff5" || source == "ff6" ||
+         source == "ff1" || source == "ff2" || source == "ff3")) {
+      lastMappingModalDecision_ = "skipped: the " + source +
+                                  " import's own mapping modal already maps into FF7's samples (PASS)";
+      break;
+    }
+    const bool applied = mapLoadedSongIntoOutputTarget(reason);
+    if (targetBankModalOffered_) {
+      lastMappingModalDecision_ =
+          applied ? ("shown: " + source + " -> " + target + " mapped onto the target library (PASS)")
+                  : ("shown: " + source + " -> " + target + " modal answered, no mapping applied: " +
+                     targetBankMappingSummary_);
+    } else {
+      lastMappingModalDecision_ = "not offered: " + targetBankMappingSummary_;
+    }
+  } while (false);
+
+  if (!adaptationOfferedInCurrentChange_) {
+    maybeOfferTargetAdaptation(reason);
   }
 }
 
@@ -34375,6 +34505,42 @@ std::vector<std::string> MainWindow::adaptationSelfTest() {
     return total;
   };
 
+  // The most notes a single hub track sounds at once. 1 means the lane is strictly monophonic, which is what an
+  // Impulse Tracker channel can hold; the same sweep the analyzer uses, so a lane that still overlaps is caught
+  // by the shell check rather than only by the core test.
+  const auto trackPeakNotes = [](const akseq::hub::HubTrack& track) {
+    std::vector<std::pair<std::int32_t, int>> edges;
+    edges.reserve(track.notes.size() * 2u);
+    for (const auto& note : track.notes) {
+      const std::int32_t start = std::max<std::int32_t>(0, note.startTick);
+      edges.emplace_back(start, +1);
+      edges.emplace_back(start + std::max<std::int32_t>(1, note.durationTicks), -1);
+    }
+    std::stable_sort(edges.begin(), edges.end(), [](const auto& a, const auto& b) {
+      if (a.first != b.first) return a.first < b.first;
+      return a.second < b.second;
+    });
+    int current = 0;
+    int peak = 0;
+    for (const auto& edge : edges) {
+      current += edge.second;
+      if (edge.second > 0 && current > peak) peak = current;
+    }
+    return peak;
+  };
+
+  const auto hubNoteCount = [](const akseq::hub::HubScore& hub) {
+    std::size_t total = 0;
+    for (const auto& track : hub.tracks) total += track.notes.size();
+    return total;
+  };
+
+  const auto hubPeakPolyphony = [&trackPeakNotes](const akseq::hub::HubScore& hub) {
+    int peak = 0;
+    for (const auto& track : hub.tracks) peak = std::max(peak, trackPeakNotes(track));
+    return peak;
+  };
+
   // Case 1: Wii Shop Channel SEQ_4 -> FF7 (split chords, <=24 tracks, preserve all 1326 notes, live peak > 100)
   const std::filesystem::path shopPath = std::filesystem::path("gc") / "wiishop";
   std::error_code shopEc;
@@ -34504,6 +34670,72 @@ std::vector<std::string> MainWindow::adaptationSelfTest() {
     }
   } else {
     out.push_back("adaptation prelude->ff6: SKIP FF7PSF/101 fixture absent");
+  }
+
+  // Case 1c: THE USER'S REPORTED PATH, BY CLICK (2026-12-02). Wii Shop SEQ_4 is 12 tracks / 1326 notes with 5
+  // polyphonic tracks; Impulse Tracker sounds ONE note per channel, so the old gate (which only offered the
+  // chord adaptation on a HARDWARE downgrade, and IT is a Host-tier target ABOVE the GameCube that made the
+  // song) never asked: the export then dropped 486 lower chord notes. This drives
+  // `changeDriverAfterLoadForCheck`, the same path a Change click takes, so the offer happens at TARGET
+  // SELECTION and the check fails if only the export path adapts. Then it changes back to gc: switching away
+  // must restore the lossless 12-track source (chords and all), not leave the 26 mono lanes in place.
+  //
+  // THIS CASE RUNS LAST, ON PURPOSE. It ends by switching the output driver back to gc, but the
+  // target-selection adaptation it exercises rebuilds the session hub and the playback bank on the way, and the
+  // FF6 case above measures its sample budget through that same session hub — a measurement this case must not
+  // perturb.
+  //
+  // THE BASELINE IS RE-ESTABLISHED, NOT ASSUMED. The FF7 case leaves the session adapted (24 realized lanes over
+  // a mono hub) and a re-open of the SAME set resolves its output target from the driver still in force, so the
+  // first thing this case does is switch back to the gc source and measure there.
+  std::error_code shopItEc;
+  if (std::filesystem::exists(shopPath, shopItEc)) {
+    QString err;
+    if (!openGcSource(shopPath, 4, &err)) {
+      out.push_back("adaptation wii->it: FAIL openGcSource: " + err.toStdString());
+      ok = false;
+    } else if (changeDriverAfterLoadForCheck(QStringLiteral("gc")) != "gc") {
+      out.push_back("adaptation wii->it: FAIL could not restore the gc source driver");
+      ok = false;
+    } else {
+      const std::size_t sourceTracks = seq_.tracks.size();
+      const std::size_t sourceNotes = countSeqNotes(seq_);
+      const int sourceHubPeak = hubPeakPolyphony(sessionHubScore_);
+      const std::string picked = changeDriverAfterLoadForCheck(QStringLiteral("it"));
+      const std::size_t itTracks = seq_.tracks.size();
+      const std::size_t itNotes = countSeqNotes(seq_);
+      const std::size_t itHubNotes = hubNoteCount(sessionHubScore_);
+      const int itHubPeak = hubPeakPolyphony(sessionHubScore_);
+      const int itPeak = playback_.debugRenderLivePeak(22050);
+      const bool hasGcNative = playback_.gcNativeMaterial() != nullptr;
+      const bool itPass = picked == "it" && sourceTracks == 12u && itTracks > sourceTracks &&
+                          itTracks <= 64u && itNotes == 1326u && itHubNotes == 1326u &&
+                          itHubPeak <= 1 && hasGcNative && itPeak > 100;
+      if (!itPass) ok = false;
+      out.push_back(std::string("adaptation wii->it: ") + (itPass ? "PASS" : "FAIL") +
+                    " driver=" + picked + " tracks=" + std::to_string(itTracks) + " of " +
+                    std::to_string(sourceTracks) + " hubTracks=" +
+                    std::to_string(sessionHubScore_.tracks.size()) + " notes=" +
+                    std::to_string(itNotes) + "/" + std::to_string(itHubNotes) + " hubPeak=" +
+                    std::to_string(itHubPeak) + " gcNative=" + std::to_string(hasGcNative ? 1 : 0) +
+                    " peak=" + std::to_string(itPeak) + " decision=" + lastAdaptationModalDecision_);
+
+      const std::string back = changeDriverAfterLoadForCheck(QStringLiteral("gc"));
+      const std::size_t restoredTracks = seq_.tracks.size();
+      const std::size_t restoredNotes = countSeqNotes(seq_);
+      const int restoredHubPeak = hubPeakPolyphony(sessionHubScore_);
+      const bool backPass = back == "gc" && restoredTracks == sourceTracks &&
+                            restoredNotes == sourceNotes && restoredHubPeak == sourceHubPeak;
+      if (!backPass) ok = false;
+      out.push_back(std::string("adaptation wii->it->gc: ") + (backPass ? "PASS" : "FAIL") +
+                    " driver=" + back + " tracks=" + std::to_string(restoredTracks) + " of " +
+                    std::to_string(sourceTracks) + " notes=" + std::to_string(restoredNotes) + "/" +
+                    std::to_string(sourceNotes) + " hubPeak=" + std::to_string(restoredHubPeak) +
+                    " of " + std::to_string(sourceHubPeak) + " decision=" +
+                    lastAdaptationModalDecision_);
+    }
+  } else {
+    out.push_back("adaptation wii->it: SKIP gc/wiishop fixture absent");
   }
 
   suppressModals_ = prevSuppress;
