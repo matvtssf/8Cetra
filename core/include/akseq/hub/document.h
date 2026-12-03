@@ -36,6 +36,10 @@ namespace akseq::play {
 struct AkaoBank;
 }
 
+namespace akseq::edit {
+class NoteVelocities;
+}
+
 namespace akseq::hub {
 
 struct DocumentProjectionOptions {
@@ -50,6 +54,10 @@ struct DocumentProjectionOptions {
   std::optional<std::int32_t> loopEndTick;
   HubLoopKind loopKind = HubLoopKind::None;
   int loopExecutions = 1;
+  // THE INPUT DRIVER'S PER-NOTE VELOCITY SIDE TABLE (IT/MIDI/N64/NDS). It is not part of the Sequence, so
+  // the dispatch forwards it to the adapters that can use it; absent means every note keeps the source's own
+  // operand velocity (or the hub default where the source has none).
+  const akseq::edit::NoteVelocities* velocities = nullptr;
 };
 
 struct DocumentProjectionResult {

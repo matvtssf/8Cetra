@@ -677,6 +677,8 @@ Result<NdsImport> importNds(std::span<const std::uint8_t> image, std::uint32_t i
           note.duration = plan.noteTicks;
           note.deltaTime = std::max(plan.noteTicks, 1);
           note.operandBytes = 0;
+          // THE SOURCE VELOCITY RIDES THE MODEL EVENT for the hub/export, beside the A8 bake the Player reads.
+          if (event.velocity > 0) note.velocity = clampInt(event.velocity, 1, 127);
           events.push_back(note);
           ++stats.notes;
           ++state.notesOnTrack;

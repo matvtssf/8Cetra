@@ -23,6 +23,10 @@ namespace akseq::play {
 struct AkaoBank;
 }
 
+namespace akseq::edit {
+class NoteVelocities;
+}
+
 namespace akseq::hub {
 
 struct SnesProjectionOptions {
@@ -31,6 +35,8 @@ struct SnesProjectionOptions {
   std::string sourceContainer;
   std::string decodedAt;        // ISO-8601, caller-supplied so the projection stays deterministic
   bool nativeAnchor = true;
+  // See PsxProjectionOptions::velocities: the same side table, carried by the same AKAO-model walk.
+  const akseq::edit::NoteVelocities* velocities = nullptr;
 };
 
 struct SnesProjectionResult {

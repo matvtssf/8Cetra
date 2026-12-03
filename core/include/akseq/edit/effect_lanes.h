@@ -422,6 +422,10 @@ class NoteVelocities {
   [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
   [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
   void clear() noexcept { entries_.clear(); }
+  // A DETERMINISTIC FINGERPRINT OF EVERY STORED ENTRY, for the session hub carrier's change signature: a
+  // velocity drag changes a value without changing the entry count, so a count alone would leave the hub
+  // describing the pre-edit accents. FNV-1a over (track, offset, velocity) in the table's sorted order.
+  [[nodiscard]] std::uint64_t contentHash() const noexcept;
 
  private:
   struct Entry {

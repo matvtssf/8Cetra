@@ -325,6 +325,8 @@ int main(int argc, char** argv) {
                         parser.isSet(opts.consolidateToOption) ||
                         parser.isSet(QStringLiteral("export-psf")) ||
                         parser.isSet(QStringLiteral("export-psf-dialog")) ||
+                        parser.isSet(opts.exportMidSf2Option) ||
+                        parser.isSet(opts.exportHubOption) ||
                         parser.isSet(QStringLiteral("ui-strings")) ||
                         parser.isSet(opts.mcpPortOption) ||
                         parser.isSet(opts.nesRomOption) ||
@@ -1431,6 +1433,10 @@ int main(int argc, char** argv) {
   // other export was still running (measured: `--export-hub` + `--export-mid-sf2` wrote only the hub, and a
   // second run left a process holding the exe). One shared counter decides which one is last.
   auto pendingExports = std::make_shared<int>(0);
+  // ONE FAILURE FLAG FOR THE PAIR. Each timer used to decide the process exit code from its OWN result, so a
+  // failed `--export-mid-sf2` still exited 0 when the hub dump (which ran later and succeeded) was the last to
+  // fire - the audit's "exit-masks-failure" finding. The code is the verdict on BOTH requested exports.
+  auto anyExportFailed = std::make_shared<bool>(false);
   if (parser.isSet(opts.exportMidSf2Option)) ++*pendingExports;
   if (parser.isSet(opts.exportHubOption)) ++*pendingExports;
 
@@ -1445,7 +1451,7 @@ int main(int argc, char** argv) {
     // the same command line just built.
     const int exportDelayMs = parser.isSet(opts.importMidiOption) ? 2400 : 900;
     QTimer::singleShot(exportDelayMs, &window,
-                       [&window, &app, stem, &quitCleanly, pendingExports]() {
+                       [&window, &app, stem, &quitCleanly, pendingExports, anyExportFailed]() {
       std::string exportError;
       std::vector<std::string> exportReport;
       const bool wrote = window.exportMidiSf2ForCheck(stem, &exportReport, &exportError);
@@ -1453,7 +1459,8 @@ int main(int argc, char** argv) {
       std::printf("export-mid-sf2: %s%s\n", wrote ? "wrote the pair" : "FAILED",
                   exportError.empty() ? "" : (" - " + exportError).c_str());
       std::fflush(stdout);
-      if (--*pendingExports == 0) quitCleanly(wrote ? 0 : 1);
+      if (!wrote) *anyExportFailed = true;
+      if (--*pendingExports == 0) quitCleanly(*anyExportFailed ? 1 : 0);
     });
   }
 
@@ -1464,7 +1471,8 @@ int main(int argc, char** argv) {
     // AFTER the pair's own timer: the hub must describe the session the pair was written from, and a dump that
     // fires first would be a document the export never read.
     const int hubDelayMs = parser.isSet(opts.importMidiOption) ? 3000 : 1400;
-    QTimer::singleShot(hubDelayMs, &window, [&window, &app, path, &quitCleanly, pendingExports]() {
+    QTimer::singleShot(hubDelayMs, &window,
+                       [&window, &app, path, &quitCleanly, pendingExports, anyExportFailed]() {
       std::string error;
       const bool wrote = window.exportHubForCheck(path, &error);
       // THE PROJECTION'S OWN REPORT prints with the dump: the hub is what both exported files describe, and its
@@ -1476,7 +1484,8 @@ int main(int argc, char** argv) {
       std::printf("export-hub: %s%s\n", wrote ? "wrote the session hub" : "FAILED",
                   error.empty() ? "" : (" - " + error).c_str());
       std::fflush(stdout);
-      if (--*pendingExports == 0) quitCleanly(wrote ? 0 : 1);
+      if (!wrote) *anyExportFailed = true;
+      if (--*pendingExports == 0) quitCleanly(*anyExportFailed ? 1 : 0);
     });
   }
 

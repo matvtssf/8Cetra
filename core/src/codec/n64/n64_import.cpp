@@ -1077,6 +1077,10 @@ PendingTrack mapLayerTrack(const std::vector<Event>& channelControls, const MmlL
       note.duration = std::max(plan.noteTicks, 1);
       note.deltaTime = std::max(plan.noteTicks, 1);
       note.operandBytes = 0;
+      // THE SOURCE VELOCITY ALSO RIDES THE MODEL EVENT. The Player reads its note velocity from the operand
+      // (0xA8/0xA9), so this field is not a second bake: it is the source fact the hub projector reads when the
+      // driver did not carry a per-note side table (N64 bakes into Expression by default, docs/200 §200.5.1).
+      if (command.velocity >= 0) note.velocity = clampInt(command.velocity, 1, 127);
       track.events.push_back(note);
       // THE VELOCITY GOES INTO EXACTLY ONE PLACE (docs/200 §200.5.1). The bake above writes the source velocity
       // into 0xA8 Expression because the canonical model has no per-note velocity; pushing it into the note lane as

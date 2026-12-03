@@ -8,7 +8,9 @@
 
 #include "json_lite.h"
 
+#include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -114,6 +116,17 @@ Json number(double value) { return Json::numberValue(value); }
 Json integer(std::int64_t value) { return Json::numberValue(static_cast<double>(value)); }
 Json text(std::string value) { return Json::stringValue(std::move(value)); }
 
+// A HOLD IS NOT A JSON NUMBER. An ADSR lane can legitimately carry a non-finite release (the PSX
+// envelope law's sample-rate formula, N64's "holds for ever"), and `snprintf("%.17g")` writes `inf` or
+// `nan`, which is not valid JSON: the FF8 hub dump was refused by every reader for exactly this reason.
+// The schema stores seconds, so a hold is written as a long finite duration instead - the SF2 writer
+// already clamps every envelope time to 100 s, so this cannot change the exported sound. Negative
+// durations are clamped to zero for the same reason a reader must never see a value it cannot use.
+double finiteSeconds(double value) {
+  if (!std::isfinite(value)) return 1000.0;
+  return value > 0.0 ? value : 0.0;
+}
+
 Json writeProvenance(const HubProvenance& provenance) {
   return Json::objectValue({
       {"source_driver", text(provenance.sourceDriver)},
@@ -190,11 +203,13 @@ Json writeTrack(const HubTrack& track) {
   for (const HubAdsrLane& envelope : track.envelopes) {
     std::vector<std::pair<std::string, Json>> fields{
         {"tick", integer(envelope.tick)},
-        {"attack_seconds", number(envelope.attackSeconds)},
-        {"decay_seconds", number(envelope.decaySeconds)},
-        {"sustain_level", number(envelope.sustainLevel)},
-        {"sustain_decay_seconds", number(envelope.sustainDecaySeconds)},
-        {"release_seconds", number(envelope.releaseSeconds)},
+        {"attack_seconds", number(finiteSeconds(envelope.attackSeconds))},
+        {"decay_seconds", number(finiteSeconds(envelope.decaySeconds))},
+        {"sustain_level", number(std::isfinite(envelope.sustainLevel)
+                                     ? std::clamp(envelope.sustainLevel, 0.0, 1.0)
+                                     : 0.0)},
+        {"sustain_decay_seconds", number(finiteSeconds(envelope.sustainDecaySeconds))},
+        {"release_seconds", number(finiteSeconds(envelope.releaseSeconds))},
         {"exponential_attack", Json::booleanValue(envelope.exponentialAttack)},
     };
     if (envelope.linearRelease) {

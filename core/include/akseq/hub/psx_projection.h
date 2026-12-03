@@ -26,6 +26,10 @@ namespace akseq::play {
 struct AkaoBank;
 }
 
+namespace akseq::edit {
+class NoteVelocities;
+}
+
 namespace akseq::hub {
 
 struct PsxProjectionOptions {
@@ -34,6 +38,11 @@ struct PsxProjectionOptions {
   std::string sourceContainer;
   std::string decodedAt;        // ISO-8601, caller-supplied so the projection stays deterministic
   bool nativeAnchor = true;     // the caller has byte-faithful native bytes for this document
+  // THE INPUT DRIVER'S PER-NOTE VELOCITY SIDE TABLE, when it has one (IT/MIDI/N64/NDS). It is keyed by
+  // (track, the note event's byte offset), which is why the walk applies it while it still has the source
+  // events: a note is a `HubNote` after that loop and its offset is gone. Null means the source states no
+  // per-note velocity, and every note keeps the hub's default.
+  const akseq::edit::NoteVelocities* velocities = nullptr;
 };
 
 struct PsxProjectionResult {

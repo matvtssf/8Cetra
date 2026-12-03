@@ -27,7 +27,8 @@ struct HubCarrierResult {
 };
 
 [[nodiscard]] HubCarrierResult projectToHub(const codec::akao::Sequence& sequence, const play::AkaoBank* bank,
-                                            std::string_view sourceDriverId, std::string_view sourceContainer);
+                                            std::string_view sourceDriverId, std::string_view sourceContainer,
+                                            const edit::NoteVelocities* velocities = nullptr);
 
 // Project `song.sequence` + `song.bank` through the same function and store the outcome in the carrier.
 // Returns true only when the projection succeeded; `song.hubReport` always names what happened.

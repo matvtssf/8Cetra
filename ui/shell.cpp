@@ -5895,7 +5895,8 @@ void MainWindow::applyPersistedPreferences() {
     options.volumeSlidesToExpression = settings.midiSf2VolumeSlides;
     options.effectsToGmCc = settings.midiSf2GmEffects;
     options.loopMarkers = settings.midiSf2LoopMarkers;
-  options.percussionOnDrumChannel = settings.midiSf2PercussionDrumChannel;
+    options.consolidateInstruments = settings.midiSf2ConsolidateInstruments;
+    options.percussionOnDrumChannel = settings.midiSf2PercussionDrumChannel;
     midiSf2Options_ = options;
   }
 
@@ -7896,7 +7897,8 @@ QString MainWindow::psxPlanEquivalenceReportForCheck() {
 bool MainWindow::sessionHubDisagreesWithDocument() const {
   if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return false;
   const akseq::driver::HubCarrierResult documentProjection =
-      akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_));
+      akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_),
+                                  velocities_.get());
   if (!documentProjection.projected) return false;
   const akseq::hub::HubScore& stored = sessionHubScore_;
   const akseq::hub::HubScore& doc = documentProjection.score;
@@ -9483,7 +9485,8 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error, boo
   if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
     const akseq::play::AkaoBank* projectBank = bankOverride ? bankOverride.get() : loadedSourceBank_.get();
     const akseq::driver::HubCarrierResult documentProjection =
-        akseq::driver::projectToHub(seq_, projectBank, driverId_, songPathString(songPath_));
+        akseq::driver::projectToHub(seq_, projectBank, driverId_, songPathString(songPath_),
+                                    velocities_.get());
     if (documentProjection.projected) {
       const auto totalsOf = [](const akseq::hub::HubScore& score, std::size_t* notes,
                                std::size_t* controls) {
@@ -9559,7 +9562,8 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error, boo
   // (re-project from the native document), so a user is never looking at a hub the file and the model disagree about.
   if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
     akseq::driver::HubCarrierResult reprojected =
-        akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_));
+        akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_),
+                                    velocities_.get());
     const auto totals = [](const akseq::hub::HubScore& score, std::size_t* notes, std::size_t* controls) {
       *notes = 0;
       *controls = 0;
@@ -10077,11 +10081,30 @@ void MainWindow::onExportMidiSf2WithOptions(const akseq::exporter::MidiSf2Export
   std::vector<std::string> report;
   std::string failure;
   const bool singleHalf = !(includeSf2 && canWriteSf2);
-  reportIoResult(this, statusBar(),
-                 exportMidiSf2Pair(midiPath, sf2Path, !singleHalf, options, &report,
-                                   &failure),
-                 QString::fromStdString(failure),
+  const bool wrote = exportMidiSf2Pair(midiPath, sf2Path, !singleHalf, options, &report, &failure);
+  reportIoResult(this, statusBar(), wrote, QString::fromStdString(failure),
                  uiText(singleHalf ? "io.midi.export" : "io.sf2.export"));
+  // THE CHANNEL-LIMIT CONSEQUENCE IS SAID WHERE THE USER IS LOOKING (2026-12-03). The report line is not enough
+  // for an interactive export: the file is valid, but a DAW will show shared-channel interference the user did not
+  // ask for. The dialog names the cause and both remedies (several VST instances, or the consolidation option).
+  if (wrote && !suppressModals_ && hasHub) {
+    const akseq::exporter::MidiChannelWrapSummary wrap =
+        akseq::exporter::summarizeMidiChannelWrap(sessionHubScore_, options);
+    if (wrap.wrapped) {
+      statusBar()->showMessage(
+          uiText("export.midi.wrapWarning", {{"parts", std::to_string(wrap.totalMelodicParts)},
+                                             {"channels", std::to_string(wrap.availableChannels)}}),
+          12000);
+      QMessageBox box(this);
+      box.setWindowTitle(uiText("export.midi.postWrapWarningTitle"));
+      box.setIcon(QMessageBox::Warning);
+      box.setText(uiText("export.midi.postWrapWarning",
+                         {{"parts", std::to_string(wrap.totalMelodicParts)},
+                          {"channels", std::to_string(wrap.availableChannels)}}));
+      box.setStyleSheet(theme_.dialogStyleSheet());
+      box.exec();
+    }
+  }
 }
 
 void MainWindow::onExportMidiSf2() { onExportMidiSf2WithOptions(midiSf2ExportOptions(), /*includeSf2=*/true); }
@@ -10658,7 +10681,8 @@ void MainWindow::onExportDialog() {
   const QString stem =
       songPath_.isEmpty() ? QString() : QFileInfo(songPath_).completeBaseName();
   ExportDialog dialog(theme_, stem, QString::fromStdString(driverId_), playback_.totalSeconds(),
-                      QString::fromStdString(currentDriverId_), midiSf2ExportOptions(), this);
+                      QString::fromStdString(currentDriverId_), midiSf2ExportOptions(), this,
+                      &sessionHubScore_);
   // THE SPC DRIVER BASE IS CHOSEN INSIDE THE MODAL, BEFORE OK (the user: "your exports for SPCs are open
   // dialogue boxes, not save as dialogue boxes"). Seeding it here means a loaded `.spc` or a remembered base
   // is already in the row, and after OK the export goes straight to the Save As picker.
@@ -22708,6 +22732,23 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
   if (which == QLatin1String("export-midi-options")) {
     return new MidiSf2OptionsDialog(theme_, midiSf2ExportOptions(), this);
   }
+  // THE MID/SF2 TAB ITSELF, so the channel-limit sentence can be photographed rather than described. The plain
+  // `export` capture keeps opening on the first tab; this one selects the second on the REAL dialog and hands it
+  // the session's hub, which is what the warning is computed from.
+  if (which == QLatin1String("export-midi") || which.startsWith(QLatin1String("export-midi:"))) {
+    QString wanted = which.section(QLatin1Char(':'), 1, 1);
+    if (wanted.isEmpty()) wanted = QString::fromStdString(currentDriverId_);
+    const akseq::config::MusicSystemDriver* system = akseq::config::driverById(wanted.toStdString());
+    const QString systemLabel =
+        system != nullptr ? QString::fromStdString(akseq::loc::tr(system->title)) : QString();
+    const QString title =
+        songPath_.isEmpty() ? QStringLiteral("101 The Prelude") : QFileInfo(songPath_).completeBaseName();
+    auto* dialog = new ExportDialog(theme_, title, systemLabel, playback_.totalSeconds(), wanted,
+                                    midiSf2ExportOptions(), this, &sessionHubScore_);
+    if (auto* tabs = dialog->findChild<QTabWidget*>()) tabs->setCurrentIndex(1);
+    seedExportDialogDriverBase(*dialog);
+    return dialog;
+  }
   if (which == QLatin1String("export") || which.startsWith(QLatin1String("export:"))) {
     QString wanted = which.section(QLatin1Char(':'), 1, 1);  // empty for a plain `export`
     if (wanted.isEmpty()) {
@@ -22728,7 +22769,7 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     const QString title =
         songPath_.isEmpty() ? QStringLiteral("101 The Prelude") : QFileInfo(songPath_).completeBaseName();
     auto* dialog = new ExportDialog(theme_, title, systemLabel, playback_.totalSeconds(), wanted,
-                                    midiSf2ExportOptions(), this);
+                                    midiSf2ExportOptions(), this, &sessionHubScore_);
     // THE DRIVER-BASE ROW IS SEEDED FROM THE SESSION exactly as `onExportDialog` seeds it, so a
     // `--shot-dialog export` capture with `--driver-base` answered photographs the row the user gets
     // (filled, OK enabled) rather than an empty one.
@@ -32554,7 +32595,8 @@ void MainWindow::maybeOfferTargetAdaptation(const char* reason) {
   if (adaptationOfferedInCurrentChange_) return;
   if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) {
     const akseq::driver::HubCarrierResult projected =
-        akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_));
+        akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_),
+                                    velocities_.get());
     if (projected.projected && !projected.score.tracks.empty()) {
       sessionHubScore_ = projected.score;
       sessionHubReport_ = projected.report;
@@ -32616,7 +32658,8 @@ void MainWindow::openAdaptationDialog() {
   if (!hasSong()) return;
   if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) {
     const akseq::driver::HubCarrierResult projected =
-        akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_));
+        akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_),
+                                    velocities_.get());
     if (projected.projected && !projected.score.tracks.empty()) {
       sessionHubScore_ = projected.score;
       sessionHubReport_ = projected.report;
@@ -33659,7 +33702,8 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
   // MULTI-SAMPLE BAKING + TARGET ADAPTATION ON DERIVED TARGET COPY ONLY (unarrangedBaseHubScore_ stays lossless).
   if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) {
     const akseq::driver::HubCarrierResult projected =
-        akseq::driver::projectToHub(seq_, playbackBank.get(), source, songPathString(songPath_));
+        akseq::driver::projectToHub(seq_, playbackBank.get(), source, songPathString(songPath_),
+                                    velocities_.get());
     if (projected.projected && !projected.score.tracks.empty()) {
       sessionHubScore_ = projected.score;
       sessionHubAttempted_ = true;
@@ -36420,7 +36464,8 @@ void MainWindow::refreshSessionHubProjection() {
     return;
   }
   akseq::driver::HubCarrierResult result =
-      akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_));
+      akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_),
+                                  velocities_.get());
   sessionHubScore_ = std::move(result.score);
   sessionHubReport_ = std::move(result.report);
   sessionHubAttempted_ = result.attempted;
@@ -36430,6 +36475,10 @@ std::uint64_t MainWindow::sessionHubDocumentSignature() const {
   std::uint64_t signature = 1469598103934665603ull;
   const auto mix = [&signature](std::uint64_t value) { signature = (signature ^ value) * 1099511628211ull; };
   mix(modelRevision_);
+  // THE VELOCITY SIDE TABLE IS PART OF THE DOCUMENT THE HUB DESCRIBES. A drag changes a value without
+  // changing any byte count, so the table's own fingerprint has to be in the signature or the hub (and the
+  // MIDI it exports) would keep the pre-edit accents.
+  mix(velocities_ != nullptr ? velocities_->contentHash() : 0ull);
   mix(undo_.undoDepth());
   mix(undo_.redoDepth());
   mix(songPath_.size());
@@ -37535,6 +37584,7 @@ void MainWindow::saveViewSettings() {
   settings.midiSf2VolumeSlides = midiSf2Options_.volumeSlidesToExpression;
   settings.midiSf2GmEffects = midiSf2Options_.effectsToGmCc;
   settings.midiSf2LoopMarkers = midiSf2Options_.loopMarkers;
+  settings.midiSf2ConsolidateInstruments = midiSf2Options_.consolidateInstruments;
   settings.midiSf2PercussionDrumChannel = midiSf2Options_.percussionOnDrumChannel;
 
   const bool wroteFit = !userChoseScale_;

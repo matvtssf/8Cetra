@@ -86,6 +86,13 @@ struct MidiSf2ExportOptions {
   bool volumeSlidesToExpression = true;
   // The other level lanes to their General MIDI controllers (pan CC10, reverb send CC91, vibrato CC1).
   bool effectsToGmCc = true;
+  // GIVE EACH DISTINCT INSTRUMENT ONE MIDI TRACK AND CHANNEL, merging the source tracks that play it. The user's
+  // 2026-12-03 request: a song with more parts than MIDI's fifteen melodic channels currently wraps, and a DAW
+  // cannot recover the lost separation from that file. This mode trades that separation for uniqueness: instruments
+  // that shared a channel now get one channel each, and the cost is stated where it happens - all panning effects
+  // are dropped, because two merged parts would otherwise fight over CC10. OFF by default: it changes the file's
+  // track layout, and the user asked for an option, not a new default.
+  bool consolidateInstruments = false;
   // Loop markers in the MIDI file (meta Marker events), so a DAW can loop the song where the source does.
   bool loopMarkers = true;
   // Pitch-wheel (and pan-CC) sampling density for a baked LFO: points per LFO CYCLE.
@@ -177,6 +184,19 @@ struct HubExportProgramPoint {
   std::int32_t tick = 0;
   int variant = 0;
 };
+
+// WHETHER THE MIDI FILE WILL SHARE CHANNELS. MIDI has fifteen melodic channels (channel 10 is the kit); the writer
+// assigns one per part, and past fifteen the extra parts share. `totalMelodicParts` is what the chosen options
+// allocate (one per source track normally, one per distinct instrument when consolidation is on), so the warning the
+// Export dialog shows and the warning the writer's report prints describe the same file.
+struct MidiChannelWrapSummary {
+  int totalMelodicParts = 0;
+  int availableChannels = 15;
+  int sharedChannels = 0;
+  bool wrapped = false;
+};
+[[nodiscard]] MidiChannelWrapSummary summarizeMidiChannelWrap(const hub::HubScore& score,
+                                                              const MidiSf2ExportOptions& options);
 
 struct HubExportPlan {
   std::vector<HubExportVariant> variants;

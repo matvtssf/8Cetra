@@ -332,6 +332,10 @@ MidiSf2OptionsDialog::MidiSf2OptionsDialog(const Theme& theme,
   volumeSlides_ = addCheck(7, kVolumeSlidesKey, current.volumeSlidesToExpression);
   gmEffects_ = addCheck(8, kGmEffectsKey, current.effectsToGmCc);
   loopMarkers_ = addCheck(9, kLoopMarkersKey, current.loopMarkers);
+  // ROW 10: INSTRUMENT CONSOLIDATION, OFF BY DEFAULT. It changes the file's track layout, so the user asked
+  // for it as an option rather than as the writer's new default.
+  consolidateInstruments_ = addCheck(10, kConsolidateInstrumentsKey, current.consolidateInstruments);
+  consolidateInstruments_->setObjectName(QStringLiteral("exportMidiConsolidateInstruments"));
   column->addWidget(card);
 
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
@@ -357,6 +361,7 @@ akseq::exporter::MidiSf2ExportOptions MidiSf2OptionsDialog::options() const {
   out.volumeSlidesToExpression = volumeSlides_ != nullptr && volumeSlides_->isChecked();
   out.effectsToGmCc = gmEffects_ != nullptr && gmEffects_->isChecked();
   out.loopMarkers = loopMarkers_ != nullptr && loopMarkers_->isChecked();
+  out.consolidateInstruments = consolidateInstruments_ != nullptr && consolidateInstruments_->isChecked();
   out.percussionOnDrumChannel = percussion_ == nullptr || percussion_->currentIndex() == 0;
   return out;
 }
@@ -375,8 +380,13 @@ QString MidiSf2OptionsDialog::summaryFor(const akseq::exporter::MidiSf2ExportOpt
 
 ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const QString& songSystem,
                            double lengthSeconds, const QString& outputDriverId,
-                           const akseq::exporter::MidiSf2ExportOptions& midiOptions, QWidget* parent)
-    : QDialog(parent), theme_(theme), outputDriverId_(outputDriverId), midiSf2Options_(midiOptions) {
+                           const akseq::exporter::MidiSf2ExportOptions& midiOptions, QWidget* parent,
+                           const akseq::hub::HubScore* hubScore)
+    : QDialog(parent),
+      theme_(theme),
+      outputDriverId_(outputDriverId),
+      hubScore_(hubScore),
+      midiSf2Options_(midiOptions) {
   setWindowTitle(text("export.title"));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
@@ -494,6 +504,19 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   midiOptionsRow->addWidget(midiOptionsButton_);
   midiOptionsRow->addWidget(midiOptionsSummary_, 1);
   form->addRow(QString(), midiOptionsRow);
+
+  // THE CHANNEL-LIMIT SENTENCE, shown only while the MID/SF2 tab is open and the chosen options really wrap the
+  // song's parts past MIDI's fifteen melodic channels. It lives with the form rather than inside the tab body
+  // because the tab is a bare placeholder in this dialog (the options popup owns the controls), so a caption
+  // here is the only place a whole sentence fits without a scroll area. `theme_.caution` is the project's warning
+  // colour: no literal colour belongs in a dialog.
+  midiWrapWarning_ = new QLabel(formCard);
+  midiWrapWarning_->setObjectName(QStringLiteral("exportMidiWrapWarning"));
+  midiWrapWarning_->setWordWrap(true);
+  midiWrapWarning_->setStyleSheet(
+      QStringLiteral("color: %1; font-size: 11px; margin-top: 4px;").arg(theme_.caution.name()));
+  midiWrapWarning_->setVisible(false);
+  form->addRow(QString(), midiWrapWarning_);
   connect(midiOptionsButton_, &QPushButton::clicked, this, [this]() {
     MidiSf2OptionsDialog optionsDialog(theme_, midiSf2Options_, this);
     if (optionsDialog.exec() != QDialog::Accepted) return;
@@ -501,6 +524,7 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
     if (midiOptionsSummary_ != nullptr) {
       midiOptionsSummary_->setText(MidiSf2OptionsDialog::summaryFor(midiSf2Options_));
     }
+    refreshMidiWrapWarning();
   });
 
   // THE FORM ITSELF MUST REACH THE CARD. This line sat after the removed driver-base label; without it the
@@ -532,12 +556,31 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
     if (okButton_ != nullptr) {
       okButton_->setEnabled(format() != ExportFormat::Psf || isDriverUnlocked());
     }
+    refreshMidiWrapWarning();
   };
   connect(tabs_, &QTabWidget::currentChanged, this, [this, syncSf2](int) {
     syncFormatLabels();
     syncSf2();
   });
   syncSf2();
+}
+
+void ExportDialog::refreshMidiWrapWarning() {
+  if (midiWrapWarning_ == nullptr) return;
+  if (hubScore_ == nullptr || format() != ExportFormat::MidiSf2) {
+    midiWrapWarning_->setVisible(false);
+    return;
+  }
+  const akseq::exporter::MidiChannelWrapSummary wrap =
+      akseq::exporter::summarizeMidiChannelWrap(*hubScore_, midiSf2Options_);
+  if (!wrap.wrapped) {
+    midiWrapWarning_->setVisible(false);
+    return;
+  }
+  midiWrapWarning_->setText(
+      text("export.midi.wrapWarning", {{"parts", std::to_string(wrap.totalMelodicParts)},
+                                      {"channels", std::to_string(wrap.availableChannels)}}));
+  midiWrapWarning_->setVisible(true);
 }
 
 QString ExportDialog::outputDriverId() const { return outputDriverId_; }

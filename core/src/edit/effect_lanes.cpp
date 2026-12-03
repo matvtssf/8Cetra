@@ -999,6 +999,17 @@ void NoteVelocities::set(std::uint8_t track, std::uint32_t noteOffset, int veloc
   entries_.insert(at, entry);
 }
 
+std::uint64_t NoteVelocities::contentHash() const noexcept {
+  std::uint64_t hash = 1469598103934665603ull;
+  const auto mix = [&hash](std::uint64_t value) { hash = (hash ^ value) * 1099511628211ull; };
+  for (const Entry& entry : entries_) {
+    mix(entry.track);
+    mix(entry.offset);
+    mix(entry.velocity);
+  }
+  return hash;
+}
+
 bool NoteVelocities::hasAny(std::uint8_t track) const noexcept {
   for (const Entry& entry : entries_) {
     if (entry.track == track) return true;

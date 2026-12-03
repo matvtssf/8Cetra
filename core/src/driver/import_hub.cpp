@@ -8,7 +8,8 @@
 namespace akseq::driver {
 
 HubCarrierResult projectToHub(const codec::akao::Sequence& sequence, const play::AkaoBank* bank,
-                              std::string_view sourceDriverId, std::string_view sourceContainer) {
+                              std::string_view sourceDriverId, std::string_view sourceContainer,
+                              const edit::NoteVelocities* velocities) {
   HubCarrierResult result;
   result.attempted = true;
   if (sourceDriverId.empty()) {
@@ -24,6 +25,7 @@ HubCarrierResult projectToHub(const codec::akao::Sequence& sequence, const play:
   options.sourceDriver = std::string(sourceDriverId);
   options.sourceContainer = std::string(sourceContainer);
   options.nativeAnchor = true;
+  options.velocities = velocities;
   hub::DocumentProjectionResult projection = hub::projectDocument(sequence, bank, options);
   if (!projection.projected) {
     result.report.push_back("hub: refused by name: " + projection.reason);
@@ -58,8 +60,9 @@ bool attachHubProjection(ImportedSong& song, std::string_view sourceContainer) {
   song.hubScore = {};
   song.hubReport.clear();
   song.hubProjectionAttempted = true;
-  HubCarrierResult result =
-      projectToHub(song.sequence, song.bank.empty() ? nullptr : &song.bank, song.sourceDriverId, sourceContainer);
+  HubCarrierResult result = projectToHub(song.sequence, song.bank.empty() ? nullptr : &song.bank,
+                                         song.sourceDriverId, sourceContainer,
+                                         song.velocities.empty() ? nullptr : &song.velocities);
   song.hubProjectionAttempted = result.attempted;
   song.hubScore = std::move(result.score);
   song.hubReport = std::move(result.report);

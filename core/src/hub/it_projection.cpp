@@ -31,6 +31,7 @@ ItProjectionResult projectItImport(const codec::it::ItImport& imported,
   shared.sourceContainer = options.sourceContainer;
   shared.decodedAt = options.decodedAt;
   shared.nativeAnchor = false;  // a module import has no source image to anchor bytes to
+  shared.velocities = &imported.velocities;
   const PsxProjectionResult base =
       projectPsxSequence(imported.sequence, imported.hasBank ? &imported.bank : nullptr, shared);
   result.score = base.score;

@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -1010,6 +1011,258 @@ void testStoredHubRoundTripKeepsPitchRatio() {
         "the pan LFO survives JSON");
 }
 
+// A HOLD IS NOT A JSON NUMBER (audit 2026-12-03, FF8). An ADSR lane can carry a non-finite release (the PSX
+// envelope law's sample-rate formula, N64's "holds for ever"), and `%.17g` writes `inf`, which every JSON reader
+// refuses. The FF8 hub dump was exactly this: 202 non-finite values and an unreadable file. The schema stores
+// seconds, so the writer must emit a finite duration and the document must round-trip through the same schema.
+void testHubJsonNeverWritesNonFiniteAdsr() {
+  HubScore hub = makeHub();
+  if (hub.tracks.empty()) return;
+  HubAdsrLane lane;
+  lane.tick = 0;
+  lane.attackSeconds = std::numeric_limits<double>::infinity();
+  lane.decaySeconds = -1.0;
+  lane.sustainLevel = 0.5;
+  lane.sustainDecaySeconds = std::numeric_limits<double>::infinity();
+  lane.releaseSeconds = std::numeric_limits<double>::infinity();
+  hub.tracks[0].envelopes = {lane};
+  std::string error;
+  const std::optional<std::string> json = akseq::hub::hubScoreToJson(hub, &error);
+  check(json.has_value(), "the non-finite ADSR hub serialises: " + error);
+  if (!json.has_value()) return;
+  check(json->find(": inf") == std::string::npos && json->find(": nan") == std::string::npos,
+        "the hub JSON contains no inf/nan value");
+  const std::optional<HubScore> parsed = akseq::hub::hubScoreFromJson(*json, &error);
+  check(parsed.has_value(), "the sanitised hub JSON parses back: " + error);
+  if (!parsed.has_value() || parsed->tracks.empty() || parsed->tracks[0].envelopes.empty()) return;
+  const HubAdsrLane& out = parsed->tracks[0].envelopes.front();
+  check(std::isfinite(out.attackSeconds) && std::isfinite(out.decaySeconds) &&
+            std::isfinite(out.sustainDecaySeconds) && std::isfinite(out.releaseSeconds),
+        "every ADSR duration is finite after a round trip");
+  check(out.attackSeconds >= 0.0 && out.decaySeconds >= 0.0 && out.sustainDecaySeconds >= 0.0 &&
+            out.releaseSeconds >= 0.0,
+        "a negative duration is clamped to zero");
+  const std::optional<std::string> again = akseq::hub::hubScoreToJson(*parsed, &error);
+  check(again.has_value() && *again == *json, "the sanitised JSON re-encodes byte-identically");
+}
+
+// THE CHANNEL-LIMIT WARNING (audit 2026-12-03, 17 cases): more melodic parts than MIDI's fifteen channels. The
+// writer wraps rather than dropping a part, so the plan's report must SAY so, and the summary the Export dialog
+// reads must agree with the file. Consolidation is the other way to fit: one part per distinct instrument.
+void testChannelWrapSummaryAndWarning() {
+  HubScore hub = makeHub();
+  if (hub.tracks.empty()) return;
+  const HubTrack melodic = hub.tracks.front();
+  for (int i = 0; i < 15; ++i) {
+    HubTrack copy = melodic;
+    copy.id = 100 + i;
+    hub.tracks.push_back(copy);
+  }
+  MidiSf2ExportOptions options;
+  const akseq::exporter::MidiChannelWrapSummary wrap =
+      akseq::exporter::summarizeMidiChannelWrap(hub, options);
+  check(wrap.totalMelodicParts == 16,
+        "16 melodic tracks are 16 parts: " + std::to_string(wrap.totalMelodicParts));
+  check(wrap.availableChannels == 15, "MIDI offers fifteen melodic channels");
+  check(wrap.wrapped, "16 parts wrap the fifteen channels");
+  check(wrap.sharedChannels == 1, "exactly one channel is shared: " + std::to_string(wrap.sharedChannels));
+  HubExportPlan plan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error), "the wrapped plan builds: " + error);
+  bool warned = false;
+  for (const std::string& line : plan.report) {
+    if (line.rfind("WARNING: MIDI channel limit exceeded", 0) == 0) warned = true;
+  }
+  check(warned, "the plan report carries the channel-limit WARNING line");
+
+  // CONSOLIDATION COLLAPSES THE SAME INSTRUMENT INTO ONE PART, so this all-one-instrument fixture no longer wraps.
+  options.consolidateInstruments = true;
+  const akseq::exporter::MidiChannelWrapSummary consolidated =
+      akseq::exporter::summarizeMidiChannelWrap(hub, options);
+  check(consolidated.totalMelodicParts == 1,
+        "consolidation groups the same instrument once: " +
+            std::to_string(consolidated.totalMelodicParts));
+  check(!consolidated.wrapped, "one consolidated instrument does not wrap");
+}
+
+// INSTRUMENT CONSOLIDATION (the user's 2026-12-03 request): one MTrk/channel per distinct instrument, panning
+// dropped and reported, slurs/slides/non-pan controllers preserved.
+void testConsolidateInstrumentsDropsPanAndKeepsTheRest() {
+  HubScore hub = makeHub();
+  if (hub.tracks.size() < 2) return;
+  HubTrack extra = hub.tracks.front();
+  extra.id = 2;
+  extra.notes.clear();
+  HubNote hit;
+  hit.startTick = 720;
+  hit.durationTicks = 120;
+  hit.pitch = 67.0;
+  hit.velocity = 0.7;
+  extra.notes.push_back(hit);
+  hub.tracks.push_back(extra);
+  for (HubTrack& track : hub.tracks) {
+    if (track.voiceKind != "melodic") continue;
+    HubControlPoint pan;
+    pan.tick = 0;
+    pan.param = HubLevelParam::Pan;
+    pan.value = -0.5;
+    track.controls.push_back(pan);
+  }
+
+  MidiSf2ExportOptions options;
+  options.consolidateInstruments = true;
+  HubExportPlan plan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error),
+        "the consolidated plan builds: " + error);
+  const fs::path mid = scratchDir() / "consolidated.mid";
+  std::vector<std::string> report;
+  check(akseq::exporter::exportMidiFromHub(mid.string(), hub, plan, options, &report, &error),
+        "the consolidated MIDI writes: " + error);
+  std::vector<std::vector<SmfEvent>> tracks;
+  int division = 0;
+  check(readSmf(mid, &tracks, &division), "the consolidated MIDI is a well-formed SMF");
+  check(tracks.size() == 2, "one melodic instrument plus the drum kit make two tracks: " +
+                                std::to_string(tracks.size()));
+  int panCc = 0;
+  int nonPanCc = 0;
+  int noteOns = 0;
+  std::set<int> melodicChannels;
+  std::map<std::pair<int, int>, std::set<int>> programsAtTick;
+  bool duplicateProgram = false;
+  for (const auto& track : tracks) {
+    for (const SmfEvent& event : track) {
+      if (event.type == 0xB0) {
+        if (event.data1 == 10) {
+          ++panCc;
+        } else {
+          ++nonPanCc;
+        }
+      } else if (event.type == 0xC0) {
+        const auto key = std::make_pair(static_cast<int>(event.tick), event.channel);
+        if (!programsAtTick[key].insert(event.data1).second) duplicateProgram = true;
+      } else if (event.type == 0x90 && event.data2 > 0) {
+        ++noteOns;
+        if (event.channel != 9) melodicChannels.insert(event.channel);
+      }
+    }
+  }
+  check(panCc == 0, "consolidation drops EVERY pan CC10: " + std::to_string(panCc));
+  check(nonPanCc > 0, "non-panning controllers are still written: " + std::to_string(nonPanCc));
+  check(melodicChannels.size() <= 1, "the consolidated instrument owns one melodic channel");
+  check(!duplicateProgram, "no program change is written twice at the same tick on one channel");
+  check(noteOns >= 3, "the consolidated track keeps its notes: " + std::to_string(noteOns));
+  bool panReported = false;
+  bool slursReported = false;
+  for (const std::string& line : report) {
+    if (line.find("dropped panning") != std::string::npos) panReported = true;
+    if (line.find("slur(s) baked") != std::string::npos) slursReported = true;
+  }
+  check(panReported, "the report states how many pan events consolidation omitted");
+  check(slursReported, "slurs survive consolidation");
+  std::error_code ec;
+  fs::remove(mid, ec);
+}
+
+// FF8/FF9 PERCUSSION (audit 2026-12-03): those drivers play drum sounds through ordinary PSX articulations, so
+// `instrument->kind` is Melodic while the track's voice kind is percussion. With the drum-channel option ON the
+// track must go to channel 10 and bank 128, and every hit must keep its written pitch instead of being locked to
+// the sample's root. N64 is deliberately untouched (its tracks can mix 0xEC kit hits with melodic notes).
+void testFf8Ff9PercussionUsesDrumChannelAndKeepsPitch() {
+  HubScore hub = makeHub();
+  if (hub.tracks.size() < 2) return;
+  hub.provenance.sourceDriver = "ff9";
+  HubInstrument percussion;
+  percussion.id = "test:ff9perc";
+  percussion.name = "FF9 percussion";
+  percussion.kind = HubInstrument::Kind::Melodic;
+  HubRegion region;
+  region.lowKey = 0;
+  region.highKey = 127;
+  region.sample = "test:mel";
+  region.volume = 1.0;
+  percussion.regions.push_back(region);
+  hub.instruments.push_back(percussion);
+  HubTrack& drums = hub.tracks[1];
+  drums.programs.clear();
+  drums.programs.push_back(HubProgramChange{0, 0, "test:ff9perc"});
+  drums.notes.clear();
+  for (const int pitch : {60, 64}) {
+    HubNote hit;
+    hit.startTick = pitch == 60 ? 0 : 240;
+    hit.durationTicks = 60;
+    hit.pitch = static_cast<double>(pitch);
+    hit.velocity = 0.9;
+    drums.notes.push_back(hit);
+  }
+  drums.endTick = 480;
+
+  MidiSf2ExportOptions options;
+  HubExportPlan plan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error),
+        "the FF9 percussion plan builds: " + error);
+  int drumVariant = -1;
+  for (std::size_t v = 0; v < plan.variants.size(); ++v) {
+    if (plan.variants[v].drum) drumVariant = static_cast<int>(v);
+  }
+  check(drumVariant >= 0, "the FF9 percussion track becomes a bank-128 drum variant");
+  if (drumVariant < 0) return;
+  std::multiset<int> soundingKeys;
+  for (const auto& zone : plan.variants[static_cast<std::size_t>(drumVariant)].zones) {
+    soundingKeys.insert(zone.soundingKey);
+  }
+  check(soundingKeys.count(60) == 1 && soundingKeys.count(64) == 1,
+        "each FF9 percussion articulation keeps the written pitch as its sounding key");
+  int drumNotes = 0;
+  for (const HubExportNote& note : plan.notes[1]) {
+    if (note.variant == drumVariant) ++drumNotes;
+  }
+  check(drumNotes == 2, "both FF9 hits select the drum variant: " + std::to_string(drumNotes));
+
+  const fs::path mid = scratchDir() / "ff9perc.mid";
+  std::vector<std::string> report;
+  check(akseq::exporter::exportMidiFromHub(mid.string(), hub, plan, options, &report, &error),
+        "the FF9 percussion MIDI writes: " + error);
+  std::vector<std::vector<SmfEvent>> tracks;
+  int division = 0;
+  check(readSmf(mid, &tracks, &division), "the FF9 percussion MIDI parses");
+  int channel9 = 0;
+  for (const auto& track : tracks) {
+    for (const SmfEvent& event : track) {
+      if (event.type == 0x90 && event.data2 > 0 && event.channel == 9) ++channel9;
+    }
+  }
+  check(channel9 == 2, "both FF9 percussion hits are on channel 10: " + std::to_string(channel9));
+
+  const fs::path sf2Path = scratchDir() / "ff9perc.sf2";
+  std::vector<akseq::sf2::Sf2PcmSample> pcm;
+  pcm.push_back(makePcm("test:mel", "melodic sample", 60, 32000, 400));
+  check(akseq::exporter::exportSf2FromHub(sf2Path.string(), hub, plan, pcm, options, &report, &error),
+        "the FF9 percussion SF2 writes: " + error);
+  const auto imported = akseq::sf2::importSf2File(sf2Path.string(), &error);
+  check(imported.has_value(), "the FF9 percussion SF2 parses: " + error);
+  if (imported.has_value()) {
+    bool bank128 = false;
+    for (const auto& preset : imported->file.presets) {
+      if (preset.bank == 128) bank128 = true;
+    }
+    check(bank128, "the FF9 percussion kit is a bank-128 preset");
+  }
+
+  MidiSf2ExportOptions off;
+  off.percussionOnDrumChannel = false;
+  HubExportPlan offPlan;
+  check(akseq::exporter::buildHubExportPlan(hub, off, &offPlan, &error),
+        "the FF9 percussion plan builds with the option off: " + error);
+  bool anyDrum = false;
+  for (const auto& variant : offPlan.variants) anyDrum = anyDrum || variant.drum;
+  check(!anyDrum, "with the option off FF9 percussion stays on melodic channels");
+  std::error_code ec;
+  fs::remove(mid, ec);
+  fs::remove(sf2Path, ec);
+}
+
 // A DIVE DEEPER THAN THE OPTION MUST STILL EXPORT AS ITSELF (2026-12-01, docs/229's defect class). The writer
 // used to scale every wheel value by the caller's fixed 12 semitones and clamp anything wider, so a source slide
 // of 19 semitones came out flattened — the same song reacting differently depending on an option that is not part
@@ -1252,6 +1505,10 @@ int main() {
   testVelocity();
   testProjectionFoldsTranspose();
   testStoredHubRoundTripKeepsPitchRatio();
+  testHubJsonNeverWritesNonFiniteAdsr();
+  testChannelWrapSummaryAndWarning();
+  testConsolidateInstrumentsDropsPanAndKeepsTheRest();
+  testFf8Ff9PercussionUsesDrumChannelAndKeepsPitch();
   testWideSlideRaisesTheBendRangeInsteadOfBeingClamped();
   testVelocityLayersSurviveAsZones();
   testBakedLfoDensityFollowsTheOption();

@@ -1540,6 +1540,9 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
         note.mnemonic = "Note";
         note.key = raw.a;
         note.opcode = static_cast<std::uint8_t>((raw.a % 12) * 11);
+        // THE SOURCE VELOCITY travels on the model event for the hub and both exports; the Player's own note
+        // velocity still comes from the operand (only the FF10 target puts it there), so this is not a second bake.
+        note.velocity = vel;
         if (target == "ffx") {
           note.operand = vel;  // the FF10 note byte, Cue::b's source
           note.operandBytes = 1;

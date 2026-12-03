@@ -50,6 +50,7 @@ SnesProjectionOptions snesOptions(const DocumentProjectionOptions& options) {
   out.sourceContainer = options.sourceContainer;
   out.decodedAt = options.decodedAt;
   out.nativeAnchor = options.nativeAnchor;
+  out.velocities = options.velocities;
   return out;
 }
 
@@ -70,6 +71,7 @@ PsxProjectionOptions psxOptions(const DocumentProjectionOptions& options) {
   out.sourceContainer = options.sourceContainer;
   out.decodedAt = options.decodedAt;
   out.nativeAnchor = options.nativeAnchor;
+  out.velocities = options.velocities;
   return out;
 }
 

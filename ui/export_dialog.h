@@ -79,6 +79,7 @@ class MidiSf2OptionsDialog : public QDialog {
   static constexpr const char* kPercussionKey = "export.midi.percussion";
   static constexpr const char* kPercussionDrumKey = "export.midi.percussion.drumChannel";
   static constexpr const char* kPercussionTrackKey = "export.midi.percussion.trackChannels";
+  static constexpr const char* kConsolidateInstrumentsKey = "export.midi.consolidateInstruments";
   static constexpr const char* kHintKey = "export.midi.optionsHint";
   static constexpr const char* kSummaryKey = "export.midi.summary";
 
@@ -93,6 +94,7 @@ class MidiSf2OptionsDialog : public QDialog {
   QCheckBox* volumeSlides_ = nullptr;
   QCheckBox* gmEffects_ = nullptr;
   QCheckBox* loopMarkers_ = nullptr;
+  QCheckBox* consolidateInstruments_ = nullptr;
   QComboBox* percussion_ = nullptr;
 };
 
@@ -175,7 +177,7 @@ class ExportDialog : public QDialog {
   ExportDialog(const Theme& theme, const QString& songTitle, const QString& songSystem,
                double lengthSeconds, const QString& outputDriverId,
                const akseq::exporter::MidiSf2ExportOptions& midiOptions = {},
-               QWidget* parent = nullptr);
+               QWidget* parent = nullptr, const akseq::hub::HubScore* hubScore = nullptr);
 
   [[nodiscard]] ExportFormat format() const;
   [[nodiscard]] QString outputDriverId() const;
@@ -239,6 +241,10 @@ class ExportDialog : public QDialog {
   [[nodiscard]] bool selectedDriverIsSnes() const;
   // The header sentence and the first tab's title, re-applied when the selected writer changes.
   void syncFormatLabels();
+  // THE CHANNEL-WRAP WARNING. Re-read whenever the MID/SF2 tab is shown or the advanced options change, so the
+  // sentence describes the file the OK button would write right now. It is hidden on the other tabs and when the
+  // song's melodic parts fit MIDI's fifteen channels.
+  void refreshMidiWrapWarning();
 
   Theme theme_;
   QTabWidget* tabs_ = nullptr;
@@ -256,6 +262,8 @@ class ExportDialog : public QDialog {
   QCheckBox* includeSf2_ = nullptr;
   QPushButton* midiOptionsButton_ = nullptr;
   QLabel* midiOptionsSummary_ = nullptr;
+  QLabel* midiWrapWarning_ = nullptr;
+  const akseq::hub::HubScore* hubScore_ = nullptr;
   akseq::exporter::MidiSf2ExportOptions midiSf2Options_;
   QSpinBox* length_ = nullptr;
   QSpinBox* fade_ = nullptr;

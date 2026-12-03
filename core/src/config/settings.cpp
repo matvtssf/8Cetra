@@ -498,6 +498,8 @@ Settings parseSettings(std::string_view text) {
           ok = parseBool(value, settings.midiSf2GmEffects);
         } else if (key == "midiSf2LoopMarkers") {
           ok = parseBool(value, settings.midiSf2LoopMarkers);
+        } else if (key == "midiSf2ConsolidateInstruments") {
+          ok = parseBool(value, settings.midiSf2ConsolidateInstruments);
         } else if (key == "midiSf2PercussionDrumChannel") {
           ok = parseBool(value, settings.midiSf2PercussionDrumChannel);
         } else if (key == "mcpActive") {
@@ -631,6 +633,7 @@ std::string formatSettings(const Settings& settings) {
   appendBool(out, "midiSf2VolumeSlides", value.midiSf2VolumeSlides);
   appendBool(out, "midiSf2GmEffects", value.midiSf2GmEffects);
   appendBool(out, "midiSf2LoopMarkers", value.midiSf2LoopMarkers);
+  appendBool(out, "midiSf2ConsolidateInstruments", value.midiSf2ConsolidateInstruments);
   appendBool(out, "midiSf2PercussionDrumChannel", value.midiSf2PercussionDrumChannel);
 
   out += "#\n# The MCP debug seam. `mcpActive` starts the server at launch; it binds 127.0.0.1 only.\n";

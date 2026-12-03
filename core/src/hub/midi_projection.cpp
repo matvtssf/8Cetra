@@ -45,6 +45,9 @@ MidiProjectionResult projectMidiImport(const midi::MidiAnalysis& analysis,
   shared.sourceContainer = options.sourceContainer;
   shared.decodedAt = options.decodedAt;
   shared.nativeAnchor = false;  // an imported MIDI document has no source image to anchor bytes to
+  // THE MIDI IMPORT'S PER-NOTE VELOCITY IS SOURCE DATA, not a default: the model has no velocity byte, so the
+  // importer keeps it in this side table keyed by each note event's offset. Forward it to the shared walk.
+  shared.velocities = &imported.velocities;
   const PsxProjectionResult base = projectPsxSequence(imported.sequence, nullptr, shared);
   result.score = base.score;
   result.score.provenance.sourceDriver = "midi";

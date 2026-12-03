@@ -886,6 +886,9 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
         noteItem.event.duration = std::max(1, note.noteTicks);
         noteItem.event.deltaTime = noteItem.event.duration;
         noteItem.event.offset = nextNoteOffset;
+        // THE SOURCE VELOCITY RIDES THE MODEL EVENT (the Player reads its note velocity from the operand), so
+        // the hub/export carry the real accent even when the A8 expression bake is on.
+        if (note.velocity > 0) noteItem.event.velocity = clampInt(note.velocity, 1, 127);
         items.push_back(std::move(noteItem));
         if (!options.bakeVelocity) velocityByNoteOffset.emplace_back(nextNoteOffset, note.velocity);
         ++nextNoteOffset;

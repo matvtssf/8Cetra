@@ -15,6 +15,7 @@
 #include "akseq/hub/snes_projection.h"
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/edit/effect_lanes.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/lfo_forms.h"
 #include "akseq/play/loop_alignment.h"  // RateTuningShift, rateTuningShift (the stored-rate fold)
@@ -167,7 +168,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                        const std::string& sourceName, const std::string& sourceContainer,
                        const std::string& decodedAt, bool nativeAnchor,
                        std::vector<std::string>& report, std::size_t* projectedArticulations,
-                       int* driverLanesNamed) {
+                       int* driverLanesNamed, const akseq::edit::NoteVelocities* velocities) {
   HubScore score;
   score.provenance.sourceDriver = sourceDriver;
   score.provenance.sourceName = sourceName;
@@ -199,6 +200,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
   int drumNotesProjected = 0;
   int drumKeysUnused = 0;
   int transposeEvents = 0;
+  int velocityNotes = 0;
   std::vector<std::pair<std::uint32_t, std::string>> drumKitInstruments;
   std::set<std::size_t> noAttackArticulations;
   std::int32_t lengthTicks = 0;
@@ -359,6 +361,26 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
           note.velocity = (event.operandBytes >= 1 && event.operand > 0)
                               ? std::clamp(static_cast<double>(event.operand) / 127.0, 0.0, 1.0)
                               : 1.0;
+          // THE SOURCE'S OWN VELOCITY FIELD. The N64/NDS/MIDI importers keep the source accent here because
+          // the canonical model has no velocity byte of its own and the Player reads its note velocity from
+          // the operand instead, so this field is free to carry the source fact for the hub and the exports.
+          if (event.velocity > 0) {
+            note.velocity = std::clamp(static_cast<double>(event.velocity) / 127.0, 0.0, 1.0);
+            ++velocityNotes;
+          }
+          // THE DRIVER'S PER-NOTE VELOCITY SIDE TABLE WINS (IT/MIDI/N64/NDS). The AKAO model has no
+          // velocity byte, so those families keep it in a table keyed by this same event offset; applying it
+          // here - while the source event is still in hand - is what makes the hub (and therefore both
+          // exports) carry the source's real accents instead of a flat 127.
+          if (velocities != nullptr && velocities->hasAny(static_cast<std::uint8_t>(trackIndex))) {
+            const int velocity = velocities->get(static_cast<std::uint8_t>(trackIndex), event.offset);
+            if (velocity != akseq::edit::NoteVelocities::kDefault) {
+              note.velocity = std::clamp(
+                  static_cast<double>(velocity) / static_cast<double>(akseq::edit::NoteVelocities::kMax),
+                  0.0, 1.0);
+              if (event.velocity <= 0) ++velocityNotes;
+            }
+          }
           note.slurred = slurActive;
           if (activeKit >= 0 && static_cast<std::size_t>(activeKit) < sequence.drumKits.size() &&
               bankAvailable(bank)) {
@@ -1176,9 +1198,14 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     report.push_back(std::string(profile.label) + " projection: " + std::to_string(ties) +
                      " tie(s) are folded into the preceding note's audible length");
   }
-  report.push_back(std::string(profile.label) +
-                   " projection: the AKAO source has no per-note velocity; every note carries the hub "
-                   "default 1.0");
+  if (velocityNotes > 0) {
+    report.push_back(std::string(profile.label) + " projection: " + std::to_string(velocityNotes) +
+                     " note(s) carry a real per-note velocity from the input source (0..1 of 127)");
+  } else {
+    report.push_back(std::string(profile.label) +
+                     " projection: the AKAO source has no per-note velocity; every note carries the hub "
+                     "default 1.0");
+  }
   if (noAttackProgramChanges > 0) {
     report.push_back(std::string(profile.label) + " projection: " + std::to_string(noAttackProgramChanges) +
                      " 0xF2 ProgramChangeNoAttack event(s) projected as trimmed no-attack instrument(s)");
@@ -1257,7 +1284,8 @@ PsxProjectionResult projectPsxSequence(const codec::akao::Sequence& sequence,
   int ignored = 0;
   result.score = projectCommon(sequence, bank, FamilyProfile{"psx", false}, options.sourceDriver,
                                options.sourceName, options.sourceContainer, options.decodedAt,
-                               options.nativeAnchor, result.report, &projected, &ignored);
+                               options.nativeAnchor, result.report, &projected, &ignored,
+                               options.velocities);
   return result;
 }
 
@@ -1269,7 +1297,8 @@ SnesProjectionResult projectSnesSequence(const codec::akao::Sequence& sequence,
   int ignored = 0;
   result.score = projectCommon(sequence, bank, FamilyProfile{"snes", true}, options.sourceDriver,
                                options.sourceName, options.sourceContainer, options.decodedAt,
-                               options.nativeAnchor, result.report, &projected, &ignored);
+                               options.nativeAnchor, result.report, &projected, &ignored,
+                               options.velocities);
   return result;
 }
 
