@@ -380,7 +380,7 @@ struct EnvelopeRunner {
       const int endNode = clampInt(loopEndNode, 0, pointCount > 0 ? pointCount - 1 : 0);
       if (node >= endNode && position >= ticks[static_cast<std::size_t>(endNode)]) {
         setSegment(loopStart);
-        if (position < endPosition) {
+        if (loopStart < endNode && position < endPosition) {
           ++position;
           value = interpolatedValue();
         }

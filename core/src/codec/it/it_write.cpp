@@ -608,6 +608,8 @@ struct TrackState {
   // THE PLAYER'S SLUR LAW (player.cpp: `slurred = slurOfTrack && prevNoteEndOfTrack >= tick`, with
   // prevNoteEndOfTrack = noteTick + max(duration, 1)): a note is a glide target whenever the slur is
   // on AND the previous note on the track is still sounding — no "the run's first note attacks" rule.
+  // THE NOTE'S SOUNDING END TICK on the track, for guarding `0xA4 PitchSlide` resets between notes.
+  std::int32_t activeNoteEndTick = -1;
   std::int32_t prevNoteEnd = -1;
   std::size_t lastPendingIndex = static_cast<std::size_t>(-1);
   int lastNoteProgram = -1;
@@ -1261,6 +1263,12 @@ class SongBuilder {
       sample.c5Speed = articulation != nullptr
                            ? c5SpeedForUnity(articulation->unityKey, articulation->fineTuneCents)
                            : 8363u;
+      if (articulation != nullptr && articulation->percussionPan >= 0) {
+        sample.hasDefaultPan = true;
+        sample.defaultPan = clampInt(
+            static_cast<int>(std::lround(static_cast<double>(articulation->percussionPan) * 64.0 / 127.0)),
+            0, 64);
+      }
       articulationToSample_[i] = static_cast<int>(samples_.size()) + 1;
       samples_.push_back(std::move(sample));
     }
@@ -1384,15 +1392,22 @@ class SongBuilder {
         for (int key = 0; key < kKeyboardKeys; ++key) {
           const int modelKey = key + 12;
           int sampleNumber = 0;
+          int mappedNote = key;
           for (const config::BankRegionLayout& candidate : layout.regions) {
             if (modelKey < candidate.keyLow || modelKey > candidate.keyHigh) continue;
             // the driver's own rule: the FIRST region whose range contains the note wins
             if (candidate.articulation >= 0) {
-              sampleNumber = sampleNumberFor(static_cast<std::size_t>(candidate.articulation));
+              const auto artIndex = static_cast<std::size_t>(candidate.articulation);
+              sampleNumber = sampleNumberFor(artIndex);
+              if (layout.drum && artIndex < bank_.articulations.size()) {
+                const play::AkaoArticulation& art = bank_.articulations[artIndex];
+                const int u = art.drumUnityKey >= 0 ? art.drumUnityKey : art.unityKey;
+                mappedNote = clampInt(itNoteForModelKey(u), kNoteMin, kNoteMax);
+              }
             }
             break;
           }
-          instrument.keyboardNote[static_cast<std::size_t>(key)] = key;
+          instrument.keyboardNote[static_cast<std::size_t>(key)] = mappedNote;
           instrument.keyboardSample[static_cast<std::size_t>(key)] = sampleNumber;
         }
         // THE ENVELOPE: the entry's own articulation. A grouped instrument states ONE envelope per
@@ -1424,6 +1439,7 @@ class SongBuilder {
           articulationToInstrument.emplace(static_cast<std::size_t>(candidate.articulation), number);
         }
         instrumentLayoutToWritten_.emplace(entry, number);
+        groupedLayoutInstruments_.insert(number);
         // WHAT THE ENTRY ACTUALLY CARRIED, per written instrument: a key map built from regions that all name
         // ONE articulation is indistinguishable from the 1:1 fallback in the module, so the report states both
         // counts rather than claiming a key split it did not write. (`instrument` is moved from below, so the
@@ -1715,7 +1731,7 @@ class SongBuilder {
   // length ("I will also use copied instruments and call them 'short' if I need other effects to take
   // precedence but still need the note cut at a specific tick"). One copy per (instrument, length),
   // capped so a song with many lengths cannot flood the instrument list.
-  static constexpr std::size_t kMaxShortVariants = 48;
+  static constexpr std::size_t kMaxShortVariants = 96;
 
   // The envelope's value at `tick` while the key is still held: linear between nodes, holding at the
   // sustain node (the release nodes after it are never reached before a key-off). An envelope that is
@@ -2004,6 +2020,13 @@ class SongBuilder {
           ++tally_.hubEnvelopes;
           hubEnvelopePrograms_.insert(program);
           return;
+        }
+      } else if (hub_ != nullptr) {
+        // A hub-baked bank already writes the hub ADSR lane into `art.adsrFields`, so the sequence's restated
+        // 0xAD..0xBF commands still represent that same hub envelope and must not trigger spurious " env" copies.
+        if (const std::array<std::uint8_t, 8>* hubFields = hubEnvelopeForProgram(program);
+            hubFields != nullptr && fields == *hubFields) {
+          hubEnvelopePrograms_.insert(program);
         }
       }
     }
@@ -2304,6 +2327,20 @@ class SongBuilder {
             const int length = event.raw[0] == 0 ? 256 : static_cast<int>(event.raw[0]);
             const int semitones = static_cast<int>(static_cast<std::int8_t>(event.raw[1]));
             if (semitones == 0 || length <= 0) break;
+            // IT resets channel pitch on every new note-on, so a source driver's between-notes pitch-wheel
+            // reset (e.g. a slide emitted at/after the previous note's end while no note is sounding) must
+            // not emit an orphan Exx/Fxx cell, and an active slide must not spill past the note's end.
+            std::int32_t activeEnd = track.activeNoteEndTick;
+            if (activeEnd <= event.tick) {
+              for (std::size_t j = i + 1; j < events.size() && events[j].tick == event.tick; ++j) {
+                if (events[j].category == Category::Note && events[j].key >= 0) {
+                  const std::int32_t audible = codec::akao::audibleTicksOfNote(events, j);
+                  activeEnd = events[j].tick + std::max<std::int32_t>(audible, 1);
+                  break;
+                }
+              }
+            }
+            if (activeEnd <= event.tick) break;
             const double itTicks = static_cast<double>(std::max(length, 1)) *
                                    static_cast<double>(timing_.tickScale);
             const double targetUnitsPerItTick =
@@ -2326,6 +2363,7 @@ class SongBuilder {
             double covered = 0.0;
             for (int row = timing_.rowFloorFor(event.tick); row < timing_.totalRows; ++row) {
               if (covered >= spanItTicks) break;
+              if (static_cast<std::int64_t>(row) * timing_.rowTicks >= activeEnd) break;
               Cell& bendCell = grid_[cellIndex(t, row)];
               if (bendCell.effect != kNone && bendCell.effect != static_cast<std::int16_t>(letter)) {
                 ++tally_.bendsOverriddenEffects;
@@ -2595,28 +2633,32 @@ class SongBuilder {
         if (note.endTick <= note.tick) continue;
         if (note.retriggerMember) continue;  // the roll's off is the last member's
         if (note.heldIntoGlide) continue;    // the next note glides from this one; it must keep sounding
+        const PendingNote* nextNote =
+            (i + 1 < pendingNotes.size() && pendingNotes[i + 1].track == note.track)
+                ? &pendingNotes[i + 1]
+                : nullptr;
+        const std::int32_t effectiveEndTick =
+            nextNote != nullptr ? std::min(note.endTick, nextNote->tick) : note.endTick;
+        if (effectiveEndTick <= note.tick) continue;
         bool midSlur = false;
-        if (note.slurred && i + 1 < pendingNotes.size() && pendingNotes[i + 1].track == note.track &&
-            pendingNotes[i + 1].slurred && pendingNotes[i + 1].tick <= note.endTick + 4) {
+        if (note.slurred && nextNote != nullptr && nextNote->slurred &&
+            nextNote->tick <= note.endTick + 4) {
           midSlur = true;
         }
         if (midSlur) continue;
-        // THE SOURCE'S OWN CUT, and only that (`itNoteCutMarkers`): the IT import's `^^^` encoding. A `0xB2`
-        // from any other driver states a release RATE and never "end this note with no release".
-        const bool cut = sequence_.itNoteCutMarkers && hasInstantReleaseNear(note.track, note.endTick);
+        // THE SOURCE'S OWN CUT, and only that (`itNoteCutMarkers`): the IT import's `^^^` encoding.
+        const bool cut = sequence_.itNoteCutMarkers && hasInstantReleaseNear(note.track, effectiveEndTick);
         // AN INSTRUMENT WHOSE SOURCE FADES TO SILENCE WHILE THE KEY IS HELD has no sustain point for a
         // `===` to release from (`applyAdsrEnvelope`'s second shape). The faithful spelling is the writer's
         // own per-length copy: its envelope follows the source's held curve and reaches silence at the
-        // note's own end, so the source's decay and the note's length are both kept, and no `^^^` is
-        // written. Only if the copy cannot be made (the instrument ceiling or the cap) does the note fall
-        // through to a `===`, where the envelope's own fade to zero ends it.
+        // note's own end, so the source's decay and the note's length are both kept.
         const bool selfEnds = note.instrument >= 1 &&
                               static_cast<std::size_t>(note.instrument) <= instrumentSelfEnds_.size() &&
                               instrumentSelfEnds_[static_cast<std::size_t>(note.instrument - 1)] != 0;
         if (!cut && selfEnds) {
           Cell& noteCell = grid_[cellIndex(note.track, note.row)];
           const int lengthItTicks = std::max<std::int32_t>(
-              1, (note.endTick - note.tick) / std::max(timing_.tickScale, 1));
+              1, (effectiveEndTick - note.tick) / std::max(timing_.tickScale, 1));
           const int variant = noteCell.instrument > 0
                                   ? shortInstrumentFor(noteCell.instrument, lengthItTicks)
                                   : 0;
@@ -2627,60 +2669,72 @@ class SongBuilder {
             continue;
           }
         }
-        const int endRow = rowForPlacement(note.endTick);
-        const int floorRow = timing_.rowFloorFor(note.endTick);
-        const int endDelay = timing_.subRowDelayFor(note.endTick);
+        // Instruments with a real audible release (>= 50 ms) or unknown ADSR release through `===`;
+        // fast/absent releases use exact-tick cuts (`^^^`, `SCx`, or "short" envelope copies) so staccato
+        // and rhythmic notes end promptly without fading slowly over an extra row or decay tail.
+        static constexpr double kAudibleReleaseSeconds = 0.05;
+        const bool releases =
+            !cut && !selfEnds &&
+            note.instrument >= 1 &&
+            static_cast<std::size_t>(note.instrument) <= instrumentReleaseSeconds_.size() &&
+            instrumentReleaseSeconds_[static_cast<std::size_t>(note.instrument - 1)] >=
+                kAudibleReleaseSeconds;
+        const int endRow = rowForPlacement(effectiveEndTick);
+        const int floorRow = timing_.rowFloorFor(effectiveEndTick);
+        const int endDelay = timing_.subRowDelayFor(effectiveEndTick);
         const bool validSubDelay = (endDelay > 0 && endDelay < timing_.speed && endDelay <= 15);
-        if (!cut) {
+        if (releases) {
           // `===` on the end's rounded row: the envelope leaves its sustain loop and runs its release.
-          // If the rounded end landed on the onset row itself, place `===` on the next row rather than
-          // dropping the release and sustaining forever; a row already carrying a note needs nothing,
-          // because that note's key-on ends this one (the written instruments are NNA = cut).
+          // Never place `===` on or after the next note's row (a delayed next note on an earlier row
+          // such as row 7 SD5 would otherwise be truncated on row 8).
           const int relRow = endRow > note.row ? endRow : (note.row + 1);
-          if (relRow >= timing_.totalRows) continue;
+          if (relRow >= timing_.totalRows || (nextNote != nullptr && relRow >= nextNote->row)) {
+            continue;
+          }
           Cell& cell = grid_[cellIndex(note.track, relRow)];
           if (cell.note != kNone) continue;
           cell.note = static_cast<std::int16_t>(kNoteOff);
           ++tally_.noteOffs;
           continue;
         }
-        // THE CUT, for a source that stated one. A lost cut is a note that plays forever (the user: "the
-        // note cut commands should override other effects").
+        // THE CUT: exact-row `^^^` / sub-row `SCx` / per-length "short" copy.
         if (endDelay == 0 || !validSubDelay) {
-          if (endRow > note.row && endRow < timing_.totalRows) {
-            Cell& cell = grid_[cellIndex(note.track, endRow)];
-            if (cell.note != kNone) continue;
-            cell.note = static_cast<std::int16_t>(kNoteCut);
-            ++tally_.noteOffs;
-            ++tally_.cuts;
-            continue;
+          if (nextNote != nullptr && endRow > nextNote->row) continue;
+          const bool touchesNextOnSameRow =
+              nextNote != nullptr && endRow == nextNote->row &&
+              (nextNote->tick - effectiveEndTick) < std::max(timing_.tickScale, 1);
+          if (touchesNextOnSameRow) continue;
+          if (nextNote == nullptr || endRow < nextNote->row) {
+            if (endRow > note.row && endRow < timing_.totalRows) {
+              Cell& cell = grid_[cellIndex(note.track, endRow)];
+              if (cell.note != kNone) continue;
+              cell.note = static_cast<std::int16_t>(kNoteCut);
+              ++tally_.noteOffs;
+              ++tally_.cuts;
+              continue;
+            }
           }
-          // Sub-tick or sub-row cut falling on note.row: fall through to short variant / next row.
+          // Sub-tick cut, own-row end, or end sharing nextNote's row before nextNote's SDx: fall through
+          // to `SCx` / `shortInstrumentFor`.
         }
         if (endRow >= timing_.totalRows && floorRow >= timing_.totalRows) continue;
-        // A SUB-ROW END. SCx where the end row's effect column is free. Where it is not — or where the
-        // note ends inside its OWN row and that row's column carries something else — the user's own
-        // tracking technique (2026-11-07, their ff7ds_mako.it's `synthbass2`: (64,0),(64,1),(1,2)): a
-        // "short" copy of the instrument whose volume envelope ends at the note's length, so the note
-        // stops by itself and the row keeps its command (a pan sweep, an LFO re-set). Measured on Mako
-        // Reactor's KBass: 2-tick plucks every row under a per-row pan fade — the old code mistook the
-        // note's own cell for "the next note" and placed no cut at all, so every pluck rang to the next.
         const int clampedFloorRow = std::min(floorRow, timing_.totalRows - 1);
+        if (nextNote != nullptr && clampedFloorRow > nextNote->row) continue;
         Cell& endCell = grid_[cellIndex(note.track, clampedFloorRow)];
         const bool ownRow = clampedFloorRow == note.row;
         const bool ownOnsetDelay = ownRow &&
                                    endCell.effect == static_cast<std::int16_t>(kEffectSpecial) &&
                                    (endCell.param >> 4) == kSpecialNoteDelay;
         const bool nextNoteHere = !ownRow && endCell.note != kNone;
-        if (nextNoteHere) {
-          // The next note attacks in the end's row. At the row start (or with an SDx at or before this
-          // note's end) its key-on ends this note in time; only a later-delayed attack leaves a gap.
-          const bool nextDelayed = endCell.effect == static_cast<std::int16_t>(kEffectSpecial) &&
-                                   (endCell.param >> 4) == kSpecialNoteDelay;
-          const int nextDelay = nextDelayed ? (endCell.param & 0x0F) : 0;
+        if (nextNote != nullptr && clampedFloorRow == nextNote->row) {
+          if (nextNote->row == note.row) continue;
+          const Cell& nextCell = grid_[cellIndex(nextNote->track, nextNote->row)];
+          const bool nextDelayed = nextCell.effect == static_cast<std::int16_t>(kEffectSpecial) &&
+                                   (nextCell.param >> 4) == kSpecialNoteDelay;
+          const int nextDelay = nextDelayed ? (nextCell.param & 0x0F) : 0;
           if (nextDelay <= endDelay) continue;
         }
-        const bool columnFree = endCell.effect == kNone || ownOnsetDelay;
+        const bool columnFree = endCell.effect == kNone;
         if (!nextNoteHere && columnFree && validSubDelay) {
           endCell.effect = static_cast<std::int16_t>(kEffectSpecial);
           endCell.param = static_cast<std::uint8_t>((kSpecialNoteCut << 4) | endDelay);
@@ -2691,7 +2745,7 @@ class SongBuilder {
         }
         Cell& noteCell = grid_[cellIndex(note.track, note.row)];
         const int lengthItTicks = std::max<std::int32_t>(
-            1, (note.endTick - note.tick) / std::max(timing_.tickScale, 1));
+            1, (effectiveEndTick - note.tick) / std::max(timing_.tickScale, 1));
         const int variant = noteCell.instrument > 0
                                 ? shortInstrumentFor(noteCell.instrument, lengthItTicks)
                                 : 0;
@@ -2702,15 +2756,16 @@ class SongBuilder {
           continue;
         }
         // No variant available (the instrument ceiling, or a glide target with no instrument column):
-        // the cut takes the column by force rather than let the note ring.
-        if (!nextNoteHere && validSubDelay) {
-          if (!ownOnsetDelay && endCell.effect != kNone) ++tally_.cutsOverriddenEffects;
+        // the cut takes the column by force rather than let the note ring (without overwriting SDx).
+        if (!nextNoteHere && validSubDelay && !ownOnsetDelay) {
+          if (endCell.effect != kNone) ++tally_.cutsOverriddenEffects;
           endCell.effect = static_cast<std::int16_t>(kEffectSpecial);
           endCell.param = static_cast<std::uint8_t>((kSpecialNoteCut << 4) | endDelay);
           ++tally_.noteOffs;
           ++tally_.delayedCuts;
           if (cut) ++tally_.cuts;
-        } else if (note.row + 1 < timing_.totalRows) {
+        } else if (note.row + 1 < timing_.totalRows &&
+                   (nextNote == nullptr || note.row + 1 < nextNote->row)) {
           Cell& nextCell = grid_[cellIndex(note.track, note.row + 1)];
           if (nextCell.note == kNone) {
             nextCell.note = static_cast<std::int16_t>(kNoteCut);
@@ -3304,7 +3359,7 @@ class SongBuilder {
         } else if (kitRow != nullptr) {
           // THE BANK ROW'S UNITY PITCH: the articulation's own `drumUnityKey` is the model key at which the
           // wave's recorded rate plays, so the instrument's 1:1 map sounds the piece untransposed there.
-          const int unityKey = kitRow->drumUnityKey != 0 ? kitRow->drumUnityKey : kitRow->unityKey;
+          const int unityKey = kitRow->drumUnityKey >= 0 ? kitRow->drumUnityKey : kitRow->unityKey;
           cell.note = static_cast<std::int16_t>(
               clampInt(itNoteForModelKey(unityKey), kNoteMin, kNoteMax));
           ++tally_.drumNotes;
@@ -3406,6 +3461,7 @@ class SongBuilder {
     note.slurred = state.slur;
     const std::int32_t audible = codec::akao::audibleTicksOfNote(events, eventIndex);
     note.endTick = event.tick + std::max<std::int32_t>(audible, 1);
+    state.activeNoteEndTick = note.endTick;
     // The Player's prevNoteEnd: the note's OWN duration (ties are not part of the slur test there).
     state.prevNoteEnd = event.tick + std::max<std::int32_t>(event.duration, 1);
     // THE PER-NOTE LFO SEGMENTS (the user's 2026-11-07 correction): the AKAO delay restarts at every
@@ -3557,6 +3613,30 @@ class SongBuilder {
   int instrumentForStreamNote(int program, int writtenNote) {
     if (writtenNote < 0 || writtenNote > kNoteMax) return instrumentForProgram(program);
     if (bank_.articulations.empty() || samples_.empty()) return instrumentForProgram(program);
+    const auto key = static_cast<std::size_t>(writtenNote);
+    const int candidate = instrumentForProgram(program);
+    if (candidate >= 1 && candidate <= static_cast<int>(instruments_.size()) &&
+        groupedLayoutInstruments_.count(candidate) != 0) {
+      Instrument& map = instruments_[static_cast<std::size_t>(candidate - 1)];
+      if (map.keyboardSample[key] > 0) return candidate;
+      int bestKey = -1;
+      int bestDist = kKeyboardKeys + 1;
+      for (int k = 0; k < kKeyboardKeys; ++k) {
+        if (map.keyboardSample[static_cast<std::size_t>(k)] <= 0) continue;
+        const int dist = std::abs(k - writtenNote);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestKey = k;
+        }
+      }
+      if (bestKey >= 0) {
+        const auto bk = static_cast<std::size_t>(bestKey);
+        map.keyboardSample[key] = map.keyboardSample[bk];
+        map.keyboardNote[key] = (map.keyboardNote[bk] == bestKey) ? writtenNote : map.keyboardNote[bk];
+        ++tally_.keyboardRemaps;
+      }
+      return candidate;
+    }
     const std::size_t articulation = bank_.articulationForProgram(program);
     if (articulation >= articulationToSample_.size() || articulationToSample_[articulation] <= 0) {
       return instrumentForProgram(program);
@@ -3579,9 +3659,7 @@ class SongBuilder {
       }
     }
     if (targetSample <= 0) return instrumentForProgram(program);
-    const auto key = static_cast<std::size_t>(writtenNote);
 
-    const int candidate = instrumentForProgram(program);
     if (candidate >= 1 && candidate <= static_cast<int>(instruments_.size())) {
       Instrument& map = instruments_[static_cast<std::size_t>(candidate - 1)];
       if (map.keyboardSample[key] == targetSample && map.keyboardNote[key] == writtenNote) return candidate;
@@ -3802,9 +3880,7 @@ class SongBuilder {
     }
     if (tally_.cuts > 0) {
       add(std::to_string(tally_.cuts) +
-          " note(s) the SOURCE ended with an instantaneous release (the IT import's own `^^^` marker) were "
-          "written as `^^^` / SCx at their exact tick; every other note end is `===` on its rounded row and "
-          "extends the instrument's measured release, never a cut");
+          " note(s) ended by `^^^` / SCx cut (fast/absent release or source cut marker)");
     }
     if (tally_.noteDelays > 0) {
       add(std::to_string(tally_.noteDelays) +
@@ -3817,7 +3893,7 @@ class SongBuilder {
     }
     if (tally_.delayedCuts > 0) {
       add(std::to_string(tally_.delayedCuts) +
-          " source-stated note cut(s) off the row grid written as note cuts (SCx) at their exact tick");
+          " sub-row note end(s) written as note cuts (SCx) at their exact tick");
     }
     if (tally_.retriggerRuns > 0) {
       add(std::to_string(tally_.retriggerRuns) +
@@ -4015,6 +4091,7 @@ class SongBuilder {
   // writes, and the written instrument number each one became.
   std::vector<std::size_t> layoutEntries_;
   std::map<std::size_t, int> instrumentLayoutToWritten_;
+  std::set<int> groupedLayoutInstruments_;
   // One instrument copy per (base instrument, the track's own ADSR register): see `envelopeVariantFor`.
   std::map<std::pair<int, std::array<std::uint8_t, 8>>, int> envelopeVariants_;
   // The program numbers the sequence's own events select (the report names them when a declared bank

@@ -708,14 +708,16 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
       u.pitches.push_back(std::clamp(static_cast<int>(std::lround(n.pitch)), 0, 127));
     }
   }
-  // Ensure every score instrument with a numeric program suffix is represented too so target-library browsing
-  // exposes the full instrument palette when room allows.
-  for (const auto& [prog, inst] : instrumentByProgram) {
-    if (prog < 0 || prog > 127) continue;
-    auto& u = usages[prog];
-    u.program = prog;
-    if (u.instrumentId.empty()) u.instrumentId = inst->id;
-    if (inst->kind == hub::HubInstrument::Kind::Drum) u.percussion = true;
+  if (!options.pcmOnlyForUsedPrograms) {
+    // Ensure every score instrument with a numeric program suffix is represented too so target-library browsing
+    // exposes the full instrument palette when room allows.
+    for (const auto& [prog, inst] : instrumentByProgram) {
+      if (prog < 0 || prog > 127) continue;
+      auto& u = usages[prog];
+      u.program = prog;
+      if (u.instrumentId.empty()) u.instrumentId = inst->id;
+      if (inst->kind == hub::HubInstrument::Kind::Drum) u.percussion = true;
+    }
   }
 
   std::map<int, std::array<std::uint8_t, 8>> scoreAdsrByProgram;
@@ -745,19 +747,24 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
     bool anyMultiRegion = false;
 
     auto ensureEncodedArt = [&](const play::GcNativeSample& src, const std::array<std::uint8_t, 8>& adsr,
-                                double pitchRatio, int forcedUnityKey, std::int16_t percIndex,
+                                double pitchRatio, double regionVolume, int forcedUnityKey,
+                                std::int16_t percIndex, std::int16_t percPan,
                                 const std::string& label) -> std::int32_t {
-      const double safeRatio = pitchRatio > 0.0 ? std::clamp(pitchRatio, 0.1, 8.0) : 1.0;
+      const double safeRatio = pitchRatio > 0.0 ? std::clamp(pitchRatio, 1.0 / 64.0, 64.0) : 1.0;
+      const double safeVol = std::clamp(regionVolume, 0.0, 1.0);
       const double srcRate = src.sampleRate > 0 ? static_cast<double>(src.sampleRate) : 32000.0;
       const double cap = maxRateHz > 0.0 ? maxRateHz : 32000.0;
       const double storedRate = std::min(srcRate, cap);
       const std::int64_t ratioMilli = static_cast<std::int64_t>(std::lround(safeRatio * 1000.0));
+      const std::int64_t volMilli = static_cast<std::int64_t>(std::lround(safeVol * 1000.0));
       const int baseUnity = forcedUnityKey >= 0 ? forcedUnityKey : src.rootKey;
       char cacheKeyBuf[256];
-      std::snprintf(cacheKeyBuf, sizeof(cacheKeyBuf), "%s|%d|%lld|%d|%d|%02x%02x%02x%02x%02x%02x%02x%02x",
+      std::snprintf(cacheKeyBuf, sizeof(cacheKeyBuf), "%s|%d|%lld|%lld|%d|%d|%d|%02x%02x%02x%02x%02x%02x%02x%02x",
                     src.id.c_str(), baseUnity, static_cast<long long>(ratioMilli),
-                    static_cast<int>(percIndex), static_cast<int>(std::lround(storedRate)), adsr[0], adsr[1],
-                    adsr[2], adsr[3], adsr[4], adsr[5], adsr[6], adsr[7]);
+                    static_cast<long long>(volMilli), static_cast<int>(percIndex),
+                    static_cast<int>(percPan),
+                    static_cast<int>(std::lround(storedRate)), adsr[0], adsr[1], adsr[2], adsr[3],
+                    adsr[4], adsr[5], adsr[6], adsr[7]);
       if (const auto cached = encodedArtCache.find(cacheKeyBuf); cached != encodedArtCache.end()) {
         return cached->second;
       }
@@ -771,6 +778,52 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
         loopStart = static_cast<std::int64_t>(std::min(src.loopStart, pcm.size() - 1));
       } else {
         pcm = src.pcm;
+      }
+      if (safeVol < 0.999) {
+        for (std::int16_t& sample : pcm) {
+          sample = static_cast<std::int16_t>(std::lround(static_cast<double>(sample) * safeVol));
+        }
+      }
+      if (options.pcmOnlyForUsedPrograms) {
+        const double effRate = srcRate * safeRatio;
+        int unityInt = baseUnity;
+        int fineCents = 0;
+        splitUnityAndCents(baseUnity, 44100.0, effRate, unityInt, fineCents);
+
+        play::AkaoArticulation art;
+        art.spuStart = options.spuDest + static_cast<std::uint32_t>(out.bank.samples.size());
+        art.spuLoop = art.spuStart;
+        art.adsrFields = adsr;
+        art.adsr = play::adsrFromFields(adsr.data());
+        art.unityKey = unityInt;
+        art.fineTuneCents = fineCents;
+        art.storedRateHz = static_cast<std::uint32_t>(std::lround(srcRate));
+        if (percIndex >= 0) {
+          art.percussionIndex = percIndex;
+          art.drumUnityKey = baseUnity;
+          art.percussionPan = percPan;
+        }
+
+        std::array<std::uint8_t, 16> stub{};
+        stub[1] = 0x01;  // END flag on one silent SPU block
+        out.bank.samples.insert(out.bank.samples.end(), stub.begin(), stub.end());
+        const auto artIndex = static_cast<std::int32_t>(out.bank.articulations.size());
+        out.bank.articulations.push_back(art);
+        out.bank.articulationNames.push_back(label.empty() ? src.id : label);
+        out.bank.sourcePcm.resize(out.bank.articulations.size());
+        play::AkaoBank::SourcePcm& row = out.bank.sourcePcm.back();
+        row.pcm = std::move(pcm);
+        row.looped = looped && loopStart >= 0 && static_cast<std::size_t>(loopStart) + 1 < row.pcm.size();
+        row.loopStart = row.looped ? static_cast<std::uint32_t>(loopStart) : 0u;
+        row.loopEnd = row.looped ? static_cast<std::uint32_t>(row.pcm.size()) : 0u;
+        row.sampleRate = static_cast<std::uint32_t>(std::lround(effRate));
+        row.rootKey = baseUnity;
+        row.tuneCents = 0;
+        out.stats.encodedBytes += stub.size();
+        if (row.looped) ++out.stats.samplesLooped;
+        ++out.stats.articulations;
+        encodedArtCache.emplace(cacheKeyBuf, artIndex);
+        return artIndex;
       }
       bool didResample = false;
       bool adjustedRate = false;
@@ -796,7 +849,11 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
       art.storedRateHz = static_cast<std::uint32_t>(std::lround(alignedRate));
       if (percIndex >= 0) {
         art.percussionIndex = percIndex;
-        art.drumUnityKey = unityInt;
+        // `unityInt` and `fineCents` already fold `12 * log2(44100 / effRate)`, so playing at model key
+        // `baseUnity` (IT note `baseUnity - 12`) sounds `effRate`. Storing `unityInt` here instead would play
+        // every non-44.1 kHz drum at 44100 Hz.
+        art.drumUnityKey = baseUnity;
+        art.percussionPan = percPan;
       }
 
       out.bank.samples.insert(out.bank.samples.end(), stream.blocks.begin(), stream.blocks.end());
@@ -846,9 +903,12 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
         for (const hub::HubDrumRecord& rec : inst->drumRecords) {
           const auto smpIt = sampleById.find(rec.sample);
           if (smpIt == sampleById.end()) continue;
+          const std::int16_t percPan = rec.pan.has_value()
+              ? static_cast<std::int16_t>(std::clamp(static_cast<int>(std::lround((*rec.pan + 1.0) * 63.5)), 0, 127))
+              : static_cast<std::int16_t>(-1);
           const std::int32_t artIdx = ensureEncodedArt(
-              *smpIt->second, adsr, 1.0, rec.relUnityKey, static_cast<std::int16_t>(rec.key),
-              inst->name.empty() ? ("Drum " + std::to_string(rec.key)) : inst->name);
+              *smpIt->second, adsr, 1.0, 1.0, rec.relUnityKey, static_cast<std::int16_t>(rec.key),
+              percPan, inst->name.empty() ? ("Drum " + std::to_string(rec.key)) : inst->name);
           if (artIdx < 0) continue;
           if (firstDrumArt < 0) firstDrumArt = artIdx;
           const int k = std::clamp(rec.key, 0, 127);
@@ -856,9 +916,7 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
           rl.articulation = artIdx;
           rl.keyLow = k;
           rl.keyHigh = k;
-          rl.pan = rec.pan.has_value()
-                       ? std::clamp(static_cast<int>(std::lround((*rec.pan + 1.0) * 63.5)), 0, 127)
-                       : 64;
+          rl.pan = percPan >= 0 ? static_cast<int>(percPan) : 64;
           layout.regions.push_back(rl);
           if (rec.key >= 0 && rec.key < 64) {
             const std::size_t pSlot =
@@ -872,18 +930,19 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
           const auto smpIt = sampleById.find(reg.sample);
           if (smpIt == sampleById.end()) continue;
           const int repKey = std::clamp((reg.lowKey + reg.highKey) / 2, 0, 127);
+          const std::int16_t percPan = reg.pan.has_value()
+              ? static_cast<std::int16_t>(std::clamp(static_cast<int>(std::lround((*reg.pan + 1.0) * 63.5)), 0, 127))
+              : static_cast<std::int16_t>(-1);
           const std::int32_t artIdx = ensureEncodedArt(
-              *smpIt->second, adsr, reg.pitchRatio, -1, static_cast<std::int16_t>(repKey),
-              inst->name.empty() ? ("Drum " + std::to_string(repKey)) : inst->name);
+              *smpIt->second, adsr, reg.pitchRatio, reg.volume, -1, static_cast<std::int16_t>(repKey),
+              percPan, inst->name.empty() ? ("Drum " + std::to_string(repKey)) : inst->name);
           if (artIdx < 0) continue;
           if (firstDrumArt < 0) firstDrumArt = artIdx;
           config::BankRegionLayout rl;
           rl.articulation = artIdx;
           rl.keyLow = std::clamp(reg.lowKey, 0, 127);
           rl.keyHigh = std::clamp(reg.highKey, rl.keyLow, 127);
-          rl.pan = reg.pan.has_value()
-                       ? std::clamp(static_cast<int>(std::lround((*reg.pan + 1.0) * 63.5)), 0, 127)
-                       : 64;
+          rl.pan = percPan >= 0 ? static_cast<int>(percPan) : 64;
           layout.regions.push_back(rl);
           if (repKey >= 0 && repKey < 64) {
             const std::size_t pSlot =
@@ -926,7 +985,7 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
         const auto smpIt = sampleById.find(reg.sample);
         if (smpIt == sampleById.end()) continue;
         const std::int32_t regArtIdx =
-            ensureEncodedArt(*smpIt->second, adsr, reg.pitchRatio, -1, -1, label);
+            ensureEncodedArt(*smpIt->second, adsr, reg.pitchRatio, reg.volume, -1, -1, -1, label);
         if (regArtIdx < 0) continue;
         config::BankRegionLayout rl;
         rl.articulation = regArtIdx;
@@ -987,7 +1046,7 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
   // before, still 7 MB after) paid that damage for nothing - no PSX ARAM was saved and every wave was aliased. A
   // compaction that does not make the bank fit is not a compaction; the full-rate bake stays.
   constexpr std::size_t kPsxAramBudget = 460u * 1024u;
-  if (baked.ok() && baked.value.bank.samples.size() > kPsxAramBudget) {
+  if (!options.pcmOnlyForUsedPrograms && baked.ok() && baked.value.bank.samples.size() > kPsxAramBudget) {
     Result<GcPsxBakeResult> compact = buildAtMaxRate(16000.0);
     if (compact.ok() && compact.value.bank.samples.size() <= kPsxAramBudget) {
       baked = std::move(compact);

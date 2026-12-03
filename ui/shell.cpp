@@ -11223,7 +11223,9 @@ const akseq::play::AkaoBank* MainWindow::hubMaterialBankForExport(
     std::shared_ptr<const akseq::play::AkaoBank>& keep, std::vector<std::string>& notes) {
   const std::shared_ptr<const akseq::play::GcNativeMaterial> material = playback_.gcNativeMaterial();
   if (sessionHubScore_.tracks.empty() || material == nullptr || material->samples.empty()) return nullptr;
-  auto baked = akseq::codec::gc::bakeHubMaterialToAkaoBank(sessionHubScore_, *material);
+  akseq::codec::gc::GcPsxBakeOptions bakeOptions;
+  bakeOptions.pcmOnlyForUsedPrograms = true;
+  auto baked = akseq::codec::gc::bakeHubMaterialToAkaoBank(sessionHubScore_, *material, {}, bakeOptions);
   if (!baked.ok()) {
     notes.push_back("export: the hub's own material could not be baked (" + baked.error.detail +
                     "); the playback bank is used instead, so a GC/Wii song's samples may not match the editor");
@@ -15220,8 +15222,12 @@ std::string MainWindow::setOutputDriverForCheck(const QString& driverId) {
       if (keepBank == nullptr && loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) {
         keepBank = loadedSourceBank_;
       }
-      auto hubSampleIdsCompatible = [](const akseq::hub::HubScore& score, std::string_view targetId) {
+      auto hubSampleIdsCompatible = [this](const akseq::hub::HubScore& score, std::string_view targetId) {
         if (targetId == "gc") return true;
+        if (targetId == "it" && playback_.gcNativeMaterial() != nullptr &&
+            !playback_.gcNativeMaterial()->samples.empty()) {
+          return true;
+        }
         for (const auto& sample : score.samples) {
           if (sample.id.rfind("psx:smp:", 0) != 0) return false;
         }
@@ -15237,7 +15243,7 @@ std::string MainWindow::setOutputDriverForCheck(const QString& driverId) {
               ? playback_.n64NativeBank()
               : nullptr;
       const auto keepGcNative =
-          (currentDriverId_ == "gc" && driverId_ == "gc" && !targetBankMapApplied_ && !sourceConvertActive_)
+          (!targetBankMapApplied_ && !sourceConvertActive_)
               ? playback_.gcNativeMaterial()
               : nullptr;
       std::string ignored;
@@ -15337,8 +15343,12 @@ void MainWindow::onDriverChange(const QString& driverId) {
       if (keepBank == nullptr && loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) {
         keepBank = loadedSourceBank_;
       }
-      auto hubSampleIdsCompatible = [](const akseq::hub::HubScore& score, std::string_view targetId) {
+      auto hubSampleIdsCompatible = [this](const akseq::hub::HubScore& score, std::string_view targetId) {
         if (targetId == "gc") return true;
+        if (targetId == "it" && playback_.gcNativeMaterial() != nullptr &&
+            !playback_.gcNativeMaterial()->samples.empty()) {
+          return true;
+        }
         for (const auto& sample : score.samples) {
           if (sample.id.rfind("psx:smp:", 0) != 0) return false;
         }
@@ -15354,7 +15364,7 @@ void MainWindow::onDriverChange(const QString& driverId) {
               ? playback_.n64NativeBank()
               : nullptr;
       const auto keepGcNative =
-          (currentDriverId_ == "gc" && driverId_ == "gc" && !targetBankMapApplied_ && !sourceConvertActive_)
+          (!targetBankMapApplied_ && !sourceConvertActive_)
               ? playback_.gcNativeMaterial()
               : nullptr;
       std::string ignored;

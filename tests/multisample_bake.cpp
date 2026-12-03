@@ -233,18 +233,51 @@ int main() {
         check(threeZones, "the module carries the hub's three melodic key regions as three different samples");
 
         // THE KIT'S NOTES KEEP THEIR KEYS: 36, 38, 42 -> three DIFFERENT notes (the old behaviour wrote one pitch).
+        // AND EVERY NOTE USES ITS GROUPED INSTRUMENT (not 1:1 fallback copies), resolving to the right sample and
+        // pinned drum unity note (IT 48 for model key 60).
         std::vector<int> kitNotes;
+        std::vector<int> meloResolvedSamples;
+        std::vector<int> kitResolvedSamples;
+        bool allDrumPinnedTo48 = true;
+        bool anyFallbackInst = false;
+        for (const akseq::codec::it::Instrument& inst : built.instruments) {
+          if (inst.name.rfind("Articulation ", 0) == 0) anyFallbackInst = true;
+        }
         for (const akseq::codec::it::Pattern& pattern : built.patterns) {
           for (const akseq::codec::it::Row& row : pattern.rowsData) {
             for (const akseq::codec::it::Cell& cell : row.cells) {
-              if (cell.note >= 0 && cell.note < 120 && kitNotes.size() < 64) kitNotes.push_back(cell.note);
+              if (cell.note >= 0 && cell.note < 120 && cell.instrument > 0 &&
+                  static_cast<std::size_t>(cell.instrument) <= built.instruments.size()) {
+                const auto& inst = built.instruments[static_cast<std::size_t>(cell.instrument - 1)];
+                const int smp = inst.keyboardSample[static_cast<std::size_t>(cell.note)];
+                if (inst.name == "MultiPiano") {
+                  meloResolvedSamples.push_back(smp);
+                } else if (inst.name == "Kit") {
+                  kitNotes.push_back(cell.note);
+                  kitResolvedSamples.push_back(smp);
+                  if (inst.keyboardNote[static_cast<std::size_t>(cell.note)] != 48) {
+                    allDrumPinnedTo48 = false;
+                  }
+                }
+              }
             }
           }
         }
         std::sort(kitNotes.begin(), kitNotes.end());
         kitNotes.erase(std::unique(kitNotes.begin(), kitNotes.end()), kitNotes.end());
         kitDistinctNotes = static_cast<int>(kitNotes.size());
-        check(kitDistinctNotes >= 3, "the kit's pieces are written at their own keys, not one unison pitch");
+        std::sort(meloResolvedSamples.begin(), meloResolvedSamples.end());
+        meloResolvedSamples.erase(std::unique(meloResolvedSamples.begin(), meloResolvedSamples.end()),
+                                  meloResolvedSamples.end());
+        std::sort(kitResolvedSamples.begin(), kitResolvedSamples.end());
+        kitResolvedSamples.erase(std::unique(kitResolvedSamples.begin(), kitResolvedSamples.end()),
+                                 kitResolvedSamples.end());
+        check(!anyFallbackInst, "hub export creates zero 1:1 Articulation fallback instruments");
+        check(meloResolvedSamples.size() == 3,
+              "all melodic pattern notes resolve through MultiPiano to 3 distinct samples");
+        check(kitDistinctNotes >= 3 && kitResolvedSamples.size() == 3,
+              "the kit's pieces are written at their own keys and resolve to 3 distinct samples");
+        check(allDrumPinnedTo48, "all kit notes keep keyboardNote pinned to IT 48 (untransposed)");
       }
     }
   }

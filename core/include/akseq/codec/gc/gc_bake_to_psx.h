@@ -41,6 +41,10 @@ struct GcPsxBakeOptions {
   std::uint32_t spuDest = 0x1010;
   // The rate the PSX engine sounds at; a GC wave at another rate is resampled to this one.
   double targetRate = 44100.0;
+  // For PCM targets like Impulse Tracker: skip unused palette programs, skip PSX ADPCM encoding & loop-block
+  // resampling, skip 16 kHz ARAM compaction, and publish exact hub PCM in `bank.sourcePcm` with matching
+  // `(sampleRate = effRate, rootKey = baseUnity)`.
+  bool pcmOnlyForUsedPrograms = false;
 };
 
 // Returns a wave archive's bytes by its WSYS name ("ZeldaPakSE_0.aw", ...). The caller (the set loader)

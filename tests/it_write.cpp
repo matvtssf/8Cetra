@@ -446,6 +446,8 @@ void testGroupedKitWritesThePiecesKey() {
   // `shop04` were written at ONE pitch (IT 66) while the map carried a different wave per key, so every drum piece
   // played the wave at key 66 - the owner's "it's still using all the wrong samples".
   akseq::play::AkaoBank bank = makeTwoArticulationBank();
+  bank.articulations[0].drumUnityKey = 60;  // IT note 48
+  bank.articulations[1].drumUnityKey = 64;  // IT note 52 (distinct from written IT 64!)
   bank.instrumentLayout.clear();
   akseq::config::BankInstrumentLayout kit;
   kit.name = "GC program 0";
@@ -476,20 +478,91 @@ void testGroupedKitWritesThePiecesKey() {
 
   const ExportResult out = runExport(sequence, bank, nullptr);
   std::vector<int> written;
+  std::vector<int> writtenInsts;
   for (const Row& row : out.module.patterns.front().rowsData) {
     for (const Cell& cell : row.cells) {
-      if (cell.note >= 0 && cell.instrument > 0) written.push_back(cell.note);
+      if (cell.note >= 0 && cell.instrument > 0) {
+        written.push_back(cell.note);
+        writtenInsts.push_back(cell.instrument);
+      }
     }
   }
   check(written.size() >= 2, "both kit notes are written");
   // key 40 -> IT 28, key 76 -> IT 64: two DIFFERENT keys, because the map selects the piece.
   checkEq(written.size() >= 2 ? written[0] : -1, 28, "the first kit piece is written at its own key");
   checkEq(written.size() >= 2 ? written[1] : -1, 64, "the second kit piece is written at ITS key, not the first's");
+  checkEq(static_cast<long long>(out.module.instruments.size()), 1LL,
+          "grouped kit creates zero fallback Articulation instruments");
+  check(writtenInsts.size() >= 2 && writtenInsts[0] == 1 && writtenInsts[1] == 1,
+        "every kit note uses the grouped kit instrument (1)");
+  if (!out.module.instruments.empty()) {
+    const auto& kitInst = out.module.instruments[0];
+    checkEq(kitInst.keyboardSample[28], 1, "kit key 28 resolves to sample 1");
+    checkEq(kitInst.keyboardSample[64], 2, "kit key 64 resolves to sample 2");
+    checkEq(kitInst.keyboardNote[28], 48, "kit key 28 plays at its pinned unity note (IT 48), not transposed");
+    checkEq(kitInst.keyboardNote[64], 52, "kit key 64 plays at its pinned unity note (IT 52), not transposed");
+  }
   bool reportNamesIt = false;
   for (const std::string& line : out.report.diagnostics) {
     if (line.find("GROUPED kit") != std::string::npos) reportNamesIt = true;
   }
   check(reportNamesIt, "the report names the grouped-kit route (the key map is the piece selector)");
+}
+
+void testMultiRegionMelodicKeepsGroupedInstrument() {
+  akseq::play::AkaoBank bank = makeTwoArticulationBank();
+  bank.programMap = {0};
+  bank.instrumentLayout.clear();
+  akseq::config::BankInstrumentLayout mel;
+  mel.name = "GC program 0";
+  mel.drum = false;
+  akseq::config::BankRegionLayout low;
+  low.articulation = 0;
+  low.keyLow = 0;
+  low.keyHigh = 59;
+  akseq::config::BankRegionLayout high;
+  high.articulation = 1;
+  high.keyLow = 60;
+  high.keyHigh = 127;
+  mel.regions = {low, high};
+  bank.instrumentLayout.push_back(mel);
+
+  Sequence sequence;
+  sequence.ppqn = 48;
+  Track notes;
+  notes.offset = 0;
+  notes.endTick = 96;
+  notes.reachedEnd = true;
+  notes.voiceKind = akseq::codec::akao::VoiceKind::Melodic;
+  notes.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 0));
+  notes.events.push_back(makeNote(0, 40, 12, 1));
+  notes.events.push_back(makeNote(24, 76, 12, 2));
+  notes.events.push_back(makeEnd(96, 3));
+  sequence.tracks.push_back(std::move(notes));
+
+  const ExportResult out = runExport(sequence, bank, nullptr);
+  checkEq(static_cast<long long>(out.module.instruments.size()), 1LL,
+          "multi-region melodic instrument creates zero fallback Articulation instruments");
+  std::vector<std::pair<int, int>> written;
+  for (const Row& row : out.module.patterns.front().rowsData) {
+    for (const Cell& cell : row.cells) {
+      if (cell.note >= 0 && cell.instrument > 0) written.emplace_back(cell.note, cell.instrument);
+    }
+  }
+  checkEq(static_cast<long long>(written.size()), 2LL, "both melodic region notes are written");
+  if (written.size() >= 2 && !out.module.instruments.empty()) {
+    const auto& inst = out.module.instruments[0];
+    checkEq(written[0].second, 1, "low-region note uses grouped instrument 1");
+    checkEq(written[1].second, 1, "high-region note uses grouped instrument 1");
+    checkEq(inst.keyboardSample[static_cast<std::size_t>(written[0].first)], 1,
+            "low-region note resolves to sample 1");
+    checkEq(inst.keyboardSample[static_cast<std::size_t>(written[1].first)], 2,
+            "high-region note resolves to sample 2");
+    checkEq(inst.keyboardNote[static_cast<std::size_t>(written[0].first)], written[0].first,
+            "melodic low-region note keeps 1:1 keyboardNote");
+    checkEq(inst.keyboardNote[static_cast<std::size_t>(written[1].first)], written[1].first,
+            "melodic high-region note keeps 1:1 keyboardNote");
+  }
 }
 
 void testPercussionTrackUsesTheBankKitRow() {
@@ -1962,22 +2035,23 @@ void testHoldAtFullNotesEndWithoutInventedCuts() {
   sequence.tracks.push_back(std::move(track));
 
   const ExportResult result = runExport(sequence, makeHoldAtFullBank(), nullptr);
-  checkEq(result.report.shortInstruments, 0, "a hold-at-full instrument needs no short copy");
-  checkEq(result.report.sourceCutNotes, 0, "no note is cut when the source never stated a cut");
+  check(result.report.shortInstruments >= 1,
+        "fast-release sub-row plucks under pan cells use a short envelope copy instead of slow release");
   const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
   check(rows.size() > 3, "the pan fixture produced a pattern long enough");
   if (rows.size() > 3) {
     for (int row = 0; row < 4; ++row) {
       checkEq(rows[row][0].effect, 24, "row " + std::to_string(row) + " keeps its pan command (X)");
-      check(rows[row][0].instrument == 1, "row " + std::to_string(row) + " plays the plain instrument");
+      check(rows[row][0].instrument >= 2, "row " + std::to_string(row) + " uses the short envelope copy");
       check(rows[row][0].note != 254, "row " + std::to_string(row) + " is not a note cut");
     }
   }
-  // The instrument itself carries the hold-then-release shape, so a note-off has something to release.
-  if (!result.module.instruments.empty()) {
-    const akseq::codec::it::Envelope& env = result.module.instruments[0].volumeEnvelope;
-    check(env.enabled, "the instrument carries a volume envelope");
-    check(env.sustainEnabled, "the envelope has a sustain point for `===` to leave");
+  if (result.module.instruments.size() >= 2) {
+    const akseq::codec::it::Envelope& env = result.module.instruments[1].volumeEnvelope;
+    check(env.enabled, "the short copy carries a volume envelope");
+    check(!env.sustainEnabled, "the short copy drops straight to zero without a sustain hold");
+    check(env.pointCount >= 2 && env.points[static_cast<std::size_t>(env.pointCount - 1)].value == 0,
+          "the short copy envelope ends at 0");
   }
 }
 
@@ -2747,6 +2821,153 @@ void testRockSolidFilterRoundTrip() {
   }
 }
 
+void testNoteOffNeverTruncatesDelayedNextNote() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 201;
+  sequence.noteCount = 2;
+  Track track;
+  track.endTick = 72;
+  track.reachedEnd = true;
+  // Note 1 at tick 0 with duration 47 -> audibleTicksOfNote ~ 47 (or longer without two-tick cut).
+  // Use duration 49 (audible 47) so raw endTick=47 rounds to row 8, while note 2 starts at tick 47 -> row 7 SD5.
+  track.events.push_back(makeNote(0, 72, 49, 0));
+  track.events.push_back(makeNote(47, 74, 24, 1));
+  track.events.push_back(makeEnd(72, 2));
+  sequence.tracks.push_back(std::move(track));
+
+  akseq::play::AkaoBank bank = makeHoldAtFullBank();
+  bank.articulations[0].adsr.releaseShift = 15;  // audible release (~0.37s) -> would write `===` at row 8 if unguarded
+  const ExportResult result = runExport(sequence, bank, nullptr);
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 8, "note-off truncation check pattern has row 8");
+  if (rows.size() > 8) {
+    checkEq(rows[7][0].note, 62, "delayed second note lands on row 7");
+    checkEq(rows[7][0].effect, 19, "row 7 carries S effect");
+    checkEq(rows[7][0].param, 0xD5, "row 7 carries SD5 delay");
+    checkEq(rows[8][0].note, -1, "row 8 has NO note-off/cut truncating row 7's delayed note");
+  }
+}
+
+void testAudibleReleaseKeepsNoteOffWhileFastReleaseCuts() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x3;
+  sequence.id = 202;
+  sequence.noteCount = 2;
+
+  Track slowTrack;
+  slowTrack.endTick = 48;
+  slowTrack.reachedEnd = true;
+  slowTrack.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 0));
+  slowTrack.events.push_back(makeNote(0, 72, 24, 1));  // ends at tick 24 (row 4)
+  slowTrack.events.push_back(makeEnd(48, 2));
+  sequence.tracks.push_back(std::move(slowTrack));
+
+  Track fastTrack;
+  fastTrack.endTick = 48;
+  fastTrack.reachedEnd = true;
+  fastTrack.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 1, 3));
+  fastTrack.events.push_back(makeNote(0, 72, 24, 4));  // ends at tick 24 (row 4)
+  fastTrack.events.push_back(makeEnd(48, 5));
+  sequence.tracks.push_back(std::move(fastTrack));
+
+  akseq::play::AkaoBank bank = makeHoldAtFullBank();
+  akseq::play::AkaoArticulation fastArt = bank.articulations[0];
+  fastArt.adsr.releaseShift = 0;  // instant release (< 0.05s)
+  bank.articulations[0].adsr.releaseShift = 15;  // audible release (>= 0.05s)
+  bank.articulations.push_back(fastArt);
+  bank.programMap = {0, 1};
+
+  const ExportResult result = runExport(sequence, bank, nullptr);
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 4, "audible-vs-fast release pattern has row 4");
+  if (rows.size() > 4) {
+    checkEq(rows[4][0].note, static_cast<int>(kNoteOff), "audible-release track keeps `===` note off");
+    checkEq(rows[4][1].note, static_cast<int>(kNoteCut), "fast-release track uses `^^^` cut");
+  }
+}
+
+void testPostNoteOffPitchResetIsOmitted() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 203;
+  sequence.noteCount = 2;
+  Track track;
+  track.endTick = 72;
+  track.reachedEnd = true;
+  track.events.push_back(makeNote(0, 72, 24, 0));  // audible 22 ticks: [0, 22)
+  Event down = makeControl(12, 0xA4, Category::Control, "PitchSlide", 0, 1);
+  down.operandBytes = 2;
+  down.raw[0] = 6;
+  down.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(-2));
+  track.events.push_back(down);
+  Event resetAfterEnd = makeControl(30, 0xA4, Category::Control, "PitchSlide", 0, 2);
+  resetAfterEnd.operandBytes = 2;
+  resetAfterEnd.raw[0] = 1;
+  resetAfterEnd.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(2));
+  track.events.push_back(resetAfterEnd);
+  track.events.push_back(makeNote(48, 72, 18, 3));
+  track.events.push_back(makeEnd(72, 4));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 6, "pitch-reset test pattern has row 6");
+  if (rows.size() > 6) {
+    checkEq(rows[2][0].effect, 5, "in-note bend at tick 12 writes E down slide at row 2");
+    checkEq(rows[5][0].effect, -1, "between-notes pitch reset at tick 30 (row 5) is omitted");
+  }
+}
+
+void testDrumSampleDefaultPanWritten() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 204;
+  sequence.noteCount = 2;
+  Track track;
+  track.voiceKind = akseq::codec::akao::VoiceKind::Percussion;
+  track.endTick = 48;
+  track.reachedEnd = true;
+  track.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 0));
+  track.events.push_back(makeNote(0, 36, 12, 1));
+  track.events.push_back(makeNote(24, 38, 12, 2));
+  track.events.push_back(makeEnd(48, 3));
+  sequence.tracks.push_back(std::move(track));
+
+  akseq::play::AkaoBank bank = makeFixtureBank();
+  bank.articulations.push_back(bank.articulations[0]);
+  bank.articulations[0].percussionIndex = 36;
+  bank.articulations[0].drumUnityKey = 60;
+  bank.articulations[0].percussionPan = 16;   // hard left (~8 in 0..64)
+  bank.articulations[1].percussionIndex = 38;
+  bank.articulations[1].drumUnityKey = 60;
+  bank.articulations[1].percussionPan = 112;  // hard right (~56 in 0..64)
+
+  akseq::config::BankInstrumentLayout kit;
+  kit.name = "Kit";
+  kit.drum = true;
+  kit.regions.push_back({0, 36, 36, 16});
+  kit.regions.push_back({1, 38, 38, 112});
+  bank.instrumentLayout.push_back(std::move(kit));
+  bank.programMap = {0};
+
+  const ExportResult result = runExport(sequence, bank, nullptr);
+  checkEq(static_cast<int>(result.module.samples.size()), 2, "drum kit writes 2 panned samples");
+  if (result.module.samples.size() == 2) {
+    check(result.module.samples[0].hasDefaultPan, "left drum sample enables default pan (DfP)");
+    checkEq(result.module.samples[0].defaultPan, 8, "left drum sample defaultPan == 8");
+    check(result.module.samples[1].hasDefaultPan, "right drum sample enables default pan (DfP)");
+    checkEq(result.module.samples[1].defaultPan, 56, "right drum sample defaultPan == 56");
+  }
+  if (!result.module.instruments.empty()) {
+    checkEq(result.module.instruments[0].defaultPan, 128, "grouped kit leaves instrument defaultPan disabled");
+  }
+}
+
 int main() {
   checkTuningLaws();
   testStereoPlanarSampleRoundTrip();
@@ -2766,6 +2987,7 @@ int main() {
   testUsedSamplesOnly();
   testModelKeyMapWritesTheSamplesItNames();
   testGroupedKitWritesThePiecesKey();
+  testMultiRegionMelodicKeepsGroupedInstrument();
   testPercussionTrackUsesTheBankKitRow();
   testTremoloRunsPerRowWithWaveform();
   testVibratoDelayUsesFineU();
@@ -2780,6 +3002,10 @@ int main() {
   testFilterMacroEvaluator();
   testFilterCommandsAndTrackerEnvelopes();
   testRockSolidFilterRoundTrip();
+  testNoteOffNeverTruncatesDelayedNextNote();
+  testAudibleReleaseKeepsNoteOffWhileFastReleaseCuts();
+  testPostNoteOffPitchResetIsOmitted();
+  testDrumSampleDefaultPanWritten();
 
 #if AKSEQ_IT_PARSER_READY
   testParserRoundTrip();

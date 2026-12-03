@@ -29,10 +29,12 @@
 
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/bank_pcm_material.h"
+#include "akseq/play/gc_material.h"
 #include "akseq/play/renderer.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -49,6 +51,7 @@ struct SoftwareMixerConfig {
   // module has 117 kHz and 307 kHz samples), so the S-DSP-era 64x clamp would flatten high notes; 512x decimates.
   double maxPitchStep = 512.0;
   std::string targetDriver;
+  std::shared_ptr<const GcNativeMaterial> nativeMaterial;
 };
 
 class SoftwareMixerRenderer final : public Renderer {
@@ -77,9 +80,9 @@ class SoftwareMixerRenderer final : public Renderer {
   [[nodiscard]] std::size_t plannedNotes() const noexcept;
   [[nodiscard]] std::size_t plannedNotesWithSample() const noexcept;
   // How many of the bank's articulation rows became a playable sample (the rest are named by the engine as missing).
-  [[nodiscard]] std::size_t decodedSamples() const noexcept { return material_.decodedSamples; }
+  [[nodiscard]] std::size_t decodedSamples() const noexcept { return decodedSampleCount_; }
   // How many rows sound the module's OWN frames (an IT import) rather than a decode of the PSX bank.
-  [[nodiscard]] std::size_t nativeSamples() const noexcept { return material_.nativeSamples; }
+  [[nodiscard]] std::size_t nativeSamples() const noexcept { return nativeSampleCount_; }
   // The frame-domain filter moves the renderer handed the engine. An IT plan is expanded from the tick-domain
   // lane into a ramp (docs/221 §8); any other source keeps the engine's one-event-per-lane-point set.
   [[nodiscard]] std::size_t filterEventCount() const noexcept { return engine_.filterEventCount(); }
@@ -96,6 +99,8 @@ class SoftwareMixerRenderer final : public Renderer {
   // THE MODULE'S OWN MATERIAL IS SOUNDING: the bank rows are an importer's exact PCM (not a PSX decode), so the
   // render-stage click repairs and the configure-stage loop crossfades/fades must not touch them.
   bool nativeMaterial_ = false;
+  std::size_t decodedSampleCount_ = 0;
+  std::size_t nativeSampleCount_ = 0;
   std::size_t dropoutRepairs_ = 0;
   AkaoBank bank_;
   // THE SHARED BANK -> PCM MATERIAL (bank_pcm_material.h): the same decode the SPU2 engine sounds.

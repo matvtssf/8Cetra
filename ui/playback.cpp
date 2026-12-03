@@ -2334,7 +2334,9 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
       !akseq::base::debugEnvSet("AKSEQ_SDSP_RENDER_OFF") &&
       ((declaredEngine == akseq::config::PlaybackEngine::Sdsp && hasSdspMaterial()) ||
        declaredEngine == akseq::config::PlaybackEngine::NesApu ||
-       (declaredEngine == akseq::config::PlaybackEngine::SoftwareMixer && bank_ != nullptr && !bank_->empty()) ||
+       (declaredEngine == akseq::config::PlaybackEngine::SoftwareMixer &&
+        ((bank_ != nullptr && !bank_->empty()) ||
+         (gcNativeMaterial_ != nullptr && !gcNativeMaterial_->samples.empty()))) ||
        (declaredEngine == akseq::config::PlaybackEngine::N64Audio &&
         (akseq::config::kN64Playback.rendererBuilt || n64EngineForcedByEnvironment()) &&
         ((n64NativeBank_ != nullptr && !n64NativeBank_->samples.empty()) ||
@@ -3651,14 +3653,18 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   // disagreeing about a hub envelope. Named limits: no reverb bus, and the module's own envelope/NNA structures are not
   // re-imported (the projection's report states that).
   if (declaredEngine == akseq::config::PlaybackEngine::SoftwareMixer) {
-    if (bank_ == nullptr || bank_->empty()) {
+    const bool hasGcNative = gcNativeMaterial_ != nullptr && !gcNativeMaterial_->samples.empty();
+    if (!hasGcNative && (bank_ == nullptr || bank_->empty())) {
       sdspEngineRefusal_ = "the software mixer has no session bank material";
       return;
     }
     akseq::play::SoftwareMixerConfig mixerConfig;
     mixerConfig.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
     mixerConfig.targetDriver = playbackTargetDriverId_;
-    auto engine = std::make_unique<akseq::play::SoftwareMixerRenderer>(mixerConfig, *bank_);
+    if (hasGcNative) mixerConfig.nativeMaterial = gcNativeMaterial_;
+    const akseq::play::AkaoBank emptyBank;
+    auto engine = std::make_unique<akseq::play::SoftwareMixerRenderer>(
+        mixerConfig, bank_ != nullptr ? *bank_ : emptyBank);
     std::string engineError;
     if (!engine->configureFromPlan(plan, &engineError)) {
       sdspEngineRefusal_ = engineError;

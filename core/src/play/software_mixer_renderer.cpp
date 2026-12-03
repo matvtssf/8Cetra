@@ -90,72 +90,110 @@ SoftwareMixerRenderer::SoftwareMixerRenderer(const SoftwareMixerConfig& config, 
 
 bool SoftwareMixerRenderer::configureFromPlan(const HubSchedule& schedule, std::string* error) {
   itSession_ = schedule.sourceDriver == "it" || config_.targetDriver == "it";
-  // THE MATERIAL: the shared bank -> PCM builder. A tracker import's rows are its OWN decoded frames and exact
-  // loop points; a PSX/image bank's rows are decoded from the ADPCM sections. The difference is what the IT
-  // target sounds: no 4-bit quantisation and no 28-sample loop grid on an IT module.
-  material_ = buildBankPcmMaterial(bank_);
-  nativeMaterial_ = material_.nativeSamples > 0;
-  // A ONE-SHOT SAMPLE THAT ENDS OFF ZERO CLICKS. rocksolid's decoded samples include rows ending at
-  // -14962 and -17079 of 32768 (the speech/drum tails), and the engine stops exactly at the sample end, so
-  // the last sample is a step to silence. A short ramp on the last 128 frames (~2.9 ms at 44.1 kHz) of each
-  // NON-LOOPED row removes that step without touching a looped row (whose end is followed by its loop start)
-  // or the sample's body. This is the software mixer's decoded copy only; the bank and the .it file are not
-  // changed. The same length is faded IN at the sample start: a sample whose first frame is already at full
-  // amplitude (several of rocksolid's drum hits) is a step from silence at every note-on, which is the
-  // owner's "all channels and notes are clicking".
-  //
-  // A NATIVE SOURCE ROW IS SKIPPED: an IT module's frames and loop seam are the module's own, and a crossfade or
-  // fade-in would be a second edit to material that is already correct (the measured defect this file exists for
-  // was the PSX grid shifting a loop's phase, not a missing fade).
-  for (std::size_t row = 0; row < material_.sources.size() && row < material_.pcm.size(); ++row) {
-    std::vector<std::int16_t>& pcm = material_.pcm[row];
-    const SdspSampleSource& source = material_.sources[row];
-    if (source.nativeSource) continue;
-    if (source.looped) {
-      // A loop that starts at frame 0 has no pre-loop material to crossfade into. If its seam is a HARD STEP (the
-      // measured track-12 click train: head zero, tail far from zero), a one-shot row is the honest render and it
-      // is what a tracker's own player does for that data. A genuinely seamless loop that starts at 0 keeps its
-      // loop: disabling every frame-0 loop cut valid wavetable loops short.
-      if (source.loopStartSamples == 0) {
-        const std::size_t seamEnd = std::min(source.loopEndSamples, pcm.size());
-        const int seamStep = seamEnd > 1 ? std::abs(static_cast<int>(pcm[seamEnd - 1]) -
-                                                    static_cast<int>(pcm[0]))
-                                         : 0;
-        if (seamStep > 512) {
-          material_.sources[row].looped = false;
-          continue;
+  material_ = {};
+  nativeMaterial_ = false;
+  nativeSampleCount_ = 0;
+  decodedSampleCount_ = 0;
+  std::vector<SdspSampleSource> nativeSources;
+  std::vector<std::string> nativeSampleIds;
+  bool useNativeMaterial = false;
+  if (config_.nativeMaterial != nullptr && !config_.nativeMaterial->samples.empty()) {
+    for (const hub::HubSample& schedSample : schedule.samples) {
+      for (const GcNativeSample& nativeSample : config_.nativeMaterial->samples) {
+        if (nativeSample.id == schedSample.id) {
+          useNativeMaterial = true;
+          break;
         }
       }
-      // A LOOP'S SEAM IS A HARD JUMP. The source loop point is a sample index, not a zero crossing; the tail
-      // frame therefore steps to the head frame at every wrap, which is the periodic click measured on
-      // track 12. Crossfade the last N frames of the loop body into the N frames immediately BEFORE the loop
-      // start: the last tail frame then equals the frame that precedes the head, so the jump head-1 -> head
-      // is continuous. (Fading to the head VALUE instead put a one-sample zero in the output when the head
-      // frame itself was zero.) The body and the loop length are untouched.
-      const std::size_t start = std::min(source.loopStartSamples, pcm.size() - 1);
-      const std::size_t end = std::min(source.loopEndSamples, pcm.size());
-      const std::size_t length = end > start + 2 ? end - start : 0;
-      const std::size_t fade =
-          std::min<std::size_t>({64, length / 4, start});
-      if (length > 2 && fade > 1) {
-        for (std::size_t i = 0; i < fade; ++i) {
-          const std::size_t tail = end - fade + i;
-          const std::size_t beforeHead = start - fade + i;
-          const double gain = static_cast<double>(i + 1) / static_cast<double>(fade);
-          pcm[tail] = static_cast<std::int16_t>(
-              static_cast<double>(pcm[tail]) * (1.0 - gain) +
-              static_cast<double>(pcm[beforeHead]) * gain);
-        }
-      }
-      continue;
+      if (useNativeMaterial) break;
     }
-    const std::size_t fade = std::min<std::size_t>(pcm.size(), 128);
-    for (std::size_t i = 0; i < fade; ++i) {
-      const std::size_t tail = pcm.size() - fade + i;
-      const double tailGain = static_cast<double>(i) / static_cast<double>(fade);
-      pcm[tail] = static_cast<std::int16_t>(static_cast<double>(pcm[tail]) * tailGain);
-      const double headGain = static_cast<double>(i) / static_cast<double>(fade);
-      pcm[i] = static_cast<std::int16_t>(static_cast<double>(pcm[i]) * headGain);
+  }
+  if (useNativeMaterial) {
+    nativeSources.reserve(config_.nativeMaterial->samples.size());
+    nativeSampleIds.reserve(config_.nativeMaterial->samples.size());
+    for (const GcNativeSample& sample : config_.nativeMaterial->samples) {
+      SdspSampleSource source;
+      source.pcm = {sample.pcm.data(), sample.pcm.size()};
+      source.looped = sample.looped && sample.pcm.size() > 1;
+      source.loopStartSamples = sample.loopStart;
+      source.loopEndSamples = sample.loopEnd;
+      source.nativeSource = true;
+      nativeSources.push_back(source);
+      nativeSampleIds.push_back(sample.id);
+    }
+    nativeMaterial_ = true;
+    nativeSampleCount_ = config_.nativeMaterial->samples.size();
+    decodedSampleCount_ = nativeSampleCount_;
+  } else {
+    // THE MATERIAL: the shared bank -> PCM builder. A tracker import's rows are its OWN decoded frames and exact
+    // loop points; a PSX/image bank's rows are decoded from the ADPCM sections. The difference is what the IT
+    // target sounds: no 4-bit quantisation and no 28-sample loop grid on an IT module.
+    material_ = buildBankPcmMaterial(bank_);
+    nativeMaterial_ = material_.nativeSamples > 0;
+    nativeSampleCount_ = material_.nativeSamples;
+    decodedSampleCount_ = material_.decodedSamples;
+    // A ONE-SHOT SAMPLE THAT ENDS OFF ZERO CLICKS. rocksolid's decoded samples include rows ending at
+    // -14962 and -17079 of 32768 (the speech/drum tails), and the engine stops exactly at the sample end, so
+    // the last sample is a step to silence. A short ramp on the last 128 frames (~2.9 ms at 44.1 kHz) of each
+    // NON-LOOPED row removes that step without touching a looped row (whose end is followed by its loop start)
+    // or the sample's body. This is the software mixer's decoded copy only; the bank and the .it file are not
+    // changed. The same length is faded IN at the sample start: a sample whose first frame is already at full
+    // amplitude (several of rocksolid's drum hits) is a step from silence at every note-on, which is the
+    // owner's "all channels and notes are clicking".
+    //
+    // A NATIVE SOURCE ROW IS SKIPPED: an IT module's frames and loop seam are the module's own, and a crossfade or
+    // fade-in would be a second edit to material that is already correct (the measured defect this file exists for
+    // was the PSX grid shifting a loop's phase, not a missing fade).
+    for (std::size_t row = 0; row < material_.sources.size() && row < material_.pcm.size(); ++row) {
+      std::vector<std::int16_t>& pcm = material_.pcm[row];
+      const SdspSampleSource& source = material_.sources[row];
+      if (source.nativeSource) continue;
+      if (source.looped) {
+        // A loop that starts at frame 0 has no pre-loop material to crossfade into. If its seam is a HARD STEP (the
+        // measured track-12 click train: head zero, tail far from zero), a one-shot row is the honest render and it
+        // is what a tracker's own player does for that data. A genuinely seamless loop that starts at 0 keeps its
+        // loop: disabling every frame-0 loop cut valid wavetable loops short.
+        if (source.loopStartSamples == 0) {
+          const std::size_t seamEnd = std::min(source.loopEndSamples, pcm.size());
+          const int seamStep = seamEnd > 1 ? std::abs(static_cast<int>(pcm[seamEnd - 1]) -
+                                                      static_cast<int>(pcm[0]))
+                                           : 0;
+          if (seamStep > 512) {
+            material_.sources[row].looped = false;
+            continue;
+          }
+        }
+        // A LOOP'S SEAM IS A HARD JUMP. The source loop point is a sample index, not a zero crossing; the tail
+        // frame therefore steps to the head frame at every wrap, which is the periodic click measured on
+        // track 12. Crossfade the last N frames of the loop body into the N frames immediately BEFORE the loop
+        // start: the last tail frame then equals the frame that precedes the head, so the jump head-1 -> head
+        // is continuous. (Fading to the head VALUE instead put a one-sample zero in the output when the head
+        // frame itself was zero.) The body and the loop length are untouched.
+        const std::size_t start = std::min(source.loopStartSamples, pcm.size() - 1);
+        const std::size_t end = std::min(source.loopEndSamples, pcm.size());
+        const std::size_t length = end > start + 2 ? end - start : 0;
+        const std::size_t fade =
+            std::min<std::size_t>({64, length / 4, start});
+        if (length > 2 && fade > 1) {
+          for (std::size_t i = 0; i < fade; ++i) {
+            const std::size_t tail = end - fade + i;
+            const std::size_t beforeHead = start - fade + i;
+            const double gain = static_cast<double>(i + 1) / static_cast<double>(fade);
+            pcm[tail] = static_cast<std::int16_t>(
+                static_cast<double>(pcm[tail]) * (1.0 - gain) +
+                static_cast<double>(pcm[beforeHead]) * gain);
+          }
+        }
+        continue;
+      }
+      const std::size_t fade = std::min<std::size_t>(pcm.size(), 128);
+      for (std::size_t i = 0; i < fade; ++i) {
+        const std::size_t tail = pcm.size() - fade + i;
+        const double tailGain = static_cast<double>(fade - 1 - i) / static_cast<double>(fade);
+        pcm[tail] = static_cast<std::int16_t>(static_cast<double>(pcm[tail]) * tailGain);
+        const double headGain = static_cast<double>(i) / static_cast<double>(fade);
+        pcm[i] = static_cast<std::int16_t>(static_cast<double>(pcm[i]) * headGain);
+      }
     }
   }
   SdspEngineConfig engineConfig;
@@ -182,7 +220,12 @@ bool SoftwareMixerRenderer::configureFromPlan(const HubSchedule& schedule, std::
   }
   outputMasterVolume_ = engineConfig.masterVolume;
   engineConfig.targetDriver = config_.targetDriver;
-  engineConfig.samples = material_.sources;
+  if (useNativeMaterial) {
+    engineConfig.samples = std::move(nativeSources);
+    engineConfig.sampleIds = std::move(nativeSampleIds);
+  } else {
+    engineConfig.samples = material_.sources;
+  }
   const bool configured = engine_.configure(engineConfig, schedule, error);
   if (configured && schedule.sourceDriver == "it") {
     std::vector<SdspEngine::FilterEvent> events = itFilterRamp(schedule, engine_);
@@ -208,10 +251,11 @@ void SoftwareMixerRenderer::render(float* left, float* right, std::size_t frames
     // preceding ~1.3 ms to zero when a large drop appears, so the cut is continuous. Only a DROP is
     // repaired (a drum attack rises from small to large and is left alone).
     constexpr std::size_t kFade = 64;
-    for (std::size_t i = kFade + 1; i < frames; ++i) {
+    for (std::size_t i = kFade + 1; i + 1 < frames; ++i) {
       const double previous = static_cast<double>(data[i - 1]);
       const double current = static_cast<double>(data[i]);
-      if (std::abs(previous) < 0.02 || std::abs(current) > std::abs(previous) * 0.30 || std::abs(previous - current) < 0.03) {
+      const double next = static_cast<double>(data[i + 1]);
+      if (std::abs(previous) < 0.05 || std::abs(current) >= 1e-5 || std::abs(next) >= 1e-5) {
         continue;
       }
       for (std::size_t k = 0; k < kFade; ++k) {

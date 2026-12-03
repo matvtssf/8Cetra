@@ -628,3 +628,28 @@ export, and §233.8 a +2.7x brightness that was a missing hub field.
 `hubMaterialBankForExport`); a bake that resolves waves from an archive for a non-PSX target; an `it_write`/`sf2`
 branch that reads `bank_.articulations` where the hub has the same fact; any `report` line that says "the target cannot
 express X" without a hub lane behind it.
+
+
+## 17. ANTIGRAVITY / GEMINI SESSIONS MUST RUN THE APP AND THE TEST SUITES IN USER CONTEXT
+
+**The user, 2026-12-02:** *"every other session this happened in, you kept trying to run a file that doesn't work
+inside your sandbox instead of running it in user context."*
+
+An agent shell inside Antigravity runs in a **sandbox session with no interactive desktop**. Qt programs
+(`akseq-qt.exe`, `8Cetra.exe`, every `gate_*` ctest, anything that links Qt GUI/Widgets) die there at start-up with
+**exit code `-1073741502` = `0xC0000142` (STATUS_DLL_INIT_FAILED)**. That is the session, **not a bug in the code, and
+not a broken build**. Reporting "the app won't start in my session" and moving on is a defect: it is how a whole
+audio-fix round got "verified" without the app ever being run.
+
+So, when you are a Gemini / Antigravity agent:
+
+* **Never** treat `0xC0000142` as a finding. It means: re-run it in user context.
+* Run `akseq-qt.exe`, `--screenshot`/`--export-*` flags, and the Qt-linked tests (`gate_ui`, `gate_mcp_transport`,
+  `gate_song_info`, ...) through **`python tools/run_user_context.py <log> <exe> [args...]`**. It launches the child on
+  the user's desktop (`WinSta0\Default`, `CREATE_NEW_CONSOLE`), waits, returns the child's exit code and leaves its
+  stdout/stderr in `<log>` for you to read. Non-Qt core tests and tools (`it_write`, `gc_bake_probe`, `ittool`, ...)
+  run fine in the sandbox.
+* `tools/verify_area.ps1` / `ctest` reporting `0xc0000142` for a test means that test was **not run**. Re-run those
+  tests with the launcher before writing "verify_area passed"; a run that skipped them is not a pass.
+* Observe the product the way the user does: **load the song in the app, switch the output driver, export, and
+  compare input vs output** (section 16.4). A passing core test is not that observation.
