@@ -3289,6 +3289,74 @@ void testOneWingedAngelChoirArticulationOverride() {
   }
 }
 
+void testSuperFastPitchBendUsesGffAndOnsetPreBend() {
+  Sequence sequence;
+  sequence.ppqn = 48;
+  sequence.trackBits = 0x1;
+  sequence.id = 211;
+  sequence.noteCount = 3;
+
+  Track track;
+  track.endTick = 192;
+  track.reachedEnd = true;
+  // 148 BPM at ppqn 48 selects A6 + tickScale=2 (matching Wii Shop SEQ_4).
+  const std::uint16_t period = akseq::edit::periodForBpm(148.0, 48);
+  Event tempo = makeEvent(0, 0xE8, Category::Tempo, "Tempo", 0);
+  tempo.raw[0] = static_cast<std::uint8_t>(period & 0xFF);
+  tempo.raw[1] = static_cast<std::uint8_t>((period >> 8) & 0xFF);
+  tempo.operand = period;
+  tempo.operandBytes = 2;
+  track.events.push_back(tempo);
+
+  auto makePitchSlide = [](std::int32_t tick, int len, int semi, std::uint32_t off) {
+    Event ev = makeControl(tick, 0xA4, Category::Control, "PitchSlide", 0, off);
+    ev.operandBytes = 2;
+    ev.raw[0] = static_cast<std::uint8_t>(len);
+    ev.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(semi));
+    return ev;
+  };
+
+  // Onset pre-bend at tick 0 (-1 -> model 47 = IT B-2) then snap +1 at tick 24 -> model 48 (IT C-3 via GFF).
+  track.events.push_back(makePitchSlide(0, 1, -1, 1));
+  track.events.push_back(makeNote(0, 48, 79, 2));
+  track.events.push_back(makePitchSlide(24, 1, +1, 3));
+
+  // Second phrase at tick 96: -2 onset pre-bend (model 50 = IT D-3) then snap +2 at tick 120 -> model 52 (IT E-3 via GFF).
+  track.events.push_back(makePitchSlide(96, 1, -2, 4));
+  track.events.push_back(makeNote(96, 52, 41, 5));
+  track.events.push_back(makePitchSlide(120, 1, +2, 6));
+
+  // Multi-row normal slide on a long note at tick 144: still uses Fxx/Exx clamped <= 0xDF.
+  track.events.push_back(makeNote(144, 52, 48, 7));
+  track.events.push_back(makePitchSlide(144, 48, +2, 8));
+  track.events.push_back(makeEnd(192, 9));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() >= 16, "fast-bend pattern has at least 16 rows");
+  if (rows.size() >= 16) {
+    checkEq(rows[0][0].note, 35, "row 0 onset pre-bend shifts note cleanly to IT 35 (B-2)");
+    checkEq(rows[0][0].effect, -1, "row 0 onset pre-bend emits no redundant Exx/Fxx slide");
+
+    checkEq(rows[2][0].note, 36, "row 2 fast mid-note bend targets IT 36 (C-3)");
+    checkEq(rows[2][0].instrument, -1, "row 2 GFF target omits instrument to avoid retrigger");
+    checkEq(rows[2][0].effect, 7, "row 2 fast mid-note bend uses Gxx tone portamento");
+    checkEq(rows[2][0].param, 0xFF, "row 2 tone portamento uses GFF fastest speed");
+
+    checkEq(rows[8][0].note, 38, "row 8 onset pre-bend shifts note cleanly to IT 38 (D-3)");
+    checkEq(rows[8][0].effect, -1, "row 8 onset pre-bend emits no redundant Exx/Fxx slide");
+
+    checkEq(rows[10][0].note, 40, "row 10 fast mid-note bend targets IT 40 (E-3)");
+    checkEq(rows[10][0].instrument, -1, "row 10 GFF target omits instrument to avoid retrigger");
+    checkEq(rows[10][0].effect, 7, "row 10 fast mid-note bend uses Gxx tone portamento");
+    checkEq(rows[10][0].param, 0xFF, "row 10 tone portamento uses GFF fastest speed");
+
+    check(rows[12][0].effect == 6 && rows[12][0].param >= 1 && rows[12][0].param <= 0xDF,
+          "row 12 multi-row bend keeps Fxx slide clamped within 0x01..0xDF");
+  }
+}
+
 int main() {
   checkTuningLaws();
   testStereoPlanarSampleRoundTrip();
@@ -3333,6 +3401,7 @@ int main() {
   testAdsrOverrideSeedsFromArticulationAndResetsOnProgramChange();
   testChannelVolumeNotSquaredAndDemotesPan();
   testOneWingedAngelChoirArticulationOverride();
+  testSuperFastPitchBendUsesGffAndOnsetPreBend();
 
 #if AKSEQ_IT_PARSER_READY
   testParserRoundTrip();

@@ -468,6 +468,64 @@ void testHardwareDowngradeGating() {
   check(peak > 100, "real ff4 ROM -> ff6 renders non-silent audio");
 }
 
+void testSplitLaneReanchorsPitchSlides() {
+  using namespace akseq::hub;
+  HubScore score;
+  score.provenance.sourceDriver = "gc";
+  score.timing.ticksPerQuarter = 48;
+  score.timing.tempoMap.push_back(HubTempoPoint{0, 148.0});
+  score.timing.lengthTicks = 192;
+
+  HubTrack t;
+  t.id = 0;
+  t.programs.push_back(HubProgramChange{0, 0, "psx:art:0"});
+  // Mirror Wii Shop GC T09: tick-0 micro-tune (endPitch = 75.015625 relative to first note 75.0)
+  // followed by chords starting at tick 24 and a +2 semitone bend at tick 96 (above last note 78.0).
+  t.notes.push_back(HubNote{24, 48, 75.0, 1.0, false});
+  t.notes.push_back(HubNote{24, 48, 79.0, 1.0, false});
+  t.notes.push_back(HubNote{96, 48, 74.0, 1.0, false});
+  t.notes.push_back(HubNote{96, 48, 78.0, 1.0, false});
+  t.slides.push_back(HubPitchSlide{0, 1, 75.015625});
+  t.slides.push_back(HubPitchSlide{96, 12, 80.0});
+  t.endTick = 192;
+  score.tracks.push_back(std::move(t));
+
+  const auto analysis = analyzeAdaptation(score, nullptr, "it");
+  check(analysis.needsChordAdaptation, "split-slide: flags chord adaptation");
+  const auto adapted = applyAdaptation(score, nullptr, "it", recommendedAdaptationOptions(analysis));
+  check(adapted.score.tracks.size() == 2u, "split-slide: split into 2 monophonic lanes");
+  if (adapted.score.tracks.size() == 2u) {
+    for (std::size_t li = 0; li < 2u; ++li) {
+      const auto& lane = adapted.score.tracks[li];
+      check(lane.slides.size() == 2u, "split-slide: each lane retains 2 slides");
+      if (lane.slides.size() == 2u && !lane.notes.empty()) {
+        check(std::abs((lane.slides[0].endPitch - lane.notes[0].pitch) - 0.015625) < 1e-4,
+              "split-slide: tick 0 micro-tuning stays +0.015625 relative to lane pitch");
+        const double ref96 = (lane.notes.size() > 1) ? lane.notes[1].pitch : lane.notes[0].pitch;
+        check(std::abs((lane.slides[1].endPitch - ref96) - 2.0) < 1e-4,
+              "split-slide: tick 96 bend stays +2 semitones relative to lane pitch");
+      }
+    }
+  }
+
+  PsxRealizeOptions rOpts;
+  rOpts.sourceDriverId = "gc";
+  rOpts.targetDriverId = "it";
+  rOpts.splitPolyphonicTracks = false;
+  const auto realized = realizePsxSequence(adapted.score, rOpts);
+  check(realized.ok && realized.sequence.tracks.size() == 2u,
+        "split-slide: realized into 2 sequences tracks");
+  bool spuriousPitchShift = false;
+  for (const auto& rt : realized.sequence.tracks) {
+    for (const auto& ev : rt.events) {
+      if (ev.opcode == 0xD8 && std::abs(static_cast<int>(static_cast<std::int8_t>(ev.raw[0]))) > 2) {
+        spuriousPitchShift = true;
+      }
+    }
+  }
+  check(!spuriousPitchShift, "split-slide: no bogus large 0xD8 tuning shift on upper chord lane");
+}
+
 }  // namespace
 
 int main() {
@@ -477,6 +535,7 @@ int main() {
   test24TrackToFf6Policies();
   testSampleRamAutoFitAndPitch();
   testHardwareDowngradeGating();
+  testSplitLaneReanchorsPitchSlides();
 
   std::printf("hub_adaptation: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

@@ -257,6 +257,28 @@ HubScore splitPolyphonicTracks(const HubScore& score, std::size_t maxTracks, Pre
     } else {
       HubTrack split = score.tracks[lane.hubTrack];  // programs/controls/envelopes are per-track state: every lane keeps them
       split.notes = lane.notes;
+      // Re-anchor absolute HubPitchSlide::endPitch targets from the source track's reference pitch
+      // to this split lane's own reference pitch so a chord lane doesn't bend onto another lane's pitch.
+      if (!split.slides.empty()) {
+        const auto refPitchAt = [](const std::vector<HubNote>& notes, std::int32_t tick) {
+          if (notes.empty()) return 60.0;
+          double pitch = notes.front().pitch;
+          std::int32_t bestTick = -1;
+          for (const HubNote& n : notes) {
+            if (n.startTick <= tick && n.startTick >= bestTick) {
+              bestTick = n.startTick;
+              pitch = n.pitch;
+            }
+          }
+          return pitch;
+        };
+        for (HubPitchSlide& s : split.slides) {
+          const double srcRef = refPitchAt(score.tracks[lane.hubTrack].notes, s.tick);
+          const double delta = s.endPitch - srcRef;
+          const double laneRef = refPitchAt(split.notes, s.tick);
+          s.endPitch = laneRef + delta;
+        }
+      }
       out.tracks.push_back(std::move(split));
       ++report->addedTracks;
     }

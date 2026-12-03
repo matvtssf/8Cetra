@@ -15338,10 +15338,13 @@ void MainWindow::onDriverChange(const QString& driverId) {
   // on a control that could not do anything.
   // Restore lossless pre-adaptation base when changing output drivers so consecutive switches
   // (e.g. GC -> FF6 -> IT or GC -> IT -> GC) always analyze and adapt from the unarranged source.
+  bool restoredUnarranged = false;
   if (hasSong() && targetAdaptationApplied_ && hasUnarrangedBase_ && !undo_.canUndo()) {
     captureOrRestoreUnarrangedBase();
     targetAdaptationApplied_ = false;
     undo_.reset(seq_);
+    sessionHubSignature_ = sessionHubDocumentSignature();
+    restoredUnarranged = true;
   }
   currentDriverId_ = picked;
   // AND THE PSF EXPORT'S DEFAULT MOVES WITH IT: a session in FF9 output mode exports FF9 by default (the
@@ -15422,6 +15425,9 @@ void MainWindow::onDriverChange(const QString& driverId) {
       applyMixer();
       applyMuteSolo();
     }
+  }
+  if (restoredUnarranged) {
+    refreshFromModel();
   }
   refreshSongPanel();
   // AND THE HARDWARE-LIMIT DISPLAYS, which are a property of the driver now in force: the VU strip's channel
@@ -32534,6 +32540,7 @@ bool MainWindow::applyAdaptedHubToSession(akseq::hub::HubScore adaptedHub,
     applyMuteSolo();
   }
   undo_.reset(seq_);
+  sessionHubSignature_ = sessionHubDocumentSignature();
   refreshFromModel();
   refreshSongPanel();
   return true;

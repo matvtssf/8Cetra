@@ -605,6 +605,33 @@ struct ScheduledLaneNote {
   return out;
 }
 
+[[nodiscard]] double referencePitchForNotesAtTick(const std::vector<HubNote>& notes,
+                                                  std::int32_t tick) {
+  if (notes.empty()) return 60.0;
+  double pitch = notes.front().pitch;
+  std::int32_t bestTick = -1;
+  for (const HubNote& n : notes) {
+    if (n.startTick <= tick && n.startTick >= bestTick) {
+      bestTick = n.startTick;
+      pitch = n.pitch;
+    }
+  }
+  return pitch;
+}
+
+void reanchorSlidesForLane(const HubTrack& sourceTrack, AdaptedLane& lane) {
+  if (sourceTrack.slides.empty()) return;
+  lane.slides.clear();
+  lane.slides.reserve(sourceTrack.slides.size());
+  for (HubPitchSlide s : sourceTrack.slides) {
+    const double srcRef = referencePitchForNotesAtTick(sourceTrack.notes, s.tick);
+    const double delta = s.endPitch - srcRef;
+    const double laneRef = referencePitchForNotesAtTick(lane.notes, s.tick);
+    s.endPitch = laneRef + delta;
+    lane.slides.push_back(s);
+  }
+}
+
 [[nodiscard]] std::vector<AdaptedLane> expandTrackToLanes(const HubTrack& track,
                                                           int sourceTrackIndex,
                                                           TrackPriority priority,
@@ -691,6 +718,7 @@ struct ScheduledLaneNote {
       cursors[chosen].lastPitch = n.pitch;
     }
     for (AdaptedLane& lane : lanes) {
+      reanchorSlidesForLane(track, lane);
       double velSum = 0.0;
       for (const HubNote& n : lane.notes) velSum += n.velocity;
       lane.avgVelocity = lane.notes.empty() ? 1.0 : velSum / static_cast<double>(lane.notes.size());
@@ -778,6 +806,7 @@ struct ScheduledLaneNote {
     idx = j;
   }
 
+  reanchorSlidesForLane(track, lane);
   double velSum = 0.0;
   for (const HubNote& n : lane.notes) velSum += n.velocity;
   lane.avgVelocity = lane.notes.empty() ? 1.0 : velSum / static_cast<double>(lane.notes.size());

@@ -621,6 +621,11 @@ struct TrackState {
   std::vector<PitchPoint> pitchPoints;
   // THE NOTE'S SOUNDING END TICK on the track, for guarding `0xA4 PitchSlide` resets between notes.
   std::int32_t activeNoteEndTick = -1;
+  int activeNoteKey = -1;             // current sounding model key (updated by note-on and 0xA4 bends)
+  int activeNoteRow = -1;             // pattern row of the active note onset
+  std::int32_t activeNoteTick = -1;   // model tick of the active note onset
+  int pendingOnsetBendSemitones = 0;  // instant 0xA4 pre-bend emitted before a same-tick Note
+  std::int32_t pendingOnsetBendTick = -1;
   std::int32_t prevNoteEnd = -1;
   std::size_t lastPendingIndex = static_cast<std::size_t>(-1);
   int lastNoteProgram = -1;
@@ -2467,49 +2472,106 @@ class SongBuilder {
             break;
           }
           case 0xA4: {  // PitchSlide: the model's bend — a signed semitone ramp over `length` ticks.
-            // IT's own bends are Exx (down) / Fxx (up): a portamento of 4*param linear units per IT
-            // tick, 64 units = one semitone (ITTECH.TXT; the importer reads the same law back). The
-            // model's law (player.cpp): raw[0] = the length in model ticks (0 = 256), raw[1] = SIGNED
-            // semitones. The param is ROUNDED UP so the rate is never short, and the cells cover only
-            // the IT ticks the slide needs — the total lands on the target semitones instead of
-            // overshooting (a rounded-down rate bent 2 semitones into 3 on a 48-tick slide). The
-            // S-DSP additive trajectory (a wrapping 14-bit register ramp) has no IT equivalent; the
-            // linear rate is the approximation, reported.
             const int length = event.raw[0] == 0 ? 256 : static_cast<int>(event.raw[0]);
             const int semitones = static_cast<int>(static_cast<std::int8_t>(event.raw[1]));
             if (semitones == 0 || length <= 0) break;
-            // IT resets channel pitch on every new note-on, so a source driver's between-notes pitch-wheel
-            // reset (e.g. a slide emitted at/after the previous note's end while no note is sounding) must
-            // not emit an orphan Exx/Fxx cell, and an active slide must not spill past the note's end.
+
+            // IT resets channel pitch on every new note-on, so a between-notes pitch-wheel reset
+            // must not emit an orphan Exx/Fxx/GFF cell, and an active bend must stay inside the note.
             std::int32_t activeEnd = track.activeNoteEndTick;
+            bool hasSameTickNoteAhead = false;
             if (activeEnd <= event.tick) {
               for (std::size_t j = i + 1; j < events.size() && events[j].tick == event.tick; ++j) {
                 if (events[j].category == Category::Note && events[j].key >= 0) {
                   const std::int32_t audible = codec::akao::audibleTicksOfNote(events, j);
                   activeEnd = events[j].tick + std::max<std::int32_t>(audible, 1);
+                  hasSameTickNoteAhead = true;
                   break;
                 }
               }
             }
             if (activeEnd <= event.tick) break;
-            const double itTicks = static_cast<double>(std::max(length, 1)) *
-                                   static_cast<double>(timing_.tickScale);
+
+            const double scale = static_cast<double>(std::max(timing_.tickScale, 1));
+            const double slideItTicks = static_cast<double>(std::max(length, 1)) / scale;
             const double targetUnitsPerItTick =
-                std::fabs(static_cast<double>(semitones) * 64.0) / itTicks;
-            if (targetUnitsPerItTick <= 0.0) break;
+                std::fabs(static_cast<double>(semitones) * 64.0) / std::max(slideItTicks, 1e-6);
+
+            // Instant onset pre-bend (e.g. grace-note pitch-wheel snap emitted at a note's own tick):
+            // shift the onset key cleanly rather than burning Exx/Fxx or GFF at row 0 of the note.
+            if (slideItTicks <= 1.0 && (hasSameTickNoteAhead || track.activeNoteTick == event.tick)) {
+              if (hasSameTickNoteAhead) {
+                if (track.pendingOnsetBendTick != event.tick) track.pendingOnsetBendSemitones = 0;
+                track.pendingOnsetBendSemitones += semitones;
+                track.pendingOnsetBendTick = event.tick;
+                ++tally_.pitchBendRuns;
+                break;
+              }
+              if (track.activeNoteKey >= 0 && track.activeNoteRow >= 0 &&
+                  track.activeNoteRow < timing_.totalRows) {
+                track.activeNoteKey = clampInt(track.activeNoteKey + semitones, 0, 127);
+                const int shiftedIt = clampInt(itNoteForModelKey(track.activeNoteKey), kNoteMin, kNoteMax);
+                grid_[cellIndex(t, track.activeNoteRow)].note = static_cast<std::int16_t>(shiftedIt);
+                if (track.lastPendingIndex < pendingNotes.size() &&
+                    pendingNotes[track.lastPendingIndex].row == track.activeNoteRow) {
+                  pendingNotes[track.lastPendingIndex].key = shiftedIt;
+                }
+                ++tally_.pitchBendRuns;
+                break;
+              }
+            }
+
+            // Super-fast mid-note bend: an Exx/Fxx slide would either saturate or overshoot on the
+            // remaining ticks of the row, so write a target note with NO instrument + `G FF` (or
+            // volume-column `g9` when effect is taken) to snap smoothly and stop exact on target pitch.
+            if (timing_.speed > 1 && track.activeNoteKey >= 0 &&
+                (slideItTicks <= 1.5 || targetUnitsPerItTick > 4.0 * 0xDF)) {
+              const int bendRow = timing_.rowFloorFor(event.tick);
+              if (bendRow >= 0 && bendRow < timing_.totalRows &&
+                  static_cast<std::int64_t>(bendRow) * timing_.rowTicks < activeEnd) {
+                Cell& bendCell = grid_[cellIndex(t, bendRow)];
+                if (bendCell.note == kNone) {
+                  const int targetKey = clampInt(track.activeNoteKey + semitones, 0, 127);
+                  const int targetItNote = clampInt(itNoteForModelKey(targetKey), kNoteMin, kNoteMax);
+                  if (bendCell.effect == static_cast<std::int16_t>(kEffectPan) &&
+                      bendCell.volume == kNone) {
+                    const int volPan = clampInt((static_cast<int>(bendCell.param) * 64 + 127) / 255, 0, 64);
+                    bendCell.volume = static_cast<std::int16_t>(128 + volPan);
+                    bendCell.effect = kNone;
+                    bendCell.param = 0;
+                  }
+                  bendCell.note = static_cast<std::int16_t>(targetItNote);
+                  bendCell.instrument = kNone;
+                  if (bendCell.effect == kNone ||
+                      bendCell.effect == static_cast<std::int16_t>(kEffectGlide)) {
+                    bendCell.effect = static_cast<std::int16_t>(kEffectGlide);
+                    bendCell.param = 0xFF;
+                  } else if (bendCell.volume == kNone) {
+                    bendCell.volume = kVolumeColumnPortaFast;
+                  } else {
+                    ++tally_.bendsOverriddenEffects;
+                    bendCell.effect = static_cast<std::int16_t>(kEffectGlide);
+                    bendCell.param = 0xFF;
+                  }
+                  track.activeNoteKey = targetKey;
+                  ++tally_.glideCells;
+                  ++tally_.pitchBendRuns;
+                  break;
+                }
+              }
+            }
+
+            // Normal multi-tick/multi-row bend: clamp Exx/Fxx parameter to 1..0xDF (0xE0..0xFF are
+            // extra-fine/fine single-tick slides) and step by actual slide ticks per row.
             const bool up = semitones > 0;
             const std::uint8_t letter = up ? effectByte('F') : effectByte('E');
             const int param =
-                clampInt(static_cast<int>(std::ceil(targetUnitsPerItTick / 4.0)), 1, 255);
+                clampInt(static_cast<int>(std::ceil(targetUnitsPerItTick / 4.0)), 1, 0xDF);
             const double actualUnitsPerItTick = 4.0 * param;
             const double spanItTicks = std::fabs(static_cast<double>(semitones) * 64.0) /
                                        actualUnitsPerItTick;
-            const double itTicksPerRow =
-                static_cast<double>(timing_.rowTicks) / static_cast<double>(timing_.tickScale);
-            // THE BEND TAKES ITS ROWS' COLUMNS BY FORCE too: a bend whose cells lose to pans or LFO
-            // re-sets does not happen (measured on Mako Reactor, where 1314 pan cells blanketed the
-            // effect columns). The displaced command is counted; a paused vibrato row is cheaper than
-            // a bend that never slides.
+            const double slideTicksPerRow =
+                static_cast<double>(std::max(timing_.speed - 1, 1));
             int placed = 0;
             double covered = 0.0;
             for (int row = timing_.rowFloorFor(event.tick); row < timing_.totalRows; ++row) {
@@ -2522,9 +2584,14 @@ class SongBuilder {
               bendCell.effect = static_cast<std::int16_t>(letter);
               bendCell.param = static_cast<std::uint8_t>(param);
               ++placed;
-              covered += itTicksPerRow;
+              covered += slideTicksPerRow;
             }
-            if (placed > 0) ++tally_.pitchBendRuns;
+            if (placed > 0) {
+              if (track.activeNoteKey >= 0) {
+                track.activeNoteKey = clampInt(track.activeNoteKey + semitones, 0, 127);
+              }
+              ++tally_.pitchBendRuns;
+            }
             break;
           }
           case 0xAA:  // Pan
@@ -3631,20 +3698,30 @@ class SongBuilder {
     }
     if (row < 0 || row >= timing_.totalRows) return;
     int noteKey = event.key;
+    const int pendingOnsetBend =
+        (state.pendingOnsetBendTick == event.tick) ? state.pendingOnsetBendSemitones : 0;
+    state.pendingOnsetBendSemitones = 0;
+    state.pendingOnsetBendTick = -1;
     double onsetPitchOffset = 0.0;
     double initialPitchResidual = 0.0;
+    const bool melodicNote =
+        state.drumKit < 0 &&
+        !(track < sequence_.tracks.size() &&
+          sequence_.tracks[track].voiceKind == codec::akao::VoiceKind::Percussion);
     if (!sequence_.itNoteCutMarkers) {
       onsetPitchOffset = state.transposeSemitones + state.tuningSemitones;
-      const bool melodicNote =
-          state.drumKit < 0 &&
-          !(track < sequence_.tracks.size() &&
-            sequence_.tracks[track].voiceKind == codec::akao::VoiceKind::Percussion);
       if (melodicNote && std::fabs(onsetPitchOffset) > 1e-6) {
         const int wholeShift = static_cast<int>(std::lround(onsetPitchOffset));
         noteKey += wholeShift;
         initialPitchResidual = onsetPitchOffset - static_cast<double>(wholeShift);
       }
+      if (melodicNote && pendingOnsetBend != 0) {
+        noteKey = clampInt(noteKey + pendingOnsetBend, 0, 127);
+      }
     }
+    state.activeNoteKey = melodicNote ? clampInt(noteKey, 0, 127) : event.key;
+    state.activeNoteRow = row;
+    state.activeNoteTick = event.tick;
     // The IT-note mapping is it_bank.h's law (IT note + kItNoteModelKeyOffset == model key); the clamp is
     // the pattern cell's 0..119 space, and a model key outside it is counted rather than silently dropped.
     const int rawNote = itNoteForModelKey(noteKey);
