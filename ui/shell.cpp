@@ -10000,6 +10000,48 @@ void applyNativeSampleMetadata(akseq::hub::HubScore* score,
     }
     sample.loop.repeat = native.looped && sample.loop.end > sample.loop.start + 1;
   }
+  // THE NATIVE N64 ENVELOPE IS THE SOURCE'S OWN ADSR. The hub's lane is what the editor and every export read,
+  // so an instrument backed by a native sample with a measured envelope gets that envelope at each of its program
+  // changes instead of the synthesized PSX-shaped one.
+  const auto findNativeEnvelopeSample =
+      [&](const std::string& instrumentId) -> const akseq::codec::n64::N64NativeSample* {
+    for (const akseq::hub::HubInstrument& inst : score->instruments) {
+      if (inst.id != instrumentId || inst.regions.empty()) continue;
+      const NativeSampleId parsed = parseNativeSampleId(inst.regions.front().sample);
+      if (!parsed.ok || parsed.index >= bank.samples.size()) return nullptr;
+      const akseq::codec::n64::N64NativeSample& native = bank.samples[parsed.index];
+      return native.hasNativeEnvelope ? &native : nullptr;
+    }
+    return nullptr;
+  };
+  for (akseq::hub::HubTrack& track : score->tracks) {
+    for (const akseq::hub::HubProgramChange& prog : track.programs) {
+      const akseq::codec::n64::N64NativeSample* native = findNativeEnvelopeSample(prog.instrumentId);
+      if (native == nullptr) continue;
+      akseq::hub::HubAdsrLane nativeLane;
+      nativeLane.tick = prog.tick;
+      nativeLane.attackSeconds = std::max(0.0, native->attackSeconds);
+      nativeLane.decaySeconds = std::max(0.0, native->decaySeconds);
+      nativeLane.sustainLevel = std::clamp(native->sustainLevel, 0.0, 1.0);
+      nativeLane.sustainDecaySeconds = 0.0;
+      nativeLane.releaseSeconds = native->releaseHolds ? 60.0 : std::max(0.0, native->releaseSeconds);
+      nativeLane.exponentialAttack = false;
+      nativeLane.linearRelease = true;
+      bool updated = false;
+      for (akseq::hub::HubAdsrLane& existing : track.envelopes) {
+        if (existing.tick == prog.tick) {
+          existing = nativeLane;
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) track.envelopes.push_back(nativeLane);
+    }
+    std::stable_sort(track.envelopes.begin(), track.envelopes.end(),
+                     [](const akseq::hub::HubAdsrLane& a, const akseq::hub::HubAdsrLane& b) {
+                       return a.tick < b.tick;
+                     });
+  }
 }
 
 }  // namespace

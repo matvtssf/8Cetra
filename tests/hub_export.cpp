@@ -2061,6 +2061,103 @@ void testN64LinearGainUsesGmConcaveCurve() {
   fs::remove(path, ec);
 }
 
+// A TRACK THAT ENTERS AFTER TICK 0 carries its first envelope at its first program change. Resolving the tick-0
+// variant must NOT invent the neutral 8 ms key-off lane as a second preset, and a linear-release lane must reach
+// the SF2 as a 3.5x-scaled releaseVolEnv while its looping sample keeps 16 continuation words past dwEndloop.
+void testLinearReleaseAndLateTrackEnvelope() {
+  HubScore hub;
+  hub.provenance.sourceDriver = "test";
+  hub.provenance.sourceName = "late track";
+  hub.timing.ticksPerQuarter = 480;
+  hub.timing.lengthTicks = 1920;
+  hub.timing.tempoMap.push_back({0, 120.0});
+  hub.samples.push_back(makeSample("test:mel", "melodic sample", 60, 32000));
+
+  HubInstrument instrument;
+  instrument.id = "test:mel";
+  instrument.name = "Late lead";
+  instrument.kind = HubInstrument::Kind::Melodic;
+  HubRegion region;
+  region.lowKey = 0;
+  region.highKey = 127;
+  region.sample = "test:mel";
+  region.volume = 1.0;
+  instrument.regions.push_back(region);
+  hub.instruments.push_back(instrument);
+
+  HubTrack track;
+  track.id = 0;
+  track.endTick = 1920;
+  track.programs.push_back(HubProgramChange{960, 0, "test:mel"});
+  HubNote note;
+  note.startTick = 960;
+  note.durationTicks = 240;
+  note.pitch = 60.0;
+  note.velocity = 1.0;
+  track.notes.push_back(note);
+  HubAdsrLane lane;
+  lane.tick = 960;
+  lane.attackSeconds = 0.05;
+  lane.decaySeconds = 0.2;
+  lane.sustainLevel = 0.5;
+  lane.releaseSeconds = 0.3;
+  track.envelopes.push_back(lane);
+  hub.tracks.push_back(track);
+
+  MidiSf2ExportOptions options;
+  HubExportPlan plan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error),
+        "late track: the plan builds: " + error);
+  check(plan.variants.size() == 1, "late track: one preset variant, not a neutral 8 ms fallback: " +
+                                       std::to_string(plan.variants.size()));
+  if (!plan.variants.empty()) {
+    check(plan.variants[0].envelopeBaked, "late track: the variant carries the track's first envelope");
+    check(std::fabs(plan.variants[0].envelope.releaseSeconds - 0.3) < 1e-9,
+          "late track: the variant's release is the first lane's 0.3 s, not 0.008 s: " +
+              std::to_string(plan.variants[0].envelope.releaseSeconds));
+  }
+  check(plan.programs.size() == 1 && plan.programs[0].size() == 1 &&
+            plan.programs[0][0].tick == 0,
+        "late track: one channel program at tick 0, with no patch switch at tick 960");
+
+  // The linear-release lane and a looping sample in the same export.
+  hub.tracks[0].envelopes[0].linearRelease = true;
+  HubExportPlan linearPlan;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &linearPlan, &error),
+        "linear release: the plan builds: " + error);
+  std::vector<akseq::sf2::Sf2PcmSample> pcm;
+  pcm.push_back(makePcm("test:mel", "melodic sample", 60, 32000, 64));
+  const fs::path path = scratchDir() / "linear_release_loop.sf2";
+  std::vector<std::string> sf2Report;
+  check(akseq::exporter::exportSf2FromHub(path.string(), hub, linearPlan, pcm, options, &sf2Report, &error),
+        "linear release: the SF2 writes: " + error);
+
+  const auto generators = instrumentGenerators(readAll(path));
+  std::map<int, int> gens;
+  for (const auto& [op, value] : generators) gens.emplace(op, value);
+  const double expectedRelease = 1200.0 * std::log2(0.3 * 3.5);
+  check(gens.count(38) != 0 && std::abs(static_cast<double>(gens[38]) - expectedRelease) <= 3.0,
+        "linear release: releaseVolEnv is 3.5x the linear 0.3 s: " +
+            std::to_string(gens.count(38) != 0 ? gens[38] : 0));
+
+  const auto imported = akseq::sf2::importSf2File(path.string(), &error);
+  check(imported.has_value(), "loop wrap: the SF2 parses back: " + error);
+  if (imported.has_value() && !imported->file.samples.empty()) {
+    const akseq::sf2::Sf2Sample& sample = imported->file.samples[0];
+    check(sample.loopEnd + 16 <= sample.pcm.size(),
+          "loop wrap: dwEnd is at least dwEndloop + 16 (pcm " + std::to_string(sample.pcm.size()) +
+              ", loopEnd " + std::to_string(sample.loopEnd) + ")");
+    bool wrapped = sample.loopEnd + 16 <= sample.pcm.size();
+    for (std::uint32_t k = 0; k < 16 && wrapped; ++k) {
+      if (sample.pcm[sample.loopEnd + k] != pcm[0].pcm[k]) wrapped = false;
+    }
+    check(wrapped, "loop wrap: the 16 words after dwEndloop are the loop's continuation audio, not zeros");
+  }
+  std::error_code ec;
+  fs::remove(path, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -2087,6 +2184,7 @@ int main() {
   testBakedLfoDensityFollowsTheOption();
   testProjectionResolvesOwaChoirAndNoAttack();
   testN64LinearGainUsesGmConcaveCurve();
+  testLinearReleaseAndLateTrackEnvelope();
   std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

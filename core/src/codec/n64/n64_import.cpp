@@ -2712,8 +2712,16 @@ Result<N64Import> importN64SequenceOnly(const MmlSequence& mml, const MmlAbi& ab
   out.gameName.clear();
   out.hasBank = false;  // the NDS `hasBank` convention: sequence-only
   std::map<std::string, int> unmapped;
-  mapDecodedSequence(mml, abi, options, out, unmapped, bake);
-  buildReport(out.mml, options, abiLabel(abi), out.stats, unmapped);
+  // The walker's own loop span (the sequence script's top-level back edge) fills in only when the caller
+  // states no loop; an explicit caller pair always wins.
+  N64ImportOptions resolvedOptions = options;
+  if (options.loopStartTick < 0 && options.loopEndTick < 0 && mml.loopStartTick >= 0 &&
+      mml.loopEndTick > mml.loopStartTick) {
+    resolvedOptions.loopStartTick = mml.loopStartTick;
+    resolvedOptions.loopEndTick = mml.loopEndTick;
+  }
+  mapDecodedSequence(mml, abi, resolvedOptions, out, unmapped, bake);
+  buildReport(out.mml, resolvedOptions, abiLabel(abi), out.stats, unmapped);
 
   Result<N64Import> result;
   result.value = std::move(out);
@@ -2938,10 +2946,16 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
     out.bank = play::AkaoBank{};
   }
   // ---- 7. the canonical mapper (the same one the sequence-only entry point uses), with the program bake --
-  mapDecodedSequence(*decoded, *abiRow, options, out, unmapped,
+  N64ImportOptions resolvedOptions = options;
+  if (options.loopStartTick < 0 && options.loopEndTick < 0 && decoded->loopStartTick >= 0 &&
+      decoded->loopEndTick > decoded->loopStartTick) {
+    resolvedOptions.loopStartTick = decoded->loopStartTick;
+    resolvedOptions.loopEndTick = decoded->loopEndTick;
+  }
+  mapDecodedSequence(*decoded, *abiRow, resolvedOptions, out, unmapped,
                      ctx.phase.bake.active() ? &ctx.phase.bake : nullptr);
   // ---- 8. the full-set report -----------------------------------------------------------------
-  buildSetReport(set, out.mml, options, abiRow->id, abiLabel(*abiRow), abiChoice.value.source,
+  buildSetReport(set, out.mml, resolvedOptions, abiRow->id, abiLabel(*abiRow), abiChoice.value.source,
                  options.sequenceIndex, sequenceName, static_cast<int>(sequenceBytes.size()), ctx.phase,
                  out.stats, unmapped);
   Result<N64Import> result;

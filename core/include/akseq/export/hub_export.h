@@ -137,6 +137,7 @@ struct HubExportEnvelope {
   double releaseSeconds = 0.0;
   double sustainDecaySeconds = 0.0;  // >0: an exponential fall from sustain to silence (PSX/S-DSP law)
   bool exponentialAttack = false;
+  bool linearRelease = false;  // true: constant-slope key-off release (N64), not exponential
 };
 
 // ONE SF2 INSTRUMENT ZONE: a key range sounding one hub sample with the source's own level and ratio.

@@ -46,6 +46,7 @@
 #include <deque>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -147,6 +148,7 @@ struct Script {
   bool valueKnown = false;
   std::int8_t value = 0;
   std::vector<std::uint32_t> visitedTopLevelOffsets;
+  std::unordered_map<std::uint32_t, std::int32_t> topLevelTickByOffset;
   std::vector<MmlCommand>* out = nullptr;
   ChannelRuntime* channel = nullptr;
   LayerRuntime* layer = nullptr;
@@ -859,6 +861,18 @@ void Walker::applyFlow(Script& script, const MmlCommand& command, const MmlOpRul
            std::find(script.visitedTopLevelOffsets.begin(), script.visitedTopLevelOffsets.end(),
                      target) != script.visitedTopLevelOffsets.end();
   };
+  // The song loop span: only a top-level back edge in the sequence script defines it, and only the first one
+  // (the outermost loop). The target offset's tick comes from the offset->tick map built during the walk.
+  const auto recordLoopSpan = [&](std::uint32_t target) {
+    if (script.section != kMmlSectionSequence || !script.frames.empty() || out_.loopStartTick >= 0) {
+      return;
+    }
+    const auto it = script.topLevelTickByOffset.find(target);
+    if (it != script.topLevelTickByOffset.end() && script.tick > it->second) {
+      out_.loopStartTick = it->second;
+      out_.loopEndTick = script.tick;
+    }
+  };
   switch (rule.kind) {
     case MmlCommandKind::End:
     case MmlCommandKind::Return:
@@ -880,6 +894,7 @@ void Walker::applyFlow(Script& script, const MmlCommand& command, const MmlOpRul
     case MmlCommandKind::JumpRelative: {
       const std::uint32_t target = command.target;
       if (isBackEdge(target)) {
+        recordLoopSpan(target);
         diagnostic("loop back edge at " + hexByte(command.opcode) + " offset " +
                    hexValue(command.offset, 4) + " in section '" + sectionName(script.section) +
                    "': target " + hexValue(target, 4) +
@@ -917,6 +932,7 @@ void Walker::applyFlow(Script& script, const MmlCommand& command, const MmlOpRul
       }
       const std::uint32_t target = command.target;
       if (isBackEdge(target)) {
+        recordLoopSpan(target);
         diagnostic("loop back edge at " + hexByte(command.opcode) + " offset " +
                    hexValue(command.offset, 4) + " in section '" + sectionName(script.section) +
                    "': target " + hexValue(target, 4) +
@@ -1063,7 +1079,10 @@ bool Walker::walkKnownCommand(Script& script, std::uint8_t opcode, const MmlOpRu
   if (!decoded) return !failed_;  // a truncation inside a spawned script stops that script, not the decode
 
   emit(script, command);
-  if (script.frames.empty()) script.visitedTopLevelOffsets.push_back(command.offset);
+  if (script.frames.empty()) {
+    script.visitedTopLevelOffsets.push_back(command.offset);
+    script.topLevelTickByOffset.try_emplace(command.offset, script.tick);
+  }
   applyState(script, command, rule);
   applyFlow(script, command, rule, script.pc);
   return true;

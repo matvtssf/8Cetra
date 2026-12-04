@@ -1061,7 +1061,24 @@ bool exportSf2FromHub(const std::string& path, const hub::HubScore& score, const
         bound.startWord + std::min<std::uint32_t>(sample.loopStart, static_cast<std::uint32_t>(sample.pcm.size()));
     bound.endLoopWord =
         bound.startWord + std::min<std::uint32_t>(sample.loopEnd, static_cast<std::uint32_t>(sample.pcm.size()));
+    // SF2 2.01 §7.10: `dwEnd` must be at least 16 sample frames past `dwEndloop` with loop-continuation audio,
+    // not zeros. Most decoded rows stop inside 16 frames of the loop end, so wrap the loop body forward until
+    // the required tail exists (the 46-word zero pad below then follows the continued audio).
+    const bool wrapLoop = sample.loopRepeat && sample.loopEnd > sample.loopStart + 1 &&
+                          sample.loopEnd <= sample.pcm.size();
+    const std::uint32_t loopLen = wrapLoop ? sample.loopEnd - sample.loopStart : 0;
+    const std::uint32_t existingPost =
+        wrapLoop ? static_cast<std::uint32_t>(sample.pcm.size()) - sample.loopEnd : 0;
     for (const std::int16_t value : sample.pcm) writeU16LE(smplChunk, static_cast<std::uint16_t>(value));
+    if (wrapLoop && existingPost < 16) {
+      const std::uint32_t fill = 16 - existingPost;
+      for (std::uint32_t k = 0; k < fill; ++k) {
+        const std::int16_t value =
+            sample.pcm[sample.loopStart + ((existingPost + k) % loopLen)];
+        writeU16LE(smplChunk, static_cast<std::uint16_t>(value));
+      }
+      bound.endWord += fill;
+    }
     for (int pad = 0; pad < 46; ++pad) writeU16LE(smplChunk, 0);
     cursorWord = bound.endWord + 46;
   }
@@ -1175,7 +1192,14 @@ bool exportSf2FromHub(const std::string& path, const hub::HubScore& score, const
           writeU16LE(igenChunk, 37);
           writeU16LE(igenChunk, hubCentibels(sustainLevel));
           writeU16LE(igenChunk, 38);
-          writeU16LE(igenChunk, signedGenerator(hubTimecents(std::max(env.releaseSeconds, 0.002))));
+          // An N64 key-off release is linear in gain; the SF2 releaseVolEnv is exponential in dB. Scaling the
+          // stated time by 3.5 makes the exponential segment fall at the same average rate as the linear one
+          // while the release is short enough to hear; a >=30 s lane is a hold and is left alone.
+          const double releaseSec = env.linearRelease
+                                        ? (env.releaseSeconds >= 30.0 ? env.releaseSeconds
+                                                                      : env.releaseSeconds * 3.5)
+                                        : env.releaseSeconds;
+          writeU16LE(igenChunk, signedGenerator(hubTimecents(std::max(releaseSec, 0.002))));
           // attack(34), hold(35), decay(36), sustain(37), release(38): five records. The delay generator is not
           // written - the lane's delay is the depth ramp, which is a MIDI CC1 shape, not an SF2 envelope segment.
           igenCount += 5;

@@ -71,7 +71,7 @@ std::string quantize(double value) {
 std::string envelopeKey(const HubExportEnvelope& env) {
   return quantize(env.attackSeconds) + "/" + quantize(env.decaySeconds) + "/" + quantize(env.sustainLevel) +
          "/" + quantize(env.releaseSeconds) + "/" + quantize(env.sustainDecaySeconds) +
-         (env.exponentialAttack ? "/x" : "/l");
+         (env.exponentialAttack ? "/x" : "/l") + (env.linearRelease ? "/linR" : "/expR");
 }
 
 HubExportEnvelope envelopeFromLane(const hub::HubAdsrLane& lane) {
@@ -82,7 +82,21 @@ HubExportEnvelope envelopeFromLane(const hub::HubAdsrLane& lane) {
   env.releaseSeconds = std::max(lane.releaseSeconds, 0.0);
   env.sustainDecaySeconds = std::max(lane.sustainDecaySeconds, 0.0);
   env.exponentialAttack = lane.exponentialAttack;
+  env.linearRelease = lane.linearRelease;
   return env;
+}
+
+// THE ENVELOPE A TRACK ENTERS WITH. A track whose first lane starts after tick 0 (an N64 channel that starts
+// mid-song) has no lane in force before it, and the hub's "in force" law returns the neutral 8 ms key-off lane.
+// The track's first lane is its actual envelope, so a variant resolved at tick 0 uses it instead of a bogus one.
+hub::HubAdsrLane envelopeLaneAtOrFirst(const std::vector<hub::HubAdsrLane>& lanes, std::int32_t tick) {
+  if (lanes.empty()) return hub::envelopeLaneInForce(lanes, tick);
+  const hub::HubAdsrLane* earliest = &lanes.front();
+  for (const hub::HubAdsrLane& lane : lanes) {
+    if (lane.tick < earliest->tick) earliest = &lane;
+  }
+  if (tick < earliest->tick) return *earliest;
+  return hub::envelopeLaneInForce(lanes, tick);
 }
 
 // The hub's own "last point at or before tick" law, for the two typed lanes this export reads.
@@ -506,7 +520,7 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
     zone.soundingKey = soundingKey;
     if (chosen->volume > 1.0 + 1e-9) ++regionsOverUnity;
     if (options.envelopesIntoSf2 && !track.envelopes.empty()) {
-      zone.envelope = envelopeFromLane(hub::envelopeLaneInForce(track.envelopes, tick));
+      zone.envelope = envelopeFromLane(envelopeLaneAtOrFirst(track.envelopes, tick));
       zone.envelopeBaked = true;
       ++drumEnvelopesBaked;
     }
@@ -662,7 +676,7 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
       HubExportEnvelope env;
       bool envBaked = false;
       if (options.envelopesIntoSf2 && !track.envelopes.empty()) {
-        env = envelopeFromLane(hub::envelopeLaneInForce(track.envelopes, tick));
+        env = envelopeFromLane(envelopeLaneAtOrFirst(track.envelopes, tick));
         envBaked = true;
       }
       double lfoRateHz = 0.0;

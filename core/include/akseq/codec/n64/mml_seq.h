@@ -125,6 +125,9 @@ struct MmlSequence {
   std::vector<MmlChannel> channels;
   std::vector<MmlTempo> tempo;
   std::int32_t endTick = 0;  // the longest script's end (sequence or channel)
+  // The song's loop span, when the sequence script ends on a top-level backward jump. -1 = no loop marker.
+  std::int32_t loopStartTick = -1;
+  std::int32_t loopEndTick = -1;
   // Deterministic English diagnostics (the driver-report convention, docs/84 §3): every refusal, clamp,
   // dropped branch, unknown byte and truncation is named here, in walk order.
   std::vector<std::string> diagnostics;

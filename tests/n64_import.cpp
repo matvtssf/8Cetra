@@ -1162,6 +1162,97 @@ std::vector<std::uint8_t> buildSm64SetSequence() {
   return writer.bytes;
 }
 
+// A SEQUENCE-SECTION TOP-LEVEL JUMP BACK EDGE is the song's loop. The walker records its tick span on
+// `MmlSequence`, and the sequence-only import writes the 0xC8 LoopStart + 0xCA LoopAgain pair without the caller
+// supplying loop options. An explicit caller window still wins.
+void testSequenceLoopBackEdge() {
+  std::printf("[2b] a sequence-section jump back edge becomes the automatic song loop\n");
+  const MmlAbi& table = abiTable(MmlAbiId::Sm64);
+  const std::uint8_t seq = kMmlSectionSequence;
+  const std::uint8_t chan = kMmlSectionChannel;
+  const std::uint8_t layer = kMmlSectionLayer;
+  MmlStreamWriter writer;
+  writer.put(opcodeIn(table, seq, "seq_settempo"));
+  writer.put(120);
+  writer.put(opcodeIn(table, seq, "seq_initchannels"));
+  writer.put16(0x0003);
+  const std::uint32_t loopStartOffset = writer.mark();
+  writer.put(opcodeIn(table, seq, "seq_startchannel"));
+  writer.put16(0);  // patched to the channel script below
+  writer.put(opcodeIn(table, seq, "delay"));
+  writer.var(48);
+  writer.put(opcodeIn(table, seq, "jump"));
+  writer.put16(static_cast<std::uint16_t>(loopStartOffset));
+  const std::uint32_t channelStart = writer.mark();
+  writer.put(opcodeIn(table, chan, "chan_largenoteson"));
+  writer.put(opcodeIn(table, chan, "chan_setinstr"));
+  writer.put(0x00);
+  const std::uint32_t layerPatch = writer.mark();
+  writer.put(opcodeIn(table, chan, "chan_setlayer"));
+  writer.put16(0);
+  writer.put(opcodeIn(table, chan, "delay"));
+  writer.var(48);
+  writer.put(opcodeIn(table, chan, "end"));
+  const std::uint32_t layerStart = writer.mark();
+  writer.put(static_cast<std::uint8_t>(opcodeIn(table, layer, "layer_note0") | 60u));
+  writer.var(24);
+  writer.put(64);
+  writer.put(128);
+  writer.put(opcodeIn(table, layer, "end"));
+  writer.patch16(loopStartOffset + 1, channelStart);
+  writer.patch16(layerPatch + 1, layerStart);
+
+  MmlDecodeOptions decodeOptions;
+  decodeOptions.length = static_cast<std::uint32_t>(writer.bytes.size());
+  MmlDecodeStats stats;
+  const auto decoded = decodeMmlSequence(writer.bytes, MmlAbiId::Sm64, decodeOptions, &stats);
+  check(decoded.ok(), "loop back edge: the synthetic stream decodes");
+  if (!decoded.ok()) return;
+  checkEq(decoded.value.loopStartTick, 0, "loop back edge: loopStartTick is the target's tick");
+  checkEq(decoded.value.loopEndTick, 48, "loop back edge: loopEndTick is the jump's tick");
+
+  const auto imported = importN64SequenceOnly(decoded.value, abiOf(MmlAbiId::Sm64), N64ImportOptions{});
+  check(imported.ok(), "loop back edge: the automatic import succeeds");
+  if (!imported.ok()) return;
+  const Sequence& sequence = imported.value.sequence;
+  checkEq(static_cast<long long>(sequence.tracks.size()), 1, "loop back edge: one track");
+  if (sequence.tracks.empty()) return;
+  const Track& track = sequence.tracks[0];
+  const std::size_t loopStart = indexOfOpcode(track, 0xC8);
+  const std::size_t loopEnd = indexOfOpcode(track, 0xCA);
+  check(loopStart < track.events.size() && loopEnd < track.events.size(),
+        "loop back edge: 0xC8 + 0xCA are emitted without caller loop options");
+  if (loopStart < track.events.size()) {
+    checkEq(track.events[loopStart].tick, 0, "loop back edge: C8 LoopStart at the target's tick");
+  }
+  if (loopEnd < track.events.size()) {
+    checkEq(track.events[loopEnd].tick, 48, "loop back edge: CA LoopAgain at the jump's tick");
+  }
+  check(track.loops, "loop back edge: the track's loops flag is set");
+
+  N64ImportOptions explicitOptions;
+  explicitOptions.loopStartTick = 12;
+  explicitOptions.loopEndTick = 36;
+  const auto explicitImport =
+      importN64SequenceOnly(decoded.value, abiOf(MmlAbiId::Sm64), explicitOptions);
+  check(explicitImport.ok(), "loop back edge: the explicit-window import succeeds");
+  if (explicitImport.ok() && !explicitImport.value.sequence.tracks.empty()) {
+    const Track& explicitTrack = explicitImport.value.sequence.tracks[0];
+    const std::size_t explicitStart = indexOfOpcode(explicitTrack, 0xC8);
+    const std::size_t explicitEnd = indexOfOpcode(explicitTrack, 0xCA);
+    check(explicitStart < explicitTrack.events.size() && explicitEnd < explicitTrack.events.size(),
+          "loop back edge: the explicit window still emits its pair");
+    if (explicitStart < explicitTrack.events.size()) {
+      checkEq(explicitTrack.events[explicitStart].tick, 12,
+              "loop back edge: an explicit caller start wins over the detected one");
+    }
+    if (explicitEnd < explicitTrack.events.size()) {
+      checkEq(explicitTrack.events[explicitEnd].tick, 36,
+              "loop back edge: an explicit caller end wins over the detected one");
+    }
+  }
+}
+
 // THE ZELDA64 SET'S SEQUENCE (a minimal but valid OoT `.aseq`): `runseq 0,0`, `tempo 120`, `initchan 0x3`,
 // `ldchan 0` -> channel 0, `delay1`, `end`; channel 0 `noshort`, `instr 0` (omitted when `selectInstrument`
 // is false, which is the DEGRADED case: a note before any instrument resolves to no program use),
@@ -2808,6 +2899,7 @@ int main() {
 
   testRefusals();
   testSong();
+  testSequenceLoopBackEdge();
   testBakeOff();
   testGaps();
   testBendCarry();
