@@ -269,6 +269,26 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     }
     const codec::akao::Track& source =
         (expandPerTrack && trackIndex < expanded.tracks.size()) ? expandedTrack : sequence.tracks[trackIndex];
+    // THE N64 VELOCITY IS CARRIED TWICE (docs/200 §200.5.1). The N64 import bakes each note's source velocity
+    // into a synthetic 0xA8 Expression AND stores the same velocity in the note's own `velocity` field. The
+    // projector copies both into the hub (HubNote::velocity and an Expression control point), so the Player and
+    // every MIDI/SF2 target applied `(v/127)^2 * (v/127)` - a cubic attenuation that measured -20..-49 dB. When
+    // this track's expression lane is ONLY that bake (every note states a velocity and no 0xA9 fade exists), the
+    // note velocity is the one carrier and the synthetic 0xA8 points are redundant. A driver/author's own
+    // expression lane (no per-note velocity, or an explicit fade) keeps its points.
+    bool n64VelocityOnlyExpression = false;
+    if (sourceDriver == "n64") {
+      bool hasVelocityNote = false;
+      bool hasExpressionFade = false;
+      for (const codec::akao::Event& candidate : source.events) {
+        if (candidate.category == codec::akao::Category::Note && candidate.velocity > 0) {
+          hasVelocityNote = true;
+        } else if (candidate.opcode == 0xA9) {
+          hasExpressionFade = true;
+        }
+      }
+      n64VelocityOnlyExpression = hasVelocityNote && !hasExpressionFade;
+    }
     HubTrack track;
     track.id = static_cast<int>(trackIndex);
     track.voiceKind = source.voiceKind == codec::akao::VoiceKind::Percussion ? "percussion" : "melodic";
@@ -594,7 +614,11 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
             };
             switch (event.opcode) {
               case 0xA3: pushLevel(HubLevelParam::Volume, unit(event.raw[0]), 0); break;
-              case 0xA8: pushLevel(HubLevelParam::Expression, unit(event.raw[0]), 0); break;
+              case 0xA8:
+                if (!n64VelocityOnlyExpression) {
+                  pushLevel(HubLevelParam::Expression, unit(event.raw[0]), 0);
+                }
+                break;
               case 0xAA: pushLevel(HubLevelParam::Pan, panUnit(event.raw[0]), 0); break;
               // 0xA9 ExpressionFade / 0xAB PanFade carry raw[0] = LENGTH and raw[1] = TARGET (the Player's own
               // operand order); the fade length goes to the hub point's fadeTicks and the target to its value. AKAO has

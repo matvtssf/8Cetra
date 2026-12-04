@@ -45,6 +45,7 @@
 #include <cstddef>
 #include <deque>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -139,6 +140,13 @@ struct Script {
   int* budget = nullptr;
   std::vector<Frame> frames;
   std::vector<std::uint32_t> jumpTargets;
+  // TR (`value`) and the offsets this script has executed at call/loop depth 0. TR is an 8-bit script register;
+  // `valueKnown` says whether the walker can prove its value (a `ldi`-shaped set does, a random/table read does
+  // not). `visitedTopLevelOffsets` is what makes a backward jump to an offset reached by FALL-THROUGH (not by an
+  // earlier jump) a loop back edge instead of a replay.
+  bool valueKnown = false;
+  std::int8_t value = 0;
+  std::vector<std::uint32_t> visitedTopLevelOffsets;
   std::vector<MmlCommand>* out = nullptr;
   ChannelRuntime* channel = nullptr;
   LayerRuntime* layer = nullptr;
@@ -170,6 +178,8 @@ class Walker {
     std::copy_n(kDefaultShortVelocityTable, 16, shortVelocityTable_.begin());
     shortGateTableValid_ = true;
     shortVelocityTableValid_ = true;
+    seqIo_.fill(-1);  // N64 SEQ_IO_VAL_NONE
+    seqIoKnown_.fill(true);
   }
 
   Result<MmlSequence> run();
@@ -238,6 +248,11 @@ class Walker {
   std::array<std::uint8_t, 16> shortVelocityTable_{};
   bool shortGateTableValid_ = false;
   bool shortVelocityTableValid_ = false;
+  // THE SEQUENCE'S EIGHT IO PORTS (N64 `SEQ_IO_VAL_NONE = -1`). They are player-wide: a `stio` in a channel
+  // script is visible to a sequence or layer script, exactly as the engine's seqPlayer->seqIo[] is. `Known`
+  // is false once a port receives a value the walker cannot prove.
+  std::array<std::int8_t, 8> seqIo_{};
+  std::array<bool, 8> seqIoKnown_{};
   bool globalExhausted_ = false;
   bool failed_ = false;
   Error error_;
@@ -732,6 +747,69 @@ void Walker::applyState(Script& script, const MmlCommand& command, const MmlOpRu
       (gate ? shortGateTableValid_ : shortVelocityTableValid_) = true;
       break;
     }
+    // TR AND THE SEQUENCE IO PORTS. `ldi`/`sub`/`and` are the only operations whose value the walker can
+    // prove; `ldio`/`subio`/`stio` move that value through the engine's eight player-wide ports. The branch
+    // dispatcher below reads `valueKnown` and `value`, so a conditional branch can be followed deterministically
+    // when (and only when) the value was built from these operations.
+    case MmlCommandKind::LoadImmediate:
+      script.value = static_cast<std::int8_t>(command.args[0]);
+      script.valueKnown = true;
+      break;
+    case MmlCommandKind::Subtract:
+      if (script.valueKnown) {
+        script.value = static_cast<std::int8_t>(static_cast<int>(script.value) -
+                                                static_cast<int>(command.args[0]));
+      }
+      break;
+    case MmlCommandKind::And:
+      if (script.valueKnown) {
+        script.value = static_cast<std::int8_t>(static_cast<std::uint8_t>(script.value) &
+                                                static_cast<std::uint8_t>(command.args[0]));
+      }
+      break;
+    case MmlCommandKind::LoadIo: {
+      // `0x80|lo3 ldio` names one of the eight ports; `0x40|lo4 ldcio` is the two-byte channel form whose port
+      // number comes from an operand the walker does not decode here. Only the 3-bit form is provable.
+      if (rule.inlineMask == 0x07) {
+        const std::size_t port = static_cast<std::size_t>(inlineArg & 7);
+        script.value = seqIo_[port];
+        script.valueKnown = seqIoKnown_[port];
+      } else {
+        script.valueKnown = false;
+      }
+      break;
+    }
+    case MmlCommandKind::SubIo: {
+      if (rule.inlineMask == 0x07) {
+        const std::size_t port = static_cast<std::size_t>(inlineArg & 7);
+        if (script.valueKnown && seqIoKnown_[port]) {
+          script.value = static_cast<std::int8_t>(static_cast<int>(script.value) -
+                                                  static_cast<int>(seqIo_[port]));
+        } else {
+          script.valueKnown = false;
+        }
+      }
+      break;
+    }
+    case MmlCommandKind::StoreIo: {
+      if (rule.inlineMask == 0x07) {
+        const std::size_t port = static_cast<std::size_t>(inlineArg & 7);
+        seqIo_[port] = script.value;
+        seqIoKnown_[port] = script.valueKnown;
+      }
+      break;
+    }
+    // A source of TR the walker cannot prove: a value read from a random number, memory, a dynamic table, the
+    // script counter or a variation. Every following conditional branch in this script falls through.
+    case MmlCommandKind::Random:
+    case MmlCommandKind::RandomPtr:
+    case MmlCommandKind::DynamicTableLookup:
+    case MmlCommandKind::ValueFromTable:
+    case MmlCommandKind::ScriptCounter:
+    case MmlCommandKind::MemRead:
+    case MmlCommandKind::GetVariation:
+      script.valueKnown = false;
+      break;
     case MmlCommandKind::MemWrite:
     case MmlCommandKind::StoreSequence:
     case MmlCommandKind::StorePtrToSequence:
@@ -769,6 +847,18 @@ void Walker::applyFlow(Script& script, const MmlCommand& command, const MmlOpRul
                        std::uint32_t afterInstruction) {
   const std::uint8_t inlineArg =
       rule.inlineMask != 0 ? static_cast<std::uint8_t>(command.opcode & rule.inlineMask) : 0;
+  // THE LOOP BACK EDGE. A target already taken is a loop; a BACKWARD target this script already executed at
+  // depth 0 is one too, even when no earlier jump named it. The second case is what makes a Jump that falls
+  // through into `jump <earlier offset>` stop after one pass instead of replaying the body.
+  const auto isBackEdge = [&](std::uint32_t target) {
+    if (std::find(script.jumpTargets.begin(), script.jumpTargets.end(), target) !=
+        script.jumpTargets.end()) {
+      return true;
+    }
+    return script.frames.empty() && target <= command.offset &&
+           std::find(script.visitedTopLevelOffsets.begin(), script.visitedTopLevelOffsets.end(),
+                     target) != script.visitedTopLevelOffsets.end();
+  };
   switch (rule.kind) {
     case MmlCommandKind::End:
     case MmlCommandKind::Return:
@@ -789,8 +879,7 @@ void Walker::applyFlow(Script& script, const MmlCommand& command, const MmlOpRul
     case MmlCommandKind::Jump:
     case MmlCommandKind::JumpRelative: {
       const std::uint32_t target = command.target;
-      if (std::find(script.jumpTargets.begin(), script.jumpTargets.end(), target) !=
-          script.jumpTargets.end()) {
+      if (isBackEdge(target)) {
         diagnostic("loop back edge at " + hexByte(command.opcode) + " offset " +
                    hexValue(command.offset, 4) + " in section '" + sectionName(script.section) +
                    "': target " + hexValue(target, 4) +
@@ -804,10 +893,42 @@ void Walker::applyFlow(Script& script, const MmlCommand& command, const MmlOpRul
       break;
     }
     case MmlCommandKind::BranchIf:
-    case MmlCommandKind::BranchIfRelative:
-      // Recorded with its target, never followed: TR is data-dependent (see the file comment).
-      script.pc = afterInstruction;
+    case MmlCommandKind::BranchIfRelative: {
+      // TR is data-dependent in general, so a branch whose value the walker cannot prove falls through (the
+      // historical behaviour, and the reason a static linearisation stays single-valued). When `ldi`/`sub`/
+      // `and`/the IO ports DID build the value, the engine's three branch conditions are decidable: beqz/rbeqz
+      // take when TR == 0, bltz/rbltz when TR < 0, bgez when TR >= 0.
+      if (!script.valueKnown) {
+        script.pc = afterInstruction;
+        break;
+      }
+      bool taken = false;
+      const std::string_view mnemonic(rule.mnemonic);
+      if (mnemonic == "beqz" || mnemonic == "rbeqz") {
+        taken = script.value == 0;
+      } else if (mnemonic == "bltz" || mnemonic == "rbltz") {
+        taken = script.value < 0;
+      } else if (mnemonic == "bgez") {
+        taken = script.value >= 0;
+      }
+      if (!taken) {
+        script.pc = afterInstruction;
+        break;
+      }
+      const std::uint32_t target = command.target;
+      if (isBackEdge(target)) {
+        diagnostic("loop back edge at " + hexByte(command.opcode) + " offset " +
+                   hexValue(command.offset, 4) + " in section '" + sectionName(script.section) +
+                   "': target " + hexValue(target, 4) +
+                   " was already executed; the script ends there (the song loops)");
+        script.stop = true;
+        break;
+      }
+      script.jumpTargets.push_back(target);
+      ++stats_.jumpsFollowed;
+      script.pc = target;
       break;
+    }
     case MmlCommandKind::Call:
       if (!options_.expandCalls) {
         // Research mode: leave the Call command in the stream, do not inline the callee.
@@ -942,6 +1063,7 @@ bool Walker::walkKnownCommand(Script& script, std::uint8_t opcode, const MmlOpRu
   if (!decoded) return !failed_;  // a truncation inside a spawned script stops that script, not the decode
 
   emit(script, command);
+  if (script.frames.empty()) script.visitedTopLevelOffsets.push_back(command.offset);
   applyState(script, command, rule);
   applyFlow(script, command, rule, script.pc);
   return true;

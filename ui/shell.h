@@ -1263,7 +1263,8 @@ class MainWindow : public QMainWindow {
   // THE PCM the hub's own samples decode to: the native GC/Wii material by index, or the bank row each hub
   // sample names. Rows are identified by `HubSample::id`, so the SF2 writer can never serve a zone a neighbour's
   // audio. `report` names whatever could not be decoded.
-  [[nodiscard]] std::vector<akseq::sf2::Sf2PcmSample> hubPcmSamples(std::vector<std::string>* report);
+  [[nodiscard]] std::vector<akseq::sf2::Sf2PcmSample> hubPcmSamples(
+      std::vector<std::string>* report, const akseq::hub::HubScore* score = nullptr);
   // THE SAME TWO WRITES WITHOUT A FILE DIALOG (the `--export-psf` seam's pattern): `--export-mid-sf2
   // <stem>` calls this so a script — and the user's own verification — can read what the export actually
   // CONTAINS rather than trusting the dialog path. Writes `<stem>.mid` + `<stem>.sf2` from the hub.

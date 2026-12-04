@@ -42,6 +42,24 @@ double clampValue(double v, double lo, double hi) { return v < lo ? lo : (v > hi
 
 int clampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
+// GM'S CC7/CC11 CURVE IS CONCAVE; THE N64 HUB'S GAIN IS LINEAR. A General MIDI synth applies roughly
+// gain = (cc/127)^2 to channel volume and expression, while a `sourceDriver == "n64"` HubScore states the
+// hardware's linear `channelVol * masterVol * volScale * gain` in 0..1. Writing that linear value straight into
+// CC7/C11 made Kokiri Forest 0.551 -> 70 instead of the ~94 the hardware's gain needs under the concave
+// modulator (measured -5..-9 dB). sqrt() is the inverse of the target's law, so the file plays the gain the hub
+// states. Fades interpolate in the hub's gain BEFORE this conversion (the callers do that).
+int levelToCc(hub::HubLevelParam param, double value, bool linearHardwareGain) {
+  if (param == hub::HubLevelParam::Pan) {
+    return clampInt(static_cast<int>(std::lround(64.0 + clampValue(value, -1.0, 1.0) * 63.0)), 0, 127);
+  }
+  double unit = clampValue(value, 0.0, 1.0);
+  if (linearHardwareGain &&
+      (param == hub::HubLevelParam::Volume || param == hub::HubLevelParam::Expression)) {
+    unit = std::sqrt(unit);
+  }
+  return clampInt(static_cast<int>(std::lround(unit * 127.0)), 0, 127);
+}
+
 // A stable, comparable key fragment for a physical quantity. Four decimals is far below anything audible
 // (0.0001 s, 0.0001 of a level) and makes two lanes that differ by floating noise ONE variant instead of two.
 std::string quantize(double value) {
@@ -1556,6 +1574,7 @@ bool writeConsolidatedMidi(const std::string& path, const hub::HubScore& score, 
     // ---- level lanes: every controller is carried over; panning only in MatchVolumePan ----------------
     if (t < score.tracks.size()) {
       if (!matchMix) omittedPanLfoLanes += score.tracks[t].panLfos.size();
+      const bool linearGain = score.provenance.sourceDriver == "n64";
       std::array<double, 4> current = {1.0, 1.0, 0.0, 0.0};
       for (const hub::HubControlPoint& point : score.tracks[t].controls) {
         if (point.param == hub::HubLevelParam::Pan && !matchMix) {
@@ -1593,23 +1612,35 @@ bool writeConsolidatedMidi(const std::string& path, const hub::HubScore& score, 
           case hub::HubLevelParam::ReverbSend: slot = 3; break;
         }
         const auto toMidi = [&](hub::HubLevelParam param, double value) {
-          if (param == hub::HubLevelParam::Pan) {
-            return clampInt(static_cast<int>(std::lround(64.0 + clampValue(value, -1.0, 1.0) * 63.0)), 0, 127);
-          }
-          return clampInt(static_cast<int>(std::lround(clampValue(value, 0.0, 1.0) * 127.0)), 0, 127);
+          return levelToCc(param, value, linearGain);
         };
         const int target = toMidi(point.param, point.value);
         if (point.fadeTicks > 1) {
-          const int start = toMidi(point.param, current[slot]);
           const int steps = clampInt(point.fadeTicks / 4, 3, 32);
-          for (int step = 1; step <= steps; ++step) {
-            const double fraction = static_cast<double>(step) / static_cast<double>(steps);
-            const int value = static_cast<int>(
-                std::lround(static_cast<double>(start) + (static_cast<double>(target) - start) * fraction));
-            addCc(part.events,
-                  point.tick + static_cast<std::int32_t>(static_cast<double>(point.fadeTicks) * fraction),
-                  part.channel, cc, value);
-            ++controlEvents;
+          if (linearGain &&
+              (point.param == hub::HubLevelParam::Volume ||
+               point.param == hub::HubLevelParam::Expression)) {
+            const double startGain = clampValue(current[slot], 0.0, 1.0);
+            const double targetGain = clampValue(point.value, 0.0, 1.0);
+            for (int step = 1; step <= steps; ++step) {
+              const double fraction = static_cast<double>(step) / static_cast<double>(steps);
+              const double gain = startGain + (targetGain - startGain) * fraction;
+              addCc(part.events,
+                    point.tick + static_cast<std::int32_t>(static_cast<double>(point.fadeTicks) * fraction),
+                    part.channel, cc, toMidi(point.param, gain));
+              ++controlEvents;
+            }
+          } else {
+            const int start = toMidi(point.param, current[slot]);
+            for (int step = 1; step <= steps; ++step) {
+              const double fraction = static_cast<double>(step) / static_cast<double>(steps);
+              const int value = static_cast<int>(
+                  std::lround(static_cast<double>(start) + (static_cast<double>(target) - start) * fraction));
+              addCc(part.events,
+                    point.tick + static_cast<std::int32_t>(static_cast<double>(point.fadeTicks) * fraction),
+                    part.channel, cc, value);
+              ++controlEvents;
+            }
           }
         } else {
           addCc(part.events, point.tick, part.channel, cc, target);
@@ -1799,6 +1830,7 @@ bool writePackIdleMidi(const std::string& path, const hub::HubScore& score, cons
   const double rangeSemitones =
       clampValue(std::max(options.pitchBendRangeSemitones, plan.pitchBendRangeSemitones), 1.0, 96.0);
   const PackIdleLayout layout = computePackIdleLayout(score, plan);
+  const bool linearGain = score.provenance.sourceDriver == "n64";
 
   std::vector<Slot> slots(static_cast<std::size_t>(layout.slotCount));
   for (std::size_t i = 0; i < slots.size(); ++i) {
@@ -1821,11 +1853,8 @@ bool writePackIdleMidi(const std::string& path, const hub::HubScore& score, cons
     }
     return std::size_t{0};
   };
-  const auto toMidiValue = [](hub::HubLevelParam param, double value) {
-    if (param == hub::HubLevelParam::Pan) {
-      return clampInt(static_cast<int>(std::lround(64.0 + clampValue(value, -1.0, 1.0) * 63.0)), 0, 127);
-    }
-    return clampInt(static_cast<int>(std::lround(clampValue(value, 0.0, 1.0) * 127.0)), 0, 127);
+  const auto toMidiValue = [&](hub::HubLevelParam param, double value) {
+    return levelToCc(param, value, linearGain);
   };
   // THE VALUES IN FORCE AT A TICK, with a fade interpolated rather than snapped to its target.
   const auto controlValuesAt = [&](const hub::HubTrack& track, std::int32_t tick) {
@@ -2651,6 +2680,7 @@ bool exportMidiFromHub(const std::string& path, const hub::HubScore& score, cons
 
     // ---- level lanes ------------------------------------------------------------------------
     if (t < score.tracks.size()) {
+      const bool linearGain = score.provenance.sourceDriver == "n64";
       std::array<double, 4> current = {1.0, 1.0, 0.0, 0.0};  // volume, expression, pan, reverb
       for (const hub::HubControlPoint& point : score.tracks[t].controls) {
         const std::uint8_t channel = hasMelodic[t] ? melodicCh : static_cast<std::uint8_t>(kMidiDrumChannel);
@@ -2681,23 +2711,37 @@ bool exportMidiFromHub(const std::string& path, const hub::HubScore& score, cons
           case hub::HubLevelParam::ReverbSend: slot = 3; break;
         }
         const auto toMidi = [&](hub::HubLevelParam param, double value) {
-          if (param == hub::HubLevelParam::Pan) {
-            return clampInt(static_cast<int>(std::lround(64.0 + clampValue(value, -1.0, 1.0) * 63.0)), 0, 127);
-          }
-          return clampInt(static_cast<int>(std::lround(clampValue(value, 0.0, 1.0) * 127.0)), 0, 127);
+          return levelToCc(param, value, linearGain);
         };
         const int target = toMidi(point.param, point.value);
         if (point.fadeTicks > 1) {
-          const int start = toMidi(point.param, current[slot]);
           const int steps = clampInt(point.fadeTicks / 4, 3, 32);
-          for (int step = 1; step <= steps; ++step) {
-            const double fraction = static_cast<double>(step) / static_cast<double>(steps);
-            const int value = static_cast<int>(
-                std::lround(static_cast<double>(start) + (static_cast<double>(target) - start) * fraction));
-            addCc(events, point.tick + static_cast<std::int32_t>(
-                                            static_cast<double>(point.fadeTicks) * fraction),
-                  channel, cc, value);
-            ++controlEvents;
+          if (linearGain &&
+              (point.param == hub::HubLevelParam::Volume ||
+               point.param == hub::HubLevelParam::Expression)) {
+            // Interpolate the GAIN, then apply GM's concave curve per step: a linear-in-gain fade must not be
+            // turned into a linear-in-CC fade.
+            const double startGain = clampValue(current[slot], 0.0, 1.0);
+            const double targetGain = clampValue(point.value, 0.0, 1.0);
+            for (int step = 1; step <= steps; ++step) {
+              const double fraction = static_cast<double>(step) / static_cast<double>(steps);
+              const double gain = startGain + (targetGain - startGain) * fraction;
+              addCc(events, point.tick + static_cast<std::int32_t>(
+                                              static_cast<double>(point.fadeTicks) * fraction),
+                    channel, cc, toMidi(point.param, gain));
+              ++controlEvents;
+            }
+          } else {
+            const int start = toMidi(point.param, current[slot]);
+            for (int step = 1; step <= steps; ++step) {
+              const double fraction = static_cast<double>(step) / static_cast<double>(steps);
+              const int value = static_cast<int>(
+                  std::lround(static_cast<double>(start) + (static_cast<double>(target) - start) * fraction));
+              addCc(events, point.tick + static_cast<std::int32_t>(
+                                              static_cast<double>(point.fadeTicks) * fraction),
+                    channel, cc, value);
+              ++controlEvents;
+            }
           }
         } else {
           addCc(events, point.tick, channel, cc, target);

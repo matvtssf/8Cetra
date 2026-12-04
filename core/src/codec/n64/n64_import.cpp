@@ -2340,18 +2340,34 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
   // ---- 3. sequence-context commands: master volume, transpose, the counted classes ---------------
   std::vector<MasterVolumePoint> masterVolume;
   const std::vector<MmlCommand> sequenceCommands = collectSequenceCommands(mml);
+  // THE SEQUENCE'S OWN `volscale` (OoT/MM 0xD9) is the player's third volume multiplicand: the emitted master
+  // level is `masterVolume * masterVolumeScale / 128`, exactly as the engine's seqPlayer->volScale. Folding it
+  // into the MasterVolumePoint timeline keeps it applied by every channel's folded 0xA3.
+  int masterVolumeLevel = 127;
+  int masterVolumeScale = 128;
+  const auto foldedMaster = [&](int level) {
+    return clampInt(static_cast<int>(std::lround(static_cast<double>(level) *
+                                                static_cast<double>(masterVolumeScale) / 128.0)),
+                    0, 127);
+  };
   for (const MmlCommand& command : sequenceCommands) {
     switch (command.kind) {
       case MmlCommandKind::Volume:
-        masterVolume.push_back(MasterVolumePoint{command.tick, clampInt(argAt(command, 0), 0, 127)});
+        masterVolumeLevel = clampInt(argAt(command, 0), 0, 127);
+        masterVolume.push_back(MasterVolumePoint{command.tick, foldedMaster(masterVolumeLevel)});
         break;
       case MmlCommandKind::ChangeVolume: {
         const int p = clampInt(argAt(command, 0), 0, 255);
-        const int previous = masterVolume.empty() ? 127 : masterVolume.back().volume;
-        masterVolume.push_back(MasterVolumePoint{command.tick, clampInt(previous + signedByte(static_cast<std::uint8_t>(p)), 0, 127)});
+        masterVolumeLevel =
+            clampInt(masterVolumeLevel + signedByte(static_cast<std::uint8_t>(p)), 0, 127);
+        masterVolume.push_back(MasterVolumePoint{command.tick, foldedMaster(masterVolumeLevel)});
         ++stats.volumeApproximations;
         break;
       }
+      case MmlCommandKind::VolumeScale:
+        masterVolumeScale = clampInt(argAt(command, 0), 0, 128);
+        masterVolume.push_back(MasterVolumePoint{command.tick, foldedMaster(masterVolumeLevel)});
+        break;
       case MmlCommandKind::Transpose:
       case MmlCommandKind::Rtranspose:
         ++stats.transposeEvents;

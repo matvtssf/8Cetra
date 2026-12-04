@@ -808,6 +808,132 @@ void testConditionalBranchNotFollowed() {
   check(branchRecorded, "the conditional branch is present in the command stream");
 }
 
+// [10b] THE OoT/MM KOKIRI/HYRULE DISPATCH. `ldi`/`sub` make TR provable, so `rbeqz` must take its target and
+// skip the fallback tempo+jump. An implementation that records every conditional branch but never follows it
+// leaves the fallback path in the tempo map (the intro's music is skipped and the wrong section plays).
+void testConditionalBranchDispatch() {
+  std::printf("[10b] OoT rbeqz dispatch after ldi/sub skips the fallback jump\n");
+  const MmlAbi& oot = abi(MmlAbiId::Oot);
+  const std::uint8_t seq = akseq::codec::n64::kMmlSectionSequence;
+  Writer writer;
+  writer.put(opcode(oot, seq, "ldi"));
+  writer.put(1);
+  writer.put(opcode(oot, seq, "sub"));
+  writer.put(1);  // TR = 1 - 1 = 0
+  const std::uint32_t branchAt = writer.mark();
+  writer.put(opcode(oot, seq, "rbeqz"));
+  writer.put(0);  // patched below
+  writer.put(opcode(oot, seq, "tempo"));
+  writer.put(120);  // the fallback path: must NOT be executed
+  const std::uint32_t fallbackJump = writer.mark();
+  writer.put(opcode(oot, seq, "jump"));
+  writer.put16(0);
+  const std::uint32_t goodPath = writer.mark();
+  writer.put(opcode(oot, seq, "tempo"));
+  writer.put(130);
+  writer.put(opcode(oot, seq, "end"));
+  const std::uint32_t fallbackEnd = writer.mark();
+  writer.put(opcode(oot, seq, "end"));
+  writer.bytes[branchAt + 1] =
+      static_cast<std::uint8_t>(goodPath - (branchAt + 2));  // rbeqz is relative to the next instruction
+  writer.patch16(fallbackJump + 1, fallbackEnd);
+
+  const Decoded decoded = decode(writer.bytes, MmlAbiId::Oot);
+  check(decoded.ok, "rbeqz dispatch fixture decodes (detail: " + decoded.detail + ")");
+  if (!decoded.ok) return;
+  checkEq(decoded.sequence.tempo.size(), 1, "rbeqz dispatch: only the taken branch's tempo exists");
+  if (!decoded.sequence.tempo.empty()) {
+    checkEq(decoded.sequence.tempo[0].bpm, 130, "rbeqz dispatch: TR == 0 takes the branch target");
+  }
+  checkEq(decoded.stats.jumpsFollowed, 1, "rbeqz dispatch: the branch counts as one followed jump");
+  bool branchSeen = false;
+  for (const MmlCommand& command : decoded.sequence.commands) {
+    if (command.offset == branchAt && command.kind == MmlCommandKind::BranchIfRelative) {
+      branchSeen = true;
+      checkEq(command.target, goodPath, "rbeqz dispatch: the branch resolves to the good path");
+    }
+  }
+  check(branchSeen, "rbeqz dispatch: the conditional branch is in the command stream");
+}
+
+// [10c] `stio`/`ldio` carry a value between scripts; `sub` makes it negative, so `rbltz` takes its target. This is
+// the same dispatch through the sequence's IO ports (Kokiri Forest's intro pattern), not just ldi/sub immediates.
+void testConditionalBranchViaIoPorts() {
+  std::printf("[10c] OoT rbltz dispatch through stio/ldio + sub skips the fallback jump\n");
+  const MmlAbi& oot = abi(MmlAbiId::Oot);
+  const std::uint8_t seq = akseq::codec::n64::kMmlSectionSequence;
+  Writer writer;
+  writer.put(opcode(oot, seq, "ldi"));
+  writer.put(5);
+  writer.put(static_cast<std::uint8_t>(opcode(oot, seq, "stio") | 2u));  // io[2] = 5
+  writer.put(opcode(oot, seq, "ldi"));
+  writer.put(0);
+  writer.put(static_cast<std::uint8_t>(opcode(oot, seq, "ldio") | 2u));  // TR = io[2] = 5
+  writer.put(opcode(oot, seq, "sub"));
+  writer.put(8);  // TR = 5 - 8 = -3
+  const std::uint32_t branchAt = writer.mark();
+  writer.put(opcode(oot, seq, "rbltz"));
+  writer.put(0);  // patched below
+  writer.put(opcode(oot, seq, "tempo"));
+  writer.put(120);
+  const std::uint32_t fallbackJump = writer.mark();
+  writer.put(opcode(oot, seq, "jump"));
+  writer.put16(0);
+  const std::uint32_t goodPath = writer.mark();
+  writer.put(opcode(oot, seq, "tempo"));
+  writer.put(140);
+  writer.put(opcode(oot, seq, "end"));
+  const std::uint32_t fallbackEnd = writer.mark();
+  writer.put(opcode(oot, seq, "end"));
+  writer.bytes[branchAt + 1] = static_cast<std::uint8_t>(goodPath - (branchAt + 2));
+  writer.patch16(fallbackJump + 1, fallbackEnd);
+
+  const Decoded decoded = decode(writer.bytes, MmlAbiId::Oot);
+  check(decoded.ok, "rbltz dispatch fixture decodes (detail: " + decoded.detail + ")");
+  if (!decoded.ok) return;
+  checkEq(decoded.sequence.tempo.size(), 1, "rbltz dispatch: only the taken branch's tempo exists");
+  if (!decoded.sequence.tempo.empty()) {
+    checkEq(decoded.sequence.tempo[0].bpm, 140, "rbltz dispatch: TR < 0 takes the branch target");
+  }
+  checkEq(decoded.stats.jumpsFollowed, 1, "rbltz dispatch: the branch counts as one followed jump");
+}
+
+// [10d] A top-level Jump that falls through into a backward Jump must stop after ONE pass. The backward target
+// (0x0050 in a Kokiri-shaped script) was reached by fall-through, not named by the earlier jump; without the
+// visited-offset guard the walker replays 0x0050..0x00A6 and the intro's tempo/notes appear twice.
+void testTopLevelFallthroughLoopStops() {
+  std::printf("[10d] top-level fall-through back-edge jump stops after one pass\n");
+  const MmlAbi& oot = abi(MmlAbiId::Oot);
+  const std::uint8_t seq = akseq::codec::n64::kMmlSectionSequence;
+  Writer writer;
+  writer.put(opcode(oot, seq, "jump"));
+  writer.put16(6);  // skip the fallback (offsets 3..5) to the body at 6
+  writer.put(opcode(oot, seq, "tempo"));
+  writer.put(90);  // not executed
+  writer.put(opcode(oot, seq, "end"));  // offset 5
+  writer.put(opcode(oot, seq, "tempo"));
+  writer.put(100);  // offset 6
+  writer.put(opcode(oot, seq, "tempo"));
+  writer.put(110);  // offset 8
+  writer.put(opcode(oot, seq, "jump"));
+  writer.put16(8);  // offset 10: backward to 8, reached by fall-through
+  writer.put(opcode(oot, seq, "tempo"));
+  writer.put(120);  // offset 13: must never replay
+  writer.put(opcode(oot, seq, "end"));
+
+  const Decoded decoded = decode(writer.bytes, MmlAbiId::Oot);
+  check(decoded.ok, "fall-through loop fixture decodes (detail: " + decoded.detail + ")");
+  if (!decoded.ok) return;
+  checkEq(decoded.sequence.tempo.size(), 2, "fall-through loop: the body's two tempi are recorded once");
+  if (decoded.sequence.tempo.size() == 2) {
+    checkEq(decoded.sequence.tempo[0].bpm, 100, "fall-through loop: first body tempo");
+    checkEq(decoded.sequence.tempo[1].bpm, 110, "fall-through loop: second body tempo (no replay)");
+  }
+  checkEq(decoded.stats.jumpsFollowed, 1, "fall-through loop: only the initial forward jump is followed");
+  check(anyDiagnosticContains(decoded.sequence, "loop back edge"),
+        "fall-through loop: the back edge is named in diagnostics");
+}
+
 void testSpawnedTruncation() {
   std::printf("[11] a layer stream without layer_end stops at EOF as a value\n");
   const MmlAbi& sm64 = abi(MmlAbiId::Sm64);
@@ -941,6 +1067,9 @@ int main() {
   testLayerDiscovery();
   testTempoMap();
   testConditionalBranchNotFollowed();
+  testConditionalBranchDispatch();
+  testConditionalBranchViaIoPorts();
+  testTopLevelFallthroughLoopStops();
   testSpawnedTruncation();
   testEntryPointRefusals();
   testTranspositionChain();

@@ -1964,6 +1964,103 @@ void testVibratoAkakaoRampAndPitchWheelReset() {
   fs::remove(wheelPath, ec);
 }
 
+// [GM CONCAVE COMPENSATION] A `sourceDriver == "n64"` hub stores LINEAR hardware gain. GM's CC7/CC11 modulators
+// are concave (gain ~ (cc/127)^2), so writing the linear value straight through attenuates the song. sqrt() is
+// the inverse of the target's curve; fades interpolate in gain before the conversion. Other drivers are byte-for-
+// byte unchanged. This is the second half of the Zelda 64/MM attenuation report (the hub's own gain is correct;
+// the MIDI file was the lossy step).
+void testN64LinearGainUsesGmConcaveCurve() {
+  HubScore hub;
+  hub.provenance.sourceDriver = "n64";
+  hub.provenance.sourceName = "n64 curve";
+  hub.timing.ticksPerQuarter = 480;
+  hub.timing.lengthTicks = 480;
+  hub.timing.tempoMap.push_back({0, 120.0});
+  hub.samples.push_back(makeSample("psx:smp:0", "native", 60, 32000));
+  HubInstrument instrument;
+  instrument.id = "n64:mel";
+  instrument.name = "N64 Lead";
+  instrument.kind = HubInstrument::Kind::Melodic;
+  HubRegion region;
+  region.lowKey = 0;
+  region.highKey = 127;
+  region.sample = "psx:smp:0";
+  region.volume = 1.0;
+  instrument.regions.push_back(region);
+  hub.instruments.push_back(instrument);
+  HubTrack track;
+  track.id = 0;
+  track.voiceKind = "melodic";
+  track.endTick = 480;
+  HubProgramChange program;
+  program.tick = 0;
+  program.program = 0;
+  program.instrumentId = "n64:mel";
+  track.programs.push_back(program);
+  HubNote note;
+  note.startTick = 0;
+  note.durationTicks = 480;
+  note.pitch = 60.0;
+  note.velocity = 0.5;
+  track.notes.push_back(note);
+  HubControlPoint volume;
+  volume.tick = 0;
+  volume.param = HubLevelParam::Volume;
+  volume.value = 0.551;  // Kokiri-shaped linear gain
+  track.controls.push_back(volume);
+  hub.tracks.push_back(track);
+
+  std::string error;
+  const fs::path path = scratchDir() / "n64_curve.mid";
+  for (const ConsolidationMode mode :
+       {ConsolidationMode::Off, ConsolidationMode::MatchVolumePan, ConsolidationMode::PackIdle}) {
+    MidiSf2ExportOptions options;
+    options.consolidation = mode;
+    HubExportPlan plan;
+    check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error),
+          "n64 curve: the plan builds for " + std::string(akseq::exporter::consolidationModeName(mode)) +
+              ": " + error);
+    std::vector<std::string> report;
+    check(akseq::exporter::exportMidiFromHub(path.string(), hub, plan, options, &report, &error),
+          "n64 curve: the MIDI writes for " + std::string(akseq::exporter::consolidationModeName(mode)) +
+              ": " + error);
+    std::vector<std::vector<SmfEvent>> tracks;
+    int division = 0;
+    check(readSmf(path, &tracks, &division), "n64 curve: the MIDI parses");
+    const std::vector<SmfEvent> cc7 = channelEvents(tracks, 0xB0, 7);
+    bool saw94 = false;
+    for (const SmfEvent& event : cc7) saw94 = saw94 || event.data2 == 94;
+    check(saw94, "n64 curve: linear 0.551 -> CC7 94 (sqrt of the GM curve) in " +
+                     std::string(akseq::exporter::consolidationModeName(mode)));
+    if (mode != ConsolidationMode::PackIdle) {
+      const std::vector<SmfEvent> cc11 = channelEvents(tracks, 0xB0, 11);
+      check(cc11.empty(), "n64 curve: a velocity-only note gets no spurious CC11");
+    }
+    const std::vector<SmfEvent> noteOns = channelEvents(tracks, 0x90);
+    bool preservedVelocity = false;
+    for (const SmfEvent& event : noteOns) {
+      if (event.data2 == 64) preservedVelocity = true;
+    }
+    check(preservedVelocity, "n64 curve: NoteOn velocity 0.5 stays 64 (no attenuation)");
+  }
+  // THE CONTROL: the same hub with a different driver keeps the historical linear CC mapping.
+  hub.provenance.sourceDriver = "test";
+  MidiSf2ExportOptions options;
+  HubExportPlan plan;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error), "curve control: plan builds");
+  check(akseq::exporter::exportMidiFromHub(path.string(), hub, plan, options, nullptr, &error),
+        "curve control: MIDI writes");
+  std::vector<std::vector<SmfEvent>> tracks;
+  int division = 0;
+  check(readSmf(path, &tracks, &division), "curve control: MIDI parses");
+  const std::vector<SmfEvent> cc7 = channelEvents(tracks, 0xB0, 7);
+  bool saw70 = false;
+  for (const SmfEvent& event : cc7) saw70 = saw70 || event.data2 == 70;
+  check(saw70, "curve control: non-N64 drivers keep 0.551 -> CC7 70");
+  std::error_code ec;
+  fs::remove(path, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1989,6 +2086,7 @@ int main() {
   testVelocityLayersSurviveAsZones();
   testBakedLfoDensityFollowsTheOption();
   testProjectionResolvesOwaChoirAndNoAttack();
+  testN64LinearGainUsesGmConcaveCurve();
   std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

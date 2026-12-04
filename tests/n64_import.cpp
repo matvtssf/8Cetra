@@ -42,6 +42,7 @@
 // Exit 0 pass / 1 fail (never 3: this target is fixture-free, a SKIP would be a vacuous pass - docs/04 §4.5).
 
 #include "akseq/codec/n64/n64_import.h"
+#include "akseq/hub/document.h"
 
 #include "akseq/driver/driver.h"
 #include "akseq/driver/registry.h"
@@ -2674,6 +2675,104 @@ void testVolumeScaleFold() {
   check(named, "volscale: the report names the carried sites");
 }
 
+// [11f] THE SEQUENCE'S `volscale` (OoT/MM 0xD9) scales the MASTER level, not a channel's. It is a player-wide
+// multiplicand (`level * volscale / 128`); without folding it into the MasterVolumePoint timeline every OoT intro
+// played at the wrong level. The channel-scope 0xE0 path is covered by [11e] and stays unchanged.
+void testSequenceVolumeScaleFold() {
+  std::printf("[11f] the sequence VolumeScale fold: master level * volscale / 128\n");
+  MmlSequence mml;
+  mml.abi = MmlAbiId::Oot;
+  mml.tempo.push_back(MmlTempo{0, 120});
+  mml.endTick = 48;
+  MmlChannel channel;
+  channel.index = 0;
+  channel.present = true;
+  channel.priority = 0;
+  channel.program = -1;
+  channel.soundfont = -1;
+  channel.endTick = 48;
+  MmlLayer layer;
+  layer.index = 0;
+  layer.endTick = 48;
+  layer.commands.push_back(layerNote(0, 60, 8, 100));
+  channel.layers.push_back(std::move(layer));
+  mml.channels.push_back(std::move(channel));
+  placeSequenceCommands(mml, mml.channels[0].layers[0],
+                        {sequenceCommand(MmlCommandKind::Volume, 0, {127}),
+                         sequenceCommand(MmlCommandKind::VolumeScale, 8, {64}),   // half
+                         sequenceCommand(MmlCommandKind::Volume, 16, {100}),      // 50 under the half
+                         sequenceCommand(MmlCommandKind::VolumeScale, 24, {128})}  // unity again
+  );
+
+  const auto imported = importN64SequenceOnly(mml, abiOf(MmlAbiId::Oot));
+  check(imported.ok(), "sequence volscale: import succeeds");
+  if (!imported.ok()) return;
+  std::vector<std::pair<int, int>> volumes;  // tick, 0xA3 operand
+  for (const Event& event : imported.value.sequence.tracks.at(0).events) {
+    if (event.category == Category::Control && event.opcode == 0xA3) {
+      volumes.emplace_back(static_cast<int>(event.tick), event.operand & 0xFF);
+    }
+  }
+  checkEq(static_cast<long long>(volumes.size()), 4, "sequence volscale: four 0xA3 level points");
+  if (volumes.size() == 4) {
+    checkEq(volumes[0].first, 0, "sequence volscale: the master volume lands at its tick");
+    checkEq(volumes[0].second, 127, "sequence volscale: unity master volume");
+    checkEq(volumes[1].first, 8, "sequence volscale: the scale lands at its tick");
+    checkEq(volumes[1].second, 64, "sequence volscale: 127 * 64/128 = 63.5 -> 64");
+    checkEq(volumes[2].second, 50, "sequence volscale: 100 under the half scale = 50");
+    checkEq(volumes[3].second, 100, "sequence volscale: scale back to 128 restores 100");
+  }
+}
+
+// [11g] THE N64 VELOCITY IS CARRIED ONCE. The import bakes a note's source velocity into a synthetic 0xA8 AND
+// keeps it in the note's velocity field. The hub projector must not copy both: a HubNote velocity plus an
+// Expression control made the Player apply (v/127)^2 twice. This is the Kokiri Forest "very quiet" half of the
+// attenuation report, independent of the GM CC curve.
+void testHubVelocityNotDoubleCounted() {
+  std::printf("[11g] N64 velocity: the hub carries HubNote::velocity, not a duplicate Expression point\n");
+  MmlSequence mml;
+  mml.abi = MmlAbiId::Oot;
+  mml.tempo.push_back(MmlTempo{0, 120});
+  mml.endTick = 48;
+  MmlChannel channel;
+  channel.index = 0;
+  channel.present = true;
+  channel.priority = 0;
+  channel.program = -1;
+  channel.soundfont = -1;
+  channel.endTick = 48;
+  MmlLayer layer;
+  layer.index = 0;
+  layer.endTick = 48;
+  layer.commands.push_back(layerNote(0, 60, 24, 64));
+  channel.layers.push_back(std::move(layer));
+  mml.channels.push_back(std::move(channel));
+
+  const auto imported = importN64SequenceOnly(mml, abiOf(MmlAbiId::Oot));
+  check(imported.ok(), "hub velocity: import succeeds");
+  if (!imported.ok()) return;
+  checkEq(imported.value.stats.expressionEvents, 1, "hub velocity: the import bakes one 0xA8");
+  akseq::hub::DocumentProjectionOptions options;
+  options.sourceDriver = "n64";
+  const akseq::hub::DocumentProjectionResult projection =
+      akseq::hub::projectDocument(imported.value.sequence, nullptr, options);
+  check(projection.projected, "hub velocity: the N64 document projects");
+  if (!projection.projected) return;
+  checkEq(static_cast<long long>(projection.score.tracks.size()), 1, "hub velocity: one hub track");
+  if (projection.score.tracks.empty()) return;
+  const akseq::hub::HubTrack& track = projection.score.tracks[0];
+  bool hasExpression = false;
+  for (const akseq::hub::HubControlPoint& point : track.controls) {
+    if (point.param == akseq::hub::HubLevelParam::Expression) hasExpression = true;
+  }
+  check(!hasExpression, "hub velocity: the baked 0xA8 is not duplicated as a hub Expression point");
+  check(!track.notes.empty(), "hub velocity: the note reaches the hub");
+  if (!track.notes.empty()) {
+    check(track.notes[0].velocity > 0.0 && track.notes[0].velocity < 1.0,
+          "hub velocity: the note keeps the source accent in HubNote::velocity");
+  }
+}
+
 void testSetZeldaOutOfRangeSequenceName() {
   std::printf("[10b-2] Zelda64 out-of-range seq_NNN.aseq name falls back to dense ordinal without OOB\n");
   auto built = buildZeldaSyntheticSet(MmlAbiId::Oot, true);
@@ -2713,6 +2812,8 @@ int main() {
   testGaps();
   testBendCarry();
   testVolumeScaleFold();
+  testSequenceVolumeScaleFold();
+  testHubVelocityNotDoubleCounted();
   testLayerPolicy();
   testTrackCeiling();
   testTieLadder();

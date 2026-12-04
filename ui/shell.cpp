@@ -238,6 +238,7 @@
 #include <QWidget>
 
 #include <algorithm>
+#include <memory>
 #include <atomic>
 #include <bitset>
 #include <chrono>
@@ -9862,15 +9863,192 @@ akseq::config::InstrumentModel MainWindow::midiSf2ExportModel() const {
 
 akseq::exporter::MidiSf2ExportOptions MainWindow::midiSf2ExportOptions() const { return midiSf2Options_; }
 
+namespace {
+
+// A `psx:smp:<N>` / `psx:smp:noatk:<N>` hub sample id, as the N64 native bank numbers its rows (parallel to
+// `AkaoBank::articulations`). `noatk` marks the attack-skipped variant: its PCM starts at the loop, not at 0.
+struct NativeSampleId {
+  bool ok = false;
+  std::size_t index = 0;
+  bool noAttack = false;
+};
+
+NativeSampleId parseNativeSampleId(const std::string& id) {
+  static const std::string kPrefix = "psx:smp:";
+  NativeSampleId parsed;
+  if (id.compare(0, kPrefix.size(), kPrefix) != 0) return parsed;
+  std::size_t cursor = kPrefix.size();
+  if (id.compare(cursor, 6, "noatk:") == 0) {
+    parsed.noAttack = true;
+    cursor += 6;
+  }
+  if (cursor >= id.size()) return parsed;
+  std::size_t index = 0;
+  for (; cursor < id.size(); ++cursor) {
+    const char c = id[cursor];
+    if (c < '0' || c > '9') return NativeSampleId{};
+    index = index * 10 + static_cast<std::size_t>(c - '0');
+    if (index > 1000000) return NativeSampleId{};
+  }
+  parsed.ok = true;
+  parsed.index = index;
+  return parsed;
+}
+
+// The median |adjacent step| of the loop body. This is the scale the seam is judged against: a native N64 loop
+// whose wrap jump is many times the body's own step is the click VADPCM loop points can leave behind; one whose
+// wrap is comparable to the body is seamless and must stay bit-exact.
+double medianLoopBodyStep(const std::vector<std::int16_t>& pcm, std::size_t begin, std::size_t end) {
+  std::vector<int> steps;
+  steps.reserve(end > begin ? end - begin : 0);
+  for (std::size_t i = begin; i + 1 < end; ++i) {
+    steps.push_back(std::abs(static_cast<int>(pcm[i + 1]) - static_cast<int>(pcm[i])));
+  }
+  if (steps.empty()) return 0.0;
+  const std::size_t middle = steps.size() / 2;
+  std::nth_element(steps.begin(), steps.begin() + static_cast<std::ptrdiff_t>(middle), steps.end());
+  return static_cast<double>(steps[middle]);
+}
+
+// SMOOTH ONLY A PROVABLY-BAD NATIVE SEAM. A wrap step more than 3x the loop body's median step gets the last
+// ~16 samples cross-faded onto the samples immediately BEFORE the loop start (or toward zero when the loop
+// starts at sample 0), which is exactly the step the wrap will reproduce. A seamless loop is untouched.
+void smoothNativeLoopSeam(std::vector<std::int16_t>& pcm, std::uint32_t loopStart, std::uint32_t loopEnd) {
+  const std::size_t start = loopStart;
+  const std::size_t end = loopEnd;
+  if (start >= end || end > pcm.size()) return;
+  const double medianStep = medianLoopBodyStep(pcm, start, end);
+  const int seamStep = std::abs(static_cast<int>(pcm[start]) - static_cast<int>(pcm[end - 1]));
+  const double ratio = medianStep > 0.0 ? static_cast<double>(seamStep) / medianStep
+                                        : (seamStep == 0 ? 0.0 : 1.0e9);
+  if (!(ratio > 3.0)) return;
+  const bool zeroFade = start == 0;
+  std::size_t fadeLen =
+      std::min<std::size_t>(16u, start > 0 ? std::min<std::size_t>(start, (end - start) / 4u) : 0u);
+  if (fadeLen == 0 && zeroFade) fadeLen = std::min<std::size_t>(16u, (end - start) / 4u);
+  if (fadeLen == 0 || end < fadeLen) return;
+  for (std::size_t i = 0; i < fadeLen; ++i) {
+    const double weight = static_cast<double>(i + 1) / static_cast<double>(fadeLen);
+    const double target = zeroFade ? 0.0 : static_cast<double>(pcm[start - fadeLen + i]);
+    const double original = static_cast<double>(pcm[end - fadeLen + i]);
+    pcm[end - fadeLen + i] =
+        static_cast<std::int16_t>(std::lround(original * (1.0 - weight) + target * weight));
+  }
+}
+
+// Fill one Sf2PcmSample from the N64 native decode: exact source rate, exact native root key, the native loop
+// points, and (for the noatk variant) the pre-loop attack trimmed away. Returns false when the row has no PCM.
+bool fillNativeSf2Sample(const akseq::codec::n64::N64NativeSample& native, bool noAttack,
+                         const std::string& id, const std::string& name,
+                         akseq::sf2::Sf2PcmSample* row) {
+  if (row == nullptr || native.pcm.empty()) return false;
+  row->id = id;
+  row->name = name;
+  row->pcm = native.pcm;
+  std::size_t trim = 0;
+  if (noAttack && native.looped && native.loopStartSamples > 0) {
+    trim = std::min<std::size_t>(native.loopStartSamples, row->pcm.size());
+  }
+  if (trim > 0) {
+    row->pcm.erase(row->pcm.begin(), row->pcm.begin() + static_cast<std::ptrdiff_t>(trim));
+  }
+  const int rootKey = static_cast<int>(std::lround(native.rootKeyFull));
+  row->unityKey = std::clamp(rootKey, 0, 127);
+  row->fineTuneCents =
+      static_cast<int>(std::lround((static_cast<double>(row->unityKey) - native.rootKeyFull) * 100.0));
+  row->sampleRate =
+      static_cast<int>(std::lround(std::max(1.0, native.sourceRateHz)));
+  const std::uint32_t nativeLoopStart = noAttack ? 0u : (native.looped ? native.loopStartSamples : 0u);
+  const std::uint32_t nativeLoopEnd =
+      noAttack ? (native.looped && native.loopEndSamples > native.loopStartSamples
+                      ? native.loopEndSamples - native.loopStartSamples
+                      : 0u)
+               : (native.looped ? native.loopEndSamples : 0u);
+  row->loopStart =
+      static_cast<std::uint32_t>(std::min<std::size_t>(nativeLoopStart, row->pcm.size()));
+  row->loopEnd = static_cast<std::uint32_t>(std::min<std::size_t>(nativeLoopEnd, row->pcm.size()));
+  row->loopRepeat = native.looped && row->loopEnd > row->loopStart + 1;
+  if (row->loopRepeat) smoothNativeLoopSeam(row->pcm, row->loopStart, row->loopEnd);
+  return true;
+}
+
+// Rewrite the hub's own sample metadata with the native N64 facts, so the export plan's zones (drum roots in
+// particular) agree with the PCM rows written beside them.
+void applyNativeSampleMetadata(akseq::hub::HubScore* score,
+                               const akseq::codec::n64::N64NativeBank& bank) {
+  if (score == nullptr) return;
+  for (akseq::hub::HubSample& sample : score->samples) {
+    const NativeSampleId parsed = parseNativeSampleId(sample.id);
+    if (!parsed.ok || parsed.index >= bank.samples.size()) continue;
+    const akseq::codec::n64::N64NativeSample& native = bank.samples[parsed.index];
+    if (native.pcm.empty()) continue;
+    const int rootKey = static_cast<int>(std::lround(native.rootKeyFull));
+    sample.sampleRate =
+        static_cast<std::uint32_t>(std::max<long long>(1, std::lround(native.sourceRateHz)));
+    sample.rootKey = rootKey;
+    sample.tuneCents =
+        static_cast<int>(std::lround((static_cast<double>(rootKey) - native.rootKeyFull) * 100.0));
+    sample.loop.repeat = native.looped;
+    if (parsed.noAttack) {
+      sample.loop.start = 0;
+      sample.loop.end = native.looped && native.loopEndSamples > native.loopStartSamples
+                            ? native.loopEndSamples - native.loopStartSamples
+                            : 0u;
+    } else {
+      sample.loop.start = native.looped ? native.loopStartSamples : 0u;
+      sample.loop.end = native.looped ? native.loopEndSamples : 0u;
+    }
+    sample.loop.repeat = native.looped && sample.loop.end > sample.loop.start + 1;
+  }
+}
+
+}  // namespace
+
 // THE PCM THE HUB'S OWN SAMPLES DECODE TO (docs/205). Two sources, both keyed by the hub's sample id:
 //   * the native GC/Wii decode the session already holds (`nativeSamples_`, built in the same import order);
 //   * the bank row a PlayStation-family sample names (`psx:smp:N` -> articulation N).
 // A row that cannot be decoded is COUNTED and named, never replaced by a neighbour: an SF2 zone that silently
 // plays another instrument's audio is the "wrong voice samples" failure this export exists to end.
-std::vector<akseq::sf2::Sf2PcmSample> MainWindow::hubPcmSamples(std::vector<std::string>* report) {
+std::vector<akseq::sf2::Sf2PcmSample> MainWindow::hubPcmSamples(std::vector<std::string>* report,
+                                                               const akseq::hub::HubScore* score) {
   std::vector<akseq::sf2::Sf2PcmSample> out;
-  if (!sessionHubAttempted_ || sessionHubScore_.samples.empty()) return out;
-  const std::vector<akseq::hub::HubSample>& hubSamples = sessionHubScore_.samples;
+  const akseq::hub::HubScore& hubScore = score != nullptr ? *score : sessionHubScore_;
+  if (!sessionHubAttempted_ || hubScore.samples.empty()) return out;
+  const std::vector<akseq::hub::HubSample>& hubSamples = hubScore.samples;
+  // THE NATIVE N64 MATERIAL IS THE SOURCE'S OWN PCM (docs/189 189.18). The PSX transcode is a lossy copy whose
+  // 28-sample block grid moves the loop by up to a block; exporting that copy made a Zelda 64/MM loop wrap at the
+  // wrong sample (measured 3310-sample shifts and 8204-unit discontinuities). When the session holds the native
+  // bank, an `psx:smp:N` row is decoded from ITS PCM with the exact source rate, root key and loop points.
+  const std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64Bank = playback_.n64NativeBank();
+  if (n64Bank != nullptr && !n64Bank->samples.empty()) {
+    out.reserve(hubSamples.size());
+    std::size_t missing = 0;
+    std::size_t nativeRows = 0;
+    for (std::size_t i = 0; i < hubSamples.size(); ++i) {
+      const NativeSampleId parsed = parseNativeSampleId(hubSamples[i].id);
+      if (!parsed.ok || parsed.index >= n64Bank->samples.size()) {
+        ++missing;
+        continue;
+      }
+      const std::string name =
+          hubSamples[i].name.empty() ? ("sample " + std::to_string(i)) : hubSamples[i].name;
+      akseq::sf2::Sf2PcmSample row;
+      if (!fillNativeSf2Sample(n64Bank->samples[parsed.index], parsed.noAttack, hubSamples[i].id, name,
+                               &row)) {
+        ++missing;
+        continue;
+      }
+      ++nativeRows;
+      out.push_back(std::move(row));
+    }
+    if (report != nullptr) {
+      report->push_back("hub SF2: native N64 VADPCM PCM for " + std::to_string(nativeRows) + " sample(s)" +
+                        (missing == 0 ? std::string()
+                                      : ", " + std::to_string(missing) +
+                                            " row(s) name no native PCM (named, not aliased)"));
+    }
+    return out;
+  }
   if (!nativeSamples_.empty() && nativeSamples_.size() == hubSamples.size()) {
     out.reserve(hubSamples.size());
     for (std::size_t i = 0; i < hubSamples.size(); ++i) {
@@ -9977,24 +10155,34 @@ bool MainWindow::exportMidiSf2Pair(const QString& midiPath, const QString& sf2Pa
     if (!includeSf2) return true;
     return writeSf2Half(sf2Path, exportModel, error);
   }
+  // THE SF2'S TUNING COMES FROM THE PCM, NOT FROM THE PSX COPY. The export plan states each zone's root from
+  // `HubSample::rootKey`, and the SF2 writer takes the sample's own rate/root from `Sf2PcmSample`. For a native
+  // N64 session both must be the VADPCM decode's exact facts: `rootKeyFull` can be fractional (the source states
+  // it that way), and the PSX copy's 44.1 kHz storage rate is not the N64 source rate. Rewriting a LOCAL copy keeps
+  // the editor's session document untouched while the plan, the MIDI and both halves of the SF2 see one truth.
+  akseq::hub::HubScore exportScore = sessionHubScore_;
+  if (const std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64Bank = playback_.n64NativeBank();
+      n64Bank != nullptr && !n64Bank->samples.empty()) {
+    applyNativeSampleMetadata(&exportScore, *n64Bank);
+  }
   akseq::exporter::HubExportPlan plan;
-  if (!akseq::exporter::buildHubExportPlan(sessionHubScore_, options, &plan, error)) return false;
+  if (!akseq::exporter::buildHubExportPlan(exportScore, options, &plan, error)) return false;
   if (report != nullptr) {
     for (const std::string& line : plan.report) report->push_back(line);
   }
-  if (!akseq::exporter::exportMidiFromHub(akseq::ui::songPathString(midiPath), sessionHubScore_, plan, options,
+  if (!akseq::exporter::exportMidiFromHub(akseq::ui::songPathString(midiPath), exportScore, plan, options,
                                           report, error)) {
     return false;
   }
   if (!includeSf2) return true;
-  const std::vector<akseq::sf2::Sf2PcmSample> pcm = hubPcmSamples(report);
+  const std::vector<akseq::sf2::Sf2PcmSample> pcm = hubPcmSamples(report, &exportScore);
   if (pcm.empty()) {
     if (error != nullptr) {
       *error = "the song's samples could not be decoded, so there is no SF2 half (the MIDI was written)";
     }
     return false;
   }
-  return akseq::exporter::exportSf2FromHub(akseq::ui::songPathString(sf2Path), sessionHubScore_, plan, pcm,
+  return akseq::exporter::exportSf2FromHub(akseq::ui::songPathString(sf2Path), exportScore, plan, pcm,
                                            options, report, error);
 }
 
@@ -10030,6 +10218,38 @@ bool MainWindow::exportHubForCheck(const QString& path, std::string* error) {
 
 bool MainWindow::writeSf2Half(const QString& path, const akseq::config::InstrumentModel& model,
                               std::string* error) {
+  // THE NATIVE N64 BANK BEFORE THE PSX COPY (the same law as `hubPcmSamples`). A legacy N64 export whose
+  // session never built a hub still holds the source's VADPCM decode; using the PSX transcode here moved every
+  // loop onto the 28-sample block grid and transposed each row by its stored-rate difference. The model's sample
+  // rows are articulation-ordered, so a positional row can be filled from the native decode and only a row with
+  // no native PCM falls back to the bank (or an empty placeholder, which keeps the positions aligned).
+  if (const std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64Bank = playback_.n64NativeBank();
+      n64Bank != nullptr && !n64Bank->samples.empty()) {
+    std::vector<akseq::sf2::Sf2PcmSample> pcmSamples;
+    pcmSamples.reserve(model.samples.size());
+    bool anyNative = false;
+    for (std::size_t i = 0; i < model.samples.size(); ++i) {
+      const config::Sample& modelSample = model.samples[i];
+      const std::size_t index =
+          modelSample.id >= 0 ? static_cast<std::size_t>(modelSample.id) : i;
+      const std::string name =
+          modelSample.name.empty() ? ("sample " + std::to_string(i)) : modelSample.name;
+      akseq::sf2::Sf2PcmSample out;
+      if (index < n64Bank->samples.size() &&
+          fillNativeSf2Sample(n64Bank->samples[index], /*noAttack=*/false, std::string(), name, &out)) {
+        anyNative = true;
+      } else if (playback_.bank() != nullptr &&
+                 akseq::sf2::decodeBankArticulationPcm(*playback_.bank(), index, &out)) {
+        out.name = name;  // the bank decode carries the source's own name; the model's label wins
+      } else {
+        out.name = name;
+      }
+      pcmSamples.push_back(std::move(out));
+    }
+    if (anyNative) {
+      return akseq::sf2::exportSf2FromSamples(akseq::ui::songPathString(path), pcmSamples, model, error);
+    }
+  }
   // HUB-FIRST FAMILIES EXPORT THE NATIVE PCM. The user's law, 2026-11-16: "the midi export should be its
   // own format that is based on what the central format is doing" — an SF2 is plain PCM, and for a GC/Wii
   // session the native decoded PCM is already in hand (nativeSamples_, aligned 0..N-1 with the model's
