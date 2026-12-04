@@ -62,6 +62,7 @@ class SoftwareMixerRenderer final : public Renderer {
 
   bool configureFromPlan(const HubSchedule& schedule, std::string* error) override;
   void reset() noexcept override;
+  void seekToFrame(std::uint64_t frame) noexcept override { engine_.seekToFrame(frame); }
   void releaseAll() noexcept override;
   void setMutedTracks(std::uint64_t mask) noexcept override { engine_.setMutedTracks(mask); }
   void render(float* left, float* right, std::size_t frames) noexcept override;

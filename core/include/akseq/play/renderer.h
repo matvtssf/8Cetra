@@ -21,6 +21,8 @@
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/sdsp_engine.h"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -46,6 +48,22 @@ class Renderer {
   virtual bool configureFromPlan(const HubSchedule& schedule, std::string* error) = 0;
 
   virtual void reset() noexcept = 0;
+  // Seek to an absolute frame, priming state without spending full audio synthesis when the engine supports it.
+  virtual void seekToFrame(std::uint64_t frame) noexcept {
+    reset();
+    if (frame == 0) return;
+    std::array<float, 4096> discardL{};
+    std::array<float, 4096> discardR{};
+    std::uint64_t remaining = frame;
+    while (remaining > 0) {
+      const std::size_t chunk =
+          static_cast<std::size_t>(std::min<std::uint64_t>(remaining, discardL.size()));
+      std::fill(discardL.begin(), discardL.begin() + static_cast<std::ptrdiff_t>(chunk), 0.0f);
+      std::fill(discardR.begin(), discardR.begin() + static_cast<std::ptrdiff_t>(chunk), 0.0f);
+      render(discardL.data(), discardR.data(), chunk);
+      remaining -= chunk;
+    }
+  }
   // Key every sounding voice off: the renderer's ring-out, as the transport's pause/stop uses it.
   virtual void releaseAll() noexcept = 0;
   // WHICH TRACKS ARE AUDIBLE (mute + solo folded by the shell into one mask). Tracks 0..63; engines without a
@@ -91,6 +109,7 @@ class SdspRenderer final : public Renderer {
 
   bool configureFromPlan(const HubSchedule& schedule, std::string* error) override;
   void reset() noexcept override;
+  void seekToFrame(std::uint64_t frame) noexcept override { engine_.seekToFrame(frame); }
   void releaseAll() noexcept override;
   void setMutedTracks(std::uint64_t mask) noexcept override { engine_.setMutedTracks(mask); }
   void setReverbBypassed(bool bypassed) noexcept override { engine_.setReverbBypassed(bypassed); }

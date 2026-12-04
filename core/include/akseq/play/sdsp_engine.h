@@ -201,6 +201,11 @@ class SdspEngine {
   };
 
   void reset() noexcept;
+  // PRIME AT AN ABSOLUTE FRAME WITHOUT RENDERING THE WHOLE PREROLL. Replays the plan's state (notes, envelopes,
+  // sample cursors, filter and level lanes) up to `targetFrame` by advancing each voice in spans between events,
+  // then renders a short settle tail so filters and volume ramps land where a full render would. A jump costs
+  // spans rather than one render per frame. Call from the render thread (it mutates the cursors).
+  void seekToFrame(std::uint64_t targetFrame) noexcept;
   // A FILTER MOVE, in frame order (2026-11-28). `cutoffSemitones` is the KEY-TRACKED form (Conker: cutoff =
   // note x 2^(semitones/12)); `cutoffHz > 0` states an absolute corner instead (Impulse Tracker). The state is
   // remembered per track, so a note that starts after the event begins with its channel's current filter.
@@ -418,6 +423,8 @@ class SdspEngine {
   void releaseNote(std::uint64_t noteId) noexcept;
   [[nodiscard]] bool renderSample(Voice& voice, float* value) noexcept;
   void updateEnvelope(Voice& voice) noexcept;
+  // One voice, `span` frames, no output: the silent counterpart of the per-frame envelope/sample/smoother code.
+  void advanceVoiceSilent(Voice& voice, std::uint64_t span, double gainRampAlpha) noexcept;
 
   SdspEngineConfig config_{};
   HubSchedule schedule_{};

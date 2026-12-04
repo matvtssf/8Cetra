@@ -13,6 +13,7 @@
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/software_mixer_renderer.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -353,6 +354,157 @@ int main() {
     engine.render(left.data(), right.data(), 44100);
     check(engine.filterAmountForTrackForCheck(0) == 72,
           "engine: the seek pre-roll rebuilds activation and resonance");
+  }
+
+  std::printf("== psx projection: engine seekToFrame matches full pre-roll ==\n");
+  {
+    using namespace akseq::play;
+    constexpr std::uint64_t kSeekFrame = 88200;  // 2 s at 44.1 kHz
+    constexpr std::size_t kCompareFrames = 256;
+    constexpr double kPi = 3.14159265358979323846;
+    // THE MATERIAL: one one-shot voice and one looped voice, so the silent advance has to move both sample-cursor
+    // laws as well as the envelopes and the level ramp.
+    std::vector<std::int16_t> oneShotPcm(250000);
+    for (std::size_t i = 0; i < oneShotPcm.size(); ++i) {
+      oneShotPcm[i] = static_cast<std::int16_t>(
+          std::lround(12000.0 * std::sin(2.0 * kPi * 220.0 * static_cast<double>(i) / 32000.0)));
+    }
+    std::vector<std::int16_t> loopPcm(20000);
+    for (std::size_t i = 0; i < loopPcm.size(); ++i) {
+      loopPcm[i] = static_cast<std::int16_t>(
+          std::lround(9000.0 * std::sin(2.0 * kPi * 330.0 * static_cast<double>(i) / 32000.0)));
+    }
+
+    HubSchedule schedule;
+    schedule.ticksPerQuarter = 48;
+    schedule.tempoMap.push_back({0, 120.0});
+    schedule.lengthTicks = 384;
+
+    // Track 0: the one-shot voice. It is keyed off at 1 s (still releasing at 2 s), carries the filter lane
+    // (cutoff at tick 0, amount 72 at tick 24) and a live volume move at tick 48.
+    ScheduleTrack oneShotTrack;
+    oneShotTrack.id = 0;
+    ScheduleNote oneShotNote;
+    oneShotNote.track = 0;
+    oneShotNote.startTick = 0;
+    oneShotNote.durationTicks = 96;
+    oneShotNote.pitch = 60.0;
+    oneShotNote.velocity = 0.8;
+    oneShotTrack.notes.push_back(oneShotNote);
+    akseq::hub::HubControlPoint volumeStart;
+    volumeStart.tick = 0;
+    volumeStart.param = akseq::hub::HubLevelParam::Volume;
+    volumeStart.value = 0.5;
+    akseq::hub::HubControlPoint volumeMove;
+    volumeMove.tick = 48;
+    volumeMove.param = akseq::hub::HubLevelParam::Volume;
+    volumeMove.value = 0.9;
+    oneShotTrack.controls = {volumeStart, volumeMove};
+    akseq::hub::HubAdsrLane oneShotEnvelope;
+    oneShotEnvelope.tick = 0;
+    oneShotEnvelope.attackSeconds = 0.01;
+    oneShotEnvelope.decaySeconds = 0.05;
+    oneShotEnvelope.sustainLevel = 0.8;
+    oneShotEnvelope.releaseSeconds = 1.5;
+    oneShotTrack.envelopes.push_back(oneShotEnvelope);
+    akseq::hub::HubFilterPoint filterOn;
+    filterOn.tick = 0;
+    filterOn.cutoffHz = 1000.0;
+    filterOn.enabled = true;
+    akseq::hub::HubFilterPoint filterResonance;
+    filterResonance.tick = 24;
+    filterResonance.cutoffHz = 1000.0;
+    filterResonance.resonance = 72.0 / 127.0;
+    filterResonance.enabled = true;
+    oneShotTrack.filters = {filterOn, filterResonance};
+    schedule.tracks.push_back(oneShotTrack);
+
+    // Track 1: the looped voice, held across the seek.
+    ScheduleTrack loopTrack;
+    loopTrack.id = 1;
+    ScheduleNote loopNote;
+    loopNote.track = 1;
+    loopNote.startTick = 0;
+    loopNote.durationTicks = 240;
+    loopNote.pitch = 67.0;
+    loopNote.velocity = 0.7;
+    loopNote.program = 0;
+    loopNote.instrumentId = "test:loop";
+    loopTrack.notes.push_back(loopNote);
+    akseq::hub::HubAdsrLane loopEnvelope;
+    loopEnvelope.tick = 0;
+    loopEnvelope.attackSeconds = 0.005;
+    loopEnvelope.decaySeconds = 0.05;
+    loopEnvelope.sustainLevel = 0.9;
+    loopEnvelope.releaseSeconds = 0.5;
+    loopTrack.envelopes.push_back(loopEnvelope);
+    schedule.tracks.push_back(loopTrack);
+
+    akseq::hub::HubInstrument loopInstrument;
+    loopInstrument.id = "test:loop";
+    akseq::hub::HubRegion loopRegion;
+    loopRegion.sample = "psx:smp:1";
+    loopInstrument.regions.push_back(loopRegion);
+    schedule.instruments.push_back(loopInstrument);
+    akseq::hub::HubSample oneShotHubSample;
+    oneShotHubSample.id = "psx:smp:0";
+    oneShotHubSample.sampleRate = 32000;
+    oneShotHubSample.rootKey = 60;
+    akseq::hub::HubSample loopHubSample;
+    loopHubSample.id = "psx:smp:1";
+    loopHubSample.sampleRate = 32000;
+    loopHubSample.rootKey = 60;
+    schedule.samples = {oneShotHubSample, loopHubSample};
+
+    SdspEngineConfig engineConfig;
+    engineConfig.sampleRate = 44100;
+    engineConfig.maxVoices = 8;
+    SdspSampleSource oneShotSource;
+    oneShotSource.pcm = oneShotPcm;
+    SdspSampleSource loopSource;
+    loopSource.pcm = loopPcm;
+    loopSource.looped = true;
+    loopSource.loopStartSamples = 1000;
+    loopSource.loopEndSamples = 18000;
+    engineConfig.samples = {oneShotSource, loopSource};
+
+    // THE REFERENCE: an ordinary render all the way through, then the next 256 frames.
+    SdspEngine reference;
+    std::string engineError;
+    check(reference.configure(engineConfig, schedule, &engineError),
+          "engine seek: the reference configures: " + engineError);
+    std::vector<float> prerollLeft(static_cast<std::size_t>(kSeekFrame), 0.0f);
+    std::vector<float> prerollRight(static_cast<std::size_t>(kSeekFrame), 0.0f);
+    reference.render(prerollLeft.data(), prerollRight.data(), prerollLeft.size());
+    const std::size_t referenceVoices = reference.soundingVoiceCount();
+    std::vector<float> referenceLeft(kCompareFrames, 0.0f);
+    std::vector<float> referenceRight(kCompareFrames, 0.0f);
+    reference.render(referenceLeft.data(), referenceRight.data(), referenceLeft.size());
+
+    // THE SEEK: silent pre-roll to the same frame, then the same 256 frames.
+    SdspEngine seeker;
+    check(seeker.configure(engineConfig, schedule, &engineError),
+          "engine seek: the seeker configures: " + engineError);
+    seeker.seekToFrame(kSeekFrame);
+    check(seeker.framesRendered() == kSeekFrame,
+          "engine seek: the pre-roll lands on the exact frame (got " +
+              std::to_string(seeker.framesRendered()) + ")");
+    check(seeker.filterAmountForTrackForCheck(0) == 72,
+          "engine seek: the filter lane is replayed (got " +
+              std::to_string(seeker.filterAmountForTrackForCheck(0)) + ")");
+    check(seeker.soundingVoiceCount() == referenceVoices,
+          "engine seek: the same voices are sounding (got " +
+              std::to_string(seeker.soundingVoiceCount()) + ", expected " + std::to_string(referenceVoices) + ")");
+    std::vector<float> seekLeft(kCompareFrames, 0.0f);
+    std::vector<float> seekRight(kCompareFrames, 0.0f);
+    seeker.render(seekLeft.data(), seekRight.data(), seekLeft.size());
+    float maxDiff = 0.0f;
+    for (std::size_t i = 0; i < kCompareFrames; ++i) {
+      maxDiff = std::max(maxDiff, std::fabs(seekLeft[i] - referenceLeft[i]));
+      maxDiff = std::max(maxDiff, std::fabs(seekRight[i] - referenceRight[i]));
+    }
+    check(maxDiff <= 0.02f, "engine seek: the next 256 frames match a full pre-roll (max diff " +
+                                std::to_string(maxDiff) + ")");
   }
 
   std::printf("== psx projection: 0xD8 tuning reaches the pitch lane ==\n");

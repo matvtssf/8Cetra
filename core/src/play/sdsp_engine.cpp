@@ -773,6 +773,63 @@ void SdspEngine::reset() noexcept {
   if (echoConfigured_) echo_.reset();
 }
 
+void SdspEngine::seekToFrame(std::uint64_t targetFrame) noexcept {
+  reset();
+  if (targetFrame == 0) return;
+  // THE SETTLE TAIL: filters, the 2 ms volume ramps and `status_.activeVoices` are per-sample state, so the last
+  // kWarmupFrames frames go through the ordinary render path. Every earlier span is advanced silently, which is
+  // where the jump's cost saving lives.
+  constexpr std::uint64_t kWarmupFrames = 512;
+  const std::uint64_t fastEnd = targetFrame > kWarmupFrames ? targetFrame - kWarmupFrames : 0;
+  const double gainRampAlpha = 1.0 - std::exp(-1.0 / (0.002 * static_cast<double>(config_.sampleRate)));
+  // The lane cursors are scanned once: a non-empty track lane is a possible span boundary.
+  std::vector<std::size_t> vibratoLanes;
+  vibratoLanes.reserve(vibratoFrames_.size());
+  for (std::size_t t = 0; t < vibratoFrames_.size(); ++t) {
+    if (!vibratoFrames_[t].empty()) vibratoLanes.push_back(t);
+  }
+  std::vector<std::size_t> panLanes;
+  panLanes.reserve(panLfoFrames_.size());
+  for (std::size_t t = 0; t < panLfoFrames_.size(); ++t) {
+    if (!panLfoFrames_[t].empty()) panLanes.push_back(t);
+  }
+  while (renderedFrames_ < fastEnd) {
+    applyEvents(renderedFrames_);
+    std::uint64_t nextFrame = fastEnd;
+    if (nextNoteOn_ < noteOns_.size()) nextFrame = std::min(nextFrame, noteOns_[nextNoteOn_].frame);
+    if (nextNoteOff_ < noteOffs_.size()) nextFrame = std::min(nextFrame, noteOffs_[nextNoteOff_].frame);
+    if (nextControl_ < controlEvents_.size()) nextFrame = std::min(nextFrame, controlEvents_[nextControl_].frame);
+    if (nextFilter_ < filterEvents_.size()) nextFrame = std::min(nextFrame, filterEvents_[nextFilter_].frame);
+    if (nextPitchSlide_ < pitchSlideEvents_.size()) {
+      nextFrame = std::min(nextFrame, pitchSlideEvents_[nextPitchSlide_].frame);
+    }
+    for (const std::size_t t : vibratoLanes) {
+      if (nextVibrato_[t] < vibratoFrames_[t].size()) {
+        nextFrame = std::min(nextFrame, vibratoFrames_[t][nextVibrato_[t]]);
+      }
+    }
+    for (const std::size_t t : panLanes) {
+      if (nextPanLfo_[t] < panLfoFrames_[t].size()) {
+        nextFrame = std::min(nextFrame, panLfoFrames_[t][nextPanLfo_[t]]);
+      }
+    }
+    if (nextFrame <= renderedFrames_) nextFrame = renderedFrames_ + 1;  // defensive: always make progress
+    const std::uint64_t span = nextFrame - renderedFrames_;
+    // The shared noise clock runs on the host clock whatever produced the audio; its phase is the state.
+    noiseClock_ = std::fmod(
+        noiseClock_ + static_cast<double>(span) * (32000.0 / static_cast<double>(config_.sampleRate)), 1.0);
+    for (Voice& voice : voices_) {
+      if (voice.active) advanceVoiceSilent(voice, span, gainRampAlpha);
+    }
+    renderedFrames_ = nextFrame;
+  }
+  // The tail is at most kWarmupFrames frames, so the scratch stays on the stack.
+  const std::uint64_t tail = targetFrame - renderedFrames_;
+  std::array<float, kWarmupFrames> discardLeft{};
+  std::array<float, kWarmupFrames> discardRight{};
+  render(discardLeft.data(), discardRight.data(), static_cast<std::size_t>(tail));
+}
+
 void SdspEngine::releaseAll() noexcept {
   for (Voice& voice : voices_) {
     if (!voice.active) continue;
@@ -1123,6 +1180,169 @@ void SdspEngine::updateEnvelope(Voice& voice) noexcept {
       voice.active = false;
       ++status_.notesEnded;
       break;
+  }
+}
+
+// THE SILENT ADVANCE. The same envelope, sample-cursor and smoother laws `renderWithSend` applies per frame, but
+// over a whole span at once. Every branch that would leave the voice sounding at the span's end reproduces the
+// per-frame result; a branch that ends the voice returns, because nothing after it can be observed.
+void SdspEngine::advanceVoiceSilent(Voice& voice, std::uint64_t span, double gainRampAlpha) noexcept {
+  if (span == 0 || !voice.active) return;
+  const double dt = 1.0 / static_cast<double>(config_.sampleRate);
+  std::uint64_t remaining = span;
+  while (remaining > 0 && voice.active) {
+    switch (voice.stage) {
+      case Voice::Stage::Attack: {
+        if (voice.attackSeconds <= 0.0) {
+          voice.envelope = 1.0;
+          voice.stage = Voice::Stage::Decay;
+          voice.stageSeconds = 0.0;
+          --remaining;
+        } else if (voice.exponentialAttack) {
+          const std::uint64_t toEnd =
+              voice.stageSeconds >= voice.attackSeconds
+                  ? 1
+                  : static_cast<std::uint64_t>(
+                        std::ceil((voice.attackSeconds - voice.stageSeconds) / dt)) + 1;
+          if (remaining >= toEnd) {
+            remaining -= toEnd;
+            voice.envelope = 1.0;
+            voice.stage = Voice::Stage::Decay;
+            voice.stageSeconds = 0.0;
+          } else {
+            voice.stageSeconds += static_cast<double>(remaining) * dt;
+            const double p = std::min(1.0, (voice.stageSeconds - dt) / voice.attackSeconds);
+            voice.envelope = 1.0 - (1.0 - p) * (1.0 - p);
+            remaining = 0;
+          }
+        } else {
+          const double inc = dt / voice.attackSeconds;
+          const std::uint64_t toEnd =
+              voice.envelope >= 1.0
+                  ? 1
+                  : static_cast<std::uint64_t>(
+                        std::ceil(std::max(0.0, 1.0 - voice.envelope) / inc));
+          if (remaining >= toEnd) {
+            remaining -= toEnd;
+            voice.envelope = 1.0;
+            voice.stage = Voice::Stage::Decay;
+            voice.stageSeconds = 0.0;
+          } else {
+            voice.envelope = std::min(1.0, voice.envelope + static_cast<double>(remaining) * inc);
+            remaining = 0;
+          }
+        }
+        break;
+      }
+      case Voice::Stage::Decay: {
+        const double decaySpan = std::max(1e-4, voice.decaySeconds);
+        const std::uint64_t toEnd =
+            voice.stageSeconds >= decaySpan
+                ? 1
+                : static_cast<std::uint64_t>(std::ceil((decaySpan - voice.stageSeconds) / dt));
+        if (remaining >= toEnd) {
+          remaining -= toEnd;
+          voice.envelope = voice.sustainLevel;
+          voice.stage = Voice::Stage::Sustain;
+          voice.stageSeconds = 0.0;
+        } else {
+          voice.stageSeconds += static_cast<double>(remaining) * dt;
+          voice.envelope = std::max(
+              voice.sustainLevel,
+              1.0 - (1.0 - voice.sustainLevel) * ((voice.stageSeconds - dt) / decaySpan));
+          remaining = 0;
+        }
+        break;
+      }
+      case Voice::Stage::Sustain:
+        if (voice.sustainDecaySeconds <= 0.0) {
+          voice.envelope = voice.sustainLevel;
+          remaining = 0;
+        } else {
+          voice.envelope *= std::pow(voice.sustainFactor, static_cast<double>(remaining));
+          remaining = 0;
+          if (voice.envelope <= 0.001) {
+            voice.active = false;
+            ++status_.notesEnded;
+            return;
+          }
+        }
+        break;
+      case Voice::Stage::Release:
+        if (voice.linearRelease) {
+          voice.envelope =
+              std::max(0.0, voice.envelope - static_cast<double>(remaining) * voice.releaseStep);
+        } else {
+          voice.envelope *= std::pow(voice.releaseFactor, static_cast<double>(remaining));
+        }
+        remaining = 0;
+        if (voice.envelope <= 0.001) {
+          voice.active = false;
+          ++status_.notesEnded;
+          return;
+        }
+        break;
+      default:
+        voice.active = false;
+        ++status_.notesEnded;
+        return;
+    }
+  }
+  if (voice.sampleIndex < 0 || static_cast<std::size_t>(voice.sampleIndex) >= samples_.size()) {
+    voice.active = false;
+    ++status_.notesEnded;
+    return;
+  }
+  const DecodedSample& sample = samples_[static_cast<std::size_t>(voice.sampleIndex)];
+  if (sample.pcm.size() < 2) {
+    voice.active = false;
+    ++status_.notesEnded;
+    return;
+  }
+  double step = voice.step;
+  if (voice.track >= 0 && static_cast<std::size_t>(voice.track) < trackPitchDelta_.size()) {
+    step *= std::pow(2.0, trackPitchDelta_[static_cast<std::size_t>(voice.track)] / 12.0);
+  }
+  // THE SAME TWO-PHASE LOOP RULE renderSample applies: the sustain region while the key is held, the normal loop
+  // (or the tail) after key-off.
+  const bool useSustainLoop = sample.sustainLooped && !voice.loopReleased;
+  const bool looping = useSustainLoop || sample.looping;
+  const std::size_t loopStart = useSustainLoop ? sample.sustainStart : sample.loopStart;
+  const std::size_t loopEnd = useSustainLoop ? sample.sustainEnd : sample.loopEnd;
+  const double end = looping ? static_cast<double>(loopEnd) : static_cast<double>(sample.pcm.size());
+  if (!looping) {
+    // The voice is active on a frame only while its position is still inside the sample, so the LAST frame of
+    // the span decides whether the source ends inside it.
+    if (voice.position + static_cast<double>(span - 1) * step >= end) {
+      voice.active = false;
+      ++status_.notesEnded;
+      return;
+    }
+    voice.position += static_cast<double>(span) * step;
+  } else {
+    voice.position += static_cast<double>(span) * step;
+    if (voice.position >= static_cast<double>(loopEnd)) {
+      const double start = static_cast<double>(loopStart);
+      const double length = static_cast<double>(loopEnd - loopStart);
+      if (length <= 0.0) {
+        voice.active = false;
+        ++status_.notesEnded;
+        return;
+      }
+      voice.position = start + std::fmod(voice.position - start, length);
+      if (voice.position < start) voice.position = start;
+      voice.loopWrapped = true;
+    }
+  }
+  // THE LEVEL RAMPS ARE EXACT GEOMETRIC STEPS: applying the per-frame recurrence `v += (target - v) * alpha`
+  // `span` times is `target + (v - target) * (1 - alpha)^span`.
+  const double rampDecay = std::pow(1.0 - gainRampAlpha, static_cast<double>(span));
+  voice.volume = voice.targetVolume + (voice.volume - voice.targetVolume) * rampDecay;
+  voice.expression = voice.targetExpression + (voice.expression - voice.targetExpression) * rampDecay;
+  // A filter's parameter ramp is stepped inside `process`, which a silent span never calls. Once a span is long
+  // enough for the ramp to have finished (about 2 ms), snap it so the tail renders with the stated coefficients.
+  if (voice.filter.enabled() && span >= static_cast<std::uint64_t>(0.010 * config_.sampleRate)) {
+    voice.filter.snapSmoothing();
   }
 }
 

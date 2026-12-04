@@ -3863,17 +3863,10 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
 }
 
 void Playback::sdspSeekToFrame(std::uint64_t frame) {
-  if (sdspEngine_ == nullptr || sdspScratchLeft_.empty()) return;
-  sdspEngine_->reset();
-  std::uint64_t remaining = frame;
-  while (remaining > 0) {
-    const std::size_t chunk =
-        static_cast<std::size_t>(std::min<std::uint64_t>(remaining, sdspScratchLeft_.size()));
-    std::fill(sdspScratchLeft_.begin(), sdspScratchLeft_.begin() + static_cast<std::ptrdiff_t>(chunk), 0.0f);
-    std::fill(sdspScratchRight_.begin(), sdspScratchRight_.begin() + static_cast<std::ptrdiff_t>(chunk), 0.0f);
-    sdspEngine_->render(sdspScratchLeft_.data(), sdspScratchRight_.data(), chunk);
-    remaining -= chunk;
-  }
+  if (sdspEngine_ == nullptr) return;
+  // THE ENGINE PRIMES ITSELF: it replays the plan's state at span granularity and renders only a short settle
+  // tail, instead of this caller rendering the whole pre-roll one chunk at a time.
+  sdspEngine_->seekToFrame(frame);
   sdspEngineFrames_ = frame;
   sdspFrames_.store(static_cast<std::int64_t>(frame), std::memory_order_relaxed);
 }

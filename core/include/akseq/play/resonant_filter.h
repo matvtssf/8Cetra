@@ -159,6 +159,19 @@ class ResonantFilter {
     setTrim(targetTrim);
   }
 
+  // A BULK SKIP LANDS ON THE TARGET. A seek advances whole spans instead of stepping `process` per sample, so a
+  // pending parameter ramp never gets its per-step updates. Snapping it here gives the next rendered frame the
+  // coefficients the source stated, which is the state a per-frame render would have settled to.
+  void snapSmoothing() noexcept {
+    if (!smoothing_) return;
+    cutoffHz_ = targetCutoff_;
+    q_ = targetQ_;
+    trim_ = targetTrim_;
+    smoothing_ = false;
+    smoothCounter_ = 0;
+    update();
+  }
+
   void setEnabled(bool on) noexcept {
     if (on == enabled_) return;
     enabled_ = on;

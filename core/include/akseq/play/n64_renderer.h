@@ -82,6 +82,11 @@ class N64Renderer final : public Renderer {
 
   bool configureFromPlan(const HubSchedule& schedule, std::string* error) override;
   void reset() noexcept override;
+  void seekToFrame(std::uint64_t frame) noexcept override {
+    reverb_.reset();
+    auxBus_.reset();
+    engine_.seekToFrame(frame);
+  }
   void releaseAll() noexcept override;
   void setMutedTracks(std::uint64_t mask) noexcept override { engine_.setMutedTracks(mask); }
   // THE TRANSPORT'S REVERB BYPASS/SOLO on the AL aux bus (the Player's law; see Renderer's comment).
