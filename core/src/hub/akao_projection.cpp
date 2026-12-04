@@ -350,6 +350,10 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     };
     bool reverbOn = false;
     double reverbDepth = 1.0;
+    // THE FILTER'S CHANNEL ENABLE (docs/220 §6d). Conker's CC33 is BOTH the enable and the resonance amount
+    // (`n_cspctrl.c`: a voice filters only while the amount is non-zero), so a key-tracked lane has to carry
+    // that state: without it a CC33=0 passage still filtered at the last corner.
+    bool filterOn = false;
     // A LANE POINT STATES THE WHOLE ENVELOPE (articulation_envelope.h). A stream writes ONE field at a time
     // (0xAD attack rate, 0xAE decay, 0xAF sustain level, 0xB2 release), so a point must start as the envelope
     // already in force - not as a default-constructed lane, whose `sustainLevel = 0` made every one of those
@@ -677,9 +681,16 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               point.tick = event.tick;
               const double value = std::clamp(static_cast<double>(event.raw[0]), 0.0, 127.0);
               const bool isIt = sourceDriver == "it";
-              point.cutoffHz = isIt
-                                   ? play::ResonantFilter::itCutoffHzForValue(value)
-                                   : 100.0 * std::pow(2.0, value / 127.0 * 7.6438561897747247);  // log2(20000/100)
+              // A KEY-TRACKED SOURCE STATES NO FREQUENCY (docs/220 §6d). Conker's CC34 is an offset in
+              // semitones from 64 at the sounding sample's base key: `440 * 2^((key - keyBase + CC34 - 64)/12)`
+              // Hz. The hub's key-tracked form is exactly that - `cutoffHz` zero, `cutoffSemitones` the offset -
+              // so the engine resolves it per voice, the same way the N64 renderer does. The old 100 Hz..20 kHz
+              // curve here invented a frequency the source never stated and could not follow the note.
+              const bool keyTracked = sourceDriver == "n64";
+              point.cutoffHz = isIt ? play::ResonantFilter::itCutoffHzForValue(value)
+                                    : (keyTracked ? 0.0
+                                                  : 100.0 * std::pow(2.0, value / 127.0 * 7.6438561897747247));
+              if (keyTracked) point.cutoffSemitones = value - 64.0;
               // A RESONANCE MOVE AT THE SAME TICK has already pushed its point: carry the value over.
               if (!track.filters.empty() && track.filters.back().tick == point.tick) {
                 point.resonance = track.filters.back().resonance;
@@ -693,7 +704,9 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                 point.resonance = track.filters.back().resonance;
               }
               // In IT (WAV.MIX), cutoff=127 with resonance=0 is bypassed; any cutoff<127 or resonance>0 filters.
-              point.enabled = isIt ? !(value >= 127.0 && point.resonance <= 0.0) : true;
+              // A key-tracked source's enable is its own channel state (CC33), not a property of the cutoff.
+              point.enabled =
+                  isIt ? !(value >= 127.0 && point.resonance <= 0.0) : (keyTracked ? filterOn : true);
               if (!track.filters.empty() && track.filters.back().tick == point.tick) {
                 track.filters.back() = point;
               } else {
@@ -705,13 +718,17 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
             }
             case akseq::codec::akao::kFilterResonanceOpcode: {
               const bool isIt = sourceDriver == "it";
+              const bool keyTracked = sourceDriver == "n64";
+              const int rawAmount = static_cast<int>(event.raw[0]);
+              if (keyTracked) filterOn = rawAmount > 0;  // CC33: the enable AND the amount
               const double itMaxCutoff = play::ResonantFilter::itCutoffHzForValue(127.0);
               const double resonance =
-                  std::clamp(static_cast<double>(event.raw[0]) / 127.0, 0.0, 1.0);
+                  std::clamp(static_cast<double>(rawAmount) / 127.0, 0.0, 1.0);
               if (!track.filters.empty() && track.filters.back().tick == event.tick) {
                 track.filters.back().resonance = resonance;
                 track.filters.back().enabled =
-                    isIt ? !(resonance <= 0.0 && track.filters.back().cutoffHz >= itMaxCutoff - 0.5) : true;
+                    isIt ? !(resonance <= 0.0 && track.filters.back().cutoffHz >= itMaxCutoff - 0.5)
+                         : (keyTracked ? filterOn : true);
               } else {
                 HubFilterPoint point;
                 point.tick = event.tick;
@@ -727,13 +744,15 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                   point.cutoffSemitones = track.filters.back().cutoffSemitones;
                   point.enabled =
                       isIt ? !(resonance <= 0.0 && point.cutoffHz >= itMaxCutoff - 0.5)
-                           : (track.filters.back().enabled || resonance > 0.0);
+                           : (keyTracked ? filterOn : (track.filters.back().enabled || resonance > 0.0));
                 } else {
                   // IT's filter starts fully open (cutoff 127, the bypass value when resonance == 0); a
                   // resonance command with no cutoff yet states the open corner, and only non-zero resonance
-                  // switches it on.
-                  point.cutoffHz = isIt ? itMaxCutoff : 20000.0;
-                  point.enabled = resonance > 0.0;
+                  // switches it on. A key-tracked source starts at its own channel default instead: CC34 0,
+                  // i.e. 64 semitones below the sample's base key.
+                  point.cutoffHz = isIt ? itMaxCutoff : (keyTracked ? 0.0 : 20000.0);
+                  point.cutoffSemitones = keyTracked ? -64.0 : 0.0;
+                  point.enabled = keyTracked ? filterOn : (resonance > 0.0);
                 }
                 track.filters.push_back(point);
                 ++projectedTypedPoints;

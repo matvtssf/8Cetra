@@ -49,6 +49,9 @@
 #include "akseq/codec/n64/conker.h"
 #include "akseq/codec/n64/conker_import.h"
 #include "akseq/codec/n64/n64_sfx.h"
+#include "akseq/codec/it/it_module.h"  // the written module's cells: the cutoff calibration reads them back
+#include "akseq/codec/it/it_write.h"   // the shipping writer the .it export uses
+#include "akseq/edit/loop_regions.h"   // the writer's own per-track one-pass loop bound
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/n64_renderer.h"
 #include "akseq/play/player.h"
@@ -1716,6 +1719,307 @@ void runRealRomSection(const std::filesystem::path& romPath) {
             check(late.second < early.second * 2.5 + 50.0, "5i: the last ten seconds are not louder than the first");
           } else {
             check(false, "5i: the minute-long chain render succeeded");
+          }
+        }
+      }
+    }
+  }
+
+  // ---- [5j] THE .IT EXPORT'S CUTOFF IS CALIBRATED TO THE DRIVER'S OWN LAW ------------------------------
+  //
+  // The user, 2026-12-03: "look at Conker's bad fur day seq58 (rock solid) conversion to .IT fixing the
+  // calibration of the cutoff to IT? the calibration is off". The writer copied the model's `0xE1` operand
+  // straight into `Zxx`, but the two are different units: `n_cspctrl.c` states CC34 on a KEY-TRACKED curve,
+  // `fc = 440 * 2^((key - keyBase + CC34 - 64)/12)` Hz, while IT's `Zxx` is absolute on its own
+  // `fc = 130.813 * 2^(x/24)` curve. This runs the real song through the shipping writer with the flag the
+  // IT driver sets, then resolves EVERY cutoff command the module carries back through IT's curve and
+  // compares it with the driver's law, per track and in order. It also prints what the old copy-the-byte
+  // mapping produced, so the size of the defect is measured rather than asserted.
+  {
+    const n64::ConkerSequenceEntry& entry = (*sequences)[61];
+    auto sequence = n64::decodeConkerSequence(s1.subspan(entry.offset, entry.size));
+    check(sequence.ok(), "5j: Rock Solid decodes");
+    if (sequence.ok()) {
+      n64::ConkerImportOptions options;
+      options.buildBank = true;
+      auto model = n64::importConkerSequence(*sequence, *bank, samplesBlob, options);
+      check(model.ok() && model->hasBank, "5j: Rock Solid imports with its bank");
+      if (model.ok() && model->hasBank) {
+        akseq::codec::it::WriteOptions writeOptions;
+        writeOptions.songName = "Rock Solid";
+        writeOptions.filterCutoffKeyTracked = true;
+        akseq::codec::it::ExportReport report;
+        auto bytes = akseq::codec::it::exportItFile(model->sequence, model->bank, nullptr, nullptr,
+                                                    writeOptions, &report, nullptr);
+        check(bytes.ok(), "5j: the module is written");
+        if (bytes.ok()) {
+          auto parsed = akseq::codec::it::readItFile(bytes.value);
+          check(parsed.ok(), "5j: the written module re-parses");
+          if (parsed.ok()) {
+            const akseq::codec::it::Module& module = parsed.value;
+            // THE DRIVER'S LAW, WRITTEN FROM THE DECOMP, NOT FROM THE WRITER: the key is the sounding note,
+            // the base key is the sample's own (the storage fold the N64 bank applies is undone exactly the
+            // way `N64NativeSample::rootKeyFull` does it), and CC34 is a semitone offset from 64 on top.
+            const auto baseKeyOf = [](const akseq::play::AkaoArticulation& articulation) {
+              const double rate = articulation.storedRateHz > 0
+                                      ? static_cast<double>(articulation.storedRateHz)
+                                      : 44100.0;
+              return static_cast<double>(articulation.unityKey) -
+                     static_cast<double>(articulation.fineTuneCents) / 100.0 +
+                     12.0 * std::log2(rate / 44100.0);
+            };
+            const double itReference = akseq::play::ResonantFilter::itCutoffHzForValue(0.0);
+            const auto itValueForHz = [itReference](double hz) {
+              return std::clamp(
+                  static_cast<int>(std::lround(24.0 * std::log2(std::max(hz, 1.0) / itReference))), 0, 127);
+            };
+            std::size_t comparedTracks = 0;
+            std::size_t exactTracks = 0;
+            std::size_t expectedCells = 0;
+            std::size_t matchedCells = 0;
+            std::size_t actualCells = 0;
+            std::size_t unplacedCells = 0;  // law entries the module never states (should be the conflicts)
+            std::size_t noOpCells = 0;      // law entries already in force at that point (no cell needed)
+            std::size_t loopTailCells = 0;  // law entries on the one-pass loop end (the repeat re-applies)
+            double legacyOctaveSum = 0.0;
+            std::size_t legacySamples = 0;
+            double legacyWorstOctaves = 0.0;
+            // A WRITTEN MODULE CARRIES ONE PASS OF A LOOPING TRACK. The writer stops a track at its LoopAgain
+            // tick (`edit::loopRegions`, the same call `buildTiming` makes) and the module's `Bxx` performs the
+            // repeat, so the law walk has to stop there too or it counts corners the file cannot state.
+            std::vector<std::int32_t> lawLoopEnds(model->sequence.tracks.size(), -1);
+            std::vector<int> countedLoops(model->sequence.tracks.size(), 0);
+            for (const akseq::edit::LoopRegion& region : akseq::edit::loopRegions(model->sequence)) {
+              if (region.track >= lawLoopEnds.size()) continue;
+              if (!region.uncounted) {
+                ++countedLoops[region.track];
+                continue;
+              }
+              lawLoopEnds[region.track] = std::max(lawLoopEnds[region.track], region.endTick);
+            }
+            for (std::size_t t = 0; t < model->sequence.tracks.size() && t < 64; ++t) {
+              const akseq::codec::akao::Track& source = model->sequence.tracks[t];
+              int program = 0;
+              int cc34 = 64;
+              int resonance = 0;
+              int lastKey = -1;
+              std::int32_t lastEnd = -1;
+              double transpose = 0.0;
+              double tuning = 0.0;
+              std::vector<int> expected;
+              std::vector<std::int32_t> expectedTicks;  // the tick each law corner belongs to
+              std::vector<std::pair<int, int>> legacyPairs;  // {expected value, the byte the old writer used}
+              const auto corner = [&]() {
+                const std::size_t articulation =
+                    model->bank.articulationForProgram(program, model->sequence.id);
+                const double base = articulation < model->bank.articulations.size()
+                                        ? baseKeyOf(model->bank.articulations[articulation])
+                                        : 72.0;
+                const double hz = 440.0 * std::pow(2.0, (lastKey - base + cc34 - 64) / 12.0);
+                return itValueForHz(hz);
+              };
+              const auto push = [&](int value, int legacyByte, std::int32_t tick) {
+                if (!expected.empty() && expected.back() == value) return;
+                expected.push_back(value);
+                expectedTicks.push_back(tick);
+                legacyPairs.emplace_back(value, legacyByte);
+              };
+              for (std::size_t eventIndex = 0; eventIndex < source.events.size(); ++eventIndex) {
+                const akseq::codec::akao::Event& event = source.events[eventIndex];
+                if (lawLoopEnds[t] >= 0 && countedLoops[t] == 0 && event.tick > lawLoopEnds[t]) break;
+                switch (event.opcode) {
+                  case akseq::codec::akao::kFilterCutoffOpcode:
+                    cc34 = std::clamp(static_cast<int>(event.raw[0]), 0, 127);
+                    if (resonance > 0 && lastKey >= 0 && event.tick < lastEnd) push(corner(), cc34, event.tick);
+                    continue;
+                  case akseq::codec::akao::kFilterResonanceOpcode:
+                    resonance = std::clamp(static_cast<int>(event.raw[0]), 0, 127);
+                    if (resonance == 0) {
+                      push(127, -1, event.tick);  // IT bypasses only at cutoff 127 with resonance 0
+                    } else if (lastKey >= 0 && event.tick < lastEnd) {
+                      push(corner(), cc34, event.tick);
+                    }
+                    continue;
+                  case 0xC0:  // Transpose: the writer shifts the note key, so the corner follows the written note
+                    if (model->sequence.itNoteCutMarkers) continue;
+                    transpose = static_cast<double>(static_cast<std::int8_t>(event.raw[0])) +
+                                (event.operandBytes >= 2 ? static_cast<double>(event.raw[1] & 0x0F) / 16.0
+                                                         : 0.0);
+                    continue;
+                  case 0xD8:  // Tuning: signed 1/128 octave
+                    if (model->sequence.itNoteCutMarkers) continue;
+                    tuning = static_cast<double>(static_cast<std::int8_t>(event.raw[0])) * (12.0 / 128.0);
+                    continue;
+                  case 0xA1:
+                    program = static_cast<int>(event.raw[0]);
+                    continue;
+                  default:
+                    break;
+                }
+                if (event.category == akseq::codec::akao::Category::Note) {
+                  if (event.key < 0) continue;
+                  lastKey = event.key + static_cast<int>(std::lround(transpose + tuning));
+                  // THE SAME SOUNDING LENGTH THE WRITER USES (`audibleTicksOfNote` folds the ties and the
+                  // note's audible end), so a CC34 change after a note is counted on the same side.
+                  lastEnd = event.tick + std::max(
+                                               akseq::codec::akao::audibleTicksOfNote(source, eventIndex),
+                                               std::int32_t{1});
+                  if (resonance > 0) push(corner(), cc34, event.tick);
+                }
+              }
+              std::vector<int> actual;
+              for (const akseq::codec::it::Pattern& pattern : module.patterns) {
+                for (const akseq::codec::it::Row& row : pattern.rowsData) {
+                  if (t >= row.cells.size()) continue;
+                  const akseq::codec::it::Cell& cell = row.cells[t];
+                  if (cell.effect == 26 && cell.param < 0x80) actual.push_back(cell.param);
+                }
+              }
+              if (expected.empty() && actual.empty()) continue;
+              ++comparedTracks;
+              expectedCells += expected.size();
+              actualCells += actual.size();
+              std::multiset<int> law(expected.begin(), expected.end());
+              for (const int value : actual) {
+                const auto found = law.find(value);
+                if (found != law.end()) {
+                  law.erase(found);
+                  ++matchedCells;
+                }
+              }
+              if (actual == expected) {
+                ++exactTracks;
+              } else {
+                std::size_t firstDifference = 0;
+                while (firstDifference < actual.size() && firstDifference < expected.size() &&
+                       actual[firstDifference] == expected[firstDifference]) {
+                  ++firstDifference;
+                }
+                // A DROP IS NOT A WRONG VALUE: the effect column is one byte per row, so a dense track can
+                // have no room within four rows. The law's list must still CONTAIN the module's in order -
+                // that is the claim the calibration makes, and the writer names each drop. A skipped law
+                // entry that repeats the corner already in force needed no cell at all (the writer skips it
+                // for the same reason), so it is counted apart from a real drop. A skipped entry sitting ON
+                // the one-pass loop end belongs to the jump row, which the repeat re-applies.
+                std::size_t cursor = 0;
+                std::size_t localUnplaced = 0;
+                std::size_t localNoOp = 0;
+                std::size_t localTail = 0;
+                int lastMatched = -1;
+                bool subsequence = true;
+                const auto skip = [&](std::size_t at) {
+                  if (expected[at] == lastMatched) {
+                    ++localNoOp;
+                  } else if (lawLoopEnds[t] >= 0 && expectedTicks[at] >= lawLoopEnds[t]) {
+                    ++localTail;
+                  } else {
+                    ++localUnplaced;
+                  }
+                };
+                for (const int value : actual) {
+                  while (cursor < expected.size() && expected[cursor] != value) {
+                    skip(cursor);
+                    ++cursor;
+                  }
+                  if (cursor >= expected.size()) {
+                    subsequence = false;
+                    break;
+                  }
+                  lastMatched = value;
+                  ++cursor;
+                }
+                for (; subsequence && cursor < expected.size(); ++cursor) skip(cursor);
+                unplacedCells += localUnplaced;
+                noOpCells += localNoOp;
+                loopTailCells += localTail;
+                if (actual.size() != expected.size()) {
+                  std::printf("    5j track %zu: law %zu, module %zu, unplaced %zu, no-op %zu, tail %zu\n",
+                              t, expected.size(), actual.size(), localUnplaced, localNoOp, localTail);
+                }
+                if (!subsequence) {
+                  const int moduleValue =
+                      firstDifference < actual.size() ? actual[firstDifference] : -1;
+                  const int lawValue =
+                      firstDifference < expected.size() ? expected[firstDifference] : -1;
+                  std::printf(
+                      "    5j track %zu: the module is NOT the law in order (%zu vs %zu command(s)); first "
+                      "difference at %zu (module %d, law %d)\n",
+                      t, actual.size(), expected.size(), firstDifference, moduleValue, lawValue);
+                  check(false, "5j: every written cutoff is a driver corner, in order (track " +
+                                   std::to_string(t) + ")");
+                }
+              }
+              for (const auto& [value, legacyByte] : legacyPairs) {
+                if (legacyByte < 0) continue;
+                const double octaves = std::fabs(static_cast<double>(legacyByte - value)) / 24.0;
+                legacyOctaveSum += octaves;
+                legacyWorstOctaves = std::max(legacyWorstOctaves, octaves);
+                ++legacySamples;
+              }
+            }
+            const double legacyMeanOctaves =
+                legacySamples > 0 ? legacyOctaveSum / static_cast<double>(legacySamples) : 0.0;
+            // WHAT THE WRITER SAYS IT COULD NOT PLACE. A filter command is one effect-column byte and the
+            // column is shared with every other command, so a dense track can have no free row within four;
+            // the writer counts each one and the calibration gate must reconcile the count rather than
+            // pretend nothing was lost.
+            int reportedConflicts = 0;
+            int reportedPastEnd = 0;
+            for (const std::string& line : report.diagnostics) {
+              if (line.find("found no free effect column") != std::string::npos) {
+                reportedConflicts = std::atoi(line.c_str());
+              }
+              // The writer's other named drop: events past the song's music end on a track that does not
+              // itself carry the loop markers (an infinite loop's padding).
+              if (line.find("beyond the song's music end") != std::string::npos) {
+                reportedPastEnd = std::atoi(line.c_str());
+              }
+            }
+            for (const std::string& line : report.diagnostics) {
+              if (line.find("key-tracked cutoff command(s) resolved") != std::string::npos) {
+                std::printf("    [report] %s\n", line.c_str());
+              }
+            }
+            std::printf("  .it module song 61: %zu pattern(s), truncated=%d, speed %d\n",
+                        module.patterns.size(), report.truncated ? 1 : 0, report.speed);
+            std::printf(
+                "  .it cutoff song 61: %zu command(s) in the module, %zu stated by the driver's law on %zu "
+                "track(s); %zu match (%zu exact track(s)); %zu unplaced vs %d named column conflict(s) + %d "
+                "past the music end (%zu repeat(s) already in force, %zu on the loop-end row); old "
+                "copy-the-byte mapping mean %.2f octave(s) off, worst %.2f\n",
+                actualCells, expectedCells, comparedTracks, matchedCells, exactTracks, unplacedCells,
+                reportedConflicts, reportedPastEnd, noOpCells, loopTailCells, legacyMeanOctaves,
+                legacyWorstOctaves);
+            bool reported = false;
+            for (const std::string& line : report.diagnostics) {
+              if (line.find("key-tracked cutoff command(s) resolved") != std::string::npos) reported = true;
+            }
+            check(reported, "5j: the export report names the key-tracked conversion");
+            check(expectedCells > 5000, "5j: the song's cutoff automation reached the writer (" +
+                                            std::to_string(expectedCells) + " command(s))");
+            check(matchedCells == actualCells,
+                  "5j: every cutoff command the module carries is a corner the driver states (" +
+                      std::to_string(matchedCells) + " of " + std::to_string(actualCells) + ")");
+            check(actualCells + unplacedCells + noOpCells + loopTailCells == expectedCells,
+                  "5j: every law corner is written, a repeat already in force, a loop-end entry, or a drop (" +
+                      std::to_string(actualCells) + " + " + std::to_string(unplacedCells) + " + " +
+                      std::to_string(noOpCells) + " + " + std::to_string(loopTailCells) + " vs " +
+                      std::to_string(expectedCells) + ")");
+            // THE RESIDUAL. The writer's own 4-row placement window absorbs a few commands (it reports its
+            // moved cells), and those cannot all be attributed to the two counts it names; the gate bounds
+            // the remainder instead of inventing an explanation for it.
+            const std::size_t namedDrops = static_cast<std::size_t>(reportedConflicts) +
+                                           static_cast<std::size_t>(reportedPastEnd);
+            const std::size_t unexplained = unplacedCells > namedDrops ? unplacedCells - namedDrops : 0;
+            std::printf("  .it cutoff residual: %zu of %zu law corner(s) beyond the writer's named drops\n",
+                        unexplained, expectedCells);
+            check(unexplained * 100 <= expectedCells,
+                  "5j: under 1% of the law's corners are unaccounted for by the writer's named drops (" +
+                      std::to_string(unexplained) + " of " + std::to_string(expectedCells) + ")");
+            // THE DEFECT ITSELF, MEASURED: copying the byte put the corner a long way from the driver's.
+            check(legacyMeanOctaves > 0.25,
+                  "5j: the old copy-the-byte mapping is measurably wrong (" +
+                      std::to_string(legacyMeanOctaves) + " octave(s) mean)");
           }
         }
       }

@@ -1372,6 +1372,11 @@ class MainWindow : public QMainWindow {
   bool exportPsfInteractive(QString* error);
   // Export headlessly and return printable lines. A line containing "FAIL" means no file was written.
   [[nodiscard]] std::vector<std::string> psfExportForCheck(const QString& outPath);
+  // THE .it EXPORT, THROUGH THE BUTTON'S OWN FUNCTION (`--export-it`, command_line.h). It runs
+  // `exportItModule`, the same body the Export dialog's module target calls, so a headless check covers the
+  // route the shipped app uses - including the source driver the writer needs to calibrate a key-tracked
+  // cutoff (docs/220 §6d). A line containing "FAIL" means no file was written.
+  [[nodiscard]] std::vector<std::string> itExportForCheck(const QString& outPath);
   // THE SAME, THROUGH THE BUTTON'S PATH. `--export-psf` exercises the headless entry point, and that is
   // exactly how the dialog path kept a defect the headless path did not have ("the sequence at 0x0 is not
   // inside the song's own overlay"): the two used to be different bodies. This one answers the save

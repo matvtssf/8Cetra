@@ -117,6 +117,16 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("path"));
   parser.addOption(opts.exportHubOption);
 
+  // THE .it EXPORT WITHOUT A DIALOG (2026-12-03). The user's report was about the Impulse Tracker CONVERSION
+  // ("rock solid ... fixing the calibration of the cutoff to IT"), so the check has to drive the same
+  // `exportItModule` the Export dialog calls, with the module target the user actually writes.
+  opts.exportItOption = QCommandLineOption(
+      QStringLiteral("export-it"),
+      QStringLiteral("With a loaded song, export it as an Impulse Tracker module to this path, print what "
+                     "went into it, then exit."),
+      QStringLiteral("path"));
+  parser.addOption(opts.exportItOption);
+
   // THE GC DSP ENGINE REPORT (2026-11-14): the same declared-vs-running facts the other engine seams print, so a
   // headless check can read which engine actually runs a `--gc-set` session.
   opts.gcEngineReportOption = QCommandLineOption(

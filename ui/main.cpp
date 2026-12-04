@@ -327,6 +327,7 @@ int main(int argc, char** argv) {
                         parser.isSet(QStringLiteral("export-psf-dialog")) ||
                         parser.isSet(opts.exportMidSf2Option) ||
                         parser.isSet(opts.exportHubOption) ||
+                        parser.isSet(opts.exportItOption) ||
                         parser.isSet(QStringLiteral("ui-strings")) ||
                         parser.isSet(opts.mcpPortOption) ||
                         parser.isSet(opts.nesRomOption) ||
@@ -1485,6 +1486,27 @@ int main(int argc, char** argv) {
                   error.empty() ? "" : (" - " + error).c_str());
       std::fflush(stdout);
       if (!wrote) *anyExportFailed = true;
+      if (--*pendingExports == 0) quitCleanly(*anyExportFailed ? 1 : 0);
+    });
+  }
+
+  // THE IMPULSE TRACKER EXPORT WITHOUT A DIALOG (2026-12-03). The report behind this seam was the Conker
+  // "Rock Solid" -> `.it` conversion's cutoff calibration, so the check drives the Export dialog's own
+  // `exportItModule` - the body that hands the writer the source driver, which is what makes a Conker
+  // key-tracked CC34 become an absolute Zxx - and prints the module's own report.
+  if (parser.isSet(opts.exportItOption)) {
+    ++*pendingExports;
+    const QString path = parser.value(opts.exportItOption);
+    QTimer::singleShot(900, &window,
+                       [&window, &app, path, &quitCleanly, pendingExports, anyExportFailed]() {
+      const std::vector<std::string> lines = window.itExportForCheck(path);
+      bool failed = false;
+      for (const std::string& line : lines) {
+        std::printf("%s\n", line.c_str());
+        if (line.find("FAIL") != std::string::npos) failed = true;
+      }
+      std::fflush(stdout);
+      if (failed) *anyExportFailed = true;
       if (--*pendingExports == 0) quitCleanly(*anyExportFailed ? 1 : 0);
     });
   }

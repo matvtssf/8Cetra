@@ -2679,6 +2679,157 @@ void testFilterCommandsAndTrackerEnvelopes() {
   }
 }
 
+// THE SOURCE'S CUTOFF IS A KEY-TRACKED SEMITONE OFFSET, NOT A TRACKER VALUE (docs/220 §6d).
+//
+// Conker BFD's compact-sequence driver states `CC34` as an offset in semitones from 64 at the sounding
+// sample's base key (`n_cspctrl.c`: `fc = 440 * 2^((key - keyBase + CC34 - 64)/12)`), while Impulse
+// Tracker's `Zxx` is absolute on its own curve (`fc = 130.813 * 2^(x/24)`). Before this the writer copied
+// the byte, so `CC34 64` at a base-key note became Z64 = 831 Hz instead of Z42 = 440 Hz, and a bass note
+// three octaves below its base key came out two octaves bright. This pins the exact values, the note-to-note
+// key tracking, and the disable (CC33 = 0 must OPEN the filter, because IT only bypasses at 127 with
+// resonance 0).
+void testKeyTrackedFilterCalibration() {
+  using akseq::codec::it::Cell;
+  using akseq::codec::it::Module;
+  using akseq::codec::it::Pattern;
+  using akseq::codec::it::Row;
+
+  const auto cutoffValues = [](const Module& module) {
+    std::vector<int> values;
+    for (const Pattern& pattern : module.patterns) {
+      for (const Row& row : pattern.rowsData) {
+        for (const Cell& cell : row.cells) {
+          if (cell.effect == 26 && cell.param < 0x80) values.push_back(cell.param);
+        }
+      }
+    }
+    return values;
+  };
+
+  Sequence sequence;
+  sequence.ppqn = 48;
+  sequence.trackBits = 0x1;
+  sequence.id = 1;
+  sequence.noteCount = 3;
+  Track track;
+  track.offset = 0;
+  track.endTick = 96;
+  track.reachedEnd = true;
+  {
+    Event tempo = makeEvent(0, 0xE8, Category::Tempo, "Tempo", 0);
+    const std::uint16_t period = akseq::edit::periodForBpm(120.0, 48);
+    tempo.raw[0] = static_cast<std::uint8_t>(period & 0xFF);
+    tempo.raw[1] = static_cast<std::uint8_t>((period >> 8) & 0xFF);
+    tempo.operand = period;
+    tempo.operandBytes = 2;
+    track.events.push_back(tempo);
+  }
+  // A note AT the fixture bank's base key (unityKey 72, storedRateHz 44100), CC34 at its centre: the
+  // driver's corner is 440 Hz = Z42 exactly.
+  track.events.push_back(makeNote(0, 72, 24, 1));
+  track.events.push_back(makeControl(0, akseq::codec::akao::kFilterCutoffOpcode, Category::Control,
+                                     "FilterCutoff", 64, 2));
+  track.events.push_back(makeControl(0, akseq::codec::akao::kFilterResonanceOpcode, Category::Control,
+                                     "FilterResonance", 90, 3));
+  // A note twelve semitones up, with CC34 twelve steps up too: +24 semitones = +48 Z units.
+  track.events.push_back(makeControl(24, akseq::codec::akao::kFilterCutoffOpcode, Category::Control,
+                                     "FilterCutoff", 76, 4));
+  track.events.push_back(makeNote(24, 84, 24, 5));
+  // CC33 0 is the source switching its filter OFF. IT must be opened or it keeps filtering at the last
+  // corner, so the writer states cutoff 127. Enabling it again while nothing sounds states no corner: the
+  // next note's own onset does.
+  track.events.push_back(makeControl(48, akseq::codec::akao::kFilterResonanceOpcode, Category::Control,
+                                     "FilterResonance", 0, 6));
+  track.events.push_back(makeControl(60, akseq::codec::akao::kFilterResonanceOpcode, Category::Control,
+                                     "FilterResonance", 90, 7));
+  track.events.push_back(makeControl(64, akseq::codec::akao::kFilterCutoffOpcode, Category::Control,
+                                     "FilterCutoff", 64, 8));
+  track.events.push_back(makeNote(64, 72, 24, 9));
+  track.events.push_back(makeEnd(96, 10));
+  sequence.tracks.push_back(std::move(track));
+
+  akseq::codec::it::WriteOptions options;
+  options.filterCutoffKeyTracked = true;
+  const ExportResult out = runExport(sequence, makeFixtureBank(), nullptr, nullptr, options);
+  const std::vector<int> values = cutoffValues(out.module);
+  // 42 = 440 Hz at the base key, 90 = 1760 Hz two octaves up (+12 of key and +12 of CC34), 127 = open,
+  // then 42 again for the base-key note after the filter comes back.
+  check(values == std::vector<int>({42, 90, 127, 42}),
+        "key-tracked filter: the cutoff is resolved per note and per CC34, and a disable opens it (got " +
+            [](const std::vector<int>& v) {
+              std::string text;
+              for (const int value : v) text += (text.empty() ? "" : ",") + std::to_string(value);
+              return text;
+            }(values) +
+            ")");
+  // THE OLD BEHAVIOUR WOULD HAVE WRITTEN THE RAW BYTES. 64 is the byte the source states at the first
+  // note; if it is in the list the writer copied instead of converting, and this test is red.
+  bool copiedRawByte = false;
+  for (const int value : values) copiedRawByte = copiedRawByte || value == 64;
+  check(!copiedRawByte, "key-tracked filter: no command is copied as a raw CC34 byte");
+  // AND THE FLAG IS WHAT CHANGES IT. The same model written as tracker values keeps the raw byte - that is
+  // the `.it` -> `.it` round trip's behaviour, and it is why the conversion has to be stated rather than
+  // inferred from the presence of the command.
+  const ExportResult legacy = runExport(sequence, makeFixtureBank(), nullptr, nullptr, {});
+  bool legacyRaw = false;
+  for (const int value : cutoffValues(legacy.module)) legacyRaw = legacyRaw || value == 64;
+  check(legacyRaw, "key-tracked filter: without the flag the model is written as tracker values (Z64)");
+  // The resonance is 90, written as the fixed macro Z(0x80+90) = ZDA.
+  bool resonanceWritten = false;
+  for (const akseq::codec::it::Pattern& pattern : out.module.patterns) {
+    for (const akseq::codec::it::Row& row : pattern.rowsData) {
+      for (const akseq::codec::it::Cell& cell : row.cells) {
+        if (cell.effect == 26 && cell.param == 0xDA) resonanceWritten = true;
+      }
+    }
+  }
+  check(resonanceWritten, "key-tracked filter: CC33 90 is still written as the resonance command ZDA");
+
+  // THE FORMAT'S CEILING IS COUNTED, NOT HIDDEN. IT's cutoff band is 130.8 Hz..5.12 kHz (5.3 octaves) where
+  // the driver's is 10.7; a note far below its base key with CC34 at 0 lands below Z00.
+  Sequence clamps;
+  clamps.ppqn = 48;
+  clamps.trackBits = 0x1;
+  clamps.id = 1;
+  clamps.noteCount = 2;
+  Track clampTrack;
+  clampTrack.offset = 0;
+  clampTrack.endTick = 96;
+  clampTrack.reachedEnd = true;
+  {
+    Event tempo = makeEvent(0, 0xE8, Category::Tempo, "Tempo", 0);
+    const std::uint16_t period = akseq::edit::periodForBpm(120.0, 48);
+    tempo.raw[0] = static_cast<std::uint8_t>(period & 0xFF);
+    tempo.raw[1] = static_cast<std::uint8_t>((period >> 8) & 0xFF);
+    tempo.operand = period;
+    tempo.operandBytes = 2;
+    clampTrack.events.push_back(tempo);
+  }
+  // key 24 - 72 base = -48, CC34 0 - 64 = -64: -112 semitones below 440 Hz, far under IT's floor.
+  clampTrack.events.push_back(makeNote(0, 24, 24, 1));
+  clampTrack.events.push_back(makeControl(0, akseq::codec::akao::kFilterCutoffOpcode, Category::Control,
+                                          "FilterCutoff", 0, 2));
+  clampTrack.events.push_back(makeControl(0, akseq::codec::akao::kFilterResonanceOpcode, Category::Control,
+                                          "FilterResonance", 90, 3));
+  // key 127 - 72 = +55, CC34 127 - 64 = +63: 118 semitones above 440 Hz, far over IT's ceiling.
+  clampTrack.events.push_back(makeNote(48, 127, 24, 4));
+  clampTrack.events.push_back(makeControl(48, akseq::codec::akao::kFilterCutoffOpcode, Category::Control,
+                                          "FilterCutoff", 127, 5));
+  clampTrack.events.push_back(makeEnd(96, 6));
+  clamps.tracks.push_back(std::move(clampTrack));
+  const ExportResult clampOut = runExport(clamps, makeFixtureBank(), nullptr, nullptr, options);
+  const std::vector<int> clampValues = cutoffValues(clampOut.module);
+  check(!clampValues.empty() && clampValues.front() == 0 &&
+            clampValues.back() == 127,
+        "key-tracked filter: corners outside IT's band clamp to Z00 and Z7F");
+  bool clampReported = false;
+  for (const std::string& line : clampOut.report.diagnostics) {
+    if (line.find("clamped to IT's") != std::string::npos) clampReported = true;
+  }
+  check(clampReported, "key-tracked filter: the export report names the clamped commands");
+}
+
+
 // THE USER'S OWN TESTER (docs/221): `I:\music work\rocksolid.it` is the real module whose 15,977 Z cells
 // sweep the cutoff and whose instruments carry IFC/IFR and an 11-point filter envelope. The synthetic fixture
 // above pins the mechanics; this pins the actual file, including the envelope values the raw bytes store as
@@ -3564,6 +3715,7 @@ int main() {
   testSlurGlide();
   testFilterMacroEvaluator();
   testFilterCommandsAndTrackerEnvelopes();
+  testKeyTrackedFilterCalibration();
   testRockSolidFilterRoundTrip();
   testNoteOffNeverTruncatesDelayedNextNote();
   testAudibleReleaseKeepsNoteOffWhileFastReleaseCuts();

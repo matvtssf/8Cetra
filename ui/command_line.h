@@ -77,6 +77,10 @@ struct CommandLineOptions {
   // that says the files are right has to be able to read the same hub: this writes it as HUB0 JSON, the exact
   // payload a `.8ct` project stores. A file the export cannot be compared against is a file nobody verified.
   QCommandLineOption exportHubOption{QStringLiteral("uninitialised")};
+  // THE .it EXPORT WITHOUT A DIALOG (2026-12-03, the --export-psf seam's pattern): runs the same
+  // `exportItModule` the Export dialog's module target calls, so the shipped route - and the source driver it
+  // hands the writer - is checkable from a script (docs/220 §6d).
+  QCommandLineOption exportItOption{QStringLiteral("uninitialised")};
   QCommandLineOption gcEngineReportOption{QStringLiteral("uninitialised")};
   // THE SAMPLE-AUDITION CHECK (2026-11-14, docs/194 §194.11 item 5): with --gc-set, audition one row of the
   // Samples tab through the shipping audition path (the same one the keyboard strip triggers) and report

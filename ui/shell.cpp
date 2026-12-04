@@ -11576,6 +11576,10 @@ bool MainWindow::exportItModule(const QString& outPath, QString* error) {
     return false;
   }
   akseq::driver::OutputRequest request;
+  // WHICH DRIVER THE MODEL CAME FROM, so a writer that must reinterpret a source fact can (docs/220 §6d: the
+  // IT writer converts Conker's key-tracked CC34 cutoff into absolute Zxx values, and cannot tell that unit
+  // from an ordinary module's without this).
+  request.sourceDriverId = driverId_;
   // THE BRIDGED MODEL, NOT THE RAW LANDED ONE. This route passed `seq_` directly: a bridged
   // source (N-SPC/Suzuki) landed with its own bytes and no `0xA1` program events, so the
   // writer's used-articulation pre-pass resolved EVERY note to program 0 and the module baked
@@ -12833,6 +12837,24 @@ std::vector<std::string> MainWindow::psfExportForCheck(const QString& outPath) {
   }
   for (const std::string& line : psfExportDetail_) out.push_back(line);
   out.push_back("psf export: wrote " + outPath.toStdString());
+  return out;
+}
+
+std::vector<std::string> MainWindow::itExportForCheck(const QString& outPath) {
+  std::vector<std::string> out;
+  if (!hasSong()) {
+    out.push_back("it export: FAIL - no song is loaded");
+    return out;
+  }
+  // THE SAME BODY THE EXPORT DIALOG CALLS, so the check covers the shipped route rather than a parallel one:
+  // `exportItModule` resolves the export model, hands the writer the source driver (which is what makes a
+  // Conker cutoff key-tracked, docs/220 §6d) and reports through `psfExportDetail_`.
+  psfExportDetail_.clear();
+  QString error;
+  const bool ok = exportItModule(outPath, &error);
+  out.push_back(std::string("it export: ") + (ok ? "OK" : ("FAIL - " + error.toStdString())));
+  for (const std::string& line : psfExportDetail_) out.push_back(line);
+  if (ok) out.push_back("it export: wrote " + outPath.toStdString());
   return out;
 }
 

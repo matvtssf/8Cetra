@@ -214,6 +214,25 @@ struct WriteOptions {
   // field), which flattens staccato. An imported module's own `===` cells arrive as model events and
   // are written from those, not from this flag.
   bool writeNoteOffs = true;
+  // THE SOURCE'S FILTER COMMANDS ARE KEY-TRACKED, NOT TRACKER VALUES (docs/220 §6d, docs/221 §9).
+  //
+  // Both a module and Conker BFD's compact-sequence driver reach this writer through the model's `0xE1`
+  // command, and the two mean different things. Impulse Tracker's `Zxx` is an ABSOLUTE value on its own
+  // curve, `fc = 130.813 * 2^(x/24)` Hz (calibrated against IT 2.14's FLTRCAL.WAV). Conker's `n_cspctrl.c`
+  // states `CC34` as an offset in semitones from 64 at the sounding sample's base key:
+  //
+  //     fc = 440 * 2^((key - keyBase + CC34 - 64) / 12) Hz
+  //
+  // so the same byte `64` means 130.8 Hz as a `Zxx` and 440 Hz on a note at its base key, and the note's own
+  // key moves the corner by two Z units per semitone. Copying the byte is therefore a miscalibration that
+  // grows with the distance from the base key (measured on `Rock Solid`: a bass note three octaves down came
+  // out two octaves bright). When this flag is set the writer resolves each command against the note it
+  // applies to and writes the equivalent `Zxx`; the conversion is per note because `Zxx` cannot key-track.
+  //
+  // The N64 family's only filter source is Conker's naudio driver, so the IT driver sets this from
+  // `OutputRequest::sourceDriverId == "n64"`. A future N64 source with a different filter unit must state it
+  // here rather than inherit this one.
+  bool filterCutoffKeyTracked = false;
 };
 
 // =============================================================================

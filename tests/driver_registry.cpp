@@ -450,8 +450,8 @@ int main() {
   // asked to fix.
   constexpr const char* kExpectedOrder[] = {
       "ff1",   "ff2",  "ff3",  "smw",  "actraiser", "ff4",   "ff5",  "lufia1", "smas",  "sd2",
-      "actraiser2", "ff6", "lufia2", "ct", "sd3",  "rd",   "smrpg",     "ff7",   "xgpsx", "ff5psx",
-      "ff8", "ff6psx",
+      "actraiser2", "ff6", "lufia2", "ct", "sd3",  "rd",   "smrpg",     "ff7",   "xgpsx", "fftpsx",
+      "ff5psx", "ff8", "ff6psx",
       "ctpsx", "ff9",  "ff1psx", "n64", "ffx", "gc", "ff3ds",  "ff4ds", "ctds", "nds",   "it",
   };
   constexpr int kExpectedCount = static_cast<int>(sizeof(kExpectedOrder) / sizeof(kExpectedOrder[0]));
@@ -479,7 +479,7 @@ int main() {
       {"smw", "SFC/SNES"},  {"actraiser", "SFC/SNES"}, {"ff4", "SFC/SNES"},  {"ff5", "SFC/SNES"},
       {"lufia1", "SFC/SNES"}, {"smas", "SFC/SNES"}, {"sd2", "SFC/SNES"},    {"actraiser2", "SFC/SNES"}, {"ff6", "SFC/SNES"},
       {"lufia2", "SFC/SNES"}, {"ct", "SFC/SNES"},   {"sd3", "SFC/SNES"},    {"rd", "SFC/SNES"},   {"smrpg", "SFC/SNES"},
-      {"ff7", "PSX"},       {"xgpsx", "PSX"},       {"ff5psx", "PSX"},    {"ff8", "PSX"},
+      {"ff7", "PSX"},       {"xgpsx", "PSX"},       {"fftpsx", "PSX"},    {"ff5psx", "PSX"},    {"ff8", "PSX"},
       {"ff6psx", "PSX"},    {"ctpsx", "PSX"},       {"ff9", "PSX"},       {"ff1psx", "PSX"},
       {"n64", "N64"},
       {"ffx", "PS2"},

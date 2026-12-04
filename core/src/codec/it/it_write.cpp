@@ -39,6 +39,7 @@
 #include "akseq/hub/envelope_matrix.h"        // psxAdsrFromHubEnvelope: a lane -> the eight ADSR fields
 #include "akseq/play/lfo_forms.h"
 #include "akseq/play/player.h"
+#include "akseq/play/resonant_filter.h"  // itCutoffHzForValue: the ONE IT cutoff curve (the writer's inverse)
 #include "akseq/play/timeline_expand.h"
 
 #include <algorithm>
@@ -552,6 +553,11 @@ struct BuildTally {
   int filterCells = 0;
   int filterCellsMoved = 0;
   int filterColumnConflicts = 0;
+  // The key-tracked conversion (Conker): how many corners were RESOLVED from the source's semitone offset
+  // (rather than copied as a byte), how many of those fell outside IT's 130.8 Hz..5.12 kHz band, and how
+  // many residuals the layer dropped because the effect column was taken.
+  int filterKeyTrackedCells = 0;
+  int filterKeyTrackedClamped = 0;
   std::map<std::string, int> droppedControl;
 };
 
@@ -632,6 +638,15 @@ struct TrackState {
   int lastNoteProgram = -1;
   int drumKit = -1;  // the Sequence::drumKits index this track is on (0xEC/0xED); -1 = melodic
   std::vector<std::int32_t> instantReleaseTicks;  // the it-import 254 class lives here
+  // THE SOURCE'S KEY-TRACKED FILTER STATE, when `WriteOptions::filterCutoffKeyTracked` is set (Conker BFD).
+  // `filterCc34` is the driver's channel field (CC34, 64 = the sample's base key) and `filterResonance` is
+  // CC33, which is BOTH the enable and the amount: 0 means the source has no filter at all, and IT only
+  // bypasses at cutoff 127 with resonance 0, so a disable has to write that open corner.
+  // `writtenFilterValue` is the last cutoff byte this track actually has in force in the module, so a note
+  // that lands on the same corner as the previous one costs no cell.
+  int filterCc34 = 64;
+  int filterResonance = 0;
+  int writtenFilterValue = -1;
 };
 
 // A note on one track of the expanded timeline, kept until the note-off pass (which needs to know what the
@@ -2739,10 +2754,35 @@ class SongBuilder {
           // round-trip without a unit conversion. The effect column is shared with every other command, so
           // a taken row moves the filter cell forward and says so in the tally.
           case akseq::codec::akao::kFilterCutoffOpcode:
-            placeFilterCell(t, /*cutoff=*/true, clampInt(event.operand, 0, 127), event.tick);
+            if (options_.filterCutoffKeyTracked) {
+              // THE SOURCE'S CHANNEL VALUE, NOT A TRACKER VALUE (docs/220 §6d). Record it, then state the corner
+              // for the note it applies to: a sweep while a note sounds belongs to that note; a value that
+              // arrives between notes is written by the next note's own onset (`placeNote`), because a Zxx
+              // written now would be resolved against the wrong key.
+              track.filterCc34 = clampInt(event.operand, 0, 127);
+              if (track.filterResonance > 0 && track.activeNoteKey >= 0 &&
+                  event.tick < track.activeNoteEndTick) {
+                placeKeyTrackedFilter(t, track, track.activeNoteKey, event.tick);
+              }
+            } else {
+              placeFilterCell(t, /*cutoff=*/true, clampInt(event.operand, 0, 127), event.tick);
+            }
             break;
           case akseq::codec::akao::kFilterResonanceOpcode:
-            placeFilterCell(t, /*cutoff=*/false, clampInt(event.operand, 0, 127), event.tick);
+            if (options_.filterCutoffKeyTracked) {
+              // CC33 IS THE ENABLE AND THE AMOUNT (`n_cspctrl.c`: a voice filters only while its channel's
+              // amount is non-zero). IT bypasses the filter only at cutoff 127 WITH resonance 0, so switching
+              // the source's filter off has to open the corner or the module keeps filtering at the last one.
+              track.filterResonance = clampInt(event.operand, 0, 127);
+              placeFilterCell(t, /*cutoff=*/false, track.filterResonance, event.tick);
+              if (track.filterResonance <= 0) {
+                placeFilterBypass(t, track, event.tick);
+              } else if (track.activeNoteKey >= 0 && event.tick < track.activeNoteEndTick) {
+                placeKeyTrackedFilter(t, track, track.activeNoteKey, event.tick);
+              }
+            } else {
+              placeFilterCell(t, /*cutoff=*/false, clampInt(event.operand, 0, 127), event.tick);
+            }
             break;
           case 0xAB: {  // PanFade
             const int length = event.raw[0] == 0 ? 256 : static_cast<int>(event.raw[0]);
@@ -4129,6 +4169,14 @@ class SongBuilder {
         ++tally_.glideApproximations;  // both columns taken: the note re-attacks
       }
     }
+    // THE SOURCE'S KEY-TRACKED CORNER FOR THIS NOTE (docs/220 §6d). Every note needs its own Zxx because a
+    // tracker's cutoff cannot follow the key: the same CC34 on a bass note and on a lead states different
+    // corners, and this is the one place the writer knows which note a command is about. Placed last so the
+    // glide and the note delay keep their columns (a lost glide is an articulation change; a corner up to three
+    // rows late is a few milliseconds).
+    if (options_.filterCutoffKeyTracked) {
+      placeKeyTrackedFilter(track, state, state.activeNoteKey, event.tick);
+    }
     ++tally_.notes;
 
     PendingNote note;
@@ -4184,9 +4232,13 @@ class SongBuilder {
   // `Z(0x80 + r)` sets resonance r exactly. The effect column is shared with every other command: the
   // cell prefers its own row, then the next three rows (a tracker keeps the command in force), and only a
   // genuinely occupied run is counted as a conflict.
-  void placeFilterCell(std::size_t track, bool cutoff, int value, std::int32_t tick) {
+  //
+  // Returns true when the command is IN FORCE after the call (written now, or already there with the same
+  // value), false when the column could not take it. The key-tracked path below uses this to remember the
+  // corner the MODULE has rather than the corner it meant to write.
+  bool placeFilterCell(std::size_t track, bool cutoff, int value, std::int32_t tick) {
     const int firstRow = rowForPlacement(tick);
-    if (firstRow < 0 || firstRow >= timing_.totalRows) return;
+    if (firstRow < 0 || firstRow >= timing_.totalRows) return false;
     const std::uint8_t letter = effectByte('Z');
     const std::uint8_t param =
         static_cast<std::uint8_t>(cutoff ? clampInt(value, 0, 127) : (0x80 | clampInt(value, 0, 127)));
@@ -4198,13 +4250,74 @@ class SongBuilder {
         cell.param = param;
         ++tally_.filterCells;
         if (row != firstRow) ++tally_.filterCellsMoved;
-        return;
+        return true;
       }
       if (cell.effect == static_cast<std::int16_t>(letter) && cell.param == param) {
-        return;  // the row already carries this exact filter command
+        return true;  // the row already carries this exact filter command
       }
     }
     ++tally_.filterColumnConflicts;
+    return false;
+  }
+
+  // THE IT VALUE FOR A FREQUENCY (2026-12-03): the exact inverse of the player's `itCutoffHzForValue`, so a
+  // corner written here sounds at the corner the source stated when the module is played by the calibrated
+  // filter. Rounding to the nearest Z is a 1/48-octave grid (`2^(1/24)` = 3 %, 50 cents per unit, <= 25 cents
+  // of error), which is finer than the source's own semitone (100 cent) command resolution.
+  [[nodiscard]] static int itValueForCutoffHz(double hz) noexcept {
+    const double reference = play::ResonantFilter::itCutoffHzForValue(0.0);
+    const double value = 24.0 * std::log2(std::max(hz, 1.0) / reference);
+    return clampInt(static_cast<int>(std::lround(value)), 0, 127);
+  }
+
+  // THE SOURCE'S OWN KEY REFERENCE for a key-tracked law. `unityKey - fine/100` is the key that plays the
+  // sample at its natural rate only when every row is stored at 44100; the N64 bank stores at the source rate
+  // and folds the difference into the unity key, so that fold is undone here - the same identity
+  // `N64NativeSample::rootKeyFull` uses (`n64_bank.cpp`, the key the N64 engine itself key-tracks against).
+  [[nodiscard]] static double sourceBaseKey(const play::AkaoArticulation& articulation) noexcept {
+    const double rate =
+        articulation.storedRateHz > 0 ? static_cast<double>(articulation.storedRateHz) : 44100.0;
+    return static_cast<double>(articulation.unityKey) -
+           static_cast<double>(articulation.fineTuneCents) / 100.0 + 12.0 * std::log2(rate / 44100.0);
+  }
+
+  // ONE KEY-TRACKED FILTER COMMAND, CONVERTED (docs/220 §6d). `key` is the model key of the note the command
+  // applies to and `cc34` the driver's channel value:
+  //     fc = 440 * 2^((key - keyBase + CC34 - 64) / 12)      (n_cspctrl.c, `__n_cspRefreshFilter`)
+  // `clamped` reports that the corner lies outside IT's 130.8 Hz..5.12 kHz band, which is a real loss (IT has
+  // 5.3 octaves of cutoff where the driver has 10.7) and is counted rather than hidden.
+  [[nodiscard]] int keyTrackedCutoffValue(int key, std::size_t articulation, int cc34,
+                                          bool* clamped) const {
+    const double baseKey = articulation < bank_.articulations.size()
+                               ? sourceBaseKey(bank_.articulations[articulation])
+                               : 72.0;
+    const double hz = 440.0 * std::pow(2.0, (static_cast<double>(key) - baseKey +
+                                             static_cast<double>(cc34) - 64.0) / 12.0);
+    const double reference = play::ResonantFilter::itCutoffHzForValue(0.0);
+    const double raw = 24.0 * std::log2(std::max(hz, 1.0) / reference);
+    if (clamped != nullptr) *clamped = raw < -0.5 || raw > 127.5;
+    return clampInt(static_cast<int>(std::lround(raw)), 0, 127);
+  }
+
+  // Put the corner the source has at `tick` for `key` into the pattern, once per change. A disabled source
+  // filter states nothing: the next note does not filter either, and a disable has already opened the corner.
+  void placeKeyTrackedFilter(std::size_t track, TrackState& state, int key, std::int32_t tick) {
+    if (state.filterResonance <= 0 || key < 0) return;
+    bool clamped = false;
+    const int value =
+        keyTrackedCutoffValue(key, resolveArticulation(state.program), state.filterCc34, &clamped);
+    if (value == state.writtenFilterValue) return;
+    if (!placeFilterCell(track, true, value, tick)) return;
+    state.writtenFilterValue = value;
+    ++tally_.filterKeyTrackedCells;
+    if (clamped) ++tally_.filterKeyTrackedClamped;
+  }
+
+  // IT bypasses its filter only at cutoff 127 with resonance 0 (WAV.MIX); opening it is how a source whose
+  // filter is switched off stops filtering instead of holding the last corner.
+  void placeFilterBypass(std::size_t track, TrackState& state, std::int32_t tick) {
+    if (state.writtenFilterValue == 127) return;
+    if (placeFilterCell(track, true, 127, tick)) state.writtenFilterValue = 127;
   }
 
   // ---- names and mappings ------------------------------------------------------------------------
@@ -4547,6 +4660,20 @@ class SongBuilder {
     if (tally_.filterColumnConflicts > 0) {
       add(std::to_string(tally_.filterColumnConflicts) +
           " filter command(s) found no free effect column within four rows and were not written");
+    }
+    // THE KEY-TRACKED CONVERSION, NAMED. A module written from a source whose cutoff is key-tracked states
+    // the corner as an absolute Zxx, so the resolution has to be visible: how many commands were converted
+    // (rather than copied), and how many of the source's corners IT's 5.3-octave cutoff band cannot reach.
+    if (tally_.filterKeyTrackedCells > 0) {
+      std::string line =
+          std::to_string(tally_.filterKeyTrackedCells) +
+          " key-tracked cutoff command(s) resolved to IT values from the source's semitone offset "
+          "(440 Hz at the sample's base key, 2 Z units per semitone)";
+      if (tally_.filterKeyTrackedClamped > 0) {
+        line += "; " + std::to_string(tally_.filterKeyTrackedClamped) +
+                " clamped to IT's 130.8 Hz..5.12 kHz cutoff band";
+      }
+      add(std::move(line));
     }
     if (tally_.tempoPlacementFailures > 0) {
       add(std::to_string(tally_.tempoPlacementFailures) +

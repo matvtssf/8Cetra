@@ -122,6 +122,11 @@ class ItOutputDriver final : public OutputDriver {
                         "the it writer needs a sequence and the song's sample bank"}};
     }
     it::WriteOptions options;
+    // THE N64 FAMILY STATS ITS CUTOFF AS A KEY-TRACKED OFFSET, NOT A TRACKER VALUE (docs/220 §6d). Conker
+    // BFD's compact-sequence driver is the family's only filter source: `n_cspctrl.c` computes
+    // `440 * 2^((key - keyBase + CC34 - 64)/12)` Hz from the note's own key, while IT's `Zxx` is absolute.
+    // The model carries both through `0xE1`, so the driver tells the writer which unit this document holds.
+    options.filterCutoffKeyTracked = request.sourceDriverId == "n64";
     // The title a module carries is its own song name: the caller's resolved title is the only name the
     // model has, and an empty one keeps the writer's stable default rather than writing an empty 26 bytes.
     if (!request.title.empty()) options.songName = request.title;
