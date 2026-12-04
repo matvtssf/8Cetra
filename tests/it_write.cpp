@@ -1828,6 +1828,46 @@ int runCorpus() {
 
 #endif  // AKSEQ_IT_PARSER_READY
 
+void testExpressionUsesVolumeColumnAndCoexistsWithKeyTrackedZxx() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 91;
+  Track track;
+  track.endTick = 72;
+  track.reachedEnd = true;
+  track.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 0));
+  track.events.push_back(makeControl(0, 0xA3, Category::Control, "Volume", 80, 1));
+  track.events.push_back(makeControl(0, 0xA8, Category::Control, "Expression", 64, 2));
+  Event resOn = makeControl(0, akseq::codec::akao::kFilterResonanceOpcode, Category::Control,
+                            "FilterResonance", 40, 3);
+  resOn.raw[0] = 40;
+  track.events.push_back(resOn);
+  Event cut = makeControl(0, akseq::codec::akao::kFilterCutoffOpcode, Category::Control,
+                          "FilterCutoff", 64, 4);
+  cut.raw[0] = 64;
+  track.events.push_back(cut);
+  track.events.push_back(makeNote(0, 60, 48, 5));
+  // Mid-note expression rise at row 2 (tick 12), while the filter stays filtered.
+  track.events.push_back(makeControl(12, 0xA8, Category::Control, "Expression", 127, 6));
+  track.events.push_back(makeEnd(72, 7));
+  sequence.tracks.push_back(std::move(track));
+
+  akseq::codec::it::WriteOptions options;
+  options.filterCutoffKeyTracked = true;
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr, nullptr, options);
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 2, "coexistence fixture produced rows 0..2");
+  if (rows.size() > 2) {
+    checkEq(rows[0][0].volume, 32, "0xA8 Expression 64 writes v32 in the note row's volume column");
+    checkEq(rows[0][0].effect, 26, "key-tracked Zxx keeps the note row's effect column");
+    checkEq(rows[2][0].volume, 64, "mid-note 0xA8 Expression 127 writes v64 in row 2's volume column");
+    // Row 0 effect is Zxx, so tick-0 0xA3 channel volume 80 (IT 40) falls back to header.channelVolume[0].
+    checkEq(static_cast<int>(result.module.header.channelVolume[0]), 40,
+            "0xA3 channel volume 80 persists in header.channelVolume when row 0 carries Zxx");
+  }
+}
+
 }  // namespace
 
 // THE USER'S 2026-11-07 REGRESSION: a legato line — a 0xCC slur run whose notes sit at a constant
@@ -2007,10 +2047,12 @@ void testNoteInsideExpressionFadeUsesTheRampLevel() {
   const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
   check(rows.size() > 4, "the fade fixture produced a pattern long enough");
   if (rows.size() > 4) {
-    // Tick 24 is row 4 at speed 6. Expression 63 (127*24/48) x volume 127 -> level 63 -> IT M32 (single gain).
-    checkEq(rows[4][0].effect, 13, "a note halfway through a fade-in carries Mxx at the ramp's level");
-    checkEq(rows[4][0].param, 32, "a note halfway through a fade-in writes M32 (not 64)");
-    checkEq(rows[4][0].volume, -1, "the fade row's volume column stays free (never squared against M32)");
+    // Tick 24 is row 4 at speed 6. Expression 63 (127*24/48) rides the volume column (`v32`), reserving Mxx
+    // for 0xA3 channel volume changes and leaving the effect column free.
+    checkEq(rows[4][0].volume, 32, "a note halfway through a fade-in carries its ramp level in the volume column");
+    check(rows[4][0].effect != 13, "expression fades stay out of Mxx so channel-volume state is reserved for 0xA3");
+    checkEq(static_cast<int>(result.module.header.channelVolume[0]), 64,
+            "default channel volume stays 64 (never squared against v32)");
   }
 }
 
@@ -3733,6 +3775,7 @@ int main() {
   testSingleLaneSnesUsesVolumeColumnAndDxyFades();
   testSingleLaneSnesWithStaticMasterVolumeUsesVxxAndDxy();
   testBankPcmMaterialSetsNativePitchForPsxAdpcm();
+  testExpressionUsesVolumeColumnAndCoexistsWithKeyTrackedZxx();
 
 #if AKSEQ_IT_PARSER_READY
   testParserRoundTrip();

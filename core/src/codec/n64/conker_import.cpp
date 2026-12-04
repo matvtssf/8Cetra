@@ -565,14 +565,12 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
               if (fx.filterResonance != previousResonance) {
                 pushControl(akseq::codec::akao::kFilterResonanceOpcode, Category::Control, "FilterResonance",
                             {fx.filterResonance});
-              if (filterMoveOpen) filterMoveOpen->cc33 = fx.filterResonance;
               }
-              break;
-            }
               // THE AUDIO'S TIMELINE, not just the final state: `Rock Solid` sweeps the filter through the song,
               // so the moves are recorded at their own tick and the renderer replays them.
               if (filterMoveOpen) filterMoveOpen->cc33 = fx.filterResonance;
               break;
+            }
             case kCcFilterPitch: {
               const int previousCutoff = fx.filterCutoff;
               fx.filterCutoff = clampInt(event.data2, 0, 127);

@@ -2020,6 +2020,155 @@ void runRealRomSection(const std::filesystem::path& romPath) {
             check(legacyMeanOctaves > 0.25,
                   "5j: the old copy-the-byte mapping is measurably wrong (" +
                       std::to_string(legacyMeanOctaves) + " octave(s) mean)");
+
+            // Regression: Expression rides the volume column, so calibrated Zxx cells do not drop Mxx channel volume.
+            {
+              bool sawSkippedMxxDiag = false;
+              for (const auto& d : report.diagnostics) {
+                if (d.find("channel-volume change(s) (Mxx)") != std::string::npos) sawSkippedMxxDiag = true;
+              }
+              check(!sawSkippedMxxDiag, "5j: Rock Solid IT export skips zero Mxx channel-volume changes");
+
+              akseq::codec::it::WriteOptions uncalOpts;
+              uncalOpts.songName = "Rock Solid";
+              uncalOpts.filterCutoffKeyTracked = false;
+              auto uncalBytes = akseq::codec::it::exportItFile(
+                  model->sequence, model->bank, nullptr, nullptr, uncalOpts, nullptr, nullptr);
+              check(uncalBytes.ok(), "5j: uncalibrated control IT export succeeds");
+              if (uncalBytes.ok()) {
+                auto uncalParsed = akseq::codec::it::readItFile(uncalBytes.value);
+                check(uncalParsed.ok(), "5j: uncalibrated control IT export parses");
+                if (uncalParsed.ok()) {
+                  int mMismatchNotes = 0;
+                  const std::size_t pats = std::min(module.patterns.size(), uncalParsed.value.patterns.size());
+                  std::vector<int> calVol(64, 64), uncalVol(64, 64);
+                  for (std::size_t ch = 0; ch < 64; ++ch) {
+                    calVol[ch] = module.header.channelVolume[ch];
+                    uncalVol[ch] = uncalParsed.value.header.channelVolume[ch];
+                  }
+                  for (std::size_t p = 0; p < pats; ++p) {
+                    const auto& pr1 = module.patterns[p].rowsData;
+                    const auto& pr2 = uncalParsed.value.patterns[p].rowsData;
+                    for (std::size_t r = 0; r < std::min(pr1.size(), pr2.size()); ++r) {
+                      for (std::size_t c = 0; c < std::min(pr1[r].cells.size(), pr2[r].cells.size()); ++c) {
+                        const auto& c1 = pr1[r].cells[c];
+                        const auto& c2 = pr2[r].cells[c];
+                        if (c1.effect == 13) calVol[c] = c1.param;
+                        if (c2.effect == 13) uncalVol[c] = c2.param;
+                        if (c1.note > 0 && c1.note < 120 && calVol[c] != uncalVol[c]) ++mMismatchNotes;
+                      }
+                    }
+                  }
+                  checkEq(mMismatchNotes, 0,
+                          "5j: key-tracked Zxx causes zero Mxx channel-volume mismatches on Rock Solid notes");
+                }
+              }
+            }
+
+            // Regression: N64Renderer preserves low-cutoff -3 dB corners at 48 kHz and honors CC33=0 bypass.
+            {
+              akseq::codec::akao::Sequence synSeq;
+              synSeq.ppqn = 48;
+              akseq::codec::akao::Track tr;
+              akseq::codec::akao::Event pEvt;
+              pEvt.tick = 0;
+              pEvt.opcode = 0xA1;
+              pEvt.category = akseq::codec::akao::Category::Control;
+              pEvt.operandBytes = 1;
+              pEvt.raw[0] = 0;
+              pEvt.operand = 0;
+              tr.events.push_back(pEvt);
+              akseq::codec::akao::Event nEvt;
+              nEvt.tick = 0;
+              nEvt.opcode = 0x00;
+              nEvt.category = akseq::codec::akao::Category::Note;
+              nEvt.key = 60;
+              nEvt.duration = 192;
+              nEvt.deltaTime = 192;
+              tr.events.push_back(nEvt);
+              tr.endTick = 192;
+              synSeq.tracks.push_back(tr);
+              play::AkaoBank synBank;
+              play::AkaoArticulation art;
+              art.unityKey = 60;
+              art.storedRateHz = 22050;
+              synBank.articulations.push_back(art);
+              synBank.programMap.push_back(0);
+              akseq::hub::PsxProjectionOptions po;
+              po.sourceDriver = "n64";
+              auto proj = akseq::hub::projectPsxSequence(synSeq, &synBank, po);
+              auto plan = play::scheduleFromHub(proj.score);
+              auto nBank = std::make_shared<n64::N64NativeBank>();
+              n64::N64NativeSample ns;
+              ns.sourceRateHz = 48000.0;
+              ns.rootKeyFull = 60.0;
+              ns.looped = true;
+              ns.loopStartSamples = 0;
+              ns.loopEndSamples = 48000;
+              ns.pcm.resize(48000, 0);
+              nBank->samples.push_back(std::move(ns));
+
+              const double kTwoPi = 2.0 * 3.14159265358979323846;
+              auto dftMag = [&](const std::vector<float>& buf, std::size_t begin, std::size_t end, double freq) {
+                double cs = 0.0, sn = 0.0;
+                for (std::size_t i = begin; i < end; ++i) {
+                  const double t = static_cast<double>(i) / 48000.0;
+                  cs += buf[i] * std::cos(kTwoPi * freq * t);
+                  sn += buf[i] * std::sin(kTwoPi * freq * t);
+                }
+                return std::hypot(cs, sn);
+              };
+
+              for (int cc34 : {0, 16, 32, 48, 64}) {
+                const double expFc = 440.0 * std::pow(2.0, (cc34 - 64) / 12.0);
+                for (std::size_t i = 0; i < 48000; ++i) {
+                  const double t = static_cast<double>(i) / 48000.0;
+                  const double s = std::sin(kTwoPi * 10.0 * t) + std::sin(kTwoPi * (expFc + 10.0) * t);
+                  nBank->samples[0].pcm[i] = static_cast<std::int16_t>(s * 8000.0);
+                }
+                play::N64RendererConfig cfg;
+                cfg.sampleRate = 48000;
+                cfg.maxVoices = 8;
+                cfg.targetDriver = "n64";
+                cfg.material = nBank;
+                cfg.filterMoves.push_back({0, 0, static_cast<double>(cc34 - 64), 0.0, 10, true});
+                play::N64Renderer rend(cfg);
+                std::string err;
+                check(rend.configureFromPlan(plan, &err), "5j: N64Renderer configures low-cutoff probe");
+                if (rend.configureFromPlan(plan, &err)) {
+                  std::vector<float> l(48000, 0.0f), r(48000, 0.0f);
+                  rend.render(l.data(), r.data(), 48000);
+                  const double db = 20.0 * std::log10(
+                      std::max(1e-9, dftMag(l, 24000, 48000, expFc + 10.0) /
+                                     std::max(1e-9, dftMag(l, 24000, 48000, 10.0))));
+                  check(std::abs(db + 3.01) < 0.5,
+                        "5j: N64Renderer -3 dB corner holds at 48 kHz for CC34=" + std::to_string(cc34));
+                }
+              }
+
+              // CC33=0 disable must restore high-frequency amplitude after filtering at a low corner.
+              for (std::size_t i = 0; i < 48000; ++i) {
+                const double t = static_cast<double>(i) / 48000.0;
+                nBank->samples[0].pcm[i] = static_cast<std::int16_t>(std::sin(kTwoPi * 2000.0 * t) * 16000.0);
+              }
+              play::N64RendererConfig offCfg;
+              offCfg.sampleRate = 48000;
+              offCfg.maxVoices = 8;
+              offCfg.targetDriver = "n64";
+              offCfg.material = nBank;
+              offCfg.filterMoves.push_back({0, 0, -40.0, 0.0, 40, true});
+              offCfg.filterMoves.push_back({48, 0, -40.0, 0.0, 0, false});
+              play::N64Renderer offRend(offCfg);
+              std::string offErr;
+              if (offRend.configureFromPlan(plan, &offErr)) {
+                std::vector<float> l(48000, 0.0f), r(48000, 0.0f);
+                offRend.render(l.data(), r.data(), 48000);
+                const double filtered2k = dftMag(l, 4000, 12000, 2000.0);
+                const double bypassed2k = dftMag(l, 32000, 40000, 2000.0);
+                check(bypassed2k > filtered2k * 4.0,
+                      "5j: N64Renderer CC33=0 bypass restores high frequencies after low-pass filtering");
+              }
+            }
           }
         }
       }

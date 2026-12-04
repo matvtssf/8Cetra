@@ -910,7 +910,9 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   // THE CUTOFF'S REFERENCE POINT (2026-11-28): Conker's law is `440 * 2^((key - keyBase + CC34 - 64)/12)`, so 440 Hz
   // belongs to a note AT ITS SAMPLE'S BASE KEY, not to A4. Resolving it from the note's absolute pitch put the
   // corner (69 - keyBase) semitones sharp - up to two octaves on a sample based at C4 (docs/220 section 6d).
-  target->noteHz = ResonantFilter::keyTrackedCutoffHz(note.pitch, sample.rootKey, 0);
+  const double effectiveRootKey =
+      static_cast<double>(sample.rootKey) - static_cast<double>(sample.tuneCents) / 100.0;
+  target->noteHz = ResonantFilter::keyTrackedCutoffHz(note.pitch, effectiveRootKey, 0);
   // AND THE TRACK'S CURRENT FILTER STATE, so a note that starts after a filter move begins filtered instead of
   // waiting for the next move (a source's filter is channel state, not note state).
   if (note.track >= 0 && note.track < 64) {

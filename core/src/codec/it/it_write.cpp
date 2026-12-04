@@ -576,8 +576,10 @@ struct LfoSegment {
 
 // Per-track register state the model's AKAO commands mutate, exactly the registers the Player keeps.
 struct TrackState {
-  int volume = 127;      // 0xA3 Volume, 0..127
-  int expression = 127;  // 0xA8 Expression, 0..127
+  int volume = 127;      // 0xA3 Volume, 0..127 (channel volume -> Mxx)
+  int expression = 127;  // 0xA8 Expression, 0..127 (note/mid-note level -> volume column vXX / Dxy)
+  int activeNoteVelocity = 127;  // velocity of the currently sounding note (0..127)
+  int lastWrittenVolume = 64;    // last IT volume-column level in force for the active note (0..64)
   int pan = 64;          // 0xAA Pan, 0..127 (64 = centre)
   // The Player's expression timeline (0xA8 sets + 0xA9 step cues, keyed by tick): what a note AT a tick
   // sounds. `expression` is only the walk's running end value; `expressionAt` answers the musical one.
@@ -2574,17 +2576,16 @@ class SongBuilder {
           case 0xA3:  // Volume
             track.volume = event.operand & 0x7F;
             if (useChannelVolumeMode_) {
-              queueChannelVolume(t, combinedLevel(track.volume, track.expression), event.tick);
+              queueChannelVolume(t, track.volume, event.tick);
             }
             break;
           case 0xA8:  // Expression
             track.expression = event.operand & 0x7F;
             track.expressionPoints[event.tick] = track.expression;
-            if (useChannelVolumeMode_) {
-              queueChannelVolume(t, combinedLevel(track.volume, track.expression), event.tick);
-            } else {
-              // A MID-NOTE expression change has no note to carry it in the volume column, so the current
-              // row's volume byte states the new level. A row that starts a note is left to `placeNote`.
+            {
+              // Expression rides IT's volume column (`vXX`, combined with the note's velocity; `Mxx` is reserved
+              // for 0xA3 channel volume changes). On a row that starts a note, `placeNote` writes the onset
+              // level; mid-note changes write `vXX` on the row they happen while the note is still sounding.
               const int row = rowForPlacement(event.tick);
               bool noteOnRow = false;
               for (const Event& other : events) {
@@ -2597,8 +2598,20 @@ class SongBuilder {
               }
               if (!noteOnRow && event.tick < track.activeNoteEndTick && row >= 0 &&
                   row < timing_.totalRows) {
-                grid_[cellIndex(t, row)].volume = static_cast<std::int16_t>(
-                    levelToItVolume(combinedLevel(track.volume, track.expression)));
+                const int level127 =
+                    useChannelVolumeMode_
+                        ? combinedLevel(track.activeNoteVelocity, track.expression)
+                        : combinedLevel(track.volume, track.expression);
+                const int itVol = levelToItVolume(level127);
+                Cell& cell = grid_[cellIndex(t, row)];
+                const bool hasNote = cell.note >= 0 && cell.note < kNoteCut;
+                const bool canWriteVol =
+                    !hasNote &&
+                    (cell.volume == kNone || (cell.volume >= 0 && cell.volume <= 64));
+                if (canWriteVol && itVol != track.lastWrittenVolume) {
+                  cell.volume = static_cast<std::int16_t>(itVol);
+                  track.lastWrittenVolume = itVol;
+                }
               }
             }
             break;
@@ -3612,9 +3625,15 @@ class SongBuilder {
       }
     }
     std::vector<int> lastEmitted(trackCount_, 64);
-    for (const ChannelVolumePoint& point : coalesced) {
+    const auto zLetter = static_cast<std::int16_t>(effectByte('Z'));
+    for (std::size_t idx = 0; idx < coalesced.size(); ++idx) {
+      const ChannelVolumePoint& point = coalesced[idx];
       if (point.track >= trackCount_ || point.row < 0 || point.row >= timing_.totalRows) continue;
       if (point.value == lastEmitted[point.track] && point.row > 0) continue;
+      const int nextSameTrackRow =
+          (idx + 1 < coalesced.size() && coalesced[idx + 1].track == point.track)
+              ? coalesced[idx + 1].row
+              : timing_.totalRows;
       Cell& cell = grid_[cellIndex(point.track, point.row)];
       bool placed = false;
       if (cell.effect == kNone || cell.effect == kEffectChannelVolume) {
@@ -3639,16 +3658,38 @@ class SongBuilder {
         cell.effect = static_cast<std::int16_t>(kEffectChannelVolume);
         cell.param = static_cast<std::uint8_t>(point.value);
         placed = true;
-      } else if (point.row == 0) {
+      } else if (cell.effect == zLetter) {
+        // Channel volume persists across notes: if a filter Zxx took this row, slide Zxx forward within
+        // its 4-row placement window (without crossing another Zxx or a subsequent note) so Mxx lands exact.
+        const int limit = std::min(timing_.totalRows, point.row + 4);
+        for (int r = point.row + 1; r < limit; ++r) {
+          Cell& target = grid_[cellIndex(point.track, r)];
+          if (target.effect == zLetter || (target.note >= 0 && target.note < kNoteCut)) break;
+          if (target.effect == kNone) {
+            target.effect = cell.effect;
+            target.param = cell.param;
+            ++tally_.filterCellsMoved;
+            cell.effect = static_cast<std::int16_t>(kEffectChannelVolume);
+            cell.param = static_cast<std::uint8_t>(point.value);
+            placed = true;
+            break;
+          }
+        }
+      }
+      if (!placed && point.row == 0) {
         module_.header.channelVolume[point.track] =
             static_cast<std::uint8_t>(clampInt(point.value, 0, 64));
         placed = true;
-      } else if (point.row + 1 < timing_.totalRows) {
-        Cell& nextCell = grid_[cellIndex(point.track, point.row + 1)];
-        if (nextCell.effect == kNone) {
-          nextCell.effect = static_cast<std::int16_t>(kEffectChannelVolume);
-          nextCell.param = static_cast<std::uint8_t>(point.value);
-          placed = true;
+      } else if (!placed) {
+        const int limit = std::min({timing_.totalRows, point.row + 4, nextSameTrackRow});
+        for (int r = point.row + 1; r < limit; ++r) {
+          Cell& nextCell = grid_[cellIndex(point.track, r)];
+          if (nextCell.effect == kNone) {
+            nextCell.effect = static_cast<std::int16_t>(kEffectChannelVolume);
+            nextCell.param = static_cast<std::uint8_t>(point.value);
+            placed = true;
+            break;
+          }
         }
       }
       if (placed) {
@@ -3666,24 +3707,23 @@ class SongBuilder {
   // 0xA9 ExpressionFade: one Set Volume cell per ROW the fade covers, each carrying the Player's level at
   // that row's tick (the latest step cue at or before it — `expressionAt`), so the rows and the notes
   // under the fade read the same law.
-  void placeVolumeFade(std::size_t track, const TrackState& state, std::int32_t tick, int length) {
+  void placeVolumeFade(std::size_t track, TrackState& state, std::int32_t tick, int length) {
     const int startRow = rowForPlacement(tick);
     const int endRow = rowForPlacement(tick + length);
-    if (useChannelVolumeMode_) {
-      for (int row = startRow + 1; row <= endRow && row < timing_.totalRows; ++row) {
-        const std::int32_t rowTick = static_cast<std::int32_t>(row) * timing_.rowTicks;
-        queueChannelVolume(track, combinedLevel(state.volume, expressionAt(state, rowTick)), rowTick);
-      }
-      return;
-    }
-    // NO CHANNEL-VOLUME LANE: the fade is `Dxy` slides on the rows it covers. `state.expression` is the level
-    // in force when the fade started (the call site has already queued the step cues but not yet moved it to
-    // the target), so it is the slide's starting point.
-    int curVol = levelToItVolume(combinedLevel(state.volume, state.expression));
+    // 0xA9 ExpressionFade belongs to Expression (`Dxy` / `vXX`), keeping `Mxx` reserved for 0xA3 channel
+    // volume state. When `useChannelVolumeMode_` carries 0xA3 in `Mxx`, scale by `activeNoteVelocity` alone
+    // so `Mxx` is not squared; in single-lane SNES mode (`!useChannelVolumeMode_`), scale by static `volume`.
+    const auto fadeLevel127 = [&](std::int32_t rowTick) {
+      const int expr = expressionAt(state, rowTick);
+      return useChannelVolumeMode_ ? combinedLevel(state.activeNoteVelocity, expr)
+                                   : combinedLevel(state.volume, expr);
+    };
+    int curVol = levelToItVolume(useChannelVolumeMode_
+                                     ? combinedLevel(state.activeNoteVelocity, state.expression)
+                                     : combinedLevel(state.volume, state.expression));
     for (int row = startRow + 1; row <= endRow && row < timing_.totalRows; ++row) {
       const std::int32_t rowTick = static_cast<std::int32_t>(row) * timing_.rowTicks;
-      const int targetVol =
-          levelToItVolume(combinedLevel(state.volume, expressionAt(state, rowTick)));
+      const int targetVol = levelToItVolume(fadeLevel127(rowTick));
       const int delta = targetVol - curVol;
       if (delta == 0) continue;
       Cell& cell = grid_[cellIndex(track, row)];
@@ -3705,9 +3745,11 @@ class SongBuilder {
         cell.effect = static_cast<std::int16_t>(kEffectVolumeSlide);
         cell.param = static_cast<std::uint8_t>(param);
         curVol += delta > 0 ? actualStep : -actualStep;
+        state.lastWrittenVolume = clampInt(curVol, 0, 64);
       } else if (cell.volume == kNone) {
         cell.volume = static_cast<std::int16_t>(clampInt(targetVol, 0, 64));
         curVol = targetVol;
+        state.lastWrittenVolume = curVol;
       }
     }
   }
@@ -4116,40 +4158,26 @@ class SongBuilder {
     // automation is still written as Set Volume cells at its OWN ticks (see placeVolumeCell), so the two
     // directions stay separate; for an IT-imported model they are two views of the same original byte and
     // the round trip is exact.
-    if (velocities_ != nullptr || event.velocity > 0) {
-      // THE EDITOR'S TABLE FIRST, THEN THE SOURCE'S OWN VELOCITY. `NoteVelocities::get` returns 127 for "nothing
-      // set", so an EMPTY table must not blank a velocity the source states - measured on Twilight Princess
-      // shop04: the session always passes a table (usually empty), and taking its default cleared every note's
-      // hub velocity, so the module had no volume columns at all (docs/233 §233.15).
-      const int tableVelocity = velocities_ != nullptr
-                                    ? clampInt(velocities_->get(static_cast<std::uint8_t>(track), event.offset), 1,
-                                               edit::NoteVelocities::kMax)
-                                    : edit::NoteVelocities::kDefault;
-      const int velocity = tableVelocity != edit::NoteVelocities::kDefault
-                               ? tableVelocity
-                               : (event.velocity > 0 ? clampInt(event.velocity, 1, 127)
-                                                     : edit::NoteVelocities::kDefault);
-      if (velocity != edit::NoteVelocities::kDefault) {
-        // Inverse of it_import's velocityForVolumeColumn (0..64 -> 1..127) so the table survives the trip.
-        cell.volume = static_cast<std::int16_t>(levelToItVolume(velocity));
-        ++tally_.velocitiesFolded;
-      } else {
-        // A default-velocity note carries no volume cell. Clear any level-automation cell a same-tick 0xA3
-        // placed here, so automation can never be misread as this note's velocity.
-        cell.volume = kNone;
-      }
-    } else {
-      // No velocity table (e.g. FF7-shaped export): the track's 0xA3 Volume / 0xA8 Expression lane is already
-      // emitted as persistent `Mxx` channel volume, so leave the note row's volume column empty (`kNone` =
-      // play at sample default volume 64 scaled once by `Mxx` instead of squaring `(V * E)^2`).
-      cell.volume = kNone;
-    }
-    if (!useChannelVolumeMode_) {
-      // The single-lane SPC law: the track's level rides the note's own volume column. `64` is the
-      // instrument's default, so a full-level note keeps the byte empty.
-      const int vol = levelToItVolume(combinedLevel(state.volume, expressionAt(state, event.tick)));
-      cell.volume = vol != 64 ? static_cast<std::int16_t>(vol) : kNone;
-    }
+    // Per-note velocity combines with 0xA8 Expression in IT's volume column (`vXX`), while `Mxx` carries
+    // 0xA3 channel volume state (`useChannelVolumeMode_ = true`). Leaving `64` as `kNone` relies on IT's
+    // sample/instrument default of 64.
+    const int tableVelocity = velocities_ != nullptr
+                                  ? clampInt(velocities_->get(static_cast<std::uint8_t>(track), event.offset), 1,
+                                             edit::NoteVelocities::kMax)
+                                  : edit::NoteVelocities::kDefault;
+    const int velocity = tableVelocity != edit::NoteVelocities::kDefault
+                             ? tableVelocity
+                             : (event.velocity > 0 ? clampInt(event.velocity, 1, 127)
+                                                   : edit::NoteVelocities::kDefault);
+    state.activeNoteVelocity = velocity;
+    if (velocity != edit::NoteVelocities::kDefault) ++tally_.velocitiesFolded;
+    const int expr = expressionAt(state, event.tick);
+    const int level127 = useChannelVolumeMode_
+                             ? combinedLevel(velocity, expr)
+                             : combinedLevel(velocity, combinedLevel(state.volume, expr));
+    const int vol = levelToItVolume(level127);
+    cell.volume = vol != 64 ? static_cast<std::int16_t>(vol) : kNone;
+    state.lastWrittenVolume = vol;
     // THE GLIDE'S SECOND COLUMN, resolved now that the volume byte's fate is known. The volume column's
     // tone portamento is ITTECH.TXT's byte 193..202; 202 is the fastest slide the SlideTable holds (255),
     // what the user calls "volume column G9". A glide note carries no instrument column. In the
@@ -4674,6 +4702,10 @@ class SongBuilder {
                 " clamped to IT's 130.8 Hz..5.12 kHz cutoff band";
       }
       add(std::move(line));
+    }
+    if (tally_.channelVolumeSkipped > 0) {
+      add(std::to_string(tally_.channelVolumeSkipped) +
+          " channel-volume change(s) (Mxx) had no free effect column within four rows and were skipped");
     }
     if (tally_.tempoPlacementFailures > 0) {
       add(std::to_string(tally_.tempoPlacementFailures) +

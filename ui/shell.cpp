@@ -7640,7 +7640,7 @@ std::vector<akseq::play::N64RendererConfig::FilterMove> MainWindow::conkerFilter
   for (std::size_t track = 0; track < sequence.tracks.size(); ++track) {
     int amount = 0;
     bool enabled = false;
-    double cutoffSemitones = 0.0;
+    double cutoffSemitones = -64.0;  // n_seqplayer.c initializes CC34 (field15) = 0 -> -64 semitones
     for (const akseq::codec::akao::Event& event : sequence.tracks[track].events) {
       const bool isCutoff = event.opcode == akseq::codec::akao::kFilterCutoffOpcode;
       const bool isResonance = event.opcode == akseq::codec::akao::kFilterResonanceOpcode;
@@ -7650,14 +7650,21 @@ std::vector<akseq::play::N64RendererConfig::FilterMove> MainWindow::conkerFilter
         amount = event.raw[0];
         enabled = amount != 0;
       }
-      if (!enabled) continue;
-      akseq::play::N64RendererConfig::FilterMove planned;
-      planned.tick = event.tick;
-      planned.track = static_cast<int>(track);
-      planned.cutoffSemitones = cutoffSemitones;
-      planned.amount = amount;
-      planned.enabled = true;
-      moves.push_back(planned);
+      // Emit disable moves (CC33 = 0) too, or once a track turns the filter on it stays stuck filtered forever.
+      if (!enabled && !isResonance) continue;
+      if (!moves.empty() && moves.back().track == static_cast<int>(track) && moves.back().tick == event.tick) {
+        moves.back().cutoffSemitones = cutoffSemitones;
+        moves.back().amount = amount;
+        moves.back().enabled = enabled;
+      } else {
+        akseq::play::N64RendererConfig::FilterMove planned;
+        planned.tick = event.tick;
+        planned.track = static_cast<int>(track);
+        planned.cutoffSemitones = cutoffSemitones;
+        planned.amount = amount;
+        planned.enabled = enabled;
+        moves.push_back(planned);
+      }
     }
   }
   return moves;
