@@ -19,6 +19,7 @@
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/lfo_forms.h"
 #include "akseq/play/loop_alignment.h"  // RateTuningShift, rateTuningShift (the stored-rate fold)
+#include "akseq/play/resonant_filter.h"
 #include "akseq/play/timeline_expand.h"
 
 #include <algorithm>
@@ -675,8 +676,10 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               HubFilterPoint point;
               point.tick = event.tick;
               const double value = std::clamp(static_cast<double>(event.raw[0]), 0.0, 127.0);
-              point.cutoffHz = 100.0 * std::pow(2.0, value / 127.0 * 7.6438561897747247);  // log2(20000/100)
-              point.enabled = true;
+              const bool isIt = sourceDriver == "it";
+              point.cutoffHz = isIt
+                                   ? play::ResonantFilter::itCutoffHzForValue(value)
+                                   : 100.0 * std::pow(2.0, value / 127.0 * 7.6438561897747247);  // log2(20000/100)
               // A RESONANCE MOVE AT THE SAME TICK has already pushed its point: carry the value over.
               if (!track.filters.empty() && track.filters.back().tick == point.tick) {
                 point.resonance = track.filters.back().resonance;
@@ -689,6 +692,8 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                 // fields are carried forward on a partial move.
                 point.resonance = track.filters.back().resonance;
               }
+              // In IT (WAV.MIX), cutoff=127 with resonance=0 is bypassed; any cutoff<127 or resonance>0 filters.
+              point.enabled = isIt ? !(value >= 127.0 && point.resonance <= 0.0) : true;
               if (!track.filters.empty() && track.filters.back().tick == point.tick) {
                 track.filters.back() = point;
               } else {
@@ -699,11 +704,14 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               break;
             }
             case akseq::codec::akao::kFilterResonanceOpcode: {
+              const bool isIt = sourceDriver == "it";
+              const double itMaxCutoff = play::ResonantFilter::itCutoffHzForValue(127.0);
               const double resonance =
                   std::clamp(static_cast<double>(event.raw[0]) / 127.0, 0.0, 1.0);
               if (!track.filters.empty() && track.filters.back().tick == event.tick) {
                 track.filters.back().resonance = resonance;
-                track.filters.back().enabled = true;
+                track.filters.back().enabled =
+                    isIt ? !(resonance <= 0.0 && track.filters.back().cutoffHz >= itMaxCutoff - 0.5) : true;
               } else {
                 HubFilterPoint point;
                 point.tick = event.tick;
@@ -717,14 +725,16 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                 if (!track.filters.empty()) {
                   point.cutoffHz = track.filters.back().cutoffHz;
                   point.cutoffSemitones = track.filters.back().cutoffSemitones;
-                  point.enabled = track.filters.back().enabled;
+                  point.enabled =
+                      isIt ? !(resonance <= 0.0 && point.cutoffHz >= itMaxCutoff - 0.5)
+                           : (track.filters.back().enabled || resonance > 0.0);
                 } else {
-                  // IT's filter starts fully open (Z79 = cutoff 127, the bypass value); a resonance command
-                  // with no cutoff yet states the open corner, and only a non-zero resonance switches it on.
-                  point.cutoffHz = 20000.0;
-                  point.enabled = false;
+                  // IT's filter starts fully open (cutoff 127, the bypass value when resonance == 0); a
+                  // resonance command with no cutoff yet states the open corner, and only non-zero resonance
+                  // switches it on.
+                  point.cutoffHz = isIt ? itMaxCutoff : 20000.0;
+                  point.enabled = resonance > 0.0;
                 }
-                if (resonance > 0.0) point.enabled = true;
                 track.filters.push_back(point);
                 ++projectedTypedPoints;
               }

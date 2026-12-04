@@ -42,9 +42,26 @@ namespace akseq::play {
 
 class ResonantFilter {
  public:
+  enum class Mode {
+    ConkerN64,
+    ImpulseTracker,
+  };
+
   // `n_alFxInitlpfilter_mono`'s own rate. The engine computes the coefficients for 22,050 Hz whatever the AI rate.
   static constexpr double kDesignRate = 22050.0;
   static constexpr double kPi = 3.14159265358979323846;
+
+  // IMPULSE TRACKER 2.14 (WAV.MIX / Q.INC, calibrated against IT 2.14 FLTRCAL.WAV):
+  //   fc(c) = 110 * 2^0.25 * 2^(c / 24)     (130.813 Hz at Z00 .. 5123.38 Hz at Z7F)
+  //   q2(r) = 10^(-r * 3 / 320)             (matches QualityFactorTable[0..127]: 1.0 .. 0.06447)
+  [[nodiscard]] static double itCutoffHzForValue(double cutoffValue) noexcept {
+    const double clamped = std::clamp(cutoffValue, 0.0, 127.0);
+    return 110.0 * std::pow(2.0, 0.25 + clamped / 24.0);
+  }
+  [[nodiscard]] static double itQualityFactorForAmount(int amount) noexcept {
+    const int clamped = std::clamp(amount, 0, 127);
+    return std::pow(10.0, -static_cast<double>(clamped) * 3.0 / 320.0);
+  }
 
   // THE ENGINE'S TWO DERIVED QUANTITIES from a CC33 amount (0..127):
   //   Q     = max(amount, 10) / 10          (the source clamps the amount to 10 before dividing)
@@ -74,6 +91,13 @@ class ResonantFilter {
     smoothing_ = false;
   }
 
+  [[nodiscard]] Mode mode() const noexcept { return mode_; }
+  void setMode(Mode mode) noexcept {
+    if (mode == mode_) return;
+    mode_ = mode;
+    update();
+  }
+
   [[nodiscard]] double sampleRate() const noexcept { return sampleRate_; }
   [[nodiscard]] double cutoffHz() const noexcept { return cutoffHz_; }
   [[nodiscard]] double q() const noexcept { return q_; }
@@ -83,7 +107,8 @@ class ResonantFilter {
   // gets the engine's corner without repeating the constant).
   void setCutoffHz(double cutoffHz) noexcept {
     smoothing_ = false;
-    const double clamped = std::clamp(cutoffHz, 1.0, kDesignRate - 200.0);
+    const double maxHz = mode_ == Mode::ImpulseTracker ? std::max(100.0, sampleRate_ * 0.49) : (kDesignRate - 200.0);
+    const double clamped = std::clamp(cutoffHz, 1.0, maxHz);
     if (clamped == cutoffHz_) return;
     cutoffHz_ = clamped;
     targetCutoff_ = clamped;
@@ -116,9 +141,11 @@ class ResonantFilter {
   // values immediately, which is what the tests and the note-on path want; an enabled one stores the target and
   // `process` moves cutoff/Q/trim toward it over about 2 ms (updating coefficients every 8 samples).
   void setFromEngineAmount(double cutoffHz, int amount) noexcept {
-    const double targetCutoff = std::clamp(cutoffHz, 1.0, kDesignRate - 200.0);
-    const double targetQ = qForAmount(amount);
-    const double targetTrim = trimForAmount(amount);
+    const double maxHz = mode_ == Mode::ImpulseTracker ? std::max(100.0, sampleRate_ * 0.49) : (kDesignRate - 200.0);
+    const double targetCutoff = std::clamp(cutoffHz, 1.0, maxHz);
+    const double targetQ =
+        mode_ == Mode::ImpulseTracker ? itQualityFactorForAmount(amount) : qForAmount(amount);
+    const double targetTrim = mode_ == Mode::ImpulseTracker ? 1.0 : trimForAmount(amount);
     if (enabled_ && (targetCutoff != cutoffHz_ || targetQ != q_ || targetTrim != trim_)) {
       targetCutoff_ = targetCutoff;
       targetQ_ = targetQ;
@@ -195,6 +222,28 @@ class ResonantFilter {
 
  private:
   void update() noexcept {
+    if (mode_ == Mode::ImpulseTracker) {
+      // Jeffrey Lim's Impulse Tracker 2.14 (WAV.MIX / Q.INC) 2-pole resonant low-pass:
+      //   r     = sampleRate / (2 * pi * cutoffHz)
+      //   q2    = 10^(-amount * 3 / 320)  (carried in q_)
+      //   d     = q2 * r + (q2 - 1)
+      //   e     = r * r
+      //   denom = 1 + d + e               (= q2 * (1 + r) + r^2 > 0, unconditionally stable)
+      //   y[n]  = (1 / denom) * x[n] + ((d + 2e) / denom) * y[n-1] - (e / denom) * y[n-2]
+      const double fc = std::clamp(cutoffHz_, 1.0, std::max(100.0, sampleRate_ * 0.49));
+      const double r = sampleRate_ / (2.0 * kPi * fc);
+      const double q2 = std::clamp(q_, 0.01, 2.0);
+      const double d = q2 * r + (q2 - 1.0);
+      const double e = r * r;
+      const double denom = 1.0 + d + e;
+      trim_ = 1.0;
+      b0_ = denom > 0.0 ? (1.0 / denom) : 1.0;
+      b1_ = 0.0;
+      b2_ = 0.0;
+      a1_ = denom > 0.0 ? -((d + 2.0 * e) / denom) : 0.0;
+      a2_ = denom > 0.0 ? (e / denom) : 0.0;
+      return;
+    }
     // THE ENGINE'S OWN WARP, at its own design rate, mapped onto the host rate so the corner is preserved.
     const double designHz = std::min(cutoffHz_ + 10.0, kDesignRate - 200.0);  // `frequency + 10.0f`
     const double wDesign = std::atan(kPi * designHz / kDesignRate);          // atan2f(f * PI, rate)
@@ -208,6 +257,8 @@ class ResonantFilter {
     a1_ = 2.0 * (w2 - 1.0) / d;
     a2_ = ((1.0 + w2) - k) / d;
   }
+
+  Mode mode_ = Mode::ConkerN64;
 
   double sampleRate_ = 48000.0;
   double cutoffHz_ = 20000.0;

@@ -831,6 +831,10 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   }
   const DecodedSample& sample = samples_[static_cast<std::size_t>(note.sampleIndex)];
   *target = Voice{};
+  target->filter.configure(static_cast<double>(config_.sampleRate));
+  if (schedule_.sourceDriver == "it" || config_.targetDriver == "it") {
+    target->filter.setMode(ResonantFilter::Mode::ImpulseTracker);
+  }
   target->active = true;
   target->noteId = note.noteId;
   target->sampleIndex = note.sampleIndex;
