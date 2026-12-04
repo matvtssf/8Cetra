@@ -1104,7 +1104,7 @@ void runRealRomSection(const std::filesystem::path& romPath) {
     unresolvedNotes += model->stats.unresolvedNotes;
     suppressedNotes += model->stats.suppressedNotes;
     if (i == 61) {
-      std::printf("  sequence 61 (the round note's 'Rock Solid'): %d track(s), %d note(s), %d tie(s), "
+      std::printf("  member 61 = Sequence 58 (the round note's 'Rock Solid'): %d track(s), %d note(s), %d tie(s), "
                   "%d tempo point(s), %.1f s\n",
                   model->stats.tracks, model->stats.notes, model->stats.ties, model->stats.tempoEvents,
                   model->stats.sequenceSeconds);
@@ -1130,10 +1130,10 @@ void runRealRomSection(const std::filesystem::path& romPath) {
     options.buildBank = false;
     const n64::ConkerSequenceEntry& entry = (*sequences)[61];
     auto sequence = n64::decodeConkerSequence(s1.subspan(entry.offset, entry.size));
-    check(sequence.ok(), "fx text: sequence 61 decodes");
+    check(sequence.ok(), "fx text: member 61 (Sequence 58) decodes");
     if (sequence.ok()) {
       auto model = n64::importConkerSequence(*sequence, *bank, samplesBlob, options);
-      check(model.ok(), "fx text: sequence 61 imports");
+      check(model.ok(), "fx text: member 61 (Sequence 58) imports");
       if (model.ok()) {
         auto reverb = n64::locateConkerFxParameters(rom);
         const std::string text = n64::conkerFxReport(model->fx, reverb.ok() ? &*reverb : nullptr);
