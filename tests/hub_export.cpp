@@ -432,8 +432,8 @@ void testPlanAndPair() {
   for (const auto& track : tracks) {
     for (const SmfEvent& event : track) {
       if (event.type == 0xFF) {
-        if (event.metaType == 0x06 && event.metaText == "LOOP_START") loopStart = true;
-        if (event.metaType == 0x06 && event.metaText == "LOOP_END") loopEnd = true;
+        if (event.metaType == 0x06 && event.metaText == "loopStart") loopStart = true;
+        if (event.metaType == 0x06 && event.metaText == "loopEnd") loopEnd = true;
         continue;
       }
       if (event.type == 0xC0) {
@@ -452,7 +452,7 @@ void testPlanAndPair() {
   }
   check(drumPrograms == std::set<int>{0}, "the kit is selected on channel 10 at the preset's own number");
   check(melodicPrograms == std::set<int>{0}, "the melodic part is selected at the preset's own number");
-  check(loopStart && loopEnd, "the loop point is marked with LOOP_START / LOOP_END");
+  check(loopStart && loopEnd, "the loop point is marked with loopStart / loopEnd");
   check(noteOns == 4, "three melodic notes plus one kit hit, minus the slur that bends the first: " +
                           std::to_string(noteOns));
   check(channel9Notes == 2, "both kit hits are on channel 10");

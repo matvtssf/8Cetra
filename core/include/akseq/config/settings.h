@@ -168,7 +168,7 @@ struct Settings {
   //   midiSf2Velocity    the hub's own velocity -> MIDI velocity (off writes a flat 100)
   //   midiSf2VolumeSlides  a level fade is written as CC11 expression rather than CC7 volume
   //   midiSf2GmEffects   the remaining lanes to their General MIDI controllers (reverb CC91, ...)
-  //   midiSf2LoopMarkers LOOP_START/LOOP_END marker events in the MIDI file
+  //   midiSf2LoopMarkers loopStart/loopEnd marker events in the MIDI file
   //   midiSf2Consolidation  the MIDI track/channel layout: "off", "pack_idle", "match_volume_pan" or
   //                         "same_instrument" (off by default because the modes change the track layout)
   std::string midiSf2Vibrato = "modulation";

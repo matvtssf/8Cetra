@@ -1343,8 +1343,8 @@ bool writeConsolidatedMidi(const std::string& path, const hub::HubScore& score, 
     }
     if (options.loopMarkers && score.timing.loop.kind != hub::HubLoopKind::None &&
         score.timing.loop.endTick > score.timing.loop.startTick) {
-      const std::string start = "LOOP_START";
-      const std::string end = "LOOP_END";
+      const std::string start = "loopStart";
+      const std::string end = "loopEnd";
       addMeta(conductor.events, score.timing.loop.startTick, 0x06,
               std::vector<std::uint8_t>(start.begin(), start.end()));
       addMeta(conductor.events, score.timing.loop.endTick, 0x06,
@@ -2188,8 +2188,8 @@ bool writePackIdleMidi(const std::string& path, const hub::HubScore& score, cons
     }
     if (options.loopMarkers && score.timing.loop.kind != hub::HubLoopKind::None &&
         score.timing.loop.endTick > score.timing.loop.startTick) {
-      const std::string start = "LOOP_START";
-      const std::string end = "LOOP_END";
+      const std::string start = "loopStart";
+      const std::string end = "loopEnd";
       addMeta(conductor, score.timing.loop.startTick, 0x06,
               std::vector<std::uint8_t>(start.begin(), start.end()));
       addMeta(conductor, score.timing.loop.endTick, 0x06,
@@ -2393,8 +2393,8 @@ bool exportMidiFromHub(const std::string& path, const hub::HubScore& score, cons
       }
       if (options.loopMarkers && score.timing.loop.kind != hub::HubLoopKind::None &&
           score.timing.loop.endTick > score.timing.loop.startTick) {
-        const std::string start = "LOOP_START";
-        const std::string end = "LOOP_END";
+        const std::string start = "loopStart";
+        const std::string end = "loopEnd";
         addMeta(events, score.timing.loop.startTick, 0x06,
                 std::vector<std::uint8_t>(start.begin(), start.end()));
         addMeta(events, score.timing.loop.endTick, 0x06, std::vector<std::uint8_t>(end.begin(), end.end()));
