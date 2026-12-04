@@ -526,6 +526,29 @@ void testSplitLaneReanchorsPitchSlides() {
   check(!spuriousPitchShift, "split-slide: no bogus large 0xD8 tuning shift on upper chord lane");
 }
 
+void testSameDriverItNnaDoesNotTriggerAdaptation() {
+  using namespace akseq::hub;
+  const AdaptationTargetLimits limits = targetLimitsForDriver("it");
+  check(limits.maxTracks == 64 && limits.maxVoices == 256,
+        "it->it: IT target reports 64 channels and 256 virtual voices");
+
+  HubScore score;
+  score.provenance.sourceDriver = "it";
+  score.timing.ticksPerQuarter = 24;
+  score.timing.lengthTicks = 192;
+  HubTrack nnaCymbal;
+  nnaCymbal.id = 4;
+  // Simulate IT NNA=Continue one-shot cymbal tails overlapping on a single channel (rocksolid.it).
+  for (int i = 0; i < 4; ++i) {
+    nnaCymbal.notes.push_back(HubNote{i * 12, 96, 60.0, 1.0, false});
+  }
+  score.tracks.push_back(std::move(nnaCymbal));
+
+  const AdaptationAnalysis analysis = analyzeAdaptation(score, nullptr, "it");
+  check(!analysis.needsChordAdaptation, "it->it: NNA overlap on same IT driver never triggers chord adaptation");
+  check(!analysis.needsAnyAdaptation, "it->it: same-driver IT open needs no adaptation modal");
+}
+
 }  // namespace
 
 int main() {
@@ -536,6 +559,7 @@ int main() {
   testSampleRamAutoFitAndPitch();
   testHardwareDowngradeGating();
   testSplitLaneReanchorsPitchSlides();
+  testSameDriverItNnaDoesNotTriggerAdaptation();
 
   std::printf("hub_adaptation: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

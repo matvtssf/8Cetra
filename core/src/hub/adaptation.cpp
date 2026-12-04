@@ -1370,7 +1370,7 @@ AdaptationTargetLimits targetLimitsForDriver(std::string_view targetDriverId) {
   const config::TargetVoiceBudget vBudget = config::targetVoiceBudget(targetDriverId);
   const TargetBankBudget bBudget = targetBankBudget(targetDriverId);
 
-  limits.maxVoices = vBudget.voices > 0 ? vBudget.voices : prof.voices;
+  limits.maxVoices = std::max(vBudget.voices, prof.voices);
   limits.maxTracks = vBudget.maxTracks > 0
                          ? vBudget.maxTracks
                          : ((vBudget.oneToOne && limits.maxVoices > 0) ? limits.maxVoices : 0);
@@ -1462,6 +1462,9 @@ AdaptationAnalysis analyzeAdaptation(const HubScore& score, const play::AkaoBank
   a.peakTick = poly.peakTick;
 
   const bool downgrade = isHardwareDowngrade(score.provenance.sourceDriver, targetDriverId);
+  const bool sameDriver = !score.provenance.sourceDriver.empty() &&
+                          normalizeLowerAscii(score.provenance.sourceDriver) ==
+                              normalizeLowerAscii(targetDriverId);
 
   HubScore bakedPreview = score;
   if (downgrade && !a.limits.supportsMultisample) {
@@ -1507,7 +1510,7 @@ AdaptationAnalysis analyzeAdaptation(const HubScore& score, const play::AkaoBank
     a.tracks.push_back(std::move(ts));
   }
 
-  if (a.limits.monophonicTracks && a.polyphonicTrackCount > 0) {
+  if (!sameDriver && a.limits.monophonicTracks && a.polyphonicTrackCount > 0) {
     a.needsChordAdaptation = true;
     a.warnings.push_back(std::to_string(a.polyphonicTrackCount) +
                          " track(s) contain overlapping chord notes (naive mono split expands " +
