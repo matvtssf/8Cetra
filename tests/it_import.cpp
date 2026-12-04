@@ -1858,6 +1858,44 @@ void testNnaContinue() {
     check(firstNoteTicks(loopedImport.value) == 6,
           "NNA continue, looped: the first note is still cut at the next note");
   }
+
+  // NNA belongs to the CURRENTLY SOUNDING note's instrument, not the incoming note's instrument:
+  // e.g. 909 Crash (NNA 1 Continue) followed on the same channel by 808 Snare (NNA 0 Cut) lets Crash ring.
+  Module crashThenSnare = baseModule(1, 4);
+  addTone(crashThenSnare);
+  crashThenSnare.samples[0].lengthFrames = 44100;
+  crashThenSnare.samples[0].c5Speed = 44100;  // 1 s = 50 ticks at 125 bpm
+  crashThenSnare.instruments[0].nna = 1;       // Continue (Crash)
+  addIdentityInstrument(crashThenSnare);
+  crashThenSnare.instruments[1].nna = 0;  // Cut (Snare)
+  setNote(crashThenSnare, 0, 0, 60, 1);
+  setNote(crashThenSnare, 1, 0, 62, 2);
+  const auto crashImport = akseq::codec::it::importIt(crashThenSnare, options);
+  check(crashImport.ok(), "NNA continue (Ins1) -> cut (Ins2): import succeeds");
+  if (crashImport.ok()) {
+    check(crashImport.value.stats.nnaContinuedNotes == 1,
+          "NNA continue (Ins1) -> cut (Ins2): old Continue note is NOT cut by incoming Cut note");
+    check(firstNoteTicks(crashImport.value) > 6,
+          "NNA continue (Ins1) -> cut (Ins2): Crash tail extends past the Snare row");
+  }
+
+  Module cutThenContinue = baseModule(1, 4);
+  addTone(cutThenContinue);
+  cutThenContinue.samples[0].lengthFrames = 44100;
+  cutThenContinue.samples[0].c5Speed = 44100;
+  cutThenContinue.instruments[0].nna = 0;  // Cut (old note)
+  addIdentityInstrument(cutThenContinue);
+  cutThenContinue.instruments[1].nna = 1;  // Continue (incoming note)
+  setNote(cutThenContinue, 0, 0, 60, 1);
+  setNote(cutThenContinue, 1, 0, 62, 2);
+  const auto cutFirstImport = akseq::codec::it::importIt(cutThenContinue, options);
+  check(cutFirstImport.ok(), "NNA cut (Ins1) -> continue (Ins2): import succeeds");
+  if (cutFirstImport.ok()) {
+    check(cutFirstImport.value.stats.nnaContinuedNotes == 0,
+          "NNA cut (Ins1) -> continue (Ins2): old Cut note IS cut by incoming note");
+    check(firstNoteTicks(cutFirstImport.value) == 6,
+          "NNA cut (Ins1) -> continue (Ins2): old Cut note stops at tick 6");
+  }
 }
 
 void testVolumeFadeInFromZero() {

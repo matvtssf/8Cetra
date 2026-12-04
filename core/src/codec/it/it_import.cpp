@@ -451,6 +451,7 @@ struct ChannelState {
   int noteRecord = -1;
   int noteStartTick = 0;
   int scheduledCutTick = -1;
+  int activeNna = 0;  // NNA of the currently sounding note (instrument's +0x11 or S73..S76 override)
   int writtenNote = -1;
   int modelKey = -1;
   int glideTargetKey = -1;
@@ -1433,22 +1434,22 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
     state.releasing = false;
     state.noteRecord = -1;
     state.scheduledCutTick = -1;
+    state.activeNna = 0;
   };
 
   const auto startNote = [&](int channel, int tick, int writtenKey, const CellResolution& resolution,
                              int velocity) {
     ChannelState& state = states[static_cast<std::size_t>(channel)];
     if (state.noteActive) {
-      // NEW NOTE ACTION (IT instrument header +0x11). NNA 1 = CONTINUE: the sounding note is not stopped.
+      // NEW NOTE ACTION (IT instrument header +0x11). NNA belongs to the CURRENTLY SOUNDING note
+      // (set when that note began, or updated by S73..S76), NOT the incoming note's instrument: e.g., when
+      // an NNA 1 Continue cymbal (Ins 9) is followed on the same channel by an NNA 0 Cut snare (Ins 7),
+      // the crash continues ringing instead of being cut by the snare's NNA.
       // The model is one note per track, so a continued note can only be left to its natural end; that is
       // exact for a ONE-SHOT sample (the 909 Crash, clap and open hat in rocksolid are all NNA 1 and
       // non-looping, and used to be cut at the next note). A looping sample is still cut, because holding it
       // to the song end would be worse than the cut; that limit is reported in the diagnostics.
-      int nna = 0;
-      if (resolution.instrumentNumber > 0 &&
-          resolution.instrumentNumber <= static_cast<int>(module.instruments.size())) {
-        nna = module.instruments[static_cast<std::size_t>(resolution.instrumentNumber - 1)].nna;
-      }
+      int nna = state.activeNna;
       bool oldIsOneShot = false;
       int oldNaturalTicks = 1;
       if (state.noteRecord >= 0 &&
@@ -1478,6 +1479,10 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
               sim.notes[static_cast<std::size_t>(channel)][static_cast<std::size_t>(state.noteRecord)];
           old.endTick = old.tick + oldNaturalTicks;
         }
+        if (state.slurActive) {
+          pushBaked(channel, tick, 0xCD, Category::Control, "SlurOff", {});
+          state.slurActive = false;
+        }
         ++stats.nnaContinuedNotes;
         state.noteActive = false;  // the new note becomes the channel's active record
         state.noteRecord = -1;
@@ -1497,6 +1502,11 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
     state.noteActive = true;
     state.releasing = false;
     state.noteStartTick = tick;
+    state.activeNna =
+        (resolution.instrumentNumber > 0 &&
+         resolution.instrumentNumber <= static_cast<int>(module.instruments.size()))
+            ? module.instruments[static_cast<std::size_t>(resolution.instrumentNumber - 1)].nna
+            : 0;
     state.writtenNote = writtenKey;
     state.modelKey = resolution.modelKey;
     state.velocity = velocity;
@@ -2254,7 +2264,8 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
                 finish(Disposition::Dropped);  // past-note cut/off/fade: one-note-per-track cuts them anyway
                 break;
               case 3: case 4: case 5: case 6:
-                finish(Disposition::Approximated);  // NNA set: the model is one note per track
+                if (state.noteActive) state.activeNna = value - 3;
+                finish(Disposition::Carried);  // S73..S76: set current foreground note's NNA (Cut/Continue/Off/Fade)
                 break;
               case 7: state.volumeEnvForcedOff = true; state.volumeEnv.enabled = false; finish(Disposition::Carried); break;
               case 8: state.volumeEnvForcedOff = false; finish(Disposition::Carried); break;
