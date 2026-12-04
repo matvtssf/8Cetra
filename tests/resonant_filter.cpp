@@ -236,6 +236,37 @@ int main() {
     check(peak < 16.0, "7: no runaway (a peak under 16.0 for a 0.5 input)", std::to_string(peak));
   }
 
+  // ---- [8] IMPULSE TRACKER FLOOR & CEILING CALIBRATION ---------------------------------------------
+  std::printf("\n--- [8] Mode::ImpulseTracker clamps external cutoffs to Z00 (130.8 Hz)..Z7F (5123 Hz) ---\n");
+  {
+    ResonantFilter itFilter;
+    itFilter.configure(kSampleRate);
+    itFilter.setMode(ResonantFilter::Mode::ImpulseTracker);
+    itFilter.setEnabled(true);
+
+    const double floorHz = ResonantFilter::itCutoffHzForValue(0.0);
+    const double ceilHz = ResonantFilter::itCutoffHzForValue(127.0);
+    itFilter.setFromEngineAmount(25.0, 20);
+    itFilter.snapSmoothing();
+    check(std::fabs(itFilter.cutoffHz() - floorHz) < 1e-3,
+          "8: cutoff below Z00 clamps to IT's 130.813 Hz floor");
+    const double magAtFloor = itFilter.magnitudeAt(floorHz);
+    const double magAt30 = itFilter.magnitudeAt(30.0);
+    check(magAtFloor > 0.5 && magAt30 > 0.9,
+          "8: clamped Z00 filter preserves bass instead of attenuating at 25 Hz",
+          std::to_string(magAtFloor));
+
+    itFilter.setFromEngineAmount(18000.0, 20);
+    itFilter.snapSmoothing();
+    check(std::fabs(itFilter.cutoffHz() - ceilHz) < 1e-3,
+          "8: cutoff above Z7F clamps to IT's 5123.38 Hz ceiling");
+
+    itFilter.setFromEngineAmount(1000.0, 40);
+    itFilter.snapSmoothing();
+    check(std::fabs(itFilter.cutoffHz() - 1000.0) < 1e-3,
+          "8: in-band cutoff preserves exact corner inside IT band");
+  }
+
   std::printf("\nresonant_filter: %s (%d check(s), %d failure(s))\n", g_failures == 0 ? "PASS" : "FAIL",
               g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

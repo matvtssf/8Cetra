@@ -3747,6 +3747,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
           sample.sampleRate = 44100u;
           sample.rootKey = bank_->articulations[idx].unityKey;
           sample.tuneCents = bank_->articulations[idx].fineTuneCents;
+          sample.storedRateHz = bank_->articulations[idx].storedRateHz;
         }
       }
       activeGcPlan = &synthesizedGcPlan;

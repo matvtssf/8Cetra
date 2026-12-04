@@ -95,6 +95,8 @@ class ResonantFilter {
   void setMode(Mode mode) noexcept {
     if (mode == mode_) return;
     mode_ = mode;
+    cutoffHz_ = clampCutoffHz(cutoffHz_);
+    targetCutoff_ = clampCutoffHz(targetCutoff_);
     update();
   }
 
@@ -107,8 +109,7 @@ class ResonantFilter {
   // gets the engine's corner without repeating the constant).
   void setCutoffHz(double cutoffHz) noexcept {
     smoothing_ = false;
-    const double maxHz = mode_ == Mode::ImpulseTracker ? std::max(100.0, sampleRate_ * 0.49) : (kDesignRate - 200.0);
-    const double clamped = std::clamp(cutoffHz, 1.0, maxHz);
+    const double clamped = clampCutoffHz(cutoffHz);
     if (clamped == cutoffHz_) return;
     cutoffHz_ = clamped;
     targetCutoff_ = clamped;
@@ -141,8 +142,7 @@ class ResonantFilter {
   // values immediately, which is what the tests and the note-on path want; an enabled one stores the target and
   // `process` moves cutoff/Q/trim toward it over about 2 ms (updating coefficients every 8 samples).
   void setFromEngineAmount(double cutoffHz, int amount) noexcept {
-    const double maxHz = mode_ == Mode::ImpulseTracker ? std::max(100.0, sampleRate_ * 0.49) : (kDesignRate - 200.0);
-    const double targetCutoff = std::clamp(cutoffHz, 1.0, maxHz);
+    const double targetCutoff = clampCutoffHz(cutoffHz);
     const double targetQ =
         mode_ == Mode::ImpulseTracker ? itQualityFactorForAmount(amount) : qForAmount(amount);
     const double targetTrim = mode_ == Mode::ImpulseTracker ? 1.0 : trimForAmount(amount);
@@ -234,6 +234,16 @@ class ResonantFilter {
   }
 
  private:
+  [[nodiscard]] double clampCutoffHz(double cutoffHz) const noexcept {
+    if (mode_ == Mode::ImpulseTracker) {
+      // IT 2.14 Z00..Z7F covers 130.813 Hz..5123.38 Hz; clamp external sources into that physical band.
+      const double minHz = itCutoffHzForValue(0.0);
+      const double maxHz = std::min(itCutoffHzForValue(127.0), std::max(minHz, sampleRate_ * 0.49));
+      return std::clamp(cutoffHz, minHz, maxHz);
+    }
+    return std::clamp(cutoffHz, 1.0, kDesignRate - 200.0);
+  }
+
   void update() noexcept {
     if (mode_ == Mode::ImpulseTracker) {
       // Jeffrey Lim's Impulse Tracker 2.14 (WAV.MIX / Q.INC) 2-pole resonant low-pass:
@@ -243,7 +253,7 @@ class ResonantFilter {
       //   e     = r * r
       //   denom = 1 + d + e               (= q2 * (1 + r) + r^2 > 0, unconditionally stable)
       //   y[n]  = (1 / denom) * x[n] + ((d + 2e) / denom) * y[n-1] - (e / denom) * y[n-2]
-      const double fc = std::clamp(cutoffHz_, 1.0, std::max(100.0, sampleRate_ * 0.49));
+      const double fc = clampCutoffHz(cutoffHz_);
       const double r = sampleRate_ / (2.0 * kPi * fc);
       const double q2 = std::clamp(q_, 0.01, 2.0);
       const double d = q2 * r + (q2 - 1.0);

@@ -284,6 +284,7 @@ class SdspEngine {
     std::size_t loopEnd = 0;
     bool looping = false;
     double sourceRate = 32000.0;
+    double filterRateHz = 0.0;  // source articulation stored rate when PSX bank folded rate into rootKey (0 = sourceRate)
     int rootKey = 60;
     int tuneCents = 0;  // the row's fine tuning, applied to the pitch alongside the key (Player::pitchFor parity)
     // THE SOURCE'S OWN PITCH (an IT import): when true, the plan's HubSample rate/root key do not override these,

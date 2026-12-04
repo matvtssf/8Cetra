@@ -106,6 +106,7 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
     const int rootKey = static_cast<int>(std::lround(native.rootKeyFull));
     sample.rootKey = rootKey;
     sample.tuneCents = static_cast<int>(std::lround((static_cast<double>(rootKey) - native.rootKeyFull) * 100.0));
+    sample.storedRateHz = 0;  // native.rootKeyFull already unfolded encodedRate vs 44100 Hz
     ++declaredSamples;
   }
   for (ScheduleTrack& track : nativePlan.tracks) {

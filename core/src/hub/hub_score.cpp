@@ -301,7 +301,7 @@ Json writeInstrument(const HubInstrument& instrument) {
 }
 
 Json writeSample(const HubSample& sample) {
-  return Json::objectValue({
+  std::vector<std::pair<std::string, Json>> fields{
       {"id", text(sample.id)},
       {"name", text(sample.name)},
       {"encoding", text(sample.encoding)},
@@ -313,7 +313,9 @@ Json writeSample(const HubSample& sample) {
                                   {"end", integer(sample.loop.end)},
                                   {"repeat", Json::booleanValue(sample.loop.repeat)}})},
       {"data_ref", text(sample.dataRef)},
-  });
+  };
+  if (sample.storedRateHz > 0) fields.emplace_back("stored_rate_hz", integer(sample.storedRateHz));
+  return Json::objectValue(std::move(fields));
 }
 
 Json writeFidelity(const HubFidelityEntry& entry) {
@@ -884,7 +886,15 @@ bool readSample(const Json& object, const std::string& path, HubSample* out, std
   }
   out->loop.start = static_cast<std::uint32_t>(start);
   out->loop.end = static_cast<std::uint32_t>(end);
-  return readString(member(object, "data_ref", path, error), path + ".data_ref", &out->dataRef, error);
+  if (!readString(member(object, "data_ref", path, error), path + ".data_ref", &out->dataRef, error)) {
+    return false;
+  }
+  if (const Json* storedRate = object.find("stored_rate_hz"); storedRate != nullptr) {
+    std::int64_t rate = 0;
+    if (!readInt(storedRate, path + ".stored_rate_hz", &rate, error, 0, 1000000)) return false;
+    out->storedRateHz = static_cast<std::uint32_t>(rate);
+  }
+  return true;
 }
 
 }  // namespace

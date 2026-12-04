@@ -56,6 +56,7 @@
 #include "akseq/play/n64_renderer.h"
 #include "akseq/play/player.h"
 #include "akseq/play/resonant_filter.h"
+#include "akseq/play/sdsp_engine.h"
 #include "akseq/hub/psx_projection.h"
 
 #include <algorithm>
@@ -2167,6 +2168,92 @@ void runRealRomSection(const std::filesystem::path& romPath) {
                 const double bypassed2k = dftMag(l, 32000, 40000, 2000.0);
                 check(bypassed2k > filtered2k * 4.0,
                       "5j: N64Renderer CC33=0 bypass restores high frequencies after low-pass filtering");
+              }
+
+              // Output driver = Impulse Tracker on a Conker source must unfold storedRateHz into noteHz
+              // and clamp Mode::ImpulseTracker to IT's 130.813 Hz (Z00) floor.
+              {
+                akseq::codec::akao::Sequence itSeq = synSeq;
+                akseq::codec::akao::Event resEvt;
+                resEvt.tick = 0;
+                resEvt.opcode = akseq::codec::akao::kFilterResonanceOpcode;
+                resEvt.category = akseq::codec::akao::Category::Control;
+                resEvt.operandBytes = 1;
+                resEvt.raw[0] = 10;
+                akseq::codec::akao::Event cutEvt;
+                cutEvt.tick = 0;
+                cutEvt.opcode = akseq::codec::akao::kFilterCutoffOpcode;
+                cutEvt.category = akseq::codec::akao::Category::Control;
+                cutEvt.operandBytes = 1;
+                cutEvt.raw[0] = 16;  // keyBase 60 -> 27.5 Hz un-clamped, must clamp to Z00 (130.8 Hz)
+                itSeq.tracks[0].events.insert(itSeq.tracks[0].events.begin() + 1, cutEvt);
+                itSeq.tracks[0].events.insert(itSeq.tracks[0].events.begin() + 1, resEvt);
+
+                play::AkaoBank psxBank;
+                play::AkaoArticulation rateArt;
+                rateArt.unityKey = 72;       // +12 folded for 22050 Hz stored in 44100 Hz PSX bank
+                rateArt.storedRateHz = 22050;
+                psxBank.articulations.push_back(rateArt);
+                psxBank.programMap.push_back(0);
+                auto itProj = akseq::hub::projectPsxSequence(itSeq, &psxBank, po);
+                auto itPlan = play::scheduleFromHub(itProj.score);
+
+                std::vector<std::int16_t> pcm44(44100, 0);
+                for (std::size_t i = 0; i < pcm44.size(); ++i) {
+                  const double t = static_cast<double>(i) / 44100.0;
+                  const double s = std::sin(kTwoPi * 30.0 * t) + std::sin(kTwoPi * 260.0 * t);
+                  pcm44[i] = static_cast<std::int16_t>(s * 8000.0);
+                }
+                // Note at key 60 plays pcm44 at half speed (22050 Hz -> tones land at 15 Hz and 130 Hz).
+                play::SdspEngineConfig sdspCfg;
+                sdspCfg.sampleRate = 48000;
+                sdspCfg.maxVoices = 8;
+                sdspCfg.targetDriver = "it";
+                play::SdspSampleSource src;
+                src.pcm = pcm44;
+                src.looped = true;
+                src.loopStartSamples = 0;
+                src.loopEndSamples = pcm44.size();
+                sdspCfg.samples.push_back(src);
+                play::SdspEngine itEngine;
+                std::string sdspErr;
+                check(itEngine.configure(sdspCfg, itPlan, &sdspErr),
+                      "5j: SdspEngine configures Conker->IT floor probe");
+                if (itEngine.configure(sdspCfg, itPlan, &sdspErr)) {
+                  std::vector<float> outL(48000, 0.0f), outR(48000, 0.0f);
+                  itEngine.render(outL.data(), outR.data(), 48000);
+                  const double dbAt130 = 20.0 * std::log10(
+                      std::max(1e-9, dftMag(outL, 24000, 48000, 130.0) /
+                                     std::max(1e-9, dftMag(outL, 24000, 48000, 15.0))));
+                  // At Z00 (130.8 Hz) with Q~0.8, 130 Hz is within ~4 dB of 15 Hz; at 27.5 Hz it would be <-25 dB.
+                  check(dbAt130 > -6.0,
+                        "5j: Conker->IT clamps low cutoff at 130.8 Hz Z00 floor instead of 27.5 Hz");
+                }
+
+                // CC34=64 (0 semitones) on key 60 with unityKey 72 & storedRateHz 22050 -> corner must be 440 Hz, not 220 Hz.
+                itSeq.tracks[0].events[2].raw[0] = 64;
+                auto midProj = akseq::hub::projectPsxSequence(itSeq, &psxBank, po);
+                auto midPlan = play::scheduleFromHub(midProj.score);
+                for (std::size_t i = 0; i < pcm44.size(); ++i) {
+                  const double t = static_cast<double>(i) / 44100.0;
+                  // At half-speed playback (key 60, unity 72), 40 Hz plays at 20 Hz and 880 Hz plays at 440 Hz.
+                  const double s = std::sin(kTwoPi * 40.0 * t) + std::sin(kTwoPi * 880.0 * t);
+                  pcm44[i] = static_cast<std::int16_t>(s * 8000.0);
+                }
+                sdspCfg.samples[0].pcm = pcm44;
+                play::SdspEngine midEngine;
+                if (midEngine.configure(sdspCfg, midPlan, &sdspErr)) {
+                  std::vector<float> outL(48000, 0.0f), outR(48000, 0.0f);
+                  midEngine.render(outL.data(), outR.data(), 48000);
+                  const double dbAt440 = 20.0 * std::log10(
+                      std::max(1e-9, dftMag(outL, 24000, 48000, 440.0) /
+                                     std::max(1e-9, dftMag(outL, 24000, 48000, 20.0))));
+                  // At 440 Hz IT corner with amount 10 (q2=0.806 -> |H(fc)| ~ 1/q2 = +1.9 dB), 440 Hz is ~+1.9 dB;
+                  // at an un-unfolded 220 Hz corner it would be ~-10.6 dB.
+                  check(dbAt440 > 0.0 && dbAt440 < 4.0,
+                        "5j: Conker->IT unfolds storedRateHz so CC34=64 centers at 440 Hz rather than 220 Hz (dB=" +
+                            std::to_string(dbAt440) + ")");
+                }
               }
             }
           }

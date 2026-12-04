@@ -238,6 +238,9 @@ struct HubSample {
   std::uint32_t encodedBytes = 0;
   HubSampleLoop loop;
   std::string dataRef;  // e.g. "embedded:0" for the `.8CT` blob, "" when not stored
+  // Source articulation stored rate (e.g. N64 22050 Hz when PSX ADPCM bank folds rate shift into rootKey).
+  // 0 when same as sampleRate; used so key-tracked filter base keys recover the driver's physical keyBase.
+  std::uint32_t storedRateHz = 0;
 };
 
 struct HubFidelityEntry {

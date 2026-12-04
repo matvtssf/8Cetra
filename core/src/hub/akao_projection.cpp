@@ -1142,6 +1142,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
         sample.sampleRate = articulationSampleRate(articulation, profile);
         sample.rootKey = articulation.unityKey;
         sample.tuneCents = articulation.fineTuneCents;
+        sample.storedRateHz = articulation.storedRateHz;
       }
       // A cartridge bank row states its original BRR size; a bank built by hand states nothing (0 = unknown).
       sample.encodedBytes = articulation.sourceBrrBytes;
