@@ -1455,14 +1455,16 @@ class SpuChannelStrip : public QWidget {
 
   [[nodiscard]] static constexpr int singleRowWidth() { return 24 * kCellW + 23 * kCellGap + 2; }
 
-  // HOW MANY CELLS THE STRIP DRAWS (the user, 2026-10-22): 8 (SFC), 16 (N64), 24 (PSX, the default) or
-  // 48 (PS2 — the two cores as two rows of 24, core 0 above core 1). The single hardware-mode label
-  // on the right edge names the same profile; `TransportBar::setSystemProfile` is the one write.
+  // HOW MANY CELLS THE STRIP DRAWS (the user, 2026-10-22): 8 (SFC), 16 (N64), 24 (PSX, the default),
+  // 48 (PS2 — the two cores as two rows of 24), or 64 (PC/IT — two rows of 32 tracker channels).
   void setCellCount(int count) {
-    const int wanted = (count >= 48) ? 48 : (count <= 8 ? 8 : (count <= 16 ? 16 : 24));
+    const int wanted =
+        (count >= 64) ? 64 : (count >= 48) ? 48 : (count <= 8 ? 8 : (count <= 16 ? 16 : 24));
     if (wanted == cellCount_) return;
     cellCount_ = wanted;
-    if (wanted == 48) {
+    if (wanted == 64) {
+      setColumns(32);
+    } else if (wanted == 48) {
       setColumns(24);
     } else if (wanted == 16) {
       setColumns(16);
@@ -1484,10 +1486,10 @@ class SpuChannelStrip : public QWidget {
   [[nodiscard]] VuMode mode() const { return mode_; }
 
   void setColumns(int columns) {
-    // THE CELL COUNT FORCES THE ARRANGEMENT when it is 8, 16 or 48: PS2 draws two FULL-height rows
-    // of 24 (core 0 / core 1), N64 draws sixteen cells, and SFC draws eight cells — none follows the width
-    // rule the 24-cell PSX view uses.
-    const int wanted = (cellCount_ == 48) ? 24
+    // THE CELL COUNT FORCES THE ARRANGEMENT when it is 8, 16, 48 or 64: PC/IT draws two rows of 32,
+    // PS2 draws two FULL-height rows of 24, N64 draws sixteen cells, and SFC draws eight cells.
+    const int wanted = (cellCount_ == 64) ? 32
+                     : (cellCount_ == 48) ? 24
                      : (cellCount_ == 16) ? 16
                      : (cellCount_ == 8)  ? 8
                      : (columns >= 24 ? 24 : 12);
@@ -1611,12 +1613,23 @@ class SpuChannelStrip : public QWidget {
   // In dynamic mode the tooltip becomes a mapping summary: which hardware voice is serving which track,
   // and how many notes the allocator had to drop (docs/83 Section 4). Rebuilt only when something changes,
   // because it is called from the render-polled path.
+  void setVirtualVoiceUsage(int active, int capacity) {
+    if (active == virtualActive_ && capacity == virtualCapacity_) return;
+    virtualActive_ = std::max(0, active);
+    virtualCapacity_ = std::max(0, capacity);
+    refreshEngagementTip();
+  }
+
   void refreshEngagementTip() {
-    if (!dynamic_) {
+    if (!dynamic_ && virtualCapacity_ <= 64) {
       retranslate();
       return;
     }
-    QString tip = uiText("transport.channels.dyn.hint");
+    QString tip = dynamic_ ? uiText("transport.channels.dyn.hint") : uiText("transport.channels.hint");
+    if (virtualCapacity_ > 64) {
+      tip += QLatin1Char('\n') +
+             uiText("transport.channels.vv").arg(QString::number(virtualActive_), QString::number(virtualCapacity_));
+    }
     int engaged = 0;
     QStringList mapping;
     for (std::size_t i = 0; i < kChannels; ++i) {
@@ -1626,9 +1639,9 @@ class SpuChannelStrip : public QWidget {
         mapping << QStringLiteral("%1>T%2").arg(static_cast<int>(i) + 1).arg(static_cast<int>(tracks_[i]) + 1);
       }
     }
-    if (!mapping.isEmpty()) tip += QLatin1Char('\n') + mapping.join(QLatin1Char(' '));
-    if (engaged > mapping.size()) tip += QStringLiteral(" ...");
-    if (drops_ > 0) {
+    if (dynamic_ && !mapping.isEmpty()) tip += QLatin1Char('\n') + mapping.join(QLatin1Char(' '));
+    if (dynamic_ && engaged > mapping.size()) tip += QStringLiteral(" ...");
+    if (dynamic_ && drops_ > 0) {
       tip += QLatin1Char('\n') + uiText("transport.channels.dyn.drops").arg(QString::number(drops_));
     }
     setToolTip(tip);
@@ -1644,11 +1657,7 @@ class SpuChannelStrip : public QWidget {
   }
 
  protected:
-  // 48, not 24 -- the strip holds BOTH PS2 cores' meters now (kChannels below). The name cannot be
-  // spelled here because kChannels is declared further down the class and a return type is not a
-  // function body, so the two sites must agree by hand; this hard-coded 24 is the regression that
-  // made the PS2 rows unreadable.
-  [[nodiscard]] const std::array<std::uint16_t, 48>& activeLevels() const {
+  [[nodiscard]] const std::array<std::uint16_t, 64>& activeLevels() const {
     return (mode_ == VuMode::Adsr) ? adsrLevels_
            : (mode_ == VuMode::ChannelVolume) ? volLevels_
                                               : fullLevels_;
@@ -1659,33 +1668,23 @@ class SpuChannelStrip : public QWidget {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
     const auto& levels = activeLevels();
-    // Same arrangement rule as setColumns: PS2 (48) is two full-height rows of 24; SFC (8) and
-    // N64 (16) are one full-height row (matching the PSX single-row height, the user's 2026-10-22 fix).
     const int rows = (cellCount_ >= 48) ? 2 : ((cellCount_ == 8 || cellCount_ == 16 || columns_ >= 24) ? 1 : 2);
+    const int cellW = (columns_ >= 32) ? kCellW64 : kCellW;
     const int cellH = (cellCount_ >= 48 || rows == 1) ? kCellH1 : kCellH2;
     const int numH = (rows == 1) ? kNumberH1 : kNumberH2;
     const int rowStride = cellH + numH + 1 + kCellGap;
-    // THE SHORTER ROWS ARE CENTRED IN THE STRIP'S FULL WIDTH (the user, 2026-10-22: "the vu
-    // meters should just center" — the widget stays singleRowWidth() wide so the pane does not
-    // reflow, and the 8- or 12-cell row is drawn centred inside it).
     const int rowWidth =
-        columns_ * kCellW + (columns_ > 0 ? (columns_ - 1) * kCellGap : 0);
+        columns_ * cellW + (columns_ > 0 ? (columns_ - 1) * kCellGap : 0);
     const int xOrigin = std::max(1, (width() - rowWidth) / 2);
 
     QFont numFont = font();
-    numFont.setPixelSize(7);
+    numFont.setPixelSize(columns_ >= 32 ? 6 : 7);
     numFont.setWeight(QFont::DemiBold);
 
     for (std::size_t i = 0; i < static_cast<std::size_t>(cellCount_); ++i) {
       const int col = static_cast<int>(i) % columns_;
       const int row = static_cast<int>(i) / columns_;
-      // INTEGRAL CELL RECTS AND A CLIP PER CELL. The user's report (2026-10-18): "The VU meter has leaking
-      // pixels in each mode." The old trough was a 1px PEN stroke centred on the cell boundary, so half its
-      // width landed OUTSIDE the cell rect — a full device pixel of border colour ringing every cell at
-      // devicePixelRatio 2, in every mode (a mode only changes the bar). The trough is now a filled border
-      // inside the cell, every sub-rect is whole logical pixels, and each drawing is clipped to its own
-      // integer rect so the clip edge cannot antialias. The level mapping is unchanged.
-      const QRect cell(xOrigin + col * (kCellW + kCellGap), 1 + row * rowStride, kCellW, cellH);
+      const QRect cell(xOrigin + col * (cellW + kCellGap), 1 + row * rowStride, cellW, cellH);
       const bool lit = (mask_ & (std::uint64_t{1} << i)) != 0;
       // BEYOND THE SELECTED OUTPUT TARGET'S CHANNELS (docs/87 §3). Channels are 1-based on screen: with an
       // 8-channel target, cells 8..23 are the red 9-24 the user asked for. The LEVEL still draws normally —
@@ -1743,7 +1742,8 @@ class SpuChannelStrip : public QWidget {
       //
       // Clipped to its OWN label rect: the label is deliberately 4px wider than the cell so a two-digit
       // number is not cramped, and the label row is below the cell, so that rect is what owns the text.
-      const QRectF numRect(cell.x() - 2.0, cell.y() + cell.height() + 1.0, cell.width() + 4.0, numH);
+      const double pad = columns_ >= 32 ? 1.0 : 2.0;
+      const QRectF numRect(cell.x() - pad, cell.y() + cell.height() + 1.0, cell.width() + 2.0 * pad, numH);
       p.save();
       p.setClipRect(numRect.toAlignedRect());
       p.setFont(numFont);
@@ -1778,9 +1778,10 @@ class SpuChannelStrip : public QWidget {
  private:
   // The PS2 profile's voice count (2 x 24), so the arrays hold both cores' cells; the PSX/SFC
   // views read the first 24/8 entries exactly as before.
-  static constexpr std::size_t kChannels = 48;
+  static constexpr std::size_t kChannels = 64;
   static constexpr int kVoiceMax = 32767;
   static constexpr int kCellW = 14;
+  static constexpr int kCellW64 = 10;
   static constexpr int kCellH1 = 26;
   static constexpr int kNumberH1 = 9;
   static constexpr int kCellH2 = 10;
@@ -1804,6 +1805,8 @@ class SpuChannelStrip : public QWidget {
   // from `MainWindow::applyOutputTarget`. 24 = the SPU's own count = every cell normal; a lower value makes
   // the cells past it red without touching their levels.
   int channelBudget_ = static_cast<int>(kChannels);
+  int virtualActive_ = 0;
+  int virtualCapacity_ = 0;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -14676,10 +14679,9 @@ void TransportBar::setSystemProfileHandler(std::function<void(int)> handler) {
 }
 
 void TransportBar::setSystemProfile(int mode, int voiceCount) {
-  // The cell count, from one write: SFC=8 (mode 0) / PSX=24 (mode 1) / N64=16 (mode 3) / PS2=48 (mode 2) /
-  // GC=16 (mode 4) single-row cells. The mode is still recorded because the checks read it back and the
-  // handler forwards it; the strip no longer prints it — the ARAM pane beside it names the hardware.
-  mode = std::clamp(mode, 0, 4);
+  // The cell count, from one write: SFC=8 (mode 0) / PSX=24 (mode 1) / PS2=48 (mode 2) /
+  // N64=16 (mode 3) / GC=16 (mode 4) / PC-IT=64 (mode 5).
+  mode = std::clamp(mode, 0, 5);
   systemProfileMode_ = mode;
   if (channels_ != nullptr) channels_->setCellCount(voiceCount);
 }
@@ -14771,6 +14773,10 @@ void TransportBar::setChannelBudget(int channels) {
   if (channels_ != nullptr) channels_->setChannelBudget(channels);
 }
 
+void TransportBar::setVirtualVoiceUsage(int active, int capacity) {
+  if (channels_ != nullptr) channels_->setVirtualVoiceUsage(active, capacity);
+}
+
 void TransportBar::setAramUsage(long long usedBytes, long long limitBytes, long long samplesBytes,
                                      long long opcodeBytes, long long driverRuntimeBytes, long long echoBytes,
                                      const QString& driverName) {
@@ -14811,11 +14817,8 @@ int TransportBar::movingChannelCount() const {
   return channels_ == nullptr ? 0 : channels_->movingCount();
 }
 int TransportBar::soundingChannelCount() const {
-  // COUNTED FROM THE MASK THIS TRANSPORT WAS LAST GIVEN, not read back from the strip. `findChild` is not an
-  // option either: `SpuChannelStrip` has no `Q_OBJECT` — it lives in this .cpp and AUTOMOC scans headers — and
-  // `findChild` requires one, which the compiler reports as a static_assert rather than a missing symbol.
   int n = 0;
-  for (std::size_t i = 0; i < 24; ++i) {
+  for (std::size_t i = 0; i < 64; ++i) {
     if ((channelMask_ & (std::uint64_t{1} << i)) != 0) ++n;
   }
   return n;
@@ -14853,6 +14856,9 @@ VuStripProfile vuStripProfileForDriver(const akseq::config::MusicSystemDriver* d
     // A GAMECUBE TARGET DRAWS ITS OWN 16 CELLS (the user, 2026-11-14). Falling through to the 24-cell PSX view
     // drew channels 17-24 only to tint them red; the other non-PS drivers draw their own voice count instead.
     return {4, static_cast<int>(driver->budget.channels)};
+  }
+  if (akseq::config::driverChipLabel(*driver) == "PC") {
+    return {5, static_cast<int>(driver->budget.channels)};
   }
   return {1, 24};
 }
@@ -14910,59 +14916,55 @@ void MainWindow::updateChannelMeters() {
   // audition stops. Every branch below feeds on every poll, so "no source" has to be a state the strip is told
   // about too — a dark strip is the honest answer, a frozen lit one is not.
   if (!previewing && (!hasSong() || !playback_.hasPlayer())) {
-    std::uint16_t silent[48] = {};
-    std::uint8_t noTracks[24];
+    std::uint16_t silent[64] = {};
+    std::uint8_t noTracks[64];
     for (std::uint8_t& track : noTracks) track = 0xFF;
-    transport_->setSoundingLevels(0, silent, 48);
-    transport_->setChannelEngagement(noTracks, 24, 0, false);
+    transport_->setSoundingLevels(0, silent, 64);
+    transport_->setChannelEngagement(noTracks, 64, 0, false);
+    transport_->setVirtualVoiceUsage(0, 0);
     return;
   }
-  // HOW MANY CELLS THE SOUNDING HARDWARE CAN FILL (docs/87 §3): 24 by default, 8 for an SFC session, 48 for
-  // PS2 (both cores) — and while a preview plays, the PREVIEW TARGET's count, so an ff7/ffx audition under
-  // an SNES session is fed past the session's 8 voices instead of showing only the first eight. The same
-  // mapping the strip was dressed with above, so the feed and the drawn cells cannot disagree.
   int hwVoices = sessionProfile_ ? static_cast<int>(sessionProfile_->voices) : 24;
   if (previewing) {
     hwVoices = vuStripProfileForDriver(akseq::config::driverById(previewTargetDriverId_)).voices;
   }
-  std::uint16_t adsr[48] = {};
-  std::uint16_t vol[48] = {};
-  std::uint16_t full[48] = {};
-  // WHICH TRACK EACH DYNAMIC CHANNEL IS PLAYING (docs/83 Section 4). Read from the Player's own published
-  // allocator state, not from the sequence: a display derived from a different source than the audio is a
-  // meter that lies. In OneToOne mode the array is the fixed mapping and the strip keeps its channel numbers.
-  std::uint8_t engagedTracks[24] = {};
+  hwVoices = std::clamp(hwVoices, 1, 64);
+  std::uint16_t adsr[64] = {};
+  std::uint16_t vol[64] = {};
+  std::uint16_t full[64] = {};
+  std::uint8_t engagedTracks[64];
+  for (std::uint8_t& track : engagedTracks) track = 0xFF;
   std::uint64_t mask = 0;
   std::uint32_t drops = 0;
   bool dynamicAllocation = false;
   if (previewing) {
     const Playback::SandboxMeterSnapshot preview = playback_.sandboxMeterSnapshot();
     mask = preview.sounding;
-    // REMEMBER WHAT THE PREVIEW WAS SHOWING, so `--preview-song` can tell "the strip was fed the preview's
-    // voices at least once" from a one-frame look that happens to catch a rest between notes.
     if (mask != 0) previewFedMask_ = mask;
     for (std::size_t v = 0; v < static_cast<std::size_t>(hwVoices); ++v) {
       adsr[v] = preview.adsr[v];
       vol[v] = preview.volume[v];
       full[v] = preview.full[v];
+      engagedTracks[v] = preview.track[v];
     }
-    for (std::size_t v = 0; v < 24; ++v) engagedTracks[v] = preview.track[v];
     drops = preview.drops;
     dynamicAllocation = preview.dynamicAllocation;
+    transport_->setVirtualVoiceUsage(0, 0);
   } else {
     mask = playback_.soundingVoices();
     for (std::size_t v = 0; v < static_cast<std::size_t>(hwVoices); ++v) {
       adsr[v] = playback_.voiceLevel(v);
       vol[v] = playback_.voiceVolLevel(v);
       full[v] = playback_.voiceFullLevel(v);
+      engagedTracks[v] = playback_.voiceStatus(v).track;
     }
-    for (std::size_t v = 0; v < 24; ++v) engagedTracks[v] = playback_.voiceStatus(v).track;
     drops = playback_.dynamicDrops();
     dynamicAllocation =
         playback_.channelAllocation() == akseq::config::ChannelAllocation::LowestPriority;
+    transport_->setVirtualVoiceUsage(playback_.activeVirtualVoices(), playback_.virtualVoiceCapacity());
   }
   transport_->setSoundingLevels(mask, adsr, vol, full, hwVoices);
-  transport_->setChannelEngagement(engagedTracks, 24, drops, dynamicAllocation);
+  transport_->setChannelEngagement(engagedTracks, hwVoices, drops, dynamicAllocation);
 }
 
 void MainWindow::refreshAramPane() {
@@ -15320,6 +15322,7 @@ void MainWindow::pushOutputTargetToDisplays() {
       else if (sessionProfile_->id == "sfc") mode = 0;
       else if (sessionProfile_->id == "n64") mode = 3;
       else if (sessionProfile_->id == "gc") mode = 4;
+      else if (sessionProfile_->id == "it") mode = 5;
     } else if (akseq::config::driverChipLabel(driver) == "SNES/SFC") {
       mode = 0;
     } else if (akseq::config::driverChipLabel(driver) == "PS2") {
@@ -15328,12 +15331,14 @@ void MainWindow::pushOutputTargetToDisplays() {
       mode = 3;
     } else if (akseq::config::driverChipLabel(driver) == "GC") {
       mode = 4;
+    } else if (akseq::config::driverChipLabel(driver) == "PC") {
+      mode = 5;
     }
     const int voices =
         sessionProfile_ ? static_cast<int>(sessionProfile_->voices)
-                        : (mode == 0 ? static_cast<int>(driver.budget.channels)
-                                     : (mode == 4 ? static_cast<int>(driver.budget.channels)
-                                                  : (mode == 3 ? 16 : (mode == 2 ? 48 : 24))));
+                        : (mode == 0 || mode == 4 || mode == 5
+                               ? static_cast<int>(driver.budget.channels)
+                               : (mode == 3 ? 16 : (mode == 2 ? 48 : 24)));
     transport_->setSystemProfile(mode, voices);
   }
   // The ARAM pane's limit IS this driver's maximum, so the figures are recomputed rather than adjusted: the
@@ -15465,12 +15470,13 @@ void MainWindow::applyOutputTarget(const std::string& driverId) {
 // the Player's hardware voice ceiling for the next load. The OUTPUT driver stays whatever the
 // song resolved to; the profile is the hardware account the panes draw.
 void MainWindow::applySessionSystemMode(int mode) {
-  mode = std::clamp(mode, 0, 4);
+  mode = std::clamp(mode, 0, 5);
   const akseq::config::HardwareProfile& profile =
       mode == 0   ? akseq::config::kSfcProfile
       : mode == 2 ? akseq::config::kPs2Profile
       : mode == 3 ? akseq::config::kN64Profile
       : mode == 4 ? akseq::config::kGcProfile
+      : mode == 5 ? akseq::config::kItProfile
                   : akseq::config::kPs1Profile;
   sessionProfile_ = profile;
   // The strip's cell count and the button check-state (setSystemProfile is the one write that

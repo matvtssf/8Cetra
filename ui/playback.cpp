@@ -3186,15 +3186,29 @@ double Playback::displayTickSmoothF() {
   return player_->tickAtFrameF(estimate);
 }
 
-std::uint32_t Playback::soundingVoices() const {
+std::uint64_t Playback::soundingVoices() const {
   // ENGINE PATH: the strip reads the engine's published mask (docs/189 P3c-3 part 3) - the same contract
   // `Player::soundingVoices` provides for the PlayStation path.
   if (sdspRendererActive_.load(std::memory_order_relaxed)) {
-    return static_cast<std::uint32_t>(sdspSoundingMask_.load(std::memory_order_relaxed));
+    return sdspSoundingMask_.load(std::memory_order_relaxed);
   }
   // Forwarded, not cached: the Player publishes it atomically once per render, so there is nothing to
   // synchronise here and a cache would only add a way for the display to be stale.
-  return player_ == nullptr ? 0u : player_->soundingVoices();
+  return player_ == nullptr ? 0u : static_cast<std::uint64_t>(player_->soundingVoices());
+}
+
+int Playback::activeVirtualVoices() const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    return static_cast<int>(sdspActiveVirtualVoices_.load(std::memory_order_relaxed));
+  }
+  return 0;
+}
+
+int Playback::virtualVoiceCapacity() const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    return static_cast<int>(sdspVirtualVoiceCapacity_.load(std::memory_order_relaxed));
+  }
+  return 0;
 }
 
 std::uint16_t Playback::voiceLevel(std::size_t voice) const {
@@ -3334,6 +3348,8 @@ void Playback::clearSdspMaterial() {
   sdspScratchRight_.clear();
   sdspScratchInterleaved_.clear();
   sdspSoundingMask_.store(0, std::memory_order_relaxed);
+  sdspActiveVirtualVoices_.store(0, std::memory_order_relaxed);
+  sdspVirtualVoiceCapacity_.store(0, std::memory_order_relaxed);
   sdspAramUsage_ = SdspAramUsage{};
   for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
     sdspVoiceLevels_[slot].store(0, std::memory_order_relaxed);
@@ -3464,6 +3480,8 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   sdspEngine_.reset();
   sdspEngineFrames_ = 0;
   sdspEngineRefusal_.clear();
+  sdspActiveVirtualVoices_.store(0, std::memory_order_relaxed);
+  sdspVirtualVoiceCapacity_.store(0, std::memory_order_relaxed);
   // WHICH NATIVE RENDERER THE TARGET DECLARES (docs/189 P1/P5). The S-DSP and the NES APU are both real renderers in
   // this build; any other target keeps the Player path, and the surfaces keep reporting the PS1 SPU as running because
   // that is what sounds the song. The engine path must never outlive its target.
@@ -3660,6 +3678,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     }
     akseq::play::SoftwareMixerConfig mixerConfig;
     mixerConfig.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
+    mixerConfig.maxVoices = (playbackTargetDriverId_ == "it" || playbackSourceDriverId_ == "it") ? 256 : 64;
     mixerConfig.targetDriver = playbackTargetDriverId_;
     if (hasGcNative) mixerConfig.nativeMaterial = gcNativeMaterial_;
     const akseq::play::AkaoBank emptyBank;
@@ -3674,7 +3693,8 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     for (const akseq::play::ScheduleTrack& track : plan.tracks) planNotes += track.notes.size();
     sdspEngineBuildSummary_ = "plan source: " + planSource + "; plan " + std::to_string(planNotes) +
                               " note(s), " + std::to_string(plan.tracks.size()) + " track(s), length " +
-                              std::to_string(plan.lengthTicks) + "; engine software mixer; " +
+                              std::to_string(plan.lengthTicks) + "; engine software mixer (" +
+                              std::to_string(mixerConfig.maxVoices) + " voices); " +
                               std::to_string(engine->nativeSamples()) + " native PCM sample(s), " +
                               std::to_string(engine->decodedSamples()) + " bank row(s) decoded, " +
                               std::to_string(engine->plannedNotesWithSample()) + "/" +
@@ -3683,6 +3703,8 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     pushTransientStateToEngine();
     sdspAramUsage_ = SdspAramUsage{};
     sdspSoundingMask_.store(0, std::memory_order_relaxed);
+    sdspActiveVirtualVoices_.store(0, std::memory_order_relaxed);
+    sdspVirtualVoiceCapacity_.store(static_cast<std::uint16_t>(mixerConfig.maxVoices), std::memory_order_relaxed);
     for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
       sdspVoiceLevels_[slot].store(0, std::memory_order_relaxed);
       sdspVoiceTracks_[slot].store(0xFF, std::memory_order_relaxed);
@@ -3938,23 +3960,53 @@ bool Playback::renderSdspBlock(std::int16_t* interleaved, std::size_t frames, bo
   sdspFrames_.store(static_cast<std::int64_t>(sdspEngineFrames_), std::memory_order_relaxed);
   // PUBLISH THE VU STATE (UI thread reads these atomics; the engine's own voices never race the strip).
   {
-    std::uint64_t mask = 0;
-    for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
-      const akseq::play::SdspVoiceView view = sdspEngine_->voiceView(slot);
-      if (view.active) {
-        mask |= (std::uint64_t{1} << slot);
-        sdspVoiceLevels_[slot].store(
-            static_cast<std::uint16_t>(std::clamp(view.envelope, 0.0, 1.0) * 32767.0),
-            std::memory_order_relaxed);
-        sdspVoiceTracks_[slot].store(
-            static_cast<std::uint8_t>(view.track >= 0 && view.track < 255 ? view.track : 0xFF),
-            std::memory_order_relaxed);
-      } else {
-        sdspVoiceLevels_[slot].store(0, std::memory_order_relaxed);
-        sdspVoiceTracks_[slot].store(0xFF, std::memory_order_relaxed);
+    const std::size_t vvCap = static_cast<std::size_t>(sdspVirtualVoiceCapacity_.load(std::memory_order_relaxed));
+    if (vvCap > 64) {
+      // IT 256-virtual-voice path: aggregate active virtual voices by tracker channel (0..63) so the
+      // 64-channel VU strip displays the peak envelope per pattern channel while tracking total active VVs.
+      std::uint64_t mask = 0;
+      std::array<std::uint16_t, 64> peakByChannel{};
+      std::uint16_t activeVirtual = 0;
+      for (std::size_t slot = 0; slot < vvCap; ++slot) {
+        const akseq::play::SdspVoiceView view = sdspEngine_->voiceView(slot);
+        if (!view.active) continue;
+        ++activeVirtual;
+        if (view.track < 0 || view.track >= 64) continue;
+        const std::size_t ch = static_cast<std::size_t>(view.track);
+        const auto level = static_cast<std::uint16_t>(std::clamp(view.envelope, 0.0, 1.0) * 32767.0);
+        mask |= (std::uint64_t{1} << ch);
+        if (level > peakByChannel[ch]) peakByChannel[ch] = level;
       }
+      for (std::size_t ch = 0; ch < 64; ++ch) {
+        sdspVoiceLevels_[ch].store(peakByChannel[ch], std::memory_order_relaxed);
+        sdspVoiceTracks_[ch].store(
+            (mask & (std::uint64_t{1} << ch)) != 0 ? static_cast<std::uint8_t>(ch) : 0xFF,
+            std::memory_order_relaxed);
+      }
+      sdspSoundingMask_.store(mask, std::memory_order_relaxed);
+      sdspActiveVirtualVoices_.store(activeVirtual, std::memory_order_relaxed);
+    } else {
+      std::uint64_t mask = 0;
+      std::uint16_t activeCount = 0;
+      for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
+        const akseq::play::SdspVoiceView view = sdspEngine_->voiceView(slot);
+        if (view.active) {
+          ++activeCount;
+          mask |= (std::uint64_t{1} << slot);
+          sdspVoiceLevels_[slot].store(
+              static_cast<std::uint16_t>(std::clamp(view.envelope, 0.0, 1.0) * 32767.0),
+              std::memory_order_relaxed);
+          sdspVoiceTracks_[slot].store(
+              static_cast<std::uint8_t>(view.track >= 0 && view.track < 255 ? view.track : 0xFF),
+              std::memory_order_relaxed);
+        } else {
+          sdspVoiceLevels_[slot].store(0, std::memory_order_relaxed);
+          sdspVoiceTracks_[slot].store(0xFF, std::memory_order_relaxed);
+        }
+      }
+      sdspSoundingMask_.store(mask, std::memory_order_relaxed);
+      sdspActiveVirtualVoices_.store(activeCount, std::memory_order_relaxed);
     }
-    sdspSoundingMask_.store(mask, std::memory_order_relaxed);
     sdspDropped_.store(static_cast<std::uint32_t>(sdspEngine_->status().notesStolen +
                                                   sdspEngine_->status().missingSamples),
                        std::memory_order_relaxed);

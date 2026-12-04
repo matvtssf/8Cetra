@@ -243,7 +243,9 @@ class Playback {
   // publishes it atomically from the render thread — see Player::soundingVoices(). The transport's channel
   // visualizer is the only consumer, and it wants the VOICES rather than the tracks: a released note still
   // lights its channel while the envelope decays.
-  [[nodiscard]] std::uint32_t soundingVoices() const;
+  [[nodiscard]] std::uint64_t soundingVoices() const;
+  [[nodiscard]] int activeVirtualVoices() const;
+  [[nodiscard]] int virtualVoiceCapacity() const;
   // A hardware voice's envelope level, 0..32767. Forwarded from the Player like the mask.
   [[nodiscard]] std::uint16_t voiceLevel(std::size_t voice) const;
   [[nodiscard]] std::uint16_t voiceVolLevel(std::size_t voice) const;
@@ -838,11 +840,11 @@ void triggerMetronomeClick(int sound);
   // contract the main Player's meter getters use. Returns the default (silent) snapshot when no preview is
   // playing, so a caller may compare it without checking `isSandboxPlaying()` first.
   struct SandboxMeterSnapshot {
-    std::uint64_t sounding = 0;                 // one bit per hardware voice, as `Player::soundingVoices`
-    std::array<std::uint16_t, 48> adsr{};       // envelope level 0..32767 per voice
-    std::array<std::uint16_t, 48> volume{};     // channel-volume level per voice
-    std::array<std::uint16_t, 48> full{};       // full (post-ADSR x volume) level per voice
-    std::array<std::uint8_t, 48> track{};       // the track a voice serves; 0xFF = none (dynamic mode only)
+    std::uint64_t sounding = 0;                 // one bit per hardware voice / tracker channel
+    std::array<std::uint16_t, 64> adsr{};       // envelope level 0..32767 per voice/channel
+    std::array<std::uint16_t, 64> volume{};     // channel-volume level per voice/channel
+    std::array<std::uint16_t, 64> full{};       // full (post-ADSR x volume) level per voice/channel
+    std::array<std::uint8_t, 64> track{};       // the track a voice serves; 0xFF = none (dynamic mode only)
     bool dynamicAllocation = false;             // the preview Player's allocator policy is LowestPriority
     std::uint32_t drops = 0;                    // notes the allocator could not place
   };
@@ -1157,6 +1159,8 @@ void triggerMetronomeClick(int sound);
   std::atomic<std::uint64_t> sdspSoundingMask_{0};
   std::array<std::atomic<std::uint16_t>, 64> sdspVoiceLevels_{};
   std::array<std::atomic<std::uint8_t>, 64> sdspVoiceTracks_{};
+  std::atomic<std::uint16_t> sdspActiveVirtualVoices_{0};
+  std::atomic<std::uint16_t> sdspVirtualVoiceCapacity_{0};
   std::atomic<bool> sdspLoopRequested_{true};
   std::atomic<bool> sdspFollowSongLoops_{true};
   std::int32_t sdspLoopStartTick_{0};

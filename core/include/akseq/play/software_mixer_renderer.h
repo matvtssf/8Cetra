@@ -45,7 +45,7 @@ namespace akseq::play {
 // engine saturates at +-1 after it). The bank is passed separately because it is the material, not a setting.
 struct SoftwareMixerConfig {
   unsigned sampleRate = 44100;
-  int maxVoices = 64;
+  int maxVoices = 256;
   double masterVolume = 0.5;
   // THE NATIVE SOURCE'S PITCH STEP CEILING. A tracker's c5 speed can be far above the host rate (the user's
   // module has 117 kHz and 307 kHz samples), so the S-DSP-era 64x clamp would flatten high notes; 512x decimates.

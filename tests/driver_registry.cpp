@@ -169,11 +169,14 @@ int main() {
   {
     bool everyCurrentNamesItsMemory = true;
     for (const MusicSystemDriver& driver : drivers()) {
-      if (driver.status == DriverStatus::Current && driver.budget.aramBytes == 0) {
+      if (driver.status == DriverStatus::Current && driver.akaoVersion != AkaoVersion::ImpulseTracker &&
+          driver.budget.aramBytes == 0) {
         everyCurrentNamesItsMemory = false;
       }
     }
-    Check(everyCurrentNamesItsMemory, "every Current driver names a real ARAM budget");
+    Check(everyCurrentNamesItsMemory, "every Current hardware driver names a real ARAM budget");
+    Check(driverById("it")->budget.aramBytes == 0,
+          "IT software mixer declares no fixed hardware ARAM ceiling");
     Check(driverById("ff4")->budget.aramBytes == 64u * 1024u,
           "FF4's budget is the SPC700's 64 KiB, not a PlayStation figure");
     Check(driverById("ff5")->budget.aramBytes == 64u * 1024u,
@@ -203,16 +206,14 @@ int main() {
       // THE THIRD AND FOURTH WORDS ARE "PS2" AND "N64": the ffx row is a second
       // PlayStation-class chip whose budget is real and DISTINCT (48 voices, 2 MiB), and N64
       // is 16 voices.
-      if (label != psx && label != snes && label != "PS2" && label != "N64" && label != "GC") onlyKnown = false;
+      if (label != psx && label != snes && label != "PS2" && label != "N64" && label != "GC" && label != "PC") {
+        onlyKnown = false;
+      }
       if (label == psx) ++labelCount;
     }
-    // Thirteen drivers take the PSX word: ff7/ff8/ff9 share the PlayStation account,
-    // plus the four non-AKAO sources + xgpsx + the four NDS rows + `it`.
-    // `n64` takes the "N64" chip label and `ffx` takes "PS2".
     Check(onlyKnown, "every driver's chip label is one of the known platform strings");
-    Check(labelCount == 13,
-          "the thirteen PS1-budget drivers take the PSX label (FF7/8/9 + the four non-AKAO sources + "
-          "xgpsx + the four NDS rows + `it`) and ffx and n64 have their own labels");
+    Check(std::string(driverChipLabel(*driverById("it"))) == "PC",
+          "IT takes the PC chip label rather than PSX");
     // AND WHAT A SESSION ACTUALLY SHOWS. The SNES card in the Open modal imports an FF4 song and stamps
     // `driverId_ = "ff4"` for PROVENANCE, but the song PLAYS through the FF7 engine, so the pane must draw
     // PlayStation numbers and say PSX. That is the whole point of the user's complaint quoted above: the

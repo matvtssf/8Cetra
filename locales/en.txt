@@ -1121,6 +1121,7 @@ transport.channels.vol.hint = hardware channel meters: channel volume value
 transport.channels.full.hint = hardware channel meters: actual output audio amplitude
 transport.channels.dyn.hint = hardware channel meters, dynamic mode: the number under a channel is the TRACK it is playing. Accent marks a channel serving a track other than its own position (the dynamic assignment).
 transport.channels.dyn.drops = notes dropped by the dynamic allocator: %1
+transport.channels.vv = software tracker channels (64): active virtual voices %1 / %2
 
 insert.position = Position (measure:beat:tick)
 insert.position.hint = Where to insert, as measure:beat:tick. Example: 3:2:048 is bar 3, beat 2, tick 48.
@@ -1551,6 +1552,8 @@ song.arch.ps2 = PlayStation 2
 song.badge.n64 = N64 RSP
 song.badge.gc = GC DSP
 song.arch.gc = Nintendo GameCube / Wii
+song.badge.pc = PC / IT
+song.arch.pc = PC (Impulse Tracker, 64 ch / 256 virtual voices)
 song.arch.n64 = Nintendo 64
 song.badge.modified = MODIFIED
 song.badge.clean = CLEAN DECODED

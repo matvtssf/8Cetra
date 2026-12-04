@@ -176,6 +176,7 @@ class TransportBar : public QWidget {
   // FED FROM `applyOutputTarget`, the one write that puts an output target in force, so the strip cannot
   // describe a different machine from the one the session is exporting to.
   void setChannelBudget(int channels);
+  void setVirtualVoiceUsage(int active, int capacity);
   // How many meters show a non-zero level. soundingChannelCount counts LIT channels; the two disagreeing is
   // exactly how a stale feed looks, so both are reported.
   [[nodiscard]] int movingChannelCount() const;

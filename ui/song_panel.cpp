@@ -990,6 +990,9 @@ void SongPanel::refresh() {
     // PlayStation 1" over its GameCube DSP engine. Same defect class as the N64/SPU2 branches above.
     heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.gc")));
     driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.gc")));
+  } else if (chipLabel == "PC") {
+    heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.pc")));
+    driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.pc")));
   } else if (chipLabel == "PSX") {
     // PSX IS EXPLICIT NOW (the user's 2026-11-14 sweep request). The old final else branch defaulted every
     // chip label it did not recognise to "PS1 SPU / PlayStation 1", which is how N64/SPU2/GC sessions ended

@@ -311,6 +311,9 @@ inline constexpr HardwareProfile kN64Profile{"n64", 16, 1, 512u * 1024u, 32000, 
 // channels 17-24 (the user, 2026-11-14: "why are the output vu meters red for channels 17 to 24
 // instead of just removing them like all other drivers do?").
 inline constexpr HardwareProfile kGcProfile{"gc", 16, 1, 16u * 1024u * 1024u, 44100, {0, 0, 0}, 0};
+// The PC / Impulse Tracker view: 64 tracker channels (backed by 256 virtual voices in the software
+// mixer) and no fixed sample-RAM ceiling (`aramBytes = 0`).
+inline constexpr HardwareProfile kItProfile{"it", 64, 2, 0u, 44100, {0, 0, 0}, 0};
 
 // The chip word the ARAM pane and the transport show for a profile — the same literal-hardware
 // convention driverChipLabel uses ("PSX"/"SNES/SFC"), three words because the surface now has
@@ -320,6 +323,7 @@ inline constexpr HardwareProfile kGcProfile{"gc", 16, 1, 16u * 1024u * 1024u, 44
   if (profile.id == "sfc") return "SFC";
   if (profile.id == "n64") return "N64";
   if (profile.id == "gc") return "GC";
+  if (profile.id == "it") return "PC";
   return "PSX";
 }
 
@@ -594,12 +598,17 @@ inline constexpr PlaybackProfile kGcDspPlayback{PlaybackEngine::GcDsp, PlaybackS
 inline constexpr PlaybackProfile kSoftwareMixerPlayback{PlaybackEngine::SoftwareMixer,
                                                         PlaybackSampleFormat::Pcm16, PlaybackReverb::None, 0,
                                                         0, "software mixer", "dry", true};
+// Impulse Tracker's own software mixer: 64 pattern channels feeding up to 256 virtual voices (NNA
+// continue/off/fade tails), 16-bit PCM, no reverb unit, and no fixed sample-RAM ceiling.
+inline constexpr PlaybackProfile kItPlayback{PlaybackEngine::SoftwareMixer,
+                                             PlaybackSampleFormat::Pcm16, PlaybackReverb::None, 256,
+                                             0, "IT software mixer", "dry", true};
 
 // THE USER'S MEMORY RULE AS A BUILD-TIME PIN: an engine that sounds in software declares NO fixed sample
 // ceiling (docs/189 D189-5). A future renderer may add its own intentional limit, but it may not inherit the
 // PSX's 512 KiB by copy-paste — that is the exact number the N64 pane printed as if it were Nintendo's.
 static_assert(kN64Playback.sampleBytes == 0 && kSoftwareMixerPlayback.sampleBytes == 0 &&
-                  kNesApuPlayback.sampleBytes == 0,
+                  kItPlayback.sampleBytes == 0 && kNesApuPlayback.sampleBytes == 0,
               "a software-sounding engine must declare no fixed sample-memory ceiling (docs/189 D189-5, the "
               "user's 2026-11-12 rule); give it its own intentional limit rather than the PSX figure");
 static_assert(kSdspPlayback.voices == 8 && kSdspPlayback.reverb == PlaybackReverb::SdspEcho &&
@@ -619,8 +628,8 @@ static_assert(kPsxSpuPlayback.rendererBuilt && kSpu2Playback.rendererBuilt,
     case AkaoVersion::N64Mml: return kN64Playback;
     case AkaoVersion::JAudio: return kGcDspPlayback;
     case AkaoVersion::Nes2A03: return kNesApuPlayback;
-    case AkaoVersion::NdsSdat:
-    case AkaoVersion::ImpulseTracker: return kSoftwareMixerPlayback;
+    case AkaoVersion::NdsSdat: return kSoftwareMixerPlayback;
+    case AkaoVersion::ImpulseTracker: return kItPlayback;
     case AkaoVersion::SonySeqVab:
     case AkaoVersion::ToseSntp:
     case AkaoVersion::SquareSmdWds: return kPsxSpuPlayback; // PlayStation hardware engines
@@ -1027,23 +1036,11 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // plugin contract below, and both verified against the user's own 469-module corpus and by
     // write -> read -> import round trips.
     //
-    // WHY THE BUDGET IS THE PLAYSTATION'S AND NOT THE PC'S. Impulse Tracker is a software mixer: on a
-    // 1990s PC it sounds all 64 of its channels with no sample-RAM ceiling at all, so there is no true
-    // hardware figure to print for it. This build plays an imported IT song the way it plays every other
-    // non-PlayStation source (the NDS rows' precedent, docs/121): the module's samples are transcoded to
-    // PlayStation ADPCM and uploaded into SPU ARAM, and the Player mixes through the PS1's 24 voices with
-    // its dynamic allocator (`LowestPriority`, because 64 tracks are written over 24 voices). So the
-    // numbers a user reads are the numbers of the thing doing the playing: 512 KiB of sample RAM and the
-    // SPU's voice count, while `maxTracks` is IT's own 64-channel ceiling — the number the sequence
-    // really needs. `channels` (64) is the tracker's OWN channel budget, the number the Song Info and the
-    // New Song dialog show; the VU pane still draws the emulated hardware's voices.
-    //
-    // AKAO VERSION: `ImpulseTracker`, family None. `legatoMode`/`multisample` are FALSE because IT has
-    // neither mechanism: an IT note's length is the row span until the next note/off, and an instrument's
-    // key map is a transpose table, not a key-split multisample. The registry's compile-time checks
-    // therefore cannot let an AKAO capability claim leak out of this row.
+    // WHY THE BUDGET IS PC / SOFTWARE-MIXED AND NOT THE PLAYSTATION'S. Impulse Tracker is a software
+    // mixer with 64 tracker channels, up to 256 virtual voices, and no fixed sample-RAM limit (`aramBytes
+    // = 0`), played through `SoftwareMixerRenderer` rather than the PS1 SPU.
     {"it", "driver.title.it", AkaoVersion::ImpulseTracker, DriverStatus::Current,
-     ChannelAllocation::LowestPriority, {64, 512u * 1024u, 64}, false, false, false, false, false},
+     ChannelAllocation::LowestPriority, {64, 0u, 64}, false, false, false, false, false},
 };
 
 // =============================================================================
@@ -1105,6 +1102,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
   if (driver.akaoVersion == AkaoVersion::SquarePs2) return "PS2";
   if (driver.akaoVersion == AkaoVersion::N64Mml) return "N64";
   if (driver.akaoVersion == AkaoVersion::JAudio) return "GC";
+  if (driver.akaoVersion == AkaoVersion::ImpulseTracker) return "PC";
   return driver.budget.aramBytes >= 512u * 1024u ? "PSX" : "SNES/SFC";
 }
 
@@ -1439,9 +1437,12 @@ namespace detail {
   for (const MusicSystemDriver& driver : drivers()) {
     if (driver.budget.channels <= 0) return false;
     if (driver.budget.maxTracks < 0) return false;
-    // An implementable driver must have sample memory to play from; a Todo entry records the
-    // hardware's own figure, or 0 when the figure is not yet established.
-    if (driver.status == DriverStatus::Current && driver.budget.aramBytes == 0) return false;
+    // An implementable hardware driver must have sample memory to play from; a software mixer (PC / IT)
+    // has no fixed sample-RAM ceiling (`0`).
+    if (driver.status == DriverStatus::Current && driver.akaoVersion != AkaoVersion::ImpulseTracker &&
+        driver.budget.aramBytes == 0) {
+      return false;
+    }
   }
   return true;
 }

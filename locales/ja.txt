@@ -918,6 +918,7 @@ transport.channels.vol.hint = SPU 24チャンネル メーター: チャンネ�
 transport.channels.full.hint = SPU 24チャンネル メーター: チャンネルの実効出力振幅
 transport.channels.dyn.hint = SPU 24チャンネル メーター（ダイナミック割り当て）: チャンネル下の数字は再生中のトラック番号です。アクセント色は別トラックに割り当てられたチャンネルを示します。
 transport.channels.dyn.drops = ダイナミック割り当てで破棄されたノート: %1
+transport.channels.vv = ソフトウェア 64チャンネル: 有効仮想ボイス %1 / %2
 
 insert.position = 位置（小節:拍:ティック）
 insert.position.hint = 挿入位置を「小節:拍:ティック」で指定します。例: 3:2:048 は3小節目・2拍目・ティック48。
@@ -1313,6 +1314,8 @@ song.arch.ps2 = プレイステーション2
 song.badge.n64 = N64 RSP
 song.badge.gc = GC DSP
 song.arch.gc = ニンテンドー ゲームキューブ / Wii
+song.badge.pc = PC / IT
+song.arch.pc = PC（Impulse Tracker、64ch / 256仮想ボイス）
 song.arch.n64 = ニンテンドウ64
 song.badge.modified = 変更あり
 song.badge.clean = デコード済み
