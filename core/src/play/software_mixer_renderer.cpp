@@ -36,10 +36,13 @@ std::vector<SdspEngine::FilterEvent> itFilterRamp(const HubSchedule& schedule,
     for (std::size_t i = 0; i < points.size(); ++i) {
       const hub::HubFilterPoint& point = points[i];
       const std::uint64_t frame = engine.frameAtTick(point.tick);
-      if (i > 0) {
+      if (i > 0 && point.fadeTicks > 0) {
         const hub::HubFilterPoint& previous = points[i - 1];
         const std::uint64_t previousFrame = engine.frameAtTick(previous.tick);
-        const std::uint64_t gap = frame > previousFrame ? frame - previousFrame : 0;
+        const std::uint64_t fadeStartTick =
+            static_cast<std::uint64_t>(std::max<std::int32_t>(previous.tick, point.tick - point.fadeTicks));
+        const std::uint64_t rampStart = std::max(previousFrame, engine.frameAtTick(static_cast<std::int32_t>(fadeStartTick)));
+        const std::uint64_t gap = frame > rampStart ? frame - rampStart : 0;
         const int previousAmount = static_cast<int>(std::lround(previous.resonance * 127.0));
         const int targetAmount = static_cast<int>(std::lround(point.resonance * 127.0));
         const bool changes = std::abs(point.cutoffHz - previous.cutoffHz) > 0.5 ||
@@ -49,8 +52,8 @@ std::vector<SdspEngine::FilterEvent> itFilterRamp(const HubSchedule& schedule,
           const std::uint64_t steps =
               std::min<std::uint64_t>(gap / kItFilterRampFrames, kItFilterRampMaxSteps);
           for (std::uint64_t s = 1; s <= steps; ++s) {
-            const std::uint64_t at = previousFrame + gap * s / (steps + 1);
-            const double fraction = static_cast<double>(at - previousFrame) /
+            const std::uint64_t at = rampStart + gap * s / (steps + 1);
+            const double fraction = static_cast<double>(at - rampStart) /
                                     static_cast<double>(gap);
             SdspEngine::FilterEvent between;
             between.frame = at;
@@ -58,7 +61,7 @@ std::vector<SdspEngine::FilterEvent> itFilterRamp(const HubSchedule& schedule,
             between.amount = static_cast<int>(std::lround(
                 static_cast<double>(previousAmount) +
                 (static_cast<double>(targetAmount) - static_cast<double>(previousAmount)) * fraction));
-            between.enabled = previous.enabled;
+            between.enabled = previous.enabled || point.enabled;
             if (previous.cutoffHz > 0.0 && point.cutoffHz > 0.0) {
               between.cutoffHz =
                   previous.cutoffHz * std::pow(point.cutoffHz / previous.cutoffHz, fraction);

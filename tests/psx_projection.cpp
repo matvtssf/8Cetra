@@ -502,13 +502,22 @@ int main() {
     rampSchedule.tracks.push_back(rampTrack);
     const SoftwareMixerConfig mixerConfig;
     const AkaoBank emptyBank;
-    SoftwareMixerRenderer itRenderer(mixerConfig, emptyBank);
+    SoftwareMixerRenderer stepRenderer(mixerConfig, emptyBank);
     std::string rampError;
+    check(stepRenderer.configureFromPlan(rampSchedule, &rampError),
+          "filter ramp: the IT software mixer configures for step points: " + rampError);
+    // Zxx pattern steps (fadeTicks == 0) must hold flat until the next command rather than ramping across
+    // the gap (rocksolid pattern 25/26 Z0F->Z7F jump).
+    check(stepRenderer.filterEventCount() == 2,
+          "filter ramp: IT step points (fadeTicks == 0) are not interpolated across the gap (got " +
+              std::to_string(stepRenderer.filterEventCount()) + ")");
+    // An explicit fade (fadeTicks > 0) subdivides the transition cleanly.
+    rampSchedule.tracks[0].filters[1].fadeTicks = 24;
+    SoftwareMixerRenderer itRenderer(mixerConfig, emptyBank);
     check(itRenderer.configureFromPlan(rampSchedule, &rampError),
           "filter ramp: the IT software mixer configures: " + rampError);
-    // Two tick-domain lane points become many frame-domain events: the coefficient change is subdivided.
     check(itRenderer.filterEventCount() > 2,
-          "filter ramp: the IT lane is subdivided (got " +
+          "filter ramp: an explicit IT fade (fadeTicks > 0) is subdivided (got " +
               std::to_string(itRenderer.filterEventCount()) + ")");
     check(std::abs(itRenderer.appliedMasterVolumeForCheck() - 0.5 * 0.85) < 1e-9,
           "filter ramp: a filtered IT plan gets 15% headroom (got " +
