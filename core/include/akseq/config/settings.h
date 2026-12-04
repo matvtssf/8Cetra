@@ -169,8 +169,8 @@ struct Settings {
   //   midiSf2VolumeSlides  a level fade is written as CC11 expression rather than CC7 volume
   //   midiSf2GmEffects   the remaining lanes to their General MIDI controllers (reverb CC91, ...)
   //   midiSf2LoopMarkers LOOP_START/LOOP_END marker events in the MIDI file
-  //   midiSf2ConsolidateInstruments  merge the tracks that play one instrument into one MIDI track/channel
-  //                                  (drops panning; off by default because it changes the track layout)
+  //   midiSf2Consolidation  the MIDI track/channel layout: "off", "pack_idle", "match_volume_pan" or
+  //                         "same_instrument" (off by default because the modes change the track layout)
   std::string midiSf2Vibrato = "modulation";
   double midiSf2BendRange = 12.0;
   bool midiSf2SlursToWheel = true;
@@ -180,8 +180,10 @@ struct Settings {
   bool midiSf2VolumeSlides = true;
   bool midiSf2GmEffects = true;
   bool midiSf2LoopMarkers = true;
-  // Instrument consolidation (the user's 2026-12-03 request): one MIDI track/channel per distinct instrument.
-  bool midiSf2ConsolidateInstruments = false;
+  // MIDI track consolidation (the user's 2026-12-03 request): the 4-mode layout choice. The legacy boolean
+  // `midiSf2ConsolidateInstruments` is still READ so an existing settings file keeps its choice, but it is never
+  // written again.
+  std::string midiSf2Consolidation = "off";
   // PERCUSSION ON MIDI CHANNEL 10 (the owner, 2026-12-01: "using channel 10 for drum mapping should be an optional
   // setting in the midi export modal, the problem is of course some games might use multiple drum maps"). Off keeps
   // each kit on its own track channel as a melodic preset, which is what a game with several drum maps needs.

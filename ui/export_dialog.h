@@ -79,7 +79,17 @@ class MidiSf2OptionsDialog : public QDialog {
   static constexpr const char* kPercussionKey = "export.midi.percussion";
   static constexpr const char* kPercussionDrumKey = "export.midi.percussion.drumChannel";
   static constexpr const char* kPercussionTrackKey = "export.midi.percussion.trackChannels";
-  static constexpr const char* kConsolidateInstrumentsKey = "export.midi.consolidateInstruments";
+  static constexpr const char* kConsolidationKey = "export.midi.consolidation";
+  static constexpr const char* kConsolidationOffKey = "export.midi.consolidation.off";
+  static constexpr const char* kConsolidationPackIdleKey = "export.midi.consolidation.packIdle";
+  static constexpr const char* kConsolidationMatchVolumePanKey = "export.midi.consolidation.matchVolumePan";
+  static constexpr const char* kConsolidationSameInstrumentKey = "export.midi.consolidation.sameInstrument";
+  static constexpr const char* kConsolidationShortOffKey = "export.midi.consolidation.short.off";
+  static constexpr const char* kConsolidationShortPackIdleKey = "export.midi.consolidation.short.packIdle";
+  static constexpr const char* kConsolidationShortMatchVolumePanKey =
+      "export.midi.consolidation.short.matchVolumePan";
+  static constexpr const char* kConsolidationShortSameInstrumentKey =
+      "export.midi.consolidation.short.sameInstrument";
   static constexpr const char* kHintKey = "export.midi.optionsHint";
   static constexpr const char* kSummaryKey = "export.midi.summary";
 
@@ -94,7 +104,7 @@ class MidiSf2OptionsDialog : public QDialog {
   QCheckBox* volumeSlides_ = nullptr;
   QCheckBox* gmEffects_ = nullptr;
   QCheckBox* loopMarkers_ = nullptr;
-  QCheckBox* consolidateInstruments_ = nullptr;
+  QComboBox* consolidation_ = nullptr;
   QComboBox* percussion_ = nullptr;
 };
 

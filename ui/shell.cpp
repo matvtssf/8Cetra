@@ -5895,7 +5895,13 @@ void MainWindow::applyPersistedPreferences() {
     options.volumeSlidesToExpression = settings.midiSf2VolumeSlides;
     options.effectsToGmCc = settings.midiSf2GmEffects;
     options.loopMarkers = settings.midiSf2LoopMarkers;
-    options.consolidateInstruments = settings.midiSf2ConsolidateInstruments;
+    // THE CONSOLIDATION MODE (2026-12-03): the stored string is a stable id; an unknown value keeps the writer's
+    // Off default rather than guessing a layout.
+    if (const auto consolidation =
+            akseq::exporter::consolidationModeFromName(settings.midiSf2Consolidation);
+        consolidation.has_value()) {
+      options.consolidation = *consolidation;
+    }
     options.percussionOnDrumChannel = settings.midiSf2PercussionDrumChannel;
     midiSf2Options_ = options;
   }
@@ -37584,7 +37590,7 @@ void MainWindow::saveViewSettings() {
   settings.midiSf2VolumeSlides = midiSf2Options_.volumeSlidesToExpression;
   settings.midiSf2GmEffects = midiSf2Options_.effectsToGmCc;
   settings.midiSf2LoopMarkers = midiSf2Options_.loopMarkers;
-  settings.midiSf2ConsolidateInstruments = midiSf2Options_.consolidateInstruments;
+  settings.midiSf2Consolidation = akseq::exporter::consolidationModeName(midiSf2Options_.consolidation);
   settings.midiSf2PercussionDrumChannel = midiSf2Options_.percussionOnDrumChannel;
 
   const bool wroteFit = !userChoseScale_;

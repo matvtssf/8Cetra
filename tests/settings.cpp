@@ -84,6 +84,7 @@ int main() {
     a.audioQuality = "high";
     a.midiInput = "SSL 2+ MIDI";
     a.midiOutput = "Microsoft GS Wavetable Synth";
+    a.midiSf2Consolidation = "match_volume_pan";
     a.mcpActive = true;
     a.mcpPort = 4000;
     a.vstBridgeEnabled = true;
@@ -113,6 +114,7 @@ int main() {
     check(b.audioQuality == a.audioQuality, "the quality mode");
     check(b.midiInput == a.midiInput, "the MIDI input name");
     check(b.midiOutput == a.midiOutput, "the MIDI output name");
+    check(b.midiSf2Consolidation == a.midiSf2Consolidation, "the MIDI consolidation mode");
     check(b.mcpActive == a.mcpActive, "the MCP switch");
     check(b.mcpPort == a.mcpPort, "the MCP port");
     check(b.vstBridgeEnabled == a.vstBridgeEnabled, "the VST bridge switch");
@@ -505,6 +507,37 @@ int main() {
           "autosaveIntervalMinutes clamps below min to 1");
     check(clampedHigh.autosaveIntervalMinutes == kMaxAutosaveMinutes,
           "autosaveIntervalMinutes clamps above max to 120");
+  }
+
+  // THE MIDI CONSOLIDATION MODE (2026-12-03): the old checkbox was a boolean; the new field is a 4-mode string.
+  // An existing file must keep its choice exactly once, and an unknown value must fall back to `off` rather than
+  // silently choosing a different track layout.
+  {
+    const Settings legacyOn = parseSettings("midiSf2ConsolidateInstruments=1\n");
+    check(legacyOn.midiSf2Consolidation == "same_instrument",
+          "legacy consolidateInstruments=true migrates to same_instrument");
+    const Settings legacyOff = parseSettings("midiSf2ConsolidateInstruments=0\n");
+    check(legacyOff.midiSf2Consolidation == "off", "legacy consolidateInstruments=false migrates to off");
+    const Settings legacyInvalid = parseSettings("midiSf2ConsolidateInstruments=maybe\n");
+    check(legacyInvalid.midiSf2Consolidation == "off",
+          "a bad legacy boolean leaves the historical off layout");
+    const Settings invalid = parseSettings("midiSf2Consolidation=invented_mode\n");
+    check(invalid.midiSf2Consolidation == "off", "an unknown consolidation mode falls back to off");
+    const Settings newWins =
+        parseSettings("midiSf2ConsolidateInstruments=1\nmidiSf2Consolidation=pack_idle\n");
+    check(newWins.midiSf2Consolidation == "pack_idle", "the new key wins over the legacy boolean");
+    const Settings newBeforeLegacy =
+        parseSettings("midiSf2Consolidation=match_volume_pan\nmidiSf2ConsolidateInstruments=1\n");
+    check(newBeforeLegacy.midiSf2Consolidation == "match_volume_pan",
+          "a later legacy key does not overwrite the new key");
+    Settings direct;
+    direct.midiSf2Consolidation = "not_a_mode";
+    const Settings clamped = parseSettings(formatSettings(direct));
+    check(clamped.midiSf2Consolidation == "off", "formatSettings/clampSettings sanitise an invalid mode");
+    check(formatSettings(legacyOn).find("midiSf2Consolidation=same_instrument") != std::string::npos,
+          "a migrated file writes the new key");
+    check(formatSettings(legacyOn).find("midiSf2ConsolidateInstruments=") == std::string::npos,
+          "the legacy boolean is never written again");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

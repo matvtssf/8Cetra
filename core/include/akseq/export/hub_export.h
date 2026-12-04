@@ -57,6 +57,29 @@ enum class VibratoBake : std::uint8_t {
 [[nodiscard]] const char* vibratoBakeName(VibratoBake bake) noexcept;
 [[nodiscard]] std::optional<VibratoBake> vibratoBakeFromName(const std::string& name);
 
+// HOW THE MIDI FILE'S TRACKS ARE LAID OUT (the user's 2026-12-03 request, extended to four choices).
+//
+//   Off              one MTrk per source track; past fifteen melodic parts the extra tracks wrap onto the same
+//                    channels (nothing is dropped, but a single VST/SoundFont instance sees controller and
+//                    notational interference).
+//   PackIdle         split every melodic track into its sounding phrases and pack them in time onto a minimal
+//                    set of MIDI tracks/channels, restating the instrument, level and bend state at each
+//                    handoff so the previous phrase's controllers never bleed into the next. Songs that already
+//                    fit keep their own tracks where possible (the previous slot is reused first).
+//   MatchVolumePan   one MIDI track/channel per instrument AND mix (Volume, Expression, Pan timelines and pan
+//                    LFOs). Tracks that share an instrument and an identical mix merge and keep their panning;
+//                    tracks that pan or ride level differently stay separate.
+//   SameInstrument   one MIDI track/channel per distinct instrument. Panning is dropped (two merged parts would
+//                    otherwise fight over CC10) and the report states how much was omitted.
+enum class ConsolidationMode : std::uint8_t {
+  Off = 0,
+  PackIdle = 1,
+  MatchVolumePan = 2,
+  SameInstrument = 3,
+};
+[[nodiscard]] const char* consolidationModeName(ConsolidationMode mode) noexcept;
+[[nodiscard]] std::optional<ConsolidationMode> consolidationModeFromName(const std::string& name);
+
 struct MidiSf2ExportOptions {
   VibratoBake vibrato = VibratoBake::Modulation;
   // THE PITCH-WHEEL RANGE, in semitones. Written as the RPN 0 value at each melodic channel's start and used
@@ -86,13 +109,11 @@ struct MidiSf2ExportOptions {
   bool volumeSlidesToExpression = true;
   // The other level lanes to their General MIDI controllers (pan CC10, reverb send CC91, vibrato CC1).
   bool effectsToGmCc = true;
-  // GIVE EACH DISTINCT INSTRUMENT ONE MIDI TRACK AND CHANNEL, merging the source tracks that play it. The user's
-  // 2026-12-03 request: a song with more parts than MIDI's fifteen melodic channels currently wraps, and a DAW
-  // cannot recover the lost separation from that file. This mode trades that separation for uniqueness: instruments
-  // that shared a channel now get one channel each, and the cost is stated where it happens - all panning effects
-  // are dropped, because two merged parts would otherwise fight over CC10. OFF by default: it changes the file's
-  // track layout, and the user asked for an option, not a new default.
-  bool consolidateInstruments = false;
+  // HOW THE FILE'S TRACKS AND CHANNELS ARE LAID OUT (see `ConsolidationMode` above). Off is the historical
+  // one-track-per-source-track writer; the three consolidation modes trade some separation for a file that fits
+  // MIDI's fifteen melodic channels. Off by default: the modes change the file's layout, and the user asked for
+  // an option, not for a new default.
+  ConsolidationMode consolidation = ConsolidationMode::Off;
   // Loop markers in the MIDI file (meta Marker events), so a DAW can loop the song where the source does.
   bool loopMarkers = true;
   // Pitch-wheel (and pan-CC) sampling density for a baked LFO: points per LFO CYCLE.
@@ -186,9 +207,10 @@ struct HubExportProgramPoint {
 };
 
 // WHETHER THE MIDI FILE WILL SHARE CHANNELS. MIDI has fifteen melodic channels (channel 10 is the kit); the writer
-// assigns one per part, and past fifteen the extra parts share. `totalMelodicParts` is what the chosen options
-// allocate (one per source track normally, one per distinct instrument when consolidation is on), so the warning the
-// Export dialog shows and the warning the writer's report prints describe the same file.
+// assigns one per part, and past fifteen the extra parts share. `totalMelodicParts` is what the chosen
+// `ConsolidationMode` actually allocates - one per source track for Off, one per packed slot for PackIdle, one per
+// instrument+mix for MatchVolumePan and one per distinct instrument for SameInstrument - so the warning the Export
+// dialog shows and the warning the writer's report prints describe the same file.
 struct MidiChannelWrapSummary {
   int totalMelodicParts = 0;
   int availableChannels = 15;

@@ -332,10 +332,30 @@ MidiSf2OptionsDialog::MidiSf2OptionsDialog(const Theme& theme,
   volumeSlides_ = addCheck(7, kVolumeSlidesKey, current.volumeSlidesToExpression);
   gmEffects_ = addCheck(8, kGmEffectsKey, current.effectsToGmCc);
   loopMarkers_ = addCheck(9, kLoopMarkersKey, current.loopMarkers);
-  // ROW 10: INSTRUMENT CONSOLIDATION, OFF BY DEFAULT. It changes the file's track layout, so the user asked
-  // for it as an option rather than as the writer's new default.
-  consolidateInstruments_ = addCheck(10, kConsolidateInstrumentsKey, current.consolidateInstruments);
-  consolidateInstruments_->setObjectName(QStringLiteral("exportMidiConsolidateInstruments"));
+  // ROW 10: THE CONSOLIDATION MODE, OFF BY DEFAULT. It changes the file's track layout, so the user asked for it
+  // as a choice rather than as the writer's new default. A labelled combo matches the Percussion row above: the
+  // rows below it are full-width checkboxes, and a label in column 0 with the control in column 1 keeps the grid
+  // from clipping either the long Off/PackIdle captions or the dialog's right edge.
+  consolidation_ = new QComboBox(card);
+  consolidation_->setObjectName(QStringLiteral("exportMidiConsolidation"));
+  const struct {
+    const char* key;
+    akseq::exporter::ConsolidationMode mode;
+  } consolidationItems[] = {
+      {kConsolidationOffKey, akseq::exporter::ConsolidationMode::Off},
+      {kConsolidationPackIdleKey, akseq::exporter::ConsolidationMode::PackIdle},
+      {kConsolidationMatchVolumePanKey, akseq::exporter::ConsolidationMode::MatchVolumePan},
+      {kConsolidationSameInstrumentKey, akseq::exporter::ConsolidationMode::SameInstrument},
+  };
+  for (const auto& item : consolidationItems) {
+    consolidation_->addItem(text(item.key), static_cast<int>(item.mode));
+  }
+  const int consolidationIndex =
+      consolidation_->findData(static_cast<int>(current.consolidation));
+  consolidation_->setCurrentIndex(consolidationIndex >= 0 ? consolidationIndex : 0);
+  consolidation_->setToolTip(text(kConsolidationKey));
+  grid->addWidget(new QLabel(text(kConsolidationKey), card), 10, 0);
+  grid->addWidget(consolidation_, 10, 1);
   column->addWidget(card);
 
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
@@ -361,7 +381,13 @@ akseq::exporter::MidiSf2ExportOptions MidiSf2OptionsDialog::options() const {
   out.volumeSlidesToExpression = volumeSlides_ != nullptr && volumeSlides_->isChecked();
   out.effectsToGmCc = gmEffects_ != nullptr && gmEffects_->isChecked();
   out.loopMarkers = loopMarkers_ != nullptr && loopMarkers_->isChecked();
-  out.consolidateInstruments = consolidateInstruments_ != nullptr && consolidateInstruments_->isChecked();
+  if (consolidation_ != nullptr) {
+    const int mode = consolidation_->currentData().toInt();
+    if (mode >= static_cast<int>(akseq::exporter::ConsolidationMode::Off) &&
+        mode <= static_cast<int>(akseq::exporter::ConsolidationMode::SameInstrument)) {
+      out.consolidation = static_cast<akseq::exporter::ConsolidationMode>(mode);
+    }
+  }
   out.percussionOnDrumChannel = percussion_ == nullptr || percussion_->currentIndex() == 0;
   return out;
 }
@@ -372,10 +398,25 @@ QString MidiSf2OptionsDialog::summaryFor(const akseq::exporter::MidiSf2ExportOpt
   const std::string vibrato = options.vibrato == akseq::exporter::VibratoBake::PitchWheel
                                   ? std::string(akseq::loc::tr("export.midi.vibrato.short.wheel"))
                                   : std::string(akseq::loc::tr("export.midi.vibrato.short.modulation"));
+  const char* consolidationKey = kConsolidationShortOffKey;
+  switch (options.consolidation) {
+    case akseq::exporter::ConsolidationMode::PackIdle:
+      consolidationKey = kConsolidationShortPackIdleKey;
+      break;
+    case akseq::exporter::ConsolidationMode::MatchVolumePan:
+      consolidationKey = kConsolidationShortMatchVolumePanKey;
+      break;
+    case akseq::exporter::ConsolidationMode::SameInstrument:
+      consolidationKey = kConsolidationShortSameInstrumentKey;
+      break;
+    case akseq::exporter::ConsolidationMode::Off:
+      break;
+  }
   return text(kSummaryKey,
               {{"vibrato", vibrato},
                {"range", std::to_string(static_cast<int>(std::lround(
-                             std::clamp(options.pitchBendRangeSemitones, 1.0, 96.0))))}});
+                             std::clamp(options.pitchBendRangeSemitones, 1.0, 96.0))))},
+               {"consolidation", std::string(akseq::loc::tr(consolidationKey))}});
 }
 
 ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const QString& songSystem,

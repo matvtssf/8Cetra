@@ -29,6 +29,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
+using akseq::exporter::ConsolidationMode;
 using akseq::exporter::HubExportNote;
 using akseq::exporter::HubExportPlan;
 using akseq::exporter::MidiSf2ExportOptions;
@@ -1076,7 +1077,7 @@ void testChannelWrapSummaryAndWarning() {
   check(warned, "the plan report carries the channel-limit WARNING line");
 
   // CONSOLIDATION COLLAPSES THE SAME INSTRUMENT INTO ONE PART, so this all-one-instrument fixture no longer wraps.
-  options.consolidateInstruments = true;
+  options.consolidation = ConsolidationMode::SameInstrument;
   const akseq::exporter::MidiChannelWrapSummary consolidated =
       akseq::exporter::summarizeMidiChannelWrap(hub, options);
   check(consolidated.totalMelodicParts == 1,
@@ -1110,7 +1111,7 @@ void testConsolidateInstrumentsDropsPanAndKeepsTheRest() {
   }
 
   MidiSf2ExportOptions options;
-  options.consolidateInstruments = true;
+  options.consolidation = ConsolidationMode::SameInstrument;
   HubExportPlan plan;
   std::string error;
   check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error),
@@ -1492,6 +1493,477 @@ void testProjectionResolvesOwaChoirAndNoAttack() {
         "0xF2 track seeds its articulation ADSR envelope in the hub");
 }
 
+// ---- the 4-mode consolidation layouts and per-note vibrato -----------------------------------------
+
+HubScore makeDisjointPackHub() {
+  HubScore score;
+  score.provenance.sourceDriver = "test";
+  score.timing.ticksPerQuarter = 480;
+  score.timing.lengthTicks = 16 * 60;
+  score.timing.tempoMap.push_back({0, 120.0});
+  score.timing.meterMap.push_back({0, 4, 4});
+  score.samples.push_back(makeSample("pack:s", "pack sample", 60, 32000));
+  for (int i = 0; i < 16; ++i) {
+    HubInstrument instrument;
+    instrument.id = "pack:inst:" + std::to_string(i);
+    instrument.name = "Inst " + std::to_string(i);
+    instrument.kind = HubInstrument::Kind::Melodic;
+    HubRegion region;
+    region.lowKey = 0;
+    region.highKey = 127;
+    region.sample = "pack:s";
+    region.volume = 1.0;
+    instrument.regions.push_back(region);
+    score.instruments.push_back(instrument);
+
+    HubTrack track;
+    track.id = i;
+    track.voiceKind = "melodic";
+    track.endTick = 16 * 60;
+    track.programs.push_back(HubProgramChange{0, i, "pack:inst:" + std::to_string(i)});
+    HubNote note;
+    note.startTick = i * 60;
+    note.durationTicks = 20;
+    note.pitch = 60.0 + static_cast<double>(i % 12);
+    note.velocity = 0.8;
+    track.notes.push_back(note);
+    score.tracks.push_back(std::move(track));
+  }
+  return score;
+}
+
+HubScore makeMatchMixHub() {
+  HubScore score;
+  score.provenance.sourceDriver = "test";
+  score.timing.ticksPerQuarter = 480;
+  score.timing.lengthTicks = 480;
+  score.timing.tempoMap.push_back({0, 120.0});
+  score.timing.meterMap.push_back({0, 4, 4});
+  score.samples.push_back(makeSample("mix:s", "mix sample", 60, 32000));
+  HubInstrument instrument;
+  instrument.id = "mix:inst";
+  instrument.name = "Mix";
+  instrument.kind = HubInstrument::Kind::Melodic;
+  HubRegion region;
+  region.lowKey = 0;
+  region.highKey = 127;
+  region.sample = "mix:s";
+  region.volume = 1.0;
+  instrument.regions.push_back(region);
+  score.instruments.push_back(instrument);
+
+  for (int i = 0; i < 4; ++i) {
+    HubTrack track;
+    track.id = i;
+    track.voiceKind = "melodic";
+    track.endTick = 480;
+    track.programs.push_back(HubProgramChange{0, 0, "mix:inst"});
+    HubNote note;
+    note.startTick = i * 40;
+    note.durationTicks = 30;
+    note.pitch = 60.0 + static_cast<double>(i);
+    note.velocity = 0.8;
+    track.notes.push_back(note);
+    HubControlPoint volume;
+    volume.tick = 0;
+    volume.param = HubLevelParam::Volume;
+    volume.value = 0.7;
+    track.controls.push_back(volume);
+    HubControlPoint pan;
+    pan.tick = 0;
+    pan.param = HubLevelParam::Pan;
+    pan.value = i < 2 ? -0.5 : 0.5;  // tracks 0/1 share a mix; 2/3 share a different one
+    track.controls.push_back(pan);
+    if (i < 2) {
+      HubPanLfo lfo;
+      lfo.tick = 0;
+      lfo.rateHz = 2.0;
+      lfo.depth = 0.4;
+      lfo.shape = 0;  // sine: zero swing at phase 0, so the tick-0 pan repeats the static CC10 exactly
+      track.panLfos.push_back(lfo);
+    }
+    score.tracks.push_back(std::move(track));
+  }
+  return score;
+}
+
+HubScore makeVibratoHub(const std::vector<HubNote>& notes, const HubVibrato& vibrato,
+                        std::int32_t endTick) {
+  HubScore score;
+  score.provenance.sourceDriver = "test";
+  score.timing.ticksPerQuarter = 480;
+  score.timing.lengthTicks = endTick;
+  score.timing.tempoMap.push_back({0, 120.0});
+  score.timing.meterMap.push_back({0, 4, 4});
+  score.samples.push_back(makeSample("vib:s", "vibrato sample", 60, 32000));
+  HubInstrument instrument;
+  instrument.id = "vib:inst";
+  instrument.name = "Vibrato";
+  instrument.kind = HubInstrument::Kind::Melodic;
+  HubRegion region;
+  region.lowKey = 0;
+  region.highKey = 127;
+  region.sample = "vib:s";
+  region.volume = 1.0;
+  instrument.regions.push_back(region);
+  score.instruments.push_back(instrument);
+  HubTrack track;
+  track.id = 0;
+  track.voiceKind = "melodic";
+  track.endTick = endTick;
+  track.programs.push_back(HubProgramChange{0, 0, "vib:inst"});
+  track.notes = notes;
+  track.vibratos.push_back(vibrato);
+  score.tracks.push_back(std::move(track));
+  return score;
+}
+
+std::vector<SmfEvent> channelEvents(const std::vector<std::vector<SmfEvent>>& tracks, int type,
+                                    int data1 = -1) {
+  std::vector<SmfEvent> out;
+  for (const auto& track : tracks) {
+    for (const SmfEvent& event : track) {
+      if (event.type != type) continue;
+      if (data1 >= 0 && event.data1 != data1) continue;
+      out.push_back(event);
+    }
+  }
+  std::stable_sort(out.begin(), out.end(), [](const SmfEvent& a, const SmfEvent& b) {
+    return a.tick < b.tick;
+  });
+  return out;
+}
+
+void testPackIdlePacksDisjointTracksWithoutWrapping() {
+  const HubScore hub = makeDisjointPackHub();
+  HubExportPlan plan;
+  std::string error;
+
+  MidiSf2ExportOptions off;
+  off.consolidation = ConsolidationMode::Off;
+  const akseq::exporter::MidiChannelWrapSummary offWrap =
+      akseq::exporter::summarizeMidiChannelWrap(hub, off);
+  check(offWrap.totalMelodicParts == 16,
+        "Off counts all sixteen source tracks: " + std::to_string(offWrap.totalMelodicParts));
+  check(offWrap.wrapped && offWrap.sharedChannels == 1,
+        "Off wraps the sixteenth part onto one already-used channel");
+
+  check(akseq::exporter::buildHubExportPlan(hub, off, &plan, &error), "the Off plan builds: " + error);
+  const fs::path offPath = scratchDir() / "pack_off.mid";
+  std::vector<std::string> offReport;
+  check(akseq::exporter::exportMidiFromHub(offPath.string(), hub, plan, off, &offReport, &error),
+        "the Off MIDI writes: " + error);
+  std::vector<std::vector<SmfEvent>> offTracks;
+  int offDivision = 0;
+  check(readSmf(offPath, &offTracks, &offDivision), "the Off MIDI parses");
+  check(offTracks.size() == 16, "Off writes one MTrk per source track: " + std::to_string(offTracks.size()));
+
+  MidiSf2ExportOptions packed;
+  packed.consolidation = ConsolidationMode::PackIdle;
+  const akseq::exporter::MidiChannelWrapSummary packedWrap =
+      akseq::exporter::summarizeMidiChannelWrap(hub, packed);
+  check(packedWrap.totalMelodicParts == 1,
+        "PackIdle packs sixteen disjoint phrases onto one output channel: " +
+            std::to_string(packedWrap.totalMelodicParts));
+  check(!packedWrap.wrapped && packedWrap.sharedChannels == 0, "PackIdle does not wrap and shares no channel");
+
+  check(akseq::exporter::buildHubExportPlan(hub, packed, &plan, &error),
+        "the PackIdle plan builds: " + error);
+  const fs::path packedPath = scratchDir() / "pack_idle.mid";
+  std::vector<std::string> packedReport;
+  check(akseq::exporter::exportMidiFromHub(packedPath.string(), hub, plan, packed, &packedReport, &error),
+        "the PackIdle MIDI writes: " + error);
+  std::vector<std::vector<SmfEvent>> packedTracks;
+  int packedDivision = 0;
+  check(readSmf(packedPath, &packedTracks, &packedDivision), "the PackIdle MIDI parses");
+  check(packedTracks.size() == 1,
+        "PackIdle writes one packed MTrk for the disjoint phrases: " + std::to_string(packedTracks.size()));
+
+  // Every phrase handoff restates the patch and the channel state, so a previous instrument cannot bleed.
+  std::map<int, std::set<int>> ccsAtTick;
+  std::map<int, int> bendsAtTick;
+  int programCount = 0;
+  int noteOnCount = 0;
+  for (const SmfEvent& event : packedTracks.front()) {
+    if (event.type == 0xB0) ccsAtTick[static_cast<int>(event.tick)].insert(event.data1);
+    if (event.type == 0xE0) bendsAtTick[static_cast<int>(event.tick)] = event.data1 | (event.data2 << 7);
+    if (event.type == 0xC0) ++programCount;
+    if (event.type == 0x90 && event.data2 > 0) ++noteOnCount;
+  }
+  check(noteOnCount == 16, "all sixteen notes survive packing: " + std::to_string(noteOnCount));
+  check(programCount >= 16,
+        "every distinct phrase states its program change: " + std::to_string(programCount));
+  bool allHandoffsReset = true;
+  for (int i = 1; i < 16; ++i) {
+    const int tick = i * 60;
+    const auto& ccs = ccsAtTick[tick];
+    if (ccs.count(7) == 0 || ccs.count(11) == 0 || ccs.count(10) == 0 || ccs.count(91) == 0 ||
+        ccs.count(1) == 0) {
+      allHandoffsReset = false;
+    }
+    if (bendsAtTick[tick] != 8192) allHandoffsReset = false;
+  }
+  check(allHandoffsReset, "every PackIdle handoff restates CC7/CC11/CC10/CC91, CC1=0 and a neutral bend");
+  bool reportMentionsPack = false;
+  for (const std::string& line : packedReport) {
+    if (line.find("packed 16 melodic phrase(s)") != std::string::npos) reportMentionsPack = true;
+  }
+  check(reportMentionsPack, "the PackIdle report states how many phrases were packed");
+  std::error_code ec;
+  fs::remove(offPath, ec);
+  fs::remove(packedPath, ec);
+}
+
+void testMatchVolumePanMergesOnlyMatchingMixes() {
+  const HubScore hub = makeMatchMixHub();
+  MidiSf2ExportOptions options;
+  options.consolidation = ConsolidationMode::MatchVolumePan;
+  const akseq::exporter::MidiChannelWrapSummary wrap =
+      akseq::exporter::summarizeMidiChannelWrap(hub, options);
+  check(wrap.totalMelodicParts == 2,
+        "two distinct instrument+mix parts (same instrument, different pan): " +
+            std::to_string(wrap.totalMelodicParts));
+  check(!wrap.wrapped, "the two matching-mix parts fit MIDI's channels");
+
+  HubExportPlan plan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error),
+        "the MatchVolumePan plan builds: " + error);
+  const fs::path mid = scratchDir() / "match_volume_pan.mid";
+  std::vector<std::string> report;
+  check(akseq::exporter::exportMidiFromHub(mid.string(), hub, plan, options, &report, &error),
+        "the MatchVolumePan MIDI writes: " + error);
+  std::vector<std::vector<SmfEvent>> tracks;
+  int division = 0;
+  check(readSmf(mid, &tracks, &division), "the MatchVolumePan MIDI parses");
+  check(tracks.size() == 2, "the two mixes stay on two MIDI tracks: " + std::to_string(tracks.size()));
+
+  const std::vector<SmfEvent> pan = channelEvents(tracks, 0xB0, 10);
+  check(!pan.empty(), "MP MatchVolumePan keeps CC10 panning: " + std::to_string(pan.size()));
+  bool panAtZeroLeft = false;
+  bool panAtZeroRight = false;
+  for (const SmfEvent& event : pan) {
+    if (event.tick != 0) continue;
+    if (event.data2 <= 40) panAtZeroLeft = true;
+    if (event.data2 >= 88) panAtZeroRight = true;
+  }
+  check(panAtZeroLeft && panAtZeroRight,
+        "each mix keeps its own pan at tick 0 (left and right are both present)");
+  std::set<std::pair<int, int>> panAtZero;
+  for (const SmfEvent& event : pan) {
+    if (event.tick == 0) panAtZero.insert({event.channel, event.data2});
+  }
+  check(panAtZero.size() == 2,
+        "the identical pan timelines are deduplicated to one CC10 per shared part: " +
+            std::to_string(panAtZero.size()));
+  bool mergedReported = false;
+  for (const std::string& line : report) {
+    if (line.find("MatchVolumePan merged 2 source track(s)") != std::string::npos) mergedReported = true;
+  }
+  check(mergedReported, "the report states how many source tracks MatchVolumePan merged");
+
+  // SameInstrument collapses the same four tracks to ONE part and drops the pan CCs entirely.
+  MidiSf2ExportOptions same;
+  same.consolidation = ConsolidationMode::SameInstrument;
+  check(akseq::exporter::buildHubExportPlan(hub, same, &plan, &error), "the SameInstrument plan builds: " + error);
+  const fs::path samePath = scratchDir() / "same_instrument.mid";
+  std::vector<std::string> sameReport;
+  check(akseq::exporter::exportMidiFromHub(samePath.string(), hub, plan, same, &sameReport, &error),
+        "the SameInstrument MIDI writes: " + error);
+  std::vector<std::vector<SmfEvent>> sameTracks;
+  check(readSmf(samePath, &sameTracks, &division), "the SameInstrument MIDI parses");
+  check(sameTracks.size() == 1, "SameInstrument merges all four tracks into one: " +
+                                    std::to_string(sameTracks.size()));
+  check(channelEvents(sameTracks, 0xB0, 10).empty(), "SameInstrument still drops panning");
+  std::error_code ec;
+  fs::remove(mid, ec);
+  fs::remove(samePath, ec);
+}
+
+void testVibratoResetsPerNoteAndHoldsTheDelay() {
+  const HubVibrato vibrato{0, 120, 5.0, 40.0, 1};  // shape 1: no one-shot ramp prefix
+  std::vector<HubNote> notes;
+  HubNote first;
+  first.startTick = 0;
+  first.durationTicks = 240;
+  first.pitch = 60.0;
+  first.velocity = 0.8;
+  notes.push_back(first);
+  HubNote second;
+  second.startTick = 480;
+  second.durationTicks = 480;
+  second.pitch = 62.0;
+  second.velocity = 0.8;
+  notes.push_back(second);
+  const HubScore hub = makeVibratoHub(notes, vibrato, 1200);
+
+  MidiSf2ExportOptions options;
+  options.vibrato = VibratoBake::Modulation;
+  HubExportPlan plan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error), "the vibrato plan builds: " + error);
+  const fs::path mid = scratchDir() / "vibrato_per_note.mid";
+  std::vector<std::string> report;
+  check(akseq::exporter::exportMidiFromHub(mid.string(), hub, plan, options, &report, &error),
+        "the vibrato MIDI writes: " + error);
+  std::vector<std::vector<SmfEvent>> tracks;
+  int division = 0;
+  check(readSmf(mid, &tracks, &division), "the vibrato MIDI parses");
+  const std::vector<SmfEvent> cc1 = channelEvents(tracks, 0xB0, 1);
+  check(!cc1.empty(), "the vibrato lane writes CC1 events");
+  const auto ccAt = [&cc1](std::int32_t tick) -> int {
+    int value = -1;
+    for (const SmfEvent& event : cc1) {
+      if (static_cast<std::int32_t>(event.tick) == tick) value = event.data2;
+    }
+    return value;
+  };
+  check(ccAt(0) == 0, "the first note starts with CC1=0 (delay reset)");
+  check(ccAt(120) == 102, "the first note reaches the depth after its own delay: " +
+                              std::to_string(ccAt(120)));
+  check(ccAt(240) == 0, "the first note resets CC1 at its note-off");
+  check(ccAt(480) == 0, "the second note restarts the delay with CC1=0");
+  bool earlySecond = false;
+  for (const SmfEvent& event : cc1) {
+    if (event.tick > 480 && event.tick < 600 && event.data2 != 0) earlySecond = true;
+  }
+  check(!earlySecond, "the second note is silent in CC1 during its own delay");
+  check(ccAt(600) == 102, "the second note reaches the depth after ITS delay, not the first's: " +
+                              std::to_string(ccAt(600)));
+
+  // A note shorter than the delay is never given a nonzero vibrato.
+  std::vector<HubNote> shortNotes;
+  HubNote shortNote;
+  shortNote.startTick = 0;
+  shortNote.durationTicks = 60;
+  shortNote.pitch = 60.0;
+  shortNote.velocity = 0.8;
+  shortNotes.push_back(shortNote);
+  const HubScore shortHub = makeVibratoHub(shortNotes, vibrato, 480);
+  check(akseq::exporter::buildHubExportPlan(shortHub, options, &plan, &error),
+        "the short vibrato plan builds: " + error);
+  const fs::path shortPath = scratchDir() / "vibrato_short.mid";
+  check(akseq::exporter::exportMidiFromHub(shortPath.string(), shortHub, plan, options, &report, &error),
+        "the short vibrato MIDI writes: " + error);
+  std::vector<std::vector<SmfEvent>> shortTracks;
+  check(readSmf(shortPath, &shortTracks, &division), "the short vibrato MIDI parses");
+  bool shortNonzero = false;
+  for (const SmfEvent& event : channelEvents(shortTracks, 0xB0, 1)) {
+    if (event.tick < 60 && event.data2 != 0) shortNonzero = true;
+  }
+  check(!shortNonzero, "a note shorter than the vibrato delay emits only CC1=0");
+
+  // A slur extends the attack span: no reset at the slurred note's tick.
+  std::vector<HubNote> slurred;
+  HubNote a;
+  a.startTick = 0;
+  a.durationTicks = 240;
+  a.pitch = 60.0;
+  a.velocity = 0.8;
+  slurred.push_back(a);
+  HubNote b = a;
+  b.startTick = 240;
+  b.pitch = 62.0;
+  b.slurred = true;
+  slurred.push_back(b);
+  const HubScore slurHub = makeVibratoHub(slurred, vibrato, 480);
+  check(akseq::exporter::buildHubExportPlan(slurHub, options, &plan, &error),
+        "the slurred vibrato plan builds: " + error);
+  const fs::path slurPath = scratchDir() / "vibrato_slur.mid";
+  check(akseq::exporter::exportMidiFromHub(slurPath.string(), slurHub, plan, options, &report, &error),
+        "the slurred vibrato MIDI writes: " + error);
+  std::vector<std::vector<SmfEvent>> slurTracks;
+  check(readSmf(slurPath, &slurTracks, &division), "the slurred vibrato MIDI parses");
+  const std::vector<SmfEvent> slurCc1 = channelEvents(slurTracks, 0xB0, 1);
+  bool resetAtSlur = false;
+  for (const SmfEvent& event : slurCc1) {
+    if (event.tick == 240 && event.data2 == 0) resetAtSlur = true;
+  }
+  check(!resetAtSlur, "a slurred continuation carries the vibrato without a CC1 reset");
+  std::error_code ec;
+  fs::remove(mid, ec);
+  fs::remove(shortPath, ec);
+  fs::remove(slurPath, ec);
+}
+
+void testVibratoAkakaoRampAndPitchWheelReset() {
+  // SHAPE 2 is the driver's one-shot staircase ramp (loopStart 5, loop length 2): at 6 Hz the ramp lasts 2.5
+  // cycles, or 400 ticks at 120 bpm / 480 tpq.
+  const HubVibrato vibrato{0, 0, 6.0, 40.0, 2};
+  std::vector<HubNote> notes;
+  HubNote note;
+  note.startTick = 0;
+  note.durationTicks = 1440;
+  note.pitch = 60.0;
+  note.velocity = 0.8;
+  notes.push_back(note);
+  const HubScore hub = makeVibratoHub(notes, vibrato, 1600);
+  MidiSf2ExportOptions options;
+  options.vibrato = VibratoBake::Modulation;
+  HubExportPlan plan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error), "the ramp plan builds: " + error);
+  const fs::path rampPath = scratchDir() / "vibrato_ramp.mid";
+  std::vector<std::string> report;
+  check(akseq::exporter::exportMidiFromHub(rampPath.string(), hub, plan, options, &report, &error),
+        "the ramp MIDI writes: " + error);
+  std::vector<std::vector<SmfEvent>> tracks;
+  int division = 0;
+  check(readSmf(rampPath, &tracks, &division), "the ramp MIDI parses");
+  const std::vector<SmfEvent> cc1 = channelEvents(tracks, 0xB0, 1);
+  int atZero = -1;
+  int atMiddle = -1;
+  int atRampEnd = -1;
+  for (const SmfEvent& event : cc1) {
+    if (event.tick == 0) atZero = event.data2;
+    if (event.tick <= 200) atMiddle = event.data2;
+    if (event.tick == 400) atRampEnd = event.data2;
+  }
+  check(atZero == 0, "the ramp starts at CC1=0");
+  check(atMiddle > 0 && atMiddle < 102, "the ramp is part-way up halfway through: " +
+                                            std::to_string(atMiddle));
+  check(atRampEnd == 102, "the ramp reaches the lane's depth at its end: " + std::to_string(atRampEnd));
+
+  // PITCH-WHEEL MODE: each note-on resets the phase/delay. During the delay only the note's own bend exists.
+  std::vector<HubNote> wheelNotes;
+  HubNote one;
+  one.startTick = 0;
+  one.durationTicks = 480;
+  one.pitch = 60.0;
+  one.velocity = 0.8;
+  wheelNotes.push_back(one);
+  HubNote two = one;
+  two.startTick = 960;
+  wheelNotes.push_back(two);
+  const HubVibrato wheelVibrato{0, 120, 5.0, 40.0, 1};
+  const HubScore wheelHub = makeVibratoHub(wheelNotes, wheelVibrato, 1600);
+  MidiSf2ExportOptions wheelOptions;
+  wheelOptions.vibrato = VibratoBake::PitchWheel;
+  check(akseq::exporter::buildHubExportPlan(wheelHub, wheelOptions, &plan, &error),
+        "the wheel plan builds: " + error);
+  const fs::path wheelPath = scratchDir() / "vibrato_wheel.mid";
+  check(akseq::exporter::exportMidiFromHub(wheelPath.string(), wheelHub, plan, wheelOptions, &report, &error),
+        "the wheel MIDI writes: " + error);
+  std::vector<std::vector<SmfEvent>> wheelTracks;
+  check(readSmf(wheelPath, &wheelTracks, &division), "the wheel MIDI parses");
+  const std::vector<SmfEvent> wheel = channelEvents(wheelTracks, 0xE0);
+  bool bendsDuringDelay = false;
+  bool bendsAfterDelay = false;
+  bool resetAtSecondNote = false;
+  for (const SmfEvent& event : wheel) {
+    const int value = event.data1 | (event.data2 << 7);
+    if (event.tick < 120 && value != 8192) bendsDuringDelay = true;
+    if (event.tick > 120 && event.tick < 480 && value != 8192) bendsAfterDelay = true;
+    if (event.tick == 960 && value == 8192) resetAtSecondNote = true;
+  }
+  check(!bendsDuringDelay, "pitch-wheel vibrato holds the note's own wheel value during the delay");
+  check(bendsAfterDelay, "pitch-wheel vibrato starts bending only after the delay");
+  check(resetAtSecondNote, "the second note resets the wheel at its own note-on");
+  std::error_code ec;
+  fs::remove(rampPath, ec);
+  fs::remove(wheelPath, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1508,6 +1980,10 @@ int main() {
   testHubJsonNeverWritesNonFiniteAdsr();
   testChannelWrapSummaryAndWarning();
   testConsolidateInstrumentsDropsPanAndKeepsTheRest();
+  testPackIdlePacksDisjointTracksWithoutWrapping();
+  testMatchVolumePanMergesOnlyMatchingMixes();
+  testVibratoResetsPerNoteAndHoldsTheDelay();
+  testVibratoAkakaoRampAndPitchWheelReset();
   testFf8Ff9PercussionUsesDrumChannelAndKeepsPitch();
   testWideSlideRaisesTheBendRangeInsteadOfBeingClamped();
   testVelocityLayersSurviveAsZones();

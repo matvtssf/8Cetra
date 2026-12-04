@@ -65,6 +65,15 @@ bool parseDouble(std::string_view text, double& out) {
   return true;
 }
 
+// THE MIDI CONSOLIDATION MODE, as the stable ids the export options use. An unknown value falls back to `off`
+// (the historical layout) rather than to a guessed mode: a hand-edited or newer file must never silently change
+// the track layout the user sees.
+std::string normalizeConsolidation(std::string_view text) {
+  const std::string value = trim(text);
+  if (value == "pack_idle" || value == "match_volume_pan" || value == "same_instrument") return value;
+  return "off";
+}
+
 // Fixed precision, so a round trip cannot drift by a rounding step and slowly zoom the app in over many
 // launches. Six places is finer than any scale the UI can produce and short enough to read in the file.
 // A STRING VALUE, quoted and escaped when it needs to be. Unquoted when it does not, so the common case stays
@@ -264,6 +273,9 @@ void clampSettings(Settings& settings) noexcept {
     settings.midiSf2BendRange = std::clamp(settings.midiSf2BendRange, 1.0, 96.0);
     if (!(settings.midiSf2BendRange >= 1.0)) settings.midiSf2BendRange = 12.0;
   }
+  // THE MIDI CONSOLIDATION MODE. Validate here as well as in the parser, because a caller (a test, a future
+  // migration) can assign the field directly and the export then reads a mode it has no path for.
+  settings.midiSf2Consolidation = normalizeConsolidation(settings.midiSf2Consolidation);
 
   // ---- the audio output ------------------------------------------------------------------------
   //
@@ -356,6 +368,9 @@ Settings parseSettings(std::string_view text) {
   // text inside any comment or another value produced a false positive. The flag is set while parsing the
   // keys, which is the only place that knows what a key actually is.
   bool hasModeKey = false;
+  // THE NEW CONSOLIDATION KEY WINS over the legacy boolean when both are present (a hand-edited file during a
+  // migration). The legacy key is only read when the new one has not been seen.
+  bool hasConsolidationKey = false;
   std::size_t start = 0;
   while (start <= text.size()) {
     std::size_t end = text.find('\n', start);
@@ -498,8 +513,17 @@ Settings parseSettings(std::string_view text) {
           ok = parseBool(value, settings.midiSf2GmEffects);
         } else if (key == "midiSf2LoopMarkers") {
           ok = parseBool(value, settings.midiSf2LoopMarkers);
+        } else if (key == "midiSf2Consolidation") {
+          settings.midiSf2Consolidation = normalizeConsolidation(value);
+          hasConsolidationKey = true;
         } else if (key == "midiSf2ConsolidateInstruments") {
-          ok = parseBool(value, settings.midiSf2ConsolidateInstruments);
+          // BACKWARD COMPATIBILITY (2026-12-03): the old checkbox was a boolean. `true` was exactly the new
+          // `same_instrument` mode; `false` is `off`. Never written again, only read.
+          bool legacy = false;
+          ok = parseBool(value, legacy);
+          if (ok && !hasConsolidationKey) {
+            settings.midiSf2Consolidation = legacy ? "same_instrument" : "off";
+          }
         } else if (key == "midiSf2PercussionDrumChannel") {
           ok = parseBool(value, settings.midiSf2PercussionDrumChannel);
         } else if (key == "mcpActive") {
@@ -624,6 +648,7 @@ std::string formatSettings(const Settings& settings) {
   out += "#\n# The MIDI/SF2 export (docs/205). `midiSf2Vibrato` is `modulation` (CC1 depth ramp, the LFO\n";
   out += "# rate baked into the SF2 in Hz) or `pitch_wheel` (the LFO sampled into bend events).\n";
   out += "# `midiSf2BendRange` is the pitch-wheel range in semitones (1..96), sent as RPN 0.\n";
+  out += "# `midiSf2Consolidation` is `off`, `pack_idle`, `match_volume_pan` or `same_instrument`.\n";
   appendStr(out, "midiSf2Vibrato", value.midiSf2Vibrato);
   appendDouble(out, "midiSf2BendRange", value.midiSf2BendRange);
   appendBool(out, "midiSf2SlursToWheel", value.midiSf2SlursToWheel);
@@ -633,7 +658,9 @@ std::string formatSettings(const Settings& settings) {
   appendBool(out, "midiSf2VolumeSlides", value.midiSf2VolumeSlides);
   appendBool(out, "midiSf2GmEffects", value.midiSf2GmEffects);
   appendBool(out, "midiSf2LoopMarkers", value.midiSf2LoopMarkers);
-  appendBool(out, "midiSf2ConsolidateInstruments", value.midiSf2ConsolidateInstruments);
+  // The 4-mode layout choice. `midiSf2ConsolidateInstruments` (the old boolean) is still READ by the parser above
+  // but never written, so an existing file keeps its choice exactly once.
+  appendStr(out, "midiSf2Consolidation", value.midiSf2Consolidation);
   appendBool(out, "midiSf2PercussionDrumChannel", value.midiSf2PercussionDrumChannel);
 
   out += "#\n# The MCP debug seam. `mcpActive` starts the server at launch; it binds 127.0.0.1 only.\n";
