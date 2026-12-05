@@ -99,6 +99,7 @@ same change that creates it — an index that lags is worse than no index, becau
 | [35](35-nes-2a03-apu-baseline.md) | 2A03 APU baseline in this repo's vocabulary |
 | [36](36-ff1-nes-music-format.md) / [37](37-ff2-nes-music-format.md) / [38](38-ff3-nes-music-format.md) | FF1/FF2/FF3 NES engine formats and modulators, from disassembly |
 | [39](39-ff-nes-to-akao-conversion.md) / [41](41-nes-song-names.md) | NES→AKAO conversion guide; evidence-based song names |
+| [234](234-ff3-song-names-keyed-by-address.md) | FF3 song names corrected: 22 of 65 rows were a playlist's rotation of the ROM's order. The table is now keyed by header address (Quantam's spec, 65/65 headers and channel lists against the image) and held by `nes_song_names`, which was red 34/57 on the old table and pins the kick channel, the one shared stream pair, sting and ending lengths and the 23 re-keyed names. |
 
 ### PSX non-AKAO inputs (Sony SEQ+VAB, TOSE SNTp)
 | Doc | What it is |

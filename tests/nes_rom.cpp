@@ -169,9 +169,14 @@ void decodeTests() {
         "FF2's Main Theme is song 4 (docs/37 §1.1)");
   check(std::string(nesSongName(NesGame::Ff2, 30)) == "Sound Effect 5", "and its last is SFX 5");
   check(std::string(nesSongName(NesGame::Ff3, 30)) == "Eternal Wind",
-        "FF3's song 31 is Eternal Wind (the .m3u tags song 31)");
-  check(std::string(nesSongName(NesGame::Ff3, 64)) == "Crystal Room",
-        "and its last is the Crystal Room jingle");
+        "FF3's song 30 is Eternal Wind (Quantam's track table, keyed by header address: docs/41 §3)");
+  // This pin was WRONG until 2026-12-05: it said song 64 was the Crystal Room, because the table had
+  // been copied from the NSF's .m3u by line number and that is a playlist. Song 64's header names one
+  // channel (square 1 alone) - the piano piece; the Crystal Room is song 54. tests/nes_song_names
+  // holds the whole table against the ROM.
+  check(std::string(nesSongName(NesGame::Ff3, 64)) == "Let's Play the Piano! (Piano Practice 1)",
+        "and its last is the one-channel piano piece, not the Crystal Room jingle");
+  check(std::string(nesSongName(NesGame::Ff3, 54)) == "Crystal Room", "the Crystal Room jingle is song 54");
   check(std::string(nesSongName(NesGame::Ff3, 0)) == "Resting at the Inn", "FF3 song 1 is the inn");
   check(nesSongName(NesGame::Unknown, 0) == nullptr, "an unknown image has no names");
   check(nesSongName(NesGame::Ff3, -1) == nullptr, "a negative song resolves to null");
@@ -245,7 +250,10 @@ void decodeTests() {
         std::printf("    FF1 Ship ch2 first note at tick %d, attack expression %d of 127\n",
                     firstNoteTick, attack);
         check(attack > 0, "the attack is NOT silent (the defect keyed the note on at 0)");
-        checkEq(attack, 8 * 127 / 15, "level 8 of 15 scales to 67 once, as the model's contract says");
+        // ROUNDED to the nearest unit since 5a9bcf02 (a truncated `level*127/15` sits up to 0.93 units
+        // low; nes_to_akao.cpp's volume law). 8*127/15 = 67.7, so 68. This pin kept the truncated 67
+        // and so was red wherever the FF1 image is present, from that commit to 2026-12-05.
+        checkEq(attack, (8 * 127 + 7) / 15, "level 8 of 15 scales to 68 once (rounded), as the codec does");
       }
 
       // THE CURVE: the rest of the note's levels land on their OWN ticks, in order, and fall. The

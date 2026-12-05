@@ -14,9 +14,13 @@
 //   * FF1 — docs/36 §2.1's table, decoded from the ROM's own pointer table (track id `$41`+index)
 //     and named from GilGalad's preserved labels [C].
 //   * FF2 — docs/37 §1.1's table, from [Q] with the addresses cross-checked (track `$00`+index).
-//   * FF3 — the NSF's companion `.m3u` (nsfe2m3u, tagged by Warpstar), which is the one source that
-//     states each name WITH its song number; docs/41 §3 gives the three independent facts showing
-//     that numbering is the ROM's `$00`-`$40`.
+//   * FF3 — Quantam's "Final Fantasy III (NES) Sound Format" v1.0 (docs/38's [Q]), whose track table
+//     states each name WITH its header address and channel addresses. Those are read against the
+//     ROM's own words, all 65 headers and all 65 channel lists (tests/nes_song_names), so this
+//     numbering is the ROM's `$00`-`$40` and not a list's. The NSF's companion `.m3u` (nsfe2m3u,
+//     tagged by Warpstar) supplies the spelling the rows keep and nothing more: it is a PLAYLIST,
+//     its lines $2B-$40 are not in ROM order, and copying it by line number misnamed 22 rows until
+//     2026-12-05 (docs/41 §3).
 //
 // TITLES ARE NOT TRANSLATED. They are proper nouns, like the AKAO version strings: a translated song
 // title helps nobody and would disagree with every other tool. The table is `const char*` for that
@@ -100,9 +104,11 @@ inline constexpr const char* kFf2SongNames[] = {
     "Sound Effect 5",
 };
 
-// FF3's 65 entries, song number `$00` + index (docs/41 §3). Song 41/42/51/52 and 44/48/49 are the
-// multi-part "This is the Last Battle" and "The Everlasting World" groups docs/38 §1.1 describes as
-// sharing channel data; 60-65 are the tail segment's sound effects plus the Crystal Room jingle.
+// FF3's 65 entries, song number `$00` + index, across the five segment tables of docs/38 §1.1 (banks
+// $37, $38, $36, $39, $09). 40, 62 and 63 are the three "This is the Last Battle" numbers (62 and 63
+// share their square 2 and triangle); 55, 59 and 60 the three "The Everlasting World" numbers.
+// 43-53 are the bank-$36 jingles and sound effects, 54 the Crystal Room, 57 the Chocobo Forest (its
+// header has no square 1), 64 the one-channel piano piece.
 inline constexpr const char* kFf3SongNames[] = {
     "Resting at the Inn",
     "The Prelude",
@@ -146,17 +152,7 @@ inline constexpr const char* kFf3SongNames[] = {
     "Forbidden Land (Forbidden Land Eureka)",
     "This is the Last Battle (Last Battle) -3-",
     "The Dark Crystals",
-    "Battle 2",
-    "The Everlasting World (Ending Theme) -2-",
-    "Castle of Hain",
-    "Chocobo Forest",
-    "Let's Play the Piano Again! (Piano Practice 2)",
-    "The Everlasting World (Ending Theme) -3-",
-    "The Everlasting World (Ending Theme) -1-",
-    "Hazardous Short Music 1",
-    "This is the Last Battle (Last Battle) -1-",
-    "This is the Last Battle (Last Battle) -2-",
-    "Let's Play the Piano! (Piano Practice 1)",
+    "Battle 2 (Boss Battle)",
     "Parting with a Companion",
     "Added Companion",
     "Hazardous Short Music 2",
@@ -169,6 +165,16 @@ inline constexpr const char* kFf3SongNames[] = {
     "Boo (sound effect)",
     "Bahamut Flies About (sound effect)",
     "Crystal Room",
+    "The Everlasting World (Ending Theme) -2-",
+    "Castle of Hain",
+    "Chocobo Forest",
+    "Let's Play the Piano Again! (Piano Practice 2)",
+    "The Everlasting World (Ending Theme) -3-",
+    "The Everlasting World (Ending Theme) -1-",
+    "Hazardous Short Music 1",
+    "This is the Last Battle (Last Battle) -1-",
+    "This is the Last Battle (Last Battle) -2-",
+    "Let's Play the Piano! (Piano Practice 1)",
 };
 
 // A song's name, or nullptr when the game's table does not reach that number. Song numbers are the

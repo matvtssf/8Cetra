@@ -1518,6 +1518,19 @@ target_compile_definitions(nes_ff3_grace PRIVATE "AKSEQ_NES_DIR=\"${CMAKE_SOURCE
 add_test(NAME nes_ff3_grace COMMAND nes_ff3_grace)
 set_tests_properties(nes_ff3_grace PROPERTIES SKIP_RETURN_CODE 3)
 
+# FF3's SONG NAMES are an assignment - the ROM stores none - and 22 of the 65 rows were named from a
+# PLAYLIST. The gate pins the keyed source's 65 header and channel addresses against the ROM's own
+# pointer tables, checks that the product decode lands the channels those headers name (the kick on
+# four tracks, identical music on every shared stream), and pins the 23 corrected rows by literal
+# string. `--facts` prints the evidence table. The ROM is a fixture and is never committed, so a
+# missing file SKIPS the ROM half (exit 3).
+add_executable(nes_song_names nes_song_names.cpp)
+target_link_libraries(nes_song_names PRIVATE akseq_core)
+target_compile_options(nes_song_names PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(nes_song_names PRIVATE "AKSEQ_NES_DIR=\"${CMAKE_SOURCE_DIR}/FF123NES\"")
+add_test(NAME nes_song_names COMMAND nes_song_names)
+set_tests_properties(nes_song_names PROPERTIES SKIP_RETURN_CODE 3)
+
 # DIAGNOSTIC, not a test: the full 39-voice bank the exporter splices, with the key whose driver pitch is
 # unity per articulation - the measurement behind the noise rate and the kick pitch.
 add_executable(nes_noise_diag nes_noise_diag.cpp)
