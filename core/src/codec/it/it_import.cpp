@@ -1604,6 +1604,13 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
           (state.noteVolume > 0 || state.volumeSlidePerTick > 0 || state.fineVolume > 0 ||
            (state.volumeBaked && state.volumeEnv.enabled))) {
         activeRecord.velocity = -1;
+      } else if (activeRecord.velocity > 0 && activeRecord.velocity < kVoiceColumnFull) {
+        // `out.velocities` already carries `Set Volume` (`vXX`) as per-note velocity, which the Player,
+        // `SdspEngine`, and `.it` writer multiply on top of `0xA3`. Factor that initial velocity out of
+        // `0xA3` so `vXX < 64` is not squared (-6 dB on `v32` in `rocksolid.it` Ins 20 pat 43..45).
+        const double velGain =
+            static_cast<double>(velocityForVolumeColumn(activeRecord.velocity)) / 127.0;
+        if (velGain > 0.0) level = std::min(1.0, level / velGain);
       }
     }
     if (state.fadeActive) level *= static_cast<double>(state.fadeLevel) / 1024.0;

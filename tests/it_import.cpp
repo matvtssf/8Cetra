@@ -1998,6 +1998,81 @@ void testNativeLoopMixer() {
   std::cout << "   native loop: max step " << maxStep << ", clicks " << clicks << std::endl;
 }
 
+// Regression: `Set Volume` (`vXX`, 0..64) must not be double-counted into both `out.velocities` and
+// track volume `0xA3` (`rocksolid.it` Ins 20 pat 43 `v32` played -6 dB too quiet vs pat 28).
+void testSetVolumeNotDoubledIntoLevel() {
+  Module module = baseModule(2, 8);
+  addTone(module);
+  module.samples[0].looped = true;
+  module.samples[0].loopBegin = 0;
+  module.samples[0].loopEnd = 32;
+
+  Cell& full = cell(module, 0, 0, 0);
+  full.note = 60;
+  full.instrument = 1;
+  full.volume = 64;  // v64
+
+  Cell& half = cell(module, 0, 0, 1);
+  half.note = 60;
+  half.instrument = 1;
+  half.volume = 32;  // v32
+
+  const auto imported = akseq::codec::it::importIt(module);
+  check(imported.ok(), "v32/v64 import ok");
+  if (!imported.ok()) return;
+
+  auto firstNoteOffset = [](const Track& track) -> std::uint32_t {
+    for (const auto& ev : track.events) {
+      if (ev.key >= 0) return ev.offset;
+    }
+    return 0;
+  };
+  const std::uint32_t noteOff0 = firstNoteOffset(imported.value.sequence.tracks[0]);
+  const std::uint32_t noteOff1 = firstNoteOffset(imported.value.sequence.tracks[1]);
+  check(imported.value.velocities.get(0, noteOff0) == 127, "v64 velocity == 127");
+  check(imported.value.velocities.get(1, noteOff1) == 64, "v32 velocity == 64");
+
+  auto firstVolume = [](const Track& track) -> int {
+    for (const auto& ev : track.events) {
+      if (ev.opcode == 0xA3) return static_cast<int>(ev.raw[0]);
+    }
+    return -1;
+  };
+  check(firstVolume(imported.value.sequence.tracks[0]) == 127, "v64 0xA3 == 127");
+  // `32/64 / (64/127) * 127 = 126.01`, compensating for 7-bit velocity quantization (was ~64 before fix).
+  check(firstVolume(imported.value.sequence.tracks[1]) == 126, "v32 0xA3 == 126 (velocity factored out)");
+
+  const auto projected = akseq::hub::projectItImport(imported.value);
+  auto renderTrackRms = [&](std::size_t keepTrack) -> double {
+    akseq::hub::HubScore sub = projected.score;
+    for (std::size_t k = 0; k < sub.tracks.size(); ++k) {
+      if (k != keepTrack) sub.tracks[k].notes.clear();
+    }
+    auto sched = akseq::play::scheduleFromHub(sub);
+    akseq::play::SoftwareMixerConfig cfg;
+    cfg.sampleRate = 48000;
+    cfg.targetDriver = "it";
+    akseq::play::SoftwareMixerRenderer ren(cfg, imported.value.bank);
+    std::string err;
+    if (!ren.configureFromPlan(sched, &err)) return 0.0;
+    std::vector<float> L(4800, 0.0f), R(4800, 0.0f);
+    ren.render(L.data(), R.data(), 4800);
+    double s2 = 0.0;
+    for (std::size_t i = 0; i < 4800; ++i) {
+      const double l = L[i], r = R[i];
+      s2 += 0.5 * (l * l + r * r);
+    }
+    return std::sqrt(s2 / 4800.0);
+  };
+  const double rmsFull = renderTrackRms(0);
+  const double rmsHalf = renderTrackRms(1);
+  check(rmsFull > 0.01, "v64 rendered non-silent RMS");
+  if (rmsFull > 0.0) {
+    checkNear(rmsHalf / rmsFull, 0.50, 0.02,
+              "v32 rendered RMS matches linear 0.50x of v64 (not squared 0.25x)");
+  }
+}
+
 int main() {
   const auto run = [](const char* name, void (*test)()) {
     std::cout << "== " << name << std::endl;
@@ -2029,6 +2104,7 @@ int main() {
   run("NNA continue", testNnaContinue);
   run("volume fade-in from zero", testVolumeFadeInFromZero);
   run("native loop mixer", testNativeLoopMixer);
+  run("set volume not doubled into level", testSetVolumeNotDoubledIntoLevel);
 
   int corpusCode = 0;
 #ifdef AKSEQ_IT_DIR
