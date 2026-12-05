@@ -415,6 +415,9 @@ struct NoteRecord {
   // model).
   int instrumentNumber = 0;
   int sampleNumber = 0;
+  // Instrument initial filter defaults (`IFC`/`IFR` bit 7 set), -1 when unset.
+  int initialFilterCutoff = -1;
+  int initialFilterResonance = -1;
 };
 
 struct Lfo {
@@ -1497,6 +1500,16 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
     record.program = resolution.program >= 0 ? resolution.program : state.program;
     record.instrumentNumber = resolution.instrumentNumber;
     record.sampleNumber = resolution.sampleNumber;
+    if (!sampleMode && resolution.instrumentIndex >= 0 &&
+        resolution.instrumentIndex < static_cast<int>(module.instruments.size())) {
+      const Instrument& inst = module.instruments[static_cast<std::size_t>(resolution.instrumentIndex)];
+      if (inst.filterCutoffSet) {
+        record.initialFilterCutoff = clampInt(inst.filterCutoff, 0, 127);
+      }
+      if (inst.filterResonanceSet) {
+        record.initialFilterResonance = clampInt(inst.filterResonance, 0, 127);
+      }
+    }
     sim.notes[static_cast<std::size_t>(channel)].push_back(record);
     state.noteRecord = static_cast<int>(sim.notes[static_cast<std::size_t>(channel)].size()) - 1;
     state.noteActive = true;
@@ -2372,10 +2385,18 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
           ++stats.filterNonFilterZ;
           break;
         }
+        NoteRecord* sameTickNote = nullptr;
+        if (state.noteRecord >= 0 &&
+            state.noteRecord < static_cast<int>(sim.notes[static_cast<std::size_t>(channel)].size())) {
+          NoteRecord& candidate =
+              sim.notes[static_cast<std::size_t>(channel)][static_cast<std::size_t>(state.noteRecord)];
+          if (candidate.tick == tick) sameTickNote = &candidate;
+        }
         for (const FilterCommand& command : resolved.commands) {
           switch (command.kind) {
             case FilterCommandKind::Cutoff: {
               const int value = clampInt(command.value, 0, 127);
+              if (sameTickNote != nullptr) sameTickNote->initialFilterCutoff = value;
               if (value != state.filterCutoff) {
                 pushBaked(channel, tick, akseq::codec::akao::kFilterCutoffOpcode, Category::Control,
                           "FilterCutoff", {static_cast<std::uint8_t>(value)});
@@ -2386,6 +2407,7 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
             }
             case FilterCommandKind::Resonance: {
               const int value = clampInt(command.value, 0, 127);
+              if (sameTickNote != nullptr) sameTickNote->initialFilterResonance = value;
               if (value != state.filterResonance) {
                 pushBaked(channel, tick, akseq::codec::akao::kFilterResonanceOpcode, Category::Control,
                           "FilterResonance", {static_cast<std::uint8_t>(value)});
@@ -2395,6 +2417,10 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
               break;
             }
             case FilterCommandKind::Reset:
+              if (sameTickNote != nullptr) {
+                sameTickNote->initialFilterCutoff = 127;
+                sameTickNote->initialFilterResonance = 0;
+              }
               // FA/FC/FF: cutoff open, resonance none. Only the halves that actually CHANGE are written,
               // so a reset after a filter-off state does not add two points that say nothing.
               if (state.filterCutoff != 127) {
@@ -2690,6 +2716,8 @@ int appendNoteEvents(const NoteRecord& record, int trackEndTick, std::vector<Eve
   note.key = record.modelKey;
   note.duration = noteTicks;
   note.deltaTime = std::max(noteTicks, 1);
+  note.initialFilterCutoff = static_cast<std::int8_t>(record.initialFilterCutoff);
+  note.initialFilterResonance = static_cast<std::int8_t>(record.initialFilterResonance);
   events.push_back(note);
   ++stats.notes;
   int residual = span - noteTicks;

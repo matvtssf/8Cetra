@@ -179,6 +179,11 @@ struct Event {
   // every AKAO event, so existing paths are untouched.
   VibratoShape vibrato{};
   bool hasVibrato = false;
+  // IT instrument initial filter defaults (`IFC`/`IFR` bit 7 set), carried on the imported Note event
+  // (-1 when unset so the channel's running filter state stays untouched). Kept on the Note event rather
+  // than emitted as synthetic 0xE1/0xE2 so pattern `Zxx` columns remain untouched on `.it` export.
+  std::int8_t initialFilterCutoff = -1;
+  std::int8_t initialFilterResonance = -1;
 };
 // Whether an event is the model's sustain-pedal event.
 [[nodiscard]] inline bool isSustainPedalEvent(const Event& event) noexcept {

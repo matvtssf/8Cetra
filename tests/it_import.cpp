@@ -2073,6 +2073,96 @@ void testSetVolumeNotDoubledIntoLevel() {
   }
 }
 
+// Regression: IT instrument initial filter defaults (`IFC`/`IFR` bit 7 set) apply on non-slurred note-on
+// without polluting the pattern Zxx stream, and same-row Zxx overrides `IFC`/`IFR` (Schism `effects.c`).
+void testInstrumentInitialFilterDefaults() {
+  Module module = baseModule(2, 16);
+  addSample(module);
+  module.samples[0].looped = true;
+  module.samples[0].loopBegin = 0;
+  module.samples[0].loopEnd = 32;
+  addIdentityInstrument(module);  // Instrument 1
+  addIdentityInstrument(module);  // Instrument 2
+  module.instruments[0].filterCutoffSet = true;
+  module.instruments[0].filterCutoff = 56;  // ~659 Hz (near 32-frame loop fundamental at note 76)
+  module.instruments[0].filterResonanceSet = true;
+  module.instruments[0].filterResonance = 127;
+
+  module.instruments[1].filterCutoffSet = true;
+  module.instruments[1].filterCutoff = 56;
+  module.instruments[1].filterResonanceSet = false;
+  module.instruments[1].filterResonance = 0;
+
+  Cell& ch0Row0 = cell(module, 0, 0, 0);
+  ch0Row0.note = 76;
+  ch0Row0.instrument = 1;
+
+  // Row 4: Instrument 1 (IFC=56) with a same-row Z7F (127) override must resolve to 127, not 56.
+  Cell& ch0Row4 = cell(module, 0, 4, 0);
+  ch0Row4.note = 76;
+  ch0Row4.instrument = 1;
+  ch0Row4.effect = static_cast<std::uint8_t>('Z' - 'A' + 1);
+  ch0Row4.param = 0x7F;
+
+  Cell& ch1Row0 = cell(module, 0, 0, 1);
+  ch1Row0.note = 76;
+  ch1Row0.instrument = 2;
+
+  const auto imported = akseq::codec::it::importIt(module);
+  check(imported.ok(), "IFC/IFR import ok");
+  if (!imported.ok()) return;
+
+  const auto projected = akseq::hub::projectItImport(imported.value);
+  check(projected.score.tracks.size() == 2, "IFC/IFR two tracks");
+  if (projected.score.tracks.size() != 2) return;
+
+  const auto& f0 = projected.score.tracks[0].filters;
+  const auto& f1 = projected.score.tracks[1].filters;
+  check(f0.size() >= 2, "ch0 filter lane has note-on IFC/IFR and row-4 override");
+  check(f1.size() >= 1, "ch1 filter lane has note-on IFC");
+  if (!f0.empty()) {
+    checkNear(f0.front().cutoffHz, akseq::play::ResonantFilter::itCutoffHzForValue(56.0), 1.0,
+              "ch0 tick 0 applies IFC=56");
+    checkNear(f0.front().resonance, 1.0, 1e-4, "ch0 tick 0 applies IFR=127");
+    check(f0.front().enabled, "ch0 tick 0 filter enabled");
+  }
+  if (f0.size() >= 2) {
+    checkNear(f0.back().cutoffHz, akseq::play::ResonantFilter::itCutoffHzForValue(127.0), 1.0,
+              "ch0 row-4 Z7F overrides IFC=56");
+    checkNear(f0.back().resonance, 1.0, 1e-4, "ch0 row-4 Z7F keeps IFR=127");
+  }
+  if (!f1.empty()) {
+    checkNear(f1.front().resonance, 0.0, 1e-4, "ch1 unset IFR stays 0");
+  }
+
+  auto renderSoloRms = [&](std::size_t keepTrack) -> double {
+    akseq::hub::HubScore sub = projected.score;
+    for (std::size_t k = 0; k < sub.tracks.size(); ++k) {
+      if (k != keepTrack) sub.tracks[k].notes.clear();
+    }
+    auto sched = akseq::play::scheduleFromHub(sub);
+    akseq::play::SoftwareMixerConfig cfg;
+    cfg.sampleRate = 48000;
+    cfg.targetDriver = "it";
+    akseq::play::SoftwareMixerRenderer ren(cfg, imported.value.bank);
+    std::string err;
+    if (!ren.configureFromPlan(sched, &err)) return 0.0;
+    std::vector<float> L(4800, 0.0f), R(4800, 0.0f);
+    ren.render(L.data(), R.data(), 4800);
+    double s2 = 0.0;
+    for (std::size_t i = 0; i < 4800; ++i) {
+      const double l = L[i], r = R[i];
+      s2 += 0.5 * (l * l + r * r);
+    }
+    return std::sqrt(s2 / 4800.0);
+  };
+  const double rmsRes = renderSoloRms(0);
+  const double rmsFlat = renderSoloRms(1);
+  check(rmsFlat > 0.005, "unset IFR track rendered non-silent RMS");
+  check(rmsRes > rmsFlat * 3.0,
+        "IFR=127 initial filter audibly boosts resonant peak (>3x vs IFR=0)");
+}
+
 int main() {
   const auto run = [](const char* name, void (*test)()) {
     std::cout << "== " << name << std::endl;
@@ -2105,6 +2195,7 @@ int main() {
   run("volume fade-in from zero", testVolumeFadeInFromZero);
   run("native loop mixer", testNativeLoopMixer);
   run("set volume not doubled into level", testSetVolumeNotDoubledIntoLevel);
+  run("instrument initial filter defaults", testInstrumentInitialFilterDefaults);
 
   int corpusCode = 0;
 #ifdef AKSEQ_IT_DIR

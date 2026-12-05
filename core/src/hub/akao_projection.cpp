@@ -354,6 +354,8 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     // (`n_cspctrl.c`: a voice filters only while the amount is non-zero), so a key-tracked lane has to carry
     // that state: without it a CC33=0 passage still filtered at the last corner.
     bool filterOn = false;
+    std::int32_t lastFilterCutoffEventTick = -1;
+    std::int32_t lastFilterResonanceEventTick = -1;
     // A LANE POINT STATES THE WHOLE ENVELOPE (articulation_envelope.h). A stream writes ONE field at a time
     // (0xAD attack rate, 0xAE decay, 0xAF sustain level, 0xB2 release), so a point must start as the envelope
     // already in force - not as a default-constructed lane, whose `sustainLevel = 0` made every one of those
@@ -448,6 +450,44 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
           }
           track.notes.push_back(note);
           ++notes;
+          // Instrument initial filter defaults (IT `IFC`/`IFR` bit 7 set): applied at non-slurred note-on
+          // before any pattern `Zxx` on the same tick (`lastFilter*EventTick` ensures a same-tick pattern
+          // command still wins even though `eventRank` orders 0xE1/0xE2 ahead of Category::Note).
+          if (!note.slurred &&
+              (event.initialFilterCutoff >= 0 || event.initialFilterResonance >= 0)) {
+            const double itMaxCutoff = play::ResonantFilter::itCutoffHzForValue(127.0);
+            const bool hasPrev = !track.filters.empty();
+            const double prevCutoffHz = hasPrev ? track.filters.back().cutoffHz : itMaxCutoff;
+            const double prevResonance = hasPrev ? track.filters.back().resonance : 0.0;
+            const bool prevEnabled = hasPrev ? track.filters.back().enabled : false;
+            double nextCutoffHz = prevCutoffHz;
+            double nextResonance = prevResonance;
+            if (event.initialFilterCutoff >= 0 && lastFilterCutoffEventTick != note.startTick) {
+              nextCutoffHz = play::ResonantFilter::itCutoffHzForValue(
+                  std::clamp(static_cast<double>(event.initialFilterCutoff), 0.0, 127.0));
+            }
+            if (event.initialFilterResonance >= 0 && lastFilterResonanceEventTick != note.startTick) {
+              nextResonance = std::clamp(static_cast<double>(event.initialFilterResonance) / 127.0, 0.0, 1.0);
+            }
+            const bool nextEnabled = !(nextCutoffHz >= itMaxCutoff - 0.5 && nextResonance <= 0.0);
+            const bool changed = !hasPrev ? nextEnabled
+                                          : (std::abs(nextCutoffHz - prevCutoffHz) > 0.01 ||
+                                             std::abs(nextResonance - prevResonance) > 1e-6 ||
+                                             nextEnabled != prevEnabled);
+            if (changed) {
+              HubFilterPoint point;
+              point.tick = note.startTick;
+              point.cutoffHz = nextCutoffHz;
+              point.resonance = nextResonance;
+              point.enabled = nextEnabled;
+              if (!track.filters.empty() && track.filters.back().tick == note.startTick) {
+                track.filters.back() = point;
+              } else {
+                track.filters.push_back(point);
+                ++projectedTypedPoints;
+              }
+            }
+          }
           break;
         }
         case codec::akao::Category::Tie:
@@ -677,6 +717,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
             // 0..127, i.e. 7.64 octaves) and the hub point keeps `cutoffHz`, never the raw byte: a target that
             // states its own curve converts from Hz, not from another format's numbering.
             case akseq::codec::akao::kFilterCutoffOpcode: {
+              lastFilterCutoffEventTick = event.tick;
               HubFilterPoint point;
               point.tick = event.tick;
               const double value = std::clamp(static_cast<double>(event.raw[0]), 0.0, 127.0);
@@ -717,6 +758,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               break;
             }
             case akseq::codec::akao::kFilterResonanceOpcode: {
+              lastFilterResonanceEventTick = event.tick;
               const bool isIt = sourceDriver == "it";
               const bool keyTracked = sourceDriver == "n64";
               const int rawAmount = static_cast<int>(event.raw[0]);
