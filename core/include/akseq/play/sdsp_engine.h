@@ -290,6 +290,9 @@ class SdspEngine {
     // THE SOURCE'S OWN PITCH (an IT import): when true, the plan's HubSample rate/root key do not override these,
     // because the frames are the module's own and `sourceRate` is its c5 speed.
     bool nativePitch = false;
+    // True when PCM comes from native IT/GC frames rather than a PSX-ADPCM bank whose `unityKey` folded
+    // `storedRateHz` vs 44100 Hz; key-tracked filter cutoff still unfolds `storedRateHz` when false.
+    bool nativeSource = false;
     // IT'S SUSTAIN LOOP: used while the key is held; a released voice uses `looping` (the normal loop) or, when
     // there is none, plays the rest of the sample.
     bool sustainLooped = false;

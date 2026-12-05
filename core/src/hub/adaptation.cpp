@@ -551,6 +551,7 @@ struct AdaptedLane {
   std::vector<HubPanLfo> panLfos;
   std::vector<HubPitchSlide> slides;
   std::vector<HubAdsrLane> envelopes;
+  std::vector<HubFilterPoint> filters;
   std::int32_t endTick = 0;
 };
 
@@ -669,6 +670,7 @@ void reanchorSlidesForLane(const HubTrack& sourceTrack, AdaptedLane& lane) {
     lane.panLfos = track.panLfos;
     lane.slides = track.slides;
     lane.envelopes = track.envelopes;
+    lane.filters = track.filters;
     lane.endTick = track.endTick;
     return lane;
   };
@@ -890,6 +892,7 @@ void mergeWholeLaneIntoSlot(SlotState& slot, const AdaptedLane& lane, bool inser
     slot.track.panLfos = lane.panLfos;
     slot.track.slides = lane.slides;
     slot.track.envelopes = lane.envelopes;
+    slot.track.filters = lane.filters;
     slot.track.endTick = lane.endTick;
     slot.lastSourceTrack = lane.sourceTrackIndex;
     slot.lastProgram = lane.primaryProgram;
@@ -913,6 +916,9 @@ void mergeWholeLaneIntoSlot(SlotState& slot, const AdaptedLane& lane, bool inser
     item.panAtNote = sampleControlAtTick(lane.controls, HubLevelParam::Pan, n.startTick, -2.0);
     emitNoteIntoSlot(slot, item, insertProgramChanges, programChangesInserted);
   }
+  if (slot.track.filters.empty() && !lane.filters.empty()) {
+    slot.track.filters = lane.filters;
+  }
   slot.track.endTick = std::max(slot.track.endTick, lane.endTick);
 }
 
@@ -927,6 +933,10 @@ void sortTrackChronologically(HubTrack& t) {
                    });
   std::stable_sort(t.controls.begin(), t.controls.end(),
                    [](const HubControlPoint& a, const HubControlPoint& b) {
+                     return a.tick < b.tick;
+                   });
+  std::stable_sort(t.filters.begin(), t.filters.end(),
+                   [](const HubFilterPoint& a, const HubFilterPoint& b) {
                      return a.tick < b.tick;
                    });
   // Deduplicate identical same-tick ProgramChange entries cleanly.

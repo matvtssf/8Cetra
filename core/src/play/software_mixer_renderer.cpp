@@ -218,7 +218,7 @@ bool SoftwareMixerRenderer::configureFromPlan(const HubSchedule& schedule, std::
       break;
     }
   }
-  if (schedule.sourceDriver == "it" && hasFilterLane) {
+  if (itSession_ && hasFilterLane) {
     engineConfig.masterVolume *= 0.85;
   }
   outputMasterVolume_ = engineConfig.masterVolume;
@@ -308,7 +308,7 @@ bool SoftwareMixerRenderer::configureFromPlan(const HubSchedule& schedule, std::
     engineConfig.samples = material_.sources;
   }
   const bool configured = engine_.configure(engineConfig, schedule, error);
-  if (configured && schedule.sourceDriver == "it") {
+  if (configured && itSession_) {
     std::vector<SdspEngine::FilterEvent> events = itFilterRamp(schedule, engine_);
     if (!events.empty()) engine_.setFilterEvents(std::move(events));
   }

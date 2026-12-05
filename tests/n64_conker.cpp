@@ -49,6 +49,7 @@
 #include "akseq/codec/n64/conker.h"
 #include "akseq/codec/n64/conker_import.h"
 #include "akseq/codec/n64/n64_sfx.h"
+#include "akseq/codec/it/it_import.h"
 #include "akseq/codec/it/it_module.h"  // the written module's cells: the cutoff calibration reads them back
 #include "akseq/codec/it/it_write.h"   // the shipping writer the .it export uses
 #include "akseq/edit/loop_regions.h"   // the writer's own per-track one-pass loop bound
@@ -57,6 +58,8 @@
 #include "akseq/play/player.h"
 #include "akseq/play/resonant_filter.h"
 #include "akseq/play/sdsp_engine.h"
+#include "akseq/play/software_mixer_renderer.h"
+#include "akseq/hub/adaptation.h"
 #include "akseq/hub/psx_projection.h"
 
 #include <algorithm>
@@ -2253,6 +2256,116 @@ void runRealRomSection(const std::filesystem::path& romPath) {
                   check(dbAt440 > 0.0 && dbAt440 < 4.0,
                         "5j: Conker->IT unfolds storedRateHz so CC34=64 centers at 440 Hz rather than 220 Hz (dB=" +
                             std::to_string(dbAt440) + ")");
+                }
+              }
+
+              // 5k: SoftwareMixerRenderer (Conker -> IT) must unfold storedRateHz through buildBankPcmMaterial
+              // and apply the IT filter headroom so direct n64->it matches reopened IT across low/mid/hi bands.
+              {
+                auto itImp = akseq::codec::it::importIt(module);
+                check(itImp.ok(), "5k: exported Rock Solid .it imports back cleanly");
+                if (itImp.ok()) {
+                  akseq::hub::PsxProjectionOptions n64ProjOpts;
+                  n64ProjOpts.sourceDriver = "n64";
+                  auto directProj = akseq::hub::projectPsxSequence(model->sequence, &model->bank, n64ProjOpts);
+                  akseq::hub::PsxProjectionOptions itProjOpts;
+                  itProjOpts.sourceDriver = "it";
+                  auto itProj = akseq::hub::projectPsxSequence(itImp.value.sequence, &itImp.value.bank, itProjOpts);
+
+                  struct BandStats {
+                    double rms = 0.0;
+                    double low = 0.0;
+                    double mid = 0.0;
+                    double hi = 0.0;
+                    double dft110 = 0.0;
+                    double dft247 = 0.0;
+                  };
+                  auto renderTr9Window = [&](const akseq::hub::HubScore& sc, const play::AkaoBank& bnk,
+                                            double tStart, double tEnd) {
+                    akseq::hub::HubScore sub = sc;
+                    for (std::size_t k = 0; k < sub.tracks.size(); ++k) {
+                      if (k != 9) {
+                        sub.tracks[k].notes.clear();
+                        sub.tracks[k].filters.clear();
+                      }
+                    }
+                    auto sched = play::scheduleFromHub(sub);
+                    play::SoftwareMixerConfig cfg;
+                    cfg.sampleRate = 48000;
+                    cfg.maxVoices = 256;
+                    cfg.targetDriver = "it";
+                    play::SoftwareMixerRenderer ren(cfg, bnk);
+                    std::string err;
+                    BandStats st;
+                    if (!ren.configureFromPlan(sched, &err)) return st;
+                    const std::size_t skip = static_cast<std::size_t>(tStart * 48000.0);
+                    const std::size_t n = static_cast<std::size_t>((tEnd - tStart) * 48000.0);
+                    std::vector<float> L(4096, 0.0f), R(4096, 0.0f);
+                    for (std::size_t d = 0; d < skip;) {
+                      const std::size_t c = std::min<std::size_t>(4096, skip - d);
+                      std::fill(L.begin(), L.begin() + static_cast<std::ptrdiff_t>(c), 0.0f);
+                      std::fill(R.begin(), R.begin() + static_cast<std::ptrdiff_t>(c), 0.0f);
+                      ren.render(L.data(), R.data(), c);
+                      d += c;
+                    }
+                    std::vector<float> mono(n, 0.0f);
+                    double s2 = 0.0, sl = 0.0, sm = 0.0, sh = 0.0, lp = 0.0, lp2 = 0.0;
+                    const double aLow = 1.0 - std::exp(-2.0 * 3.14159265358979323846 * 250.0 / 48000.0);
+                    const double aHi = 1.0 - std::exp(-2.0 * 3.14159265358979323846 * 1500.0 / 48000.0);
+                    for (std::size_t d = 0; d < n;) {
+                      const std::size_t c = std::min<std::size_t>(4096, n - d);
+                      std::fill(L.begin(), L.begin() + static_cast<std::ptrdiff_t>(c), 0.0f);
+                      std::fill(R.begin(), R.begin() + static_cast<std::ptrdiff_t>(c), 0.0f);
+                      ren.render(L.data(), R.data(), c);
+                      for (std::size_t i = 0; i < c; ++i) {
+                        const double x = 0.5 * (L[i] + R[i]);
+                        mono[d + i] = L[i];
+                        s2 += x * x;
+                        lp += aLow * (x - lp);
+                        lp2 += aHi * (x - lp2);
+                        const double m = lp2 - lp;
+                        const double h = x - lp2;
+                        sl += lp * lp;
+                        sm += m * m;
+                        sh += h * h;
+                      }
+                      d += c;
+                    }
+                    st.rms = std::sqrt(s2 / static_cast<double>(n));
+                    st.low = std::sqrt(sl / static_cast<double>(n));
+                    st.mid = std::sqrt(sm / static_cast<double>(n));
+                    st.hi = std::sqrt(sh / static_cast<double>(n));
+                    st.dft110 = dftMag(mono, 0, n, 110.0);
+                    st.dft247 = dftMag(mono, 0, n, 247.0);
+                    return st;
+                  };
+
+                  const BandStats dEarly = renderTr9Window(directProj.score, model->bank, 0.65, 0.90);
+                  const BandStats dMid = renderTr9Window(directProj.score, model->bank, 32.0, 38.0);
+                  const BandStats iMid = renderTr9Window(itProj.score, itImp.value.bank, 32.0, 38.0);
+                  check(dEarly.dft247 > dEarly.dft110 * 1.5,
+                        "5k: SoftwareMixerRenderer direct n64->it unfolds storedRateHz so tr9 note[3] resonates near 247 Hz, not an octave lower (247Hz=" +
+                            std::to_string(dEarly.dft247) + ", 110Hz=" + std::to_string(dEarly.dft110) + ")");
+                  const double rmsRatio = dMid.rms / std::max(1e-9, iMid.rms);
+                  const double lowRatio = dMid.low / std::max(1e-9, iMid.low);
+                  const double midRatio = dMid.mid / std::max(1e-9, iMid.mid);
+                  check(rmsRatio > 0.85 && rmsRatio < 1.15 && lowRatio > 0.85 && lowRatio < 1.15 &&
+                            midRatio > 0.85 && midRatio < 1.15,
+                        "5k: direct n64->it tr9 @32..38s matches reopened IT within 15% across RMS/low/mid (rmsR=" +
+                            std::to_string(rmsRatio) + ", lowR=" + std::to_string(lowRatio) +
+                            ", midR=" + std::to_string(midRatio) + ")");
+
+                  // 5l: Hub target adaptation must preserve track filter lanes (never drop filters on Adapt).
+                  akseq::hub::AdaptationOptions adaptOpts;
+                  const akseq::hub::AdaptationResult adapted =
+                      akseq::hub::applyAdaptation(directProj.score, &model->bank, "it", adaptOpts);
+                  std::size_t origFilterPts = 0;
+                  std::size_t adaptedFilterPts = 0;
+                  for (const auto& t : directProj.score.tracks) origFilterPts += t.filters.size();
+                  for (const auto& t : adapted.score.tracks) adaptedFilterPts += t.filters.size();
+                  check(adaptedFilterPts == origFilterPts && origFilterPts > 0,
+                        "5l: hub adaptation preserves all filter points (orig=" + std::to_string(origFilterPts) +
+                            ", adapted=" + std::to_string(adaptedFilterPts) + ")");
                 }
               }
             }

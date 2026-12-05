@@ -293,6 +293,7 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   for (const SdspSampleSource& source : config_.samples) {
     DecodedSample decoded;
     decoded.nativeEnvelope = source.nativeEnvelope;
+    decoded.nativeSource = source.nativeSource;
     if (!source.pcm.empty()) {
       // SOFTWARE-MIXER MATERIAL (docs/189 P5): the caller's already-decoded PCM, with sample-domain loop points. No
       // format conversion happens here - the caller's decoder owns that - and the same pitch/envelope/mix code runs.
@@ -364,7 +365,11 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       if (sample.sampleRate > 0) decoded.sourceRate = static_cast<double>(sample.sampleRate);
       decoded.rootKey = sample.rootKey;
       decoded.tuneCents = sample.tuneCents;
-      if (sample.storedRateHz > 0) decoded.filterRateHz = static_cast<double>(sample.storedRateHz);
+    }
+    // Unfold `storedRateHz` out of the PSX-baked unity key for key-tracked filters even when `buildBankPcmMaterial`
+    // populated `sourceRateHz=44100` / `rootKey=unityKey` (`nativePitch=true`); native IT/GC PCM keeps its own rate.
+    if (!decoded.nativeSource && sample.storedRateHz > 0) {
+      decoded.filterRateHz = static_cast<double>(sample.storedRateHz);
     }
   }
 
