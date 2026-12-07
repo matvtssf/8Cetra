@@ -21,12 +21,12 @@ original bytes exactly, so an untouched song round-trips byte-for-byte.
 
 ## Download
 
-**8Cetra 0.8.18** (released 2026-12-05). Download from the release page and verify with the sibling `.sha256`:
+**8Cetra 0.8.18** (released 2026-12-06). Download from the release page and verify with the sibling `.sha256`:
 
 - **Windows:** `8Cetra-0.8.18-win64.zip` (or the portable folder in `dist/8Cetra`) — unzip and run `8Cetra.exe`. Portable, unsigned (Windows shows one SmartScreen warning on first run).
-- **macOS (x86_64):** `8Cetra-0.8.18-macos-x86_64.zip` — unzip and open `8Cetra.app` (unsigned bundle: right-click ▸ Open on first run).
+- **macOS (x86_64):** there is no macOS build for 0.8.18; the newest is `8Cetra-0.8.16-macos-x86_64.zip` on the [0.8.16 release](https://github.com/matvtssf/8Cetra/releases/tag/v0.8.16) page — unzip and open `8Cetra.app` (unsigned bundle: right-click ▸ Open on first run).
 
-Release notes: [docs/releases/0.8.18.md](docs/releases/0.8.18.md); self-update (Windows): Help ▸ Check for Updates (docs/146). The macOS bundle has no in-app installer in this release, so macOS updates are manual downloads.
+Release notes: [docs/releases/0.8.18.md](docs/releases/0.8.18.md); self-update (Windows): Help ▸ Check for Updates (docs/146). The macOS bundle has no in-app installer, so macOS updates are manual downloads.
 
 ## Help wanted: bug hunting
 
