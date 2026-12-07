@@ -46,6 +46,14 @@ using akseq::codec::n64::N64SetImage;
 using akseq::codec::n64::N64SetInput;
 using akseq::codec::n64::Result;
 
+// "NOT AN ABI", for the two pins that need a hint both the builder and the parser refuse. The value has to
+// stay OUTSIDE MmlAbiId: those pins first used 7, which became MmlAbiId::Dk64 on 2026-11-28 (36add03d), and
+// from then on the code was right to accept it and the pins were wrong. The wire field is a byte, so 0xFF
+// is used and the largest member is pinned well below it - a new ABI that reaches it has to come here.
+constexpr std::uint32_t kNotAnAbiWire = 0xFFu;
+static_assert(static_cast<unsigned>(MmlAbiId::BanjoTooie) < 0xF0,
+              "kNotAnAbiWire must stay outside MmlAbiId: raise nothing, add the member below 0xF0");
+
 int gFailures = 0;
 
 void check(bool ok, const std::string& what) {
@@ -179,9 +187,9 @@ void testEnvelopeLayout() {
       akseq::codec::n64::buildSetImage(twoSequencesBA, MmlAbiId::Sm64, "x", "");
   check(ab.ok() && ba.ok() && ab->bytes != ba->bytes, "same-kind caller order is preserved (images differ)");
 
-  // An unknown abi hint cannot be built.
-  const Result<N64SetImage> badAbi = akseq::codec::n64::buildSetImage(
-      inputs, static_cast<MmlAbiId>(7), "x", "");
+  // An unknown abi hint cannot be built (kNotAnAbiWire at the top of the file says why that value).
+  const Result<N64SetImage> badAbi =
+      akseq::codec::n64::buildSetImage(inputs, static_cast<MmlAbiId>(kNotAnAbiWire), "x", "");
   check(!badAbi.ok() && badAbi.error.code == Code::CorruptHeader, "build refuses an unknown abi hint by name");
 
   // abiHint is preserved for every known ABI, and source/locator are report-only (not serialised).
@@ -348,7 +356,7 @@ void testRefusals() {
   }
   {
     std::vector<std::uint8_t> bytes = good;
-    writeU32LE(bytes, 12, 7u);  // abi hint
+    writeU32LE(bytes, 12, kNotAnAbiWire);  // abi hint
     expectParseRefused(bytes, Code::CorruptHeader, "unknown abi hint is CorruptHeader");
   }
   {
