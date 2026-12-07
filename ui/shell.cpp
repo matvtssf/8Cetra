@@ -7766,6 +7766,33 @@ QString MainWindow::songInfoForCheck() const {
   return songPanel_->summary() + QStringLiteral("\n") + songPanel_->effectCardReport();
 }
 
+// WHAT THE PLAYER IS ACTUALLY WALKING (see shell.h). Counts, not pointers: the prepared copy's track /
+// note / end-tick numbers beside the editing model's, plus whether a prepared copy exists at all and
+// whether a native engine planned from the hub carrier instead of the document.
+QString MainWindow::playingSequenceReportForCheck() const {
+  const auto counts = [](const akseq::codec::akao::Sequence& sequence) {
+    std::size_t notes = 0;
+    std::int32_t endTick = 0;
+    for (const akseq::codec::akao::Track& track : sequence.tracks) {
+      for (const akseq::codec::akao::Event& event : track.events) {
+        if (event.category == akseq::codec::akao::Category::Note) ++notes;
+        endTick = std::max(endTick, event.tick);
+      }
+    }
+    return QStringLiteral("tracks=%1 notes=%2 endTick=%3")
+        .arg(sequence.tracks.size())
+        .arg(notes)
+        .arg(endTick);
+  };
+  const akseq::codec::akao::Sequence* prepared = playback_.playbackSequence();
+  return QStringLiteral("playing prepared=%1 %2 | model %3 | engineActive=%4 planFromCarrier=%5")
+      .arg(prepared != nullptr ? 1 : 0)
+      .arg(prepared != nullptr ? counts(*prepared) : QStringLiteral("tracks=0 notes=0 endTick=0"))
+      .arg(counts(seq_))
+      .arg(playback_.sdspRendererActive() ? 1 : 0)
+      .arg(playback_.sdspEnginePlanFromCarrierForCheck() ? 1 : 0);
+}
+
 // THE CENTRAL-FORMAT PLAYBACK PLAN AS A CHECK (docs/189 P2e). The plan an output driver's engine will consume,
 // built from the session document by the ONE family dispatch (`hub::projectDocument` -> `play::scheduleFromHub`)
 // and validated. The renderer does not consume it yet (docs/189 P1); this readback makes the whole dispatch+plan
@@ -9148,6 +9175,10 @@ bool MainWindow::importMidiForCheck(const QString& path, std::vector<std::string
     if (error != nullptr) *error = QString::fromStdString(failure.empty() ? "MIDI import failed" : failure);
     return false;
   }
+  // A NEW DOCUMENT, SO THE PREVIOUS ONE'S UNARRANGED BASE MUST GO (2026-12-06). `onDriverChange` restores
+  // that base, and this adoption path never cleared it, so a driver change on the imported MIDI could put the
+  // PREVIOUS song's sequence back on screen (gate_song_info [F]).
+  clearUnarrangedBase();
   seq_ = std::move(imported.sequence);
   adoptImportedMidi(std::move(imported.velocities), std::move(imported.report),
                     std::move(imported.applied));
@@ -15860,12 +15891,23 @@ void MainWindow::newSong(const QString& driverId, int trackCount) {
   // UI reports and which driver the Song tab names.
   driverId_ = driverId.isEmpty() ? "ff7" : driverId.toStdString();
 
+  // A NEW DOCUMENT, SO THE PREVIOUS ONE'S UNARRANGED BASE MUST GO (2026-12-06). `onDriverChange` restores
+  // that base whenever `targetAdaptationApplied_ && hasUnarrangedBase_`, and this path never cleared it: a
+  // GameCube song adapted on a driver change left its base armed, and the next driver change on the New Song
+  // put the GameCube song's sequence back on screen (gate_song_info [F]). `captureOrRestoreUnarrangedBase`
+  // now also refuses a foreign base, so this is the second of two guards, not the only one.
+  clearUnarrangedBase();
   seq_ = buildNewSong(trackCount, 52);
   // A new song has no sample data of its own, so the bank stays whatever was parsed last — which is what
   // the Win32 shell did, and the alternative is a new song with no sounds at all. `flattened_` is cleared
   // because there is no source image: nothing may claim to preserve bytes that were never read.
   flattened_.clear();
   songPath_.clear();
+  // THE PREVIOUS DOCUMENT'S TITLE MUST NOT SURVIVE A NEW SONG (2026-12-06). Measured in gate_song_info [F]:
+  // after a New Song the Song Info line still read `title="SEQ_4"` - the GameCube song that was loaded before
+  // it - while the model was correctly the New Song's. `openSong` clears it for the same reason (see the
+  // `songDisplayTitle_.clear()` beside `songPath_ = resolvedPath` there).
+  songDisplayTitle_.clear();
   isNewSong_ = true;
   // A new song has no document of its own: no container bytes, and the model is not the image's sequence.
   clearLoadedDocument();
@@ -26421,6 +26463,10 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   // THE DOCUMENT IS REPLACED, NOT MERGED (the openItModule rule): the model/undo/velocity trio is installed
   // once, so an undo can never restore a sequence from a different document beside this one's velocity table.
   clearVelocityExtension();
+  // AND THE PREVIOUS DOCUMENT'S UNARRANGED BASE GOES WITH IT (2026-12-06): `onDriverChange` restores that
+  // base, and this path never cleared it, so a driver change on the newly imported N64 song could put the
+  // PREVIOUS song's sequence back on screen (gate_song_info [F]).
+  clearUnarrangedBase();
   flattened_.clear();  // an N64 import carries no PSX program image: nothing may claim to preserve bytes
   seq_ = std::move(imported.sequence);
   songPath_ = akseq::ui::pathText(n64SourcePath_);
@@ -32751,6 +32797,8 @@ void MainWindow::clearUnarrangedBase() noexcept {
   unarrangedBaseHubScore_ = {};
   unarrangedBaseHubAttempted_ = false;
   unarrangedBaseHubDivergent_ = false;
+  unarrangedBaseSongPath_.clear();
+  unarrangedBaseDriverId_.clear();
   hasLastAdaptationOptions_ = false;
   lastAdaptationOptions_ = {};
   targetAdaptationApplied_ = false;
@@ -32759,11 +32807,28 @@ void MainWindow::clearUnarrangedBase() noexcept {
 }
 
 void MainWindow::captureOrRestoreUnarrangedBase() {
-  if (!hasUnarrangedBase_) {
+  // A BASE THAT BELONGS TO ANOTHER DOCUMENT MUST NEVER BE RESTORED (2026-12-06). This function's second call
+  // REPLACES `seq_` and `sessionHubScore_` with the stored base, and `onDriverChange` calls it on every
+  // output-driver change while `targetAdaptationApplied_ && hasUnarrangedBase_ && !undo_.canUndo()`. Most load
+  // paths call `clearUnarrangedBase()` first; the N64 import, the MIDI import and New Song did not, so a base
+  // captured for song A survived into song B and a driver change on B put A's sequence back on screen.
+  // MEASURED in gate_song_info [F]: after the second driver change the New Song's `tracks=16 notes=0` had
+  // become the GameCube song's `tracks=8 notes=1184`, title "SEQ_4".
+  //
+  // THE IDENTITY IS THE DOCUMENT'S OWN (song path + source driver), which every load path replaces. A
+  // mismatch drops the foreign base and captures THIS document's instead, so the caller's contract - "after
+  // this call there is an unarranged base for the document on screen" - still holds and nothing foreign is
+  // ever swapped in.
+  const bool foreignBase = hasUnarrangedBase_ &&
+                           (unarrangedBaseSongPath_ != songPath_ || unarrangedBaseDriverId_ != driverId_);
+  if (!hasUnarrangedBase_ || foreignBase) {
+    if (foreignBase) clearUnarrangedBase();
     unarrangedBaseSeq_ = seq_;
     unarrangedBaseHubScore_ = sessionHubScore_;
     unarrangedBaseHubAttempted_ = sessionHubAttempted_;
     unarrangedBaseHubDivergent_ = sessionHubDivergent_;
+    unarrangedBaseSongPath_ = songPath_;
+    unarrangedBaseDriverId_ = driverId_;
     hasUnarrangedBase_ = true;
   } else {
     seq_ = unarrangedBaseSeq_;

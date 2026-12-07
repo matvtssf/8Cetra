@@ -1414,6 +1414,12 @@ class MainWindow : public QMainWindow {
   // block, so a gate can assert which machine the pane is describing without reaching into the
   // private widgets. Empty only if the pane does not exist (it always does after buildUi).
   [[nodiscard]] QString songInfoForCheck() const;
+  // WHAT THE PLAYER IS ACTUALLY WALKING, as counts, for a check. `Playback::playbackSequence()` is the
+  // prepared (baked / bridged / velocity-expanded) COPY the Player was built from; when nothing was prepared
+  // the Player walks the editing model itself. This prints both, so a load that adopted ANOTHER document's
+  // sequence is a number rather than an inference. It exists for the 2026-12-06 report: "if I change the
+  // musical output driver while a song is playing, it takes the sequence from a previously loaded song".
+  [[nodiscard]] QString playingSequenceReportForCheck() const;
   // THE CENTRAL-FORMAT PLAYBACK PLAN AS A CHECK (docs/189 P2e): the target-neutral plan an output driver's
   // engine will consume, built from the session document by the ONE family dispatch (hub::projectDocument ->
   // play::scheduleFromHub) and validated. The renderer does not consume it yet (docs/189 P1); this readback makes
@@ -2792,6 +2798,15 @@ class MainWindow : public QMainWindow {
   akseq::hub::HubScore unarrangedBaseHubScore_;
   bool unarrangedBaseHubAttempted_ = false;
   bool unarrangedBaseHubDivergent_ = false;
+  // THE DOCUMENT THE STORED BASE BELONGS TO. `captureOrRestoreUnarrangedBase` REPLACES `seq_` and the hub
+  // carrier with this base, and `onDriverChange` calls it on every output-driver change, so a base captured
+  // for ANOTHER document must never be restored. Measured 2026-12-06 (gate_song_info [F]): a GameCube song
+  // adapted on a driver change left its base armed, a New Song did not clear it, and the next driver change
+  // put the GameCube song's sequence (and title) back on screen - the user's "it takes the sequence from a
+  // previously loaded song". The identity is the song path plus the source driver, both of which every load
+  // path replaces.
+  QString unarrangedBaseSongPath_;
+  std::string unarrangedBaseDriverId_;
   // Test-seam transpose overrides (program -> semitones) applied on top of modal values during headless
   // checks.
   std::map<int, int> arrangeTransposeOverrideForCheck_;

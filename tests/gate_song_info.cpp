@@ -1116,6 +1116,135 @@ int main(int argc, char** argv) {
           "D: a PlayStation target still offers its PS1 reverb presets", ps1Card.toStdString());
   }
 
+  // ---- [E] A DRIVER CHANGE WHILE A SONG IS PLAYING MUST KEEP PLAYING THAT SONG (2026-12-06) ---------
+  // The user's report: "if I change the musical output driver while a song is playing, it takes the sequence
+  // from a previously loaded song".
+  //
+  // WHAT THIS MEASURES, and why three readbacks. After loading A, then B, playing B and changing the output
+  // driver while it plays, three things could have taken A's sequence:
+  //   * the PLAYER's prepared copy (`playingSequenceReportForCheck` prints the prepared and the model counts);
+  //   * the NATIVE ENGINE's plan, when the target owns one (`sdspEngineReportForCheck` + planFromCarrier);
+  //   * the SONG LIST PREVIEW, which `onDriverChange` restarts when `previewPlaying_` is still set
+  //     (`channelMeterReport` names the preview mask beside the main mask).
+  // A's and B's own counts are printed next to the after-change numbers, so the answer is a number and not
+  // an inference. Fixture-gated on two CTSNES snapshots (clean SKIP without them).
+  {
+    const std::filesystem::path songA = "CTSNES/101 Presentiment.spc";
+    const std::filesystem::path songB = "CTSNES/102 Chrono Trigger.spc";
+    if (std::filesystem::exists(songA, ec) && std::filesystem::exists(songB, ec)) {
+      // The report's `model ...` field, so two reports can be compared without re-deriving the counts.
+      const auto modelCounts = [](const QString& report) {
+        const int at = report.indexOf(QStringLiteral("model "));
+        if (at < 0) return QString();
+        const int end = report.indexOf(QStringLiteral(" | engineActive="), at);
+        return end > at ? report.mid(at + 6, end - at - 6) : report.mid(at + 6);
+      };
+      akseq::ui::MainWindow window;
+      window.setSuppressModals(true);
+      QString error;
+      const bool openedA = window.openSong(QString::fromStdString(songA.string()), &error);
+      check(openedA, "E: song A opens", error.toStdString());
+      const QString aPlaying = window.playingSequenceReportForCheck();
+      std::printf("  E A: %s\n", qPrintable(aPlaying));
+      const bool openedB = openedA && window.openSong(QString::fromStdString(songB.string()), &error);
+      check(openedB, "E: song B opens", error.toStdString());
+      const QString bPlaying = window.playingSequenceReportForCheck();
+      std::printf("  E B: %s\n", qPrintable(bPlaying));
+      // THE SECTION MUST MEASURE SOMETHING: A and B are different documents.
+      check(openedB && modelCounts(aPlaying) != modelCounts(bPlaying),
+            "E: A and B are different documents (otherwise this section proves nothing)",
+            (modelCounts(aPlaying) + QStringLiteral(" vs ") + modelCounts(bPlaying)).toStdString());
+      window.startPlaybackForCheck();
+      {
+        std::string joined;
+        for (const std::string& line : window.transportReport()) joined += (joined.empty() ? "" : " | ") + line;
+        std::printf("  E transport before: %s\n", joined.c_str());
+      }
+      const std::string changed = window.changeDriverAfterLoadForCheck(QStringLiteral("ff6"));
+      check(changed == "ff6", "E: the output driver changes while B is loaded", changed);
+      const QString afterPlaying = window.playingSequenceReportForCheck();
+      std::printf("  E after: %s\n", qPrintable(afterPlaying));
+      std::printf("  E engine after: %s\n", qPrintable(window.sdspEngineReportForCheck(200).left(400)));
+      std::printf("  E meters after: %s\n", window.channelMeterReport().c_str());
+      {
+        std::string joined;
+        for (const std::string& line : window.transportReport()) joined += (joined.empty() ? "" : " | ") + line;
+        std::printf("  E transport after: %s\n", joined.c_str());
+      }
+      // THE MODEL AFTER THE CHANGE IS STILL B's DOCUMENT, not A's.
+      check(modelCounts(afterPlaying) == modelCounts(bPlaying),
+            "E: the session model after the driver change is still song B's",
+            (modelCounts(afterPlaying) + QStringLiteral(" vs B ") + modelCounts(bPlaying)).toStdString());
+      check(modelCounts(afterPlaying) != modelCounts(aPlaying),
+            "E: the session model after the driver change is NOT song A's",
+            (modelCounts(afterPlaying) + QStringLiteral(" vs A ") + modelCounts(aPlaying)).toStdString());
+    } else {
+      std::printf("SKIP gate_song_info [E]: no CTSNES snapshots\n");
+    }
+  }
+
+  // ---- [F] A DRIVER CHANGE MUST NOT ADOPT A PREVIOUS DOCUMENT'S SEQUENCE (2026-12-06) ----------------
+  // The user's report: "if I change the musical output driver while a song is playing, it takes the sequence
+  // from a previously loaded song".
+  //
+  // THE MECHANISM THIS PINS. `MainWindow::onDriverChange` calls `captureOrRestoreUnarrangedBase()` whenever
+  // `hasSong() && targetAdaptationApplied_ && hasUnarrangedBase_ && !undo_.canUndo()`, and that function's
+  // second call REPLACES `seq_` and `sessionHubScore_` with the stored base WITHOUT checking that the base
+  // belongs to the document now on screen. Most load paths call `clearUnarrangedBase()` first; the N64
+  // import, the MIDI import and New Song did not, so a base captured for song A survived into song B and a
+  // driver change on B swapped A's model (and A's hub carrier) back in.
+  //
+  // THE SCENARIO. Song A is a GameCube song whose chords force a headless adaptation on a driver change
+  // (that is what sets `targetAdaptationApplied_` and captures the base). Song B is a New Song, which is
+  // fixture-free. The second driver change must leave B a New Song.
+  {
+    const std::filesystem::path shopPath = std::filesystem::path("gc") / "wiishop";
+    if (std::filesystem::exists(shopPath, ec)) {
+      const auto modelCounts = [](const QString& report) {
+        const int at = report.indexOf(QStringLiteral("model "));
+        if (at < 0) return QString();
+        const int end = report.indexOf(QStringLiteral(" | engineActive="), at);
+        return end > at ? report.mid(at + 6, end - at - 6) : report.mid(at + 6);
+      };
+      akseq::ui::MainWindow window;
+      window.setSuppressModals(true);
+      QString error;
+      const bool openedA = window.openGcFileForCheck(shopPath, 4, &error);
+      check(openedA, "F: song A (a GameCube song) opens", error.toStdString());
+      const QString aCounts = modelCounts(window.playingSequenceReportForCheck());
+      std::printf("  F A: %s\n", qPrintable(aCounts));
+      // THE ADAPTATION, through the shipped driver change (headless: `maybeOfferTargetAdaptation` applies it
+      // when the target needs chord adaptation, which captures the unarranged base and sets the flag).
+      const std::string adapted = window.changeDriverAfterLoadForCheck(QStringLiteral("ff7"));
+      check(adapted == "ff7", "F: the first driver change is accepted", adapted);
+      std::printf("  F A after adaptation: %s\n", qPrintable(window.playingSequenceReportForCheck()));
+      // SONG B: a New Song. It must not inherit A's unarranged base.
+      window.newSong(QStringLiteral("ff7"), 16);
+      const QString bCounts = modelCounts(window.playingSequenceReportForCheck());
+      std::printf("  F B (New Song): %s\n", qPrintable(bCounts));
+      check(bCounts != aCounts, "F: the New Song is a different document from A",
+            (bCounts + QStringLiteral(" vs A ") + aCounts).toStdString());
+      const std::string changed = window.changeDriverAfterLoadForCheck(QStringLiteral("ct"));
+      check(changed == "ct", "F: the second driver change is accepted", changed);
+      const QString afterCounts = modelCounts(window.playingSequenceReportForCheck());
+      std::printf("  F after the driver change on B: %s\n", qPrintable(afterCounts));
+      std::printf("  F song info after: %s\n", qPrintable(window.songInfoForCheck().section(QLatin1Char('\n'), 0)));
+      check(afterCounts == bCounts,
+            "F: a driver change on song B leaves B's own sequence in place",
+            (afterCounts + QStringLiteral(" vs B ") + bCounts).toStdString());
+      check(afterCounts != aCounts,
+            "F: a driver change on song B does NOT adopt song A's sequence",
+            (afterCounts + QStringLiteral(" vs A ") + aCounts).toStdString());
+      // AND THE PREVIOUS DOCUMENT'S TITLE DOES NOT SURVIVE THE NEW SONG (the same defect class: state from a
+      // previously loaded song). Measured before the fix: the Song Info line read `title="SEQ_4"` on a New Song.
+      const QString afterInfo = window.songInfoForCheck().section(QLatin1Char('\n'), 0);
+      check(!contains(afterInfo, "title=\"SEQ_4\""),
+            "F: a New Song does not keep the previously loaded song's title", afterInfo.toStdString());
+    } else {
+      std::printf("SKIP gate_song_info [F]: no gc/wiishop set\n");
+    }
+  }
+
   std::printf("\n");
   if (g_failures == 0) {
     std::printf("gate_song_info: PASS (%d checks)\n", g_checks);
