@@ -457,7 +457,7 @@ void SongPanel::build() {
   };
 
   makeKpiTile("song.section.timing", &kpiLengthValue_);
-  makeKpiTile("insert.tempo.bpm", &kpiTempoValue_);
+  makeKpiTile("song.kpi.tempo", &kpiTempoValue_);
   makeKpiTile("driver.score.tracks", &kpiTracksValue_);
   makeKpiTile("song.kpi.notes", &kpiNotesValue_);
 

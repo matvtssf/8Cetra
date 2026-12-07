@@ -2306,6 +2306,7 @@ song.hub.namedGaps = {gaps} 件の既知の差異
 song.kpi.length.sub = 再生時間の合計
 song.kpi.notes = 音符
 song.kpi.notes.sub = シーケンスの全イベント合計
+song.kpi.tempo = 1分あたりの拍数
 song.kpi.tempo.sub = シーケンスの基本テンポ
 song.kpi.tracks.sub = 割り当てられたハードウェアチャンネル
 song.kpi.tracks.sub.software = 割り当てられたソフトウェアチャンネル

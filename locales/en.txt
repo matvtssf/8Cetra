@@ -2538,8 +2538,9 @@ song.hub.projected = {tracks} / {notes}
 song.hub.refused = no adapter
 song.hub.namedGaps = {gaps} named gap(s)
 song.kpi.length.sub = Total playback duration
-song.kpi.notes = Notes
+song.kpi.notes = NOTES
 song.kpi.notes.sub = Across all sequence events
+song.kpi.tempo = BEATS PER MINUTE
 song.kpi.tempo.sub = Master sequence tempo
 song.kpi.tracks.sub = Hardware channels allocated
 #. The same subtitle for a SOFTWARE-MIXED driver's session (N64 AudioSeq, Impulse Tracker): its channel
