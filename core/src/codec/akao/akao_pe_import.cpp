@@ -412,20 +412,39 @@ DrumKit readDrumKit(const Context& ctx, std::uint32_t at) {
 
 struct TrackResult {
   Track track;
-  bool stopped = false;  // an opcode with no established meaning ended the walk
+  bool stopped = false;   // an opcode with no established meaning ended the walk
   bool truncated = false;
+  bool budgetHit = false;  // the song's own playback window was reached
+  bool passCapHit = false; // a back-edge ran out of passes
+  bool repeated = false;   // the track re-executed an instruction, i.e. its body loops
+  double seconds = 0.0;    // how much of the song this track's unrolled events cover
 };
 
-TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber) {
+// HOW MUCH OF THE SONG TO UNROLL. Parasite Eve writes each track as a short setup followed by a body
+// that jumps back to ITSELF, and every track's body starts at a different tick — so the Player's single
+// song-level loop range cannot express the song (it takes the LATEST track's body start, which for the
+// earlier tracks is past their material: they fall silent on every repeat). The driver's own behaviour is
+// "each track repeats its own body for as long as the song plays", which an execution-order walk
+// reproduces exactly, so the importer unrolls to the container's `length` tag and leaves the model linear.
+struct WalkBudget {
+  double maxSeconds = 0.0;   // 0 = no window; the caller passes the PSF `length` tag
+  int maxExecutions = 64;    // per instruction offset, so a back-edge always terminates
+  std::size_t maxEvents = kMaxEventsPerTrack;
+};
+
+TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber,
+                      const WalkBudget& budget) {
   TrackResult out;
   Track& track = out.track;
   track.offset = start;
   PeImportStats& stats = *ctx.stats;
 
   const std::size_t length = ctx.seq.size();
-  std::vector<bool> visited(length, false);
+  std::vector<std::uint16_t> executions(length, 0);
   std::uint32_t cur = start;
   std::int32_t tick = 0;
+  double seconds = 0.0;
+  double bpm = 80.0;  // until the track's first tempo event states its own
   int octave = 0;
   bool sawOctave = false;
   bool slur = false;
@@ -444,20 +463,27 @@ TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber
   const Instrument* instrument = nullptr;
 
   for (;;) {
-    if (track.events.size() >= kMaxEventsPerTrack) {
+    if (track.events.size() >= budget.maxEvents) {
       out.truncated = true;
+      break;
+    }
+    if (budget.maxSeconds > 0.0 && seconds >= budget.maxSeconds) {
+      out.budgetHit = true;
       break;
     }
     if (cur >= length) {
       out.truncated = true;
       break;
     }
-    if (visited[cur]) {
-      track.loops = true;
-      track.loopPoint = cur;
+    // A BACK-EDGE IS THE SONG'S OWN REPEAT, not a decoding error: the driver re-executes the body for as
+    // long as the song plays. The pass cap is what keeps an unbounded repeat finite, and the playback
+    // window above usually ends the walk first.
+    if (executions[cur] >= budget.maxExecutions) {
+      out.passCapHit = true;
       break;
     }
-    visited[cur] = true;
+    if (executions[cur] > 0) out.repeated = true;
+    ++executions[cur];
 
     const std::uint8_t op = ctx.seq[cur];
 
@@ -530,6 +556,7 @@ TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber
 
       if (isTie) ++stats.ties;
       if (isRest) ++stats.rests;
+      seconds += static_cast<double>(delta) * 60.0 / (bpm * 48.0);
       tick += delta;
       track.events.push_back(e);
       ++cur;
@@ -572,6 +599,7 @@ TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber
           const std::uint8_t bytes[2] = {static_cast<std::uint8_t>(rescaled & 0xFF),
                                         static_cast<std::uint8_t>(rescaled >> 8)};
           track.events.push_back(makeEvent(cur, 0xE8, 2, bytes, tick));
+          bpm = static_cast<double>(word) / kV2TempoDivisor;
           ++stats.tempoEvents;
           break;
         }
@@ -760,13 +788,11 @@ TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber
         loopCounter[static_cast<std::size_t>(loopLayer)] = 0;
         break;
       case 0xC9: {
+        // A COUNTED LOOP IS LEFT TO THE PLAYER, which expands it per pass exactly as the driver repeats
+        // it; the walk itself falls through. The model therefore carries NO loop range for a Parasite Eve
+        // song — the unrolled passes are the whole performance.
         const std::uint16_t count = e.operand == 0 ? 256 : static_cast<std::uint16_t>(e.operand);
         ++loopCounter[static_cast<std::size_t>(loopLayer)];
-        track.loops = true;
-        if (track.loopPoint == 0) {
-          track.loopPoint = static_cast<std::int32_t>(loopBegin[static_cast<std::size_t>(loopLayer)]);
-        }
-        track.loopEnd = e.offset;
         if (loopCounter[static_cast<std::size_t>(loopLayer)] >= count) {
           if (loopDepth > 0) --loopDepth;
           loopLayer = (loopLayer - 1) & 3;
@@ -808,6 +834,7 @@ TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber
   }
 
   track.endTick = tick;
+  out.seconds = seconds;
   (void)trackNumber;
   return out;
 }
@@ -936,10 +963,12 @@ Result<PeImport> importPe(std::span<const std::uint8_t> image, std::uint32_t ima
   ctx.artRow = artRow;
 
   const int trackLimit = std::max(1, std::min(options.maxModelTracks, kMaxModelTracks));
+  WalkBudget budget;
+  budget.maxSeconds = options.maxSeconds;
   for (int t = 0; t < info.tracks; ++t) {
     if (t >= trackLimit) break;
     TrackResult walked = walkTrack(ctx, info.trackStarts[static_cast<std::size_t>(t)],
-                                   static_cast<std::size_t>(t) + 1);
+                                   static_cast<std::size_t>(t) + 1, budget);
     if (walked.stopped) {
       stats.note("track " + std::to_string(t + 1) +
                  " stopped at a byte with no established VERSION_2 meaning; the rest of that "
@@ -949,6 +978,12 @@ Result<PeImport> importPe(std::span<const std::uint8_t> image, std::uint32_t ima
       ++stats.truncatedTracks;
       stats.note("track " + std::to_string(t + 1) + " ran past the end of the sequence");
     }
+    if (walked.repeated) ++stats.loopingTracks;
+    if (walked.passCapHit) {
+      stats.note("track " + std::to_string(t + 1) +
+                 " reached the pass cap before the playback window; its last repeat is cut");
+    }
+    stats.sequenceSeconds = std::max(stats.sequenceSeconds, walked.seconds);
     for (const Event& e : walked.track.events) {
       if (e.category == Category::Note) ++sequence.noteCount;
     }

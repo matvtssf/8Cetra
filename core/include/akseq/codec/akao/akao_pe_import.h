@@ -79,6 +79,8 @@ struct PeImportStats {
   int sampleStarts = 0;            // distinct sample start addresses
   int bankRows = 0;
   int reverbType = 0;
+  int loopingTracks = 0;           // tracks whose body jumps back to itself
+  double sequenceSeconds = 0.0;    // how much of the song the unrolled events cover
   std::vector<std::string> diagnostics;
 
   void note(std::string text);
@@ -95,6 +97,13 @@ struct PeImportOptions {
   // largest song is 24 tracks, so the FF7 default (24) never truncates anything; a caller that wants
   // the model's own ceiling passes `kMaxModelTracks`.
   int maxModelTracks = 24;
+  // THE CONTAINER'S `length` TAG IN SECONDS — how much of the song to unroll. Parasite Eve writes each
+  // track as a setup followed by a body that jumps back to ITSELF, and every track's body starts at a
+  // different tick, so the Player's single song-level loop range cannot express the song: it takes the
+  // latest track's body start, which for the earlier tracks is past their material, and they fall silent
+  // on every repeat. The importer therefore walks each track in EXECUTION ORDER, repeating its body the
+  // way the driver does, until this window is covered. 0 = no window, so the pass cap alone ends it.
+  double maxSeconds = 0.0;
 };
 
 // Is this flattened PSF image a Parasite Eve image? STRUCTURAL, and cheap enough to run before the

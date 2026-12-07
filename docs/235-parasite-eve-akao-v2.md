@@ -61,7 +61,31 @@ Measured through the PSF-SPU oracle (`120 Under the Progress`, 20 s, and `205 Ac
 * **Drums.** A drum note plays at the RECORD's relative unity key (60 in the sampled kit), with the
   record's attenuation and pan, and its reverb flag drives the voice's send.
 
-## 235.4 What the importer does NOT do
+## 235.4 Why the import UNROLLS instead of looping
+
+The first version of this importer kept each track's back-edge as a loop fact, exactly as the FF7
+decoder does, and the result was the user's report: *"some songs that should be 4 to 5 minutes are only
+10 to 20 seconds. Kyrie for example plays a repeat pattern and then an opera line to silence."*
+
+The reason is structural. A Parasite Eve track is a short SETUP followed by a BODY that jumps back to
+itself, and **every track's body starts at a different tick** — `204 Kyrie`'s fifteen tracks loop from
+ticks between 960 and 2664. The Player collapses per-track loop facts into ONE song-level range and takes
+the LATEST body start (`player.cpp`, "the first instant at which EVERY looping track stands on its own
+loop point"), so for Kyrie the range was 2496..4032 while three tracks' material had already ended
+before 2496: they fell silent on every repeat, and three songs had no range at all (104, 118, 216).
+
+So the importer walks each track in EXECUTION ORDER instead: it re-executes the body the way the driver
+does, until the container's `length` tag is covered, and leaves the model linear. Measured against the
+driver (`204 Kyrie`, 150 s trace): the driver keys 418 notes and is still playing at the end, and the
+import now renders 153 s with the last ten seconds at RMS 1583. A song whose tracks all END is left
+alone — `104 Se Il Mio Amore` plays once and stops, which is exactly what the driver does (its last
+key-on is at 117.8 s).
+
+The unroll window is `PeImportOptions::maxSeconds`, filled from the PSF `length` tag by the registry
+adapter and by both UI paths. A counted `0xC8`/`0xC9` loop is still left to the Player, which expands it
+per pass; only the song-level back-edge is unrolled here.
+
+## 235.5 What the importer does NOT do
 
 * A program change naming an articulation the collection does not carry is SKIPPED and counted (the
   driver has no row for it either — the sampled songs never key a voice at a non-collection address).
@@ -77,7 +101,7 @@ Measured through the PSF-SPU oracle (`120 Under the Progress`, 20 s, and `205 Ac
 * There is no `pe` OUTPUT driver: an imported song targets the lowest registered target (ff7), per the
   documented `outputTargetForSource` rule.
 
-## 235.5 How it is verified
+## 235.6 How it is verified
 
 `tests/pe_import.cpp` (CTest `pe_import`, exits 3 without `PE_PSF/`):
 

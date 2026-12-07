@@ -273,6 +273,7 @@ struct Loaded {
   std::string detail;
   std::vector<std::uint8_t> image;
   std::uint32_t loadVma = 0;
+  double tagSeconds = 0.0;  // the container's `length` tag, the unroll window
   PeImport import;
 };
 
@@ -283,6 +284,11 @@ Loaded loadSong(const fs::path& file) {
     out.detail = std::string("chain: ") + akseq::base::codeName(chain.error.code);
     return out;
   }
+  if (!chain.value.empty()) {
+    if (auto tag = chain.value.front().tags.find("length")) {
+      if (const auto parsed = akseq::psf::parseTagSeconds(*tag)) out.tagSeconds = *parsed;
+    }
+  }
   auto program = akseq::psf::flatten(chain.value);
   if (!program.ok()) {
     out.detail = std::string("flatten: ") + akseq::base::codeName(program.error.code) + " " +
@@ -291,7 +297,9 @@ Loaded loadSong(const fs::path& file) {
   }
   out.image = std::move(program.value.image);
   out.loadVma = program.value.loadVma;
-  auto imported = akseq::codec::akao::importPe(out.image, out.loadVma);
+  akseq::codec::akao::PeImportOptions options;
+  options.maxSeconds = out.tagSeconds;
+  auto imported = akseq::codec::akao::importPe(out.image, out.loadVma, options);
   if (!imported.ok()) {
     out.detail = std::string("import: ") + akseq::base::codeName(imported.error.code) + " " +
                  imported.error.detail;
@@ -368,6 +376,20 @@ int testFixtures(const fs::path& dir) {
     check(level > 10.0, name + ": the song renders real audio (RMS " + std::to_string(level) + ")");
     if (level > 10.0) ++rendered;
 
+    // HOW MUCH OF THE SONG THE IMPORT COVERS. A Parasite Eve track is a short setup followed by a body
+    // that jumps back to itself, so the importer unrolls each track's body in execution order until the
+    // container's `length` tag is covered. A song whose tracks loop must therefore reach the tag; one
+    // that does not loop (104 Se Il Mio Amore, whose tracks all end) plays once, exactly as the driver
+    // does - measured: the driver's last key-on for it is at 117.8 s.
+    std::printf("  %-42s tracks %2zu looping %2d  unrolled %.1f s  tag %.1f s\n", name.c_str(),
+                seq.tracks.size(), loaded.import.stats.loopingTracks,
+                loaded.import.stats.sequenceSeconds, loaded.tagSeconds);
+    check(loaded.import.stats.sequenceSeconds > 0.0, name + ": the import covers some of the song");
+    if (loaded.import.stats.loopingTracks > 0 && loaded.tagSeconds > 0.0) {
+      check(loaded.import.stats.sequenceSeconds + 1.0 >= loaded.tagSeconds,
+            name + ": a looping song is unrolled to the container's length tag");
+    }
+
     // THE ORACLE HALF, for the one song whose driver trace was measured. `120 Under the Progress` was
     // traced for 20 s through the PSF-SPU core: these are the sample start addresses the DRIVER keyed
     // voices at and the ADSR register pairs it keyed them with. Every one must be a row this import
@@ -410,6 +432,24 @@ int testFixtures(const fs::path& dir) {
   }
   std::printf("  imported %d of %zu song(s); %d rendered audio\n", imported, songs.size(), rendered);
   check(imported == static_cast<int>(songs.size()), "every fixture document imports");
+
+  // THE END-TO-END HALF, on the song the unroll was written for. `204 Kyrie` is the user's own report
+  // ("plays a repeat pattern and then an opera line to silence"): its tracks all loop, so the unrolled
+  // model must still be sounding at the END of the container's window, not only in its first pass. The
+  // driver's own trace agrees - it keys 418 notes over 150 s and is still playing at the end.
+  for (const fs::path& song : songs) {
+    if (song.filename() != "204 Kyrie.psf") continue;
+    Loaded loaded = loadSong(song);
+    if (!loaded.ok) break;
+    const double window = loaded.tagSeconds > 0.0 ? loaded.tagSeconds : 150.0;
+    const auto pcm = render(loaded.import.sequence, loaded.import.bank, window);
+    const std::size_t frames = pcm.size();
+    const std::size_t tail = std::min<std::size_t>(frames, static_cast<std::size_t>(10.0 * kSampleRate));
+    std::vector<std::int16_t> last(pcm.begin() + static_cast<std::ptrdiff_t>(frames - tail), pcm.end());
+    const double tailLevel = rms(last);
+    std::printf("  204 Kyrie: rendered %.0f s, the last 10 s RMS %.1f\n", window, tailLevel);
+    check(tailLevel > 10.0, "204 Kyrie is still sounding at the end of its playback window");
+  }
   return imported;
 }
 

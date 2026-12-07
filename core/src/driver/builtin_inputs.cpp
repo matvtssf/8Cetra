@@ -298,8 +298,12 @@ class PeInputDriver final : public InputDriver {
   }
 
   [[nodiscard]] base::Result<ImportedSong> read(const InputBytes& bytes,
-                                                const ImportOptions&) const override {
+                                                const ImportOptions& options) const override {
     codec::akao::PeImportOptions importOptions;
+    // The container's `length` tag is how much of the song to unroll (docs/235 §235.4): every track's
+    // body jumps back to itself, so the importer repeats it in execution order until the window is
+    // covered. Without it the pass cap alone ends the walk and the song is one pass long.
+    importOptions.maxSeconds = options.maxSeconds;
     auto imported = codec::akao::importPe(bytes.image, bytes.loadVma, importOptions);
     ImportedSong song;
     if (!imported.ok()) return {.value = std::move(song), .error = imported.error};
