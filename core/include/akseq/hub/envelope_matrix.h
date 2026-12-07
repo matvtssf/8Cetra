@@ -100,6 +100,22 @@ struct N64AdsrParams {
                                                        std::string_view targetDriverId,
                                                        std::string* note = nullptr);
 
+// Resolved AKAO sequence/bank ADSR realization spec for a selected output driver.
+// Ensures both bank articulations and per-note AKAO sequence overrides agree on
+// the target driver's hardware envelope law and supported commands.
+struct AkaoTargetAdsrSpec {
+  EnvelopeHardwareSystem system = EnvelopeHardwareSystem::PsxSpuAdsr;
+  HubAdsrLane quantized;
+  std::array<std::uint8_t, 8> fields{};  // [AR, DR, SL, SR, RR, am, sm, rm]
+  bool emitSustainRate = false;          // 0xB1 (and 0xBB when emitModes)
+  bool emitModes = true;                 // 0xB7 / 0xBB / 0xBF
+  bool emitRelease = true;               // 0xB2 (false for fixed-KOFF SNES S-DSP)
+};
+
+[[nodiscard]] AkaoTargetAdsrSpec akaoAdsrSpecForTarget(const HubAdsrLane& lane,
+                                                       std::string_view targetDriverId,
+                                                       std::string* note = nullptr);
+
 struct EnvelopeMatrixRow {
   EnvelopeHardwareSystem system = EnvelopeHardwareSystem::PsxSpuAdsr;
   HubAdsrLane quantized;

@@ -6,6 +6,7 @@
 // is named in the report. The projection must also serialise through the hub schema.
 
 #include "akseq/hub/psx_projection.h"
+#include "akseq/hub/psx_realize.h"
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/play/akao_bank.h"
@@ -721,6 +722,91 @@ int main() {
       check(!lanes.empty() && lanes.front().releaseSeconds >= 0.005,
             "release floor: an IT zero release becomes at least 5 ms");
     }
+  }
+
+  std::printf("== psx projection: realize -> project ADSR modes (0xBF) & pre-note slide ==\n");
+  {
+    using akseq::hub::HubAdsrLane;
+    using akseq::hub::HubNote;
+    using akseq::hub::HubPitchSlide;
+    using akseq::hub::HubScore;
+    using akseq::hub::HubTempoPoint;
+    using akseq::hub::HubTrack;
+
+    HubScore realizeScore;
+    realizeScore.timing.ticksPerQuarter = 48;
+    realizeScore.timing.tempoMap.push_back(HubTempoPoint{0, 120.0});
+    realizeScore.timing.lengthTicks = 240;
+
+    HubTrack sustained;
+    sustained.id = 0;
+    sustained.notes.push_back(HubNote{96, 48, 77, 0.8});
+    sustained.slides.push_back(HubPitchSlide{0, 1, 77.0});
+    HubAdsrLane susEnv;
+    susEnv.tick = 96;
+    susEnv.attackSeconds = 0.0;
+    susEnv.decaySeconds = 0.30;
+    susEnv.sustainLevel = 1.0;
+    susEnv.releaseSeconds = 0.528;
+    sustained.envelopes.push_back(susEnv);
+    realizeScore.tracks.push_back(sustained);
+
+    HubTrack pluck;
+    pluck.id = 1;
+    pluck.notes.push_back(HubNote{0, 24, 37, 0.8});
+    HubAdsrLane pluckEnv;
+    pluckEnv.tick = 0;
+    pluckEnv.attackSeconds = 0.0;
+    pluckEnv.decaySeconds = 1.193;
+    pluckEnv.sustainLevel = 0.0;
+    pluckEnv.releaseSeconds = 1.493;
+    pluck.envelopes.push_back(pluckEnv);
+    realizeScore.tracks.push_back(pluck);
+
+    akseq::hub::PsxRealizeOptions ff9Opts;
+    ff9Opts.targetDriverId = "ff9";
+    const akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(realizeScore, ff9Opts);
+    check(realized.ok && realized.sequence.tracks.size() == 2,
+          "realize ff9: realizes both tracks cleanly");
+
+    int tuningCount = 0;
+    int bfCount = 0;
+    std::uint8_t susReleaseRate = 0;
+    std::uint8_t susReleaseMode = 0;
+    for (const auto& ev : realized.sequence.tracks[0].events) {
+      if (ev.opcode == 0xD8) ++tuningCount;
+      if (ev.opcode == 0xB2) susReleaseRate = ev.raw[0];
+      if (ev.opcode == 0xBF) {
+        ++bfCount;
+        susReleaseMode = ev.raw[0];
+      }
+    }
+    check(tuningCount == 0,
+          "pre-note slide anchored to earliest note emits 0 Tuning (0xD8) events");
+    check(bfCount == 1 && susReleaseMode == 4 && susReleaseRate == 12,
+          "realize ff9 emits 0xBF=4 (exp) with RR=12 for 0.528 s release");
+
+    const PsxProjectionResult roundTrip = projectPsxSequence(realized.sequence, nullptr, options);
+    check(roundTrip.score.tracks.size() == 2, "round-trip: projects both realized tracks");
+    if (roundTrip.score.tracks.size() == 2) {
+      const auto& t0Env = roundTrip.score.tracks[0].envelopes;
+      const auto& t1Env = roundTrip.score.tracks[1].envelopes;
+      check(!t0Env.empty() && t0Env.front().releaseSeconds > 0.45 && t0Env.front().releaseSeconds < 0.56,
+            "round-trip: 0xBF + 0xB2 restores ~0.505 s exponential release");
+      check(!t1Env.empty() && t1Env.front().releaseSeconds > 1.20 && t1Env.front().releaseSeconds < 1.80,
+            "round-trip: SL=0 exponential release stays ~1.49 s (never 23.8 s)");
+    }
+
+    akseq::hub::PsxRealizeOptions ff5Opts;
+    ff5Opts.targetDriverId = "ff5";
+    const akseq::hub::PsxRealizeResult ff5Realized = akseq::hub::realizePsxSequence(realizeScore, ff5Opts);
+    int ff5Disallowed = 0;
+    for (const auto& ev : ff5Realized.sequence.tracks[0].events) {
+      if (ev.opcode == 0xB2 || ev.opcode == 0xB7 || ev.opcode == 0xBB || ev.opcode == 0xBF) {
+        ++ff5Disallowed;
+      }
+    }
+    check(ff5Disallowed == 0, "realize ff5 omits 0xB2/0xB7/0xBB/0xBF commands");
   }
 
   std::printf("== psx projection: empty document and missing bank ==\n");

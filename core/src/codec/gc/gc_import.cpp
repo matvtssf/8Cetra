@@ -383,21 +383,37 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
     const auto id = trackEntry.first;
     auto& track = trackEntry.second;
     double bendRange = 12.0;  // JaiSeqX's TrackRegisters[7] default (semitones per full bend)
+    double currentPitchBendSemitones = 0.0;
     for (const GcBmsCommand& command : sequence.commands) {
       if (command.track != id) continue;
-      const auto pitchAt = [&]() {
-        double pitch = 60.0;
-        for (const hub::HubNote& note : track.notes) {
-          if (note.startTick <= static_cast<std::int32_t>(command.tick)) pitch = note.pitch;
-        }
-        return pitch;
-      };
       const auto setPitchBend = [&](int raw, std::int32_t duration) {
         const double semitones = static_cast<double>(raw) / 8192.0 * bendRange;
+        const std::int32_t cmdTick = static_cast<std::int32_t>(command.tick);
+        bool hasPrecedingNote = false;
+        std::int32_t bestTick = -1;
+        std::int32_t earliestTick = track.notes.empty() ? 0 : track.notes.front().startTick;
+        double pitch = track.notes.empty() ? 60.0 : track.notes.front().pitch;
+        for (const hub::HubNote& note : track.notes) {
+          if (!hasPrecedingNote && note.startTick < earliestTick) {
+            earliestTick = note.startTick;
+            pitch = note.pitch;
+          }
+          if (note.startTick <= cmdTick && note.startTick >= bestTick) {
+            bestTick = note.startTick;
+            pitch = note.pitch;
+            hasPrecedingNote = true;
+          }
+        }
+        if (!hasPrecedingNote && std::abs(semitones) <= 1e-6 &&
+            std::abs(currentPitchBendSemitones) <= 1e-6) {
+          currentPitchBendSemitones = semitones;
+          return;
+        }
+        currentPitchBendSemitones = semitones;
         hub::HubPitchSlide slide;
-        slide.tick = static_cast<std::int32_t>(command.tick);
+        slide.tick = cmdTick;
         slide.durationTicks = std::max<std::int32_t>(1, duration);
-        slide.endPitch = pitchAt() + semitones;
+        slide.endPitch = pitch + semitones;
         track.slides.push_back(slide);
         MappedEffect effect;
         effect.tick = slide.tick;

@@ -195,6 +195,60 @@ int main() {
           "quantizeHubEnvelopeForTarget for oot preserves exact quantized release time");
   }
 
+  // 8. Full output-driver classification + AKAO target ADSR spec (modes & release law).
+  {
+    check(envelopeSystemForDriver("ff3ds") == EnvelopeHardwareSystem::NdsNitroAdsr,
+          "ff3ds maps to NdsNitroAdsr");
+    check(envelopeSystemForDriver("ctds") == EnvelopeHardwareSystem::NdsNitroAdsr,
+          "ctds maps to NdsNitroAdsr (not SnesSdspAdsr)");
+    check(envelopeSystemForDriver("ff5psx") == EnvelopeHardwareSystem::PsxSpuAdsr,
+          "ff5psx maps to PsxSpuAdsr (not SnesSdspAdsr)");
+    check(envelopeSystemForDriver("ff6psx") == EnvelopeHardwareSystem::PsxSpuAdsr,
+          "ff6psx maps to PsxSpuAdsr (not SnesSdspAdsr)");
+    check(envelopeSystemForDriver("ctpsx") == EnvelopeHardwareSystem::PsxSpuAdsr,
+          "ctpsx maps to PsxSpuAdsr (not SnesSdspAdsr)");
+    check(envelopeSystemForDriver("ff9") == EnvelopeHardwareSystem::PsxSpuAdsr, "ff9 maps to PsxSpuAdsr");
+    check(envelopeSystemForDriver("smw") == EnvelopeHardwareSystem::SnesSdspAdsr, "smw maps to SnesSdspAdsr");
+    check(envelopeSystemForDriver("actraiser") == EnvelopeHardwareSystem::SnesSdspAdsr,
+          "actraiser maps to SnesSdspAdsr");
+    check(envelopeSystemForDriver("sd2") == EnvelopeHardwareSystem::SnesSdspAdsr, "sd2 maps to SnesSdspAdsr");
+    check(envelopeSystemForDriver("sd3") == EnvelopeHardwareSystem::SnesSdspAdsr, "sd3 maps to SnesSdspAdsr");
+    check(envelopeSystemForDriver("rd") == EnvelopeHardwareSystem::SnesSdspAdsr, "rd maps to SnesSdspAdsr");
+    check(envelopeSystemForDriver("smrpg") == EnvelopeHardwareSystem::SnesSdspAdsr,
+          "smrpg maps to SnesSdspAdsr");
+
+    // PSX target must carry the exact same release rate + release mode (0xBF) as psxAdsrFromHubEnvelope,
+    // and prefer exponential release at SL=0 when linear release would inflate early key-off release 16x.
+    HubAdsrLane gcLink3Sustained;
+    gcLink3Sustained.attackSeconds = 0.0;
+    gcLink3Sustained.decaySeconds = 0.30;
+    gcLink3Sustained.sustainLevel = 1.0;
+    gcLink3Sustained.releaseSeconds = 0.528;
+    const AkaoTargetAdsrSpec ff9Spec = akaoAdsrSpecForTarget(gcLink3Sustained, "ff9");
+    const std::array<std::uint8_t, 8> bankFields = psxAdsrFromHubEnvelope(gcLink3Sustained);
+    check(ff9Spec.fields == bankFields, "akaoAdsrSpecForTarget(ff9) matches psxAdsrFromHubEnvelope fields");
+    check(ff9Spec.emitModes && ff9Spec.emitRelease, "ff9 target emits mode bytes and release rate");
+    check(ff9Spec.fields[7] == 4 && ff9Spec.fields[4] == 12,
+          "0.528 s at SL=1.0 resolves to exponential RR=12 (~0.505 s)");
+
+    HubAdsrLane gcLink3Pluck;
+    gcLink3Pluck.attackSeconds = 0.0;
+    gcLink3Pluck.decaySeconds = 1.193;
+    gcLink3Pluck.sustainLevel = 0.0;
+    gcLink3Pluck.releaseSeconds = 1.493;
+    const AkaoTargetAdsrSpec pluckSpec = akaoAdsrSpecForTarget(gcLink3Pluck, "ff9");
+    check(pluckSpec.fields[7] == 4 && pluckSpec.fields[4] <= 17,
+          "SL=0 non-linear envelope selects exponential release (avoiding RR=19 23.8s full-scale tail)");
+
+    const AkaoTargetAdsrSpec ff5Spec = akaoAdsrSpecForTarget(gcLink3Sustained, "ff5");
+    check(!ff5Spec.emitModes && !ff5Spec.emitRelease,
+          "ff5 SNES S-DSP target omits 0xB2/0xB7/0xBB/0xBF commands");
+
+    const AkaoTargetAdsrSpec ff4Spec = akaoAdsrSpecForTarget(gcLink3Sustained, "ff4");
+    check(!ff4Spec.emitModes && ff4Spec.emitRelease,
+          "ff4 GAIN target omits mode commands and keeps GAIN release");
+  }
+
   std::printf("envelope_matrix checks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

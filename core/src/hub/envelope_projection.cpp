@@ -133,11 +133,14 @@ std::optional<PsxEnvelopeProjection> projectEnvelopeToPsx(const HubAdsrLane& lan
   }
 
   // Release: 32 shifts in both segment shapes. The release starts from the projected sustain level, which the
-  // lane fixes. (The exponential shape is searched too: a physical lane can land closer on that grid.)
+  // lane fixes. When the source did not explicitly request linear release, evaluate exponential first so ties
+  // at low sustain (e.g. SL=0 where exp -1 clamp equals a slow linear slope) avoid 16x over-long linear tails
+  // if a note keys off before decay finishes.
   double bestReleaseError = std::numeric_limits<double>::max();
   int bestReleaseShift = 0;
   bool bestReleaseExponential = false;
-  for (int exponential = 0; exponential <= 1; ++exponential) {
+  const std::array<int, 2> releaseOrder = lane.linearRelease ? std::array<int, 2>{0, 1} : std::array<int, 2>{1, 0};
+  for (const int exponential : releaseOrder) {
     for (int shift = 0; shift < 32; ++shift) {
       const double error = std::abs(
           row.releaseSeconds[static_cast<std::size_t>(exponential)][static_cast<std::size_t>(shift)] -

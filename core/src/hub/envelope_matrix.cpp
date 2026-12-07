@@ -118,14 +118,25 @@ const std::array<std::array<double, 8>, 8>& sdspDecaySecondsTable() {
 
 EnvelopeHardwareSystem envelopeSystemForDriver(std::string_view driverId) {
   const std::string lower = toLowerAscii(driverId);
-  if (lower == "ff4ds" || lower == "ds" || lower.ends_with("_ds") || lower.ends_with("-ds") ||
+  if (lower == "ff4ds" || lower == "ds" || lower == "nds" || lower == "ff3ds" || lower == "ctds" ||
+      lower.ends_with("_ds") || lower.ends_with("-ds") || lower.ends_with("ds") ||
       startsWithAny(lower, {"nds", "ds", "nitro", "2sf"})) {
     return EnvelopeHardwareSystem::NdsNitroAdsr;
+  }
+  if (lower == "ff7" || lower == "ff8" || lower == "ff9" || lower == "ffx" || lower == "psx" ||
+      lower == "ps2" || lower.ends_with("psx") || startsWithAny(lower, {"psf", "xgpsx", "fftpsx"})) {
+    return EnvelopeHardwareSystem::PsxSpuAdsr;
   }
   if (lower == "ff4" || lower == "ff4snes" || lower == "ff2us") {
     return EnvelopeHardwareSystem::Ff4Gain;
   }
-  if (startsWithAny(lower, {"ff5", "ff6", "snes", "lufia", "ct", "chrono_trigger", "som", "brr"})) {
+  if (lower == "ff5" || lower == "ff6" || lower == "lufia1" || lower == "lufia2" ||
+      lower == "ct" || lower == "smw" || lower == "smas" || lower == "sd2" || lower == "sd3" ||
+      lower == "rd" || lower == "smrpg" || lower == "actraiser" || lower == "actraiser2" ||
+      lower == "sfc" || lower == "spc" ||
+      startsWithAny(lower, {"ff5", "ff6", "snes", "lufia", "chrono_trigger", "som", "brr",
+                            "ninspc", "suzuki", "actraiser", "smw", "smas", "sd2", "sd3",
+                            "smrpg"})) {
     return EnvelopeHardwareSystem::SnesSdspAdsr;
   }
   if (startsWithAny(lower, {"gc", "wii", "jaudio", "rbnk", "rsar", "mm9", "wiishop"})) {
@@ -565,6 +576,35 @@ HubAdsrLane quantizeHubEnvelopeForTarget(const HubAdsrLane& lane, std::string_vi
     }
   }
   return lane;
+}
+
+AkaoTargetAdsrSpec akaoAdsrSpecForTarget(const HubAdsrLane& lane, std::string_view targetDriverId,
+                                         std::string* note) {
+  AkaoTargetAdsrSpec spec;
+  spec.system = envelopeSystemForDriver(targetDriverId);
+  if (spec.system == EnvelopeHardwareSystem::PsxSpuAdsr) {
+    if (note != nullptr) note->clear();
+    spec.fields = psxAdsrFromHubEnvelope(lane);
+    spec.quantized = hubEnvelopeFromPsxAdsr(spec.fields, lane.tick);
+    spec.emitModes = true;
+    spec.emitRelease = true;
+    spec.emitSustainRate = (spec.fields[3] > 0 || spec.fields[6] != 0);
+    return spec;
+  }
+  spec.quantized = quantizeHubEnvelopeForTarget(lane, targetDriverId, note);
+  spec.fields = psxAdsrFromHubEnvelope(spec.quantized);
+  spec.emitSustainRate = (spec.fields[3] > 0 || spec.fields[6] != 0);
+  if (spec.system == EnvelopeHardwareSystem::SnesSdspAdsr) {
+    spec.emitModes = false;
+    spec.emitRelease = false;
+  } else if (spec.system == EnvelopeHardwareSystem::Ff4Gain) {
+    spec.emitModes = false;
+    spec.emitRelease = true;
+  } else {
+    spec.emitModes = true;
+    spec.emitRelease = true;
+  }
+  return spec;
 }
 
 EnvelopeMatrixRow projectEnvelopeAcrossSystems(const HubAdsrLane& lane) {

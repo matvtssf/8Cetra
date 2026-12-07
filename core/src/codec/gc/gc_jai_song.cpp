@@ -453,6 +453,7 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
     // `Player::pitchToCent(pitch, getBendSense())`'s `pitch * 4 * bendSense`. The engine resolves a slide against
     // the latest note at or before its tick, so this projection uses the same rule to build the endPitch.
     double bendSense = 12.0;
+    double currentPitchBendSemitones = 0.0;
     std::size_t pitchSlides = 0;
     std::size_t vibratoWrites = 0;
     std::vector<std::pair<std::uint32_t, std::uint16_t>> bendSenseWrites;
@@ -484,12 +485,30 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
                                   .value = std::clamp(static_cast<double>(control.value) * 2.0 - 1.0, -1.0, 1.0),
                                   .fadeTicks = fade});
       } else if (control.param == 1) {
-        // The from-pitch is the latest note at or before the slide tick (the engine's own rule).
-        double fromPitch = 60.0;
-        for (const hub::HubNote& note : track.notes) {
-          if (note.startTick <= tick) fromPitch = note.pitch;
-        }
+        // Anchor pre-note bends to the track's earliest note rather than MIDI 60 so a tick-0 bend setup on a
+        // later-entering track does not fabricate a persistent detune; skip redundant initial zero bends.
         const double semitones = static_cast<double>(control.value) * 4.0 * bendSense;
+        bool hasPrecedingNote = false;
+        std::int32_t bestTick = -1;
+        std::int32_t earliestTick = track.notes.empty() ? 0 : track.notes.front().startTick;
+        double fromPitch = track.notes.empty() ? 60.0 : track.notes.front().pitch;
+        for (const hub::HubNote& note : track.notes) {
+          if (!hasPrecedingNote && note.startTick < earliestTick) {
+            earliestTick = note.startTick;
+            fromPitch = note.pitch;
+          }
+          if (note.startTick <= tick && note.startTick >= bestTick) {
+            bestTick = note.startTick;
+            fromPitch = note.pitch;
+            hasPrecedingNote = true;
+          }
+        }
+        if (!hasPrecedingNote && std::abs(semitones) <= 1e-6 &&
+            std::abs(currentPitchBendSemitones) <= 1e-6) {
+          currentPitchBendSemitones = semitones;
+          continue;
+        }
+        currentPitchBendSemitones = semitones;
         hub::HubPitchSlide slide;
         slide.tick = tick;
         slide.durationTicks = static_cast<std::int32_t>(std::max<std::uint32_t>(1, control.durationTicks));

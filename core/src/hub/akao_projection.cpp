@@ -96,6 +96,21 @@ double measureSustainDecaySeconds(std::uint8_t sustainLevelNibble,
   return play::measurePsxEnvelope(probeFields).sustainDecaySeconds;
 }
 
+double measureReleaseSeconds(std::uint8_t sustainLevelNibble,
+                             std::uint8_t releaseRate,
+                             std::uint8_t releaseMode) {
+  const std::array<std::uint8_t, 8> probeFields{
+      0x00u,
+      0x00u,
+      static_cast<std::uint8_t>(sustainLevelNibble & 0x0Fu),
+      0x7Fu,
+      static_cast<std::uint8_t>(releaseRate & 0x1Fu),
+      0x00u,
+      0x00u,
+      releaseMode};
+  return play::measurePsxEnvelope(probeFields).releaseSeconds;
+}
+
 bool needsPerTrackExpansion(const codec::akao::Sequence& sequence) noexcept {
   bool hasAnyInfinite = false;
   bool hasLoopSig = false;
@@ -306,10 +321,13 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     double tuningSemitones = 0.0;
     std::map<std::int32_t, std::uint8_t> attackRates;
     std::map<std::int32_t, std::uint8_t> decayShifts;
+    std::map<std::int32_t, std::uint8_t> releaseRates;
     std::uint8_t sustainLevelNibble = 0x0Fu;
     std::uint8_t sustainRateInForce = 0x7Fu;
     std::uint8_t sustainModeInForce = 0x01u;
     bool sustainModeExplicit = false;
+    std::uint8_t releaseRateInForce = 0x06u;
+    std::uint8_t releaseModeInForce = 0x00u;
     // SLUR STATE (HubNote::slurred): 0xCC opens a slur/legato span and 0xCD closes it. The decoder already used
     // this flag to keep the note's full written length (no two-tick cut), so the only thing the hub was missing
     // was the connection itself - and without it an export has to guess whether two notes are one voice.
@@ -620,6 +638,8 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                 sustainRateInForce = art.adsrFields[3];
                 sustainModeInForce = art.adsrFields[6];
                 sustainModeExplicit = false;
+                releaseRateInForce = static_cast<std::uint8_t>(art.adsrFields[4] & 0x1Fu);
+                releaseModeInForce = art.adsrFields[7];
                 HubAdsrLane seeded = hub::envelopeLaneFromArticulation(art);
                 seeded.tick = event.tick;
                 // A lane point already at this tick (a command that arrived first) keeps its own statement.
@@ -957,6 +977,10 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               lane.sustainLevel = (static_cast<double>(nibble) + 1.0) / 16.0;
               const auto shift = decayShifts.find(event.tick);
               if (shift != decayShifts.end()) lane.decaySeconds = spuDecaySeconds(shift->second, nibble);
+              const auto rel = releaseRates.find(event.tick);
+              if (rel != releaseRates.end()) {
+                lane.releaseSeconds = measureReleaseSeconds(nibble, rel->second, releaseModeInForce);
+              }
               lane.sustainDecaySeconds =
                   measureSustainDecaySeconds(sustainLevelNibble, sustainRateInForce, sustainModeInForce);
               ++projectedEnvelopes;
@@ -970,6 +994,10 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               HubAdsrLane& lane = envelopeAt(event.tick);
               lane.sustainLevel = (static_cast<double>(nibble) + 1.0) / 16.0;
               lane.decaySeconds = spuDecaySeconds(event.raw[0], nibble);
+              const auto rel = releaseRates.find(event.tick);
+              if (rel != releaseRates.end()) {
+                lane.releaseSeconds = measureReleaseSeconds(nibble, rel->second, releaseModeInForce);
+              }
               lane.sustainDecaySeconds =
                   measureSustainDecaySeconds(sustainLevelNibble, sustainRateInForce, sustainModeInForce);
               ++projectedEnvelopes;
@@ -999,8 +1027,22 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               break;
             }
             case 0xB2: {
+              releaseRateInForce = static_cast<std::uint8_t>(event.raw[0] & 0x1Fu);
+              releaseRates[event.tick] = releaseRateInForce;
               HubAdsrLane& lane = envelopeAt(event.tick);
-              lane.releaseSeconds = spuReleaseSeconds(event.raw[0]);
+              lane.releaseSeconds =
+                  measureReleaseSeconds(sustainLevelNibble, releaseRateInForce, releaseModeInForce);
+              ++projectedEnvelopes;
+              ++projectedTypedPoints;
+              break;
+            }
+            case 0xBF: {
+              releaseModeInForce = event.raw[0];
+              HubAdsrLane& lane = envelopeAt(event.tick);
+              const auto rel = releaseRates.find(event.tick);
+              const std::uint8_t rate = rel != releaseRates.end() ? rel->second : releaseRateInForce;
+              lane.releaseSeconds =
+                  measureReleaseSeconds(sustainLevelNibble, rate, releaseModeInForce);
               ++projectedEnvelopes;
               ++projectedTypedPoints;
               break;
@@ -1013,6 +1055,8 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                 sustainRateInForce = art.adsrFields[3];
                 sustainModeInForce = art.adsrFields[6];
                 sustainModeExplicit = false;
+                releaseRateInForce = static_cast<std::uint8_t>(art.adsrFields[4] & 0x1Fu);
+                releaseModeInForce = art.adsrFields[7];
                 HubAdsrLane resetLane = hub::envelopeLaneFromArticulation(art);
                 resetLane.tick = event.tick;
                 bool replaced = false;

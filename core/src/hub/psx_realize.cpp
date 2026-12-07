@@ -10,7 +10,7 @@
 #include "akseq/codec/akao/akao_effect_map.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/chip/psx_reverb.h"
-#include "akseq/hub/adsr_time_law.h"
+#include "akseq/hub/envelope_matrix.h"
 #include "akseq/hub/multisample_bake.h"
 #include "akseq/chip/spu_adsr.h"
 #include "akseq/play/lfo_forms.h"
@@ -65,7 +65,8 @@ int eventSortPriority(const Event& event) noexcept {
     case Category::Control:
       if (event.opcode == 0xA1 || event.opcode == 0xF2) return 2;
       if (event.opcode == 0xEA || event.opcode == 0xC2 || event.opcode == 0xC3 ||
-          (event.opcode >= 0xAD && event.opcode <= 0xB2)) {
+          (event.opcode >= 0xAD && event.opcode <= 0xB2) ||
+          event.opcode == 0xB7 || event.opcode == 0xBB || event.opcode == 0xBF) {
         return 3;
       }
       return 4;
@@ -263,8 +264,13 @@ HubScore splitPolyphonicTracks(const HubScore& score, std::size_t maxTracks, Pre
         const auto refPitchAt = [](const std::vector<HubNote>& notes, std::int32_t tick) {
           if (notes.empty()) return 60.0;
           double pitch = notes.front().pitch;
+          std::int32_t earliestTick = notes.front().startTick;
           std::int32_t bestTick = -1;
           for (const HubNote& n : notes) {
+            if (bestTick < 0 && n.startTick < earliestTick) {
+              earliestTick = n.startTick;
+              pitch = n.pitch;
+            }
             if (n.startTick <= tick && n.startTick >= bestTick) {
               bestTick = n.startTick;
               pitch = n.pitch;
@@ -536,8 +542,13 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
     // report says "approximated". The ADSR envelope lane stays NOT realized (no measured hub -> ADSR-byte inverse).
     const auto referencePitchAtTick = [&hubTrack](std::int32_t slideTick) {
       double pitch = hubTrack.notes.empty() ? 60.0 : hubTrack.notes.front().pitch;
+      std::int32_t earliestTick = hubTrack.notes.empty() ? 0 : hubTrack.notes.front().startTick;
       std::int32_t bestTick = -1;
       for (const HubNote& hubNote : hubTrack.notes) {
+        if (bestTick < 0 && hubNote.startTick < earliestTick) {
+          earliestTick = hubNote.startTick;
+          pitch = hubNote.pitch;
+        }
         if (hubNote.startTick <= slideTick && hubNote.startTick >= bestTick) {
           bestTick = hubNote.startTick;
           pitch = hubNote.pitch;
@@ -635,22 +646,30 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
         }
       }
     }
-    // THE ADSR ENVELOPE LANE (docs/189 C/D): the four AKAO ADSR commands carry RATE FIELDS, and each field is chosen by
-    // the shared measured law (`adsr_time_law`: it SIMULATES the chip's own `chip::spu::Ramp` generator), so the
-    // segment's time is as close to the hub's seconds as a quantized field allows. This is NAMED as an approximation:
-    // the fields are quantized, the release is modelled linear, and no mode command is emitted (the articulation's
-    // modes stay).
+    // THE ADSR ENVELOPE LANE (docs/189 C/D, docs/214): realize through the shared target ADSR matrix
+    // (`akaoAdsrSpecForTarget`) so bank articulations and per-note AKAO stream commands agree on rates
+    // and mode flags (`0xB7`/`0xBB`/`0xBF`) for the selected output driver.
     for (const HubAdsrLane& lane : hubTrack.envelopes) {
       const std::int32_t tick = std::max<std::int32_t>(0, lane.tick);
-      const auto nibble = static_cast<std::uint8_t>(std::clamp<int>(
-          static_cast<int>(std::lround(std::clamp(lane.sustainLevel, 0.0, 1.0) * 16.0)) - 1, 0, 15));
-      const std::uint8_t attack = nearestSpuAttackField(lane.attackSeconds, lane.exponentialAttack);
-      const std::uint8_t decay = nearestSpuDecayShift(lane.decaySeconds, nibble);
-      const std::uint8_t release = nearestSpuReleaseShift(lane.releaseSeconds);
-      track.events.push_back(makeControl(tick, 0xAD, "AdsrAttackRate", attack));
-      track.events.push_back(makeControl(tick, 0xAE, "AdsrDecayRate", decay));
-      track.events.push_back(makeControl(tick, 0xAF, "AdsrSustainLevel", nibble));
-      track.events.push_back(makeControl(tick, 0xB2, "AdsrReleaseRate", release));
+      const AkaoTargetAdsrSpec spec = akaoAdsrSpecForTarget(lane, options.targetDriverId);
+      track.events.push_back(makeControl(tick, 0xAD, "AdsrAttackRate", spec.fields[0]));
+      if (spec.emitModes) {
+        track.events.push_back(makeControl(tick, 0xB7, "AdsrAttackMode", spec.fields[5]));
+      }
+      track.events.push_back(makeControl(tick, 0xAE, "AdsrDecayRate", spec.fields[1]));
+      track.events.push_back(makeControl(tick, 0xAF, "AdsrSustainLevel", spec.fields[2]));
+      if (spec.emitSustainRate) {
+        track.events.push_back(makeControl(tick, 0xB1, "AdsrSustainRate", spec.fields[3]));
+        if (spec.emitModes) {
+          track.events.push_back(makeControl(tick, 0xBB, "AdsrSustainMode", spec.fields[6]));
+        }
+      }
+      if (spec.emitRelease) {
+        track.events.push_back(makeControl(tick, 0xB2, "AdsrReleaseRate", spec.fields[4]));
+        if (spec.emitModes) {
+          track.events.push_back(makeControl(tick, 0xBF, "AdsrReleaseMode", spec.fields[7]));
+        }
+      }
       ++result.envelopePointsApproximated;
     }
     for (const HubNote& hubNote : hubTrack.notes) {
@@ -770,7 +789,7 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
         std::to_string(result.slidePointsApproximated) +
         " pitch-slide point(s) ('0xA4' carries integer semitones, not the hub's cents) and " +
         std::to_string(result.envelopePointsApproximated) +
-        " envelope point(s) (ADSR rate fields chosen by simulating chip::spu::Ramp; release linear; no mode command)");
+        " envelope point(s) (quantized via target ADSR matrix with driver-appropriate rate/mode opcodes)");
   }
   if (result.controlPointsRealized > 0) {
     result.report.push_back("psx realize: " + std::to_string(result.controlPointsRealized) +
