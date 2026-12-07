@@ -6497,6 +6497,51 @@ void MainWindow::refreshSongPanel() {
     }
     facts.snesEcho.routingMask = planEcho.routingMask;
   }
+  // AN S-DSP OUTPUT DRIVER'S ECHO SECTION MUST SHOW THE S-DSP'S OWN DSP, EVEN WHEN THE SONG CARRIES NO ECHO
+  // STATE (the user, 2026-12-06: "in the song echo section, it's showing Final Fantasy VII echo presets, a
+  // byproduct of past developments. This area should show the hardware capable DSP that its output driver
+  // supports").
+  //
+  // THE DEFECT THIS CLOSES. `SongPanel::applyEchoRows` shows the S-DSP register rows only when the LOADED
+  // DOCUMENT carries an echo state, so an S-DSP target whose song carries none fell through to the
+  // PlayStation branch: a card titled "DSP ECHO" whose preset button read a PS1 reverb preset and opened
+  // FF7's preset list. MEASURED in gate_song_info [D] before this change, on a New Song FF7 session under a
+  // Chrono Trigger target: `title='DSP ECHO' preset='Studio Small (90.3 ms)  -  Configure...'
+  // delay='90.3 ms (10 KiB)' mode='S-DSP Hardware Echo'`.
+  //
+  // WHAT IS HANDED OVER INSTEAD. A PRESENT state that describes the TARGET'S HARDWARE honestly and says the
+  // echo is OFF, because the song asks for none: the S-DSP's null FIR, no routed voice, and the driver's own
+  // measured register defaults where `snesHouseEchoFor` knows them (ff4/ff5/ff6) and zero where it does not
+  // (ct/rd have no single measured house echo - the CT snapshots' EDL takes 11 distinct values). The card's
+  // button is disabled in this branch, so the FF7 preset dialog cannot be opened from an S-DSP target; a
+  // caller added later must not open it either (see `onReverbPresetChange`).
+  //
+  // THE MODEL IS NOT TOUCHED. This is what the Song Info card READS; `seq_.snesEcho` and the playback plan
+  // keep whatever the song actually carries, so nothing here can make an echo sound.
+  if (!facts.snesEcho.present &&
+      effectNameFamily() == akseq::edit::EffectNameFamily::SuperFamicom) {
+    facts.snesEcho.present = true;
+    facts.snesEcho.enabled = false;
+    facts.snesEcho.routingMask = 0;
+    facts.snesEcho.volume = 0;
+    facts.snesEcho.fir = {0x7F, 0, 0, 0, 0, 0, 0, 0};  // the S-DSP's null filter, +127/128
+#if AKSEQ_PREVIEW_HAVE_REVERB_TO_ECHO
+    const akseq::codec::snes::SnesHouseEcho house =
+        akseq::codec::snes::snesHouseEchoFor(currentDriverId_);
+    if (house.present) {
+      facts.snesEcho.delay = house.delay;
+      facts.snesEcho.feedback = house.feedback;
+    }
+    facts.snesEcho.source =
+        std::string("the '") + currentDriverId_ +
+        "' output driver's S-DSP echo hardware (EDL/EFB/EVOL/EON + an 8-tap FIR)" +
+        (house.present ? ", shown at that driver's measured register defaults" : "") +
+        "; this song carries no echo state, so the echo is OFF";
+#else
+    facts.snesEcho.source =
+        "the output driver's S-DSP echo hardware; this song carries no echo state, so the echo is OFF";
+#endif
+  }
   // THE N64 REVERB, IN THE ENGINE'S OWN NUMBERS (user, 2026-11-12: the card said "reverb delay line -" and
   // "delay line buffer size -", "not very informative"). WHERE THE DATA LIVES, measured (docs/187):
   //   * the SONG STREAM carries the per-channel wet send (SM64 `chan_setreverb`, 0xD4; Zelda64 `reverb`,

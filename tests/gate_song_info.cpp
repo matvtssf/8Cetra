@@ -1073,6 +1073,49 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ---- [D] THE ECHO SECTION SHOWS THE OUTPUT DRIVER'S OWN HARDWARE DSP (2026-12-06) ---------------
+  // The user's report: "in the song echo section, it's showing Final Fantasy VII echo presets, a byproduct
+  // of past developments. This area should show the hardware capable DSP that its output driver supports."
+  //
+  // THE DEFECT. `SongPanel::applyEchoRows` shows the S-DSP register rows only when the LOADED DOCUMENT
+  // carries an echo state (`facts_.loaded && effectIsSnes_ && facts_.snesEcho.present`), so an S-DSP output
+  // driver whose song carries none fell through to the PlayStation branch: a card titled DSP ECHO whose
+  // preset button read a PS1 reverb preset and opened FF7's preset list. A converted song on a Chrono
+  // Trigger target is exactly that case (a Xenogears import carries no S-DSP echo state).
+  //
+  // FIXTURE-FREE: a New Song FF7 session has no echo state, which is the whole point. The card is read back
+  // from its RENDERED line (`songInfoForCheck` = summary + "\n" + effectCardReport).
+  {
+    akseq::ui::MainWindow window;
+    window.setSuppressModals(true);
+    window.newSong(QStringLiteral("ff7"), 16);
+    const std::string toCt = window.setOutputDriverForCheck(QStringLiteral("ct"));
+    check(toCt == "ct", "D: the Chrono Trigger output driver is accepted", toCt);
+    const QString ctInfo = window.songInfoForCheck();
+    const QString ctCard = ctInfo.section(QLatin1Char('\n'), 1);
+    std::printf("  D ct: %s\n", qPrintable(ctCard));
+    check(contains(ctCard, "title='DSP ECHO'"), "D: a ct target's card is the S-DSP's echo card",
+          ctCard.toStdString());
+    check(contains(ctCard, "x 16 ms"), "D: the delay row is the S-DSP's own EDL register row",
+          ctCard.toStdString());
+    check(!contains(ctCard, "Configure..."),
+          "D: the PlayStation preset button is not offered on an S-DSP target", ctCard.toStdString());
+    for (const char* preset : {"Room", "Hall", "Studio", "Space Echo", "Half Echo"}) {
+      check(!contains(ctCard, preset),
+            std::string("D: no FF7/PlayStation reverb preset name (") + preset +
+                ") reaches an S-DSP target",
+            ctCard.toStdString());
+    }
+    // AND A PLAYSTATION TARGET STILL OFFERS ITS OWN PRESETS: the fix must not blank the PS1 card.
+    const std::string toFf7 = window.setOutputDriverForCheck(QStringLiteral("ff7"));
+    check(toFf7 == "ff7", "D: the FF7 output driver is accepted", toFf7);
+    const QString ps1Info = window.songInfoForCheck();
+    const QString ps1Card = ps1Info.section(QLatin1Char('\n'), 1);
+    std::printf("  D ff7: %s\n", qPrintable(ps1Card));
+    check(contains(ps1Card, "title='DSP REVERB'") && contains(ps1Card, "Configure..."),
+          "D: a PlayStation target still offers its PS1 reverb presets", ps1Card.toStdString());
+  }
+
   std::printf("\n");
   if (g_failures == 0) {
     std::printf("gate_song_info: PASS (%d checks)\n", g_checks);
