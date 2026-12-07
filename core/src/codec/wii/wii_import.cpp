@@ -7,11 +7,14 @@
 #include "akseq/hub/envelope_matrix.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <set>
+#include <string_view>
 #include <utility>
 
 namespace akseq::codec::wii {
@@ -163,6 +166,52 @@ struct BrsarBody {
 //   sustain 127 -> sustainVolEnv 0 cB (full level)
 //   release 120..127 -> 45.3 / 36.9 / 30.1 / 22.6 / 15.1 / 7.48 / 3.77 / 1.31 ms
 //                     (measured 120,122,123,124,125,126,127; 121 is the geometric interpolation of its neighbours)
+
+[[nodiscard]] bool equalsIgnoreCase(std::string_view left, std::string_view right) {
+  if (left.size() != right.size()) return false;
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(left[i])) != std::tolower(static_cast<unsigned char>(right[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// THE CHANNEL PART A DOCUMENT NAME CARRIES (`SEQ_STAGESELECT_S1` -> "S1", base `SEQ_STAGESELECT`), or "" when
+// the name carries none. The comparison is case-insensitive: the suffix is the composer's naming convention,
+// not a format field, and a rip that lower-cased its symbols means the same four 2A03 channels.
+[[nodiscard]] std::string channelPartOf(const std::string& name, std::string* base) {
+  for (const std::string_view part : kWiiChannelParts) {
+    const std::string suffix = "_" + std::string(part);
+    if (name.size() <= suffix.size()) continue;
+    if (!equalsIgnoreCase(std::string_view(name).substr(name.size() - suffix.size()), suffix)) continue;
+    if (base != nullptr) *base = name.substr(0, name.size() - suffix.size());
+    return std::string(part);
+  }
+  return {};
+}
+
+// THE PER-NOTE VELOCITY TABLE, from the hub notes and the display events they became (docs/138 §4.6): the
+// RSEQ note's byte is the source's velocity, keyed by the display note event's final offset. Without it the
+// Velocity tab is not built even though the notes carry it. Shared by the single-document import and by the
+// group merge, which renumbers the tracks and therefore has to rebuild the table against the merged document
+// rather than carry a table keyed by ids that no longer exist.
+void rebuildNoteVelocities(const hub::HubScore& score, const codec::akao::Sequence& sequence,
+                           edit::NoteVelocities& out) {
+  for (const auto& display : sequence.tracks) {
+    for (const auto& hubTrack : score.tracks) {
+      if (hubTrack.id != static_cast<int>(display.offset)) continue;
+      std::size_t velocityNoteIndex = 0;
+      for (const auto& event : display.events) {
+        if (event.opcode != 0x80 || velocityNoteIndex >= hubTrack.notes.size()) continue;
+        const auto& note = hubTrack.notes[velocityNoteIndex++];
+        const int velocity = std::clamp(static_cast<int>(std::lround(note.velocity * 127.0)), 1, 127);
+        out.set(static_cast<std::uint8_t>(display.offset), event.offset, velocity);
+      }
+      break;
+    }
+  }
+}
 }  // namespace
 
 bool looksLikeWiiSet(std::span<const std::uint8_t> bytes) noexcept {
@@ -912,19 +961,9 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
   }
   // VELOCITY IS A SIDE TABLE (docs/138 §4.6): the RSEQ note's byte is the source's velocity, keyed by the
   // display note event's final offset. Without it the Velocity tab is not built even though the notes carry it.
-  for (const auto& display : result.sequence.tracks) {
-    for (const auto& hubTrack : result.score.tracks) {
-      if (hubTrack.id != static_cast<int>(display.offset)) continue;
-      std::size_t velocityNoteIndex = 0;
-      for (const auto& event : display.events) {
-        if (event.opcode != 0x80 || velocityNoteIndex >= hubTrack.notes.size()) continue;
-        const auto& note = hubTrack.notes[velocityNoteIndex++];
-        const int velocity = std::clamp(static_cast<int>(std::lround(note.velocity * 127.0)), 1, 127);
-        result.velocities.set(static_cast<std::uint8_t>(display.offset), event.offset, velocity);
-      }
-      break;
-    }
-  }
+  rebuildNoteVelocities(result.score, result.sequence, result.velocities);
+  // THE BANK'S OWN ADSR FIELDS, for a caller that re-bakes this score (`importBrsarGroup` merges four of them).
+  result.programAdsrFields = programAdsrFields;
   result.report.push_back("projected " + std::to_string(result.noteCount) + " notes over " +
                           std::to_string(result.trackCount) + " track(s); " +
                           std::to_string(result.nativeMaterial->samples.size()) + " PCM sample(s) for the GC DSP engine");
@@ -936,6 +975,291 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
                             " PSX-ADPCM bytes) for cross-driver playback and Convert Original");
   }
   return {.value = std::move(result)};
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// THE 2A03 CHANNEL GROUP (the user, 2026-12-06): "all music in MM9 has 4 sequences denoted by _S1 / _S2 /
+// _TR / _NO ... the original composer did it that way so that real time sound effects could mimic the channel
+// limitations of the 2A03 NES". One song is four documents; a group open consolidates them onto new tracks of
+// ONE document, in the composer's own channel order.
+// ---------------------------------------------------------------------------------------------------------
+
+Result<std::vector<WiiGroupMember>> listBrsarGroup(std::span<const std::uint8_t> brsar, int sequenceIndex) {
+  auto sequences = listBrsarSequences(brsar);
+  if (!sequences.ok()) return {.error = sequences.error};
+  const std::vector<WiiSequenceInfo>& documents = sequences.value;
+  if (sequenceIndex < 0 || static_cast<std::size_t>(sequenceIndex) >= documents.size()) {
+    return {.error = refuse(base::Code::UnsupportedValue,
+                            "Wii sequence slot " + std::to_string(sequenceIndex) + " is outside the BRSAR's " +
+                                std::to_string(documents.size()) + " document(s)")};
+  }
+  const std::string& own = documents[static_cast<std::size_t>(sequenceIndex)].name;
+  std::string base;
+  if (channelPartOf(own, &base).empty()) {
+    return {.error = refuse(base::Code::UnsupportedValue,
+                            "\"" + own +
+                                "\" is not part of a channel group: its name carries none of the _S1/_S2/_TR/_NO "
+                                "suffixes")};
+  }
+  // THE CHANNEL ORDER IS THE DOCUMENT ORDER. S1, S2, TR, NO is the order the composer numbered the parts in,
+  // and it is the order the consolidated document lays its tracks out in, whatever order the BRSAR stores them.
+  std::vector<WiiGroupMember> members;
+  for (const std::string_view part : kWiiChannelParts) {
+    const std::string wanted = base + "_" + std::string(part);
+    for (std::size_t i = 0; i < documents.size(); ++i) {
+      if (!equalsIgnoreCase(documents[i].name, wanted)) continue;
+      members.push_back({static_cast<int>(i), documents[i].name, std::string(part)});
+      break;
+    }
+  }
+  if (members.size() < 2) {
+    return {.error = refuse(base::Code::UnsupportedValue,
+                            "\"" + own + "\" has no sibling channel documents: only " +
+                                std::to_string(members.size()) + " of its _S1/_S2/_TR/_NO set is in this BRSAR")};
+  }
+  return {.value = std::move(members)};
+}
+
+Result<WiiImportResult> importBrsarGroup(std::span<const std::uint8_t> brsar, int sequenceIndex) {
+  auto group = listBrsarGroup(brsar, sequenceIndex);
+  if (!group.ok()) return {.error = group.error};
+  const std::vector<WiiGroupMember> members = std::move(group.value);
+
+  // EVERY MEMBER IS IMPORTED BY THE SINGLE-DOCUMENT PATH, so the group open and the single open can never
+  // disagree about what a document contains: the merge only ever renumbers and concatenates.
+  std::vector<WiiImportResult> parts;
+  parts.reserve(members.size());
+  for (const WiiGroupMember& member : members) {
+    auto imported = importBrsarSong(brsar, member.index);
+    if (!imported.ok()) {
+      return {.error = refuse(imported.error.code,
+                              "channel group member " + member.name + ": " + imported.error.detail)};
+    }
+    parts.push_back(std::move(imported.value));
+  }
+
+  std::string base;
+  const std::string firstPart = channelPartOf(members.front().name, &base);
+  if (firstPart.empty()) {
+    // Unreachable through `listBrsarGroup` (which refuses a name with no channel suffix), but the base is
+    // what every message below names, so it is never derived from an absent part.
+    return {.error = refuse(base::Code::UnsupportedValue,
+                            "\"" + members.front().name + "\" is not part of a channel group")};
+  }
+
+  // ONE TIMELINE. The members are four channels of ONE song, so they must share the tick grid. A document that
+  // states another ticks-per-quarter cannot be laid beside the others without rescaling, which this merge does
+  // not do — it refuses by name rather than silently stretching one part.
+  const int ticksPerQuarter = parts.front().score.timing.ticksPerQuarter;
+  for (std::size_t i = 1; i < parts.size(); ++i) {
+    if (parts[i].score.timing.ticksPerQuarter == ticksPerQuarter) continue;
+    return {.error = refuse(base::Code::UnsupportedValue,
+                            "channel group " + base + ": " + members[i].name + " states " +
+                                std::to_string(parts[i].score.timing.ticksPerQuarter) +
+                                " ticks per quarter and " + members.front().name + " states " +
+                                std::to_string(ticksPerQuarter) + ", so they cannot share one timeline")};
+  }
+
+  std::size_t totalTracks = 0;
+  for (const WiiImportResult& part : parts) totalTracks += part.score.tracks.size();
+  if (totalTracks > 256) {
+    // The per-note velocity table keys a track by ONE BYTE, so a group that needs more tracks than that would
+    // silently lose the accents of the tracks past 255.
+    return {.error = refuse(base::Code::UnsupportedValue,
+                            "channel group " + base + " would need " + std::to_string(totalTracks) +
+                                " tracks and the per-note velocity table keys a track by one byte (256 at most)")};
+  }
+
+  WiiImportResult merged;
+  merged.title = base;
+  merged.versionText = parts.front().versionText + " - channel group";
+  merged.bankLabel = parts.front().bankLabel;
+  merged.score.timing.ticksPerQuarter = ticksPerQuarter;
+  merged.score.timing.tempoMap = parts.front().score.timing.tempoMap;
+  merged.score.timing.meterMap = parts.front().score.timing.meterMap;
+  merged.score.provenance = parts.front().score.provenance;
+  merged.score.provenance.sourceName = base;
+  merged.score.echo = parts.front().score.echo;
+  merged.sequence.ppqn = parts.front().sequence.ppqn;
+
+  std::vector<std::string> notes;
+  // THE TRACKS, IN CHANNEL ORDER, ON NEW IDS. A hub track's id is what the editor's effect rack and the
+  // display model pair on, so the consolidated document renumbers BOTH together: hub id N is display track N.
+  int nextId = 0;
+  for (std::size_t m = 0; m < parts.size(); ++m) {
+    WiiImportResult& part = parts[m];
+    if (part.score.tracks.size() != part.sequence.tracks.size()) {
+      return {.error = refuse(base::Code::CorruptHeader,
+                              "channel group member " + members[m].name + " built " +
+                                  std::to_string(part.score.tracks.size()) + " hub track(s) and " +
+                                  std::to_string(part.sequence.tracks.size()) +
+                                  " display track(s); the two cannot be merged")};
+    }
+    for (std::size_t t = 0; t < part.score.tracks.size(); ++t) {
+      hub::HubTrack track = std::move(part.score.tracks[t]);
+      codec::akao::Track display = std::move(part.sequence.tracks[t]);
+      // The name states the SOURCE document and the SOURCE track id, so a consolidated track can always be
+      // traced back to the channel it came from. It is the source's own name, never an invented label.
+      track.name = members[m].name + " track " + std::to_string(track.id);
+      track.id = nextId;
+      display.offset = static_cast<std::uint32_t>(nextId);
+      if (m > 0) {
+        // The meter (0xFD) and tempo (0xE8) events are SONG facts the single-document import hosts on its
+        // first track; four members would state them four times. The first member's are kept.
+        std::erase_if(display.events, [](const codec::akao::Event& event) {
+          return event.opcode == 0xFD || event.opcode == 0xE8;
+        });
+        for (std::size_t e = 0; e < display.events.size(); ++e) {
+          display.events[e].offset = static_cast<std::uint32_t>(e);
+        }
+      }
+      ++nextId;
+      merged.score.tracks.push_back(std::move(track));
+      merged.sequence.tracks.push_back(std::move(display));
+    }
+    merged.noteCount += part.noteCount;
+  }
+  merged.trackCount = merged.score.tracks.size();
+  merged.sequence.trackBits =
+      merged.sequence.tracks.empty()
+          ? 0
+          : ((merged.sequence.tracks.size() >= 63) ? ~std::uint64_t{0}
+                                                    : ((std::uint64_t{1} << merged.sequence.tracks.size()) - 1));
+
+  // THE INSTRUMENTS AND SAMPLES ARE THE UNION BY ID — every channel plays out of the same bank, and a merged
+  // document that carried four copies of the same wave would be four times the memory for one song.
+  std::set<std::string> seenInstruments;
+  std::set<std::string> seenSamples;
+  auto native = std::make_shared<play::GcNativeMaterial>();
+  for (WiiImportResult& part : parts) {
+    for (hub::HubInstrument& instrument : part.score.instruments) {
+      if (!seenInstruments.insert(instrument.id).second) continue;
+      merged.score.instruments.push_back(std::move(instrument));
+    }
+    for (hub::HubSample& sample : part.score.samples) {
+      const std::string id = sample.id;
+      const std::uint32_t sampleRate = sample.sampleRate;
+      const int rootKey = sample.rootKey;
+      if (!seenSamples.insert(id).second) continue;
+      merged.score.samples.push_back(std::move(sample));
+      // THE SAMPLES TAB PAIRS THE HUB'S SAMPLE LIST WITH THE NATIVE MATERIAL BY INDEX, so a wave that did
+      // not decode gets a silent placeholder row rather than shifting every later index onto another sound.
+      const play::GcNativeSample* decoded = nullptr;
+      if (part.nativeMaterial != nullptr) {
+        for (const play::GcNativeSample& candidate : part.nativeMaterial->samples) {
+          if (candidate.id == id) {
+            decoded = &candidate;
+            break;
+          }
+        }
+      }
+      if (decoded != nullptr) {
+        native->samples.push_back(*decoded);
+      } else {
+        play::GcNativeSample placeholder;
+        placeholder.id = id;
+        placeholder.sampleRate = sampleRate;
+        placeholder.rootKey = rootKey;
+        native->samples.push_back(std::move(placeholder));
+        notes.push_back("sample " + id + " has no decoded PCM in the group, so its row stays silent");
+      }
+    }
+    for (const hub::HubFidelityEntry& entry : part.score.fidelity) {
+      bool known = false;
+      for (const hub::HubFidelityEntry& existing : merged.score.fidelity) {
+        if (existing.target == entry.target && existing.family == entry.family && existing.field == entry.field &&
+            existing.support == entry.support && existing.reason == entry.reason) {
+          known = true;
+          break;
+        }
+      }
+      if (!known) merged.score.fidelity.push_back(entry);
+    }
+  }
+  merged.nativeMaterial = native;
+
+  // THE SONG FACTS EVERY MEMBER STATES. The first member's tempo map and meter are kept; a member that states
+  // another one is NAMED rather than silently averaged, because a tempo map is a fact about one document.
+  for (std::size_t i = 1; i < parts.size(); ++i) {
+    const std::vector<hub::HubTempoPoint>& theirs = parts[i].score.timing.tempoMap;
+    const std::vector<hub::HubTempoPoint>& ours = merged.score.timing.tempoMap;
+    bool same = theirs.size() == ours.size();
+    for (std::size_t p = 0; same && p < ours.size(); ++p) {
+      same = theirs[p].tick == ours[p].tick && theirs[p].bpm == ours[p].bpm;
+    }
+    if (!same) {
+      notes.push_back(members[i].name + " states a different tempo map; the group keeps " + members.front().name +
+                      "'s");
+    }
+    if (parts[i].bankLabel != merged.bankLabel) {
+      notes.push_back(members[i].name + " plays out of another bank (" + parts[i].bankLabel +
+                      "); the group names the first member's");
+    }
+  }
+  const hub::HubLoop* loop = nullptr;
+  std::string loopOwner;
+  for (std::size_t i = 0; i < parts.size(); ++i) {
+    const hub::HubLoop& candidate = parts[i].score.timing.loop;
+    if (candidate.kind == hub::HubLoopKind::None) continue;
+    if (loop == nullptr) {
+      loop = &candidate;
+      loopOwner = members[i].name;
+      continue;
+    }
+    if (candidate.startTick != loop->startTick || candidate.endTick != loop->endTick) {
+      notes.push_back(members[i].name + " loops over " + std::to_string(candidate.startTick) + ".." +
+                      std::to_string(candidate.endTick) + " and " + loopOwner + " over " +
+                      std::to_string(loop->startTick) + ".." + std::to_string(loop->endTick) +
+                      "; the group keeps " + loopOwner + "'s");
+    }
+  }
+  if (loop != nullptr) merged.score.timing.loop = *loop;
+  for (const WiiImportResult& part : parts) {
+    merged.score.timing.lengthTicks = std::max(merged.score.timing.lengthTicks, part.score.timing.lengthTicks);
+  }
+  for (const hub::HubTrack& track : merged.score.tracks) {
+    merged.score.timing.lengthTicks = std::max(merged.score.timing.lengthTicks, track.endTick);
+  }
+
+  // The per-note velocities follow the renumbered tracks, rebuilt against the merged document rather than
+  // carried over keyed by ids that no longer exist.
+  rebuildNoteVelocities(merged.score, merged.sequence, merged.velocities);
+  for (const WiiImportResult& part : parts) {
+    for (const auto& [program, fields] : part.programAdsrFields) {
+      merged.programAdsrFields.try_emplace(program, fields);
+    }
+  }
+
+  std::string order;
+  for (const WiiGroupMember& member : members) {
+    if (!order.empty()) order += "/";
+    order += member.part;
+  }
+  merged.report.push_back("channel group " + base + ": " + std::to_string(members.size()) +
+                          " document(s) (" + order + ") consolidated onto " + std::to_string(merged.trackCount) +
+                          " new track(s) in channel order");
+  for (std::size_t m = 0; m < parts.size(); ++m) {
+    merged.report.push_back("  " + members[m].name + ": " + std::to_string(parts[m].noteCount) + " note(s), " +
+                            std::to_string(parts[m].trackCount) + " track(s)");
+    for (const std::string& line : parts[m].report) merged.report.push_back("  " + members[m].name + ": " + line);
+  }
+  for (const std::string& line : notes) merged.report.push_back(line);
+  merged.report.push_back("projected " + std::to_string(merged.noteCount) + " notes over " +
+                          std::to_string(merged.trackCount) + " track(s); " +
+                          std::to_string(merged.nativeMaterial->samples.size()) +
+                          " PCM sample(s) for the GC DSP engine");
+  // THE FALLBACK BANK IS BAKED FROM THE MERGED SCORE, not carried from one member: the first member's bake
+  // only carries the programs THAT channel uses, so a group playing it would sound the other three channels
+  // with the engine's default instrument.
+  if (auto baked =
+          codec::gc::bakeHubMaterialToAkaoBank(merged.score, *merged.nativeMaterial, merged.programAdsrFields);
+      baked.ok()) {
+    merged.bank = std::move(baked.value.bank);
+    merged.report.push_back("baked " + std::to_string(merged.bank.articulationCount()) + " articulation(s) (" +
+                            std::to_string(merged.bank.samples.size()) +
+                            " PSX-ADPCM bytes) from the merged score");
+  }
+  return {.value = std::move(merged)};
 }
 
 Result<std::vector<std::uint8_t>> buildWiiSetFromExtractedFolder(const std::filesystem::path& folder,

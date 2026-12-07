@@ -132,6 +132,102 @@ int main() {
     }
     check(peak > 0, "the baked MM9 AkaoBank renders non-zero PCM through play::Player");
   }
+
+  // ---- THE 2A03 CHANNEL GROUP (2026-12-06, the user's "Open Group") ------------------------------------
+  // The composer stored ONE song as FOUR documents (`_S1/_S2/_TR/_NO`, one per NES channel) so real-time sound
+  // effects could mimic the 2A03's channel limits. A group open consolidates them onto new tracks of ONE
+  // document, in the composer's own channel order, and the whole song plays back together.
+  {
+    check(!akseq::codec::wii::listBrsarGroup(brsar.value, 9999).ok(),
+          "an out-of-range slot is refused as a group by name");
+    auto members = akseq::codec::wii::listBrsarGroup(brsar.value, 0);
+    check(members.ok(), "SEQ_STAGESELECT_S1 resolves to its channel group");
+    std::string order;
+    std::size_t memberNotes = 0;
+    std::size_t memberTracks = 0;
+    std::size_t memberSamples = 0;
+    if (members.ok()) {
+      for (const auto& member : members.value) {
+        order += member.part + "/";
+        auto single = akseq::codec::wii::importBrsarSong(brsar.value, member.index);
+        if (!single.ok()) {
+          std::printf("  member %s: %s\n", member.name.c_str(), single.error.detail.c_str());
+          continue;
+        }
+        memberNotes += single.value.noteCount;
+        memberTracks += single.value.trackCount;
+        memberSamples += single.value.score.samples.size();
+        std::printf("  member %s (slot %d): %zu note(s), %zu track(s), %zu sample(s)\n", member.name.c_str(),
+                    member.index, single.value.noteCount, single.value.trackCount,
+                    single.value.score.samples.size());
+      }
+    }
+    check(order == "S1/S2/TR/NO/", "the group is ordered S1, S2, TR, NO (the composer's channel order)");
+
+    auto group = akseq::codec::wii::importBrsarGroup(brsar.value, 0);
+    check(group.ok(), "the channel group imports as ONE document");
+    if (group.ok() && members.ok()) {
+      check(group.value.noteCount == memberNotes && memberNotes > 0,
+            "the consolidated document carries every member's notes");
+      check(group.value.trackCount == memberTracks && memberTracks > 0,
+            "the consolidated document carries every member's tracks");
+      bool idsSequential = group.value.score.tracks.size() == group.value.sequence.tracks.size();
+      for (std::size_t t = 0; idsSequential && t < group.value.score.tracks.size(); ++t) {
+        idsSequential = group.value.score.tracks[t].id == static_cast<int>(t) &&
+                        static_cast<int>(group.value.sequence.tracks[t].offset) == static_cast<int>(t);
+      }
+      check(idsSequential, "every consolidated track is renumbered (hub id == display offset)");
+      // THE CHANNEL ORDER, read back off the track names the merge gave them (`<document> track <source id>`).
+      std::vector<std::string> prefixOrder;
+      for (const auto& track : group.value.score.tracks) {
+        const std::size_t at = track.name.rfind(" track ");
+        const std::string prefix = at == std::string::npos ? track.name : track.name.substr(0, at);
+        if (prefixOrder.empty() || prefixOrder.back() != prefix) prefixOrder.push_back(prefix);
+      }
+      bool orderMatches = prefixOrder.size() == members.value.size();
+      for (std::size_t i = 0; orderMatches && i < prefixOrder.size(); ++i) {
+        orderMatches = prefixOrder[i] == members.value[i].name;
+      }
+      check(orderMatches, "the tracks are laid out in channel order (all of S1, then S2, TR, NO)");
+      check(!group.value.score.samples.empty() && group.value.score.samples.size() <= memberSamples,
+            "the merged sample list is the union by id, not one copy per channel");
+      check(group.value.nativeMaterial != nullptr &&
+                group.value.nativeMaterial->samples.size() == group.value.score.samples.size(),
+            "the native PCM stays index-aligned with the merged sample list");
+      check(!group.value.velocities.empty(), "the per-note velocities follow the renumbered tracks");
+      check(!group.value.bank.empty() && group.value.bank.articulationCount() > 0,
+            "the merged score bakes a non-empty PSX AkaoBank");
+
+      const akseq::play::HubSchedule groupPlan = akseq::play::scheduleFromHub(group.value.score);
+      std::string planError;
+      check(akseq::play::validateHubSchedule(groupPlan, &planError),
+            "the consolidated plan passes the structural contract");
+      if (!planError.empty()) std::printf("  plan: %s\n", planError.c_str());
+      std::size_t plannedNotes = 0;
+      for (const auto& track : groupPlan.tracks) plannedNotes += track.notes.size();
+      check(plannedNotes == memberNotes, "the consolidated plan carries every note");
+      akseq::play::GcDspEngineConfig groupConfig;
+      groupConfig.sampleRate = 44100;
+      groupConfig.maxVoices = 64;
+      groupConfig.material = group.value.nativeMaterial;
+      akseq::play::GcDspRenderer groupRenderer(groupConfig);
+      std::string groupEngineError;
+      check(groupRenderer.configureFromPlan(groupPlan, &groupEngineError),
+            "the GC DSP engine configures the consolidated plan");
+      check(groupRenderer.plannedNotes() == memberNotes && groupRenderer.plannedNotesWithSample() == memberNotes,
+            "every note of every channel resolves to a native sample");
+      std::vector<float> groupLeft(176400, 0.0f), groupRight(176400, 0.0f);
+      groupRenderer.render(groupLeft.data(), groupRight.data(), groupLeft.size());
+      double groupEnergy = 0.0;
+      for (std::size_t i = 0; i < groupLeft.size(); ++i) {
+        groupEnergy += std::abs(groupLeft[i]) + std::abs(groupRight[i]);
+      }
+      check(groupEnergy > 1.0, "the consolidated document renders audibly on the GC DSP engine");
+      std::printf("  group %s: %zu note(s), %zu track(s), %zu sample(s), energy=%.1f\n",
+                  group.value.title.c_str(), group.value.noteCount, group.value.trackCount,
+                  group.value.score.samples.size(), groupEnergy);
+    }
+  }
   }  // haveMm9
 
   // THE MULTI-BANK BRSAR (docs/197 §197.12). The Wii Shop Channel BRSAR holds 5 RBNKs and 7 RWARs; the music
@@ -304,6 +400,10 @@ int main() {
         auto shopSfx = akseq::codec::wii::importBrsarSong(shopBrsar.value, 0);
         check(shopSfx.ok() && shopSfx.value.bankLabel.find("11 waves, 11 programs") != std::string::npos,
               "a Shop sound-effect document stays on the 11-program bank and its 11-wave archive");
+        // The Shop's documents are named `SEQ_<n>`, so none of them belongs to a channel group: the group
+        // lookup must refuse by name rather than invent a group of one document.
+        auto shopGroup = akseq::codec::wii::listBrsarGroup(shopBrsar.value, 4);
+        check(!shopGroup.ok(), "a document whose name carries no channel suffix is refused as a group");
       }
     }
   }

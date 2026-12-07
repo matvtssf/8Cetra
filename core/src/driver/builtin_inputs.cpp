@@ -745,7 +745,12 @@ class GcInputDriver final : public InputDriver {
     if (codec::wii::looksLikeWiiSet(bytes.image)) {
       auto wiiSet = codec::wii::parseWiiSet(bytes.image);
       if (!wiiSet.ok()) return {.value = std::move(song), .error = wiiSet.error};
-      auto imported = codec::wii::importBrsarSong(wiiSet.value, options.sourceSlot);
+      // THE CHANNEL GROUP (2026-12-06, the user's "Open Group"): Mega Man 9/10 store one song as four RSEQ
+      // documents named `_S1/_S2/_TR/_NO`, so the group open imports all of them and consolidates them onto
+      // new tracks of ONE document in channel order. The single-document open is unchanged.
+      auto imported = options.groupSequences
+                          ? codec::wii::importBrsarGroup(wiiSet.value, options.sourceSlot)
+                          : codec::wii::importBrsarSong(wiiSet.value, options.sourceSlot);
       if (!imported.ok()) return {.value = std::move(song), .error = imported.error};
       song.sourceDriverId = std::string(id());
       song.songName = imported.value.title;

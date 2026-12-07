@@ -102,6 +102,13 @@ struct ImportOptions {
   // The default is Music, which is what every driver without a catalogue ignores (the field is new, so
   // every pre-existing caller's behaviour is unchanged).
   collection::SongKind sourceSlotKind = collection::SongKind::Music;
+  // OPEN THE DOCUMENT'S CHANNEL GROUP INSTEAD OF THE DOCUMENT (2026-12-06, the user's "Open Group"). A game
+  // whose composer split one song into several documents — Mega Man 9/10 name them `SEQ_<song>_S1/_S2/_TR/_NO`,
+  // one per 2A03 channel, so real-time sound effects could mimic the NES's channel limits — stores the song as
+  // a GROUP of documents. With this set the driver imports every member and consolidates them onto new tracks
+  // of ONE song, in the source's own channel order; without it, `sourceSlot` opens that one document exactly as
+  // before. Drivers whose sources have no such split ignore the field.
+  bool groupSequences = false;
   // The container's `length` tag, in seconds, when the caller has it. Some drivers' execution-order
   // walks run longer than the tag says to listen (FF9: median 1.70x, docs/76 Section 5); the tag is
   // what the set intends to be heard, so it clamps the converted span. 0 = no clamp.

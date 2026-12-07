@@ -23,8 +23,10 @@
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/gc_material.h"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
@@ -54,7 +56,43 @@ struct WiiImportResult {
   std::string bankLabel;
   std::size_t noteCount = 0;
   std::size_t trackCount = 0;
+  // THE BANK'S OWN PSX ADSR FIELDS, BY PROGRAM (docs/197 §197.13). Filled from the same hub envelope lanes the
+  // import projects, so the fallback bake carries the measured envelope instead of the transparent default. A
+  // caller that RE-BAKES a merged score (`importBrsarGroup`) needs the map, which is why it is on the result
+  // rather than a local of the single-document import.
+  std::map<int, std::array<std::uint8_t, 8>> programAdsrFields;
 };
+
+// ---------------------------------------------------------------------------------------------------------
+// THE 2A03 CHANNEL GROUP (the user, 2026-12-06): "all music in MM9 has 4 sequences denoted by _S1 / _S2 / _TR
+// / _NO (S1=Square 1, S2=Square 2, TR=Triangle, NO=Noise) ... the original composer did it that way so that
+// real time sound effects could mimic the channel limitations of the 2A03 NES".
+//
+// One SONG is therefore FOUR documents in the BRSAR, and opening one of them plays one 2A03 channel. A group
+// open imports every member and CONSOLIDATES them onto new tracks of ONE document, in the composer's own
+// channel order (S1, S2, TR, NO), so the whole song plays back together.
+// ---------------------------------------------------------------------------------------------------------
+
+// The channel parts a group is looked up by, in the order the consolidated document lays its tracks out.
+inline constexpr std::array<std::string_view, 4> kWiiChannelParts = {"S1", "S2", "TR", "NO"};
+
+struct WiiGroupMember {
+  int index = -1;      // the BRSAR sequence index, i.e. what `importBrsarSong` takes
+  std::string name;    // the document's own BRSAR name (`SEQ_STAGESELECT_S1`)
+  std::string part;    // the channel part the name carries ("S1" / "S2" / "TR" / "NO")
+};
+
+// The documents that make up the song `sequenceIndex` belongs to, in channel order. Named refusals: the index
+// is outside the BRSAR, the document's name carries no channel suffix, or it has no sibling (a group needs at
+// least two documents — one document is an ordinary single-document open).
+[[nodiscard]] Result<std::vector<WiiGroupMember>> listBrsarGroup(std::span<const std::uint8_t> brsar,
+                                                                  int sequenceIndex);
+
+// Import every member of `sequenceIndex`'s channel group and merge them into ONE `WiiImportResult`: the hub
+// score carries every member's tracks renumbered onto new ids in channel order, the samples/instruments are
+// the union by id, and the display model, the per-note velocities and the baked bank follow the merged score.
+// A member that refuses to import refuses the group, naming the member.
+[[nodiscard]] Result<WiiImportResult> importBrsarGroup(std::span<const std::uint8_t> brsar, int sequenceIndex);
 
 // The BRSAR's own sequence list, in FILE order. Named refusals for a non-BRSAR/truncated table.
 [[nodiscard]] Result<std::vector<WiiSequenceInfo>> listBrsarSequences(std::span<const std::uint8_t> brsar);
