@@ -93,6 +93,7 @@
 #include "akseq/update/update_feed.h"  // ...and parses it with the shipped parser, so the photo is the real data
 #include "akseq/codec/akao/akao_ff8_import.h"  // the FF8 (VERSION_3_1) input driver
 #include "akseq/codec/akao/akao_ff9_import.h"  // the FF9 (VERSION_3_2) input driver
+#include "akseq/codec/akao/akao_pe_import.h"  // Parasite Eve (VERSION_2) input driver (docs/235)
 #include "akseq/codec/psx/sntp_import.h"       // the TOSE "SNTp" input driver (FF6 PSX, CT PSX)
 #include "akseq/codec/smd/smd_import.h"  // the Xenogears SMD/WDS input driver
 #include "akseq/codec/nds/nds_import.h"  // the Nitro SDAT input driver (2SF / .mini2sf)
@@ -20197,7 +20198,12 @@ void MainWindow::previewPlaySongImpl(int row) {
   // FFX / SQUARE PS2 (docs/122/123): claimed by the container (chain isPsf2), imported through the
   // same decoder the open path runs — a preview that went through the FF7 decode would fail like NDS.
   const bool isFfx = isPsf2Chain;
-  if (isFf8 || isFf9 || isPsxSony || isPsxSntp || isXg || isNds || isFfx) {
+  // PARASITE EVE (AKAO VERSION_2, docs/235): the fourth AKAO generation. The FF7 `decode` below cannot read
+  // it (its track-pointer table is at 0x20 and its control opcodes live behind 0xFC), so a preview through
+  // that decoder reports the generic error for every Parasite Eve row.
+  const bool isPe = !isFf8 && !isFf9 && !isPsxSony && !isPsxSntp && !isXg && !isNds && !isFfx && flat &&
+                    akseq::codec::akao::looksLikePeImage(program.value.image);
+  if (isFf8 || isFf9 || isPsxSony || isPsxSntp || isXg || isNds || isFfx || isPe) {
     akseq::codec::akao::Sequence sequence;
     std::shared_ptr<const akseq::play::AkaoBank> bank;
     QString importFailure;
@@ -20287,6 +20293,21 @@ void MainWindow::previewPlaySongImpl(int row) {
         sequence = std::move(imported.value.sequence);
         bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.value.bank));
       }
+    } else if (isPe) {
+      // PARASITE EVE (AKAO VERSION_2, docs/235): the same importer the open path runs, so the list cannot
+      // disagree with what opening the row plays. The container's `length` tag is the unroll window.
+      akseq::codec::akao::PeImportOptions peOptions;
+      peOptions.maxSeconds = playbackSeconds;
+      auto imported =
+          akseq::codec::akao::importPe(program.value.image, program.value.loadVma, peOptions);
+      if (!imported.ok()) {
+        importFailure = QStringLiteral("Parasite Eve import: %1: %2")
+                            .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                                 QString::fromStdString(imported.error.detail));
+      } else {
+        sequence = std::move(imported.value.sequence);
+        bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.value.bank));
+      }
     } else {
       // THE CONTAINER'S LENGTH TAG IS THE PLAYBACK WINDOW (docs/76 §5), so the FF9 conversion is clamped
       // exactly as `openSong` clamps it: without the tag the converted timeline is the control-flow
@@ -20317,10 +20338,13 @@ void MainWindow::previewPlaySongImpl(int row) {
     akseq::play::PlayerOptions options;
     options.sampleRate = previewSampleRate;
     options.bank = bank;
-    // THE HOST IMAGE, NOT THE FF8/FF9 IMAGE: that is what `openSong` hands the Player once these imports
+    // THE HOST IMAGE, NOT THE FF8/FF9 IMAGE: that is what `openSong` hands the Player once those imports
     // are loaded (the FF7 host in `flattened_`), and the converted stream has no 0xEC drum kits, so this
     // only keeps the preview identical to playing the row. It is empty-safe when no FF7 host is present.
-    options.image = flattened_;
+    // PARASITE EVE IS THE EXCEPTION (docs/235): its import keeps `0xEC` kits, whose records the Player
+    // reads out of the image it is loaded with, so the preview must hand it the song's own image.
+    const std::vector<std::uint8_t>& previewImage = isPe ? program.value.image : flattened_;
+    options.image = previewImage;
     options.playbackSeconds = playbackSeconds;
     options.fadeSeconds = fadeSeconds;
     options.loop = true;
@@ -33469,6 +33493,15 @@ void MainWindow::maybeOfferTargetLibraryMapping(const char* reason, bool legacyI
                                   "is the module's own samples, not a game's)";
       break;
     }
+    if (source == "pe") {
+      // PARASITE EVE HAS NO MAPPING MODAL OF ITS OWN and builds no source-instrument list, so there is
+      // nothing to map onto the target library: the song keeps its own sample bank (docs/235). Offering the
+      // target-library modal here would list no rows and read as a failure.
+      lastMappingModalDecision_ =
+          "skipped: the Parasite Eve import keeps its own sample bank (it builds no source instrument list "
+          "to map from) (PASS)";
+      break;
+    }
     if (legacyImportAlreadyMapped && target == "ff7" &&
         (source == "ff8" || source == "ff9" || source == "ff4" || source == "ff5" || source == "ff6" ||
          source == "ff1" || source == "ff2" || source == "ff3")) {
@@ -35604,6 +35637,13 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   // the chain's version byte and the ffx.psf2lib tag (the registered ffx input driver's own
   // predicate, so openSong's structural chain and the registry always agree on what "ffx" is).
   const bool isFfx = isPsf2Chain;
+  // PARASITE EVE (AKAO VERSION_2, docs/235): the fourth AKAO generation this build reads. Its predicate is
+  // structural (a 0x20-byte sequence header plus a VERSION_2 sample collection) and is asked after the
+  // VERSION_3_x and non-AKAO predicates, which cannot claim it. Without this branch the file falls to the
+  // FF7 `decode` below, whose track-pointer table is at 0x14 and whose opcode table has no 0xFC escape, so
+  // the open reports "no AKAO sequence header found in the image".
+  const bool isPe = !isFf8 && !isFf9 && !isPsxSony && !isPsxSntp && !isXg && !isNds && !isFfx && flat &&
+                    akseq::codec::akao::looksLikePeImage(program.value.image);
   std::string ndsSourceId;
   if (isNds) {
     // The archive's own SYMB names identify the set ("ctds"/"ff3ds"/"ff4ds"); a standard Nitro archive
@@ -35629,6 +35669,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
                                                                             program.value.loadVma)
                                      : isNds ? ndsSourceId
                                      : isPsx ? psxSourceId
+                                     : isPe  ? "pe"
                                              : "ff7";
   const std::string outputTarget = outputTargetForLoadedSong(sourceSystemId);
   const bool dynamicOutputTarget = outputTargetUsesDynamicAllocation(outputTarget);
@@ -36351,6 +36392,40 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         }
       }
     }
+    arrangedOnHostBank_ = false;
+  } else if (isPe) {
+    // ---- PARASITE EVE (AKAO VERSION_2, docs/235) ----------------------------------------------------
+    akseq::codec::akao::PeImportOptions peOptions;
+    // THE CONTAINER'S `length` TAG IS HOW MUCH OF THE SONG TO UNROLL. Every track's body jumps back to
+    // itself, so the importer walks each track in execution order and repeats its body until this window
+    // is covered; without it a looping song would be one pass long and then silent.
+    if (!chain.value.empty()) {
+      if (auto tag = chain.value.front().tags.find("length")) {
+        if (const auto parsed = akseq::psf::parseTagSeconds(*tag)) peOptions.maxSeconds = *parsed;
+      }
+    }
+    auto imported = akseq::codec::akao::importPe(program.value.image, program.value.loadVma, peOptions);
+    if (!imported.ok()) {
+      if (error) {
+        *error = withLibraryNote(QStringLiteral("Parasite Eve import: %1: %2")
+                                     .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                                          QString::fromStdString(imported.error.detail)));
+      }
+      return false;
+    }
+    seq_ = std::move(imported.value.sequence);
+    auto bank = std::make_shared<akseq::play::AkaoBank>(std::move(imported.value.bank));
+    const std::size_t programs = bank->articulationCount();
+    loadedSourceBank_ = bank;
+    importedBank = std::move(bank);
+    importedBankLabel = "Parasite Eve sample bank (" + std::to_string(seq_.tracks.size()) +
+                        " tracks, " + std::to_string(programs) + " programs)";
+    driverId_ = "pe";
+    // THE IMAGE STAYS THE SONG'S OWN, unlike the FF8/FF9 imports. Those bake their drums into the stream,
+    // so they swap in an FF7 host image for the export paths; this import keeps `0xEC` kits, and the Player
+    // reads their records out of the image it is loaded with, so substituting a host here would silence
+    // every drum. `flattened_` is therefore the Parasite Eve image.
+    flattened_ = program.value.image;
     arrangedOnHostBank_ = false;
   } else {
     auto decoded = akseq::codec::akao::decode(program.value.image, program.value.loadVma);
