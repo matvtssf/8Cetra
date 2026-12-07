@@ -183,6 +183,7 @@ class SongPanel : public QWidget {
   // `refresh()` has an unloaded branch that returns early, and the driver is a SESSION fact that exists
   // whether or not a song is open.
   void updateCurrentDriverRow();
+  void openImportNotesDialog();
 
   Theme theme_ = Theme::dark();
   SongFacts facts_;
@@ -216,6 +217,7 @@ class SongPanel : public QWidget {
   // The ROW is kept as well as the label because hiding only the label leaves a row's height behind, which
   // reads as a blank field rather than as "nothing to report".
   QLabel* importNote_ = nullptr;
+  QPushButton* importNoteButton_ = nullptr;
   QWidget* importNoteRow_ = nullptr;
 
   // SPU Sample Memory (ARAM) Card

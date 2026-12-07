@@ -7,19 +7,26 @@
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/loc/loc.h"
 #include "aram_pane.h"
+#include "dialog_chrome.h"
 
+#include <QApplication>
+#include <QClipboard>
 #include <QComboBox>
+#include <QDialog>
 #include <QFont>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSizePolicy>
+#include <QStringList>
 #include <QVBoxLayout>
+#include <QWindow>
 
 // The QFontMetrics / QKeyEvent / QMouseEvent / QScreen / <functional> / <utility> / <vector> includes that
 // used to sit here were for the driver dropdown and its pop-up menu, both of which are gone: the choice is
@@ -86,6 +93,117 @@ const char* classifyImportNote(const QString& full) {
   }
   return "song.importNote.class.generic";
 }
+
+QStringList splitImportNoteLines(const QString& raw) {
+  QStringList lines;
+  for (const QString& line : raw.split(QLatin1Char('\n'))) {
+    const QString trimmed = line.trimmed();
+    if (!trimmed.isEmpty()) lines.push_back(trimmed);
+  }
+  return lines;
+}
+
+class ImportNotesDialog final : public QDialog {
+ public:
+  ImportNotesDialog(const Theme& theme, const QString& summary, const QStringList& notes,
+                    const QString& fullText, QWidget* parent = nullptr)
+      : QDialog(parent) {
+    const QString title = QString::fromStdString(
+        akseq::loc::tr("song.importNote.dialog.title", {{"count", std::to_string(notes.size())}}));
+    setWindowTitle(title);
+    setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
+    setMinimumSize(620, 420);
+    resize(720, 520);
+
+    auto* column = new QVBoxLayout(this);
+    column->setContentsMargins(18, 16, 18, 18);
+    column->setSpacing(12);
+
+    auto* topRow = new QHBoxLayout();
+    topRow->setContentsMargins(0, 0, 0, 0);
+    auto* dialogTitle = new QLabel(title, this);
+    dialogTitle->setObjectName(QStringLiteral("dialogHeaderTitle"));
+    topRow->addWidget(dialogTitle);
+    topRow->addStretch(1);
+    topRow->addWidget(makeModalCloseButton(this));
+    column->addLayout(topRow);
+
+    if (!summary.isEmpty()) {
+      auto* summaryLabel = new QLabel(summary, this);
+      summaryLabel->setObjectName(QStringLiteral("dialogNote"));
+      summaryLabel->setWordWrap(true);
+      summaryLabel->setStyleSheet(QStringLiteral("color: %1;").arg(caution(theme).name()));
+      column->addWidget(summaryLabel);
+    }
+
+    auto* scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto* listHost = new QWidget(scroll);
+    auto* listLayout = new QVBoxLayout(listHost);
+    listLayout->setContentsMargins(0, 0, 4, 0);
+    listLayout->setSpacing(8);
+
+    const QString indexStyle = QStringLiteral("color: %1; font-family: monospace; font-weight: bold;")
+                                   .arg(theme.textDim.name());
+    for (int i = 0; i < notes.size(); ++i) {
+      auto* card = new QFrame(listHost);
+      card->setObjectName(QStringLiteral("dialogCard"));
+      auto* cardLayout = new QHBoxLayout(card);
+      cardLayout->setContentsMargins(12, 8, 12, 8);
+      cardLayout->setSpacing(10);
+
+      auto* indexLabel = new QLabel(QStringLiteral("#%1").arg(i + 1), card);
+      indexLabel->setStyleSheet(indexStyle);
+      indexLabel->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+      cardLayout->addWidget(indexLabel, 0, Qt::AlignTop);
+
+      auto* noteLabel = new QLabel(notes.at(i), card);
+      noteLabel->setWordWrap(true);
+      noteLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+      cardLayout->addWidget(noteLabel, 1);
+
+      listLayout->addWidget(card);
+    }
+    listLayout->addStretch(1);
+    scroll->setWidget(listHost);
+    column->addWidget(scroll, 1);
+
+    auto* footer = new QHBoxLayout();
+    footer->setContentsMargins(0, 0, 0, 0);
+    footer->setSpacing(10);
+    auto* copyButton =
+        new QPushButton(QString::fromStdString(akseq::loc::tr("song.importNote.dialog.copy")), this);
+    copyButton->setCursor(Qt::PointingHandCursor);
+    connect(copyButton, &QPushButton::clicked, this, [fullText]() {
+      if (QClipboard* clipboard = QApplication::clipboard()) {
+        clipboard->setText(fullText);
+      }
+    });
+    footer->addWidget(copyButton);
+    footer->addStretch(1);
+
+    auto* closeButton =
+        new QPushButton(QString::fromStdString(akseq::loc::tr("dialog.close")), this);
+    closeButton->setDefault(true);
+    closeButton->setCursor(Qt::PointingHandCursor);
+    connect(closeButton, &QPushButton::clicked, this, &QDialog::accept);
+    footer->addWidget(closeButton);
+    column->addLayout(footer);
+
+    setStyleSheet(theme.dialogStyleSheet());
+  }
+
+ protected:
+  void mousePressEvent(QMouseEvent* event) override {
+    if (event->button() == Qt::LeftButton && event->position().y() < 36 && windowHandle() != nullptr) {
+      windowHandle()->startSystemMove();
+      event->accept();
+      return;
+    }
+    QDialog::mousePressEvent(event);
+  }
+};
 
 void markLabel(QLabel* label, std::string_view key) {
   label->setProperty("locKey", QString::fromLatin1(key.data(), static_cast<int>(key.size())));
@@ -514,13 +632,25 @@ void SongPanel::build() {
   driverAkaoVer_->setTextInteractionFlags(Qt::TextSelectableByMouse);
   addCardDetailRow(driverBodyLayout, "song.row.driverArch", driverAkaoVer_);
 
-  // ---- THE IMPORT NOTE: WHAT THE SONG DOES NOT CONTAIN --------------------------------------------
-  importNote_ = new QLabel(driverBody);
+  // ---- THE IMPORT NOTE: ONE-LINE CLASSIFICATION + BUTTON OPENING THE FULL NOTES MODAL ----------
+  auto* importNoteContainer = new QWidget(driverBody);
+  auto* importNoteLayout = new QHBoxLayout(importNoteContainer);
+  importNoteLayout->setContentsMargins(0, 0, 0, 0);
+  importNoteLayout->setSpacing(10);
+  importNote_ = new QLabel(importNoteContainer);
   importNote_->setObjectName(QStringLiteral("songMonoValue"));
   importNote_->setWordWrap(true);
   importNote_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  importNoteRow_ = addCardDetailRow(driverBodyLayout, "song.importNote", importNote_);
+  importNoteButton_ = new QPushButton(importNoteContainer);
+  importNoteButton_->setObjectName(QStringLiteral("songImportNotesButton"));
+  importNoteButton_->setCursor(Qt::PointingHandCursor);
+  importNoteButton_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+  connect(importNoteButton_, &QPushButton::clicked, this, &SongPanel::openImportNotesDialog);
+  importNoteLayout->addWidget(importNote_, 1);
+  importNoteLayout->addWidget(importNoteButton_, 0, Qt::AlignTop);
+  importNoteRow_ = addCardDetailRow(driverBodyLayout, "song.importNote", importNoteContainer);
   importNote_->setVisible(false);
+  importNoteButton_->setVisible(false);
   if (importNoteRow_ != nullptr) {
     importNoteRow_->setVisible(false);
   }
@@ -677,11 +807,11 @@ void SongPanel::applyStyle() {
       // Card action buttons. The Change button beside "Current Driver System" shares this rule with the
       // reverb button on purpose: they are the same kind of control (a row action that opens a modal), and
       // a second rule would be a second place for their padding to drift apart.
-      "QPushButton#songReverbButton, QPushButton#songChangeButton { background: %4; color: %6;"
+      "QPushButton#songReverbButton, QPushButton#songChangeButton, QPushButton#songImportNotesButton { background: %4; color: %6;"
       " border: 1px solid %3; border-radius: 4px; padding: 6px 14px; font-size: " AKSEQ_QSS_PX_12 "; font-weight: 600; }"
-      "QPushButton#songReverbButton:hover, QPushButton#songChangeButton:hover { background: %13;"
+      "QPushButton#songReverbButton:hover, QPushButton#songChangeButton:hover, QPushButton#songImportNotesButton:hover { background: %13;"
       " border-color: %5; color: %15; }"
-      "QPushButton#songReverbButton:pressed, QPushButton#songChangeButton:pressed { background: %14; }"
+      "QPushButton#songReverbButton:pressed, QPushButton#songChangeButton:pressed, QPushButton#songImportNotesButton:pressed { background: %14; }"
 
       // General Text
       "QLabel#songDim { color: %8; font-size: " AKSEQ_QSS_PX_11 "; }"
@@ -827,13 +957,21 @@ void SongPanel::refresh() {
     driverArchBadge_->hide();
   }
 
-  // 1b. Import Note (hidden when empty)
+  // 1b. Import Note (hidden when empty; opens modal for full per-note listing instead of tooltip)
   if (importNote_ != nullptr) {
-    const bool hasNote = !facts_.importNote.trimmed().isEmpty();
+    const QStringList notes = splitImportNoteLines(facts_.importNote);
+    const bool hasNote = !notes.isEmpty();
     importNote_->setText(hasNote ? QString::fromStdString(akseq::loc::tr(classifyImportNote(facts_.importNote)))
                                  : QString());
-    importNote_->setToolTip(hasNote ? facts_.importNote : QString());
+    importNote_->setToolTip(QString());
     importNote_->setVisible(hasNote);
+    if (importNoteButton_ != nullptr) {
+      importNoteButton_->setText(hasNote ? QString::fromStdString(akseq::loc::tr(
+                                               "song.importNote.viewButton",
+                                               {{"count", std::to_string(notes.size())}}))
+                                         : QString());
+      importNoteButton_->setVisible(hasNote);
+    }
     if (importNoteRow_ != nullptr) importNoteRow_->setVisible(hasNote);
     importNote_->setStyleSheet(hasNote ? QStringLiteral("color: %1;").arg(caution(theme_).name())
                                        : QString());
@@ -1232,6 +1370,15 @@ void SongPanel::applyEffectNameLabels() {
     reverbButton_->setToolTip(QString::fromStdString(
         akseq::loc::tr("reverb.hint", {{"effect", effectName_.toStdString()}})));
   }
+}
+
+void SongPanel::openImportNotesDialog() {
+  const QStringList notes = splitImportNoteLines(facts_.importNote);
+  if (notes.isEmpty()) return;
+  const QString summary =
+      QString::fromStdString(akseq::loc::tr(classifyImportNote(facts_.importNote)));
+  ImportNotesDialog dialog(theme_, summary, notes, facts_.importNote, this);
+  dialog.exec();
 }
 
 void SongPanel::retranslate() {
