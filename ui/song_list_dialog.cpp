@@ -6,6 +6,7 @@
 
 #include "akseq/chip/spu_reverb.h"
 #include "akseq/codec/akao/akao_ff8_import.h"  // looksLikeFf8Image: the file's own output target
+#include "akseq/codec/akao/akao_pe_import.h"  // Parasite Eve (AKAO VERSION_2), docs/235
 #include "akseq/codec/akao/akao_ff9_import.h"  // looksLikeFf9Image
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/psx/sntp_import.h"      // the TOSE SNTp PSX sets and their game ids
@@ -1317,6 +1318,28 @@ void SongListDialog::parseSelectedFile() {
     suggestOutputDriver(driverId);
     return;
   }
+  // PARASITE EVE (AKAO VERSION_2, docs/235): not VERSION_1_0 either, so the decode below cannot describe
+  // it and this dialog would suggest an FF7 target for a file that cannot decode as FF7.
+  if (akseq::codec::akao::looksLikePeImage(program.value.image)) {
+    // No `pe` row exists in the driver catalogue yet, so the labels are stated here; the AKAO version name
+    // is the catalogue's own.
+    infoRow(Field::Driver).value->setText(QStringLiteral("Parasite Eve"));
+    infoRow(Field::Akao).value->setText(QString::fromStdString(
+        std::string(akseq::config::akaoVersionName(akseq::config::AkaoVersion::V2))));
+    // There is no `pe` output driver, so the session targets the lowest registered target.
+    suggestOutputDriver("ff7");
+    const auto imported = akseq::codec::akao::importPe(program.value.image, program.value.loadVma);
+    if (!imported.ok()) return;
+    infoRow(Field::Tracks).value->setText(QString::number(imported.value.sequence.tracks.size()));
+    double peBpm = 0.0;
+    std::uint16_t pePeriod = 0;
+    if (akseq::edit::findTempo(imported.value.sequence, &pePeriod, &peBpm)) {
+      infoRow(Field::Tempo).value->setText(QString::fromStdString(
+          akseq::loc::tr("transport.bpm", {{"value", QString::number(peBpm, 'f', 2).toStdString()}})));
+    }
+    return;
+  }
+
   // NINTENDO DS NITRO (docs/120, 2026-10-21): the third non-AKAO family and the first that is not a PS-X
   // EXE at all - a 2SF flattens to a DS ARM7 firmware image plus its SDAT archive, and the mini2sf's
   // two-byte overlay names the SDAT record. The FF7 decode below cannot read that image, so the dialog

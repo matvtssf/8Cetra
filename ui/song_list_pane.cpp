@@ -12,6 +12,7 @@
 #include "akseq/loc/loc.h"
 #include "akseq/psf/psf_file.h"
 #include "akseq/codec/nds/nds_import.h"  // looksLikeNdsImage / importNds: the Nintendo DS 2SF family
+#include "akseq/codec/akao/akao_pe_import.h"  // Parasite Eve (AKAO VERSION_2), docs/235
 #include "akseq/codec/ps2/square_ps2_import.h"  // importSquarePs2: the Square PS2 (FFX) PSF2 family
 
 #include "song_list_filter.h"
@@ -1252,6 +1253,27 @@ void SongListPane::parseSelectedFile() {
       infoRow(Field::Akao).value->setText(
           QString::fromStdString(std::string(akseq::config::akaoVersionName(ndsDriver->akaoVersion))));
     }
+    return;
+  }
+
+  // PARASITE EVE (AKAO VERSION_2, docs/235): the FF7 `decode` below cannot read a VERSION_2 image (its
+  // track-pointer table is at 0x20 and its control opcodes live behind 0xFC), so every Parasite Eve row
+  // would show dashes without this branch. The rows are read off the same import the open path runs.
+  if (akseq::codec::akao::looksLikePeImage(program.value.image)) {
+    const auto imported = akseq::codec::akao::importPe(program.value.image, program.value.loadVma);
+    if (!imported.ok()) return;
+    infoRow(Field::Tracks).value->setText(QString::number(imported.value.sequence.tracks.size()));
+    double peBpm = 0.0;
+    std::uint16_t pePeriod = 0;
+    if (akseq::edit::findTempo(imported.value.sequence, &pePeriod, &peBpm)) {
+      infoRow(Field::Tempo).value->setText(QString::fromStdString(
+          akseq::loc::tr("transport.bpm", {{"value", QString::number(peBpm, 'f', 2).toStdString()}})));
+    }
+    // No `pe` row exists in the driver catalogue yet, so the labels are stated here rather than read from
+    // a row that is not there; the AKAO version name is the catalogue's own.
+    infoRow(Field::Driver).value->setText(QStringLiteral("Parasite Eve"));
+    infoRow(Field::Akao).value->setText(QString::fromStdString(
+        std::string(akseq::config::akaoVersionName(akseq::config::AkaoVersion::V2))));
     return;
   }
 
