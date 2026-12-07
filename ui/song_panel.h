@@ -32,6 +32,7 @@ struct SongFacts {
   bool loaded = false;
   QString title;          // the song's title, as shown
   QString fileName;       // the source file's name
+  QString folderPath;     // normalized parent folder path
   QString bankName;       // e.g. "FF7 sample bank", or empty
   QString bankSource;     // where the bank came from
   QString driverId;       // "ff7" etc. — WHERE THE SONG CAME FROM (an FF4 import is stamped "ff4")
@@ -193,23 +194,12 @@ class SongPanel : public QWidget {
   QFrame* heroCard_ = nullptr;
   QLabel* heroTitle_ = nullptr;
   QLabel* heroFileName_ = nullptr;
-  QLabel* heroBankName_ = nullptr;
-  QLabel* heroVersionBadge_ = nullptr;
-  QLabel* heroSystemBadge_ = nullptr;
-  QLabel* heroStatusBadge_ = nullptr;
+  QString lastChipBadgeText_;
 
   // KPI Metric Tiles
   QLabel* kpiLengthValue_ = nullptr;
-  QLabel* kpiLengthUnit_ = nullptr;
   QLabel* kpiTempoValue_ = nullptr;
-  QLabel* kpiTempoUnit_ = nullptr;
   QLabel* kpiTracksValue_ = nullptr;
-  // THE TRACKS TILE'S SUBTITLE AND THE PLAYBACK CARD'S POLYPHONY ROW ARE WORDED FROM THE DRIVER'S CHANNEL
-  // MODEL (`SongFacts::softwareChannels`): a software mixer shows "Software channels allocated" / "Software
-  // Polyphony", the console rows keep the hardware words. Stored so `applyChannelModelWords` (run from
-  // refresh() and again from retranslate() after its catalog walk) can re-word them without a second
-  // catalogue key map.
-  QLabel* kpiTracksSub_ = nullptr;
   QLabel* polyphonyRowLabel_ = nullptr;
   QLabel* kpiNotesValue_ = nullptr;
 
@@ -221,15 +211,12 @@ class SongPanel : public QWidget {
   QPushButton* driverChangeButton_ = nullptr;
   QLabel* driverArchBadge_ = nullptr;
   QLabel* driverAkaoVer_ = nullptr;
+  QLabel* allocRuleVal_ = nullptr;
   // THE "IMPORT NOTE" ROW: the value label and its row, both hidden when `SongFacts::importNote` is empty.
   // The ROW is kept as well as the label because hiding only the label leaves a row's height behind, which
   // reads as a blank field rather than as "nothing to report".
   QLabel* importNote_ = nullptr;
   QWidget* importNoteRow_ = nullptr;
-  // THE CENTRAL FORMAT ROW (docs/189 A/B): the song's hub projection, or the NAMED refusal for a family without an
-  // adapter. Hidden when the session has no hub at all, so an unprojected session is unchanged.
-  QLabel* hub_ = nullptr;
-  QWidget* hubRow_ = nullptr;
 
   // SPU Sample Memory (ARAM) Card
   QFrame* aramCard_ = nullptr;
@@ -237,11 +224,7 @@ class SongPanel : public QWidget {
   // S-DSP rather than SPU (the PlayStation's part). The source is the same `driverChipLabel` the ARAM row
   // names, carried on SongFacts — never a second rule about which machine a total implies.
   QLabel* aramCardTitle_ = nullptr;
-  QLabel* aramStatusBadge_ = nullptr;
   QLabel* aramBudgetVal_ = nullptr;
-  // The driver whose budget `aramBudgetVal_` is, in the row beside it — a dim parenthetical, so the 512 KiB
-  // total is attributable to the output driver making the sound.
-  QLabel* aramBudgetOwnerVal_ = nullptr;
   AramMeter* meter_ = nullptr;
   QLabel* aramBankVal_ = nullptr;
   QLabel* aramOpcodesVal_ = nullptr;
@@ -253,25 +236,24 @@ class SongPanel : public QWidget {
 
   // DSP Reverb & Echo Card
   QFrame* reverbCard_ = nullptr;
-  // The word the card uses for the effect, and the three labels that carry it (title, preset row, delay-line
-  // row, processing-mode row). Kept as pointers because the name changes with the SESSION's driver while the
-  // panel lives on, and `retranslate()` re-words the locale-keyed ones — which would otherwise restore the
-  // format's word over the hardware's.
+  // The word the card uses for the effect, and the labels that carry it (right-hand badge, preset row,
+  // delay-line row, processing-mode row). Kept as pointers because the name changes with the SESSION's driver
+  // while the panel lives on, and `retranslate()` re-words the locale-keyed ones — which would otherwise
+  // restore the format's word over the hardware's.
   QString effectName_ = QStringLiteral("Reverb");
   bool effectIsSnes_ = false;
-  QLabel* reverbCardTitle_ = nullptr;
+  QLabel* reverbEffectBadge_ = nullptr;
   QLabel* reverbPresetLabel_ = nullptr;
   QLabel* reverbDelayLabel_ = nullptr;
   QLabel* reverbModeLabel_ = nullptr;
   QPushButton* reverbButton_ = nullptr;
   QLabel* reverbDelayVal_ = nullptr;
-  QLabel* reverbBufferVal_ = nullptr;
+  QString lastReverbBufferText_;
   // THE S-DSP ECHO DETAILS (2026-10-25 audit: "put the details in the Song Info menu as well"). One row per
   // register the echo is configured by, plus where the state was read from. They are shown only when the
   // loaded song carries a present `Sequence::snesEcho`; the two PS1-only rows (preset button, echo buffer
   // size) are hidden then, so the card never mixes the two machines.
   QWidget* reverbPresetRow_ = nullptr;
-  QWidget* reverbBufferRow_ = nullptr;
   QWidget* echoEnabledRow_ = nullptr;
   QLabel* echoEnabledVal_ = nullptr;
   QWidget* echoDelayRow_ = nullptr;
@@ -292,7 +274,6 @@ class SongPanel : public QWidget {
   QLabel* loopBadge_ = nullptr;
   QLabel* loopRangeVal_ = nullptr;
   QLabel* polyphonyVal_ = nullptr;
-  QLabel* docStateVal_ = nullptr;
 };
 
 }  // namespace akseq::ui

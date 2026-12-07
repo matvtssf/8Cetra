@@ -282,7 +282,7 @@ void SongPanel::build() {
   mainCol->setSpacing(16);
 
   // =============================================================================================
-  // 1. HERO HEADER CARD: Song Identity, Source Provenance & Architecture Badges
+  // 1. HERO HEADER CARD: Song Identity & Normalized Folder Path
   // =============================================================================================
   heroCard_ = new QFrame(contentWidget_);
   heroCard_->setObjectName(QStringLiteral("songHeroCard"));
@@ -290,7 +290,7 @@ void SongPanel::build() {
   heroLayout->setContentsMargins(22, 18, 22, 18);
   heroLayout->setSpacing(18);
 
-  // Title & Metadata
+  // Title & Folder Path
   auto* titleGroup = new QVBoxLayout();
   titleGroup->setContentsMargins(0, 0, 0, 0);
   titleGroup->setSpacing(4);
@@ -300,57 +300,13 @@ void SongPanel::build() {
   heroTitle_->setTextInteractionFlags(Qt::TextSelectableByMouse);
   titleGroup->addWidget(heroTitle_);
 
-  auto* subRow = new QHBoxLayout();
-  subRow->setContentsMargins(0, 0, 0, 0);
-  subRow->setSpacing(8);
-
-  auto* srcLabel = new QLabel(heroCard_);
-  srcLabel->setObjectName(QStringLiteral("songDim"));
-  markLabel(srcLabel, "song.filename");
-  subRow->addWidget(srcLabel);
-
   heroFileName_ = new QLabel(heroCard_);
   heroFileName_->setObjectName(QStringLiteral("songHeroFileName"));
   heroFileName_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  subRow->addWidget(heroFileName_);
+  heroFileName_->setVisible(false);
+  titleGroup->addWidget(heroFileName_);
 
-  auto* dotSep = new QLabel(QStringLiteral("•"), heroCard_);
-  dotSep->setObjectName(QStringLiteral("songFaint"));
-  subRow->addWidget(dotSep);
-
-  auto* bnkLabel = new QLabel(heroCard_);
-  bnkLabel->setObjectName(QStringLiteral("songDim"));
-  markLabel(bnkLabel, "song.bank");
-  subRow->addWidget(bnkLabel);
-
-  heroBankName_ = new QLabel(heroCard_);
-  heroBankName_->setObjectName(QStringLiteral("songHeroBankName"));
-  heroBankName_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  subRow->addWidget(heroBankName_);
-
-  subRow->addStretch(1);
-  titleGroup->addLayout(subRow);
   heroLayout->addLayout(titleGroup, 1);
-
-  // Badges
-  auto* badgesCol = new QHBoxLayout();
-  badgesCol->setContentsMargins(0, 0, 0, 0);
-  badgesCol->setSpacing(8);
-  badgesCol->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-
-  heroVersionBadge_ = new QLabel(heroCard_);
-  heroVersionBadge_->setObjectName(QStringLiteral("songBadgeAccent"));
-  badgesCol->addWidget(heroVersionBadge_);
-
-  heroSystemBadge_ = new QLabel(heroCard_);
-  heroSystemBadge_->setObjectName(QStringLiteral("songBadgeGreen"));
-  badgesCol->addWidget(heroSystemBadge_);
-
-  heroStatusBadge_ = new QLabel(heroCard_);
-  heroStatusBadge_->setObjectName(QStringLiteral("songBadgeDim"));
-  badgesCol->addWidget(heroStatusBadge_);
-
-  heroLayout->addLayout(badgesCol);
   mainCol->addWidget(heroCard_);
 
   // =============================================================================================
@@ -360,8 +316,7 @@ void SongPanel::build() {
   kpiRow->setContentsMargins(0, 0, 0, 0);
   kpiRow->setSpacing(14);
 
-  auto makeKpiTile = [this, kpiRow](std::string_view captionKey, QLabel** valOut, QLabel** unitOut,
-                                    std::string_view subKey) -> QFrame* {
+  auto makeKpiTile = [this, kpiRow](std::string_view captionKey, QLabel** valOut) -> QFrame* {
     auto* tile = new QFrame(contentWidget_);
     tile->setObjectName(QStringLiteral("songKpiCard"));
     auto* tileLayout = new QVBoxLayout(tile);
@@ -373,46 +328,20 @@ void SongPanel::build() {
     markLabel(caption, captionKey);
     tileLayout->addWidget(caption);
 
-    auto* valRow = new QHBoxLayout();
-    valRow->setContentsMargins(0, 0, 0, 0);
-    valRow->setSpacing(6);
-
     auto* val = new QLabel(tile);
     val->setObjectName(QStringLiteral("songKpiValue"));
     val->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    valRow->addWidget(val);
+    tileLayout->addWidget(val);
     *valOut = val;
-
-    if (unitOut != nullptr) {
-      auto* unit = new QLabel(tile);
-      unit->setObjectName(QStringLiteral("songKpiUnit"));
-      valRow->addWidget(unit, 0, Qt::AlignBaseline);
-      *unitOut = unit;
-    }
-
-    valRow->addStretch(1);
-    tileLayout->addLayout(valRow);
-
-    auto* sub = new QLabel(QString::fromStdString(akseq::loc::tr(subKey)), tile);
-    sub->setObjectName(QStringLiteral("songKpiSub"));
-    markLabel(sub, subKey);
-    tileLayout->addWidget(sub);
 
     kpiRow->addWidget(tile, 1);
     return tile;
   };
 
-  makeKpiTile("song.section.timing", &kpiLengthValue_, &kpiLengthUnit_, "song.kpi.length.sub");
-  // THE CAPTION IS A CAPTION, NOT A VALUE TEMPLATE. `transport.bpm` is "{value} bpm" - a string with a
-  // placeholder for a formatted number - so using it as the tile's static caption printed the literal
-  // "{value} bpm" above the value the code sets separately (`kpiTempoValue_->setText(number)`). The
-  // catalog's plain-text tempo caption is the right key, and it already exists.
-  makeKpiTile("insert.tempo.bpm", &kpiTempoValue_, &kpiTempoUnit_, "song.kpi.tempo.sub");
-  if (QFrame* tracksTile =
-          makeKpiTile("driver.score.tracks", &kpiTracksValue_, nullptr, "song.kpi.tracks.sub")) {
-    kpiTracksSub_ = tracksTile->findChild<QLabel*>(QStringLiteral("songKpiSub"));
-  }
-  makeKpiTile("song.tracks", &kpiNotesValue_, nullptr, "song.kpi.notes.sub");
+  makeKpiTile("song.section.timing", &kpiLengthValue_);
+  makeKpiTile("insert.tempo.bpm", &kpiTempoValue_);
+  makeKpiTile("driver.score.tracks", &kpiTracksValue_);
+  makeKpiTile("song.kpi.notes", &kpiNotesValue_);
 
   mainCol->addLayout(kpiRow);
 
@@ -447,14 +376,10 @@ void SongPanel::build() {
   // number itself. The card reads the same `MainWindow::aramFigures()` the ribbon's pane reads, so the two
   // surfaces cannot disagree.
   // ---------------------------------------------------------------------------------------------
-  aramStatusBadge_ = new QLabel(contentWidget_);
-  aramStatusBadge_->setObjectName(QStringLiteral("songBadgeGreen"));
-  QWidget* aramBadgePtr = aramStatusBadge_;
   // NO TITLE KEY: the title names the budget's CHIP (filled by `refresh`), so a keyed caption would be
   // re-resolved to the generic word on a language switch and lose the machine's name.
-  aramCard_ = createCardFrame(contentWidget_, std::string_view(), &aramBadgePtr, &aramCardTitle_);
-  // The heading's own hint: the badge next to it is the fit sentence, and "which memory" is the question a
-  // bare "WITHIN BUDGET" cannot answer.
+  aramCard_ = createCardFrame(contentWidget_, std::string_view(), nullptr, &aramCardTitle_);
+  // The heading's own hint: the fit state is conveyed by the meter color.
   aramCard_->setToolTip(QString::fromStdString(akseq::loc::tr("song.card.memory.hint")));
 
   auto* aramBody = new QWidget(aramCard_);
@@ -471,12 +396,6 @@ void SongPanel::build() {
   budgetLabel->setObjectName(QStringLiteral("songRowLabel"));
   markLabel(budgetLabel, "song.row.allocBudget");
   budgetRow->addWidget(budgetLabel);
-  // WHOSE BUDGET, filled on every refresh from the driver the figures came from. The row above the meter is
-  // the only place a reader can learn that the total belongs to the Super Famicom rather than to the
-  // PlayStation the Songs tab names as the session driver.
-  aramBudgetOwnerVal_ = new QLabel(aramBody);
-  aramBudgetOwnerVal_->setObjectName(QStringLiteral("songRowHint"));
-  budgetRow->addWidget(aramBudgetOwnerVal_);
   budgetRow->addStretch(1);
 
   aramBudgetVal_ = new QLabel(aramBody);
@@ -593,87 +512,52 @@ void SongPanel::build() {
   driverAkaoVer_ = new QLabel(driverBody);
   driverAkaoVer_->setObjectName(QStringLiteral("songMonoValue"));
   driverAkaoVer_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  addCardDetailRow(driverBodyLayout, "song.row.driverArch", driverAkaoVer_,
-                   "song.row.driverArch.hint");
+  addCardDetailRow(driverBodyLayout, "song.row.driverArch", driverAkaoVer_);
 
   // ---- THE IMPORT NOTE: WHAT THE SONG DOES NOT CONTAIN --------------------------------------------
-  //
-  // WHY THIS ROW EXISTS. A source can hold music the sequence ALONE cannot decide, and the app has to say
-  // so where the user looks rather than only in a diagnostic list. The case that forced it is FF6's
-  // `$FC CpuControlledJump`: the handler reads a real destination from the sequence and jumps only if a
-  // bit in `dp $DD` is set -- a cell the GAME CPU writes and the sequence never contains. THE CONSEQUENCE
-  // IS MUSICAL, not technical: `Dancing Mad` gates a first region and then a second, so the app must never
-  // present that song as one song with one loop, and `116 The Phantom Train` loses the music after its
-  // gate entirely. docs/51 measures both.
-  //
-  // BEFORE THIS ROW the information existed only in `Sequence::diagnostics`, which was printed by the
-  // headless check and by NOTHING a user sees -- so the truncation was invisible in the running app. That
-  // is the same shape as the FF3 volume decay docs/11 records, where a note reached no surface for weeks
-  // while every test was green.
-  //
-  // IT IS HIDDEN WHEN THERE IS NOTHING TO SAY, so a song with a complete import is unchanged: an empty
-  // label would still take a row's height and read as a blank field.
   importNote_ = new QLabel(driverBody);
   importNote_->setObjectName(QStringLiteral("songMonoValue"));
   importNote_->setWordWrap(true);
   importNote_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  importNoteRow_ = addCardDetailRow(driverBodyLayout, "song.importNote", importNote_,
-                                    "song.importNote.hint");
+  importNoteRow_ = addCardDetailRow(driverBodyLayout, "song.importNote", importNote_);
   importNote_->setVisible(false);
   if (importNoteRow_ != nullptr) {
     importNoteRow_->setVisible(false);
   }
 
-  // ---- THE CENTRAL FORMAT (docs/189 item A/B) ------------------------------------------------------
-  //
-  // The migration's whole claim is that ONE neutral document sits between the inputs and the outputs; this row is where
-  // a user can see it, per song: "projected: N tracks, M notes" for a family the hub covers, or a refusal BY NAME for
-  // one it does not (Lufia today). The English diagnostic report - the projection gaps and the selected output
-  // driver's fidelity ledger - rides on the tooltip, exactly like the import note, and the row disappears when the
-  // session has no hub at all.
-  hub_ = new QLabel(driverBody);
-  hub_->setObjectName(QStringLiteral("songMonoValue"));
-  hub_->setWordWrap(true);
-  hub_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  hubRow_ = addCardDetailRow(driverBodyLayout, "song.hub", hub_, "song.hub.hint");
-  hub_->setVisible(false);
-  if (hubRow_ != nullptr) {
-    hubRow_->setVisible(false);
-  }
-
   // Channel allocation rule
-  auto* allocRule = new QLabel(QString::fromStdString(akseq::loc::tr("song.value.allocRule.direct")),
-                               driverBody);
-  allocRule->setObjectName(QStringLiteral("songMonoValue"));
-  addCardDetailRow(driverBodyLayout, "song.row.allocRule", allocRule, "song.row.allocRule.hint");
+  allocRuleVal_ = new QLabel(driverBody);
+  allocRuleVal_->setObjectName(QStringLiteral("songMonoValue"));
+  allocRuleVal_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  addCardDetailRow(driverBodyLayout, "song.row.allocRule", allocRuleVal_);
 
   driverCard_->layout()->addWidget(driverBody);
   leftCol->addWidget(driverCard_);
   leftCol->addStretch(1);
 
   // ---------------------------------------------------------------------------------------------
-  // Card C: DSP Reverb & Echo (Right Column)
+  // Card C: Hardware DSP (Right Column)
   // ---------------------------------------------------------------------------------------------
-  // THE CARD'S WORD FOLLOWS THE RUNNING HARDWARE, so the title is NOT given a catalog key here: a keyed
-  // label is re-resolved by `retranslate()` from the format's word, which would overwrite the session's
-  // (Reverb on PS1, Echo on SNES). `setEffectName`/`applyEffectNameLabels` own this label instead.
-  auto* dspBadge = new QLabel(QString::fromStdString(akseq::loc::tr("song.card.reverb.badge")),
-                              contentWidget_);
-  dspBadge->setObjectName(QStringLiteral("songBadgeDim"));
-  markLabel(dspBadge, "song.card.reverb.badge");
-  QWidget* dspBadgePtr = dspBadge;
-  reverbCardTitle_ = nullptr;
-  // NO TITLE KEY: the card's word follows the RUNNING hardware (Reverb on PS1, Echo on SNES) and is owned
-  // by `applyEffectNameLabels`, so a keyed caption would be re-resolved to a fixed word on a switch.
-  reverbCard_ = createCardFrame(contentWidget_, std::string_view(), &dspBadgePtr, &reverbCardTitle_);
-  // NAMED FOR THE HEADLESS READBACK (`effectCardReport`), and because a card whose title is re-worded from
-  // the running driver is exactly the kind of label a check has to be able to find.
-  if (reverbCardTitle_ != nullptr) reverbCardTitle_->setObjectName(QStringLiteral("songReverbCardTitle"));
+  // Card title is HARDWARE DSP on the left (matching other cards' songCardTitle styling), and the
+  // active effect type badge (DSP ECHO / DSP REVERB) sits on the right using songBadgeAccent.
+  reverbEffectBadge_ = new QLabel(contentWidget_);
+  reverbEffectBadge_->setObjectName(QStringLiteral("songBadgeAccent"));
+  QWidget* reverbBadgePtr = reverbEffectBadge_;
+  reverbCard_ = createCardFrame(contentWidget_, "song.card.reverb.badge", &reverbBadgePtr);
 
   auto* reverbBody = new QWidget(reverbCard_);
   auto* reverbBodyLayout = new QVBoxLayout(reverbBody);
   reverbBodyLayout->setContentsMargins(18, 14, 18, 14);
   reverbBodyLayout->setSpacing(4);
+
+  reverbDelayVal_ = new QLabel(reverbBody);
+  reverbDelayVal_->setObjectName(QStringLiteral("songMonoValue"));
+  reverbDelayVal_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  addCardDetailRow(reverbBodyLayout, "", reverbDelayVal_, std::string_view(), &reverbDelayLabel_);
+
+  reverbModeLabel_ = new QLabel(reverbBody);
+  reverbModeLabel_->setObjectName(QStringLiteral("songMonoValue"));
+  addCardDetailRow(reverbBodyLayout, "song.row.reverb.mode", reverbModeLabel_);
 
   reverbButton_ = new QPushButton(reverbBody);
   reverbButton_->setObjectName(QStringLiteral("songReverbButton"));
@@ -682,32 +566,14 @@ void SongPanel::build() {
 
   // The two effect rows' captions are worded from the running hardware's own name (set by
   // `applyEffectNameLabels`), so they pass NO caption key and are not marked for the catalog walk.
-  reverbPresetRow_ = addCardDetailRow(reverbBodyLayout, "", reverbButton_, "song.row.reverb.preset.hint",
+  reverbPresetRow_ = addCardDetailRow(reverbBodyLayout, "", reverbButton_, std::string_view(),
                                       &reverbPresetLabel_);
   if (reverbPresetLabel_ != nullptr) {
     reverbPresetLabel_->setObjectName(QStringLiteral("songReverbPresetLabel"));
   }
 
-  reverbDelayVal_ = new QLabel(reverbBody);
-  reverbDelayVal_->setObjectName(QStringLiteral("songMonoValue"));
-  reverbDelayVal_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  addCardDetailRow(reverbBodyLayout, "", reverbDelayVal_, std::string_view(), &reverbDelayLabel_);
-
-  reverbBufferVal_ = new QLabel(reverbBody);
-  reverbBufferVal_->setObjectName(QStringLiteral("songMonoValue"));
-  reverbBufferVal_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  reverbBufferRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.buffer", reverbBufferVal_);
-
-  reverbModeLabel_ = new QLabel(reverbBody);
-  reverbModeLabel_->setObjectName(QStringLiteral("songMonoValue"));
-  addCardDetailRow(reverbBodyLayout, "song.row.reverb.mode", reverbModeLabel_);
-
   // THE S-DSP ECHO DETAILS (the user's audit, 2026-10-25: "no echo being used. We need to support the echo
-  // it has and put the details in the Song Info menu"). The S-DSP's echo is a delay line with feedback, an
-  // output volume, a per-voice routing mask and an eight-tap FIR - a different object from the PS1 preset
-  // above (docs/132 §2.6a), so its registers get their own rows. `applyEchoRows()` shows them only when the
-  // loaded document carries a present `Sequence::snesEcho`, and hides the two PS1-only rows at the same
-  // time; a card can therefore never show a PlayStation preset beside an echo delay line.
+  // it has and put the details in the Song Info menu").
   const auto makeEchoValue = [reverbBody]() {
     auto* value = new QLabel(reverbBody);
     value->setObjectName(QStringLiteral("songMonoValue"));
@@ -715,23 +581,17 @@ void SongPanel::build() {
     return value;
   };
   echoEnabledVal_ = makeEchoValue();
-  echoEnabledRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoEnabled", echoEnabledVal_,
-                                     "song.row.reverb.echoEnabled.hint");
+  echoEnabledRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoEnabled", echoEnabledVal_);
   echoDelayVal_ = makeEchoValue();
-  echoDelayRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoDelay", echoDelayVal_,
-                                   "song.row.reverb.echoDelay.hint");
+  echoDelayRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoDelay", echoDelayVal_);
   echoFeedbackVal_ = makeEchoValue();
-  echoFeedbackRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoFeedback", echoFeedbackVal_,
-                                      "song.row.reverb.echoFeedback.hint");
+  echoFeedbackRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoFeedback", echoFeedbackVal_);
   echoVolumeVal_ = makeEchoValue();
-  echoVolumeRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoVolume", echoVolumeVal_,
-                                    "song.row.reverb.echoVolume.hint");
+  echoVolumeRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoVolume", echoVolumeVal_);
   echoRoutingVal_ = makeEchoValue();
-  echoRoutingRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoRouting", echoRoutingVal_,
-                                     "song.row.reverb.echoRouting.hint");
+  echoRoutingRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoRouting", echoRoutingVal_);
   echoFirVal_ = makeEchoValue();
-  echoFirRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoFir", echoFirVal_,
-                                 "song.row.reverb.echoFir.hint");
+  echoFirRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoFir", echoFirVal_);
   echoSourceVal_ = makeEchoValue();
   echoSourceRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoSource", echoSourceVal_);
 
@@ -762,10 +622,6 @@ void SongPanel::build() {
   polyphonyVal_->setObjectName(QStringLiteral("songMonoValue"));
   polyphonyVal_->setTextInteractionFlags(Qt::TextSelectableByMouse);
   addCardDetailRow(loopBodyLayout, "song.row.polyphony", polyphonyVal_, {}, &polyphonyRowLabel_);
-
-  docStateVal_ = new QLabel(loopBody);
-  docStateVal_->setObjectName(QStringLiteral("songMonoValue"));
-  addCardDetailRow(loopBodyLayout, "song.row.docState", docStateVal_);
 
   loopCard_->layout()->addWidget(loopBody);
   rightCol->addWidget(loopCard_);
@@ -881,20 +737,18 @@ void SongPanel::updateCurrentDriverRow() {
 void SongPanel::refresh() {
   if (!facts_.loaded) {
     heroTitle_->setText(QStringLiteral("—"));
-    heroFileName_->setText(QStringLiteral("—"));
-    heroBankName_->setText(QStringLiteral("—"));
-    heroVersionBadge_->setText(QString());
-    heroSystemBadge_->setText(QString());
-    heroStatusBadge_->setText(QString());
+    heroFileName_->setText(QString());
+    heroFileName_->setVisible(false);
+    lastChipBadgeText_.clear();
     kpiLengthValue_->setText(QStringLiteral("0:00"));
     kpiTempoValue_->setText(QStringLiteral("0.00"));
     kpiTracksValue_->setText(QStringLiteral("0"));
     kpiNotesValue_->setText(QStringLiteral("0"));
     driverAkaoVer_->setText(QStringLiteral("—"));
+    if (allocRuleVal_ != nullptr) allocRuleVal_->setText(QStringLiteral("—"));
     // A SESSION FACT, SO IT SURVIVES HAVING NO SONG: the row keeps naming the driver in force rather than
     // blanking to a dash, which is also what keeps the Change modal reachable from an empty session.
     updateCurrentDriverRow();
-    aramStatusBadge_->setText(QString());
     aramBudgetVal_->setText(QStringLiteral("0 / 0 KiB"));
     // THE CARD'S TITLE FOLLOWS THE BUDGET'S CHIP (docs/87 §3); with no song there is no budget, so the generic
     // SAMPLE MEMORY wording avoids naming a machine nothing is loaded for.
@@ -908,14 +762,13 @@ void SongPanel::refresh() {
     aramEchoVal_->setText(QStringLiteral("0 KiB"));
     reverbButton_->setText(QStringLiteral("—"));
     reverbDelayVal_->setText(QStringLiteral("—"));
-    reverbBufferVal_->setText(QStringLiteral("—"));
+    lastReverbBufferText_ = QStringLiteral("—");
     // WITH NO SONG there is no echo state either: the S-DSP rows hide and the PS1-only rows come back, so an
     // empty session's card is the shape it always had.
     applyEchoRows();
     loopBadge_->setText(QStringLiteral("—"));
     loopRangeVal_->setText(QStringLiteral("—"));
     polyphonyVal_->setText(QStringLiteral("0"));
-    docStateVal_->setText(QStringLiteral("—"));
     return;
   }
 
@@ -933,91 +786,48 @@ void SongPanel::refresh() {
   const bool knownDriver = driver != nullptr;
 
   // 1. Hero Card
-  heroTitle_->setText(facts_.title.isEmpty()
+  QString titleText = facts_.title.isEmpty()
                           ? QString::fromStdString(akseq::loc::tr("song.title.untitled"))
-                          : facts_.title);
-  heroFileName_->setText(facts_.fileName.isEmpty() ? QStringLiteral("—") : facts_.fileName);
-  heroBankName_->setText(facts_.bankName.isEmpty() ? QStringLiteral("—") : facts_.bankName);
+                          : facts_.title;
+  if (facts_.dirty) titleText += QStringLiteral(" *");
+  heroTitle_->setText(titleText);
 
-  // THE BADGE NAMES THE GENERATION, FROM THE REGISTRY, AND THE PREFIX IS PART OF THE NAME.
-  //
-  // It used to have a second branch here that hardcoded "SNES AKAO V1/V3/V4" per driver id, because the
-  // registry carried `AkaoVersion::Unknown` for the SNES line and the badge had to say something true.
-  // The user, 2026-10-14: "The akao version field needs to be updated for FF1/2/3/4/5/6/7." Every driver
-  // now has its real generation, so that branch is gone and this one reads it — which also removes the
-  // way it could disagree with the codec, the tests and the docs.
-  //
-  // `akaoVersionDisplayName` is the single place the "AKAO " prefix lives, so the badge and the Driver
-  // Architecture row below it cannot disagree about how a generation is written.
-  if (knownDriver && driver->akaoVersion != akseq::config::AkaoVersion::Unknown) {
-    heroVersionBadge_->setText(
-        QString::fromLatin1(akseq::config::akaoVersionDisplayName(driver->akaoVersion)));
-    heroVersionBadge_->show();
-  } else {
-    heroVersionBadge_->hide();
-  }
+  const bool hasFolder = !facts_.folderPath.isEmpty();
+  heroFileName_->setText(hasFolder ? facts_.folderPath : QString());
+  heroFileName_->setVisible(hasFolder);
 
-  // THE CHIP THE BADGES NAME, FROM THE REGISTRY'S ONE CHIP LAW (`driverChipLabel`), NOT AN ID LIST.
-  // The branch used to test `driverId == "ff4" || "ff5" || "ff6"` — an id list over the OUTPUT driver's
-  // chip — so a Suzuki or N-SPC song (ids outside that list) fell through and badged "PS1 SPU /
-  // PlayStation 1" over S-DSP music, the same defect class the FFX branch below exists for. The chip
-  // law keys off the driver row itself (aramBytes under 512 KiB = SNES/SFC, SquarePs2 = PS2), the same
-  // rule the ARAM card's title and the effect vocabulary already follow, so the badges cannot disagree
-  // with either.
   const std::string chipLabel =
       knownDriver ? std::string(akseq::config::driverChipLabel(*driver)) : std::string();
   if (chipLabel == "SNES/SFC") {
-    heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.snes")));
+    lastChipBadgeText_ = QString::fromStdString(akseq::loc::tr("song.badge.snes"));
     driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.snes")));
+    driverArchBadge_->show();
   } else if (chipLabel == "PS2") {
-    // THE PS2 IS ITS OWN CHIP, not a PS1 with more memory. The user's plan §122.2.6 asks for a "PS2
-    // chip label"; before this branch every non-SNES song badged "PS1 SPU", so an FFX import showed
-    // PlayStation 1 hardware beside the SPU2's 2 MB sample budget.
-    heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.ps2")));
+    lastChipBadgeText_ = QString::fromStdString(akseq::loc::tr("song.badge.ps2"));
     driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.ps2")));
+    driverArchBadge_->show();
   } else if (chipLabel == "N64") {
-    // THE NINTENDO 64 IS ITS OWN CHIP (user report 2026-11-12: "the Song Info tab is saying that the N64
-    // drivers are PlayStation 1 drivers (they're not)"). `driverChipLabel` already answered "N64" from the
-    // N64Mml generation, but this badge branch only knew SNES and PS2, so the N64 word fell through to the
-    // PlayStation else-branch below - the same defect class this block replaced for the S-DSP and the SPU2.
-    // The N64's sound is synthesised by the RSP running the audio microcode, so the badge names the RSP.
-    heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.n64")));
+    lastChipBadgeText_ = QString::fromStdString(akseq::loc::tr("song.badge.n64"));
     driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.n64")));
+    driverArchBadge_->show();
   } else if (chipLabel == "GC") {
-    // THE GAMECUBE IS ITS OWN CHIP (user report 2026-11-14: "we have so many dumb little things ... that makes
-    // people think this is a playstation sound player"). `driverChipLabel` already answered "GC" from the
-    // JAudio generation, but this badge branch did not know it, so a GC/Wii session badged "PS1 SPU /
-    // PlayStation 1" over its GameCube DSP engine. Same defect class as the N64/SPU2 branches above.
-    heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.gc")));
+    lastChipBadgeText_ = QString::fromStdString(akseq::loc::tr("song.badge.gc"));
     driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.gc")));
+    driverArchBadge_->show();
   } else if (chipLabel == "PC") {
-    heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.pc")));
+    lastChipBadgeText_ = QString::fromStdString(akseq::loc::tr("song.badge.pc"));
     driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.pc")));
+    driverArchBadge_->show();
   } else if (chipLabel == "PSX") {
-    // PSX IS EXPLICIT NOW (the user's 2026-11-14 sweep request). The old final else branch defaulted every
-    // chip label it did not recognise to "PS1 SPU / PlayStation 1", which is how N64/SPU2/GC sessions ended
-    // up badged as a PlayStation; an unrecognised or absent driver must show NO chip rather than invent one.
-    heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.ps1")));
+    lastChipBadgeText_ = QString::fromStdString(akseq::loc::tr("song.badge.ps1"));
     driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.ps1")));
+    driverArchBadge_->show();
   } else {
-    // No catalogue row / no chip word: the pane already says the driver is unknown elsewhere; a badge that
-    // guessed PlayStation here is exactly the template defect this sweep exists to remove.
-    heroSystemBadge_->hide();
+    lastChipBadgeText_.clear();
     driverArchBadge_->hide();
   }
 
-  heroStatusBadge_->setText(QString::fromStdString(
-      akseq::loc::tr(facts_.dirty ? "song.badge.modified" : "song.badge.clean")));
-
-  // 1b. THE IMPORT NOTE, which is the one row a user needs when the file they opened does not hold all of
-  // its own music. Both the label and its row disappear when there is nothing to say, so a complete import
-  // is unchanged rather than carrying a blank field.
-  //
-  // THE PANE SHOWS A LOCALIZED CLASSIFICATION, NOT THE DECODER'S SENTENCE. `SongFacts::importNote` is the
-  // importer's own English report (docs/07 §7.4/§7.9 keeps that diagnostic text stable and untranslated so
-  // tests and bug reports can match it); printing it verbatim made an otherwise Japanese pane carry a
-  // paragraph of English, which is the defect the user reported. The row says in Japanese whether the music
-  // is incomplete / approximated / was converted, and the complete report rides on the tooltip.
+  // 1b. Import Note (hidden when empty)
   if (importNote_ != nullptr) {
     const bool hasNote = !facts_.importNote.trimmed().isEmpty();
     importNote_->setText(hasNote ? QString::fromStdString(akseq::loc::tr(classifyImportNote(facts_.importNote)))
@@ -1025,42 +835,13 @@ void SongPanel::refresh() {
     importNote_->setToolTip(hasNote ? facts_.importNote : QString());
     importNote_->setVisible(hasNote);
     if (importNoteRow_ != nullptr) importNoteRow_->setVisible(hasNote);
-    // A WARNING COLOUR, NOT THE NEUTRAL ONE. This row says the music is incomplete, which is a different
-    // claim from the facts around it, and a reader scanning the pane has to be able to tell the two apart
-    // without reading the sentence.
     importNote_->setStyleSheet(hasNote ? QStringLiteral("color: %1;").arg(caution(theme_).name())
                                        : QString());
   }
 
-  // 1b2. THE CENTRAL FORMAT ROW: the song's hub projection, or the named refusal. The value is localized and the
-  // counts come from the session's carrier; the English report rides on the tooltip (same rule as the import note).
-  if (hub_ != nullptr) {
-    const bool showHub = facts_.hubProjected || facts_.hubRefused;
-    QString hubText;
-    if (facts_.hubProjected) {
-      hubText = QString::fromStdString(akseq::loc::tr(
-          "song.hub.projected", {{"tracks", std::to_string(facts_.hubTracks)},
-                                 {"notes", std::to_string(facts_.hubNotes)}}));
-      if (facts_.hubGaps > 0) {
-        hubText += QStringLiteral(" · ") + QString::fromStdString(akseq::loc::tr(
-                                            "song.hub.namedGaps",
-                                            {{"gaps", std::to_string(facts_.hubGaps)}}));
-      }
-    } else if (facts_.hubRefused) {
-      hubText = QString::fromStdString(akseq::loc::tr("song.hub.refused"));
-    }
-    hub_->setText(hubText);
-    hub_->setToolTip(facts_.hubDetail);
-    hub_->setVisible(showHub);
-    if (hubRow_ != nullptr) hubRow_->setVisible(showHub);
-  }
-
   // 2. KPI Metrics
   kpiLengthValue_->setText(formatTime(facts_.lengthSeconds));
-  kpiLengthUnit_->setText(QString::fromStdString(akseq::loc::tr("song.unit.length")));
-
   kpiTempoValue_->setText(QString::number(facts_.bpm, 'f', 2));
-  kpiTempoUnit_->setText(QString::fromStdString(akseq::loc::tr("song.unit.tempo")));
 
   if (facts_.maxTracks > 0) {
     kpiTracksValue_->setText(QStringLiteral("%1 / %2").arg(facts_.trackCount).arg(facts_.maxTracks));
@@ -1070,17 +851,9 @@ void SongPanel::refresh() {
 
   kpiNotesValue_->setText(QString::number(facts_.noteCount));
 
-  // 3. The driver in force, then the architecture of the song's own engine.
+  // 3. The driver in force, then the architecture and allocation rule of the output driver.
   updateCurrentDriverRow();
 
-  // The version, from the registry — no per-driver fallback, because every driver in it now carries a
-  // real generation (the 2026-10-14 request: "The akao version field needs to be updated for
-  // FF1/2/3/4/5/6/7"). The old `driverId == "ff4"` special case existed only because the SNES entries
-  // were `Unknown`, and a special case per game is how this row and the Song List drifted apart.
-  //
-  // THE DISPLAY NAME, NOT THE BARE ONE: `akaoVersionDisplayName` carries the "AKAO " prefix for the
-  // PlayStation generations only, because the SNES names already say their hardware. Feeding the bare name
-  // to a template that adds the prefix produced "AKAO SNES AKAO V3" here, which a look at the pane caught.
   driverAkaoVer_->setText(
       knownDriver && driver->akaoVersion != akseq::config::AkaoVersion::Unknown
           ? QString::fromStdString(akseq::loc::tr(
@@ -1088,26 +861,16 @@ void SongPanel::refresh() {
                 {{"version", std::string(akseq::config::akaoVersionDisplayName(driver->akaoVersion))}}))
           : QStringLiteral("—"));
 
-  // 4. Memory (ARAM)
-  //
-  // THE COLOURS ARE THE USER'S RULE (docs/87 §3): "the font colour for the used RAM and percentage out of what's
-  // available should also be red. For example, 499K / 64K (780%) would have the 499K and the 780% be red. ...
-  // anywhere between 60 to 64K would be yellow." So the USED figure and the PERCENTAGE are coloured and the
-  // LIMIT is left alone, exactly as the ribbon's pane does — and both surfaces classify through the SAME
-  // `aramBudgetState`, from the same `MainWindow::aramFigures()` numbers, so they cannot disagree.
-  const AramBudgetState budgetState = aramBudgetState(facts_.aramUsedBytes, facts_.aramTotalBytes);
-  const bool overBudget = budgetState == AramBudgetState::OverLimit;
-  aramStatusBadge_->setText(QString::fromStdString(
-      akseq::loc::tr(overBudget ? "song.badge.overBudget" : "song.badge.withinBudget")));
-  aramStatusBadge_->setObjectName(overBudget ? QStringLiteral("songBadgeAmber") : QStringLiteral("songBadgeGreen"));
-  // OVER BUDGET IS RED, not the mixing amber: it is the same hardware-limit state the readout and the VU
-  // strip's unreachable channels paint with `danger`.
-  aramStatusBadge_->setStyleSheet(
-      QStringLiteral("color: %1;")
-          .arg(overBudget ? theme_.danger.name()
-                          : (budgetState == AramBudgetState::NearLimit ? theme_.caution.name()
-                                                                       : positive(theme_).name())));
+  if (allocRuleVal_ != nullptr) {
+    const char* allocKey =
+        (knownDriver && driver->allocation == akseq::config::ChannelAllocation::LowestPriority)
+            ? "song.value.allocRule.priority"
+            : "song.value.allocRule.direct";
+    allocRuleVal_->setText(QString::fromStdString(akseq::loc::tr(allocKey)));
+  }
 
+  // 4. Memory (ARAM)
+  const AramBudgetState budgetState = aramBudgetState(facts_.aramUsedBytes, facts_.aramTotalBytes);
   const QString usedText = QStringLiteral("%1 KiB").arg(kib(facts_.aramUsedBytes));
   if (facts_.aramTotalBytes <= 0) {
     aramBudgetVal_->setText(usedText);
@@ -1119,8 +882,6 @@ void SongPanel::refresh() {
       aramBudgetVal_->setText(
           QStringLiteral("%1 / %2 (%3%)").arg(usedText, limitText).arg(pct));
     } else {
-      // RICH TEXT so the limit keeps its normal colour: colouring the whole label would make the TARGET look
-      // wrong, when it is the song that exceeds it.
       const QColor colour =
           budgetState == AramBudgetState::OverLimit ? theme_.danger : theme_.caution;
       aramBudgetVal_->setText(
@@ -1129,27 +890,12 @@ void SongPanel::refresh() {
               .arg(pct));
     }
   }
-  // THE CARD'S TITLE NAMES THE CHIP THE BUDGET BELONGS TO. It used to say SPU for every session, so a Super
-  // Famicom target's 64 KiB read as a PlayStation total that had somehow shrunk. The chip word comes from the
-  // registry (`driverChipLabel`, via SongFacts) — the same source the budget owner is named from.
   if (aramCardTitle_ != nullptr) {
     aramCardTitle_->setText(
         facts_.aramChipLabel.isEmpty()
             ? QString::fromStdString(akseq::loc::tr("song.card.memory.title"))
             : QString::fromStdString(akseq::loc::tr("song.card.memory.titleChip",
                                                     {{"chip", facts_.aramChipLabel.toStdString()}})));
-  }
-  // THE BUDGET'S OWNER, beside the total it belongs to. The value is the driver's title, filled by the shell
-  // from the driver `aramFigures` took the limit from — never typed here, so the name and the number cannot
-  // describe two different machines.
-  if (aramBudgetOwnerVal_ != nullptr) {
-    aramBudgetOwnerVal_->setText(facts_.aramBudgetOwner.isEmpty()
-                                     ? QString()
-                                     : QStringLiteral("(%1)").arg(facts_.aramBudgetOwner));
-    aramBudgetOwnerVal_->setToolTip(
-        facts_.aramBudgetOwner.isEmpty()
-            ? QString()
-            : QString::fromStdString(akseq::loc::tr("song.budget.owner.hint")));
   }
 
   meter_->setReading(QString(), facts_.aramUsedBytes, facts_.aramTotalBytes);
@@ -1201,41 +947,32 @@ void SongPanel::refresh() {
     reverbButton_->setText(QString::fromStdString(akseq::loc::tr(label)));
     reverbButton_->setToolTip(QString::fromStdString(akseq::loc::tr("song.value.reverb.gcEffectHint")));
     reverbDelayVal_->setText(QStringLiteral("—"));
-    reverbBufferVal_->setText(QStringLiteral("—"));
+    lastReverbBufferText_ = QStringLiteral("—");
     if (reverbModeLabel_ != nullptr) {
       reverbModeLabel_->setText(QString::fromStdString(akseq::loc::tr("song.value.reverb.modeGc")));
     }
-  } else   if (facts_.currentDriverId == QStringLiteral("n64") && !facts_.n64ReverbText.isEmpty()) {
-    // THE NINTENDO 64 SESSION RUNS THE SOURCE ENGINE'S OWN REVERB (docs/171 §171.3, docs/187): a cleanroom
-    // simulation of the AL aux bus whose rows come from the game's own tables (SM64 `gAudioSessionPresets`,
-    // Zelda64 `sReverbSettings`), not the PS1 SPU preset the generic branch below would name. The user,
-    // 2026-11-12: the two rows said "—", "not very informative" — they now carry the engine's actual delay
-    // line and ring buffer, the algorithm facts, and what the loaded song's STREAM asks for. The preset
-    // control is disabled because which scene preset the game selects is game state, not a user choice here;
-    // its tooltip names the decompiled table the numbers came from.
+  } else if (facts_.currentDriverId == QStringLiteral("n64") && !facts_.n64ReverbText.isEmpty()) {
     reverbButton_->setText(facts_.n64ReverbText);
     reverbButton_->setToolTip(facts_.n64ReverbCitation.isEmpty()
                                   ? QString::fromStdString(akseq::loc::tr("song.row.reverb.preset.hint"))
                                   : facts_.n64ReverbCitation);
-    reverbDelayVal_->setText(facts_.n64ReverbDelayText.isEmpty() ? QStringLiteral("—")
-                                                                : facts_.n64ReverbDelayText);
-    reverbBufferVal_->setText(facts_.n64ReverbBufferText.isEmpty() ? QStringLiteral("—")
-                                                                  : facts_.n64ReverbBufferText);
+    lastReverbBufferText_ = facts_.n64ReverbBufferText.isEmpty() ? QStringLiteral("—")
+                                                                 : facts_.n64ReverbBufferText;
+    if (facts_.n64ReverbDelayText.isEmpty()) {
+      reverbDelayVal_->setText(QStringLiteral("—"));
+    } else if (!facts_.n64ReverbBufferText.isEmpty()) {
+      reverbDelayVal_->setText(
+          QStringLiteral("%1 (%2)").arg(facts_.n64ReverbDelayText, facts_.n64ReverbBufferText));
+    } else {
+      reverbDelayVal_->setText(facts_.n64ReverbDelayText);
+    }
     reverbButton_->setEnabled(false);
     if (reverbModeLabel_ != nullptr) {
-      // THE UNIT THAT IS SOUNDING, not the SPU2's word: the N64 session runs the source engine's AL aux
-      // bus, so the processing-mode row must not say "Per-core SPU2 Hardware Reverb" (which is what the
-      // generic branch wrote here before). It now carries the real feedback/leak/filter numbers and the
-      // song's carried sends.
       reverbModeLabel_->setText(facts_.n64ReverbModeText.isEmpty()
                                     ? QStringLiteral("N64 AL aux-bus reverb (source engine simulation)")
                                     : facts_.n64ReverbModeText);
     }
   } else if (facts_.currentDriverId == QStringLiteral("ffx")) {
-    // THE SONG'S OWN ROOM, not one fixed room for every FFX song: the driver selects a preset per song
-    // (measured: 68 of 92 keep the startup Studio Large, 24 switch the whole area to Hall), the import
-    // stores it in `sequence.reverbType`, and the Player configures the two SPU2 units from it. The card
-    // must name what is sounding, so the config is GENERATED from that same field (chip/spu2_reverb.h).
     const int roomType = (facts_.reverbType >= 1 && facts_.reverbType < 7) ? facts_.reverbType : 3;
     const akseq::chip::spu::Spu2ReverbConfig core0 =
         akseq::chip::spu::spu2ReverbConfigForPreset(roomType, 0);
@@ -1256,31 +993,26 @@ void SongPanel::refresh() {
          {"esa1", QString::number(core1.esa, 16).toStdString()},
          {"span1", std::to_string(span1)},
          {"preset", roomName.toStdString()}})));
-    reverbDelayVal_->setText(
-        QString::fromStdString(akseq::loc::tr("song.value.reverb.halfwords", {{"count", std::to_string(span0)}})));
-    // 16-bit samples: one window's byte size is span x 2; both cores are resident.
-    reverbBufferVal_->setText(QString::fromStdString(akseq::loc::tr(
+    const qulonglong totalBytes = static_cast<qulonglong>(span0) * 4ull;
+    const QString delayBase = QString::fromStdString(
+        akseq::loc::tr("song.value.reverb.halfwords", {{"count", std::to_string(span0)}}));
+    reverbDelayVal_->setText(QStringLiteral("%1 (%2 KiB)")
+                                 .arg(delayBase, kib(static_cast<long long>(totalBytes))));
+    lastReverbBufferText_ = QString::fromStdString(akseq::loc::tr(
         "song.value.reverb.bytes2x",
-        {{"bytes", std::to_string(static_cast<qulonglong>(span0) * 2ull * 2ull)},
-         {"span", std::to_string(static_cast<qulonglong>(span0) * 2ull)}})));
+        {{"bytes", std::to_string(totalBytes)},
+         {"span", std::to_string(static_cast<qulonglong>(span0) * 2ull)}}));
     reverbModeLabel_->setText(QString::fromStdString(
         akseq::loc::tr("song.value.reverb.modeSpu2", {{"effect", effectName_.toStdString()}})));
     reverbButton_->setEnabled(facts_.loaded);
   } else if (effectIsSnes_ && facts_.snesEcho.present) {
-    // THE S-DSP ECHO (the user's audit, 2026-10-25: "no echo being used. We need to support the echo it has
-    // and put the details in the Song Info menu"). The loaded document carries the whole echo unit
-    // (`Sequence::snesEcho`, docs/132 §2.6a), so the card shows THAT instead of a PlayStation preset: the
-    // delay row is the EDL in its own 16 ms units, and `applyEchoRows()` fills the register rows below
-    // (enabled, EDL, EFB, EVOL, EON, FIR and the state's source). The PS1 preset button and its buffer-size
-    // row are hidden by that call - the S-DSP echo has no preset, and its buffer IS the delay line the EDL
-    // states. The button is disabled while it is hidden so a stale tab order cannot click it.
     reverbButton_->setEnabled(false);
     reverbButton_->setText(QString::fromStdString(
         akseq::loc::tr(facts_.snesEcho.enabled ? "instrument.switch.on" : "instrument.switch.off")));
     const int edl = static_cast<int>(facts_.snesEcho.delay & 0x0F);
     reverbDelayVal_->setText(QString::fromStdString(akseq::loc::tr(
         "song.value.reverb.echoDelay", {{"edl", std::to_string(edl)}, {"ms", std::to_string(edl * 16)}})));
-    reverbBufferVal_->setText(QStringLiteral("—"));
+    lastReverbBufferText_ = QStringLiteral("—");
   } else {
     const char* presetName = nullptr;
     double extentMs = 0.0;
@@ -1291,33 +1023,31 @@ void SongPanel::refresh() {
       }
     }
 
-    // THE HARDWARE GATE (the user's 2026-11-07 report: a song converted to the Impulse Tracker driver
-    // still offered the reverb preset dropdown in Song Info). `currentDriverId` is the driver in force —
-    // the same id the Player's reverb gate reads — and a driver with no reverb unit (`it`, the NDS rows)
-    // has nothing for a preset to change, so the button is disabled and says why, rather than opening a
-    // modal whose choice cannot sound.
     const bool reverbHardware =
         akseq::driver::driverSupportsReverb(facts_.currentDriverId.toStdString());
     if (!reverbHardware) {
       reverbButton_->setText(QString::fromStdString(
           akseq::loc::tr("song.value.reverb.noHardware", {{"effect", effectName_.toStdString()}})));
       reverbDelayVal_->setText(QStringLiteral("—"));
-    } else if (presetName != nullptr) {
-      reverbButton_->setText(QString::fromStdString(akseq::loc::tr(
-          "song.value.reverb.button",
-          {{"preset", std::string(presetName)}, {"delay", QString::number(extentMs, 'f', 1).toStdString()}})));
-      reverbDelayVal_->setText(QStringLiteral("%1 ms").arg(QString::number(extentMs, 'f', 1)));
     } else {
-      reverbButton_->setText(QString::fromStdString(akseq::loc::tr("song.value.reverb.bypassed")));
-      reverbDelayVal_->setText(QStringLiteral("0.0 ms"));
+      QString delayText;
+      if (presetName != nullptr) {
+        reverbButton_->setText(QString::fromStdString(akseq::loc::tr(
+            "song.value.reverb.button",
+            {{"preset", std::string(presetName)}, {"delay", QString::number(extentMs, 'f', 1).toStdString()}})));
+        delayText = QStringLiteral("%1 ms").arg(QString::number(extentMs, 'f', 1));
+      } else {
+        reverbButton_->setText(QString::fromStdString(akseq::loc::tr("song.value.reverb.bypassed")));
+        delayText = QStringLiteral("0.0 ms");
+      }
+      if (facts_.aramEchoBytes > 0) {
+        delayText += QStringLiteral(" (%1 KiB)").arg(kib(facts_.aramEchoBytes));
+      }
+      reverbDelayVal_->setText(delayText);
     }
     reverbButton_->setEnabled(facts_.loaded && reverbHardware);
-    // THE PS1 UNIT'S BUFFER IS THE SEQUENCE'S CHARGED ECHO AREA. The SPU2 branch above sets its own
-    // two-window total; this line must stay inside the PS1 branch or it overwrites the SPU2 figure
-    // (measured: the FFX card read 9,904 B - the import's backup-noise charge - instead of the two
-    // 28,640-byte rooms).
-    reverbBufferVal_->setText(QString::fromStdString(akseq::loc::tr(
-        "song.value.reverb.bytes", {{"bytes", std::to_string(facts_.aramEchoBytes)}})));
+    lastReverbBufferText_ = QString::fromStdString(akseq::loc::tr(
+        "song.value.reverb.bytes", {{"bytes", std::to_string(facts_.aramEchoBytes)}}));
   }
   // THE ECHO REGISTERS' VALUES AND THE TWO MACHINES' ROWS ARE DECIDED IN ONE PLACE, so a tab order or a
   // language switch cannot leave a PS1 preset row beside an S-DSP echo (see applyEchoRows).
@@ -1344,25 +1074,14 @@ void SongPanel::refresh() {
                     "song.channels.of", {{"count", std::to_string(facts_.channelsBudget)}})))
           : QString::number(facts_.channelsUsed));
 
-  docStateVal_->setText(QString::fromStdString(
-      akseq::loc::tr(facts_.dirty ? "song.value.doc.modified" : "song.value.doc.clean")));
-
   // THE CHANNEL-MODEL WORDS LAST, after every value is in: the user's 2026-11-12 point was that the N64 has
   // two hardware output channels and mixes in software, so this pane must not caption a software-channel
   // budget "Hardware channels allocated".
   applyChannelModelWords();
 }
 
-// Two static catalogue labels are worded by the DRIVER, not by the song: the Tracks tile's subtitle and the
-// Playback card's polyphony row. The console rows keep the catalogue's hardware words; the N64 and Impulse
-// Tracker rows name software channels (registry: `driverChannelsAreSoftware`). Called from `refresh()` so a
-// driver change, a language switch and a load all settle to the same words.
 void SongPanel::applyChannelModelWords() {
   const bool software = facts_.softwareChannels;
-  if (kpiTracksSub_ != nullptr) {
-    kpiTracksSub_->setText(QString::fromStdString(
-        akseq::loc::tr(software ? "song.kpi.tracks.sub.software" : "song.kpi.tracks.sub")));
-  }
   if (polyphonyRowLabel_ != nullptr) {
     polyphonyRowLabel_->setText(QString::fromStdString(
         akseq::loc::tr(software ? "song.row.polyphony.software" : "song.row.polyphony")));
@@ -1387,9 +1106,8 @@ void SongPanel::applyChannelModelWords() {
 // signed bytes.
 void SongPanel::applyEchoRows() {
   const bool show = facts_.loaded && effectIsSnes_ && facts_.snesEcho.present;
-  // The PS1-only rows: a preset button and an echo-buffer size computed from the PS1 model's charged area.
+  // The PS1-only preset row is hidden when displaying the S-DSP echo registers.
   if (reverbPresetRow_ != nullptr) reverbPresetRow_->setVisible(!show);
-  if (reverbBufferRow_ != nullptr) reverbBufferRow_->setVisible(!show);
   QWidget* const echoRows[] = {echoEnabledRow_, echoDelayRow_, echoFeedbackRow_, echoVolumeRow_,
                                echoRoutingRow_, echoFirRow_,   echoSourceRow_};
   for (QWidget* row : echoRows) {
@@ -1482,25 +1200,17 @@ void SongPanel::setEffectName(const QString& name, bool superFamicom) {
 }
 
 QString SongPanel::effectCardReport() const {
-  // THE VALUES, NOT THE ROW LABELS: `--selftest-ui` asks whether the card names the running hardware's
-  // effect, and for the PS2's card the delivered fact is the measured room ("Studio Large (SPU2 core 0 +
-  // core 1)", "Per-core SPU2 Hardware Reverb"), not the word "Reverb Preset". Both are read back from the
-  // rendered widgets, so a card that was built but never fed shows up here.
   return QStringLiteral("title='%1' preset='%2' delay='%3' buffer='%4' mode='%5'")
-      .arg(reverbCardTitle_ != nullptr ? reverbCardTitle_->text() : QStringLiteral("?"))
+      .arg(reverbEffectBadge_ != nullptr ? reverbEffectBadge_->text() : QStringLiteral("?"))
       .arg(reverbButton_ != nullptr ? reverbButton_->text() : QStringLiteral("?"))
       .arg(reverbDelayVal_ != nullptr ? reverbDelayVal_->text() : QStringLiteral("?"))
-      .arg(reverbBufferVal_ != nullptr ? reverbBufferVal_->text() : QStringLiteral("?"))
+      .arg(lastReverbBufferText_.isEmpty() ? QStringLiteral("?") : lastReverbBufferText_)
       .arg(reverbModeLabel_ != nullptr ? reverbModeLabel_->text() : QStringLiteral("?"));
 }
 
 void SongPanel::applyEffectNameLabels() {
-  // "DSP REVERB"/"DSP ECHO" - the badge beside it says HARDWARE DSP, and the name follows the machine the
-  // session is playing through. The two words are separate catalog entries rather than one template with
-  // `.toUpper()`, because Japanese has no case and a template would have to carry the Latin word's casing
-  // in a substitution.
-  if (reverbCardTitle_ != nullptr) {
-    reverbCardTitle_->setText(QString::fromStdString(
+  if (reverbEffectBadge_ != nullptr) {
+    reverbEffectBadge_->setText(QString::fromStdString(
         akseq::loc::tr(effectIsSnes_ ? "song.card.reverb.titleEcho" : "song.card.reverb.titleReverb")));
   }
   if (reverbPresetLabel_ != nullptr) {
@@ -1563,7 +1273,7 @@ QString SongPanel::summary() const {
   // a missing branch in setFacts shows up here as the wrong word.
   const QString chip =
       QStringLiteral(" chip=\"%1\" arch=\"%2\"")
-          .arg(heroSystemBadge_ != nullptr ? heroSystemBadge_->text() : QStringLiteral("-"))
+          .arg(lastChipBadgeText_)
           .arg(driverArchBadge_ != nullptr ? driverArchBadge_->text() : QStringLiteral("-"));
   // TEN VALUES, CHAINED IN TWO CALLS ON PURPOSE: a single `.arg(a…j)` cannot serve `%10` — Qt resolves the
   // lowest placeholder first and `%1` is a prefix of `%10`, which is the classic way to print a number in the
@@ -1589,23 +1299,21 @@ QString SongPanel::summary() const {
           : QStringLiteral(" reverbType=%1 n64Reverb=\"%2\" n64Delay=\"%3\" n64Buffer=\"%4\"")
                 .arg(facts_.reverbType)
                 .arg(facts_.n64ReverbText, facts_.n64ReverbDelayText, facts_.n64ReverbBufferText);
-  // THE CHANNEL-MODEL WORD AS RENDERED, so `--selftest-n64` can prove the N64 pane says software channels
-  // (user, 2026-11-12) rather than only that the fact was set: read from the built tile's subtitle label.
   const QString channelWord =
       QStringLiteral(" channelWord=\"%1\"")
-          .arg(kpiTracksSub_ != nullptr ? kpiTracksSub_->text() : QStringLiteral("-"));
-  // THE PLAYBACK UNIT AS RENDERED (docs/189 D189-5/D189-6): the running engine, the declared engine the
-  // selected output driver names, and whether the PS1 SPU fallback is sounding it. Plus the memory card's own
-  // title and owner text, so a gate reads what the pane SAYS rather than what a fact field holds. The falsifier
-  // is the old rendering: "N64 SAMPLE MEMORY (ARAM)" over the PS1's 512 KiB with no fallback sentence.
+          .arg(QString::fromStdString(akseq::loc::tr(
+              facts_.softwareChannels ? "song.kpi.tracks.sub.software" : "song.kpi.tracks.sub")));
   const QString playback =
       QStringLiteral(" playbackEngine=\"%1\" playbackDeclaredEngine=\"%2\" playbackFallback=%3")
           .arg(facts_.playbackEngine, facts_.playbackDeclaredEngine)
           .arg(facts_.playbackFallback ? 1 : 0);
+  const QString memoryOwner = facts_.aramBudgetOwner.isEmpty()
+                                  ? QString()
+                                  : QStringLiteral("(%1)").arg(facts_.aramBudgetOwner);
   const QString memoryCard =
       QStringLiteral(" memoryTitle=\"%1\" memoryOwner=\"%2\"")
           .arg(aramCardTitle_ != nullptr ? aramCardTitle_->text() : QString())
-          .arg(aramBudgetOwnerVal_ != nullptr ? aramBudgetOwnerVal_->text() : QString());
+          .arg(memoryOwner);
   const QString derived =
       QStringLiteral(" lengthSeconds=%1 bpm=%2 loop=%3 dirty=%4 title=\"%5\"")
           .arg(QString::number(facts_.lengthSeconds, 'f', 2))

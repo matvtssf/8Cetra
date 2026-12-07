@@ -6278,9 +6278,15 @@ void MainWindow::refreshSongPanel() {
   // cannot disagree with each other.
   facts.title = QString::fromStdString(currentSongLabel());
   if (facts.title.isEmpty()) facts.title = QFileInfo(songPath_).completeBaseName();
-  // The per-song GC AUX effect is keyed by the title the Song Info row shows; playback reads the same key.
+  // The per-song GC AUX effect is keyed by the full label before stripping any path prefix.
   playback_.setGcDocumentKey(facts.title.toStdString());
+  if (facts.title.contains(QLatin1Char('/')) || facts.title.contains(QLatin1Char('\\'))) {
+    facts.title = QFileInfo(facts.title).fileName();
+  }
   facts.fileName = songPath_.isEmpty() ? QString() : QFileInfo(songPath_).fileName();
+  facts.folderPath = songPath_.isEmpty()
+                         ? QString()
+                         : QDir::fromNativeSeparators(QFileInfo(songPath_).absolutePath());
   facts.driverId = QString::fromStdString(driverId_);
 
   // ---- MUSIC THIS FILE DOES NOT CONTAIN, INTO THE PANE THE USER READS -------------------------------
