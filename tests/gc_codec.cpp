@@ -1929,6 +1929,20 @@ void checkEarlyJaiCdfAndControls() {
   std::memcpy(bank.data() + instAt, "INST", 4);
   writeFloat(bank, instAt + 8, 1.0F);
   writeFloat(bank, instAt + 12, 1.0F);
+  patch32(bank, instAt + 16, 0x460);  // volume oscillator offset relative to IBNK base
+  // Osci (v1 layout, 28 bytes @ 0x460): target=0 (Volume), rate=1.0, asOff=0x480, rdOff=0x490, width=1.0, vertex=0.0
+  bank[0x460] = 0;
+  writeFloat(bank, 0x464, 1.0F);
+  patch32(bank, 0x468, 0x480);
+  patch32(bank, 0x46C, 0x490);
+  writeFloat(bank, 0x470, 1.0F);
+  writeFloat(bank, 0x474, 0.0F);
+  // Attack/sustain table @ 0x480: one vector [mode=0, timeMs=0, value=32767], terminator 0x000B
+  bank[0x484] = 0x7F; bank[0x485] = 0xFF;
+  bank[0x486] = 0x00; bank[0x487] = 0x0B;
+  // Release/decay table @ 0x490: one vector [mode=0, timeMs=200, value=0], terminator 0x000B
+  bank[0x492] = 0x00; bank[0x493] = 0xC8;
+  bank[0x496] = 0x00; bank[0x497] = 0x0B;
   patch32(bank, instAt + 0x28, 1);
   patch32(bank, instAt + 0x2C, 0x430);
   bank[0x430] = 127;
@@ -2005,6 +2019,9 @@ void checkEarlyJaiCdfAndControls() {
   check(!song.value.score.tracks.empty() && !song.value.score.tracks[0].controls.empty() &&
             std::abs(song.value.score.tracks[0].controls[0].value) < 0.05,
         "early-dialect 0x9A s16-from-8 pan 0x40 scales to center (~0.0), not hard left");
+  check(!song.value.score.tracks.empty() && !song.value.score.tracks[0].envelopes.empty() &&
+            std::abs(song.value.score.tracks[0].envelopes[0].releaseSeconds - 0.2) < 1e-6,
+        "JAI v1 oscillator releaseSeconds stays unscaled (0.200 s, not 0.400 s)");
 }
 
 int main() {

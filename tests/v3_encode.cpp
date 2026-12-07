@@ -869,15 +869,15 @@ void testLongSpansAndAbsoluteKeys() {
     // The whole track stream, byte for byte. Each note is preceded by the `A5` octave the absolute key
     // needs; the 1000-tick note is an explicit-length NOT plus three 0xFC ties, the 300-tick note uses
     // the compact delta-table first chunk (opcode 0x00 = 192 ticks) plus a 108-tick tie, the rest is a
-    // 0xFD chain and the 700-tick tie is a 0xFC chain. Every explicit byte is 1..256 ticks (0 = 256),
-    // so the stream clock is exactly the model's 3300 ticks and the writer inserts no gap rests.
+    // 0xFD chain and the 700-tick tie is a 0xFC chain. Every explicit byte is 1..255 ticks (never 0x00,
+    // because real FF9 MIPS treats 0x00 as unset = 192 ticks), so the stream clock is exact.
     const std::vector<std::uint8_t> expected{
         0xA1, 0x00,                                      // program change
-        0xA5, 0x04, 0xF5, 0x00,                          // octave 4 + explicit note (class 5, 256)
-        0xFC, 0x00, 0xFC, 0x00, 0xFC, 0xE8,              // ties 256+256+232 -> 1000 total
-        0xFD, 0x00, 0xFD, 0x00, 0xFD, 0x00, 0xFD, 0xE8,  // rest 256+256+256+232 = 1000
+        0xA5, 0x04, 0xF5, 0xFF,                          // octave 4 + explicit note (class 5, 255)
+        0xFC, 0xFF, 0xFC, 0xFF, 0xFC, 0xEB,              // ties 255+255+235 -> 1000 total
+        0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xEB,  // rest 255+255+255+235 = 1000
         0xA5, 0x05, 0x00, 0xFC, 0x6C,                    // octave 5 + 192-tick note + 108-tick tie
-        0xFC, 0x00, 0xFC, 0x00, 0xFC, 0xBC,              // the 700-tick tie: 256+256+188
+        0xFC, 0xFF, 0xFC, 0xFF, 0xFC, 0xBE,              // the 700-tick tie: 255+255+190
         0xA5, 0x06, 0x16, 0xFC, 0x6C,                    // octave 6 + 192-tick note + 108-tick tie
         0xA0};
     check(streamAt + expected.size() <= block.bytes.size(), "the track stream is inside the block");

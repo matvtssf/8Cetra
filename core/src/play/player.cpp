@@ -263,6 +263,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   altVoiceBaseLeft_.assign(trackCount, 0);
   altVoiceBaseRight_.assign(trackCount, 0);
   programOfTrack_.assign(trackCount, 0);
+  rawProgramOfTrack_.assign(trackCount, 0);
   noAttackOfTrack_.assign(trackCount, false);
   adsrOfTrack_.assign(trackCount, std::array<std::uint8_t, 8>{});
   // WHETHER A SEQUENCE ADSR EVENT HAS OVERRIDDEN THIS TRACK'S ENVELOPE SINCE THE LAST PROGRAM CHANGE.
@@ -1882,6 +1883,7 @@ void Player::applyRewind() noexcept {
   // whatever program, volume, pan and envelope the END of the song had left behind, and the music
   // would start on the wrong instrument unless an event happened to reset it at tick 0.
   std::fill(programOfTrack_.begin(), programOfTrack_.end(), static_cast<std::uint8_t>(0));
+  std::fill(rawProgramOfTrack_.begin(), rawProgramOfTrack_.end(), 0);
   std::fill(noAttackOfTrack_.begin(), noAttackOfTrack_.end(), false);
   std::fill(gainOfTrack_.begin(), gainOfTrack_.end(), kVolumeUnity);
   std::fill(panOfTrack_.begin(), panOfTrack_.end(), 64);
@@ -3224,6 +3226,7 @@ void Player::apply(const Cue& cue) noexcept {
   switch (cue.kind) {
     case CueKind::Program: {
       const std::int32_t program = cue.a < 0 ? 0 : cue.a;
+      if (cue.track < rawProgramOfTrack_.size()) rawProgramOfTrack_[cue.track] = program;
       noAttackOfTrack_[cue.track] = (cue.b != 0);
       if (bank_ && !bank_->empty()) {
         programOfTrack_[cue.track] = static_cast<std::uint8_t>(resolveProgram(program));
@@ -3402,8 +3405,22 @@ void Player::apply(const Cue& cue) noexcept {
         // ratio of 1.01 where an octave is 2.00. THE SLUR HAD NEVER WORKED. Three earlier checks and an
         // A/B on a real song all passed, because none of them looked at pitch - and a note that does not
         // retrigger is not a slur, it is a tied note.
-        const std::size_t artIndex = programOfTrack_[cue.track];
+        std::size_t artIndex = programOfTrack_[cue.track];
         if (bank_ && !bank_->empty()) {
+          if (cue.track < rawProgramOfTrack_.size()) {
+            const std::int32_t rawProg = rawProgramOfTrack_[cue.track];
+            if (rawProg >= 0 && static_cast<std::size_t>(rawProg) < bank_->instrumentLayout.size()) {
+              const auto& regions = bank_->instrumentLayout[static_cast<std::size_t>(rawProg)].regions;
+              const int slurKey = std::clamp(cue.a, 0, 127);
+              for (const auto& reg : regions) {
+                if (slurKey >= reg.keyLow && slurKey <= reg.keyHigh && reg.articulation >= 0 &&
+                    static_cast<std::size_t>(reg.articulation) < bank_->articulations.size()) {
+                  artIndex = static_cast<std::size_t>(reg.articulation);
+                  break;
+                }
+              }
+            }
+          }
           // The rate is passed because the register is a step per OUTPUT sample - see the note on
           // AkaoBank::pitchFor. Without it the bank path is 147 cents sharp at 48000 Hz. The zone
           // resolution is the SAME call a note-on makes, so the slur lands on exactly the pitch the
@@ -3504,6 +3521,20 @@ void Player::apply(const Cue& cue) noexcept {
           // behaviour for every caller that did not ask.
           std::size_t artIndex = noteProgram;
           int noteKey = cue.a;
+          if (cue.art < 0 && cue.track < rawProgramOfTrack_.size()) {
+            const std::int32_t rawProg = rawProgramOfTrack_[cue.track];
+            if (rawProg >= 0 && static_cast<std::size_t>(rawProg) < bank_->instrumentLayout.size()) {
+              const auto& regions = bank_->instrumentLayout[static_cast<std::size_t>(rawProg)].regions;
+              const int lookupKey = std::clamp(noteKey, 0, 127);
+              for (const auto& reg : regions) {
+                if (lookupKey >= reg.keyLow && lookupKey <= reg.keyHigh && reg.articulation >= 0 &&
+                    static_cast<std::size_t>(reg.articulation) < bank_->articulations.size()) {
+                  artIndex = static_cast<std::size_t>(reg.articulation);
+                  break;
+                }
+              }
+            }
+          }
           // THE MULTI-ZONE NOISE INSTRUMENT: the note plays the zone row its key falls in
           // (AkaoBank::noiseKeySplits) -- the plan's fix for low notes rumbling at 0.06x of the
           // recording and high notes reaching a pitch ceiling. The rows share their bytes, so this is
@@ -4270,6 +4301,7 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
   // at the wrong volume. Only state cues are replayed - nothing is rendered and no note is
   // triggered, because the notes will be re-triggered by the cue cursor below.
   std::fill(programOfTrack_.begin(), programOfTrack_.end(), static_cast<std::uint8_t>(0));
+  std::fill(rawProgramOfTrack_.begin(), rawProgramOfTrack_.end(), 0);
   std::fill(noAttackOfTrack_.begin(), noAttackOfTrack_.end(), false);
   std::fill(gainOfTrack_.begin(), gainOfTrack_.end(), kVolumeUnity);
   std::fill(panOfTrack_.begin(), panOfTrack_.end(), 64);

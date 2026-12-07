@@ -197,7 +197,7 @@ bool isBranch(const Event& event) noexcept {
 // re-imported as 62.1 s with the same note count because its 5,856-tick gaps were never written. This pass
 // makes the written stream's clock match the model by filling every positive gap with explicit-length rests
 // (0xFD, one byte of ticks, chained in chunks of at most 256) and padding each track to its endTick.
-constexpr std::int32_t kMaxRestChunk = 256;  // the explicit form's byte: 0 means 256
+constexpr std::int32_t kMaxRestChunk = 255;  // FF9 MIPS treats explicit byte 0 as unset (192 ticks), never 256
 
 // THE DELTA TABLE OF A NOTE/TIE/REST BYTE (docs/02 section 2.16): index = op % 11 for notes 0x00..0x83,
 // (op - 0x84) % 11 for ties 0x84..0x8E, (op - 0x8F) % 11 for rests 0x8F..0x99.
@@ -220,10 +220,11 @@ void fillTrackGaps(Track& track) {
   filled.reserve(track.events.size() + 8);
   std::int32_t cursor = 0;
   const auto appendRest = [&filled](std::int32_t tick, std::int32_t ticks) {
+    const std::int32_t chunk = std::clamp<std::int32_t>(ticks, 1, kMaxRestChunk);
     Event rest;
-    rest.opcode = 0xFD;  // explicit-length rest: operand byte is ticks (0 = 256)
+    rest.opcode = 0xFD;  // explicit-length rest: operand byte 1..255 ticks (0x00 falls back to 192 on FF9!)
     rest.operandBytes = 1;
-    rest.raw[0] = ticks >= kMaxRestChunk ? 0 : static_cast<std::uint8_t>(ticks);
+    rest.raw[0] = static_cast<std::uint8_t>(chunk);
     rest.category = Category::Rest;
     rest.mnemonic = "Rest (gap)";
     rest.tick = tick;
@@ -855,6 +856,9 @@ Result<V3SequenceBlock> encodeV3Sequence(const Sequence& sequence, const play::A
             break;
           case 0x13:  // end alias
           case 0x1F:  // end alias
+            break;
+          case 0x14:  // FE 14 <instrument slot 0..15>
+            out[at + 2] = event.raw[1];
             break;
           case 0x15:
           case 0x16:  // the two FF7 operands carried across

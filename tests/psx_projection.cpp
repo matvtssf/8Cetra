@@ -8,7 +8,9 @@
 #include "akseq/hub/psx_projection.h"
 #include "akseq/hub/psx_realize.h"
 
+#include "akseq/codec/akao/akao_ff9_import.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/driver/registry.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/sdsp_engine.h"
 #include "akseq/play/hub_schedule.h"
@@ -783,18 +785,61 @@ int main() {
     }
     check(tuningCount == 0,
           "pre-note slide anchored to earliest note emits 0 Tuning (0xD8) events");
-    check(bfCount == 1 && susReleaseMode == 4 && susReleaseRate == 12,
-          "realize ff9 emits 0xBF=4 (exp) with RR=12 for 0.528 s release");
+    check(bfCount == 1 && susReleaseMode == 7 && susReleaseRate == 12,
+          "realize ff9 emits 0xBF=7 (exp) with RR=12 for 0.528 s release");
 
     const PsxProjectionResult roundTrip = projectPsxSequence(realized.sequence, nullptr, options);
     check(roundTrip.score.tracks.size() == 2, "round-trip: projects both realized tracks");
     if (roundTrip.score.tracks.size() == 2) {
       const auto& t0Env = roundTrip.score.tracks[0].envelopes;
       const auto& t1Env = roundTrip.score.tracks[1].envelopes;
+      check(!t0Env.empty() && !t0Env.front().exponentialAttack,
+            "round-trip: 0xB7=1 (linear) projects back as linear attack");
       check(!t0Env.empty() && t0Env.front().releaseSeconds > 0.45 && t0Env.front().releaseSeconds < 0.56,
             "round-trip: 0xBF + 0xB2 restores ~0.505 s exponential release");
       check(!t1Env.empty() && t1Env.front().releaseSeconds > 1.20 && t1Env.front().releaseSeconds < 1.80,
             "round-trip: SL=0 exponential release stays ~1.49 s (never 23.8 s)");
+    }
+
+    // Verify velocity->volume scaling and exact V3 durations with no gap overrun on ff9.
+    {
+      HubScore syncVelScore;
+      syncVelScore.timing.ticksPerQuarter = 48;
+      syncVelScore.timing.lengthTicks = 128;
+      HubTrack tr;
+      tr.id = 0;
+      tr.endTick = 128;
+      HubControlPoint vol;
+      vol.tick = 0;
+      vol.param = HubLevelParam::Volume;
+      vol.value = 0.8;  // 0.8 * 127 = 101.6
+      tr.controls.push_back(vol);
+      tr.notes.push_back(HubNote{0, 10, 60.0, 0.5});   // scaled Vol: round(0.8*0.5*127)=51, gap=8
+      tr.notes.push_back(HubNote{8, 10, 62.0, 1.0});   // scaled Vol: round(0.8*1.0*127)=102
+      tr.notes.push_back(HubNote{18, 12, 64.0, 0.25}); // scaled Vol: round(0.8*0.25*127)=25
+      syncVelScore.tracks.push_back(tr);
+
+      const akseq::hub::PsxRealizeResult ff9Sync = akseq::hub::realizePsxSequence(syncVelScore, ff9Opts);
+      std::vector<std::uint8_t> vols;
+      std::vector<std::int32_t> noteDeltas;
+      for (const auto& ev : ff9Sync.sequence.tracks[0].events) {
+        if (ev.opcode == 0xA3) vols.push_back(ev.raw[0]);
+        if (ev.category == akseq::codec::akao::Category::Note) noteDeltas.push_back(ev.deltaTime);
+      }
+      check(vols.size() == 3 && vols[0] == 51 && vols[1] == 102 && vols[2] == 25,
+            "realize ff9 merges track volume and per-note velocity into 0xA3 Volume");
+      check(noteDeltas.size() == 3 && noteDeltas[0] == 8 && noteDeltas[1] == 10 && noteDeltas[2] == 12,
+            "realize ff9 keeps exact durations and caps deltaTime at gapToNext (no overrun)");
+
+      akseq::hub::PsxRealizeOptions itOpts;
+      itOpts.targetDriverId = "it";
+      const akseq::hub::PsxRealizeResult itRes = akseq::hub::realizePsxSequence(syncVelScore, itOpts);
+      std::vector<std::uint8_t> itVols;
+      for (const auto& ev : itRes.sequence.tracks[0].events) {
+        if (ev.opcode == 0xA3) itVols.push_back(ev.raw[0]);
+      }
+      check(itVols.size() == 1 && itVols[0] == 102,
+            "realize it leaves base volume unscaled (native velocity preserved per note)");
     }
 
     akseq::hub::PsxRealizeOptions ff5Opts;
@@ -819,6 +864,86 @@ int main() {
     for (const std::string& line : none.report) noneText += line + "\n";
     check(noneText.find("no bank supplied") != std::string::npos,
           "empty: the missing bank is named in the report");
+  }
+
+  std::printf("== ff9 encode: FE 14 multi-region key-split preserves non-zero sustainMode ==\n");
+  {
+    akseq::driver::registerBuiltinDrivers();
+    const akseq::driver::OutputDriver* ff9Driver = akseq::driver::outputDriverById("ff9");
+    check(ff9Driver != nullptr, "ff9 output driver is registered");
+    if (ff9Driver != nullptr) {
+      HubScore multiScore;
+      multiScore.timing.ticksPerQuarter = 48;
+      multiScore.timing.lengthTicks = 96;
+      multiScore.timing.tempoMap.push_back(HubTempoPoint{0, 120.0});
+      HubTrack tr;
+      tr.id = 0;
+      tr.endTick = 96;
+      HubProgramChange pc;
+      pc.tick = 0;
+      pc.program = 0;
+      tr.programs.push_back(pc);
+      HubAdsrLane env;
+      env.tick = 0;
+      env.attackSeconds = 0.0;
+      env.decaySeconds = 0.3;
+      env.sustainLevel = 1.0;
+      env.releaseSeconds = 0.25;
+      tr.envelopes.push_back(env);
+      tr.notes.push_back(HubNote{0, 24, 53.0, 0.8});   // low region: art 0
+      tr.notes.push_back(HubNote{48, 24, 72.0, 0.8});  // high region: art 1
+      multiScore.tracks.push_back(tr);
+
+      akseq::hub::PsxRealizeOptions ff9Opts;
+      ff9Opts.targetDriverId = "ff9";
+      const akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(multiScore, ff9Opts);
+      check(realized.ok, "ff9 multi-region test sequence realizes");
+
+      akseq::play::AkaoBank ff9Bank;
+      ff9Bank.spuDest = 0x3100;
+      // 2 silent 16-byte ADPCM blocks
+      ff9Bank.samples.assign(32, 0);
+      ff9Bank.samples[1] = 0x01;
+      ff9Bank.samples[17] = 0x01;
+      for (int a = 0; a < 2; ++a) {
+        akseq::play::AkaoArticulation art;
+        art.spuStart = static_cast<std::uint32_t>(0x3100 + a * 16);
+        art.spuLoop = art.spuStart;
+        art.unityKey = a == 0 ? 53 : 72;
+        // Simulate sustainMode == 0 (hold / linear-inc bit 0) which used to terminate FF9's MIPS region scan.
+        art.adsrFields = {0, 15, 15, 127, 12, 0, 0, 4};
+        art.adsr = akseq::play::adsrFromFields(art.adsrFields.data());
+        ff9Bank.articulations.push_back(art);
+        ff9Bank.programMap.push_back(a);
+      }
+      akseq::config::BankInstrumentLayout layout;
+      layout.regions.push_back(akseq::config::BankRegionLayout{0, 0, 56});
+      layout.regions.push_back(akseq::config::BankRegionLayout{1, 57, 127});
+      ff9Bank.instrumentLayout.push_back(std::move(layout));
+
+      const std::vector<std::uint8_t> driverBaseBytes(0xF0000u, 0);
+      akseq::driver::OutputRequest req;
+      req.sequence = &realized.sequence;
+      req.bank = &ff9Bank;
+      req.driverBase = driverBaseBytes;
+      const auto encoded = ff9Driver->encode(req);
+      check(encoded.ok(), "ff9 encode succeeds for multi-region declared instrument set");
+      if (encoded.ok()) {
+        std::vector<std::uint8_t> image(0xF0000u, 0);
+        image.insert(image.end(), encoded.value.bytes.begin(), encoded.value.bytes.end());
+        const auto parsed = akseq::codec::akao::importFf9(image, 0x80010000u);
+        check(parsed.ok() && parsed.value.sourceInstruments.hasInstrumentSet &&
+                  !parsed.value.sourceInstruments.instruments.empty(),
+              "re-imported FF9 image carries a valid declared instrument set");
+        if (parsed.ok() && !parsed.value.sourceInstruments.instruments.empty()) {
+          const auto& regs = parsed.value.sourceInstruments.instruments[0].regions;
+          check(regs.size() == 2, "slot 0 preserves both key-split regions after encode");
+          check(regs.size() == 2 && regs[0].art == 0 && regs[1].art == 1 &&
+                    regs[0].sustainMode != 0 && regs[1].sustainMode != 0,
+                "every FF9 slot region writes non-zero sustainMode so hardware never halts scan on region 0");
+        }
+      }
+    }
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

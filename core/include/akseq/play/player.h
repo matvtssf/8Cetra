@@ -1424,6 +1424,7 @@ class Player {
   // PlayStation engine's 9th-24th voices, which an S-DSP does not have.
   std::size_t hardwareVoiceCeiling_ = chip::spu::kVoiceCount;
   std::vector<std::uint8_t> programOfTrack_;
+  std::vector<std::int32_t> rawProgramOfTrack_;
   std::vector<bool> noAttackOfTrack_;
   // What each track's first program change selects. Read-only, and deliberately not what the render
   // uses - see declaredProgramOfTrack.
