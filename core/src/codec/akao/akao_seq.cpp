@@ -787,19 +787,33 @@ void Sequence::decodeDrumKits(std::span<const std::uint8_t> image) {
       }
       if (known) continue;
       const std::int64_t at = static_cast<std::int64_t>(offset) + target;
-      if (at < 0 || at + 12 * 5 > static_cast<std::int64_t>(image.size())) continue;
+      // VERSION_2's records are six bytes (the sixth is the record's own reverb flag); VERSION_1_0's are
+      // five. The stride is a property of the SEQUENCE, so one field on the model carries it and every
+      // reader — this decode, the Player's own parse, the export-side bake — asks the same question.
+      const std::size_t stride = drumKitRecordBytes >= 5 ? drumKitRecordBytes : 5;
+      if (at < 0 ||
+          at + static_cast<std::int64_t>(12 * stride) > static_cast<std::int64_t>(image.size())) {
+        continue;
+      }
       DrumKit kit;
       kit.target = static_cast<std::uint32_t>(target);
       for (int k = 0; k < 12; ++k) {
-        const std::size_t o = static_cast<std::size_t>(at) + static_cast<std::size_t>(k) * 5;
+        const std::size_t o = static_cast<std::size_t>(at) + static_cast<std::size_t>(k) * stride;
         DrumRecord record;
         record.articulation = image[o + 0];
         record.relUnityKey = image[o + 1];
         record.attenuation =
             static_cast<std::uint16_t>(image[o + 2] | (image[o + 3] << 8));
         record.pan = static_cast<std::uint8_t>(image[o + 4] & 0x7F);
-        record.used = !(image[o + 0] == 0 && image[o + 1] == 0 && image[o + 2] == 0 &&
-                        image[o + 3] == 0 && image[o + 4] == 0);
+        if (stride >= 6) record.reverb = image[o + 5] != 0;
+        bool allZero = true;
+        for (std::size_t b = 0; b < stride; ++b) {
+          if (image[o + b] != 0) {
+            allZero = false;
+            break;
+          }
+        }
+        record.used = !allZero;
         kit.records[static_cast<std::size_t>(k)] = record;
       }
       drumKits.push_back(kit);

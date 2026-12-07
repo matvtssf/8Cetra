@@ -82,23 +82,32 @@ KitTable readFirstKit(const Sequence& sequence, std::span<const std::uint8_t> im
       const std::int64_t target = static_cast<std::int64_t>(event.offset) + 3 + relative;
       if (target < 0) continue;
       const std::int64_t at = static_cast<std::int64_t>(sequence.offset) + target;
-      const std::int64_t end = at + static_cast<std::int64_t>(kDrumRecords) * 5;
+      // The stride is the SEQUENCE's (five bytes for VERSION_1_0, six for VERSION_2's Parasite Eve kits),
+      // so this bake reads the same records the Player and the model's own decode read.
+      const std::size_t stride =
+          sequence.drumKitRecordBytes >= 5 ? sequence.drumKitRecordBytes : kDrumRecordBytes;
+      const std::int64_t end = at + static_cast<std::int64_t>(kDrumRecords) * static_cast<std::int64_t>(stride);
       if (at < 0 || end > static_cast<std::int64_t>(image.size())) continue;
       targets->insert(static_cast<std::uint32_t>(target));
       if (kit.found) continue;
       kit.found = true;
       kit.target = static_cast<std::uint32_t>(target);
       for (int k = 0; k < kDrumRecords; ++k) {
-        const std::size_t o =
-            static_cast<std::size_t>(at) + static_cast<std::size_t>(k) * kDrumRecordBytes;
+        const std::size_t o = static_cast<std::size_t>(at) + static_cast<std::size_t>(k) * stride;
         KitRecord& record = kit.records[static_cast<std::size_t>(k)];
         record.articulation = image[o + 0];
         record.relUnityKey = image[o + 1];
         record.attenuation = static_cast<std::uint16_t>(
             image[o + 2] | (static_cast<std::uint16_t>(image[o + 3]) << 8));
         record.pan = static_cast<std::uint8_t>(image[o + 4] & 0x7F);
-        record.used = !(image[o + 0] == 0 && image[o + 1] == 0 && image[o + 2] == 0 &&
-                        image[o + 3] == 0 && image[o + 4] == 0);
+        bool allZero = true;
+        for (std::size_t b = 0; b < stride; ++b) {
+          if (image[o + b] != 0) {
+            allZero = false;
+            break;
+          }
+        }
+        record.used = !allZero;
       }
     }
   }

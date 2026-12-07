@@ -27,6 +27,9 @@ set(AKSEQ_CORE_SOURCES
   src/codec/akao/akao_seq.cpp
   src/codec/akao/akao_ff8_import.cpp
   src/codec/akao/akao_ff9_import.cpp
+  # PARASITE EVE (AKAO PS1 VERSION_2): the 0x20-byte sequence header, the 0xFC sub-opcode map, the
+  # six-byte drum-kit records and the key-split instruments (docs/235).
+  src/codec/akao/akao_pe_import.cpp
   src/codec/akao/akao_encode.cpp
   # THE FF7-MODEL -> V3.x EFFECT MAP and the shared FF8/FF9 sequence + collection writer (docs/83
   # Sections 5-6). The map lives in its own module so it can be tested event-by-event and reused by any

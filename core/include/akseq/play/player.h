@@ -1318,6 +1318,7 @@ class Player {
     std::uint8_t relUnityKey = 0;   // the drum's own pitch, independent of the key played
     std::uint16_t attenuation = 0;  // 0..127*128, per the reference implementation
     std::uint8_t pan = 64;
+    bool reverb = false;            // VERSION_2's sixth record byte; false for a five-byte kit
     bool used = false;              // an all-zero record is an unused key, not key 0
   };
   struct DrumKit {

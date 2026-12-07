@@ -422,6 +422,9 @@ struct Sequence {
     std::uint8_t relUnityKey = 0;   // the drum's own pitch, independent of the key played
     std::uint16_t attenuation = 0;  // 0..127*128, per the reference implementation; 0 = none
     std::uint8_t pan = 64;
+    // VERSION_2's SIXTH record byte (Parasite Eve): the kit's own reverb send for this hit. Absent from
+    // a VERSION_1_0 five-byte record, so it stays false there and nothing changes.
+    bool reverb = false;
     bool used = false;              // an all-zero record is an unused key, not key 0
   };
   struct DrumKit {
@@ -429,6 +432,11 @@ struct Sequence {
     std::array<DrumRecord, 12> records{};
   };
   std::vector<DrumKit> drumKits;
+  // THE STRIDE OF ONE DRUM-KIT RECORD, in bytes. VERSION_1_0 writes five (articulation, relative unity
+  // key, 16-bit attenuation, pan); VERSION_2 (Parasite Eve) writes six, the sixth being the record's own
+  // reverb flag. The model's decode, the Player's own parse and the export-side bake all read this one
+  // field, so a kit cannot be read three different ways.
+  std::uint8_t drumKitRecordBytes = 5;
   // Decodes the kits the sequence's 0xEC events point at. `image` is the flattened overlay the
   // sequence was decoded from; empty leaves `drumKits` empty (a bank built by hand, tests).
   void decodeDrumKits(std::span<const std::uint8_t> image);

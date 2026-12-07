@@ -1676,6 +1676,17 @@ target_compile_definitions(ff8_import PRIVATE "AKSEQ_FF8_DIR=\"${CMAKE_SOURCE_DI
 add_test(NAME ff8_import COMMAND ff8_import)
 set_tests_properties(ff8_import PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE PARASITE EVE (AKAO VERSION_2) INPUT DRIVER. A synthetic in-memory image pins the 0x20-byte header,
+# the 0xFC sub-opcode map, the key-split rows and the six-byte drum kit without any fixture; the
+# fixture section opens every PE_PSF document, asserts the `pe` driver claims it, and renders it through
+# the real Player. Exits 3 (SKIP) without the fixture set, like ff8_import/ff9_import.
+add_executable(pe_import pe_import.cpp)
+target_link_libraries(pe_import PRIVATE akseq_core)
+target_compile_options(pe_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(pe_import PRIVATE "AKSEQ_PE_DIR=\"${CMAKE_SOURCE_DIR}/PE_PSF\"")
+add_test(NAME pe_import COMMAND pe_import)
+set_tests_properties(pe_import PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE FF8 RESIDENT SOUND LIBRARY — the mapping modal's target bank for the ff8 OUTPUT driver when the
 # loaded song came from another game. The local library cache keeps the user's ff8.psflib (driver base,
 # no overlay), so `importFf8` cannot build a target bank; `buildFf8ResidentBank` builds one from the two

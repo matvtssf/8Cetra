@@ -394,20 +394,32 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         }
         if (known) continue;
         const std::int64_t at = static_cast<std::int64_t>(sequence.offset) + target;
-        if (at < 0 || at + 12 * 5 > static_cast<std::int64_t>(options.image.size())) continue;
+        // VERSION_2 (Parasite Eve) writes six-byte records — the sixth is the record's own reverb flag.
+        // The stride rides on the model so this parse cannot disagree with the model's own kit decode.
+        const std::size_t stride = sequence.drumKitRecordBytes >= 5 ? sequence.drumKitRecordBytes : 5;
+        if (at < 0 ||
+            at + static_cast<std::int64_t>(12 * stride) > static_cast<std::int64_t>(options.image.size())) {
+          continue;
+        }
         DrumKit kit;
         kit.target = static_cast<std::uint32_t>(target);
         for (int k = 0; k < 12; ++k) {
-          const std::size_t o = static_cast<std::size_t>(at) + static_cast<std::size_t>(k) * 5;
+          const std::size_t o = static_cast<std::size_t>(at) + static_cast<std::size_t>(k) * stride;
           DrumRecord record;
           record.articulation = options.image[o + 0];
           record.relUnityKey = options.image[o + 1];
           record.attenuation = static_cast<std::uint16_t>(options.image[o + 2] |
                                                           (options.image[o + 3] << 8));
           record.pan = static_cast<std::uint8_t>(options.image[o + 4] & 0x7F);
-          record.used = !(options.image[o + 0] == 0 && options.image[o + 1] == 0 &&
-                          options.image[o + 2] == 0 && options.image[o + 3] == 0 &&
-                          options.image[o + 4] == 0);
+          if (stride >= 6) record.reverb = options.image[o + 5] != 0;
+          bool allZero = true;
+          for (std::size_t b = 0; b < stride; ++b) {
+            if (options.image[o + b] != 0) {
+              allZero = false;
+              break;
+            }
+          }
+          record.used = !allZero;
           kit.records[static_cast<std::size_t>(k)] = record;
         }
         drumKits_.push_back(kit);
@@ -3448,6 +3460,10 @@ void Player::apply(const Cue& cue) noexcept {
       if (const int g = trackGain(static_cast<int>(cue.track)); g >= 0) gain = g;
       if (const int p = trackPan(static_cast<int>(cue.track)); p >= 0) pan = p;
       bool drumHandled = false;
+      // VERSION_2's kit record carries its own reverb flag; it is applied to this note's voice below,
+      // after the track's state has been written, so the record wins for the hit and nothing else.
+      bool drumReverbOverride = false;
+      bool drumReverbValue = false;
       const int kitIndex = drumKitOfTrack_[cue.track];
       if (bank_ && !bank_->empty() && kitIndex >= 0 &&
           static_cast<std::size_t>(kitIndex) < drumKits_.size()) {
@@ -3472,6 +3488,8 @@ void Player::apply(const Cue& cue) noexcept {
           gain = std::clamp(static_cast<std::int32_t>(static_cast<double>(gain) * attenuation), 0,
                             kVolumeUnity);
           pan = rec.pan;
+          drumReverbOverride = true;
+          drumReverbValue = rec.reverb;
           drumHandled = true;
           // A drum note is not on the melodic program any more: the zone state a previous melodic
           // note left behind must not bend this hit's modulation.
@@ -3659,6 +3677,7 @@ void Player::apply(const Cue& cue) noexcept {
       // that existed when the command arrived; this covers one claimed later - the on-demand primary
       // allocation, the 0xF8 alternate, and a layer keyed at the end of the frame.)
       voice.reverbSend = cue.track < reverbOnOfTrack_.size() && reverbOnOfTrack_[cue.track];
+      if (drumReverbOverride) voice.reverbSend = drumReverbValue;
       voice.keyOn(chip_.ram);
       // POLYPHONIC TRACKS (FFX): record this note (voice + key) so the NoteOff
       // for `cue.a` releases exactly this voice, and a later chord note does

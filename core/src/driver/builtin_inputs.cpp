@@ -10,6 +10,7 @@
 
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_ff9_import.h"
+#include "akseq/codec/akao/akao_pe_import.h"
 #include "akseq/codec/nds/nds_import.h"
 #include "akseq/codec/gc/gc_audio_archive.h"
 #include "akseq/codec/gc/gc_bake_to_psx.h"
@@ -277,6 +278,42 @@ class Ff9InputDriver final : public InputDriver {
 const Ff7InputDriver kFf7;
 const Ff8InputDriver kFf8;
 const Ff9InputDriver kFf9;
+
+// ---- PARASITE EVE (VERSION_2) -------------------------------------------------------------------
+//
+// The fourth AKAO PlayStation generation this build reads. Its predicate is STRUCTURAL — the 0x20-byte
+// sequence header with a 24-bit track mask at 0x10 and a pointer table at 0x20, plus a VERSION_2 sample
+// collection — so it is asked before the FF7 decoder's general one, which would otherwise decode the
+// image with VERSION_1_0's table offsets and produce a wrong import rather than a slow one.
+class PeInputDriver final : public InputDriver {
+ public:
+  [[nodiscard]] std::string_view id() const noexcept override { return "pe"; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override {
+    return config::AkaoVersion::V2;
+  }
+  [[nodiscard]] InputKind kind() const noexcept override { return InputKind::PsfImage; }
+
+  [[nodiscard]] bool canRead(const InputBytes& bytes) const noexcept override {
+    return bytes.kind == InputKind::PsfImage && codec::akao::looksLikePeImage(bytes.image);
+  }
+
+  [[nodiscard]] base::Result<ImportedSong> read(const InputBytes& bytes,
+                                                const ImportOptions&) const override {
+    codec::akao::PeImportOptions importOptions;
+    auto imported = codec::akao::importPe(bytes.image, bytes.loadVma, importOptions);
+    ImportedSong song;
+    if (!imported.ok()) return {.value = std::move(song), .error = imported.error};
+    song.sequence = std::move(imported.value.sequence);
+    song.bank = std::move(imported.value.bank);
+    song.bankLabel = "Parasite Eve sample bank";
+    song.sourceDriverId = std::string(id());
+    song.report = imported.value.stats.diagnostics;
+    song.versionText = "AKAO VERSION_2";
+    return {.value = std::move(song), .error = {}};
+  }
+};
+
+const PeInputDriver kPe;
 
 // ---- THE PLAYSTATION NON-AKAO SYSTEMS (docs/100-105) ---------------------------------------------
 //
@@ -956,10 +993,10 @@ std::span<const InputDriver* const> builtinInputDrivers() noexcept {
   // container claim (version byte + ffx.psf2lib tag) that neither a flattened image nor a PSF1 can
   // satisfy, so its position is only about not paying for it on other families — before ff7 with the
   // other structural predicates.
-  static const InputDriver* const kInputs[] = {&kFf8,   &kFf9,   &kFf5Psx, &kFf1Psx, &kFf6Psx,
-                                               &kCtPsx, &kXg,     &kFft,    &kCtDs,   &kFf3Ds,
-                                               &kFf4Ds, &kNds,    &kN64,    &kGc,     &kFfx,
-                                               builtinItInputDriver(), &kFf7};
+  static const InputDriver* const kInputs[] = {&kFf8,   &kFf9,   &kPe,     &kFf5Psx, &kFf1Psx,
+                                               &kFf6Psx, &kCtPsx, &kXg,     &kFft,    &kCtDs,
+                                               &kFf3Ds, &kFf4Ds, &kNds,    &kN64,    &kGc,
+                                               &kFfx,   builtinItInputDriver(), &kFf7};
   return kInputs;
 }
 
