@@ -122,13 +122,21 @@ bool isSnesWriterDriverId(std::string_view id) noexcept {
   // RADICAL DREAMERS' `rd` IS A V4 WRITER TOO (docs/137): its BSGAME minor keeps FF6's $C4-$F3 command
   // set (slur/legato/ADSR/tremolo all exist) and has no drum mode, exactly the facts this bake's V4 rule
   // set encodes, so it takes the FF6 rules under its own id and target label.
-  return id == "ff4" || id == "ff5" || id == "ff6" || id == "rd";
+  //
+  // CHRONO TRIGGER'S `ct` IS THE FIFTH (docs/94): its driver is a REARRANGED copy of the same V4, with the
+  // same $C4-$F3 command set and four different $F9-$FD commands, so the V4 rule set applies under its own
+  // id exactly as it does for `rd`. It was missing here until 2026-12-06, which made
+  // `bakeForTargetDriver` refuse every `ct` target by name and let a converted song play (and export) its
+  // FF7-shaped model unbaked -- FF7 drum-kit articulation ids against Chrono Trigger's own library rows.
+  // Measured: `target bake target=ct source=xgpsx baked=no` against `baked=yes` for the same song on ff6.
+  return id == "ff4" || id == "ff5" || id == "ff6" || id == "ct" || id == "rd";
 }
 
 std::string bakeDriverLabel(std::string_view id) {
   if (id == "ff4") return "AKAO SNES V1";
   if (id == "ff5") return "AKAO SNES V3";
   if (id == "ff6") return "AKAO SNES V4";
+  if (id == "ct") return "AKAO SNES V4-CT";
   if (id == "rd") return "AKAO SNES V4-BSGAME";
   return "unknown SNES driver";
 }
@@ -592,6 +600,14 @@ int bakeFf4EnvelopesAsAdsr(codec::akao::Sequence& baked, const AkaoBank* bank, T
 
 }  // namespace detail
 
+// THE PUBLIC ANSWER TO "DOES THIS MODULE OWN A BAKE FOR THIS TARGET?", declared in target_bake.h so the
+// playback funnel asks the same question the dispatcher asks. It is deliberately NOT
+// `config::isSnesWriterDriverId`: that one also answers true for the non-AKAO SPC700 writers
+// (actraiser/actraiser2/smw/sd2/sd3/smrpg), whose documents carry their own bytes and have no rule file here.
+bool isAkaoSnesBakeTarget(std::string_view targetDriverId) noexcept {
+  return detail::isSnesWriterDriverId(targetDriverId);
+}
+
 // =====================================================================================================
 // THE DISPATCH
 // =====================================================================================================
@@ -613,7 +629,7 @@ TargetBakeResult bakeForTargetDriver(const codec::akao::Sequence& sequence,
     return detail::unbakedResult(
         sequence, std::move(bank), targetDriverId,
         "the '" + std::string(targetDriverId) +
-            "' driver is not a Super Nintendo AKAO writer this bake owns (only ff4/ff5/ff6/rd need "
+            "' driver is not a Super Nintendo AKAO writer this bake owns (only ff4/ff5/ff6/ct/rd need "
             "their model baked); the model is used unchanged");
   }
   // 2. A SONG WHOSE OWN DRIVER IS THE TARGET IS ALREADY NATIVE: the import's model, bank and snapshot
@@ -633,9 +649,14 @@ TargetBakeResult bakeForTargetDriver(const codec::akao::Sequence& sequence,
   }
 #endif
 #if defined(AKSEQ_BAKE_HAVE_FF6)
-  if (targetDriverId == "ff6" || targetDriverId == "rd") {
+  if (targetDriverId == "ff6" || targetDriverId == "rd" || targetDriverId == "ct") {
     // `rd` is Radical Dreamers' V4-BSGAME writer (docs/137 §3.7): FF6's $C4-$F3 command set unchanged,
     // no drum mode, so the V4 rule set applies under the target's own id and label.
+    // `ct` is Chrono Trigger's rearranged V4-CT (docs/94 §2): the same $C4-$F3 command set with four
+    // different $F9-$FD commands, so the V4 rule set applies under its own id and label too. Before
+    // 2026-12-06 this branch did not name `ct`, so `bakeForTargetDriver` refused the target one block
+    // earlier and a converted song kept its FF7-shaped model -- measured `baked=no` for a `ct` target
+    // where the same song on `ff6` reported `baked=yes`.
     return detail::bakeFf6Sequence(sequence, std::move(bank), sourceDriverId, targetDriverId);
   }
 #endif

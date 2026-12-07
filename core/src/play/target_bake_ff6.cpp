@@ -59,6 +59,12 @@
 // DRUMS AS SEQUENCES: THE IMPORTANT FF6 CASE
 // =============================================================================================
 //
+// THIS FILE IS THE V4 RULE SET, AND THREE TARGETS SHARE IT: FF6 (`ff6`), Chrono Trigger's rearranged
+// V4-CT (`ct`, docs/94) and Radical Dreamers' V4-BSGAME (`rd`, docs/137). `bakeFf6Sequence` takes the target
+// id, so every diagnostic names the driver it ran for instead of saying "FF6" for another game's
+// conversion. `ct` joined them on 2026-12-06: before that the dispatcher refused a `ct` target by name, so
+// a converted song played its FF7-shaped model against Chrono Trigger's own library rows.
+//
 // FF6 has NO drum mode. `$DC ProgramChange n` writes `n` straight into the S-DSP's SRCN, so **the
 // program IS the sample** (docs/49 Section 10A) and percussion is merely a program whose sample is a
 // drum. An FF7-shaped model carries FF7's kit model instead: one `0xEC DrumOn` selects a 12-record kit
@@ -350,8 +356,10 @@ TargetBakeResult bakeFf6Sequence(const codec::akao::Sequence& sequence,
   }
   if (drums.hitsBaked > 0) {
     report.diagnostics.push_back(
-        std::to_string(drums.hitsBaked) + " drum hit(s) baked as $DC ProgramChange + note on the FF6 "
-        "bank's percussion rows: FF6 has no drum mode, the program IS the sample (docs/49 Section 10A)");
+        std::to_string(drums.hitsBaked) + " drum hit(s) baked as $DC ProgramChange + note on the " +
+        bakeDriverLabel(targetDriverId) +
+        " bank's percussion rows: the FF7-shaped 0xEC drum mode has no operand in this driver, so each "
+        "kit hit becomes an ordinary note on a percussion row (docs/49 Section 10A)");
   }
   if (drums.hitsUnmapped > 0) {
     // WHY a hit had no row, in this bake's own words: the shared helper counts the drop, and this names
@@ -365,19 +373,22 @@ TargetBakeResult bakeFf6Sequence(const codec::akao::Sequence& sequence,
       const std::vector<PercussionRow> rows = percussionRows(*targetBank);
       if (rows.empty()) {
         why = "the target bank carries no articulation whose name classifies as a drum "
-              "(config::inferInstrumentKindFromName), so there is no FF6 percussion row to select";
+              "(config::inferInstrumentKindFromName), so there is no " +
+              bakeDriverLabel(targetDriverId) + " percussion row to select";
       } else {
         why = "the target bank's name-classified percussion row list is shorter than the source kit's "
               "record list (" + std::to_string(rows.size()) + " row(s))";
       }
     }
     report.diagnostics.push_back("drum mapping: " + std::to_string(drums.hitsUnmapped) +
-                                 " hit(s) could not select an FF6 percussion row because " + why);
+                                 " hit(s) could not select a " + bakeDriverLabel(targetDriverId) +
+                                 " percussion row because " + why);
   }
   if (alreadyProgrammed > 0) {
     report.diagnostics.push_back(
         std::to_string(alreadyProgrammed) + " percussion track(s) already play as program+note: a "
-        "converted source's drums are baked as programs by its importer, so no FF6 drum-mode bake applies");
+        "converted source's drums are baked as programs by its importer, so no " +
+        bakeDriverLabel(targetDriverId) + " drum-mode bake applies");
   }
   if (envelopeDrops.releaseOverrides > 0) {
     report.diagnostics.push_back(
@@ -395,8 +406,9 @@ TargetBakeResult bakeFf6Sequence(const codec::akao::Sequence& sequence,
         "slur and vibrato/tremolo included), and it has no drum-mode track");
   }
   report.diagnostics.push_back(
-      "AKAO SNES V4 target: the model now uses the V4 vocabulary the FF6 driver and the FF6 export "
-      "encoder both understand; the " + std::to_string(report.droppedEvents) +
+      bakeDriverLabel(targetDriverId) +
+      " target: the model now uses the V4 vocabulary this driver and its V4 export encoder both "
+      "understand; the " + std::to_string(report.droppedEvents) +
       " dropped event(s) above are the only things V4 cannot express");
   return result;
 }

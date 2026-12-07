@@ -145,4 +145,18 @@ struct TargetBakeResult {
     const codec::akao::Sequence& sequence, std::shared_ptr<const AkaoBank> bank,
     std::string_view targetDriverId, std::string_view sourceDriverId);
 
+// THE ONE LIST OF TARGETS THIS MODULE OWNS A BAKE FOR: the AKAO Super Famicom writers, "ff4" (V1), "ff5"
+// (V3), "ff6" (V4), "ct" (Chrono Trigger's rearranged V4-CT, docs/94) and "rd" (Radical Dreamers'
+// V4-BSGAME, docs/137). It is NOT `config::isSnesWriterDriverId`, which also answers true for the non-AKAO
+// SPC700 writers (actraiser/actraiser2/smw/sd2/sd3/smrpg): those carry their own bytes and this bake has no
+// rule set for them.
+//
+// WHY IT IS PUBLIC. `bakeForTargetDriver` asks it, and so must every caller that decides whether a session
+// takes the S-DSP target path at all — the playback funnel (`ui/playback.cpp`), which used to spell its own
+// `ff4 || ff5 || ff6` chain. That second copy is what made a Chrono Trigger conversion play its FF7-shaped
+// model unbaked: measured 2026-12-06 on Xenogears `103 Bonds of Sea and Fire` under `--output-driver ct`,
+// `target bake target=ct source=xgpsx baked=no` while the same song under `ff6` reported `baked=yes`. One
+// question, one answer; a driver added here reaches every caller in the same commit.
+[[nodiscard]] bool isAkaoSnesBakeTarget(std::string_view targetDriverId) noexcept;
+
 }  // namespace akseq::play

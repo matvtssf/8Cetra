@@ -2475,21 +2475,28 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // target's own conversion is applied HERE, on a COPY: the shell's editing model is never mutated, and
   // every load path gets the same treatment without touching each one.
   //
-  // Three facts come from the target, and only for an ff4/ff5/ff6 target:
+  // Three facts come from the target, and only for a Super Famicom AKAO target (ff4/ff5/ff6/ct/rd):
   //   * the BAKE (`bakeForTargetDriver`): drums as sequences, ADSR folded into the instrument envelope,
   //     slur/legato/tremolo per that driver's own command set (docs/87 Section 5; another workstream's
   //     rules). A same-game model and a non-SNES target answer `baked=false`;
-  //   * the ECHO: `reverbToEcho` for a foreign source (FF7/FF8/FF9/NES); a real FF4/FF5/FF6 capture keeps
-  //     its own snapshot registers, which are the authority. The PS1 reverb never runs for these targets -
-  //     the Player's echo path replaces it whenever `snesEcho.present`;
+  //   * the ECHO: `reverbToEcho` for a foreign source (FF7/FF8/FF9/NES); a real FF4/FF5/FF6/CT capture
+  //     keeps its own snapshot registers, which are the authority. The PS1 reverb never runs for these
+  //     targets - the Player's echo path replaces it whenever `snesEcho.present`. NOTE: `reverbToEcho`
+  //     itself only knows ff4/ff5/ff6 and refuses `ct`/`rd` BY NAME, so those two targets keep a foreign
+  //     source's own (or absent) echo state rather than acquiring a converted one;
   //   * the VOICE COUNT, already forwarded above as `hardwareVoices_` (8 for the S-DSP).
   // ff7/ff8/ff9 take none of this: `playbackSequence_` stays null and the Player is built from the caller's
   // sequence exactly as before, which is what keeps those paths byte-identical. (The three model-change
   // copies these lines used to clear are now cleared at the TOP of `load`, so a load that fails before this
   // point cannot leave the previous target's bake and prepared sequence behind.)
-  const bool snesPlaybackTarget = playbackTargetDriverId_ == "ff4" ||
-                                  playbackTargetDriverId_ == "ff5" ||
-                                  playbackTargetDriverId_ == "ff6";
+  // THE TARGETS THAT TAKE THE S-DSP BLOCK BELOW ARE THE ONES THE BAKE OWNS, asked from core
+  // (`play::isAkaoSnesBakeTarget`: ff4, ff5, ff6, ct and rd). This used to be a hand-written
+  // `ff4 || ff5 || ff6` chain here, and `ct` was missing from it: a Chrono Trigger conversion therefore
+  // skipped the whole block -- no target bake, no `reverbToEcho`, no derived target bank -- and played
+  // its FF7-shaped model against Chrono Trigger's own library rows. Measured 2026-12-06 on Xenogears
+  // `103 Bonds of Sea and Fire`: `target bake target=ct source=xgpsx baked=no`, while the same song on
+  // `ff6` reported `baked=yes`. `rd` was missing from this chain too, although core already baked it.
+  const bool snesPlaybackTarget = akseq::play::isAkaoSnesBakeTarget(playbackTargetDriverId_);
   std::shared_ptr<const akseq::play::AkaoBank> playerBank = bank_;
   // WHETHER THE PLAYER ENDS UP HOLDING A TARGET GAME'S BANK DERIVED FOR A PS1 SOURCE (see the block below).
   // Declared out here because the transport's bank label is written after the Player is built.
@@ -2510,9 +2517,9 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
     //     bank is playing. Measured on FF7 999 Unused under an ff5 target before this: exactly that line.
     //     Build the target game's bank from 8Cetra's supplied reference snapshot and use it for both the
     //     bake and the Player; the mapping modal still overrides it with the user's own answer.
-    const bool sourceIsSnesWriter = playbackSourceDriverId_ == "ff4" ||
-                                    playbackSourceDriverId_ == "ff5" ||
-                                    playbackSourceDriverId_ == "ff6";
+    // THE SAME QUESTION FOR THE SOURCE, from the same one place (`ct` and `rd` included): a Super Famicom
+    // AKAO source keeps its own sample set, so no target bank is derived for it.
+    const bool sourceIsSnesWriter = akseq::play::isAkaoSnesBakeTarget(playbackSourceDriverId_);
     std::shared_ptr<const akseq::play::AkaoBank> bakeBank = bank_;
     std::shared_ptr<const akseq::play::AkaoBank> derivedTargetBank;
     if (!sourceIsSnesWriter && !replaced) {

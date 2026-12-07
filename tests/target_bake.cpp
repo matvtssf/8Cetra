@@ -425,6 +425,97 @@ void testDispatchContract() {
 }
 
 // =====================================================================================================
+// [4] THE V4 VARIANT TARGETS: `ct` (Chrono Trigger's rearranged V4-CT) and `rd` (Radical Dreamers'
+//     V4-BSGAME) take the SAME V4 rule set as FF6, and the ONE public predicate answers for them.
+// =====================================================================================================
+//
+// WHAT THIS PINS, and what a deliberately broken build does to it. On 2026-12-06 a Chrono Trigger
+// conversion played the wrong samples: measured in the app on Xenogears `103 Bonds of Sea and Fire` under
+// `--output-driver ct`, the session reported `target bake target=ct source=xgpsx baked=no` while the same
+// song under `ff6` reported `baked=yes`. The dispatcher refused `ct` by name ("the 'ct' driver is not a
+// Super Nintendo AKAO writer this bake owns"), so the FF7-shaped model -- whose `0xEC` drum kits index FF7
+// kit records -- was played and exported against Chrono Trigger's own library rows.
+//
+//   * `ct` removed from the bake's target list  -> `baked` is false and the "not a Super Nintendo AKAO
+//     writer" diagnostic appears: the first two checks fail;
+//   * `ct` routed to a rule set that is not V4  -> the dropped-class counts stop matching FF6's;
+//   * the public predicate left out of the header -> the file does not compile, which is the point of
+//     having ONE list instead of the playback funnel's own `ff4 || ff5 || ff6` chain.
+void testV4VariantTargets() {
+  std::printf("\n[4] V4 variant targets: ct and rd take the V4 bake, and the shared predicate answers\n");
+
+  // THE PREDICATE: the AKAO Super Famicom writers are in it; the non-AKAO SPC700 writers (whose documents
+  // carry their own bytes and have no rule file here) and every PlayStation / tracker target are not.
+  for (const char* id : {"ff4", "ff5", "ff6", "ct", "rd"}) {
+    if (!akseq::play::isAkaoSnesBakeTarget(id)) {
+      std::printf("    FAIL: isAkaoSnesBakeTarget(\"%s\") is false; this module owns a bake for it\n", id);
+    }
+    AKSEQ_CHECK(akseq::play::isAkaoSnesBakeTarget(id));
+  }
+  for (const char* id : {"ff7", "ff8", "ff9", "it", "n64", "gc", "actraiser", "actraiser2", "smw", "sd2",
+                         "sd3", "smrpg", "lufia1", "lufia2", "no-such-driver", ""}) {
+    if (akseq::play::isAkaoSnesBakeTarget(id)) {
+      std::printf("    FAIL: isAkaoSnesBakeTarget(\"%s\") is true; this module owns no bake for it\n", id);
+    }
+    AKSEQ_CHECK(!akseq::play::isAkaoSnesBakeTarget(id));
+  }
+
+  // THE BAKE ITSELF, on the synthetic song, for a Chrono Trigger target from a foreign source.
+  const akao::Sequence original = makeSyntheticSong();
+  const akao::Sequence inputCopy = original;
+  std::shared_ptr<AkaoBank> bank = makeTargetBank();
+  const TargetBakeResult ct = akseq::play::bakeForTargetDriver(original, bank, "ct", "xgpsx");
+  std::printf("  ct: baked=%d target='%s' dropped=%d legato=%d drums=%d/%d\n", ct.report.baked ? 1 : 0,
+              ct.report.targetDriverId.c_str(), ct.report.droppedEvents, ct.report.legatoDropped,
+              ct.report.drumHitsBaked, ct.report.drumHitsUnmapped);
+  for (const std::string& line : ct.report.diagnostics) std::printf("    %s\n", line.c_str());
+
+  AKSEQ_CHECK(ct.report.baked);
+  AKSEQ_CHECK(ct.report.targetDriverId == "ct");
+  AKSEQ_CHECK(!ct.report.diagnostics.empty());
+  // The V4 rule set ran: legato dropped, the FF7 drum mode rewritten as program-change + note pairs on the
+  // target bank's percussion rows, and the classes V4 cannot express removed.
+  AKSEQ_CHECK(ct.report.legatoDropped >= 1);
+  AKSEQ_CHECK_EQ(ct.report.drumHitsBaked, 2);
+  AKSEQ_CHECK_EQ(ct.report.drumHitsUnmapped, 1);
+  AKSEQ_CHECK(ct.report.droppedEvents >= 1);
+  AKSEQ_CHECK(eventsWithOpcode(ct.sequence, 0xB2).empty());  // AdsrReleaseRate: V4 has no release operand
+  AKSEQ_CHECK(eventsWithOpcode(ct.sequence, 0xD0).empty());
+  AKSEQ_CHECK(eventsWithOpcode(ct.sequence, 0xD1).empty());
+  AKSEQ_CHECK(eventsWithOpcode(ct.sequence, 0xEC).empty());
+  AKSEQ_CHECK(eventsWithOpcode(ct.sequence, 0xED).empty());
+  // ... and what V4 DOES carry is kept: the slur span and the tremolo span survive a ct bake.
+  AKSEQ_CHECK(!eventsWithOpcode(ct.sequence, 0xCC).empty());
+  AKSEQ_CHECK(!eventsWithOpcode(ct.sequence, 0xCD).empty());
+  AKSEQ_CHECK(!eventsWithOpcode(ct.sequence, 0xB8).empty());
+  // THE REPORT NAMES THIS DRIVER, not FF6, and it is not the old refusal.
+  AKSEQ_CHECK(countDiagonsticLines(ct.report, "AKAO SNES V4-CT") >= 1);
+  AKSEQ_CHECK_EQ(countDiagonsticLines(ct.report, "is not a Super Nintendo AKAO writer"), 0);
+  // The input model is untouched (the bake is a copy).
+  AKSEQ_CHECK(sequencesEqual(original, inputCopy));
+
+  // THE SAME RULE SET AS FF6: identical counts and an identical baked model, so `ct` cannot drift into a
+  // second rule set of its own.
+  const TargetBakeResult ff6 =
+      akseq::play::bakeForTargetDriver(original, makeTargetBank(), "ff6", "xgpsx");
+  AKSEQ_CHECK(ff6.report.baked);
+  AKSEQ_CHECK_EQ(ct.report.droppedEvents, ff6.report.droppedEvents);
+  AKSEQ_CHECK_EQ(ct.report.legatoDropped, ff6.report.legatoDropped);
+  AKSEQ_CHECK_EQ(ct.report.drumHitsBaked, ff6.report.drumHitsBaked);
+  AKSEQ_CHECK(sequencesEqual(ct.sequence, ff6.sequence));
+
+  // `rd` shares the rule set under its own label.
+  const TargetBakeResult rd = akseq::play::bakeForTargetDriver(original, makeTargetBank(), "rd", "xgpsx");
+  AKSEQ_CHECK(rd.report.baked);
+  AKSEQ_CHECK(countDiagonsticLines(rd.report, "AKAO SNES V4-BSGAME") >= 1);
+
+  // A CHRONO TRIGGER SONG ON A CHRONO TRIGGER TARGET IS NATIVE: no bake, the model unchanged.
+  const TargetBakeResult native = akseq::play::bakeForTargetDriver(original, bank, "ct", "ct");
+  AKSEQ_CHECK(!native.report.baked);
+  AKSEQ_CHECK(sequencesEqual(native.sequence, inputCopy));
+}
+
+// =====================================================================================================
 // [3] THE NAME CLASSIFIER THE DRUM RULE LEANS ON (fixture-free, and pinned so a rename cannot rot it)
 // =====================================================================================================
 void testPercussionClassification() {
@@ -451,5 +542,6 @@ int main() {
   testFf4Bake();
   testDispatchContract();
   testPercussionClassification();
+  testV4VariantTargets();
   return akseq::chip::test::finish("target_bake");
 }
