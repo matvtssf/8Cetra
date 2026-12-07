@@ -17,6 +17,7 @@ credited here by name.
 | **Gemini** | FF5 import and instrument naming, Chrono Trigger / SMRPG / Lufia playback fixes and audits (docs/153, 202, 203; [FF5 handoff](docs/archive/handoff-gemini-ff5-import.md)) | `Gemini <gemini-code-assist@google.com>` (official account) |
 | **MiMo** | PS2/FFX (SPU2) work in the shared checkout | `MiMo <mimo@8cetra.invalid>` (proxy account not created yet) |
 | **GLM** | AI coding agent in the shared checkout; its work is recorded in `git log` | `GLM <glm@8cetra.invalid>` (proxy account not created yet) |
+| **MiniMax** (MiniMax-M4, DeepSeek Harness) | Twilight Princess tempo audit and fix (docs/236), in the shared checkout | `MiniMax <minimax@8cetra.invalid>` (proxy account not created yet) |
 
 Earlier agent sessions committed under generic identities: `8Cetra Lead <lead@local>`,
 `8Cetra Round <round@local>`, `Akao Sequencer <dev@8cetra.invalid>` and `agent <agent@local>`. They

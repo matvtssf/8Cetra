@@ -62,6 +62,7 @@ using akseq::codec::gc::resolveWave;
 using akseq::codec::gc::serialiseSetImage;
 using akseq::codec::gc::decompressYaz0;
 using akseq::codec::gc::extractTgcFiles;
+using akseq::codec::gc::GcBmsCommand;
 using akseq::codec::gc::GcBmsSequence;
 using akseq::codec::gc::parseDiscFilesystem;
 using akseq::codec::gc::parseTgcHeader;
@@ -150,6 +151,87 @@ void checkBms() {
   const std::vector<std::uint8_t> truncatedGate = {0x3C, 0x00, 0x64, 0x80};
   const auto gateRefused = decodeBms(truncatedGate);
   check(!gateRefused.ok() && gateRefused.error.code == Code::CorruptHeader, "truncated gate VLQ refused");
+}
+
+// THE CONDITIONAL-BRANCH TEMPO RULE (docs/236; the user's "field_link_day.bms's intro tempos are off"). The
+// walker cannot evaluate a 0xC4/0xC8 condition, so it records BOTH sides; a position-dispatch document then
+// hands the import the tempos of every handler on one clock and a map keyed by tick keeps whichever the walk
+// visited last. This document is the minimal counterexample and it FAILS ON THE OLD BEHAVIOUR: the
+// fallthrough states 145 BPM at tick 0 and 143 BPM at tick 240, a conditional jump's target states 100 BPM at
+// tick 240 and 200 BPM at tick 480, and the old rule projected {0:145, 240:100, 480:200} - the second tempo
+// of the intro replaced by a handler's.
+void checkTempoProjection() {
+  std::vector<std::uint8_t> bms;
+  // 0x00 tempo 145 | 0x03 wait 240 | 0x06 tempo 143 | 0x09 jumpConditional -> 0x14 | 0x0E openTrack 0 -> 0x1E
+  // 0x13 FIN | 0x14 tempo 100 | 0x17 wait 240 | 0x1A tempo 200 | 0x1D FIN | 0x1E note 60 gate 16 | 0x22 FIN
+  bms.insert(bms.end(), {0xE0, 0x00, 0x91});
+  bms.insert(bms.end(), {0xF0, 0x81, 0x70});
+  bms.insert(bms.end(), {0xE0, 0x00, 0x8F});
+  bms.insert(bms.end(), {0xC8, 0x01, 0x00, 0x00, 0x14});
+  bms.insert(bms.end(), {0xC1, 0x00, 0x00, 0x00, 0x1E});
+  bms.push_back(0xFF);
+  bms.insert(bms.end(), {0xE0, 0x00, 0x64});
+  bms.insert(bms.end(), {0xF0, 0x81, 0x70});
+  bms.insert(bms.end(), {0xE0, 0x00, 0xC8});
+  bms.push_back(0xFF);
+  bms.insert(bms.end(), {0x3C, 0x00, 0x64, 0x10});
+  bms.push_back(0xFF);
+  check(bms.size() == 0x23, "the tempo-projection document is laid out at the offsets it names");
+  const auto decoded = decodeBms(bms);
+  check(decoded.ok(), "the conditional-branch tempo document decodes");
+  if (!decoded.ok()) return;
+  const GcBmsSequence& seq = decoded.value;
+  // THE DECODER HALF: the branch's commands are marked, the fallthrough's and the child track's are not.
+  std::size_t branchTempos = 0;
+  std::size_t pathTempos = 0;
+  for (const GcBmsCommand& command : seq.commands) {
+    if (command.opcode != 0xE0) continue;
+    if (command.conditional) {
+      ++branchTempos;
+    } else {
+      ++pathTempos;
+    }
+  }
+  check(pathTempos == 2 && branchTempos == 2,
+        ("the decoder marks 2 path tempos and 2 branch tempos (measured " + std::to_string(pathTempos) + "/" +
+         std::to_string(branchTempos) + ")").c_str());
+  check(seq.notes.size() == 1 && !seq.notes[0].conditional,
+        "the child track's note is on the default path (an openTrack inherits its opener's flag)");
+  // THE PROJECTION HALF: one timeline, the default path's.
+  const auto projection = akseq::codec::gc::projectTempoMap(seq);
+  check(projection.points.size() == 2,
+        ("the tempo map holds the 2 default-path points (measured " +
+         std::to_string(projection.points.size()) + ")").c_str());
+  if (projection.points.size() == 2) {
+    check(projection.points[0].tick == 0 && projection.points[0].bpm == 145.0,
+          "the map opens at the fallthrough's 145 BPM");
+    check(projection.points[1].tick == 240 && projection.points[1].bpm == 143.0,
+          "the map's second point is the fallthrough's 143 BPM, not the branch's 100");
+  }
+  check(projection.conditionalCommands == 2 && projection.fallbackCommands == 0,
+        "both branch tempos are counted as dropped and none is used as a fallback");
+  check(projection.conditionalFirstTick == 240 && projection.conditionalLastTick == 480 &&
+            projection.conditionalSlowestBpm == 100.0 && projection.conditionalFastestBpm == 200.0,
+        "the dropped branch tempos are reported with their tick and BPM range");
+  // A document whose default path states NO tempo keeps the branch tempos rather than being handed 120 BPM.
+  std::vector<std::uint8_t> branchOnly = {0xC8, 0x01, 0x00, 0x00, 0x06, 0xFF, 0xE0, 0x00, 0x5A, 0xFF};
+  const auto branchDoc = decodeBms(branchOnly);
+  check(branchDoc.ok(), "the branch-only tempo document decodes");
+  if (branchDoc.ok()) {
+    const auto fallback = akseq::codec::gc::projectTempoMap(branchDoc.value);
+    check(fallback.points.size() == 1 && fallback.points[0].bpm == 90.0 && fallback.fallbackCommands == 1,
+          "a document with no tempo on its default path falls back to the branch tempo and says so");
+  }
+  // NO TEMPO AT ALL: the engine default, unchanged.
+  std::vector<std::uint8_t> none = {0x3C, 0x00, 0x64, 0x10, 0xFF};
+  const auto noneDoc = decodeBms(none);
+  check(noneDoc.ok(), "the no-tempo document decodes");
+  if (noneDoc.ok()) {
+    const auto fallback = akseq::codec::gc::projectTempoMap(noneDoc.value);
+    check(fallback.points.size() == 1 && fallback.points[0].tick == 0 && fallback.points[0].bpm == 120.0 &&
+              fallback.conditionalCommands == 0,
+          "a document with no tempo command still maps 120 BPM at tick 0");
+  }
 }
 // THE JAS OSCILLATOR/ENVELOPE TABLES (docs/194 §194.11, the user's "the samples do sound like they have no
 // attacks"). A hand-built IBNK v2 with one "Osci" record and an ENVT holding an AS table (17 ms rise to full,
@@ -843,6 +925,41 @@ int checkCorpus() {
         }
         check(slideCount > 0, "kakariko's B9 pitch bends become hub slides");
       }
+      // FIELD_LINK_DAY'S TEMPO MAP (docs/236, the user's "field_link_day.bms's intro tempos are off"). The
+      // document is a position dispatcher: its root states 145 BPM for the intro and 143 BPM from POS_A1 on,
+      // and every position handler (POS_F1 100/80, POS_G1 200/146, POS_E1/E2's ritardando) states its own
+      // tempo on a conditional branch. The OLD import projected all of them, so tick 0 read 100 BPM, tick 240
+      // read 146 and the map carried 31 points past the end of the song. This fails on that behaviour.
+      std::size_t fieldSlot = set.value.sequences.size();
+      for (std::size_t i = 0; i < set.value.sequences.size(); ++i) {
+        if (set.value.sequences[i].name == "field_link_day.bms") fieldSlot = i;
+      }
+      check(fieldSlot < set.value.sequences.size(), "the fixture set contains field_link_day.bms");
+      if (fieldSlot < set.value.sequences.size()) {
+        const auto field = akseq::codec::gc::importGcSong(set.value, fieldSlot);
+        check(field.ok(), "field_link_day imports");
+        if (field.ok()) {
+          const std::vector<akseq::hub::HubTempoPoint>& map = field.value.score.timing.tempoMap;
+          check(map.size() == 8,
+                ("field_link_day's tempo map holds its 8 default-path points (measured " +
+                 std::to_string(map.size()) + ")")
+                    .c_str());
+          check(!map.empty() && map.front().tick == 0 && map.front().bpm == 145.0,
+                "field_link_day opens at the intro's own 145 BPM (not a position handler's 100)");
+          bool restAre143 = true;
+          for (std::size_t i = 1; i < map.size(); ++i) restAre143 = restAre143 && map[i].bpm == 143.0;
+          check(restAre143, "every later field_link_day tempo point is 143 BPM");
+          check(!map.empty() && map.back().tick == 16372 &&
+                    field.value.score.timing.loop.endTick == 20212,
+                "the last tempo point (tick 16372) sits inside the loop (which ends at 20212)");
+          bool namesBranchTempos = false;
+          for (const std::string& line : field.value.report) {
+            if (line.find("sit on a conditional branch") != std::string::npos) namesBranchTempos = true;
+          }
+          check(namesBranchTempos, "the import report names the dropped conditional-branch tempos");
+          check(field.value.noteCount == 1760, "field_link_day still projects its 1760 notes");
+        }
+      }
     }
   }
   // THE STREAMING DISC-IMAGE LOADER (AKSEQ_GC_ISO = a raw GameCube ISO/GCM): boot header + FST only, then
@@ -923,12 +1040,24 @@ int checkCorpus() {
   if (tpMembers.ok()) {
     std::size_t clean = 0;
     std::size_t notes = 0;
+    std::size_t branchTempoCommands = 0;
+    std::size_t documentsWithBranchTempos = 0;
+    std::string branchTempoDocument;
     std::vector<std::string> failed;
     for (const auto& member : tpMembers.value) {
       const auto decoded = decodeBms(member.bytes);
       if (decoded.ok()) {
         ++clean;
         notes += decoded.value.notes.size();
+        std::size_t branch = 0;
+        for (const GcBmsCommand& command : decoded.value.commands) {
+          if (command.opcode == 0xE0 && command.conditional) ++branch;
+        }
+        if (branch != 0) {
+          ++documentsWithBranchTempos;
+          branchTempoCommands += branch;
+          branchTempoDocument = member.path;
+        }
       } else {
         failed.push_back(member.path + " " + decoded.error.detail);
       }
@@ -937,6 +1066,16 @@ int checkCorpus() {
     check(notes == 108028,
           ("TP census: " + std::to_string(notes) + " notes in the clean documents").c_str());
     check(failed.empty(), "TP census: no decode failures");
+    // THE CONDITIONAL-BRANCH TEMPO CENSUS (docs/236). Measured over the whole corpus: 46 tempo commands sit on
+    // a conditional branch and all 46 are in field_link_day.bms - the one position-dispatch document whose
+    // handlers state a tempo. A decoder change that started marking ordinary code as conditional would move
+    // this number, and so would a document that stopped being counted.
+    check(documentsWithBranchTempos == 1 && branchTempoCommands == 46 &&
+              branchTempoDocument.find("field_link_day") != std::string::npos,
+          ("TP census: 46 tempo commands on a conditional branch, all in field_link_day.bms (measured " +
+           std::to_string(branchTempoCommands) + " in " + std::to_string(documentsWithBranchTempos) +
+           " document(s), last " + branchTempoDocument + ")")
+              .c_str());
     // SHOP04'S PER-TRACK REVERB SENDS (docs/194 §194.13, the user's "shop04 has a lot of reverb but in the game it
     // sounds like a delay"): register 2 at 0x28/0x1E on tracks 3, 8 and 9 - five points in the document. The import
     // must project them as ReverbSend controls; before this it dropped register 2 and the renderer sprayed its
@@ -2020,6 +2159,7 @@ int main() {
   checkOscillatorUnityShape();
   checkContainers();
   checkBms();
+  checkTempoProjection();
   checkBmsV1Synthetic();
   checkSequenceBankSynthetic();
   const int seqBank = checkSeqBankDisc();

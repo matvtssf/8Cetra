@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include "akseq/codec/gc/gc_bms.h"
 #include "akseq/codec/gc/gc_hub_material.h"
 #include "akseq/codec/gc/gc_set.h"
 #include "akseq/codec/akao/akao_seq.h"
@@ -71,5 +72,29 @@ struct GcImportResult {
 // a bank that does not resolve, a document with no notes.
 [[nodiscard]] Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlot,
                                                   const GcImportOptions& options = {});
+
+// THE TEMPO MAP THE IMPORT PROJECTS (docs/236). A JAS document states its tempo with `0xE0 <BPM>` and the
+// engine plays ONE path through the document, but the static walker records BOTH sides of every conditional
+// branch it cannot evaluate. A position-dispatch document (Twilight Princess `field_link_day.bms`) therefore
+// hands the import the tempos of every position handler on one clock, each at the tick of whichever
+// conditional jump reached it first, and a map keyed by tick keeps whichever the walk visited last. So the
+// map is built from the path that takes NO conditional branch - the sequence's own default playback - and the
+// branch tempos are counted, not projected.
+//
+// `conditionalCommands` counts the 0xE0 commands that sat on a conditional branch. When the default path
+// states no tempo at all the branch tempos ARE used (the pre-2026-12-06 behaviour, kept rather than inventing
+// a tempo for a document whose default path is unknowable) and `fallbackCommands` says how many.
+struct GcTempoProjection {
+  std::vector<hub::HubTempoPoint> points;  // ascending tick; never empty (the engine default is 120 BPM)
+  std::size_t conditionalCommands = 0;     // 0xE0 commands on a conditional branch
+  std::size_t fallbackCommands = 0;        // ... of which were projected because there is no other tempo
+  std::int32_t conditionalFirstTick = 0;
+  std::int32_t conditionalLastTick = 0;
+  double conditionalSlowestBpm = 0.0;
+  double conditionalFastestBpm = 0.0;
+};
+
+// Pure function of a decoded sequence: the projection `importGcSong` writes into `HubTiming::tempoMap`.
+[[nodiscard]] GcTempoProjection projectTempoMap(const GcBmsSequence& sequence);
 
 }  // namespace akseq::codec::gc

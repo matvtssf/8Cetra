@@ -48,6 +48,13 @@
 // loop-safe by construction and decodes every opened track once; it is why two documents in the TP corpus
 // fail by name instead of hanging (docs/194 §194.9). A genuine engine model belongs to the DSP renderer
 // round.
+//
+// WALKING BOTH SIDES OF A CONDITION PUTS TWO TIMELINES ON ONE CLOCK (docs/236). A position-dispatch document
+// (Twilight Princess `field_link_day.bms`) polls a port and jumps to a handler per position; the engine plays
+// ONE of them, the walker records all of them, each at the tick of whichever conditional jump reached it
+// first. So every decoded event carries `conditional`: TRUE when the segment holding it was entered through a
+// 0xC4/0xC8 TARGET. The path with `conditional == false` is the sequence's own default playback (no condition
+// taken); a consumer that needs ONE timeline - the tempo map does - reads that path and names the rest.
 
 #pragma once
 
@@ -106,6 +113,9 @@ struct GcBmsNote {
   std::uint8_t noteId = 0;
   std::uint32_t gateTicks = 0;
   bool hasGate = false;
+  // TRUE when the note's segment was entered through a CONDITIONAL branch target (0xC4/0xC8): the walker
+  // cannot evaluate the condition, so this note is one the engine may never play. See the header's note.
+  bool conditional = false;
 };
 
 // One note-off command, kept so MIDI-style notes can be given their real duration after the walk.
@@ -125,6 +135,9 @@ struct GcBmsCommand {
   std::uint8_t opcode = 0;
   std::uint8_t operandCount = 0;
   std::array<std::uint8_t, 16> operands{};
+  // TRUE when the command's segment was entered through a CONDITIONAL branch target (0xC4/0xC8). The import
+  // reads this to keep a position handler's tempo off the song's tempo map (docs/236).
+  bool conditional = false;
 };
 
 struct GcBmsTrack {

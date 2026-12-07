@@ -20,6 +20,11 @@ struct SegmentStart {
   // openTrack ran; a jump target starts at the tick the jump ran. Without this the decoder accumulated
   // one clock across every track and reported the sum as the song's length.
   std::uint64_t tick = 0;
+  // TRUE WHEN THIS SEGMENT WAS ENTERED THROUGH A CONDITIONAL BRANCH TARGET (0xC4/0xC8) - the walker takes
+  // both sides of a condition it cannot evaluate, and this is what tells the two timelines apart
+  // (docs/236). An openTrack inherits its opener's flag; a call and an unconditional jump are walked
+  // inline and inherit it too.
+  bool conditional = false;
 };
 
 [[nodiscard]] std::uint16_t readBe16(std::span<const std::uint8_t> data, std::size_t at) {
@@ -267,6 +272,9 @@ Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes, const
   worklist.push_back({.offset = 0, .track = kRootTrackId, .tick = 0});
   std::uint32_t steps = 0;
   std::uint64_t tick = 0;  // the current segment's clock
+  // The current segment's `conditional` flag, readable from the recordCommand lambda below (which is declared
+  // before the walk starts). One read for every recorded command and note (docs/236).
+  bool currentConditional = false;
   // The demo's two-operand register writes (0x90..0x93/0x95/0x99/0x9D) that the corpus measured: consumed, named.
   std::size_t demoRegisterWrites = 0;
   const auto recordCommand = [&](std::uint32_t at, std::uint8_t track, std::uint8_t opcode,
@@ -276,6 +284,7 @@ Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes, const
     command.offset = at;
     command.track = track;
     command.opcode = opcode;
+    command.conditional = currentConditional;
     const auto count = static_cast<std::uint8_t>(std::min<std::size_t>(operands.size(), command.operands.size()));
     command.operandCount = count;
     std::copy_n(operands.begin(), count, command.operands.begin());
@@ -288,6 +297,7 @@ Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes, const
     visited[segment.offset] = true;
     std::size_t pc = segment.offset;
     tick = segment.tick;  // this segment's own clock
+    currentConditional = segment.conditional;
     // THE CALL/RETURN STACK (2026-11-15). A JAS call is synchronous: the callee's notes/waits advance the
     // caller's clock, and the caller resumes at the RETURN tick. The old code pushed every call as a separate
     // worklist segment at the call's tick and continued the caller at that same tick, so indoor.bms's six calls
@@ -316,6 +326,7 @@ Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes, const
         note.offset = at;
         note.track = segment.track;
         note.pitch = opcode;
+        note.conditional = currentConditional;
         if (v1) {
           // JAS v1: [pitch][voice 1..8][velocity]. The middle byte is a VOICE (0x81..0x87 later ends that voice's
           // note); there are no note-id flags and no gate byte. A voice outside 1..8 is a corrupt document, not a
@@ -426,6 +437,12 @@ Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes, const
           // The nested command's operand is a wait byte: advance this track's clock.
           if (nestedWidth == 1) tick += bytes[pc];
         }
+        if (nested == 0xE0 && nestedWidth == 2) {
+          // A register-masked tempo whose value is a LITERAL still states a BPM (one whose value comes from a
+          // register occupies one byte and cannot be resolved here). `tempos` is the flat census of 0xE0 BPM
+          // values, so it carries this one too; the command list is what the import's tempo map reads.
+          sequence.tempos.push_back(readBeS16(bytes, pc));
+        }
         pc += nestedWidth;
         continue;
       }
@@ -499,6 +516,7 @@ Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes, const
         decoded.pitch = note;
         decoded.velocity = velocity;
         decoded.noteId = static_cast<std::uint8_t>(flags & 7u);
+        decoded.conditional = currentConditional;
         if (decoded.noteId == 0) {
           decoded.gateTicks = gate;
           decoded.hasGate = true;
@@ -534,8 +552,10 @@ Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes, const
         recordCommand(at, segment.track, opcode, operands);
         sequence.tracks.push_back({.id = trackId, .start = address});
         // JAS v1 tracks start their own clock at 0 (the fork opens each as an independent sequence); a v2 open
-        // inherits the opening track's clock, which is the measured v2 behaviour.
-        worklist.push_back({.offset = address, .track = trackId, .tick = v1 ? 0u : tick});
+        // inherits the opening track's clock, which is the measured v2 behaviour. A child opened from a
+        // conditional branch is itself conditional.
+        worklist.push_back({.offset = address, .track = trackId, .tick = v1 ? 0u : tick,
+                            .conditional = segment.conditional});
         continue;
       }
       if (opcode == 0xC3) {  // call
@@ -578,7 +598,10 @@ Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes, const
         if (address < bytes.size() && firstTick[address] != kUnvisited) {
           continue;
         }
-        worklist.push_back({.offset = address, .track = segment.track, .tick = tick});
+        // THE TARGET IS THE OTHER SIDE OF A CONDITION THE WALKER CANNOT EVALUATE: mark it, so the tempo map
+        // can keep this branch's timeline off the song's own (docs/236). The fallthrough stays on the
+        // opener's path - it is what plays when the condition is false.
+        worklist.push_back({.offset = address, .track = segment.track, .tick = tick, .conditional = true});
         continue;
       }
       if (opcode == 0xC7) {  // jump

@@ -31,6 +31,48 @@ namespace {
 
 }  // namespace
 
+GcTempoProjection projectTempoMap(const GcBmsSequence& sequence) {
+  GcTempoProjection out;
+  std::map<std::int32_t, double> onPath;
+  std::map<std::int32_t, double> onBranch;
+  for (const GcBmsCommand& command : sequence.commands) {
+    if (command.opcode != 0xE0 || command.operandCount < 2) continue;
+    const auto raw = static_cast<std::int16_t>((command.operands[0] << 8) | command.operands[1]);
+    if (raw <= 0) continue;
+    const auto tick = static_cast<std::int32_t>(command.tick);
+    // LAST WRITER WINS INSIDE ONE TICK, and that is the engine's own order: a root that states two tempos
+    // back to back means the second one (measured on 19 TP documents - d_lv02 89 -> 130 at tick 0, demo10
+    // 500 -> 76, e_dg01 88 -> 70 -> 84). The commands are in walk order, which is file order along one path.
+    if (!command.conditional) {
+      onPath[tick] = static_cast<double>(raw);
+      continue;
+    }
+    onBranch[tick] = static_cast<double>(raw);
+    if (out.conditionalCommands == 0) {
+      out.conditionalFirstTick = tick;
+      out.conditionalLastTick = tick;
+      out.conditionalSlowestBpm = static_cast<double>(raw);
+      out.conditionalFastestBpm = static_cast<double>(raw);
+    }
+    ++out.conditionalCommands;
+    out.conditionalFirstTick = std::min(out.conditionalFirstTick, tick);
+    out.conditionalLastTick = std::max(out.conditionalLastTick, tick);
+    out.conditionalSlowestBpm = std::min(out.conditionalSlowestBpm, static_cast<double>(raw));
+    out.conditionalFastestBpm = std::max(out.conditionalFastestBpm, static_cast<double>(raw));
+  }
+  // A document whose default path states no tempo keeps the branch tempos rather than being handed 120 BPM:
+  // the walk cannot know which branch plays, and the branch's own tempo is the better guess. Named in the
+  // import report by `fallbackCommands`.
+  if (onPath.empty() && !onBranch.empty()) {
+    onPath = onBranch;
+    out.fallbackCommands = out.conditionalCommands;
+  }
+  if (onPath.empty()) onPath[0] = 120.0;
+  out.points.reserve(onPath.size());
+  for (const auto& [tick, bpm] : onPath) out.points.push_back({.tick = tick, .bpm = bpm});
+  return out;
+}
+
 Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlot,
                                     const GcImportOptions& options) {
   if (sourceSlot >= set.sequences.size()) {
@@ -160,17 +202,43 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
   score.timing.ticksPerQuarter = sequence.timebase != 0 ? static_cast<int>(sequence.timebase) : 48;
   score.timing.loop.kind = hub::HubLoopKind::None;
 
-  // TIMING: tempo events at their ticks; the first one (or the engine default) is the initial BPM.
-  std::map<std::int32_t, double> tempos;
-  for (const GcBmsCommand& command : sequence.commands) {
-    if (command.opcode != 0xE0 || command.operandCount < 2) continue;
-    const auto raw = static_cast<std::int16_t>((command.operands[0] << 8) | command.operands[1]);
-    if (raw > 0) tempos[static_cast<std::int32_t>(command.tick)] = static_cast<double>(raw);
-  }
-  if (tempos.empty()) tempos[0] = 120.0;
-  score.timing.tempoMap.clear();
-  for (const auto& [tick, bpm] : tempos) score.timing.tempoMap.push_back({.tick = tick, .bpm = bpm});
+  // TIMING: the tempo map is the document's DEFAULT path - the one that takes no conditional branch. A
+  // position-dispatch document (TP field_link_day.bms) states a tempo per position handler, and the walker
+  // records every handler on the dispatcher's clock; projecting all of them made the intro play at the
+  // handler the walk visited last (docs/236). `projectTempoMap` is the one home of that rule.
+  const GcTempoProjection tempo = projectTempoMap(sequence);
+  score.timing.tempoMap = tempo.points;
   score.timing.meterMap.push_back({.tick = 0, .numerator = 4, .denominator = 4});
+  if (tempo.conditionalCommands != 0) {
+    char line[512];
+    std::snprintf(line, sizeof(line),
+                  "%zu tempo command(s) sit on a conditional branch (a 0xC4/0xC8 target the decoder cannot "
+                  "evaluate) and are NOT in the tempo map: the map is the path that takes no conditional "
+                  "branch. Dropped: ticks %d..%d, %.0f..%.0f BPM. Playback therefore sounds the sequence's "
+                  "default path; a game-driven position change would sound its own handler instead.",
+                  tempo.conditionalCommands, tempo.conditionalFirstTick, tempo.conditionalLastTick,
+                  tempo.conditionalSlowestBpm, tempo.conditionalFastestBpm);
+    result.report.push_back(line);
+    if (tempo.fallbackCommands != 0) {
+      result.report.push_back(
+          "WARNING: this document states no tempo on its default path, so the tempo map uses the " +
+          std::to_string(tempo.fallbackCommands) +
+          " tempo command(s) that sit on a conditional branch; which branch the game takes is not knowable "
+          "from the sequence alone");
+    }
+  }
+  // THE SAME LIMITATION, FOR NOTES (named, not changed): a note on a conditional branch is projected at the
+  // tick the branch was reached, and the walker cannot know whether the engine ever plays it.
+  std::size_t conditionalNotes = 0;
+  for (const GcBmsNote& note : sequence.notes) {
+    if (note.conditional) ++conditionalNotes;
+  }
+  if (conditionalNotes != 0) {
+    result.report.push_back(
+        std::to_string(conditionalNotes) + " of " + std::to_string(sequence.notes.size()) +
+        " note(s) were decoded on a conditional branch and are projected at the tick that branch was reached; "
+        "the decoder does not evaluate the condition, so it cannot say whether the game plays them");
+  }
 
   // SAMPLES: source encoding preserved; the hub's dataRef points at the set-image blob the caller owns.
   for (std::size_t i = 0; i < result.material.samples.size(); ++i) {
