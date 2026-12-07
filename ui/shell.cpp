@@ -6458,10 +6458,40 @@ void MainWindow::refreshSongPanel() {
     // the value the engine plays and it cannot disagree with the transport the way a second law could.
     facts.bpm = sessionHubScore_.timing.tempoMap.front().bpm;
   }
-  facts.hasLoop = playback_.hasLoop();
-  if (facts.hasLoop) {
-    facts.loopStart = 0;
-    facts.loopEnd = lastTick_;
+  {
+    int tpb = 48;
+    int num = 4;
+    int den = 4;
+    if (akseq::edit::findTimeSignature(seq_, &tpb, &num, &den) && tpb > 0 && num > 0) {
+      facts.ticksPerBeat = tpb;
+      facts.meterNumerator = num;
+    }
+  }
+  for (const auto& region : akseq::edit::loopRegions(seq_)) {
+    if (!region.uncounted) continue;
+    facts.loopRanges.push_back({region.startTick, region.endTick});
+  }
+  std::sort(facts.loopRanges.begin(), facts.loopRanges.end(),
+            [](const akseq::ui::SongFacts::LoopRangeFact& a,
+               const akseq::ui::SongFacts::LoopRangeFact& b) {
+              return a.startTick != b.startTick ? a.startTick < b.startTick : a.endTick < b.endTick;
+            });
+  facts.loopRanges.erase(
+      std::unique(facts.loopRanges.begin(), facts.loopRanges.end(),
+                  [](const akseq::ui::SongFacts::LoopRangeFact& a,
+                     const akseq::ui::SongFacts::LoopRangeFact& b) {
+                    return a.startTick == b.startTick && a.endTick == b.endTick;
+                  }),
+      facts.loopRanges.end());
+  if (facts.loopRanges.empty() && playback_.hasLoop()) {
+    const std::int32_t ls = playback_.loopStartTick();
+    const std::int32_t le = playback_.loopEndTick() > ls ? playback_.loopEndTick() : lastTick_;
+    facts.loopRanges.push_back({ls, le});
+  }
+  facts.hasLoop = playback_.hasLoop() || !facts.loopRanges.empty();
+  if (!facts.loopRanges.empty()) {
+    facts.loopStart = facts.loopRanges.front().startTick;
+    facts.loopEnd = facts.loopRanges.back().endTick;
   }
   facts.dirty = undo_.canUndo();
   // THE REVERB ROW'S PRESET, which was never filled in. `SongFacts::reverbType` had a default of 0 and nothing

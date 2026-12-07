@@ -18,6 +18,7 @@
 #include <QWidget>
 
 #include <cstdint>
+#include <vector>
 
 class QComboBox;
 class QFrame;
@@ -109,9 +110,16 @@ struct SongFacts {
   bool softwareChannels = false;
   double lengthSeconds = 0.0;
   double bpm = 0.0;
+  struct LoopRangeFact {
+    int startTick = 0;
+    int endTick = 0;
+  };
   bool hasLoop = false;
   std::int32_t loopStart = 0;
   std::int32_t loopEnd = 0;
+  int ticksPerBeat = 48;
+  int meterNumerator = 4;
+  std::vector<LoopRangeFact> loopRanges;
   bool dirty = false;              // unsaved edits
   // MUSIC THIS FILE DOES NOT CONTAIN, in one sentence, or empty.
   //
@@ -213,10 +221,8 @@ class SongPanel : public QWidget {
   QLabel* driverArchBadge_ = nullptr;
   QLabel* driverAkaoVer_ = nullptr;
   QLabel* allocRuleVal_ = nullptr;
-  // THE "IMPORT NOTE" ROW: the value label and its row, both hidden when `SongFacts::importNote` is empty.
-  // The ROW is kept as well as the label because hiding only the label leaves a row's height behind, which
-  // reads as a blank field rather than as "nothing to report".
-  QLabel* importNote_ = nullptr;
+  // THE "IMPORT NOTE" ROW: the action button and its row, both hidden when `SongFacts::importNote` is empty.
+  // Clicking the button opens the full Import Notes modal (including the classified caution summary line).
   QPushButton* importNoteButton_ = nullptr;
   QWidget* importNoteRow_ = nullptr;
 

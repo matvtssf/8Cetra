@@ -55,6 +55,20 @@ QString kib(long long bytes) {
   return QString::number((bytes + 512) / 1024);
 }
 
+QString formatMbt(int tick, int tpb, int num) {
+  tick = std::max(0, tick);
+  tpb = std::max(1, tpb);
+  num = std::max(1, num);
+  const int perBar = tpb * num;
+  const int bar = (tick / perBar) + 1;
+  const int beat = ((tick % perBar) / tpb) + 1;
+  const int within = tick % tpb;
+  return QStringLiteral("%1:%2:%3")
+      .arg(bar, 3, 10, QLatin1Char('0'))
+      .arg(beat, 2, 10, QLatin1Char('0'))
+      .arg(within, 3, 10, QLatin1Char('0'));
+}
+
 // THE IMPORT NOTE'S ONE VISIBLE LINE (the user, 2026-10-21: "what's with that novel in the notes
 // section? :)"). `SongFacts::importNote` is the driver's FULL report -- for an NDS import that is ~20
 // technical lines (bank budget, loop grid, encoder SNR, every effect tally) -- and showing all of it in
@@ -256,7 +270,8 @@ QFrame* createCardFrame(QWidget* parent, std::string_view titleKey,
 // An EMPTY `labelKey` leaves the caption for the caller (the two effect rows are worded from the
 // running hardware's own name, not a catalog value); `hintKey` may be empty for a row with no hint.
 QWidget* addCardDetailRow(QVBoxLayout* layout, std::string_view labelKey, QWidget* valueWidget,
-                          std::string_view hintKey = {}, QLabel** labelOut = nullptr) {
+                          std::string_view hintKey = {}, QLabel** labelOut = nullptr,
+                          bool topAlign = false) {
   auto* row = new QWidget();
   auto* rowLayout = new QHBoxLayout(row);
   rowLayout->setContentsMargins(0, 7, 0, 7);
@@ -265,9 +280,11 @@ QWidget* addCardDetailRow(QVBoxLayout* layout, std::string_view labelKey, QWidge
   auto* labelCol = new QVBoxLayout();
   labelCol->setContentsMargins(0, 0, 0, 0);
   labelCol->setSpacing(2);
+  if (topAlign) labelCol->setAlignment(Qt::AlignTop);
 
   auto* label = new QLabel(row);
   label->setObjectName(QStringLiteral("songRowLabel"));
+  if (topAlign) label->setAlignment(Qt::AlignTop | Qt::AlignLeft);
   if (!labelKey.empty()) {
     label->setText(QString::fromStdString(akseq::loc::tr(labelKey)));
     markLabel(label, labelKey);
@@ -283,7 +300,7 @@ QWidget* addCardDetailRow(QVBoxLayout* layout, std::string_view labelKey, QWidge
   }
 
   rowLayout->addLayout(labelCol, 1);
-  rowLayout->addWidget(valueWidget, 0, Qt::AlignRight | Qt::AlignVCenter);
+  rowLayout->addWidget(valueWidget, 0, Qt::AlignRight | (topAlign ? Qt::AlignTop : Qt::AlignVCenter));
 
   layout->addWidget(row);
   return row;
@@ -632,24 +649,13 @@ void SongPanel::build() {
   driverAkaoVer_->setTextInteractionFlags(Qt::TextSelectableByMouse);
   addCardDetailRow(driverBodyLayout, "song.row.driverArch", driverAkaoVer_);
 
-  // ---- THE IMPORT NOTE: ONE-LINE CLASSIFICATION + BUTTON OPENING THE FULL NOTES MODAL ----------
-  auto* importNoteContainer = new QWidget(driverBody);
-  auto* importNoteLayout = new QHBoxLayout(importNoteContainer);
-  importNoteLayout->setContentsMargins(0, 0, 0, 0);
-  importNoteLayout->setSpacing(10);
-  importNote_ = new QLabel(importNoteContainer);
-  importNote_->setObjectName(QStringLiteral("songMonoValue"));
-  importNote_->setWordWrap(true);
-  importNote_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  importNoteButton_ = new QPushButton(importNoteContainer);
+  // ---- THE IMPORT NOTE: ACTION BUTTON OPENING THE FULL NOTES MODAL (SUMMARY LIVES IN THE MODAL) --
+  importNoteButton_ = new QPushButton(driverBody);
   importNoteButton_->setObjectName(QStringLiteral("songImportNotesButton"));
   importNoteButton_->setCursor(Qt::PointingHandCursor);
   importNoteButton_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
   connect(importNoteButton_, &QPushButton::clicked, this, &SongPanel::openImportNotesDialog);
-  importNoteLayout->addWidget(importNote_, 1);
-  importNoteLayout->addWidget(importNoteButton_, 0, Qt::AlignTop);
-  importNoteRow_ = addCardDetailRow(driverBodyLayout, "song.importNote", importNoteContainer);
-  importNote_->setVisible(false);
+  importNoteRow_ = addCardDetailRow(driverBodyLayout, "song.importNote", importNoteButton_);
   importNoteButton_->setVisible(false);
   if (importNoteRow_ != nullptr) {
     importNoteRow_->setVisible(false);
@@ -745,8 +751,9 @@ void SongPanel::build() {
 
   loopRangeVal_ = new QLabel(loopBody);
   loopRangeVal_->setObjectName(QStringLiteral("songMonoValue"));
+  loopRangeVal_->setAlignment(Qt::AlignRight | Qt::AlignTop);
   loopRangeVal_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  addCardDetailRow(loopBodyLayout, "song.row.loopRange", loopRangeVal_);
+  addCardDetailRow(loopBodyLayout, "song.row.loopRange", loopRangeVal_, {}, nullptr, true);
 
   polyphonyVal_ = new QLabel(loopBody);
   polyphonyVal_->setObjectName(QStringLiteral("songMonoValue"));
@@ -957,24 +964,16 @@ void SongPanel::refresh() {
     driverArchBadge_->hide();
   }
 
-  // 1b. Import Note (hidden when empty; opens modal for full per-note listing instead of tooltip)
-  if (importNote_ != nullptr) {
+  // 1b. Import Note (hidden when empty; full summary & per-note list live inside ImportNotesDialog)
+  if (importNoteButton_ != nullptr) {
     const QStringList notes = splitImportNoteLines(facts_.importNote);
     const bool hasNote = !notes.isEmpty();
-    importNote_->setText(hasNote ? QString::fromStdString(akseq::loc::tr(classifyImportNote(facts_.importNote)))
-                                 : QString());
-    importNote_->setToolTip(QString());
-    importNote_->setVisible(hasNote);
-    if (importNoteButton_ != nullptr) {
-      importNoteButton_->setText(hasNote ? QString::fromStdString(akseq::loc::tr(
-                                               "song.importNote.viewButton",
-                                               {{"count", std::to_string(notes.size())}}))
-                                         : QString());
-      importNoteButton_->setVisible(hasNote);
-    }
-    if (importNoteRow_ != nullptr) importNoteRow_->setVisible(hasNote);
-    importNote_->setStyleSheet(hasNote ? QStringLiteral("color: %1;").arg(caution(theme_).name())
+    importNoteButton_->setText(hasNote ? QString::fromStdString(akseq::loc::tr(
+                                             "song.importNote.viewButton",
+                                             {{"count", std::to_string(notes.size())}}))
                                        : QString());
+    importNoteButton_->setVisible(hasNote);
+    if (importNoteRow_ != nullptr) importNoteRow_->setVisible(hasNote);
   }
 
   // 2. KPI Metrics
@@ -1192,12 +1191,25 @@ void SongPanel::refresh() {
   applyEchoRows();
 
   // 6. Playback & Polyphony
-  if (facts_.hasLoop) {
+  const bool hasLoops = facts_.hasLoop || !facts_.loopRanges.empty();
+  if (hasLoops) {
     loopBadge_->setText(QString::fromStdString(akseq::loc::tr("song.loop.enabled")));
     loopBadge_->setStyleSheet(QStringLiteral("color: %1;").arg(caution(theme_).name()));
-    loopRangeVal_->setText(QString::fromStdString(akseq::loc::tr(
-        "song.loop.range",
-        {{"start", std::to_string(facts_.loopStart)}, {"end", std::to_string(facts_.loopEnd)}})));
+    QStringList rangeLines;
+    if (!facts_.loopRanges.empty()) {
+      for (const SongFacts::LoopRangeFact& r : facts_.loopRanges) {
+        rangeLines.push_back(QString::fromStdString(akseq::loc::tr(
+            "song.loop.range",
+            {{"start", formatMbt(r.startTick, facts_.ticksPerBeat, facts_.meterNumerator).toStdString()},
+             {"end", formatMbt(r.endTick, facts_.ticksPerBeat, facts_.meterNumerator).toStdString()}})));
+      }
+    } else {
+      rangeLines.push_back(QString::fromStdString(akseq::loc::tr(
+          "song.loop.range",
+          {{"start", formatMbt(facts_.loopStart, facts_.ticksPerBeat, facts_.meterNumerator).toStdString()},
+           {"end", formatMbt(facts_.loopEnd, facts_.ticksPerBeat, facts_.meterNumerator).toStdString()}})));
+    }
+    loopRangeVal_->setText(rangeLines.join(QLatin1Char('\n')));
   } else {
     loopBadge_->setText(QString::fromStdString(akseq::loc::tr("song.loop.none")));
     loopBadge_->setStyleSheet(QStringLiteral("color: %1;").arg(theme_.textDim.name()));
