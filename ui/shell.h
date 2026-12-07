@@ -945,6 +945,10 @@ class MainWindow : public QMainWindow {
   // `auditionNativeSample` the keyboard strip emits into, then reports whether the sandbox renderer is playing
   // and its rendered peak (a peak of 0 would be a silent audition that `playing` alone would pass).
   [[nodiscard]] bool auditionNativeSampleForCheck(int index, int key, std::string* report);
+  // THE SONG-LIST MODAL'S "OPEN GROUP" BUTTON, PRESSED BY A CHECK (2026-12-06): builds the modal the shell
+  // builds for a GameCube/Wii set, clicks its real button and runs the same accept branch, then reports what
+  // the session holds. Defined in `wii_group_open.cpp` with the rest of the channel-group open.
+  bool clickOpenGroupForCheck(QString* report);
   [[nodiscard]] std::vector<std::string> gcSongTitles() const { return gcSongTitles_; }
   [[nodiscard]] std::vector<std::string> gcImportReport() const { return gcImportReport_; }
   // ONE SOUND EFFECT OF THE OPENED SET, like a music row (docs/167 §167.7 rule 2: an effect row decodes to
@@ -2458,6 +2462,20 @@ class MainWindow : public QMainWindow {
   // Every other row is the normal `openGcSong`. The Song List's Open button calls this; the sandbox preview
   // keeps calling `openGcSong(..., previewOnly = true)` so a preview never replaces the session.
   bool openGcSongAsDocument(int songIndex, QString* error);
+  // ---- THE WII 2A03 CHANNEL GROUP (2026-12-06, the user's "Open Group") ------------------------------
+  // Mega Man 9/10 store ONE song as FOUR BRSAR documents (`SEQ_<song>_S1/_S2/_TR/_NO`, one per NES channel),
+  // so opening a row plays one channel. These answer, for a CATALOGUE ROW of the loaded set, whether it belongs
+  // to such a group, which documents the group would consolidate, and open it: the import itself is
+  // `codec::wii::importBrsarGroup` behind `ImportOptions::groupSequences`, and the load funnels through the
+  // same `loadGcImportedSong` the single-document open uses. The song-list modal asks the first two to decide
+  // whether to show its button and reads the third through `applyGroupOpenFromDialog`. Defined in
+  // `wii_group_open.cpp`.
+  [[nodiscard]] bool canOpenWiiGroup(int row) const;
+  [[nodiscard]] QString wiiGroupDetail(int row) const;
+  bool openWiiGroup(int row, QString* error = nullptr);
+  // What the shell runs after the song-list modal is accepted with its Open Group button: the dialog's own row
+  // and intent, so the modal path and the headless check share one body.
+  bool applyGroupOpenFromDialog(SongListDialog& dialog, QString* error);
   // Decode one AST/BRSTM stream and load it as the two-track document above. `songIndex` is the row's own
   // catalogue handle, so the opened row keeps its [Active] marker; -1 for a row addressed by path only.
   bool loadGcStreamDocument(const akseq::codec::gc::GcStream& stream, const std::string& streamName,

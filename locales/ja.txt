@@ -1289,6 +1289,8 @@ progress.midi.title = MIDI を読み込み中...
 progress.sf2.title = SoundFont を読み込み中...
 songlist.preview.gc = ゲームキューブの文書: 行を選択すると読み込んで再生します（サンドボックス試聴は未対応です）
 status.gc.loaded = ゲームキューブ JAudio: {title} を読み込みました ({engine})
+#. Shown after Open Group consolidated a song's channel documents; {documents} and {tracks} are counts.
+status.gc.group = チャンネルグループ {title}: {documents} 個のドキュメントを {tracks} トラックに統合しました
 export.iso.noDriverBase = この曲はディスクイメージから読み込まれています。書き出しにはリッピングされた .psflib が供給する PSF ドライバーベースが必要ですが、まだ対応していません。書き出すには同じ曲を PSF セットから開いてください。
 songlist.unsaved.title = 未保存の変更
 songlist.unsaved.prompt = 現在読み込まれている曲には未保存の変更があります。別の曲を開くとこれらの変更は破棄されます。続行しますか？
@@ -2298,6 +2300,12 @@ song.importNote.dialog.copy = すべてコピー
 song.importNote.dialog.title = 取り込みメモ ({count})
 song.importNote.hint = このファイルに含まれない音楽
 song.importNote.viewButton = メモを表示 ({count})
+#. The song-list modal's button that opens a song the composer split into channel documents (Mega Man 9/10:
+#. _S1/_S2/_TR/_NO), beside its Open button.
+songlist.group.open = グループを開く
+#. Tooltip of the Open Group button; {detail} lists the documents in channel order, e.g. "S1 / S2 / TR / NO".
+songlist.group.open.hint = この曲のチャンネル別ドキュメント（{detail}）を、チャンネル順に新しいトラックへ統合して1曲として開きます。
+songlist.group.open.none = この曲はチャンネルグループではありません。
 song.hub = 中央フォーマット（ハブ）
 song.hub.hint = トラック / ノート
 song.hub.projected = {tracks} / {notes}

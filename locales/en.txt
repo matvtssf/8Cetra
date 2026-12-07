@@ -1518,6 +1518,8 @@ progress.midi.title = Importing MIDI...
 progress.sf2.title = Loading SoundFont...
 songlist.preview.gc = GameCube document: accept the row to load and play it (sandbox preview is not available yet)
 status.gc.loaded = GameCube JAudio: {title} loaded ({engine})
+#. Shown after Open Group consolidated a song's channel documents; {documents} and {tracks} are counts.
+status.gc.group = Channel group {title}: {documents} document(s) consolidated onto {tracks} track(s)
 export.iso.noDriverBase = This song is being read from a disc image. Exporting it needs the PSF driver base that only a ripped .psflib supplies, and that is not supported yet. Open the same song from a PSF set to export it.
 songlist.unsaved.title = Unsaved Changes
 songlist.unsaved.prompt = The currently loaded song has unsaved changes. Opening another song will discard these changes. Do you want to continue?
@@ -2532,6 +2534,12 @@ song.importNote.dialog.copy = Copy All
 song.importNote.dialog.title = Import Notes ({count})
 song.importNote.hint = Music this file does not contain
 song.importNote.viewButton = View Notes ({count})
+#. The song-list modal's button that opens a song the composer split into channel documents (Mega Man 9/10:
+#. _S1/_S2/_TR/_NO), beside its Open button.
+songlist.group.open = Open Group
+#. Tooltip of the Open Group button; {detail} lists the documents in channel order, e.g. "S1 / S2 / TR / NO".
+songlist.group.open.hint = Open this song's channel documents ({detail}) as one song, consolidated onto new tracks in channel order.
+songlist.group.open.none = This song is not one of a channel group.
 song.hub = Central Format (Hub)
 song.hub.hint = tracks / notes
 song.hub.projected = {tracks} / {notes}

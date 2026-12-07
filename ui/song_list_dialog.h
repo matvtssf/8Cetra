@@ -30,6 +30,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -140,6 +141,15 @@ class SongListDialog : public QDialog {
 
   void setPreviewStatus(bool playing);
 
+  // THE "OPEN GROUP" VERB (2026-12-06, the user's "allow a new button called 'Open Group'"). Mega Man 9/10
+  // store ONE song as FOUR documents (`SEQ_<song>_S1/_S2/_TR/_NO`, one per 2A03 channel), so this picker offers
+  // a second accept verb beside Open: it opens the highlighted row's whole group, consolidated onto new tracks
+  // of one song. The shell answers `query` for a row - does it belong to a group, and which documents - and the
+  // button shows only for such a row. Pressing it accepts the dialog with `groupOpenRequested()` true, which the
+  // shell reads after `exec()`; the dialog itself never loads anything.
+  void setGroupQuery(std::function<bool(int row, QString* detail)> query);
+  [[nodiscard]] bool groupOpenRequested() const noexcept { return groupOpenRequested_; }
+
  signals:
   void songSelected(int row);
   void previewPlayRequested(int row);
@@ -170,6 +180,8 @@ class SongListDialog : public QDialog {
   void onRowChanged(int row);
   void parseSelectedFile();
   void clearInfo();
+  // THE "OPEN GROUP" BUTTON'S VISIBILITY, from the shell's answer for `row` (see `setGroupQuery`).
+  void updateGroupButton(int row);
 
   // ---- the two-tab catalogue (docs/124 D1/D2) ------------------------------------------------
   // A legacy single-list setter turns the tabbed shape off; the dialog keeps it exactly as it was while
@@ -231,6 +243,11 @@ class SongListDialog : public QDialog {
 
   QTimer* parseTimer_ = nullptr;
   int lastParsedRow_ = -1;
+  // THE "OPEN GROUP" BUTTON and its state (2026-12-06). `groupQuery_` is the shell's answer for a row;
+  // `groupOpenRequested_` is what the button's accept carries back to the shell.
+  class QPushButton* groupOpenButton_ = nullptr;
+  bool groupOpenRequested_ = false;
+  std::function<bool(int, QString*)> groupQuery_;
 };
 
 }  // namespace akseq::ui

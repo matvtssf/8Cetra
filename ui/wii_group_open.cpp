@@ -1,0 +1,185 @@
+// Akao Sequencer — the Wii 2A03 channel-group open, the shell side of "Open Group" (2026-12-06).
+//
+// THE USER'S REPORT. "when a Mega Man 9 or 10 song is loaded, it loads the sequence in individual channels
+// because the original composer did it that way so that real time sound effects could mimic the channel
+// limitations of the 2A03 NES ... When MM9 or 10 is loaded, allow a new button called 'Open Group' which
+// opens all 4 sequences consolidated in order (s1/s2/TR/NO) so all sequences can play back together." The
+// button lives in the song-list preview modal, beside Open, and acts on the row the user highlighted.
+//
+// WHAT LIVES HERE. The shell entry points that verb needs: whether a CATALOGUE ROW of the loaded set belongs
+// to a channel group, which documents the group would consolidate (the button's hint), the open itself, the
+// accept branch the modal's button leads to, and a check hook that presses the real button. The import is
+// `codec::wii::importBrsarGroup` behind `ImportOptions::groupSequences`, and the result funnels through the
+// SAME `loadGcImportedSong` a single-document open uses, so a group document is adopted exactly like any other
+// song (hub score, bank, native material, velocities, effect rack, song list).
+//
+// WHY ITS OWN TRANSLATION UNIT. `shell.cpp` is the shared file several agents edit at once; keeping this
+// feature's shell code out of it means the group open can be built, reviewed and committed without touching
+// a line of it.
+
+#include "shell.h"
+
+#include "akseq/codec/wii/wii_import.h"
+#include "akseq/driver/registry.h"
+#include "io_dialogs.h"
+
+#include <QPushButton>
+#include <QStatusBar>
+
+namespace akseq::ui {
+
+namespace {
+
+// The BRSAR of the loaded Wii set, or nothing when the session's source is not a Wii JAudio2 set. `parseWiiSet`
+// answers with a span INTO `setBytes`, so this returns a view the caller must not outlive the session.
+[[nodiscard]] akseq::codec::wii::Result<std::span<const std::uint8_t>> loadedWiiBrsar(
+    const std::vector<std::uint8_t>& setBytes) {
+  if (setBytes.empty() || !akseq::codec::wii::looksLikeWiiSet(setBytes)) {
+    return {.error = {.code = akseq::base::Code::BadSignature,
+                      .detail = "the session's source is not a Wii JAudio2 set", .offset = 0}};
+  }
+  return akseq::codec::wii::parseWiiSet(setBytes);
+}
+
+}  // namespace
+
+bool MainWindow::canOpenWiiGroup(int row) const {
+  if (row < 0) return false;
+  const auto brsar = loadedWiiBrsar(gcSetBytes_);
+  if (!brsar.ok()) return false;
+  // A group needs the row's own document name to carry a channel suffix AND at least one sibling; the lookup
+  // refuses both by name, and a refusal is exactly "there is no group to open".
+  return akseq::codec::wii::listBrsarGroup(brsar.value, row).ok();
+}
+
+QString MainWindow::wiiGroupDetail(int row) const {
+  if (row < 0) return QString();
+  const auto brsar = loadedWiiBrsar(gcSetBytes_);
+  if (!brsar.ok()) return QString();
+  const auto members = akseq::codec::wii::listBrsarGroup(brsar.value, row);
+  if (!members.ok()) return QString();
+  QStringList parts;
+  parts.reserve(static_cast<int>(members.value.size()));
+  for (const akseq::codec::wii::WiiGroupMember& member : members.value) {
+    parts << QString::fromStdString(member.part);
+  }
+  return parts.join(QStringLiteral(" / "));
+}
+
+bool MainWindow::openWiiGroup(int row, QString* error) {
+  if (error != nullptr) error->clear();
+  if (!canOpenWiiGroup(row)) {
+    if (error != nullptr) {
+      *error = QString::fromStdString(akseq::loc::tr("songlist.group.open.none"));
+    }
+    return false;
+  }
+  // THE SAME UNSAVED-EDIT QUESTION EVERY OTHER OPEN ASKS. A group open replaces the session's document, so
+  // an edited song must not be thrown away without the user's answer.
+  if (isSongUnsaved() && !suppressModals_) {
+    UnsavedChangesDialog dlg(theme_, this);
+    if (dlg.exec() != QDialog::Accepted) return false;
+  }
+  stopSongListPreview();
+
+  const akseq::driver::InputDriver* gcDriver = nullptr;
+  for (const akseq::driver::InputDriver* driver : akseq::driver::inputDrivers()) {
+    if (driver->id() == "gc") gcDriver = driver;
+  }
+  if (gcDriver == nullptr) {
+    if (error != nullptr) *error = QStringLiteral("the gc input driver is not registered in this build");
+    return false;
+  }
+
+  const std::string rowTitle =
+      (row < static_cast<int>(gcSongTitles_.size())) ? gcSongTitles_[static_cast<std::size_t>(row)]
+                                                     : std::string();
+  akseq::driver::InputBytes input;
+  input.kind = akseq::driver::InputKind::SetImage;
+  input.image = gcSetBytes_;
+  akseq::driver::ImportOptions options;
+  options.sourceSlot = row;
+  options.groupSequences = true;
+  auto imported = runWithLoadingProgress(
+      QString::fromStdString(akseq::loc::tr("progress.gc.importing", {{"title", rowTitle}})),
+      QString::fromStdString(gcSourcePath_.filename().string()),
+      [&](akseq::ui::LoadingProgressReporter&) { return gcDriver->read(input, options); });
+  if (!imported.ok()) {
+    if (error != nullptr) *error = QString::fromStdString(imported.error.detail);
+    return false;
+  }
+
+  // THE TITLE IS THE GROUP'S OWN — the base name its documents share (`SEQ_STAGESELECT`), not the row that was
+  // highlighted (`SEQ_STAGESELECT_S1`) — so the window and the Song Info pane name what is actually on screen.
+  const std::string title = imported.value.songName;
+  const std::size_t tracks = imported.value.hubScore.tracks.size();
+  std::size_t documents = 0;
+  {
+    // The member count for the status line, read from the same lookup that decided the group exists rather
+    // than parsed back out of a rendered string.
+    const auto brsar = loadedWiiBrsar(gcSetBytes_);
+    if (brsar.ok()) {
+      const auto members = akseq::codec::wii::listBrsarGroup(brsar.value, row);
+      if (members.ok()) documents = members.value.size();
+    }
+  }
+  const std::string provenance = "gc: " + gcSourcePath_.string();
+  if (!loadGcImportedSong(std::move(imported.value), title, provenance, row, error)) return false;
+  statusBar()->showMessage(
+      QString::fromStdString(akseq::loc::tr("status.gc.group", {{"title", title},
+                                                                {"documents", std::to_string(documents)},
+                                                                {"tracks", std::to_string(tracks)}})),
+      8000);
+  return true;
+}
+
+bool MainWindow::applyGroupOpenFromDialog(SongListDialog& dialog, QString* error) {
+  if (!dialog.groupOpenRequested()) {
+    if (error != nullptr) *error = QStringLiteral("the dialog was not accepted with Open Group");
+    return false;
+  }
+  return openWiiGroup(dialog.selectedRow(), error);
+}
+
+// A CHECK HOOK, NOT A SECOND PATH. The modal is what a user presses, and a headless run cannot press it, so
+// this builds the SAME dialog `showSongListDialog` builds for a GameCube/Wii set, seeds it on row 0 and clicks
+// the real button; the accept branch it then runs is `applyGroupOpenFromDialog`, the one the shell runs after
+// `exec()`. A check that called `openWiiGroup` directly would pass with the button unwired, which is exactly
+// the defect this shape exists to catch.
+bool MainWindow::clickOpenGroupForCheck(QString* report) {
+  if (report != nullptr) report->clear();
+  const auto fail = [report](const char* why) {
+    if (report != nullptr) *report = QStringLiteral("open-group: FAIL ") + QString::fromLatin1(why);
+    return false;
+  };
+  if (gcSetBytes_.empty() || gcSongTitles_.empty()) return fail("no GameCube/Wii set is installed");
+  SongListDialog dialog(theme_, SongListDialog::Mode::Gc, this);
+  dialog.setGroupQuery([this](int row, QString* detail) {
+    if (!canOpenWiiGroup(row)) return false;
+    if (detail != nullptr) *detail = wiiGroupDetail(row);
+    return true;
+  });
+  dialog.setCatalogSongs(gcCollectionCatalog(), SongListDialog::Mode::Gc, {}, "gc", 0, -1);
+  auto* button = dialog.findChild<QPushButton*>(QStringLiteral("songListGroupOpen"));
+  if (button == nullptr) return fail("the song-list modal has no Open Group button");
+  // `isHidden()`, not `isVisible()`: the check never shows the modal, so the button's own state is the fact.
+  if (button->isHidden()) return fail("the Open Group button is not offered for row 0");
+  button->click();
+  if (!dialog.groupOpenRequested()) return fail("the button did not carry its intent to the shell");
+  QString error;
+  if (!applyGroupOpenFromDialog(dialog, &error)) {
+    return fail(error.isEmpty() ? "the group did not open" : error.toUtf8().constData());
+  }
+  std::size_t notes = 0;
+  for (const akseq::hub::HubTrack& track : sessionHubScore_.tracks) notes += track.notes.size();
+  if (report != nullptr) {
+    *report = QStringLiteral("open-group: PASS row %1 -> %2, %3 track(s), %4 note(s)")
+                  .arg(dialog.selectedRow())
+                  .arg(QString::fromStdString(songDisplayTitle_))
+                  .arg(static_cast<qulonglong>(sessionHubScore_.tracks.size()))
+                  .arg(static_cast<qulonglong>(notes));
+  }
+  return true;
+}
+
+}  // namespace akseq::ui

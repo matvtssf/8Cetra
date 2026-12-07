@@ -188,6 +188,9 @@ set(AKSEQ_UI_SOURCES
   svg_icons.cpp
   shell.h
   shell.cpp
+  # THE WII 2A03 CHANNEL-GROUP OPEN (Mega Man 9/10's _S1/_S2/_TR/_NO documents, 2026-12-06): the shell side of
+  # the Song Info "Open Group" button, kept out of shell.cpp so the feature does not touch the shared file.
+  wii_group_open.cpp
   playback.h
   playback.cpp
   arrangement_view.h

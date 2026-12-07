@@ -17119,7 +17119,8 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       "song.card.memory.title", "song.card.memory.titleChip", "song.card.reverb.badge", "song.card.reverb.titleEcho",
       "song.card.reverb.titleReverb", "song.importNote", "song.importNote.class.approximated",
       "song.importNote.class.generic", "song.importNote.class.tally", "song.importNote.class.truncated",
-      "song.importNote.hint", "song.kpi.length.sub", "song.kpi.notes.sub", "song.kpi.tempo.sub",
+      "song.importNote.hint", "songlist.group.open", "songlist.group.open.hint", "songlist.group.open.none",
+      "status.gc.group", "song.kpi.length.sub", "song.kpi.notes.sub", "song.kpi.tempo.sub",
       "song.kpi.tracks.sub", "song.row.allocBudget", "song.row.allocRule", "song.row.allocRule.hint",
       "song.row.docState", "song.row.driverArch", "song.row.driverArch.hint", "song.row.loopRange",
       "song.row.loopState", "song.row.polyphony", "song.row.reverb.buffer", "song.row.reverb.delay",
@@ -17324,6 +17325,9 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
         {"block", "16"},
         {"title", "Prelude"},
         {"folder", "music"},
+        // The channel-group status line's own hole (song.group.open / status.gc.group), so the sentence this
+        // flag prints never shows a literal {documents}.
+        {"documents", "4"},
     };
     for (const auto& [name, value] : extra) subs.push_back({name, value});
     const std::string text = akseq::loc::tr(key, std::span<const akseq::loc::Substitution>(subs));
@@ -23108,6 +23112,13 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     // photograph of it is the evidence for that path. Built from the same catalogue the route installs.
     if (driverId_ == "gc" && !gcSongTitles_.empty()) {
       auto* dialog = new SongListDialog(theme_, SongListDialog::Mode::Gc, this);
+      // THE SAME GROUP QUERY `showSongListDialog` installs, so the photographed modal is the modal a user
+      // gets - with its "Open Group" button offered for a channel-group row rather than missing from it.
+      dialog->setGroupQuery([this](int row, QString* detail) {
+        if (!canOpenWiiGroup(row)) return false;
+        if (detail != nullptr) *detail = wiiGroupDetail(row);
+        return true;
+      });
       dialog->setCatalogSongs(gcCollectionCatalog(), SongListDialog::Mode::Gc, {}, "gc",
                               gcActiveSongIndex_, -1);
       return dialog;
@@ -29494,6 +29505,14 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
   }
   SongListDialog dialog(theme_, mode, this);
   activeSongListDialog_ = &dialog;
+  // THE CHANNEL-GROUP QUERY (2026-12-06): the dialog asks whether the highlighted row belongs to a group of
+  // documents that make up ONE song (Mega Man 9/10's `_S1/_S2/_TR/_NO`), and shows its "Open Group" button
+  // only then. Every source without such a split answers "no", so the button never appears for them.
+  dialog.setGroupQuery([this](int row, QString* detail) {
+    if (!canOpenWiiGroup(row)) return false;
+    if (detail != nullptr) *detail = wiiGroupDetail(row);
+    return true;
+  });
 
   const auto onPreviewPlay = [this, &dialog](int row) {
     previewPlaySong(row);
@@ -29552,6 +29571,17 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
   if (dialogRes != QDialog::Accepted) return false;
   const int row = dialog.selectedRow();
   if (row < 0) return false;
+  // THE "OPEN GROUP" VERB (2026-12-06): the same accepted row, opened as its whole channel group instead of
+  // the one document. The dialog only carried the intent; the load is the shell's, and a refusal is reported
+  // rather than swallowed.
+  if (dialog.groupOpenRequested()) {
+    QString groupError;
+    const bool opened = applyGroupOpenFromDialog(dialog, &groupError);
+    if (!opened && !groupError.isEmpty()) {
+      statusBar()->showMessage(uiText("status.load.failed", {{"detail", groupError.toStdString()}}));
+    }
+    return opened;
+  }
   // THE ACCEPTED ROW'S OWN KIND AND FAMILY HANDLE (docs/124 D3). A row number alone no longer identifies
   // a song: the same number exists in both tabs, so the catalogue row is what the load reads. A null row
   // can only happen in folder mode, which is the path-indexed fallback below.

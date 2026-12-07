@@ -86,6 +86,10 @@ struct CommandLineOptions {
   // Samples tab through the shipping audition path (the same one the keyboard strip triggers) and report
   // whether the sandbox renderer is playing and how loud the rendered audio is.
   QCommandLineOption gcAuditionSampleOption{QStringLiteral("uninitialised")};
+  // THE "OPEN GROUP" BUTTON, PRESSED (2026-12-06): with --gc-set, click the Song Info pane's own button so the
+  // shipped wiring (button -> groupOpenRequested -> openWiiGroup) is what runs, and print what the session holds
+  // afterwards. A screenshot proves the button is offered; this proves it OPENS the group.
+  QCommandLineOption gcOpenGroupOption{QStringLiteral("uninitialised")};
   // THE PLAYSTATION NON-AKAO IMPORT ROUND'S headless integration check (2026-10-20, docs/100-105): opens
   // one document per family through the same `openSong` path a Song List click uses, and asserts the
   // session state the user's imports depend on (source driver id, notes, sample bank, default ff9 target).

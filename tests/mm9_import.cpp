@@ -227,6 +227,18 @@ int main() {
                   group.value.title.c_str(), group.value.noteCount, group.value.trackCount,
                   group.value.score.samples.size(), groupEnergy);
     }
+
+    // THE GROUP IS THE SAME WHICHEVER CHANNEL WAS LOADED. "Open Group" is offered on every member, so opening
+    // the NOISE document must still lay the tracks out S1, S2, TR, NO: the order is the composer's channel
+    // order, not the order the rows happen to be browsed in.
+    auto fromNoise = akseq::codec::wii::listBrsarGroup(brsar.value, 3);
+    check(fromNoise.ok() && fromNoise.value.size() == 4 && fromNoise.value.front().part == "S1" &&
+              fromNoise.value.back().part == "NO",
+          "a group opened from its NOISE document is still ordered S1, S2, TR, NO");
+    auto noiseGroup = akseq::codec::wii::importBrsarGroup(brsar.value, 3);
+    check(noiseGroup.ok() && noiseGroup.value.noteCount == memberNotes &&
+              noiseGroup.value.trackCount == memberTracks,
+          "the consolidated document is the same whichever channel document was loaded");
   }
   }  // haveMm9
 

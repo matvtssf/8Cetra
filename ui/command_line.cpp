@@ -142,6 +142,14 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
                      "print whether the sandbox is playing and its rendered peak."),
       QStringLiteral("N"));
   parser.addOption(opts.gcAuditionSampleOption);
+  // THE "OPEN GROUP" BUTTON'S OWN CLICK (2026-12-06): the Song Info pane's button is the only way a user opens a
+  // channel group, and a headless run cannot press it. This presses the SAME widget, so the connection, the signal
+  // and `openWiiGroup` are all part of what the check exercises.
+  opts.gcOpenGroupOption = QCommandLineOption(
+      QStringLiteral("gc-open-group"),
+      QStringLiteral("With --gc-set, press the Song Info pane's Open Group button and print the session's "
+                     "document afterwards (title, tracks, notes)."));
+  parser.addOption(opts.gcOpenGroupOption);
   // EXPORT THE PSF WITHOUT A DIALOG. The export was reachable only through the Export dialog's PSF
   // tab, so no script could check what the file it writes actually CONTAINS - which is exactly where
   // the two reported defects lived ("the PSF export still exports the FF7 samples even though we've

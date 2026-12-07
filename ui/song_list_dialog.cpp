@@ -264,6 +264,20 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   auto* cancel = new QPushButton(QString::fromStdString(akseq::loc::tr("dialog.cancel")), this);
   connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
   buttons->addWidget(cancel);
+  // THE "OPEN GROUP" VERB (2026-12-06, the user's "allow a new button called 'Open Group'"). It sits beside
+  // Open because it is Open's sibling for a source whose composer split one song into channel documents
+  // (Mega Man 9/10's `_S1/_S2/_TR/_NO`): the same highlighted row, opened as its whole group. Hidden until the
+  // shell's query says the row belongs to one, so no other source ever sees it. Its accept carries the intent
+  // (`groupOpenRequested()`) back to the shell, which owns the load.
+  groupOpenButton_ = new QPushButton(QString::fromStdString(akseq::loc::tr("songlist.group.open")), this);
+  groupOpenButton_->setObjectName(QStringLiteral("songListGroupOpen"));
+  groupOpenButton_->setCursor(Qt::PointingHandCursor);
+  groupOpenButton_->setVisible(false);
+  connect(groupOpenButton_, &QPushButton::clicked, this, [this]() {
+    groupOpenRequested_ = true;
+    accept();
+  });
+  buttons->addWidget(groupOpenButton_);
   auto* acceptButton = new QPushButton(QString::fromStdString(akseq::loc::tr("action.open")), this);
   acceptButton->setObjectName(QStringLiteral("primaryButton"));
   acceptButton->setDefault(true);
@@ -844,10 +858,31 @@ void SongListDialog::setPreviewStatus(bool playing) {
   }
 }
 
+// THE "OPEN GROUP" QUERY (2026-12-06). The shell owns what a channel group IS; the dialog only asks and shows
+// its button for a row that has one. Setting the query re-evaluates the row the list is already on, so a dialog
+// whose rows were filled before the shell answered cannot keep a stale button.
+void SongListDialog::setGroupQuery(std::function<bool(int row, QString* detail)> query) {
+  groupQuery_ = std::move(query);
+  updateGroupButton(selectedRow());
+}
+
+void SongListDialog::updateGroupButton(int row) {
+  if (groupOpenButton_ == nullptr) return;
+  QString detail;
+  const bool offered = row >= 0 && groupQuery_ && groupQuery_(row, &detail);
+  if (offered) {
+    groupOpenButton_->setToolTip(QString::fromStdString(
+        akseq::loc::tr("songlist.group.open.hint", {{"detail", detail.toStdString()}})));
+  }
+  groupOpenButton_->setVisible(offered);
+}
+
 void SongListDialog::onRowChanged(int row) {
   if (playPreviewBtn_ != nullptr) {
     playPreviewBtn_->setEnabled(row >= 0);
   }
+  // The group verb follows the highlighted row, so moving off a channel document hides it again.
+  updateGroupButton(row);
   if (row < 0) {
     // A cleared catalogued list is the empty-tab state: hide every field rather than leave the last
     // row's captions over blank values.

@@ -444,6 +444,15 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
       if (!auditionOk) return 1;
     }
+    // THE "OPEN GROUP" BUTTON, PRESSED (2026-12-06): the song-list modal's own button, through the same accept
+    // branch the shell runs after `exec()`. A failure is a failed check, not a note.
+    if (parser.isSet(opts.gcOpenGroupOption)) {
+      QString groupReport;
+      const bool groupOk = window.clickOpenGroupForCheck(&groupReport);
+      std::printf("%s\n", groupReport.toUtf8().constData());
+      std::fflush(stdout);
+      if (!groupOk) return 1;
+    }
     std::fflush(stdout);
   }
 
