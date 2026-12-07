@@ -9529,10 +9529,7 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error, boo
     const std::string targetId = project.targetDriver.empty() ? driverId_ : project.targetDriver;
     const akseq::config::PlaybackEngine targetEngine =
         akseq::config::playbackProfileForDriver(targetId).engine;
-    akseq::hub::PsxRealizeOptions realizeOpts;
-    realizeOpts.sourceDriverId = driverId_;
-    realizeOpts.targetDriverId = targetId;
-    akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(sessionHubScore_, realizeOpts);
+    akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(sessionHubScore_);
     if (targetEngine == akseq::config::PlaybackEngine::Sdsp ||
         targetEngine == akseq::config::PlaybackEngine::NesApu ||
         targetEngine == akseq::config::PlaybackEngine::SoftwareMixer ||
@@ -11484,10 +11481,7 @@ bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QSt
   // handed the HUB'S OWN realization - the central format is what gets baked. The detail names it.
   std::shared_ptr<const akseq::codec::akao::Sequence> exportModelCopy;
   if (psfOutputDriverId_ == "ff7" && sessionHubDisagreesWithDocument()) {
-    akseq::hub::PsxRealizeOptions realizeOpts;
-    realizeOpts.sourceDriverId = driverId_;
-    realizeOpts.targetDriverId = "ff7";
-    akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(sessionHubScore_, realizeOpts);
+    akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(sessionHubScore_);
     if (realized.ok) {
       exportModelCopy =
           std::make_shared<const akseq::codec::akao::Sequence>(std::move(realized.sequence));
@@ -12244,7 +12238,7 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   // THE DIALOG'S TAGS GO INTO THE FILE, through the same seconds formatting the FF7 path uses, applied by
   // the writer LAST so a container rebuild cannot discard them.
   const auto secondsTag = [](double seconds) {
-    const int whole = static_cast<int>(std::ceil(seconds));
+    const int whole = static_cast<int>(seconds + 0.5);
     return QStringLiteral("%1:%2").arg(whole / 60).arg(whole % 60, 2, 10, QLatin1Char('0')).toStdString();
   };
   QString tagTitle = psfTagTitle_.isEmpty() ? exportTitleFallback() : psfTagTitle_;

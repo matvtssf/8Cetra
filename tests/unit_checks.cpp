@@ -19,7 +19,6 @@
 #include "akseq/play/spu2_renderer.h"
 #include "akseq/hub/source_byte_projection.h"
 #include "akseq/codec/akao/akao_seq.h"
-#include "akseq/play/player.h"
 
 #include <cmath>
 #include <cstdio>
@@ -1029,108 +1028,6 @@ int main() {
               ? "merged"
               : "clobbered",
           "merged");
-  }
-
-  // ---- fitBankToSampleBudget & Player multi-region instrumentLayout + unboundedPitch --------------------
-  {
-    using namespace akseq;
-    std::vector<std::int16_t> pcmLow(280);
-    std::vector<std::int16_t> pcmHigh(280);
-    for (std::size_t i = 0; i < pcmLow.size(); ++i) {
-      pcmLow[i] = static_cast<std::int16_t>(12000.0 * std::sin(2.0 * 3.14159265358979323846 * static_cast<double>(i % 28) / 28.0));
-      pcmHigh[i] = static_cast<std::int16_t>(12000.0 * std::sin(2.0 * 3.14159265358979323846 * static_cast<double>(i % 14) / 14.0));
-    }
-    const play::AdpcmStream encLow = play::encodeSpuAdpcm(pcmLow, 0);
-    const play::AdpcmStream encHigh = play::encodeSpuAdpcm(pcmHigh, 0);
-
-    play::AkaoBank bank;
-    bank.spuDest = 0x1000;
-    const std::uint32_t art0Start = bank.spuDest;
-    bank.samples.insert(bank.samples.end(), encLow.blocks.begin(), encLow.blocks.end());
-    const std::uint32_t art1Start = bank.spuDest + static_cast<std::uint32_t>(bank.samples.size());
-    bank.samples.insert(bank.samples.end(), encHigh.blocks.begin(), encHigh.blocks.end());
-    const std::uint32_t art2Start = bank.spuDest + static_cast<std::uint32_t>(bank.samples.size());
-    bank.samples.insert(bank.samples.end(), encLow.blocks.begin(), encLow.blocks.end());  // unused art 2
-
-    auto makeArt = [](std::uint32_t start, int unityKey) {
-      play::AkaoArticulation art;
-      art.spuStart = start;
-      art.spuLoop = start;
-      art.unityKey = unityKey;
-      art.storedRateHz = 32000;
-      art.adsrFields = {0, 15, 15, 127, 8, 0, 3, 4};
-      art.adsr = play::adsrFromFields(art.adsrFields.data());
-      return art;
-    };
-    bank.articulations.push_back(makeArt(art0Start, 53));
-    bank.articulations.push_back(makeArt(art1Start, 72));
-    bank.articulations.push_back(makeArt(art2Start, 96));
-    bank.programMap.push_back(0);
-    config::BankInstrumentLayout layout;
-    layout.regions.push_back(config::BankRegionLayout{0, 0, 56});
-    layout.regions.push_back(config::BankRegionLayout{1, 57, 127});
-    layout.regions.push_back(config::BankRegionLayout{2, 120, 127});  // unplayed
-    bank.instrumentLayout.push_back(layout);
-
-    codec::akao::Sequence seq;
-    seq.ppqn = 48;
-    seq.length = 8192;
-    seq.size = 8192;
-    codec::akao::Track tr;
-    tr.endTick = 96;
-    tr.reachedEnd = true;
-    std::uint32_t nextOff = 0x20;
-    auto pushEv = [&](std::uint8_t op, codec::akao::Category cat, std::int32_t tick, std::int32_t key,
-                      std::int32_t dur, std::uint16_t rawVal) {
-      codec::akao::Event e;
-      e.offset = nextOff++;
-      e.opcode = op;
-      e.category = cat;
-      e.tick = tick;
-      e.key = key;
-      e.duration = dur;
-      e.deltaTime = dur;
-      e.operandBytes = (op == 0xE8) ? 2 : (cat == codec::akao::Category::Note ? 0 : 1);
-      e.operand = rawVal;
-      e.raw[0] = static_cast<std::uint8_t>(rawVal & 0xFFu);
-      e.raw[1] = static_cast<std::uint8_t>((rawVal >> 8) & 0xFFu);
-      tr.events.push_back(e);
-    };
-    pushEv(0xE8, codec::akao::Category::Tempo, 0, 0, 0, 26000);
-    pushEv(0xA3, codec::akao::Category::Control, 0, 0, 0, 127);
-    pushEv(0xA1, codec::akao::Category::Control, 0, 0, 0, 0);
-    pushEv(0x00, codec::akao::Category::Note, 0, 48, 24, 0);   // selects region 0 (art 0)
-    pushEv(0x00, codec::akao::Category::Note, 48, 96, 24, 0);  // selects region 1 (art 1), > +24 st over root 53!
-    seq.tracks.push_back(tr);
-
-    play::BankFitReport fitReport;
-    const play::AkaoBank fitted = play::fitBankToSampleBudget(bank, seq, 4096, &fitReport);
-    check("fitBankToSampleBudget preserves multi-region instrumentLayout entries used by sequence keys",
-          fitted.articulations.size() == 2 && fitted.instrumentLayout.size() == 1 &&
-                  fitted.instrumentLayout[0].regions.size() >= 2
-              ? "ok"
-              : "dropped",
-          "ok");
-
-    // Verify unboundedPitch avoids clamping a 32 kHz-stored sample above snesStepLimit.
-    const std::uint16_t clamped = fitted.pitchFor(96, 0, 48000, false, false);
-    const std::uint16_t unbounded = fitted.pitchFor(96, 0, 48000, false, true);
-    check("AkaoBank::pitchFor: unboundedPitch bypasses SNES step ceiling on extreme upward transposes",
-          unbounded > clamped && unbounded > 0x4000u ? "unbounded" : "clamped", "unbounded");
-
-    play::PlayerOptions opts;
-    opts.sampleRate = 48000;
-    opts.playbackSeconds = 0.0;
-    opts.fadeSeconds = 0.0;
-    opts.loop = false;
-    opts.unboundedPitch = true;
-    opts.bank = std::make_shared<const play::AkaoBank>(fitted);
-    play::Player player(seq, opts);
-    std::vector<std::int16_t> pcm(48000 * 2, 0);
-    player.render(pcm.data(), 48000);
-    std::int32_t peak = 0;
-    for (std::int16_t s : pcm) peak = std::max(peak, std::abs(static_cast<std::int32_t>(s)));
-    check("Player renders audible output across multi-region notes", peak > 10 ? "audible" : "silent", "audible");
   }
 
   std::printf("\n----------------------------------------\n");

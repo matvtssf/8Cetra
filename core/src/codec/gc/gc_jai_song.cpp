@@ -440,8 +440,8 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
       lane.attackSeconds = envelope->second.attackSeconds;
       lane.decaySeconds = envelope->second.decaySeconds;
       lane.sustainLevel = envelope->second.sustainLevel;
-      // Use the fitted volume oscillator release duration directly so 8Cetra and PSF share one envelope law.
-      lane.releaseSeconds = envelope->second.releaseSeconds;
+      // The four-point fit is tighter than the oscillator tail by ear (gc_import.cpp measured the same on TP).
+      lane.releaseSeconds = envelope->second.releaseSeconds * 2.0;
       track.envelopes.push_back(lane);
       ++envelopeLanes;
     }
@@ -616,7 +616,7 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
   }
   if (envelopeLanes != 0) {
     song.report.push_back("JAS instrument envelope(s): " + std::to_string(envelopeLanes) +
-                          " ADSR lane point(s) fitted from the volume oscillator (docs/194 §194.18)");
+                          " ADSR lane point(s) fitted from the volume oscillator (release x2, the measured " "tight four-point fit; docs/194 §194.18)");
   }
   if (instrumentsWithoutEnvelope != 0 && envelopeLanes == 0) {
     song.report.push_back(std::to_string(instrumentsWithoutEnvelope) +

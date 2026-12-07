@@ -953,9 +953,9 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               ++projectedTypedPoints;
               break;
             }
-            case 0xB7: {  // attack mode: hardware uses 1=linear, 5=exponential (bit 2 selects exponential)
+            case 0xB7: {  // attack mode: only the exponential/linear bit is carried by schema v1
               HubAdsrLane& lane = envelopeAt(event.tick);
-              lane.exponentialAttack = (event.raw[0] & 0x04u) != 0;
+              lane.exponentialAttack = event.raw[0] != 0;
               const auto rate = attackRates.find(event.tick);
               if (rate != attackRates.end()) {
                 lane.attackSeconds = spuAttackSeconds(rate->second, lane.exponentialAttack);

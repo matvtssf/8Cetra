@@ -317,17 +317,18 @@ void testEveryClass(bool v3_2) {
   check(explicitTie != nullptr && explicitTie->raw[0] == 50,
         "tie with a 50-tick written duration became FC 32");
 
-  // THE LONG REST IS EXPANDED INTO A REST CHAIN, NOT DROPPED: 300 ticks = a 255-tick chunk (0xFF)
-  // plus a 45-tick remainder, avoiding byte 0x00 (which real FF9 MIPS treats as unset = 192 ticks).
+  // THE LONG REST IS EXPANDED INTO A REST CHAIN, NOT DROPPED: 300 ticks = a 256-tick chunk (byte 0)
+  // plus a 44-tick remainder, each carrying its own tick so a re-import folds them into one 300-tick
+  // rest (docs/71 Section 2's explicit-length family).
   std::vector<const Event*> longRests;
   for (const Event& event : mapped.sequence.tracks[1].events) {
     if (event.opcode == 0xFD) longRests.push_back(&event);
   }
   check(longRests.size() == 2, "a 300-tick rest becomes two explicit-length rest chunks");
   if (longRests.size() == 2) {
-    check(longRests[0]->raw[0] == 255, "the first rest chunk carries the 255-tick byte (0xFF, never 0)");
-    check(longRests[1]->raw[0] == 45, "the second rest chunk carries the 45-tick remainder");
-    check(longRests[0]->tick == 0 && longRests[1]->tick == 255,
+    check(longRests[0]->raw[0] == 0, "the first rest chunk carries the 256-tick byte (0)");
+    check(longRests[1]->raw[0] == 44, "the second rest chunk carries the 44-tick remainder");
+    check(longRests[0]->tick == 0 && longRests[1]->tick == 256,
           "the rest chunks carry their own tick (the chain costs no clock drift)");
   }
 

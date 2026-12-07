@@ -797,8 +797,7 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
   options.loop = false;
   applySourcePitchPolicy(options, playbackTargetDriverId_, playbackSourceDriverId_);
   const bool n64Target = playbackTargetDriverId_ == "n64";
-  if (n64ReverbSystem_ >= 0 || n64Target || playbackSourceDriverId_ == "n64" ||
-      playbackSourceDriverId_ == "gc" || playbackTargetDriverId_ == "gc") {
+  if (n64ReverbSystem_ >= 0 || n64Target || playbackSourceDriverId_ == "n64") {
     options.unboundedPitch = true;
   }
   if (auditionReverb > 0 && (n64ReverbSystem_ >= 0 || n64Target)) {
@@ -1032,8 +1031,7 @@ void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::pla
   options.directArticulation = static_cast<std::size_t>(sampleId);
   applySourcePitchPolicy(options, playbackTargetDriverId_, playbackSourceDriverId_);
   const bool n64Target = playbackTargetDriverId_ == "n64";
-  if (n64ReverbSystem_ >= 0 || n64Target || playbackSourceDriverId_ == "n64" ||
-      playbackSourceDriverId_ == "gc" || playbackTargetDriverId_ == "gc") {
+  if (n64ReverbSystem_ >= 0 || n64Target || playbackSourceDriverId_ == "n64") {
     options.unboundedPitch = true;
   }
   if (auditionReverb > 0 && (n64ReverbSystem_ >= 0 || n64Target)) {
@@ -1178,8 +1176,7 @@ void Playback::stopAudition() {
     options.directArticulation =
         auditionDirectArticulation_ >= 0 ? static_cast<std::size_t>(auditionDirectArticulation_) : SIZE_MAX;
     applySourcePitchPolicy(options, playbackTargetDriverId_, playbackSourceDriverId_);
-    if (n64ReverbSystem_ >= 0 || playbackTargetDriverId_ == "n64" || playbackSourceDriverId_ == "n64" ||
-        playbackSourceDriverId_ == "gc" || playbackTargetDriverId_ == "gc") {
+    if (n64ReverbSystem_ >= 0 || playbackTargetDriverId_ == "n64" || playbackSourceDriverId_ == "n64") {
       options.unboundedPitch = true;
     }
     if (n64ReverbSystem_ >= 0 || playbackTargetDriverId_ == "n64") {
@@ -2431,8 +2428,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // ELEVEN semitones of the song's range were clamped - the wrong pitch (and the odd level) on exactly the high
   // harp notes the user reported. An N64 import was authored for the N64's pitch range; the fallback is a rendering
   // choice, so the range follows the source.
-  if (n64ReverbSystem >= 0 || declaredPlayback.reverb == akseq::config::PlaybackReverb::N64AlAuxBus ||
-      playbackSourceDriverId_ == "gc" || playbackTargetDriverId_ == "gc") {
+  if (n64ReverbSystem >= 0 || declaredPlayback.reverb == akseq::config::PlaybackReverb::N64AlAuxBus) {
     options.unboundedPitch = true;
   }
   if (n64ReverbSystem >= 0) {

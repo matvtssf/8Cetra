@@ -414,20 +414,6 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
     // THE LEVEL LANES (docs/189 C/D): volume/expression/pan and their fades become the AKAO model's own level commands,
     // and the per-track reverb send becomes `0xC2`/`0xC3`. The operands are the model's units (volume/expression 0..127,
     // pan 0..127 with 64 centre). TYPED lanes have no measured inverse here and stay NAMED at the end.
-    std::vector<HubNote> sortedNotes = hubTrack.notes;
-    std::stable_sort(sortedNotes.begin(), sortedNotes.end(),
-                     [](const HubNote& left, const HubNote& right) { return left.startTick < right.startTick; });
-
-    const bool supportsPerNoteVelocity =
-        options.targetDriverId == "it" || options.targetDriverId == "ffx" ||
-        options.targetDriverId == "n64" || options.targetDriverId == "gc";
-    const bool scaleVolumeByVelocity = !options.targetDriverId.empty() && !supportsPerNoteVelocity;
-    struct StaticVolumePoint {
-      std::int32_t tick = 0;
-      double value = 1.0;
-    };
-    std::vector<StaticVolumePoint> staticVolumePoints;
-
     for (const HubControlPoint& control : hubTrack.controls) {
       Event event;
       event.category = Category::Control;
@@ -448,23 +434,15 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
       // VOLUME fade is approximated with `0xA9 ExpressionFade` (the same multiplicative level path) and NAMED.
       switch (control.param) {
         case HubLevelParam::Volume:
+          event.opcode = control.fadeTicks > 0 ? 0xA9 : 0xA3;
+          event.mnemonic = control.fadeTicks > 0 ? "ExpressionFade" : "Volume";
           if (control.fadeTicks > 0) {
-            event.opcode = 0xA9;
-            event.mnemonic = "ExpressionFade";
             event.raw[0] = static_cast<std::uint8_t>(std::min(control.fadeTicks, 255));
             event.raw[1] = level(control.value);
             event.operand = event.raw[0];
             event.operandBytes = 2;
             ++volumeFadesApproximated;
-          } else if (scaleVolumeByVelocity) {
-            // Static Volume points are merged with per-note velocity below so a target without native velocity
-            // receives one scaled 0xA3 Volume per volume/velocity change.
-            staticVolumePoints.push_back(StaticVolumePoint{event.tick, std::clamp(control.value, 0.0, 1.0)});
-            ++result.controlPointsRealized;
-            continue;
           } else {
-            event.opcode = 0xA3;
-            event.mnemonic = "Volume";
             event.raw[0] = level(control.value);
             event.operand = event.raw[0];
             event.operandBytes = 1;
@@ -671,134 +649,53 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
     // THE ADSR ENVELOPE LANE (docs/189 C/D, docs/214): realize through the shared target ADSR matrix
     // (`akaoAdsrSpecForTarget`) so bank articulations and per-note AKAO stream commands agree on rates
     // and mode flags (`0xB7`/`0xBB`/`0xBF`) for the selected output driver.
-    // FF7/FF8/FF9 hardware checks exact mode operands (0xB7: 1=lin/5=exp; 0xBB: 1/3/5/7; 0xBF: 3=lin/7=exp),
-    // which simultaneously satisfy `Player` (& 4 / & 2 bitmask checks).
     for (const HubAdsrLane& lane : hubTrack.envelopes) {
       const std::int32_t tick = std::max<std::int32_t>(0, lane.tick);
       const AkaoTargetAdsrSpec spec = akaoAdsrSpecForTarget(lane, options.targetDriverId);
       track.events.push_back(makeControl(tick, 0xAD, "AdsrAttackRate", spec.fields[0]));
       if (spec.emitModes) {
-        const auto attackMode = static_cast<std::uint8_t>((spec.fields[5] & 0x04u) != 0 ? 5u : 1u);
-        track.events.push_back(makeControl(tick, 0xB7, "AdsrAttackMode", attackMode));
+        track.events.push_back(makeControl(tick, 0xB7, "AdsrAttackMode", spec.fields[5]));
       }
       track.events.push_back(makeControl(tick, 0xAE, "AdsrDecayRate", spec.fields[1]));
       track.events.push_back(makeControl(tick, 0xAF, "AdsrSustainLevel", spec.fields[2]));
       if (spec.emitSustainRate) {
         track.events.push_back(makeControl(tick, 0xB1, "AdsrSustainRate", spec.fields[3]));
         if (spec.emitModes) {
-          const auto sustainMode = static_cast<std::uint8_t>((spec.fields[6] & 0x06u) | 1u);
-          track.events.push_back(makeControl(tick, 0xBB, "AdsrSustainMode", sustainMode));
+          track.events.push_back(makeControl(tick, 0xBB, "AdsrSustainMode", spec.fields[6]));
         }
       }
       if (spec.emitRelease) {
         track.events.push_back(makeControl(tick, 0xB2, "AdsrReleaseRate", spec.fields[4]));
         if (spec.emitModes) {
-          const auto releaseMode = static_cast<std::uint8_t>((spec.fields[7] & 0x04u) != 0 ? 7u : 3u);
-          track.events.push_back(makeControl(tick, 0xBF, "AdsrReleaseMode", releaseMode));
+          track.events.push_back(makeControl(tick, 0xBF, "AdsrReleaseMode", spec.fields[7]));
         }
       }
       ++result.envelopePointsApproximated;
     }
-
-    if (scaleVolumeByVelocity) {
-      std::stable_sort(staticVolumePoints.begin(), staticVolumePoints.end(),
-                       [](const StaticVolumePoint& a, const StaticVolumePoint& b) { return a.tick < b.tick; });
-      const auto scaledVolumeByte = [](double baseVol, double velocity) {
-        const int scaled = static_cast<int>(std::llround(std::clamp(baseVol * velocity, 0.0, 1.0) * 127.0));
-        return (baseVol > 0.0 && velocity > 0.0 && scaled == 0) ? 1 : std::clamp(scaled, 0, 127);
-      };
-      double baseVolume = 1.0;
-      double activeVelocity = 1.0;
-      int emittedVolume = -1;
-      std::size_t ctrlIdx = 0;
-      std::size_t noteIdx = 0;
-      while (ctrlIdx < staticVolumePoints.size() || noteIdx < sortedNotes.size()) {
-        const std::int32_t nextCtrlTick =
-            ctrlIdx < staticVolumePoints.size() ? staticVolumePoints[ctrlIdx].tick
-                                                : std::numeric_limits<std::int32_t>::max();
-        const std::int32_t nextNoteTick = noteIdx < sortedNotes.size()
-                                              ? std::max<std::int32_t>(0, sortedNotes[noteIdx].startTick)
-                                              : std::numeric_limits<std::int32_t>::max();
-        if (nextCtrlTick < nextNoteTick) {
-          while (ctrlIdx < staticVolumePoints.size() && staticVolumePoints[ctrlIdx].tick == nextCtrlTick) {
-            baseVolume = staticVolumePoints[ctrlIdx].value;
-            ++ctrlIdx;
-          }
-          const int candidate = scaledVolumeByte(baseVolume, activeVelocity);
-          if (candidate != emittedVolume) {
-            track.events.push_back(makeControl(nextCtrlTick, 0xA3, "Volume", static_cast<std::uint8_t>(candidate)));
-            emittedVolume = candidate;
-          }
-        } else {
-          bool consumedCtrlAtNoteTick = false;
-          while (ctrlIdx < staticVolumePoints.size() && staticVolumePoints[ctrlIdx].tick == nextNoteTick) {
-            baseVolume = staticVolumePoints[ctrlIdx].value;
-            consumedCtrlAtNoteTick = true;
-            ++ctrlIdx;
-          }
-          activeVelocity =
-              sortedNotes[noteIdx].velocity > 0.0 ? std::clamp(sortedNotes[noteIdx].velocity, 0.0, 1.0) : 1.0;
-          const int candidate = scaledVolumeByte(baseVolume, activeVelocity);
-          const int effectiveCurrent = emittedVolume >= 0 ? emittedVolume : 127;
-          if ((consumedCtrlAtNoteTick || candidate != effectiveCurrent) && candidate != emittedVolume) {
-            track.events.push_back(makeControl(nextNoteTick, 0xA3, "Volume", static_cast<std::uint8_t>(candidate)));
-            emittedVolume = candidate;
-          }
-          while (noteIdx < sortedNotes.size() &&
-                 std::max<std::int32_t>(0, sortedNotes[noteIdx].startTick) == nextNoteTick) {
-            ++noteIdx;
-          }
-        }
-      }
-    }
-
-    const bool exactDurationTarget =
-        options.targetDriverId == "it" || options.targetDriverId == "ff8" || options.targetDriverId == "ff9";
-    for (std::size_t ni = 0; ni < sortedNotes.size(); ++ni) {
-      const HubNote& hubNote = sortedNotes[ni];
+    for (const HubNote& hubNote : hubTrack.notes) {
       Event event;
       event.category = Category::Note;
       // THE NOTE BYTE'S DURATION INDEX IS PART OF THE MODEL (docs/189 C/D): the FF7 encoder derives an image-less
       // note byte as `(key % 12) * 11 + (Event::opcode % 11)`, so the low part of `opcode` IS the duration index into
-      // the format's delta table (`akao_seq.cpp`'s table: {192,96,48,24,12,6,3,32,16,8,4}). On V3 targets (ff8/ff9)
-      // mapEffects emits exact explicit lengths (`0xF0..0xFB` + `0xFC`) without delta-table drift; on all targets the
-      // step cannot overrun the next note on the same track.
+      // the format's delta table (`akao_seq.cpp`'s table: {192,96,48,24,12,6,3,32,16,8,4}). A realized note therefore
+      // picks the nearest table entry, and the entry IS the duration the file plays; a hub duration that is not a table
+      // value is QUANTIZED and counted, never silently rounded to 1 tick (which is what an opcode of 0 would mean).
       static constexpr std::array<std::int32_t, 11> kDeltaTicks = {192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
       const std::int32_t wanted = std::max<std::int32_t>(1, hubNote.durationTicks);
-      const std::int32_t noteStartTick = std::max<std::int32_t>(0, hubNote.startTick);
-      const std::int32_t gapToNext =
-          (ni + 1 < sortedNotes.size())
-              ? std::max<std::int32_t>(0, std::max<std::int32_t>(0, sortedNotes[ni + 1].startTick) - noteStartTick)
-              : 0;
-      const std::int32_t cappedWanted = gapToNext > 0 ? std::min(wanted, gapToNext) : wanted;
       std::size_t durationIndex = 0;
-      if (gapToNext > 0 && !exactDurationTarget) {
-        bool foundFitting = false;
-        std::int32_t bestDistance = std::numeric_limits<std::int32_t>::max();
-        for (std::size_t i = 0; i < kDeltaTicks.size(); ++i) {
-          if (kDeltaTicks[i] > gapToNext) continue;
-          const std::int32_t distance = std::abs(kDeltaTicks[i] - wanted);
-          if (!foundFitting || distance < bestDistance) {
-            bestDistance = distance;
-            durationIndex = i;
-            foundFitting = true;
-          }
-        }
-        if (!foundFitting) durationIndex = 6;  // minimum table entry (3 ticks) when gapToNext < 3
-      } else {
-        std::int32_t bestDistance = std::numeric_limits<std::int32_t>::max();
-        for (std::size_t i = 0; i < kDeltaTicks.size(); ++i) {
-          const std::int32_t distance = std::abs(kDeltaTicks[i] - cappedWanted);
-          if (distance < bestDistance) {
-            bestDistance = distance;
-            durationIndex = i;
-          }
+      std::int32_t bestDistance = std::numeric_limits<std::int32_t>::max();
+      for (std::size_t i = 0; i < kDeltaTicks.size(); ++i) {
+        const std::int32_t distance = std::abs(kDeltaTicks[i] - wanted);
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          durationIndex = i;
         }
       }
-      if (!exactDurationTarget && kDeltaTicks[durationIndex] != wanted) ++quantizedDurations;
+      const bool exactItDuration = (options.targetDriverId == "it");
+      if (!exactItDuration && kDeltaTicks[durationIndex] != wanted) ++quantizedDurations;
       event.opcode = static_cast<std::uint8_t>(durationIndex);
       event.mnemonic = "Note";
-      event.tick = noteStartTick;
+      event.tick = std::max<std::int32_t>(0, hubNote.startTick);
       event.key = static_cast<int>(std::lround(hubNote.pitch));
       // THE HUB'S OWN VELOCITY: the central format states it per note, so an output must not drop it (AGENTS.md
       // section 16.2). 0 stays 0 = "no velocity stated"; otherwise 1..127.
@@ -807,7 +704,7 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
             std::clamp(std::lround(hubNote.velocity * 127.0), 1L, 127L));
       }
       if (static_cast<double>(event.key) != hubNote.pitch) ++fractionalPitches;
-      event.duration = exactDurationTarget ? cappedWanted : kDeltaTicks[durationIndex];
+      event.duration = exactItDuration ? wanted : kDeltaTicks[durationIndex];
       event.deltaTime = event.duration;
       track.events.push_back(event);
       ++result.notes;

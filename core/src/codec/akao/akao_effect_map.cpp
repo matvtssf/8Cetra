@@ -106,7 +106,7 @@ std::uint8_t tuningByteFrom(int value) {
 // events (then the note stays a one-byte opcode); every following chunk is a full 256-tick explicit tie
 // and the final chunk is the remainder. The note's total is exact: sum(chunks) == written.
 // ---------------------------------------------------------------------------------------------------
-constexpr std::int32_t kMaxExplicitSpanTicks = 255;  // FF9 MIPS treats explicit byte 0 as unset (192 ticks), never 256
+constexpr std::int32_t kMaxExplicitSpanTicks = 256;
 constexpr std::size_t kMaxExpansionChunks = 4096;  // a pathological span is refused, never allocated
 
 struct SpanChunk {
@@ -120,9 +120,10 @@ std::int32_t remainingChunkCount(std::int32_t remaining) noexcept {
   return (remaining + kMaxExplicitSpanTicks - 1) / kMaxExplicitSpanTicks;
 }
 
-// The explicit-length forms' one tick byte (1..255); never emit 0 because real FF9 MIPS treats 0 as unset (192 ticks).
+// The explicit-length forms' one tick byte; byte 0 means 256 ticks.
 std::uint8_t spanByte(std::int32_t ticks) noexcept {
-  return static_cast<std::uint8_t>(std::clamp<std::int32_t>(ticks, 1, kMaxExplicitSpanTicks));
+  return ticks >= kMaxExplicitSpanTicks ? static_cast<std::uint8_t>(0)
+                                        : static_cast<std::uint8_t>(ticks);
 }
 
 // The chunks of a NOTE whose written span is over 256 ticks (the caller guarantees `written > 256`).
@@ -280,9 +281,10 @@ MappedSequence mapEffects(const Sequence& source, AkaoVersion targetVersion,
             event.deltaTime = written;
             keep(std::move(event), si);
             out.report.identity++;
-          } else if (written >= 1 && written <= kMaxExplicitSpanTicks) {
+          } else if (written >= 1 && written <= 256) {
             event.opcode = static_cast<std::uint8_t>(0xF0 + op / 11);
-            setRaw(event, 1, spanByte(written));
+            setRaw(event, 1, written == 256 ? static_cast<std::uint8_t>(0)
+                                           : static_cast<std::uint8_t>(written));
             event.category = Category::Note;
             event.mnemonic = "Note (explicit length)";
             event.deltaTime = written;
@@ -344,9 +346,10 @@ MappedSequence mapEffects(const Sequence& source, AkaoVersion targetVersion,
             event.deltaTime = written;
             keep(std::move(event), si);
             out.report.identity++;
-          } else if (written >= 1 && written <= kMaxExplicitSpanTicks) {
+          } else if (written >= 1 && written <= 256) {
             event.opcode = 0xFC;
-            setRaw(event, 1, spanByte(written));
+            setRaw(event, 1, written == 256 ? static_cast<std::uint8_t>(0)
+                                           : static_cast<std::uint8_t>(written));
             event.category = Category::Tie;
             event.mnemonic = "Tie (explicit length)";
             event.deltaTime = written;
@@ -392,9 +395,10 @@ MappedSequence mapEffects(const Sequence& source, AkaoVersion targetVersion,
             event.deltaTime = written;
             keep(std::move(event), si);
             out.report.identity++;
-          } else if (written >= 1 && written <= kMaxExplicitSpanTicks) {
+          } else if (written >= 1 && written <= 256) {
             event.opcode = 0xFD;
-            setRaw(event, 1, spanByte(written));
+            setRaw(event, 1, written == 256 ? static_cast<std::uint8_t>(0)
+                                           : static_cast<std::uint8_t>(written));
             event.category = Category::Rest;
             event.mnemonic = "Rest (explicit length)";
             event.deltaTime = written;

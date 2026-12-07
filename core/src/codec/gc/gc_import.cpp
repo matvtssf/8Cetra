@@ -316,7 +316,8 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
       lane.attackSeconds = instrument->envelope.attackSeconds;
       lane.decaySeconds = instrument->envelope.decaySeconds;
       lane.sustainLevel = instrument->envelope.sustainLevel;
-      lane.releaseSeconds = instrument->envelope.releaseSeconds;
+      // The fitted four-point envelope release reads as too tight by ear (user, 2026-11-15: "ADSR R is a bit tight"); the bank's volume oscillator has a longer tail than the four-point fit keeps.
+      lane.releaseSeconds = instrument->envelope.releaseSeconds * 2.0;
       lane.exponentialAttack = false;
       track.envelopes.push_back(lane);
       ++envelopeLanes;

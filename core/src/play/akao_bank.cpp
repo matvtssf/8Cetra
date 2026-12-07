@@ -4306,9 +4306,8 @@ AkaoBank fitBankToSampleBudget(const AkaoBank& bank, const codec::akao::Sequence
   const std::size_t artCount = bank.articulations.size();
 
   // ---- 1. THE SONG'S PROGRAM USE, exactly as the Player and the target driver resolve it ----------
-  // A track starts on program 0; an `0xA1` sets its program; a note sounds whatever is in force. If the
-  // bank carries multi-sample `instrumentLayout` key regions for that program, mark the articulation(s)
-  // whose key range covers the sounding note so key-split instruments survive budget trimming cleanly.
+  // A track starts on program 0; an `0xA1` sets its program; a note sounds whatever is in force. The
+  // sounding program is what a trimmed bank must keep, not "every program the bank lists".
   std::vector<std::size_t> usage(artCount, 0);
   std::set<int> usedPrograms;
   for (const codec::akao::Track& track : sequence.tracks) {
@@ -4321,23 +4320,8 @@ AkaoBank fitBankToSampleBudget(const AkaoBank& bank, const codec::akao::Sequence
       }
       if (event.category != codec::akao::Category::Note) continue;
       usedPrograms.insert(program);
-      bool matchedRegion = false;
-      if (program >= 0 && static_cast<std::size_t>(program) < bank.instrumentLayout.size()) {
-        const auto& layout = bank.instrumentLayout[static_cast<std::size_t>(program)];
-        const int key = std::clamp(event.key, 0, 127);
-        for (const auto& reg : layout.regions) {
-          if (key >= reg.keyLow && key <= reg.keyHigh && reg.articulation >= 0 &&
-              static_cast<std::size_t>(reg.articulation) < usage.size()) {
-            ++usage[static_cast<std::size_t>(reg.articulation)];
-            matchedRegion = true;
-            break;
-          }
-        }
-      }
-      if (!matchedRegion) {
-        const std::size_t art = bank.articulationForProgram(program);
-        if (art < usage.size()) ++usage[art];
-      }
+      const std::size_t art = bank.articulationForProgram(program);
+      if (art < usage.size()) ++usage[art];
     }
   }
 
@@ -4549,21 +4533,6 @@ AkaoBank fitBankToSampleBudget(const AkaoBank& bank, const codec::akao::Sequence
     if (inverse[static_cast<std::size_t>(newIndex)] < 0) {
       inverse[static_cast<std::size_t>(newIndex)] = program;
     }
-  }
-  for (auto& layout : fitted.instrumentLayout) {
-    for (auto& reg : layout.regions) {
-      if (reg.articulation < 0 || static_cast<std::size_t>(reg.articulation) >= artCount) continue;
-      const int viaReplacement = replacement[static_cast<std::size_t>(reg.articulation)];
-      if (viaReplacement < 0) {
-        reg.articulation = -1;
-        continue;
-      }
-      reg.articulation = oldToNew[static_cast<std::size_t>(viaReplacement)];
-    }
-    layout.regions.erase(
-        std::remove_if(layout.regions.begin(), layout.regions.end(),
-                       [](const config::BankRegionLayout& r) { return r.articulation < 0; }),
-        layout.regions.end());
   }
   for (const int program : usedPrograms) {
     if (program < 0 || program > 255) continue;
