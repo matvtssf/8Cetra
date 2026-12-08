@@ -489,6 +489,32 @@ int main() {
               back.recentSongs.front().kind == "snes" && back.recentSongs.front().songIndex == 0 &&
               back.recentSongs.front().label == "Song #0",
           "recent file, folder, and song entries round-trip intact");
+    check(!back.recentSongs.front().groupOpen,
+          "a plain recent-song entry round-trips as a single-document open");
+  }
+
+  // THE GROUP-OPEN RECENTS LAW (2026-12-07): an entry recorded by "Open Group" must carry that fact
+  // through the settings file, because the file is the only thing that survives a restart — and the
+  // restore reads it to re-run the group open rather than the member document its index names.
+  {
+    Settings rec;
+    rec.recentSongs.push_back({"gc", 3, "C:\\Games\\mm9.gcset", "SEQ_STAGESELECT", true});
+    rec.recentSongs.push_back({"gc", 4, "C:\\Games\\mm9.gcset", "SEQ_STAGESELECT_S2", false});
+    const Settings back = parseSettings(formatSettings(rec));
+    check(back.recentSongs.size() == 2 && back.recentSongs[0].groupOpen &&
+              !back.recentSongs[1].groupOpen,
+          "a group-open flag round-trips on the entry that set it and stays off beside it");
+    check(back.recentSongs[0].kind == "gc" && back.recentSongs[0].songIndex == 3 &&
+              back.recentSongs[0].sourcePath == "C:\\Games\\mm9.gcset" &&
+              back.recentSongs[0].label == "SEQ_STAGESELECT",
+          "the group entry's other fields survive the round-trip unchanged");
+    // A file written by a build before the field existed must parse exactly as before: no key, no
+    // group — an old install must not start opening groups it never recorded.
+    const Settings legacy = parseSettings(
+        "recentSong0.kind=gc\nrecentSong0.index=3\nrecentSong0.source=C:\\Games\\mm9.gcset\n"
+        "recentSong0.label=SEQ_STAGESELECT\n");
+    check(legacy.recentSongs.size() == 1 && !legacy.recentSongs[0].groupOpen,
+          "an old file without the grouped key parses as a single-document entry");
   }
 
   {

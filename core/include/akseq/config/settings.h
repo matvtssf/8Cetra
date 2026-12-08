@@ -219,6 +219,12 @@ struct Settings {
     int songIndex = -1;      // catalogue/table row inside container formats; -1 for standalone files
     std::string sourcePath;  // standalone file path or ROM / ISO / USF / GC container path
     std::string label;       // human-readable menu label
+    // THE OPEN WAS A CHANNEL-GROUP OPEN (the 2026-12-07 "Open Group" recents report): the entry must
+    // restore the consolidated group, not the single member document its `songIndex` names. A Mega Man
+    // 9 group opened through `SEQ_STAGESELECT_S2` is listed as `SEQ_STAGESELECT` and clicking it must
+    // load all four documents again; the same row opened individually stays a single-document entry.
+    // Absent in settings written before the field existed, which parses as false.
+    bool groupOpen = false;
   };
   std::vector<std::string> recentFiles;
   std::vector<std::string> recentFolders;

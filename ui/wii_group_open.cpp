@@ -124,7 +124,13 @@ bool MainWindow::openWiiGroup(int row, QString* error) {
     }
   }
   const std::string provenance = "gc: " + gcSourcePath_.string();
-  if (!loadGcImportedSong(std::move(imported.value), title, provenance, row, error)) return false;
+  // `groupOpen` RIDES INTO THE RECENT ENTRY (2026-12-07, the recents report): this fact is what makes
+  // File > Open Recent > Songs restore the consolidated group instead of the member row's single
+  // document. Without it the entry's label said "SEQ_STAGESELECT" while the click loaded "_S2" alone.
+  if (!loadGcImportedSong(std::move(imported.value), title, provenance, row, error,
+                          /*groupOpen=*/true)) {
+    return false;
+  }
   statusBar()->showMessage(
       QString::fromStdString(akseq::loc::tr("status.gc.group", {{"title", title},
                                                                 {"documents", std::to_string(documents)},
@@ -139,6 +145,97 @@ bool MainWindow::applyGroupOpenFromDialog(SongListDialog& dialog, QString* error
     return false;
   }
   return openWiiGroup(dialog.selectedRow(), error);
+}
+
+// THE RECENT ENTRY'S RESTORE BODY (2026-12-07, the user's recents report): "when a user selects the most
+// recent slot, it's not loading the 4 sequences grouped, it's only loading the one sequence that was
+// loaded ... the grouped opening should open when someone opens the recent entry". A group entry carries
+// the set path plus the member row that was highlighted; the set must be installed before `openWiiGroup`
+// can answer anything about it, and the install must import NOTHING — a suppressed auto-open of document
+// 0 would both waste an import and record a single-document entry no group asked for.
+bool MainWindow::reopenWiiGroupFromSource(const std::filesystem::path& sourcePath, int row,
+                                          QString* error) {
+  if (error != nullptr) error->clear();
+  if (gcSourcePath_ != sourcePath || gcSetBytes_.empty()) {
+    if (!openGcSource(sourcePath, -1, error, QString(), /*installOnly=*/true)) return false;
+  }
+  return openWiiGroup(row, error);
+}
+
+// THE CHECK HOOK, AND WHAT IT WOULD CATCH. Each stage fails on a distinct absence: no record means the
+// group open never reached the recents tail; a `groupOpen`-less record means the fact is lost at
+// recording; a round-trip mismatch means the settings file cannot carry it across a restart; and a
+// track count that drops between the button's own open and `openRecentSongEntry` is the original
+// report itself — the menu click loading the one member document. The menu action is called for real,
+// not a twin of it, because the defect this exists to catch lived exactly there.
+bool MainWindow::reopenRecentGroupForCheck(QString* report) {
+  if (report != nullptr) report->clear();
+  const auto fail = [report](const char* why) {
+    if (report != nullptr) *report = QStringLiteral("recent-group: FAIL ") + QString::fromLatin1(why);
+    return false;
+  };
+  QString openReport;
+  if (!clickOpenGroupForCheck(&openReport)) {
+    return fail(("the group open itself did not pass: " + openReport.toStdString()).c_str());
+  }
+  // THE RECORD the button's load left behind — the label the menu shows and the fact a restart reads.
+  if (recentSongRecordCalls_ == 0) return fail("the group open recorded no recent-song entry");
+  const akseq::config::Settings::RecentSongEntry recorded = lastRecentSongRecord_;
+  if (recorded.kind != "gc") return fail("the recorded entry is not a gc entry");
+  if (!recorded.groupOpen) return fail("the group open recorded a single-document entry");
+  if (recorded.songIndex != gcActiveSongIndex_) {
+    return fail("the recorded row is not the row the button opened");
+  }
+  if (recorded.label != songDisplayTitle_) {
+    return fail("the recorded label is not the group's own name");
+  }
+  const std::size_t directTracks = sessionHubScore_.tracks.size();
+  const QString directTitle = QString::fromStdString(songDisplayTitle_);
+
+  // THE FILE IS THE ONLY THING THAT SURVIVES A RESTART: the entry goes through the real writer and
+  // parser, and what the parser hands back is what the menu click gets.
+  akseq::config::Settings persisted;
+  persisted.recentSongs.push_back(recorded);
+  const akseq::config::Settings readBack =
+      akseq::config::parseSettings(akseq::config::formatSettings(persisted));
+  if (readBack.recentSongs.size() != 1) return fail("the entry did not survive the settings round-trip");
+  const akseq::config::Settings::RecentSongEntry restored = readBack.recentSongs.front();
+  if (!restored.groupOpen || restored.songIndex != recorded.songIndex ||
+      restored.sourcePath != recorded.sourcePath || restored.label != recorded.label) {
+    return fail("the group fact did not survive the settings round-trip");
+  }
+
+  // THE MENU ACTION ITSELF: `File > Open Recent > Songs`, clicked on the entry as the file held it —
+  // and in the state a recents click usually finds the app in, NOTHING installed: the set has to come
+  // back from the entry's own path before the group can open. Clearing it here is what a restart looks
+  // like to this body, so the install-only first step of the restore is part of what runs.
+  gcSetBytes_.clear();
+  gcSongTitles_.clear();
+  gcSourcePath_.clear();
+  openRecentSongEntry(restored);
+  if (sessionHubScore_.tracks.size() != directTracks) {
+    return fail(("the recent entry loaded " +
+                 std::to_string(sessionHubScore_.tracks.size()) + " track(s) where the group has " +
+                 std::to_string(directTracks))
+                    .c_str());
+  }
+  if (songDisplayTitle_ != directTitle.toStdString()) {
+    return fail("the recent entry loaded a different title");
+  }
+  if (gcActiveSongIndex_ != restored.songIndex) {
+    return fail("the recent entry left the active row elsewhere");
+  }
+  std::size_t notes = 0;
+  for (const akseq::hub::HubTrack& track : sessionHubScore_.tracks) notes += track.notes.size();
+  if (report != nullptr) {
+    *report = QStringLiteral("recent-group: PASS row %1 -> %2, %3 track(s), %4 note(s) "
+                             "(restored through a settings round-trip)")
+                  .arg(restored.songIndex)
+                  .arg(directTitle)
+                  .arg(static_cast<qulonglong>(directTracks))
+                  .arg(static_cast<qulonglong>(notes));
+  }
+  return true;
 }
 
 // A CHECK HOOK, NOT A SECOND PATH. The modal is what a user presses, and a headless run cannot press it, so

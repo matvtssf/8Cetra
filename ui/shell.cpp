@@ -10726,7 +10726,15 @@ void MainWindow::recordRecentSong(const akseq::config::Settings::RecentSongEntry
   if (suppressModals_ || suppressRecentRecording_) return;
   if (entry.sourcePath.empty() && entry.label.empty()) return;
   std::erase_if(recentSongs_, [&](const auto& existing) {
-    return existing.kind == entry.kind && existing.songIndex == entry.songIndex &&
+    if (existing.kind == entry.kind && existing.songIndex == entry.songIndex &&
+        existing.sourcePath == entry.sourcePath) {
+      return true;
+    }
+    // ONE ENTRY PER GROUP (2026-12-07): a group open through ANY member row replaces the group entry
+    // the same set already holds — the consolidated document is the same thing however it was reached,
+    // and two identically labelled rows for it would read as a doubled menu. A single-document open
+    // never erases a group entry: they are different things the user opened.
+    return entry.groupOpen && existing.groupOpen && existing.kind == entry.kind &&
            existing.sourcePath == entry.sourcePath;
   });
   recentSongs_.insert(recentSongs_.begin(), entry);
@@ -11044,7 +11052,17 @@ void MainWindow::openRecentSongEntry(const akseq::config::Settings::RecentSongEn
     }
   } else if (entry.kind == "gc") {
     setSuppressModals(true);
-    const bool ok = openGcSource(sourcePath, entry.songIndex, &err);
+    // THE ENTRY REMEMBERS HOW IT WAS OPENED (2026-12-07, the MM9 recents report): a group entry
+    // re-runs the GROUP open through the same body the modal's Open Group button uses, so the four
+    // consolidated sequences come back; a plain entry stays the single-document open it always was.
+    // The label already told the two apart ("SEQ_STAGESELECT" vs "SEQ_STAGESELECT_S2"); now the
+    // click does too.
+    bool ok;
+    if (entry.groupOpen) {
+      ok = reopenWiiGroupFromSource(sourcePath, entry.songIndex, &err);
+    } else {
+      ok = openGcSource(sourcePath, entry.songIndex, &err);
+    }
     setSuppressModals(prevSuppress);
     if (!ok && !err.isEmpty()) {
       statusBar()->showMessage(uiText("status.load.failed", {{"detail", err.toStdString()}}));
@@ -25552,7 +25570,7 @@ void MainWindow::openN64Rom(const std::filesystem::path& romOrSetPath) {
 }
 
 bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSong, QString* error,
-                              const QString& preferredDocument) {
+                              const QString& preferredDocument, bool installOnly) {
   if (error != nullptr) error->clear();
   gcSetBytes_.clear();
   gcSongTitles_.clear();
@@ -25962,6 +25980,13 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
     }
   }
   if (slot < 0) {
+    if (installOnly) {
+      // THE GROUP RESTORE'S FIRST STEP (2026-12-07): the set is installed and its catalogue listed, and
+      // here it stops — no import, no picker request — because the group open that follows names its own
+      // member row. Without this, a suppressed restore would have auto-opened document 0 and recorded a
+      // single-document recent entry no group entry asked for.
+      return true;
+    }
     if (gcSongTitles_.size() == 1) {
       slot = 0;
     } else if (suppressModals_) {
@@ -26292,7 +26317,8 @@ bool MainWindow::openGcSong(int songIndex, QString* error, bool previewOnly) {
 akseq::collection::SongCatalog MainWindow::gcCollectionCatalog() const { return gcCatalog_; }
 
 bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std::string displayTitle,
-                                    std::string provenance, int songIndex, QString* error) {
+                                    std::string provenance, int songIndex, QString* error,
+                                    bool groupOpen) {
   // A HUB-FIRST FAMILY (GC JAS2, and JAI v1) may carry its display tracks only in the hub score; the legacy
   // canonical sequence is the PS1/SNES path's model.
   if (imported.sequence.tracks.empty() && imported.hubScore.tracks.empty()) {
@@ -26418,7 +26444,14 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
                                                                 : "PS1 SPU fallback (GC DSP declared)"}}),
       8000);
   if (songIndex >= 0 && !gcSourcePath_.empty()) {
-    recordRecentSong({"gc", songIndex, akseq::ui::pathUtf8(gcSourcePath_), currentSongLabel()});
+    // `groupOpen` RIDES INTO THE ENTRY: it is the only fact that lets the recents menu restore the
+    // consolidated group instead of the member document `songIndex` names (2026-12-07). `noteRecentSongRecord`
+    // is the docs/210 pattern: `recordRecentSong` returns early in a check run, so the gate reads the
+    // entry through the call-site record — and the GC route is now one of the routes it can see.
+    const akseq::config::Settings::RecentSongEntry entry{
+        "gc", songIndex, akseq::ui::pathUtf8(gcSourcePath_), currentSongLabel(), groupOpen};
+    noteRecentSongRecord(entry);
+    recordRecentSong(entry);
   }
   // THE USER'S UNIVERSAL RULE REACHES THIS FAMILY TOO (2026-11-17). `maybeOfferTargetLibraryMapping` is called
   // by every other load path (n64, ISO, spc, NES, SNES ROM, IT) and by the driver change, but never by the

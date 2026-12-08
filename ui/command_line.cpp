@@ -150,6 +150,15 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("With --gc-set, press the Song Info pane's Open Group button and print the session's "
                      "document afterwards (title, tracks, notes)."));
   parser.addOption(opts.gcOpenGroupOption);
+  // THE RECENT ENTRY'S GROUP RESTORE (2026-12-07): a group open must record an entry that re-opens the
+  // GROUP, and the entry must carry that fact through a real settings round-trip before the recents
+  // menu acts on it. This presses the modal's real button, then invokes the menu's own restore body.
+  opts.gcOpenGroupRecentOption = QCommandLineOption(
+      QStringLiteral("gc-open-group-recent"),
+      QStringLiteral("With --gc-set, press the Open Group button, round-trip the recorded recent entry "
+                     "through the settings writer/parser, click the recent entry as the file held it, and "
+                     "require the consolidated group to come back."));
+  parser.addOption(opts.gcOpenGroupRecentOption);
   // EXPORT THE PSF WITHOUT A DIALOG. The export was reachable only through the Export dialog's PSF
   // tab, so no script could check what the file it writes actually CONTAINS - which is exactly where
   // the two reported defects lived ("the PSF export still exports the FF7 samples even though we've

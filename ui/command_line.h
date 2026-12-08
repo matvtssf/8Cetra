@@ -90,6 +90,11 @@ struct CommandLineOptions {
   // shipped wiring (button -> groupOpenRequested -> openWiiGroup) is what runs, and print what the session holds
   // afterwards. A screenshot proves the button is offered; this proves it OPENS the group.
   QCommandLineOption gcOpenGroupOption{QStringLiteral("uninitialised")};
+  // THE RECENT ENTRY'S GROUP RESTORE, PRESSED (2026-12-07): with --gc-set, open the group through the
+  // modal's real button, round-trip the recorded entry through the settings writer/parser, then invoke
+  // `openRecentSongEntry` — the function the File > Open Recent > Songs menu calls — and require the
+  // consolidated group, not the member document, to be what came back.
+  QCommandLineOption gcOpenGroupRecentOption{QStringLiteral("uninitialised")};
   // THE PLAYSTATION NON-AKAO IMPORT ROUND'S headless integration check (2026-10-20, docs/100-105): opens
   // one document per family through the same `openSong` path a Song List click uses, and asserts the
   // session state the user's imports depend on (source driver id, notes, sample bank, default ff9 target).

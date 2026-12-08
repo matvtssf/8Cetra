@@ -554,6 +554,7 @@ Settings parseSettings(std::string_view text) {
           else if (field == "index") ok = parseInt(value, slot.songIndex);
           else if (field == "source") slot.sourcePath = value;
           else if (field == "label") slot.label = value;
+          else if (field == "grouped") ok = parseBool(value, slot.groupOpen);
         } else {
           // An unknown key is ignored rather than diagnosed: it is what a NEWER version's file looks
           // like to this one, and calling that an error would train the user to ignore the diagnostics.
@@ -692,6 +693,9 @@ std::string formatSettings(const Settings& settings) {
     appendInt(out, (prefix + "index").c_str(), entry.songIndex);
     appendStr(out, (prefix + "source").c_str(), entry.sourcePath);
     appendStr(out, (prefix + "label").c_str(), entry.label);
+    // Written only when set, so a file with no group opens stays byte-identical to the previous
+    // format and an absent key parses as false (the writer's own round-trip contract).
+    if (entry.groupOpen) appendBool(out, (prefix + "grouped").c_str(), true);
   }
   return out;
 }

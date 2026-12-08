@@ -453,6 +453,16 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
       if (!groupOk) return 1;
     }
+    // THE RECENT ENTRY'S GROUP RESTORE (2026-12-07): the button's own open, the recorded entry through a
+    // settings round-trip, then the menu's own restore body — the chain a recents click follows after a
+    // restart. A failure is a failed check, not a note.
+    if (parser.isSet(opts.gcOpenGroupRecentOption)) {
+      QString recentGroupReport;
+      const bool recentGroupOk = window.reopenRecentGroupForCheck(&recentGroupReport);
+      std::printf("%s\n", recentGroupReport.toUtf8().constData());
+      std::fflush(stdout);
+      if (!recentGroupOk) return 1;
+    }
     std::fflush(stdout);
   }
 

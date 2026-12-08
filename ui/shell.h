@@ -949,6 +949,11 @@ class MainWindow : public QMainWindow {
   // builds for a GameCube/Wii set, clicks its real button and runs the same accept branch, then reports what
   // the session holds. Defined in `wii_group_open.cpp` with the rest of the channel-group open.
   bool clickOpenGroupForCheck(QString* report);
+  // THE RECENT ENTRY RESTORE, PRESSED (2026-12-07): opens the set, presses the modal's real Open Group
+  // button, verifies the entry that lands in the recents record carries the group fact through a real
+  // formatSettings/parseSettings round-trip, then invokes `openRecentSongEntry` — the function the
+  // File > Open Recent > Songs menu calls — and requires the consolidated group to be what came back.
+  bool reopenRecentGroupForCheck(QString* report);
   [[nodiscard]] std::vector<std::string> gcSongTitles() const { return gcSongTitles_; }
   [[nodiscard]] std::vector<std::string> gcImportReport() const { return gcImportReport_; }
   // ONE SOUND EFFECT OF THE OPENED SET, like a music row (docs/167 §167.7 rule 2: an effect row decodes to
@@ -2426,14 +2431,21 @@ class MainWindow : public QMainWindow {
   // `gcSetBytes_` is the serialised GCJ1 set the `gc` driver reads; `gcSongTitles_` is its catalogue in the
   // driver's order; `gcActiveSongIndex_` is the document the session imported.
   bool openGcSource(const std::filesystem::path& path, int requestedSong, QString* error,
-                    const QString& preferredDocument = QString());
+                    const QString& preferredDocument = QString(),
+                    // TRUE INSTALLS THE SET AND IMPORTS NOTHING (the group-restore's first step): the
+                    // same early return the interactive open takes when it raises the picker, minus the
+                    // picker. The group open that follows picks its own member row.
+                    bool installOnly = false);
   // A BARE GAMECUBE JAUDIO SEQUENCE (docs/194 §194.12): a `.bms` file is one document of an extracted tree, so
   // this finds the nearest ancestor that carries the tree's `.baa` bank and opens that tree with this file's own
   // name as the document to import. A `.bms` with no bank in its tree is refused by name - it cannot resolve
   // instruments, and opening it as a set would silently list nothing.
   bool openGcBmsFile(const std::filesystem::path& file, QString* error);
   bool loadGcImportedSong(akseq::driver::ImportedSong&& imported, std::string displayTitle,
-                          std::string provenance, int songIndex, QString* error);
+                          std::string provenance, int songIndex, QString* error,
+                          // TRUE WHEN THIS LOAD IS A CHANNEL-GROUP OPEN, so the recent-song entry the
+                          // load records restores the group and not the member row (2026-12-07).
+                          bool groupOpen = false);
   std::vector<std::uint8_t> gcSetBytes_;
   std::vector<std::string> gcSongTitles_;
   std::filesystem::path gcSourcePath_;
@@ -2476,6 +2488,9 @@ class MainWindow : public QMainWindow {
   // What the shell runs after the song-list modal is accepted with its Open Group button: the dialog's own row
   // and intent, so the modal path and the headless check share one body.
   bool applyGroupOpenFromDialog(SongListDialog& dialog, QString* error);
+  // Install the group entry's source set without importing anything, then run the group open: the body
+  // `openRecentSongEntry` uses for an entry whose `groupOpen` is set, and the check hook's second half.
+  bool reopenWiiGroupFromSource(const std::filesystem::path& sourcePath, int row, QString* error);
   // Decode one AST/BRSTM stream and load it as the two-track document above. `songIndex` is the row's own
   // catalogue handle, so the opened row keeps its [Active] marker; -1 for a row addressed by path only.
   bool loadGcStreamDocument(const akseq::codec::gc::GcStream& stream, const std::string& streamName,
