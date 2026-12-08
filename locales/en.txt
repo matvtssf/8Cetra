@@ -569,6 +569,7 @@ driver.title.ff6psx = FINAL FANTASY VI (PLAYSTATION)
 driver.title.ctpsx = CHRONO TRIGGER (PLAYSTATION)
 driver.title.xgpsx = XENOGEARS (PLAYSTATION)
 driver.title.fftpsx = FINAL FANTASY TACTICS (PLAYSTATION)
+driver.title.pe = PARASITE EVE (PLAYSTATION)
 #. The Nintendo DS / Nitro source rows (2026-10-21, docs/121): 2SF containers whose `.2sflib`
 #. carries an SDAT archive. Sources with no writer; their songs convert to the FF9 target.
 driver.title.ctds = CHRONO TRIGGER (NINTENDO DS)

@@ -451,7 +451,7 @@ int main() {
   constexpr const char* kExpectedOrder[] = {
       "ff1",   "ff2",  "ff3",  "smw",  "actraiser", "ff4",   "ff5",  "lufia1", "smas",  "sd2",
       "actraiser2", "ff6", "lufia2", "ct", "sd3",  "rd",   "smrpg",     "ff7",   "xgpsx", "fftpsx",
-      "ff5psx", "ff8", "ff6psx",
+      "ff5psx", "pe", "ff8", "ff6psx",
       "ctpsx", "ff9",  "ff1psx", "n64", "ffx", "gc", "ff3ds",  "ff4ds", "ctds", "nds",   "it",
   };
   constexpr int kExpectedCount = static_cast<int>(sizeof(kExpectedOrder) / sizeof(kExpectedOrder[0]));
@@ -479,8 +479,8 @@ int main() {
       {"smw", "SFC/SNES"},  {"actraiser", "SFC/SNES"}, {"ff4", "SFC/SNES"},  {"ff5", "SFC/SNES"},
       {"lufia1", "SFC/SNES"}, {"smas", "SFC/SNES"}, {"sd2", "SFC/SNES"},    {"actraiser2", "SFC/SNES"}, {"ff6", "SFC/SNES"},
       {"lufia2", "SFC/SNES"}, {"ct", "SFC/SNES"},   {"sd3", "SFC/SNES"},    {"rd", "SFC/SNES"},   {"smrpg", "SFC/SNES"},
-      {"ff7", "PSX"},       {"xgpsx", "PSX"},       {"fftpsx", "PSX"},    {"ff5psx", "PSX"},    {"ff8", "PSX"},
-      {"ff6psx", "PSX"},    {"ctpsx", "PSX"},       {"ff9", "PSX"},       {"ff1psx", "PSX"},
+      {"ff7", "PSX"},       {"xgpsx", "PSX"},       {"fftpsx", "PSX"},    {"ff5psx", "PSX"},    {"pe", "PSX"},
+      {"ff8", "PSX"},       {"ff6psx", "PSX"},    {"ctpsx", "PSX"},       {"ff9", "PSX"},       {"ff1psx", "PSX"},
       {"n64", "N64"},
       {"ffx", "PS2"},
       {"gc", "GC/Wii"},
@@ -826,6 +826,11 @@ int main() {
   Check(akseq::driver::outputDriverById("ff9") != nullptr &&
             akseq::driver::outputDriverById("ff9")->wantsDriverBase(),
         "the FF9 writer declares that it needs a driver base");
+  Check(preferredOutputTargetForSource("pe") == "ff9",
+        "Parasite Eve (pe) targets ff9 as its closest existing output driver");
+  Check(akseq::driver::outputTargetForSource("pe") != nullptr &&
+            akseq::driver::outputTargetForSource("pe")->id() == "ff9",
+        "registry resolves outputTargetForSource(\"pe\") to ff9");
 
   // ---- EVERY WRITER IS PLANNABLE THROUGH THE ONE HUB PLANNER (docs/189 item C/F) -----------------------------
   // The migration's output half is "the hub plan reaches the writer's target". The planner is target-table driven, so

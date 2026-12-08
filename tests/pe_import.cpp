@@ -14,6 +14,7 @@
 // Fixture-dependent: exits 3 (CTest SKIP) when PE_PSF/ is absent, like the other fixture-backed tests.
 
 #include "akseq/codec/akao/akao_pe_import.h"
+#include "akseq/config/driver.h"
 #include "akseq/driver/driver.h"
 #include "akseq/driver/registry.h"
 #include "akseq/play/akao_bank.h"
@@ -172,6 +173,11 @@ std::vector<std::uint8_t> syntheticImage() {
 
 void testSynthetic() {
   std::printf("[1] synthetic VERSION_2 image\n");
+  check(akseq::config::preferredOutputTargetForSource("pe") == "ff9",
+        "Parasite Eve preferred output target defaults to ff9");
+  const akseq::driver::OutputDriver* peTarget = akseq::driver::outputTargetForSource("pe");
+  check(peTarget != nullptr && peTarget->id() == "ff9",
+        "registry outputTargetForSource(\"pe\") resolves to ff9");
   const std::vector<std::uint8_t> image = syntheticImage();
   check(akseq::codec::akao::looksLikePeImage(image), "the synthetic image is claimed by looksLikePeImage");
 

@@ -97,8 +97,10 @@ expanded monotonically, and `0xFC 0x07` holding-loop breakout detected for `209 
   therefore slightly narrower/wider than the original. Recorded, not silently accepted.
 * The drum record's attenuation is applied by the Player's own law (`attenuation / (127 * 128)`), which
   is the reference's; the resulting level was not A/B'd against the driver.
-* There is no `pe` OUTPUT driver: an imported song targets the lowest registered target (ff7), per the
-  documented `outputTargetForSource` rule.
+* There is no `pe` OUTPUT driver: an imported song defaults to the `ff9` output target via
+  `kSourceOutputTargets` (the closest existing PS1 dynamic-allocation output driver), with
+  `reservedVoiceCursor` kept off for `pe` sources so `0xFE` Measure events are not parsed as FF9
+  reserved-voice cues.
 
 ## 235.6 How it is verified
 

@@ -1356,13 +1356,14 @@ void SongListDialog::parseSelectedFile() {
   // PARASITE EVE (AKAO VERSION_2, docs/235): not VERSION_1_0 either, so the decode below cannot describe
   // it and this dialog would suggest an FF7 target for a file that cannot decode as FF7.
   if (akseq::codec::akao::looksLikePeImage(program.value.image)) {
-    // No `pe` row exists in the driver catalogue yet, so the labels are stated here; the AKAO version name
-    // is the catalogue's own.
+    // Source-only PlayStation driver in the catalogue (`pe`, AKAO VERSION_2) whose preferred
+    // output target is `ff9`.
     infoRow(Field::Driver).value->setText(QStringLiteral("Parasite Eve"));
     infoRow(Field::Akao).value->setText(QString::fromStdString(
         std::string(akseq::config::akaoVersionName(akseq::config::AkaoVersion::V2))));
-    // There is no `pe` output driver, so the session targets the lowest registered target.
-    suggestOutputDriver("ff7");
+    // There is no `pe` output driver, so ask the registry for the preferred existing target (ff9).
+    const akseq::driver::OutputDriver* peTarget = akseq::driver::outputTargetForSource("pe");
+    suggestOutputDriver(peTarget != nullptr ? std::string(peTarget->id()) : std::string("ff7"));
     const auto imported = akseq::codec::akao::importPe(program.value.image, program.value.loadVma);
     if (!imported.ok()) return;
     infoRow(Field::Tracks).value->setText(QString::number(imported.value.sequence.tracks.size()));

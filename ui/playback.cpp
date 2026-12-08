@@ -2395,7 +2395,8 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
       (playbackSourceDriverId_ == "pe" && allocation_ == akseq::config::ChannelAllocation::OneToOne)
           ? akseq::config::ChannelAllocation::LowestPriority
           : allocation_;
-  options.reservedVoiceCursor = reservedVoiceCursor_;
+  // Parasite Eve's importer emits 0xFE as Measure markers (0xFC 0x16), not FF9 reserved-voice cues.
+  options.reservedVoiceCursor = (playbackSourceDriverId_ == "pe") ? false : reservedVoiceCursor_;
   options.hardwareVoices = hardwareVoices_;
   // POLYPHONIC TRACKS (FFX / SQUARE-PS2): the Square PS2 driver gives every
   // source note its own voice from the 48-voice pool — a piano chord is

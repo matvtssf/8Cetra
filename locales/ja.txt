@@ -505,6 +505,7 @@ driver.title.ff6psx = ファイナルファンタジー VI (プレイステー�
 driver.title.ctpsx = クロノ・トリガー (プレイステーション)
 driver.title.xgpsx = ゼノギアス (プレイステーション)
 driver.title.fftpsx = ファイナルファンタジータクティクス (プレイステーション)
+driver.title.pe = パラサイト・イヴ (プレイステーション)
 driver.title.ctds = クロノ・トリガー (ニンテンドーDS)
 driver.title.ff3ds = ファイナルファンタジー III (ニンテンドーDS)
 driver.title.ff4ds = ファイナルファンタジー IV (ニンテンドーDS)

@@ -902,6 +902,13 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"ff5psx", "driver.title.ff5psx", AkaoVersion::SonySeqVab, DriverStatus::Current,
      ChannelAllocation::OneToOne, {24, 512u * 1024u, 16}, false, false},  // released 1998-03-19
 
+    // PARASITE EVE — AKAO VERSION_2 (docs/235). Source-only PlayStation AKAO input driver (no `pe`
+    // output writer). Uses dynamic voice allocation (`LowestPriority`) on the 24-voice / 512 KiB PS1 SPU,
+    // and defaults to the `ff9` output target via `kSourceOutputTargets` (closest existing PS1
+    // dynamic-allocation output driver).
+    {"pe", "driver.title.pe", AkaoVersion::V2, DriverStatus::Current,
+     ChannelAllocation::LowestPriority, {24, 512u * 1024u, 24}, false, false},  // released 1998-03-29
+
     // FF8 AND FF9 ARE THE MULTISAMPLE GENERATION, and that is the one capability row that separates them
     // from FF7: VERSION_3_x instruments carry several samples with key regions, so the high notes a
     // one-sample driver must bake a ProgramChange for are just notes there. Both rows are `Current` in BOTH
@@ -1331,6 +1338,7 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     {"ctpsx", "ff9"},   // TOSE SNTp — Chrono Trigger PSX
     {"xgpsx", "ff9"},   // Square SMD/WDS — Xenogears
     {"fftpsx", "ff9"},  // Square SMD/WDS (`dwds` bank) — Final Fantasy Tactics
+    {"pe", "ff9"},      // Parasite Eve (AKAO VERSION_2) — closest existing PS1 dynamic-allocation target
     {"ctds", "ff9"},    // Nitro 2SF/SDAT — Chrono Trigger DS
     {"ff3ds", "ff9"},   // Nitro 2SF/SDAT — Final Fantasy III DS
     {"ff4ds", "ff9"},   // Nitro 2SF/SDAT — Final Fantasy IV DS

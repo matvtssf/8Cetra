@@ -351,6 +351,27 @@ constexpr DriverInstrumentProfile kFftPsx = makeProfile(
             baked("0xB2 ReleaseRate baked from dwds record Rr"),
             baked("0xA1 ProgramChange per dwds instrument index")});
 
+// PARASITE EVE — AKAO VERSION_2 (docs/235). Source-only PlayStation input system; its imported
+// sequences use the FF7-shaped model and route by default to FF9 (`kSourceOutputTargets`).
+constexpr DriverInstrumentProfile kPe = makeProfile(
+    "pe", false,
+    Methods{baked("0xA3 Volume baked from VERSION_2 0xA3 volume and 0xFC 0x12 fade"),
+            baked("0xAA Pan baked from VERSION_2 0xAA pan"),
+            baked("0xC2/C3 ReverbOn/Off baked from VERSION_2 0xC2/0xC3 send"),
+            baked("0xAD AttackRate baked from VERSION_2 sample collection ADSR"),
+            baked("0xB1 SustainRate baked from VERSION_2 sample collection ADSR"),
+            baked("0xBB SustainMode baked from VERSION_2 sample collection ADSR"),
+            baked("0xB2 ReleaseRate baked from VERSION_2 sample collection ADSR"),
+            baked("0xA1 ProgramChange resolved per articulation and key-split region")},
+    Methods{baked("0xA3 Volume baked from VERSION_2 drum kit attenuation and channel volume"),
+            baked("0xAA Pan baked from VERSION_2 drum kit pan and channel pan"),
+            baked("0xC2/C3 ReverbOn/Off baked from VERSION_2 0xC2/0xC3 send"),
+            baked("0xAD AttackRate baked from VERSION_2 sample collection ADSR"),
+            baked("0xB1 SustainRate baked from VERSION_2 sample collection ADSR"),
+            baked("0xBB SustainMode baked from VERSION_2 sample collection ADSR"),
+            baked("0xB2 ReleaseRate baked from VERSION_2 sample collection ADSR"),
+            baked("0xEC six-byte VERSION_2 drum kit map (program, pan, attenuation)")});
+
 // NINTENDO DS — NITRO 2SF / SDAT (2026-10-21, docs/120). Three source rows for one decoder, like the
 // Sony/TOSE pair. A DS SBNK *does* carry per-instrument envelope fields and a drum/key-split organisation,
 // but there is no DS writer in this build: the imported song is the FF7-shaped model, played by the PSX
@@ -562,7 +583,7 @@ constexpr DriverInstrumentProfile kGc = makeProfile(
 constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf1,    kFf2,
                                                  kFf3,    kFf4,     kFf5,    kFf6,    kCt,
                                                  kRd,     kFf5Psx,  kFf1Psx, kFf6Psx, kCtPsx,
-                                                 kXgPsx,  kFftPsx, kFfx,    kCtDs,   kFf3Ds,  kFf4Ds,
+                                                 kXgPsx,  kFftPsx, kPe,     kFfx,    kCtDs,   kFf3Ds,  kFf4Ds,
                                                  kNds,    kN64,     kActraiser, kActraiser2, kSmw,
                                                  kSmas,   kSd2,     kSd3,    kSmrpg,  kLufia1, kLufia2, kIt,
                                                  kGc};

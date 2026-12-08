@@ -20379,8 +20379,12 @@ void MainWindow::previewPlaySongImpl(int row) {
     // left half's voice away, leaving only the hard-right half, and the PS1 Hall reverb runs in place of
     // the song's SPU2 room. The 48-voice profile and the velocity lane follow the same rule as the load
     // path; the sustain switch is the session's.
-    if (isPe && options.allocation == akseq::config::ChannelAllocation::OneToOne) {
-      options.allocation = akseq::config::ChannelAllocation::LowestPriority;
+    if (isPe) {
+      if (options.allocation == akseq::config::ChannelAllocation::OneToOne) {
+        options.allocation = akseq::config::ChannelAllocation::LowestPriority;
+      }
+      // Parasite Eve's importer emits 0xFE as Measure markers (0xFC 0x16), not FF9 reserved-voice cues.
+      options.reservedVoiceCursor = false;
     }
     if (isFfx) {
       options.polyphonicTracks = true;
