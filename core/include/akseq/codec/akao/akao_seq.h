@@ -257,6 +257,12 @@ enum class SourceDriver : std::uint8_t {
   // own status byte and `category` is the canonical classification; `lufiaToAkao` is the
   // playback bridge.
   LufiaSnes = 4,
+  // CAPCOM SNES "V3" — MEGA MAN X2 (docs/237, 2026-12-07). Same contract: `Event::opcode` is
+  // the sequence's own byte (notes `$20-$FF`, commands `$00-$1F`) and `category` is the
+  // canonical classification; `mmx2ToAkao` is the playback bridge. A note event's
+  // `raw = {durationRate, slurred}` carries the gate law's two inputs (gate = len*rate >> 8,
+  // slurred = full length); transpose/octave are already baked into `key`.
+  CapcomSnes = 5,
 };
 
 struct SequenceMarker {
@@ -473,6 +479,18 @@ struct Sequence {
   // at driver $094B) while keeping raw source bytes intact for roundtrip. Zero for every other
   // N-SPC variant and every non-N-SPC source.
   std::uint8_t ninspcMasterVolSubtract = 0;
+  // THE SOURCE DRIVER'S OWN PER-NOTE PITCH CURVE, when it has one. Super Metroid's `playNote`
+  // bends the driver's note value BEFORE the pitch table: below note 19 by (note - 19) / 128
+  // semitones, and from note 52 up by (note - 52) / 256. MEASURED in the engine's own source
+  // (PJBoy/SM-SPC `vanilla/music.asm` + `engine.asm`): the low branch's 16-bit addend is
+  // $FF00 + 2*(note-19), i.e. -2*(19-note)/256 - NOT the "-1 + ..." an off-by-256 reading of the
+  // `dec y` suggests - so the whole curve spans -14.8 cents at note 0 to +7.4 cents at note 71.
+  // 43% of the corpus's notes sit below 19, so it is not a corner case.
+  //
+  // 0 = no curve (every other N-SPC profile, and every non-N-SPC source), 1 = that law. Both the
+  // hub projection (the native S-DSP path) and the playback bridge read it, so what the editor
+  // plays and what an export sounds like agree (AGENTS.md section 16).
+  std::uint8_t ninspcNoteCurve = 0;
   std::vector<Track> tracks;
   std::vector<std::string> diagnostics;
   std::size_t noteCount = 0;

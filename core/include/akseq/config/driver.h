@@ -176,6 +176,13 @@ enum class AkaoVersion : std::uint8_t {
   // runs the documented PS1 SPU fallback (docs/189 D189-6). Family None: it is not an AKAO version and no
   // AKAO capability comparison may leak.
   JAudio = 47,
+  // CAPCOM SNES "V3" — MEGA MAN X2 (2026-12-07, docs/237): Capcom's in-house SPC700 driver, the
+  // generation VGMTrans calls CAPCOMSNES_V3 (BGM at a fixed ARAM location, no song list). Not an
+  // AKAO version in either series (family None) — same contract as N-SPC/Suzuki/Lufia: imported
+  // songs carry `SourceDriver::CapcomSnes` bytes, playback bridges them (mmx2_to_akao) onto the
+  // S-DSP engine, and there is no writer this round. The hardware predicate answers S-DSP:
+  // the driver boots the echo (EVOL $B0/$50, MVOL $70) and plays the 8-voice SPC700.
+  CapcomSnesV3 = 48,
 };
 
 // WHICH VERSION SERIES A VALUE BELONGS TO. One predicate, so the range comparisons below cannot silently
@@ -215,9 +222,10 @@ enum class AkaoVersionFamily : std::uint8_t {
     case AkaoVersion::ImpulseTracker:
     case AkaoVersion::N64Mml:
     case AkaoVersion::JAudio:
-      // Not AKAO at all (docs/100-105, docs/118, docs/121, docs/123, docs/134, docs/138, docs/194): their
-      // imported songs carry their own source bytes, so the family predicate answers None and no AKAO
-      // capability comparison can accidentally treat them as AKAO.
+    case AkaoVersion::CapcomSnesV3:
+      // Not AKAO at all (docs/100-105, docs/118, docs/121, docs/123, docs/134, docs/138, docs/194,
+      // docs/237): their imported songs carry their own source bytes, so the family predicate answers
+      // None and no AKAO capability comparison can accidentally treat them as AKAO.
       return AkaoVersionFamily::None;
     case AkaoVersion::Unknown:
       break;
@@ -243,6 +251,7 @@ enum class AkaoVersionFamily : std::uint8_t {
     case AkaoVersion::NinSpcSpc700:
     case AkaoVersion::SuzukiSnes:
     case AkaoVersion::LufiaSnes:
+    case AkaoVersion::CapcomSnesV3:
       return true;
     default:
       // The PlayStation/PS2/N64/IT/2A03 rows and Unknown.
@@ -809,6 +818,16 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"ff6", "driver.title.ff6", AkaoVersion::SnesV4, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1994-04-02
 
+    // MEGA MAN X2 — CAPCOM SNES "V3" (2026-12-07, docs/237). `Current`: the 32-snapshot corpus
+    // imports with zero unknown events, the volume/pan curves and the 13-entry semitone pitch
+    // table are byte-verbatim in the driver image, and the playback bridge lands on the S-DSP
+    // engine. No `.spc` writer this round (source-only like N-SPC/Suzuki/Lufia), so
+    // `writesSpcSnapshot` stays FALSE — the flag describes the writer's output, not the row's
+    // ambition. Budget is the SPC700's: eight voices, 64 KiB ARAM, eight tracks (the V3 header
+    // is eight pointers); allocation is 1:1 like every SNES family.
+    {"mmx2", "driver.title.mmx2", AkaoVersion::CapcomSnesV3, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, false},  // released 1994-12-09 (JP)
+
     {"lufia2", "driver.title.lufia2", AkaoVersion::LufiaSnes, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1995-02-24
 
@@ -1139,7 +1158,8 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::SnesV4:
     case AkaoVersion::NinSpcSpc700:
     case AkaoVersion::SuzukiSnes:
-    case AkaoVersion::LufiaSnes: return "SFC/SNES";
+    case AkaoVersion::LufiaSnes:
+    case AkaoVersion::CapcomSnesV3: return "SFC/SNES";
     case AkaoVersion::V1_0:
     case AkaoVersion::V1_2:
     case AkaoVersion::V2:
@@ -1270,6 +1290,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::NinSpcSpc700: return "NINTENDO SPC700 (N-SPC)";
     case AkaoVersion::SuzukiSnes: return "SUZUKI SPC700";
     case AkaoVersion::LufiaSnes: return "NEVERLAND SPC700";
+    case AkaoVersion::CapcomSnesV3: return "CAPCOM SPC700 (V3)";
     case AkaoVersion::ImpulseTracker: return "IMPULSE TRACKER IT2";
     case AkaoVersion::Unknown: break;
   }
@@ -1308,6 +1329,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::NinSpcSpc700: return "NINTENDO SPC700 (N-SPC)";
     case AkaoVersion::SuzukiSnes: return "SUZUKI SPC700";
     case AkaoVersion::LufiaSnes: return "NEVERLAND SPC700";
+    case AkaoVersion::CapcomSnesV3: return "CAPCOM SPC700 (V3)";
     case AkaoVersion::ImpulseTracker: return "IMPULSE TRACKER IT2";
     case AkaoVersion::Unknown: break;
   }

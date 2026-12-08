@@ -682,6 +682,14 @@ target_compile_definitions(lufia_spc PRIVATE
 add_test(NAME lufia_spc COMMAND lufia_spc)
 set_tests_properties(lufia_spc PROPERTIES SKIP_RETURN_CODE 3)
 
+add_executable(mmx2_spc mmx2_spc.cpp)
+target_link_libraries(mmx2_spc PRIVATE akseq_core)
+target_compile_options(mmx2_spc PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(mmx2_spc PRIVATE
+  "AKSEQ_MMX2_DIR=\"${CMAKE_SOURCE_DIR}/MMX2SNES\"")
+add_test(NAME mmx2_spc COMMAND mmx2_spc)
+set_tests_properties(mmx2_spc PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE NEVERLAND EFFECT-LANE / TAB AUDIT GATE (2026-11-12, the user's "There are FF7 tabs in this driver
 # too, crossfade? Sample Offset? ... some misfiring opcodes"): a Lufia document's `Event::opcode` is the
 # Neverland driver's own byte, so short notes (0x80|note) and the F1/F2/F4/F6/F7 commands collided with

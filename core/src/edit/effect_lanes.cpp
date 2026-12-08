@@ -1074,6 +1074,14 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
       sequence.driver == akseq::codec::akao::SourceDriver::SuzukiSnes) {
     return deriveNinSpcLanes(sequence, track).lanes;
   }
+  // A MEGA MAN X2 DOCUMENT (docs/237) HAS NO DERIVED LANES YET: its commands are the driver's
+  // own `$07`/`$18`/`$1A`/`$1B`/`$1C` bytes (the landed model carries them with canonical
+  // categories and mnemonics), and no lane walker reads that language this round. An empty
+  // list is the honest answer — a rack full of invented points is the "misfiring opcodes"
+  // failure this branch exists to prevent. Follow-up: deriveMmx2Lanes over the mnemonics.
+  if (sequence.driver == akseq::codec::akao::SourceDriver::CapcomSnes) {
+    return {};
+  }
   std::vector<EffectLane> lanes;
   if (track >= sequence.tracks.size()) return lanes;
 
@@ -1729,6 +1737,47 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
   // THE DRIVER-AWARE BRANCH, same rule as effectLanes: an N-SPC document gets the six effects its own
   // dialect can express, never one of the FF7-only rows (a row the source cannot carry is a tab that cannot
   // be true). Every other driver keeps the AKAO table below byte for byte.
+  if (sequence.driver == akseq::codec::akao::SourceDriver::CapcomSnes) {
+    // THE MEGA MAN X2 RACK (docs/237): usage flags only, read from the landed model's
+    // canonical mnemonics — no invented values. The driver's echo defaults on; `$1C EchoOnOff`
+    // and `$1B EchoParam` name its use. LFO depth rows use type 0 (vibrato) / 1 (tremolo).
+    bool volumeUsed = false;
+    bool panUsed = false;
+    bool vibratoUsed = false;
+    bool tremoloUsed = false;
+    bool echoUsed = false;
+    bool echoOn = sequence.snesEcho.enabled;
+    if (track < sequence.tracks.size()) {
+      for (const auto& event : sequence.tracks[track].events) {
+        if (event.category != akseq::codec::akao::Category::Control) continue;
+        const std::string_view m =
+            event.mnemonic != nullptr ? std::string_view(event.mnemonic) : std::string_view();
+        if (m == "Volume") volumeUsed = true;
+        else if (m == "Pan") panUsed = true;
+        else if (m == "Lfo") {
+          if (event.operandBytes >= 1 && event.raw[0] == 0) vibratoUsed = true;
+          if (event.operandBytes >= 1 && event.raw[0] == 1) tremoloUsed = true;
+        } else if (m == "EchoOnOff" || m == "EchoParam") {
+          echoUsed = true;
+          if (m == "EchoOnOff") echoOn = (event.raw[0] & 1) != 0;
+        }
+      }
+    }
+    std::vector<EffectRackEntry> rows;
+    const auto addRow = [&rows](EffectKind kind, bool inUse, bool on) {
+      EffectRackEntry row;
+      row.kind = kind;
+      row.inUse = inUse;
+      row.on = on;
+      rows.push_back(row);
+    };
+    addRow(EffectKind::Volume, volumeUsed, volumeUsed);
+    addRow(EffectKind::Pan, panUsed, panUsed);
+    addRow(EffectKind::VibratoDepth, vibratoUsed, vibratoUsed);
+    addRow(EffectKind::TremoloDepth, tremoloUsed, tremoloUsed);
+    addRow(EffectKind::ReverbDepth, echoUsed || sequence.snesEcho.enabled, echoOn);
+    return rows;
+  }
   if (sequence.driver == akseq::codec::akao::SourceDriver::NinSnes ||
       sequence.driver == akseq::codec::akao::SourceDriver::SuzukiSnes) {
     const NinSpcLanes state = deriveNinSpcLanes(sequence, track);

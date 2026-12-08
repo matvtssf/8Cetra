@@ -1,0 +1,240 @@
+# 237 — Mega Man X2's sound driver: the Capcom SNES "V3" family (2026-12-07)
+
+The owner's request: *"try to add Mega Man X2's sound driver, using our standard research template …
+VGMTrans can open it so that should help you get things going quickly … the rom and spc files [are] in
+MMX2SNES's sub folder … here is a link to MMX2's decomp."* The link text did not arrive with the
+message; the closest named projects were [mstan/MegaManX2Recomp](https://github.com/mstan/megamanx2recomp)
+(the owner later named this one) and the DIZtinGUIsh disassembly it imports
+([bogaa/dizProjects](https://github.com/bogaa/dizProjects), `snes/Megaman X2/MMX2.diz`, by kandowontu).
+Both were cloned to `scratch/mmx2/` and mined: the recomp carries **no audio annotations** (a 65816
+recomp cannot see the SPC700 driver), and the DIZ project has **zero audio labels** (1 opcode label
+total). The research therefore rests on the primary artifacts, which are better anyway: the SPC dumps
+carry the live driver, and VGMTrans's `CapcomSnes` reader is the community reference implementation.
+
+**Family:** Capcom's in-house SNES sound driver, the generation VGMTrans calls `CAPCOMSNES_V3
+("Mega Man X, etc.")` — BGM at a fixed ARAM location, no song list. Mega Man X2 (Rockman X2, Capcom,
+Dec 1994) is a member; MMX1 shares the format with measured differences (below).
+
+Evidence legend: `[V]` measured against the corpus bytes, `[C]` community/reference claim
+(receipt recorded), `[?]` open. Corpus census command: `python tools/mmx2_spc_census.py`
+(`--song N` detail, `--bank` instrument/DIR detail, `--rom` ROM song search).
+
+---
+
+## 237.1 Sources and their tags
+
+| source | what it gave | tag |
+|---|---|---|
+| `MMX2SNES/*.spc` — 32 SPC700 ARAM dumps (66,080/66,144 B, v0.30 header) | the running driver + the loaded song, per dump | `[V]` |
+| `MMX2SNES/Mega Man X2 (USA).sfc` — 1,572,864 B, SHA-1 `637079014421563283CDED6AEAA0604597B2E33C` | the sequence region, sample bank, 65816 side | `[V]` |
+| VGMTrans `src/main/formats/CapcomSnes/*` (cloned to `scratch/mmx2/vgmtrans`) | opcode table, scanner anchors, volume/pan curves, pitch-model precedent | `[C]`, byte-verified here |
+| `scratch/mmx2/mmx2recomp` symbols | ROM SHA-1 identity only; 0 audio labels | identity |
+| `tools/ff5/trace/spc700run.py` (docs/48 lineage) | SPC700+DSP interpreter: static anchors, timer law, the `$FF`-page finding | `[V]` |
+
+## 237.2 Where the driver lives (R1)
+
+In every dump the SPC700 ARAM is organised identically; the byte-constant map across all 32 dumps
+(`mmx2_spc_census.py` §"constant ranges") draws the layout:
+
+| ARAM range | contents | evidence |
+|---|---|---|
+| `$0200-$0D9F` | the SPC700 driver program (boot at `$02C0`, DSP init at `$0451`, APU handshake `$06F5`, BGM loader `$05A6`, per-voice tick engine `$08E8-$0D84`, DSP write stub `$0D81`) | `[V]` disasm `scratch/mmx2/driver_disasm.txt` |
+| `$0DA0-$0DBF` | driver constant table region (32 B, identical across dumps) | `[V]` |
+| `$0DC0` | first byte of the uploaded BGM block (differs per song: `$FF` or `$00` padding) | `[V]` |
+| `$0DD0-$0DEF` | sequence header: 8 × u16 BE track pointers (0 = unused) | `[V]` |
+| `$0DE0-$~1860` | track data (per song) | `[V]` |
+| `$196C-$3400` | constant blob (6,804 B; driver data — exact contents open) | `[V]` extent only |
+| `$3400-$3860` | per-song region (1,120 B — not yet attributed; SFX candidates live in ROM, see §237.8) | `[V]` extent only |
+| `$39C8-$3AC4` | instrument table (42 × 6 B rows, identical across all dumps) | `[V]` |
+| `$3900+` | S-DSP sample directory page `$39` (48 × 4 B entries) | `[V]` |
+| `$3AF4-$9804` | BRR sample region common to every dump (23,836 B) | `[V]` |
+| `$9804-$EF20` | per-dump sample tail (uploads were mid-flight at capture time) | `[V]` |
+| `$EF20-$FFFF` | echo buffer stripes (32 B every 64 B — EDL-aligned echo writes) + the `$FF` page | `[V]` |
+
+**The `$FF` page finding [V]:** in *every* dump, ARAM `$FF00-$FFFF` is 256× `$FF` — the TCALL vector
+page and IRQ vector (`$FFFE = $FFFF`) are blank in the rips. This driver polls its timer (`F1 = $31`,
+T0 target `$4D`/`$00` per dump; zero timer interrupts in traced runs), so playback does not need the
+vector page — but the TCALL/JMPI paths inside the tick engine do. Consequence: **SPC snapshots cannot
+run to completion in the tracer** (runs die jumping through stale ZP vectors into the `$FF` desert —
+`12 Wasteland` survives 30k steps, `03 Title Screen` dies at `$B4E7` after 5.4k). This is a fixture
+property, not a driver defect; the laws below were measured statically instead.
+
+## 237.3 Anchors (the census's canRead, effectively VGMTrans's scanner) — `[V]`
+
+| anchor | value in MMX2 |
+|---|---|
+| song-list pattern (`1c5df5030e…`) | **absent** — MMX2 is V3, no song list |
+| BGM-address pattern (`6f3fef068f…`) | at ARAM `$05A5`; address constant **`$0DCF`** → header `$0DD0` |
+| DSP-init pattern (`8d03f66304…`) | at `$0451`; 3 regs: `MOD($2D)=00`, `$3D=00`, **`DIR($5D)=$39`** |
+| instrument-table pattern (`8d06cfdaa0…`) | at `$097B` region; table **`$39C8`** |
+| boot | `$02C0`; loader `$05A6` walks 8 BE pointers from `$0DD0` (X `$07`→`$00`, pointer cells `($00+X)`/`($08+X)` = per-voice PC) |
+
+## 237.4 Sequence format (R1/R2) — `[V]` unless noted
+
+```
+header @ $0DD0:  8 × u16 BE  track pointers (little-endian bytes, big-endian value),
+                 $0000 = track absent. Track 0 = $0DE0 = header end (no priority byte in V3;
+                 the byte at $0DCF is the header-minus-one anchor VGMTrans skips).
+track data:      byte >= $20  → note/rest
+                 byte <  $20  → command (table below)
+```
+
+The command handler table in the driver sits at **`$0900`**: 24 u16 LE entries
+(`0970 09AA 09B5 09BB 09BF 09C3 09C7 09CB 09CF 09D3 09C7 09CB 09CF 09D3 0A09 0A2A 0A65 0A6C
+0A76 0A9C 0B57 0B71 08EF 08EF`) covering commands `$00-$17`; several are store-stubs into per-voice
+state (`($0218+X)`, `($0220+X)`, `($0128+X)`), four are bases into the per-voice step tables
+(`$30/$38/$40/$48 +X`). The per-command mapping to the semantic table below is the work of
+VGMTrans's MMX1-derived reader transplanted here; its justification for MMX2 is the census
+(§237.5), the verbatim tables (§237.6) and the pitch table (§237.7) — not a full handler-by-handler
+reading. `[C-vgmtrans, receipt]`.
+
+| byte | name | operands | notes |
+|---|---|---|---|
+| `$00` | toggle triplet | 0 | flips the triplet flag |
+| `$01` | toggle slur/tie | 0 | slurred notes take full length |
+| `$02` | dotted note-on | 0 | next note is dotted (len + len/2) |
+| `$03` | toggle octave-up | 0 | +24 semitones |
+| `$04` | note attributes | 1 | masks `$08` oct-up, `$20` triplet, `$40` slur |
+| `$05` | tempo | 2 (BE) | law §237.7 |
+| `$06` | duration rate | 1 | note gate = len × rate, 8.8 fixed point |
+| `$07` | volume | 1 | 17-point curve, `$80`+ = full |
+| `$08` | program change | 1 | index into the 6-byte instrument table |
+| `$09` | octave | 1 | note octave `$07` mask |
+| `$0A` | global transpose | 1 (signed) | song-wide |
+| `$0B` | transpose | 1 (signed) | per track |
+| `$0C` | tuning | 1 (signed) | semitones = v/256 |
+| `$0D` | portamento time | 1 | step = (b<<1)&FF cents/update, ~62.5 updates/s |
+| `$0E-$11` | repeat until #1-4 | 1 + u16 BE | N-times loop; times=0 = forever (none observed) |
+| `$12-$15` | repeat break #1-4 | 1 + u16 BE | exits slot when counter==1; operand = note attrs |
+| `$16` | goto | u16 BE | backward = the song loop point (all observed loops) |
+| `$17` | end | 0 | |
+| `$18` | pan | 1 | biased +`$80`, 22-point curve |
+| `$19` | master volume | 1 | same 17-point curve |
+| `$1A` | LFO | 1 + 1 | type 0 vib depth, 1 trem depth, 2 rate, 3 reset-on-note flag |
+| `$1B` | echo param | 1 + 1 | (arg1, preset); preset table not yet located — `[?]` §237.9 |
+| `$1C` | echo on/off | 1 | bit0 = on (30,917× on; off rows are desync tails) |
+| `$1D` | release rate | 1 | DSP GAIN = b | `$A0` (direct mode release) |
+| `$1E-$1F` | (V1: unknown1; V3: unused) | — | not observed in the MMX2 corpus |
+
+Notes: key = (b&`$1F`) − 1 + octave×12 + (octaveUp ? 24 : 0); keyIndex 0 = rest;
+length = `192 >> (7 − (b>>5))`, dotted `+len/2`, triplet `×2/3`; velocity is fixed (127) —
+the driver has **no velocity events**; gate = len × durationRate, slurred = full length.
+`[C-vgmtrans, receipt = whole-corpus decode]`
+
+## 237.5 The census (R3)
+
+`python tools/mmx2_spc_census.py` — pass criterion S-IN-14: **every document imports, or fails by
+name.** Result on the 32 dumps:
+
+- 32/32 songs decode, **0 unknown events corpus-wide**;
+- per-song notes 26–686, rests 16–272, programs 1–11 distinct per song, corpus program range
+  `0..47` (17 distinct programs used);
+- tempo fields per song: single value on 30 songs; `15 Dust Devil` and `28 Zero's Rebirth` carry two
+  (124.8→129.1 and 170.3→178.5 BPM by the §237.7 law);
+- loop presence: backward-goto loop points found in 25/32 songs (the 7 without are stings/intros:
+  Capcom Logo, Plot, Title, Maverick Stage Intro, Mission Accomplished, The Wake of Destruction —
+  plus `19 The Victor's Spoils` loops);
+- decode is cover-once: every byte position decoded at most once, repeat/goto jumps bound the stream
+  and mark loop points but are not unfolded (the driver's u8 slot-machine semantics are a runtime
+  concern; the reader unfolds the loop body once and hands the loop point to the hub);
+- the `$89`-bank ROM cluster (`$89:8C34`+, 27 sequences, END bytes as separators) decodes with the
+  same opcode set as short one-shots (e.g. file `$048D33`: 8 tracks × 16-17 notes, one program) —
+  the same format serving SFX/jingles; named, not yet in the product (§237.9).
+
+## 237.6 The measured tables (the [V] core)
+
+- **Volume curve [V]** — `$0C6C` in the driver, 17 bytes
+  `00 0C 19 26 33 40 4C 59 66 73 80 8C 99 B3 CC E6 FF`, interpolated `>>3` per step —
+  **byte-identical to VGMTrans's `volTable`**; the interpolation helper `$0C44/$0C4C`
+  (shift `>>Y` then linear interp) matches its `interpolateVolumeCurve`.
+- **Pan curve [V]** — `$0C7D`, 22 bytes
+  `00 01 03 07 0D 15 1E 29 34 42 51 5E 67 6E 73 77 7A 7C 7D 7E 7F 7F` — **byte-identical to
+  VGMTrans's `panTable`**; the per-frame pan interpolation loop sits at `$0C13-$0C41`
+  (Y=$14=20 iterations).
+- **Semitone pitch table [V]** — `$0D85`, 13 u16 LE
+  `085F 08DE 0965 09F4 0A8C 0B2C 0BD6 0C8B 0D4A 0E14 0EEA 0FCD 10BE` — each ratio = 2^(1/12),
+  ends at **`$10BE`**, the exact "pitch-table C" value VGMTrans records for MMX ("the driver writes
+  `$10B0` for that neutral C after its low-nibble pitch quantization" — `$10BE` truncated to nibble
+  = `$10B0`, −5.66 cents). Pitch law: `DSP P(reg) = instrumentPitch × table[semitone] >> 12`.
+  **`$085F × 2 = $10BE`** — the table spans exactly one octave, C to C.
+- **Instrument table [V]** — `$39C8`, 42 valid 6-byte rows `srcn ADSR1 ADSR2 GAIN pitchHi pitchLo`
+  (blank slots of `$00/$FF` skipped — VGMTrans notes MMX2 specifically has these). Sample per SRCN
+  from DIR page `$39`; all 42 rows' (start ≤ loop, (loop−start) % 9 == 0) hold. Pitch field
+  histogram: `0200 02D0 0300 0320 03C0 0400 0760 07A8 0900 1200 1210` — `$0400` (quarter-rate =
+  ~8 kHz samples) dominates the melodic rows; `1200/1210` rows are the over-rate ones.
+- **Tempo law [V by arithmetic + disasm]** — the boot code writes the T0 reload with
+  `$40` (at `$02E0-$02E5: MOVAI $40; MOVABSA $00FA`); T0 ticks at 8000 Hz / target. Default tempo
+  field `$0200` → 8000/64 = 125 steps/s ÷ 48 PPQN = **156.25 BPM**, and VGMTrans's law gives
+  `78.125 × (tempo/256)` = 156.25 for `$0200`. Both reduce to **`T0 target = 32768 / tempo`**;
+  PPQN 48 fixed.
+- **Instrument pitch model [C-vgmtrans, receipt = verbatim table above]** — VGMTrans's MMX model:
+  unityKey = 96 (C7) with reference pitch `$10B0/4096`, i.e. the sample sounds its table-C at
+  MIDI 96; ratio = `(pitchScale/256) × (0x10B0/4096)`. Adopted for the hub projection
+  (§237.10); the only MMX1-vs-MMX2 difference is that MMX2 rows carry their own pitch values
+  (`$0400`-dominated) through the same law.
+
+## 237.7 Laws the hub consumes (R4 summary)
+
+| law | value | tag |
+|---|---|---|
+| tempo | BPM = 78.125 × (tempo/256); PPQN 48; T0 = 32768/tempo | `[V]` |
+| note length | len = 192 >> (7−lenIndex); dotted +1/2; triplet ×2/3 | `[C-vgmtrans, receipt]` |
+| gate | dur = len × durationRate (8.8); slur = full; rate 0 → full | `[C-vgmtrans, receipt]` |
+| loop | backward `$16` goto = loop point (25/32 songs); `$0E-$11` times=0 form unobserved | `[V]` |
+| envelopes | raw S-DSP ADSR1/ADSR2/GAIN bytes in the instrument row, written at KON | `[V]` |
+| volume/pan | 17/22-point curves, verbatim in driver | `[V]` |
+| tuning | signed byte, semitones = v/256 | `[C-vgmtrans, receipt]` |
+| vibrato/tremolo | LFO type 0/1 depth + type 2 shared rate; software-modulated (no DSP LFO); rate step = 1000/16384 Hz | `[C-vgmtrans, receipt]` |
+| voice allocation | 8 tracks → 8 voices 1:1 (header is exactly 8 pointers; PC cells `$00+X`/`$08+X`) | `[V]` |
+| samples | DIR `$39`, BRR at `$3AF4+`, 42-row instrument table, pitch law above | `[V]` |
+| echo | boot regs `MVOL $70/$70, EVOL $B0/$50, ESA $F0, DIR $39, FLG 0`; per-song `echoParam` preset table **not located** | `[V]` boot / `[?]` preset |
+| sound effects | ROM `$89:8C34+` cluster decodes in the same format; not in the product yet | `[V]` decode / not projected |
+
+## 237.8 The ROM side (the product's input container)
+
+- Song region: banks `$8A/$8B`, file `$05068C-$059AFA` — the 32 rip-corpus songs match
+  byte-exactly (SNES addresses `$8A:868C` … `$8B:9AFA`), **plus one more valid looping sequence at
+  `$8A:BB07` (file `$053B07`)** that is not in the SPC rip set (8 tracks, programs incl. 43).
+- A wider whole-ROM header scan (all 8 track pointers ≥ `$0200`, all tracks decode to end) finds
+  234 candidate tables; outside `$89-$8B` they are false positives in graphics/code. The reader
+  scopes the scan to `$89:8000-$8B:FFFF` and validates by decode.
+- SFX cluster: bank `$89`, file `$048C34-$049351`, 27 packed one-shot sequences.
+- The 65816-side upload table (song number → ROM source) was **not located** — tried 3-byte
+  pointers (lo,hi,bank / bank,hi,lo / hi,lo,bank) and u16 offset tables. The reader does not need
+  it: it scans and validates headers directly (the S-IN-06 song list is the scan result, ordered by
+  ROM address). `[?]` if the game's own ordering matters later.
+- Sample bank: DIR page matches ROM at file `$04A7C7`; BRR rows sit verbatim in ROM around it.
+  Bank bounds = DIR min start → max loop end across the 48 entries (last DIR rows are `$FFFF`
+  residue — the reader stops at the first zero/FFFF row).
+
+## 237.9 Open facts (`[?]`)
+
+1. **echoParam preset table** — `(arg1, preset)` values observed (`preset ∈ {1,2,14,17,18,23,27,28,
+   30-33}`), table not located in the driver; echo playback uses the boot registers only. Not
+   projected; the import reports it.
+2. **The driver's repeat-slot runtime semantics** (the exact re-arm law that let two tracks run away
+   under VGMTrans's slot model — `15 Dust Devil` t5, `21 Base of Operations` t2) — unmeasured; the
+   reader does not need it (cover-once), but a player-side exact-loop replay of nested slots would.
+3. **`$196C-$3400` and `$3400-$3860`** ARAM regions — extents verified, contents unattributed.
+4. **SFX cluster productisation** — decodes in-format; deferred (S-IN-03 lets the tab be empty with
+   a reported reason until then).
+5. **The 65816 upload table** — not found (§237.8); irrelevant to the scanning reader.
+6. **Residual decode desync tails** — a handful of low-count nonsense rows in the corpus-wide
+   echo/LFO histograms (my cover-once scanner walking past a loop into the next track's data
+   before the revisit check catches it). Per-track decodes for the product stop at their own
+   end/revisit; quantify with the emulator once a runnable snapshot or reconstructed `$FF`-page
+   exists.
+7. **Mega Man X2 decomp link** — the owner's message carried no URL; if it names a different
+   disassembly than the two above, fold its labels into §237.2 and the open rows.
+
+## 237.10 Pipeline rows (R0.0, docs/189)
+
+- **Input:** `RomImage` (`.sfc`, LoROM) — primary container; `SpcSnapshot` supported by the same
+  parser (ARAM layout is the format's native shape). One document = one validated sequence block.
+- **Hub:** notes/loop/tempo lanes per track; instruments → 42-row map with `HubSample::encoding =
+  brr` (source encoding kept, docs/189 D189-4); velocities constant (no velocity events) —
+  reported, not defaulted per-note. Echo preset `[?]` = named "not projected" line.
+- **Output:** playback is the S-DSP (`isSdspHardwareVersion` = true) via the existing SNES engine
+  fallback; no MMX2 writer this round (source-only family, like N-SPC/Suzuki/Lufia). Target policy:
+  own id `mmx2` registers no writer → same-id rule falls to the session default target, and the
+  report says so.

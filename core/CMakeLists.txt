@@ -277,6 +277,8 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/snes/suzuki_to_akao.cpp
   src/codec/snes/lufia_spc.cpp
   src/codec/snes/lufia_spc_encode.cpp
+  src/codec/snes/mmx2_spc.cpp
+  src/codec/snes/mmx2_to_akao.cpp
   src/codec/snes/lufia_rom.cpp
   src/codec/snes/lufia_to_akao.cpp
   # THE DRIVER BASE THE APPLICATION SUPPLIES ITSELF (2026-10-18, the user's "why aren't we supplying it for

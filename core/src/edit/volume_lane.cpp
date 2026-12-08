@@ -24,6 +24,11 @@ std::vector<VolumePoint> volumeLane(const Sequence& sequence, std::uint8_t track
   // command in effect_lanes.cpp; this low-level state walk has nothing honest to add, so it reports only
   // the model's default level (127 x 127), which IS what the bridge starts the track on.
   if (sequence.driver == akseq::codec::akao::SourceDriver::LufiaSnes) return points;
+  // A MEGA MAN X2 DOCUMENT'S BYTES ARE NOT AKAO'S EITHER (docs/237): the driver's own
+  // `$07` volume byte would collide with AKAO's 0xA3 family if read here. The lane the user
+  // sees is the effect-lanes walk's; this low-level state walk has nothing honest to add
+  // for a Capcom V3 document, exactly like the Lufia branch above.
+  if (sequence.driver == akseq::codec::akao::SourceDriver::CapcomSnes) return points;
 
   // THE FADE IN FLIGHT. See the header for why this exists: a fade that is interrupted by the next
   // volume/expression event never lands, and drawing its landing point anyway put the polyline's

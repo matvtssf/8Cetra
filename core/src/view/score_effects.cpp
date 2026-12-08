@@ -26,6 +26,7 @@ using akseq::codec::akao::SourceDriver;
 // has, which is the only honest answer when the session may play it through a different target.
 bool sourceUsesEcho(const Sequence& seq) {
   return seq.driver == SourceDriver::NinSnes || seq.driver == SourceDriver::SuzukiSnes ||
+         seq.driver == SourceDriver::CapcomSnes ||
          (seq.driver == SourceDriver::Akao && seq.snesEcho.present);
 }
 

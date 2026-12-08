@@ -8,6 +8,10 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/nes/nes_bank.h"  // NesVoiceIndex/nesProgramNumber: the NES program contract
+// `ninSpcRd1NoteCurve256`: the RD1 driver's own per-note pitch curve. It lives with the profile's
+// other laws in the reader's header so this projection and the playback bridge read the same
+// function (the native S-DSP path and the AKAO-shaped fallback must not disagree).
+#include "akseq/codec/snes/ninspc_spc.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/hub/articulation_envelope.h"
 #include "akseq/hub/echo_units.h"
@@ -47,6 +51,7 @@ const char* familyLabel(SourceDriver driver) noexcept {
     case SourceDriver::NinSnes: return "n-spc";
     case SourceDriver::SuzukiSnes: return "suzuki";
     case SourceDriver::LufiaSnes: return "lufia";
+    case SourceDriver::CapcomSnes: return "mmx2";
     case SourceDriver::Nes: return "nes";
     case SourceDriver::Akao: return "akao";
   }
@@ -59,6 +64,7 @@ const char* familyNamespace(SourceDriver driver) noexcept {
     case SourceDriver::NinSnes: return "n-spc";
     case SourceDriver::SuzukiSnes: return "suzuki";
     case SourceDriver::LufiaSnes: return "lufia";
+    case SourceDriver::CapcomSnes: return "mmx2";
     case SourceDriver::Nes: return "nes";
     case SourceDriver::Akao: return "akao";
   }
@@ -80,6 +86,14 @@ double tempoBpmFor(const Sequence& sequence, const codec::akao::Event& event) no
     case SourceDriver::LufiaSnes:
       if (event.operandBytes >= 2 && event.raw[1] != 0) {
         return 10000.0 / static_cast<double>(event.raw[1]);
+      }
+      return 0.0;
+    case SourceDriver::CapcomSnes:
+      // MMX2's `$05` carries a u16 BE field: BPM = 78.125 * (field/256)
+      // (docs/237 section 237.6, T0 = 32768/field verified against the boot write).
+      if (event.operandBytes >= 2) {
+        const int field = (event.raw[0] << 8) | event.raw[1];
+        return field == 0 ? 0.0 : 78.125 * (static_cast<double>(field) / 256.0);
       }
       return 0.0;
     default:
@@ -257,11 +271,18 @@ constexpr std::array<std::uint8_t, 16> kNinSpcVelocityTable = {
     0x19, 0x33, 0x4C, 0x66, 0x72, 0x7F, 0x8C, 0x99, 0xA5, 0xB2, 0xBF, 0xCC, 0xD8, 0xE5, 0xF2, 0xFC};
 constexpr std::array<std::uint8_t, 16> kNinSpcVelocityTableEarlier = {
     0x08, 0x12, 0x1B, 0x24, 0x2C, 0x35, 0x3E, 0x47, 0x51, 0x5A, 0x62, 0x6B, 0x7D, 0x8F, 0xA1, 0xB3};
+// SUPER METROID'S OWN VELOCITY TABLE: ARAM $5808 in every snapshot, named by the driver's note-param
+// dispatch (the probe reads it, so this constant is the MEASURED table and not an assumption). It is
+// what VGMTrans calls the "Intelli" set and it differs from the canonical Standard one at four
+// indices by one or two units in 255.
+constexpr std::array<std::uint8_t, 16> kNinSpcVelocityTableRd1 = {
+    0x19, 0x32, 0x4C, 0x65, 0x72, 0x7F, 0x8C, 0x98, 0xA5, 0xB2, 0xBF, 0xCB, 0xD8, 0xE5, 0xF2, 0xFC};
 
 // The bridge's expression cell for a velocity index, normalized to the 0..1 the engine multiplies.
-double ninSpcVelocityGain(int velocityIndex, bool earlierTable = false) {
+double ninSpcVelocityGain(int velocityIndex, bool earlierTable = false, bool rd1Table = false) {
   const int index = std::clamp(velocityIndex, 0, 15);
-  const auto& table = earlierTable ? kNinSpcVelocityTableEarlier : kNinSpcVelocityTable;
+  const auto& table = rd1Table ? kNinSpcVelocityTableRd1
+                               : (earlierTable ? kNinSpcVelocityTableEarlier : kNinSpcVelocityTable);
   return static_cast<double>((table[static_cast<std::size_t>(index)] / 2) & 0x7f) / 127.0;
 }
 
@@ -321,10 +342,11 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   score.provenance.decodedAt = options.decodedAt;
   score.provenance.nativeAnchor = options.nativeAnchor;
 
-  if (driver != SourceDriver::NinSnes && driver != SourceDriver::SuzukiSnes) {
+  if (driver != SourceDriver::NinSnes && driver != SourceDriver::SuzukiSnes &&
+      driver != SourceDriver::CapcomSnes) {
     result.report.push_back(label +
-                            " projection: REFUSED - the source-byte adapter covers N-SPC and Suzuki documents; "
-                            "driver id " +
+                            " projection: REFUSED - the source-byte adapter covers N-SPC, Suzuki and "
+                            "Mega Man X2 documents; driver id " +
                             std::to_string(static_cast<int>(driver)) +
                             " has its own adapter (Akao families use the PSX/SNES adapters)");
     return result;
@@ -357,6 +379,10 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   std::int32_t lengthTicks = 0;
 
   const bool isEarlierNinSpc = detectEarlierNinSpc(sequence, options);
+  // SUPER METROID (the RD1 driver): its own velocity table and its per-note pitch curve. The flag on
+  // the model is the authority - the decode sets it from the PROBED profile - and the route's id is
+  // the fallback for a caller that built the model by hand.
+  const bool isRd1NinSpc = sequence.ninspcNoteCurve != 0 || options.sourceDriver == "supermetroid";
 
   struct GlobalMasterVolPoint {
     std::int32_t tick = 0;
@@ -481,6 +507,11 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     bool slurActive = false;
     int suzukiDurationRate = 0;
     double tuningSemitones = 0.0;
+    int lastGlobalTranspose = 0;
+    int lastTrackTranspose = 0;
+    int lastEffectiveTranspose = 0;
+    std::int32_t lastNoteOrTieStartTick = -1;
+    std::int32_t lastNoteOrTieEndTick = -1;
 
     for (std::size_t eventIndex = 0; eventIndex < source.events.size(); ++eventIndex) {
       const codec::akao::Event& event = source.events[eventIndex];
@@ -493,6 +524,8 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
       switch (event.category) {
         case Category::Note: {
           if (event.key < 0) break;
+          lastNoteOrTieStartTick = event.tick;
+          lastNoteOrTieEndTick = event.tick + std::max<std::int32_t>(0, event.deltaTime);
           std::int32_t dur = codec::akao::audibleTicksOfNote(source, eventIndex);
           if (driver == SourceDriver::SuzukiSnes && suzukiDurationRate > 0) {
             dur = suzukiDurationRate >= 15 ? std::max(1, dur - 1)
@@ -508,11 +541,24 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             break;
           }
           const bool isPercussionHit = mnemonicOf(event) == "Percussion";
+          if (!isPercussionHit && driver == SourceDriver::NinSnes &&
+              event.opcode >= 0x80 && event.opcode <= 0xC7) {
+            lastEffectiveTranspose = event.key - (24 + (static_cast<int>(event.opcode) - 0x80));
+          }
           HubNote note;
           note.startTick = event.tick;
           note.durationTicks = dur;
-          note.pitch = static_cast<double>(event.key) + (isPercussionHit ? 0.0 : tuningSemitones);
-          note.velocity = ninSpcVelocityGain(velocityIndex, isEarlierNinSpc);
+          // THE DRIVER'S PER-NOTE PITCH CURVE (Super Metroid's `playNote`): it bends the driver's
+          // note value before the pitch table, and the hub's pitch is the SOUNDING pitch, so it
+          // belongs here. It applies to a drum note too - the driver's percussion note is 36 plus the
+          // transposes and goes through the same `playNote` (the curve is 0 at note 36, so an
+          // untransposed drum is unchanged).
+          const double noteCurve =
+              isRd1NinSpc ? static_cast<double>(codec::snes::ninSpcRd1NoteCurve256(event.key - 24)) / 256.0
+                          : 0.0;
+          note.pitch = static_cast<double>(event.key) + (isPercussionHit ? 0.0 : tuningSemitones) +
+                       noteCurve;
+          note.velocity = ninSpcVelocityGain(velocityIndex, isEarlierNinSpc, isRd1NinSpc);
           if (velocityIndex != 15) ++velocityNotes;
           if (isPercussionHit && bank != nullptr) {
             const int drumIndex = event.key - 60;
@@ -577,10 +623,27 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           break;
         }
         case Category::Tie:
+          lastNoteOrTieStartTick = event.tick;
+          lastNoteOrTieEndTick = event.tick + std::max<std::int32_t>(0, event.deltaTime);
           ++ties;
+          break;
+        case Category::Rest:
+        case Category::End:
+          lastNoteOrTieStartTick = -1;
+          lastNoteOrTieEndTick = -1;
           break;
         case Category::Control: {
           const std::string_view mn = mnemonicOf(event);
+          if (driver == SourceDriver::NinSnes && mn == "GlobalTranspose" && event.operandBytes >= 1) {
+            lastGlobalTranspose = static_cast<int>(static_cast<std::int8_t>(event.raw[0]));
+            lastEffectiveTranspose = lastGlobalTranspose + lastTrackTranspose;
+            break;
+          }
+          if (driver == SourceDriver::NinSnes && mn == "Transpose" && event.operandBytes >= 1) {
+            lastTrackTranspose = static_cast<int>(static_cast<std::int8_t>(event.raw[0]));
+            lastEffectiveTranspose = lastGlobalTranspose + lastTrackTranspose;
+            break;
+          }
           if (mn == "SlurOn") {
             slurActive = true;
             break;
@@ -668,18 +731,32 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           if (driver == SourceDriver::NinSnes && mn == "PitchSlide" && event.operandBytes >= 3) {
             const std::int32_t delay = static_cast<std::int32_t>(event.raw[0]);
             const std::int32_t len = std::max<std::int32_t>(1, static_cast<std::int32_t>(event.raw[1]));
-            // OPERAND 2 IS AN ABSOLUTE TARGET NOTE ON BOTH DIALECTS (docs/132 §9.8.3 and the bridge's measured
-            // law, core/src/codec/snes/ninspc_to_akao.cpp: `bend.targetKey = raw[2] - 0x80`; VGMTrans's
-            // `applyEarlierSeqDialect` maps the Earlier `$DD` slot onto the same Standard `$F9` handler, and this
-            // decoder does the same - both push `PitchSlide` with the same three operands). The old line read it
-            // as `24 + ((raw[2] - 0x80) & 0x7F)`, i.e. an absolute note PLUS two octaves: every bend in every
-            // Standard N-SPC song (ActRaiser, SMW) planned a target 24 semitones too high, and the sign mask hid
-            // negative targets. `resolveBasePitchAt(event.tick)` is the note the bend starts FROM (the driver
-            // glides the voice that is already sounding; the `delay` only moves when the glide begins).
-            const double basePitch = resolveBasePitchAt(event.tick + delay);
-            const double targetPitch = static_cast<double>(static_cast<int>(event.raw[2]) - 0x80) + tuningSemitones;
+            // N-SPC `$F9`/`$DD` (PitchSlide) HARDWARE LAW:
+            //   1. Readahead timing (SMK ARAM $0DB7: MOV A,[$30+X]; CMP A,#$F9; ActRaiser 1 Opening 0x174E:
+            //      `30 7F AE F9 1E 12 BA 60 BA`): the driver peeks `$F9` immediately after keying the Note/Tie,
+            //      so the bend starts at `noteOrTieStartTick + delay`, NOT `noteEndTick + delay`. If the stream
+            //      landed PitchSlide after the Note/Tie's deltaTime, anchor it back to `lastNoteOrTieStartTick`.
+            //   2. Note scale + transpose (ninspc_spc.cpp:727; SMK ARAM $0DCD-$0DD5: ADC A,$50; ADC A,$02F0+X):
+            //      operand 2 is an N-SPC note byte ($80 = MIDI 24), NOT MIDI 0, and carries the same global +
+            //      track transpose as the preceding Note (`lastEffectiveTranspose`).
+            const std::int32_t slideBaseTick =
+                (lastNoteOrTieStartTick >= 0 && event.tick == lastNoteOrTieEndTick)
+                    ? lastNoteOrTieStartTick
+                    : event.tick;
+            const double basePitch =
+                (!track.notes.empty() && track.notes.back().startTick <= slideBaseTick &&
+                 (track.notes.back().startTick + track.notes.back().durationTicks > slideBaseTick ||
+                  track.notes.back().startTick == lastNoteOrTieStartTick))
+                    ? track.notes.back().pitch
+                    : resolveBasePitchAt(slideBaseTick + delay);
+            const int targetKey =
+                event.key >= 0
+                    ? event.key
+                    : std::clamp(24 + (static_cast<int>(event.raw[2]) - 0x80) + lastEffectiveTranspose, 0,
+                                 191);
+            const double targetPitch = static_cast<double>(targetKey) + tuningSemitones;
             if (std::abs(targetPitch - basePitch) > 1e-6) {
-              track.slides.push_back(HubPitchSlide{event.tick + delay, len, targetPitch});
+              track.slides.push_back(HubPitchSlide{slideBaseTick + delay, len, targetPitch});
             }
             break;
           }

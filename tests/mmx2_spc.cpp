@@ -1,0 +1,291 @@
+// Akao Sequencer -- Mega Man X2 (Capcom SNES "V3") reader/bridge/bank gate (docs/237).
+//
+// Two layers:
+//   * a SYNTHETIC V3 image (no game data) that exercises the probe, the decode, the bridge
+//     and the bank builder against hand-built bytes — runs everywhere;
+//   * the fixture corpus (`MMX2SNES/`, gitignored): all 32 snapshots must decode with zero
+//     unknown events — SKIPs (exit 3) when the directory is absent.
+
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/snes/mmx2_spc.h"
+#include "akseq/codec/snes/mmx2_to_akao.h"
+#include "akseq/play/akao_bank.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <span>
+#include <string>
+#include <vector>
+
+#ifndef AKSEQ_MMX2_DIR
+#define AKSEQ_MMX2_DIR "MMX2SNES"
+#endif
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_failures = 0;
+
+void expect(bool ok, const char* what) {
+  if (!ok) {
+    std::printf("FAIL: %s\n", what);
+    ++g_failures;
+  }
+}
+
+// ---- the synthetic V3 image -------------------------------------------------
+//
+// ARAM layout (docs/237 section 237.2):
+//   $05A5  the BGM-address anchor with the $0DCF constant embedded
+//   $0460  the DSP-init anchor (count 3: MOD $2D, $3D, DIR $5D = $39)
+//   $0DC0  padding ($FF), $0DD0 header (tracks 0/1 present)
+//   $0DE0  track 0: tempo $0200, program 0, volume $40, duration $80, note, end
+//   $0F00  track 1: rest, end
+//   $3900  DIR: entry 0 = start $3B00 loop $3B0F
+//   $39C8  one instrument row: srcn 0, ADSR FF/E0, gain B8, pitch $0400
+//   $3B00  two BRR blocks; the second carries the END flag
+
+constexpr std::size_t kAram = 0x100;
+constexpr std::size_t kSpcSize = 0x10180;  // 66,048 snapshot + 128 DSP regs
+
+std::vector<std::uint8_t> buildSyntheticSpc() {
+  std::vector<std::uint8_t> spc(kSpcSize, 0);
+  const char magic[] = "SNES-SPC700 Sound File Data v0.30";
+  std::memcpy(spc.data(), magic, sizeof(magic) - 1);
+  spc[0x21] = 0x1A;
+  spc[0x22] = 0x1A;
+  spc[0x23] = 0x1A;
+  spc[0x24] = 0x1E;  // pc low, matches the loader idiom
+  spc[0x25] = 0xC3;
+  spc[0x26] = 0x16;
+
+  const auto w8 = [&](std::size_t a, std::uint8_t v) { spc[kAram + a] = v; };
+  const auto w16 = [&](std::size_t a, std::uint16_t v) {
+    spc[kAram + a] = static_cast<std::uint8_t>(v >> 8);
+    spc[kAram + a + 1] = static_cast<std::uint8_t>(v & 0xFF);
+  };
+
+  // BGM-address anchor at $05A5 (MMX2's exact bytes; the mask's wildcards differ).
+  const std::uint8_t bgm[16] = {0x6F, 0x3F, 0xEF, 0x06, 0x8F, 0x0D, 0xA1, 0x8F,
+                                0xCF, 0xA0, 0x3F, 0x82, 0x05, 0x8D, 0x00, 0xDD};
+  for (int i = 0; i < 16; ++i) w8(0x05A5 + i, bgm[i]);
+
+  // DSP-init anchor at $0460: count 3; reg list $0463 = $2D/$3D/$5D; val list $0466 = 0/0/$39.
+  const std::uint8_t dspInit[16] = {0x8D, 0x03, 0xF6, 0x63, 0x04, 0xC5, 0xF2, 0x00,
+                                    0xF6, 0x66, 0x04, 0xC5, 0xF3, 0x00, 0xFE, 0xF2};
+  for (int i = 0; i < 16; ++i) w8(0x0460 + i, dspInit[i]);
+  w8(0x0463, 0x2D);
+  w8(0x0464, 0x3D);
+  w8(0x0465, 0x5D);
+  w8(0x0466, 0x00);
+  w8(0x0467, 0x00);
+  w8(0x0468, 0x39);
+
+  // Header: track 0 = $0DE0, track 1 = $0F00, the rest absent.
+  w16(0x0DD0, 0x0DE0);
+  w16(0x0DD2, 0x0F00);
+  for (int t = 2; t < 8; ++t) w16(0x0DD0 + t * 2, 0x0000);
+
+  // Track 0.
+  {
+    std::size_t a = 0x0DE0;
+    w8(a, 0x05); w8(a + 1, 0x02); w8(a + 2, 0x00); a += 3;   // tempo $0200 = 156.25 BPM
+    w8(a, 0x08); w8(a + 1, 0x00); a += 2;                    // program 0
+    w8(a, 0x07); w8(a + 1, 0x40); a += 2;                    // volume $40
+    w8(a, 0x06); w8(a + 1, 0x80); a += 2;                    // duration rate $80
+    w8(a, 0xFF); ++a;                                        // note keyIndex 31 len 7 (192 ticks)
+    w8(a, 0x17); ++a;                                        // end
+  }
+  // Track 1: a rest (keyIndex 0, lenIndex 7) then end.
+  w8(0x0F00, 0x20 | 7);
+  w8(0x0F01, 0x17);
+
+  // DIR page $39: entry 0 -> start $3B00, loop $3B09 (one BRR block later; the join must be a
+  // multiple of 9 or the decode breaks the instrument scan — the corpus rows all are).
+  // DIR ENTRIES ARE LITTLE-ENDIAN (lo, hi), unlike the sequence's BE track pointers.
+  w8(0x3900, 0x00); w8(0x3901, 0x3B);  // start $3B00
+  w8(0x3902, 0x09); w8(0x3903, 0x3B);  // loop  $3B09
+
+  // Instrument table at $39C8: one row; then a TERMINATOR row that is NOT blank (the 0/FF
+  // blank-slot rule would skip it) and whose DIR entry is empty, which ends the scan exactly
+  // as the corpus's row 42 breaks against its own sample bytes; then $FF padding.
+  w8(0x39C8, 0x00);  // srcn 0
+  w8(0x39C9, 0xFF);  // adsr1
+  w8(0x39CA, 0xE0);  // adsr2
+  w8(0x39CB, 0xB8);  // gain
+  w16(0x39CC, 0x0400);  // pitch
+  w8(0x39CE, 0x20);  // terminator: non-blank row, DIR entry 32 is empty -> scan ends
+  w8(0x39CF, 0x80);
+  w8(0x39D0, 0xE0);
+  w8(0x39D1, 0xB8);
+  w16(0x39D2, 0x0400);
+
+  // BRR at $3B00: four blocks of 9 bytes (64 samples); the last header carries END (bit 0).
+  for (int b = 0; b < 4; ++b) {
+    w8(0x3B00 + b * 9, b == 3 ? 0x01 : 0x00);  // header: shift 0, filter 0, END on block 4
+    for (int k = 0; k < 8; ++k) {
+      w8(0x3B01 + b * 9 + k, static_cast<std::uint8_t>((b * 8 + k) << 4));
+    }
+  }
+
+  // DSP regs: DIR $39.
+  spc[0x10100 + 0x5D] = 0x39;
+  return spc;
+}
+
+bool testSynthetic() {
+  using namespace akseq;
+  const std::vector<std::uint8_t> spc = buildSyntheticSpc();
+
+  const auto decoded = codec::snes::decodeMmx2Spc(spc);
+  if (!decoded.ok()) {
+    std::printf("FAIL: synthetic decode refused: %s\n", decoded.error.detail.c_str());
+    ++g_failures;
+    return false;
+  }
+  const codec::snes::Mmx2Song& song = decoded.value;
+  expect(song.sequence.driver == codec::akao::SourceDriver::CapcomSnes, "driver is CapcomSnes");
+  expect(song.probe.isMmx2, "probe recognised the synthetic driver");
+  expect(song.probe.dirPage == 0x39, "DIR page $39");
+  expect(song.instruments.size() == 1, "one instrument row");
+  expect(song.instruments[0].pitch == 0x0400, "instrument pitch $0400");
+  expect(song.sequence.tracks.size() == 8, "eight track rows");
+  expect(song.sequence.tracks[0].events.size() == 6, "track 0 has tempo+program+vol+dur+note+end");
+  expect(song.sequence.tracks[1].events.size() == 2, "track 1 has rest+end");
+
+  // The note: keyIndex 31 -> key 30 + octave*12 (default 4) = 78; len 192; gate 192*$80>>8 = 96.
+  bool noteChecked = false;
+  for (const auto& ev : song.sequence.tracks[0].events) {
+    if (ev.category != codec::akao::Category::Note) continue;
+    expect(ev.key == 78, "note key = (31-1)+4*12 = 78");
+    expect(ev.duration == 192, "note length = 192 ticks");
+    expect(ev.raw[0] == 0x80, "raw carries durationRate");
+    expect(ev.raw[1] == 0, "raw carries slurred=0");
+    expect(ev.velocity == 127, "velocity fixed at 127");
+    noteChecked = true;
+  }
+  expect(noteChecked, "a note event exists");
+
+  // Head tempo: $0200 -> 156.25 BPM.
+  expect(std::abs(song.headBpm - 156.25) < 0.01, "head BPM = 156.25");
+
+  // THE BRIDGE.
+  codec::snes::Mmx2TargetOptions options;
+  const std::vector<std::int32_t> programMap = {0};
+  options.programMap = &programMap;
+  options.headTempoPeriod = codec::snes::mmx2TempoPeriodFor(0x0200);
+  const codec::snes::Mmx2TargetSong bridged = codec::snes::mmx2ToAkao(song.sequence, options);
+  expect(bridged.sequence.driver == codec::akao::SourceDriver::Akao, "bridge emits Akao driver");
+  bool sawTempo = false;
+  bool sawProgram = false;
+  bool sawVolume = false;
+  for (const auto& ev : bridged.sequence.tracks[0].events) {
+    if (ev.opcode == 0xE8 && ev.category == codec::akao::Category::Tempo) sawTempo = true;
+    if (ev.opcode == 0xA1) sawProgram = true;
+    if (ev.opcode == 0xA3) sawVolume = true;
+  }
+  expect(sawTempo, "bridge emitted the 0xE8 head tempo");
+  expect(sawProgram, "bridge emitted 0xA1 program");
+  expect(sawVolume, "bridge emitted 0xA3 volume");
+  // Volume $40 through the 17-point curve: index 8, frac $1F -> 0x66 + ((0x73-0x66)*$1F >> 8) = 103.
+  for (const auto& ev : bridged.sequence.tracks[0].events) {
+    if (ev.opcode == 0xA3) expect(ev.operand == 103, "volume scalar through the curve = 103");
+  }
+
+  // THE BANK.
+  std::vector<std::int32_t> bankMap;
+  std::string detail;
+  const auto bank = play::buildMmx2SpcBankForImport(spc, song, &bankMap, &detail);
+  if (bank == nullptr) {
+    std::printf("bank detail: %s\n", detail.c_str());
+  }
+  expect(bank != nullptr, "bank builder produced a bank");
+  if (bank != nullptr) {
+    expect(bank->articulations.size() == 1, "bank has the one instrument row");
+    expect(bankMap.size() == 1 && bankMap[0] == 0, "program 0 -> articulation 0");
+    expect(bank->articulations[0].sourceDirSlot == 0, "DIR-slot join names srcn 0");
+    expect(bank->articulations[0].driverReferenceKey == 96, "pitch reference key 96");
+  }
+  return true;
+}
+
+bool testRefusals() {
+  using namespace akseq;
+  std::vector<std::uint8_t> spc = buildSyntheticSpc();
+  // Corrupt the anchor constant: the probe must refuse by name.
+  spc[kAram + 0x05AA] ^= 0xFF;
+  const auto refused = codec::snes::decodeMmx2Spc(spc);
+  expect(!refused.ok(), "decode refuses a non-MMX2 V3 anchor");
+  // Truncated container.
+  const auto truncated = codec::snes::decodeMmx2Spc(std::span<const std::uint8_t>(spc).first(0x8000));
+  expect(!truncated.ok(), "decode refuses a truncated snapshot");
+  return true;
+}
+
+bool testCorpus() {
+  using namespace akseq;
+  const fs::path dir = AKSEQ_MMX2_DIR;
+  if (!fs::exists(dir)) {
+    std::printf("SKIP: MMX2SNES/ fixtures absent\n");
+    return false;
+  }
+  std::vector<fs::path> spcs;
+  for (const auto& entry : fs::directory_iterator(dir)) {
+    if (entry.path().extension() == ".spc") spcs.push_back(entry.path());
+  }
+  std::sort(spcs.begin(), spcs.end());
+  if (spcs.size() < 32) {
+    std::printf("SKIP: expected >=32 MMX2 snapshots, found %zu\n", spcs.size());
+    return false;
+  }
+  auto readFile = [](const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in), {});
+  };
+  std::size_t decodedOk = 0;
+  std::size_t unknownEvents = 0;
+  std::size_t totalNotes = 0;
+  for (const auto& p : spcs) {
+    const std::vector<std::uint8_t> bytes = readFile(p);
+    const auto decoded = codec::snes::decodeMmx2Spc(bytes);
+    if (!decoded.ok()) {
+      std::printf("FAIL: %s refused: %s\n", p.filename().string().c_str(),
+                  decoded.error.detail.c_str());
+      ++g_failures;
+      continue;
+    }
+    ++decodedOk;
+    for (const auto& tr : decoded.value.sequence.tracks) {
+      for (const auto& ev : tr.events) {
+        if (ev.category == codec::akao::Category::Unknown) ++unknownEvents;
+        if (ev.category == codec::akao::Category::Note) ++totalNotes;
+      }
+    }
+  }
+  expect(decodedOk == spcs.size(), "every snapshot decodes (S-IN-14: or fails by name)");
+  expect(unknownEvents == 0, "zero unknown events corpus-wide (the census criterion)");
+  expect(totalNotes > 10000, "corpus note count in the census range");
+  std::printf("corpus: %zu/%zu decoded, notes=%zu unknown=%zu\n", decodedOk, spcs.size(),
+              totalNotes, unknownEvents);
+  return true;
+}
+
+}  // namespace
+
+int main() {
+  testSynthetic();
+  testRefusals();
+  testCorpus();
+  if (g_failures != 0) {
+    std::printf("mmx2_spc: %d failure(s)\n", g_failures);
+    return 1;
+  }
+  std::printf("mmx2_spc: all checks passed\n");
+  return 0;
+}

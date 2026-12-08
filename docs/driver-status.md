@@ -104,6 +104,10 @@ ja: 動作します。ネバーランド SPC700 ドライバー（ARAM $2800 の
 en: working. The same driver family (`S2C` at ARAM $4400) decoded across all 63 stock snapshots, with sample-bank truncation, pitch bends, drum fallback, echo delays and SPC title fallback fixed; 113 Battle #2 solo pairs sit within 0.8–2.8 cents of the oracle. Open: the ROM LZ compression format for song blocks, and the Underground Market load-song variant.
 ja: 動作します。同系ドライバー（ARAM $4400 の S2C）を 63 曲すべてで解析し、サンプルバンク切断・ピッチベンド・ドラム代替・エコーディレイ・SPC タイトル代替を修正済み。113 Battle #2 のソロ比較はオラクル比 0.8〜2.8セント。残項目: ROM LZ 圧縮の解析、Underground Market のロードルーチン変種
 
+### Mega Man X2 SNES — ロックマンX2 SNES
+en: working (docs/237). Capcom's "V3" SPC700 driver decodes across all 32 stock snapshots with zero unknown events; the volume/pan curves and the 13-entry semitone pitch table are byte-verbatim in the driver image and the tempo law (T0 = 32768/tempo, 48 PPQN) is verified against the boot write. Playback bridges onto the S-DSP engine; no .spc writer yet. Open: echo preset table, repeat-until runtime semantics, the ROM SFX one-shot cluster.
+ja: 動作します (docs/237)。カプコン「V3」SPC700ドライバーを32本のスナップショットすべてで未知イベントゼロで解析。ボリューム/パン曲線と13エントリーのセミトーン・ピッチテーブルはドライバーイメージにそのまま存在し、テンポ則 (T0 = 32768/tempo、48 PPQN) はブート書き込みで検証済み。再生はS-DSPエンジンへブリッジ。.spc書き出しは未対応。残項目: エコープリセット表、リピート実行時意味論、ROMのSFXクラスター
+
 ## Nintendo 64 (Audioseq / USF)
 
 ### Super Mario 64 — スーパーマリオ64

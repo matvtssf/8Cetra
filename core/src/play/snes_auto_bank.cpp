@@ -4077,7 +4077,13 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
   // shares): $CA Standard, $D0 Earlier. Hardcoding the Standard byte looked SMW's drum slots up
   // against the wrong logicals.
   const int percussionByteBase = song.probe.percussionStatusMin;
-  const int drumNaturalKeyBase = song.probe.profile == snes::NinSpcProfile::Earlier ? 36 : 48;
+  // Super Metroid's percussion path also sets Y=$A4 (note 36) - measured in the engine source
+  // (`processNewNote`: `cmp y,#$CA / bcc + / call selectInstrument / mov y,#$A4`), with no Quintet
+  // BGM base on top - so its drum rows carry the Earlier base. The decoder uses the same number, so
+  // a drum note and the row that answers it cannot disagree.
+  const int drumNaturalKeyBase =
+      (song.probe.profile == snes::NinSpcProfile::Earlier ||
+       song.probe.profile == snes::NinSpcProfile::SuperMetroid) ? 36 : 48;
   if (!song.percussionRecords.empty()) {
     // THE EARLIER DIALECT'S OWN DRUM RECORDS (2026-10-25 follow-up). SMW's driver indexes a 6-byte
     // record table by the slot; those records carry the drum SRCN/ADSR/pitch. Resolving the slot
@@ -4767,6 +4773,162 @@ std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
     *detail = "Lufia bank (" + std::string(snes::lufiaVersionName(song.version)) + "): " +
               std::to_string(bank.articulations.size()) + " row(s), " + std::to_string(skipped) +
               " skipped, " + std::to_string(bank.samples.size()) + " bytes SPU-ADPCM";
+  }
+  return std::make_shared<const AkaoBank>(std::move(bank));
+}
+
+// ---------------------------------------------------------------------------
+// MEGA MAN X2 (docs/237): the shared instrument table ($39C8) -> articulations.
+// ---------------------------------------------------------------------------
+std::shared_ptr<const AkaoBank> buildMmx2SpcBankForImport(
+    std::span<const std::uint8_t> spc, const codec::snes::Mmx2Song& song,
+    std::vector<std::int32_t>* programMapOut, std::string* detail) {
+  namespace snes = akseq::codec::snes;
+  const auto parsed = snes::SpcSnapshot::fromBytes(spc);
+  if (!parsed.ok()) {
+    if (detail != nullptr) *detail = "MMX2 bank: not a usable .spc (" + parsed.error.detail + ")";
+    return nullptr;
+  }
+  const std::span<const std::uint8_t> aram = parsed.value.aram();
+  // Mmx2Probe::dirPage is the PAGE ($39); the DIR table lives at page << 8 ($3900) — unlike
+  // Lufia's probe, whose dirPage field already carries the full address.
+  const std::uint32_t dirPage = static_cast<std::uint32_t>(song.probe.dirPage) << 8;
+  if (dirPage == 0) {
+    if (detail != nullptr) *detail = "MMX2 bank: DIR page is zero";
+    return nullptr;
+  }
+
+  std::vector<std::uint32_t> dirStarts;
+  for (int slot = 0; slot < 0x40; ++slot) {
+    const std::uint32_t at = dirPage + 4u * slot;
+    if (at + 4 > aram.size()) break;
+    const std::uint32_t s = aram[at] | (aram[at + 1] << 8);
+    if (s >= 0x0100 && s < aram.size()) dirStarts.push_back(s);
+  }
+  std::sort(dirStarts.begin(), dirStarts.end());
+  dirStarts.erase(std::unique(dirStarts.begin(), dirStarts.end()), dirStarts.end());
+
+  auto dirEntry = [&](std::uint8_t srcn, std::uint32_t* start, std::uint32_t* loop,
+                      std::uint32_t* bound) -> bool {
+    const std::uint32_t at = dirPage + 4u * srcn;
+    if (at + 4 > aram.size()) return false;
+    const std::uint32_t s = aram[at] | (aram[at + 1] << 8);
+    const std::uint32_t l = aram[at + 2] | (aram[at + 3] << 8);
+    if (s < 0x0100 || l > aram.size()) return false;
+    if (l > s && (l - s) % 9 != 0) return false;
+    *start = s;
+    *loop = l;
+    *bound = static_cast<std::uint32_t>(aram.size());
+    const auto above = std::upper_bound(dirStarts.begin(), dirStarts.end(), s);
+    if (above != dirStarts.end()) *bound = *above;
+    return true;
+  };
+
+  AkaoBank bank;
+  bank.spuDest = 0x1000;
+  std::uint32_t cursor = bank.spuDest;
+  std::vector<std::int32_t> programMapStorage;
+  std::vector<std::int32_t>* programMap =
+      programMapOut != nullptr ? programMapOut : &programMapStorage;
+  programMap->assign(song.instruments.size(), -1);
+  std::size_t skipped = 0;
+
+  for (std::size_t prog = 0; prog < song.instruments.size(); ++prog) {
+    const auto& ins = song.instruments[prog];
+    if (!ins.valid) continue;
+    std::uint32_t start = 0, loop = 0, bound = 0;
+    std::string skipReason;
+    if (!dirEntry(ins.srcn, &start, &loop, &bound) || bound <= start) {
+      ++skipped;
+      skipReason = "no DIR entry for srcn " + std::to_string(ins.srcn);
+    } else {
+    const BrrStream decoded = decodeBrr(aram.subspan(start));
+    if (!decoded.ended || decoded.pcm.size() < kAutoMinPcmSamples) {
+      ++skipped;
+      skipReason = "BRR at $" + std::to_string(start) + " ended=" + (decoded.ended ? "1" : "0") +
+                   " pcm=" + std::to_string(decoded.pcm.size());
+    } else {
+    const bool isLooped = decoded.looped;
+    const std::size_t sourceLoop =
+        !isLooped ? decoded.pcm.size() : (loop > start ? (loop - start) / 9u * 16u : 0u);
+    const SnesTranscodedSample transcoded =
+        transcodeSnesBrrSample(decoded, isLooped, sourceLoop, /*keepLoopStart=*/true);
+    if (transcoded.status != SnesTranscodeStatus::ok) {
+      ++skipped;
+      skipReason = "transcode status " + std::to_string(static_cast<int>(transcoded.status));
+    } else {
+
+    AkaoArticulation art;
+    art.spuStart = cursor;
+    art.spuLoop = transcoded.looped
+                      ? cursor + static_cast<std::uint32_t>(transcoded.loopBlock) * 16u
+                      : cursor;
+    art.sourceBrrBytes = static_cast<std::uint32_t>(decoded.blocks) * 9u;
+    art.sourceBrrOffset = 0x100u + start;
+    art.sourceBrrLoop = loop > start ? loop - start : 0u;
+    // THE DIR-SLOT JOIN (docs/189 P4/P5, the Lufia precedent): the native S-DSP engine reads
+    // DIR entries; the hub's sample ids are bank rows. MMX2's rows are program-ordered but
+    // their SRCNs are not, so the join must be explicit.
+    art.sourceDirSlot = static_cast<std::uint16_t>(ins.srcn);
+    art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
+    if ((ins.adsr1 & 0x80) != 0) {
+      art.adsrFields = akaoSnesEnvelopeFor(ins.adsr1, ins.adsr2);
+      art.driverAdsr1 = ins.adsr1;
+      art.driverAdsr2 = ins.adsr2;
+    } else {
+      art.adsrFields = akaoSnesEnvelopeFor(0x8F, 0xE0);
+      art.driverAdsr1 = 0x8F;
+      art.driverAdsr2 = 0xE0;
+    }
+    art.adsr = adsrFromFields(art.adsrFields.data());
+    // THE PITCH LAW (docs/237 §237.6): the driver writes
+    // `P = instrPitch x semitoneTable >> 12`; table C is $10BE and the WRITTEN neutral-C
+    // register is $10B0 (the low-nibble quantisation). Model each row at reference key 96
+    // (C7) through that written value — VGMTrans's MMX model with the verbatim-table receipt.
+    constexpr double kReferencePitch = 0x10B0 / 4096.0;
+    const double ratioAtKey = ins.pitch != 0
+                                  ? (static_cast<double>(ins.pitch) / 256.0) * kReferencePitch
+                                  : 1.0;
+    const double mmx2St = (ratioAtKey > 0.0) ? (12.0 * std::log2(ratioAtKey)) : 0.0;
+    art.driverPitchSemitones = mmx2St;
+    art.driverReferenceKey = 96;
+    const double totalSt = 12.0 * std::log2(transcoded.storedRateHz / 44100.0) + mmx2St;
+    const int totalInt = static_cast<int>(std::lround(totalSt));
+    const int totalCents =
+        static_cast<int>(std::lround((totalSt - static_cast<double>(totalInt)) * 100.0));
+    art.unityKey = std::clamp(96 - totalInt, 0, 127);
+    art.fineTuneCents = totalCents + transcoded.loopPitchCorrectionCents;
+    art.loopPitchCorrectionCents = transcoded.loopPitchCorrectionCents;
+
+    const std::string name = "Instrument " + std::to_string(prog);
+    const std::int32_t rowIdx = static_cast<std::int32_t>(bank.articulations.size());
+    appendSingleSampleInstrument(bank, name, /*drum=*/false, /*pan=*/64, /*drumKey=*/-1);
+    bank.articulations.push_back(art);
+    bank.articulationNames.push_back(name);
+    bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
+    cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
+    (*programMap)[prog] = rowIdx;
+    }
+    }
+    }
+    if (!skipReason.empty()) {
+      // NAMED SKIPS: an empty bank must say per row why nothing played, not just count.
+      if (detail != nullptr) detail->append("; program " + std::to_string(prog) + " skipped: " + skipReason);
+    }
+  }
+
+  if (bank.articulations.empty()) {
+    if (detail != nullptr) {
+      *detail = "MMX2 bank: no playable BRR samples decoded (DIR $" + std::to_string(dirPage) + ")" +
+                (detail->empty() ? "" : *detail);
+    }
+    return nullptr;
+  }
+  bank.programMap = *programMap;
+  if (detail != nullptr) {
+    *detail = "MMX2 bank: " + std::to_string(bank.articulations.size()) + " row(s), " +
+              std::to_string(skipped) + " skipped, " + std::to_string(bank.samples.size()) +
+              " bytes SPU-ADPCM";
   }
   return std::make_shared<const AkaoBank>(std::move(bank));
 }

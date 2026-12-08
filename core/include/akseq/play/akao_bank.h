@@ -35,6 +35,7 @@
 #include "akseq/chip/spu_voice.h"
 #include "akseq/codec/snes/ninspc_spc.h"
 #include "akseq/codec/snes/lufia_spc.h"
+#include "akseq/codec/snes/mmx2_spc.h"
 #include "akseq/codec/snes/suzuki_spc.h"
 #include "akseq/config/instrument_layout.h"
 
@@ -1220,6 +1221,17 @@ struct LufiaBankMaps {
 [[nodiscard]] std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
     std::span<const std::uint8_t> spc, const codec::snes::LufiaSong& song,
     LufiaBankMaps* mapsOut = nullptr, std::string* detail = nullptr);
+
+// MEGA MAN X2 (docs/237): the snapshot's shared instrument table ($39C8, 6-byte rows)
+// decoded into articulations from the DIR page. The pitch law is the driver's own:
+// `DSP pitch = instrPitch x semitoneTable >> 12` with the table's C at $10BE; each row is
+// modelled at reference key 96 through the WRITTEN register value ($10B0 after the driver's
+// low-nibble quantisation) — VGMTrans's MMX model, byte-receipted in the driver image.
+// `programMapOut` receives program -> articulation row (-1 = no playable sample) for the
+// bridge's 0xA1 events.
+[[nodiscard]] std::shared_ptr<const AkaoBank> buildMmx2SpcBankForImport(
+    std::span<const std::uint8_t> spc, const codec::snes::Mmx2Song& song,
+    std::vector<std::int32_t>* programMapOut = nullptr, std::string* detail = nullptr);
 
 // THE SLOT-KEYED FORM FOR A CARTRIDGE WHOSE PER-SONG SLOT TABLE THE SNAPSHOTS PROVED: Chrono Trigger.
 //

@@ -2646,6 +2646,22 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
     }
   }
 
+  // ---- THE MEGA MAN X2 PLAYBACK BRIDGE (docs/237) --------------------------------------------------
+  if (mmx2Bridge_.has_value()) {
+    const akseq::codec::akao::Sequence& source =
+        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
+    if (source.driver == akseq::codec::akao::SourceDriver::CapcomSnes) {
+      akseq::codec::snes::Mmx2TargetSong bridged =
+          akseq::codec::snes::mmx2ToAkao(source, *mmx2Bridge_);
+      if (!bridged.sequence.tracks.empty()) {
+        mmx2BridgeTally_ = std::move(bridged.tally);
+        bridgedPlaybackCopy_ = true;
+        playbackSequence_ =
+            std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
+      }
+    }
+  }
+
   // ---- PER-NOTE VELOCITY: THE RENDER-ONLY EXPANSION (docs/138 §4.6) --------------------------------
   //
   // AKAO has no velocity byte, so the model keeps per-note velocity in a SIDE TABLE

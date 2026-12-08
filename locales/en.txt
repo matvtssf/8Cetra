@@ -590,6 +590,7 @@ driver.title.actraiser2 = ACTRAISER 2 (N-SPC)
 driver.title.sd2 = SEIKEN DENSETSU 2 (SECRET OF MANA)
 driver.title.sd3 = SEIKEN DENSETSU 3
 driver.title.smrpg = SUPER MARIO RPG
+driver.title.mmx2 = MEGA MAN X2 (CAPCOM V3)
 driver.title.lufia1 = LUFIA & THE FORTRESS OF DOOM
 driver.title.lufia2 = LUFIA II: RISE OF THE SINISTRALS
 driver.title.smw = SUPER MARIO WORLD (N-SPC)
