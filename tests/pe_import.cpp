@@ -51,11 +51,12 @@ void check(bool condition, const std::string& what) {
 
 constexpr int kSampleRate = 44100;
 
-std::vector<std::int16_t> render(const Sequence& seq, const akseq::play::AkaoBank& bank, double seconds) {
+std::vector<std::int16_t> render(const Sequence& seq, const akseq::play::AkaoBank& bank, double seconds,
+                                 bool loop = false) {
   akseq::play::PlayerOptions options;
   options.sampleRate = kSampleRate;
   options.bank = std::make_shared<const akseq::play::AkaoBank>(bank);
-  options.loop = false;
+  options.loop = loop;
   options.playbackSeconds = seconds;
   akseq::play::Player player(seq, options);
   const std::size_t frames = static_cast<std::size_t>(seconds * kSampleRate);
@@ -266,6 +267,114 @@ void testSynthetic() {
   check(rms(pcm) > 10.0, "the synthetic song renders real audio");
 }
 
+void testSyntheticControlFlowAndSilence() {
+  std::printf("[1b] synthetic counted loops, tempo fade, and unresolved-art silence\n");
+  // Build a 1-track VERSION_2 sequence with:
+  //   FC 00 (tempo 0x8000), FC 01 (fade over 48 ticks to 0x4000),
+  //   A1 20, A5 04, C8, [note C4(24), A6], C9 02, A5 04, C8, note C4(48), C9 02, FC 06 back to second C8
+  // Total intro: 48 ticks; loop body: 96 ticks -> L_start = 48, L_end = 144.
+  std::vector<std::uint8_t> image(0x11C0, 0);
+  std::memcpy(image.data(), "AKAO", 4);
+  put16(image, 0x04, 0x0008);
+  put16(image, 0x06, 0x0030);
+  put16(image, 0x08, 0x0001);
+  put32(image, 0x10, 0x00000001);
+  put16(image, 0x20, 0x0000);
+
+  std::size_t at = 0x22;
+  image[at++] = 0xFC; image[at++] = 0x00; put16(image, at, 0x8000); at += 2;
+  image[at++] = 0xFC; image[at++] = 0x01; image[at++] = 48; put16(image, at, 0x4000); at += 2;
+  image[at++] = 0xA1; image[at++] = 32;
+  image[at++] = 0xA5; image[at++] = 0x04;
+  image[at++] = 0xC8;
+  image[at++] = 0x03;  // C, 24 ticks
+  image[at++] = 0xA6;  // octave up inside counted loop
+  image[at++] = 0xC9; image[at++] = 0x02;
+  const std::size_t bodyAt = at;
+  image[at++] = 0xA5; image[at++] = 0x04;
+  image[at++] = 0xC8;
+  image[at++] = 0x02;  // C, 48 ticks
+  image[at++] = 0xC9; image[at++] = 0x02;
+  image[at++] = 0xFC; image[at++] = 0x06;
+  const std::int32_t relBack = static_cast<std::int32_t>(bodyAt) - static_cast<std::int32_t>(at + 2);
+  put16(image, at, static_cast<std::uint16_t>(relBack & 0xFFFF));
+  at += 2;
+
+  const std::size_t coll = 0x1000;
+  std::memcpy(image.data() + coll, "AKAO", 4);
+  put16(image, coll + 0x06, 0);
+  put32(image, coll + 0x10, 0x8000);
+  put32(image, coll + 0x14, 0x100);
+  put32(image, coll + 0x18, 32);
+  put32(image, coll + 0x1C, 34);
+  for (int i = 0; i < 2; ++i) {
+    const std::size_t art = coll + 0x40 + static_cast<std::size_t>(i) * 0x40;
+    put32(image, art + 0x00, 0x8000 + static_cast<std::uint32_t>(i) * 0x100);
+    put32(image, art + 0x04, 0x8010 + static_cast<std::uint32_t>(i) * 0x100);
+    const std::uint8_t fields[8] = {0, 15, 15, 127, 8, 5, 3, 7};
+    std::memcpy(image.data() + art + 8, fields, 8);
+    put32(image, art + 0x10, 0x1000u);
+  }
+  const std::size_t section = coll + 0x40 + 2 * 0x40;
+  for (std::size_t block = 0; block < 0x100; block += 16) {
+    image[section + block] = 0x00;
+    for (std::size_t i = 1; i < 16; ++i) image[section + block + i] = 0x78;
+  }
+
+  auto imported = akseq::codec::akao::importPe(image, 0x80100000);
+  check(imported.ok(), "synthetic control-flow image imports");
+  if (imported.ok()) {
+    const Sequence& seq = imported.value.sequence;
+    const auto& events = seq.tracks[0].events;
+    int noteKeys[4]{};
+    int notesSeen = 0;
+    int c9Count = 0;
+    int tempoCount = 0;
+    bool monotonic = true;
+    std::int32_t prevTick = -1;
+    for (const Event& e : events) {
+      if (e.tick < prevTick) monotonic = false;
+      prevTick = e.tick;
+      if (e.opcode == 0xC9) ++c9Count;
+      if (e.opcode == 0xE8) ++tempoCount;
+      if (e.category == Category::Note && notesSeen < 4) noteKeys[notesSeen++] = e.key;
+    }
+    check(monotonic, "emitted events are strictly monotonic in tick");
+    check(c9Count == 0, "counted 0xC8..0xC9 loops are executed rather than left in the stream");
+    check(tempoCount > 2, "0xFC 0x01 TempoFade expands into stepped 0xE8 events");
+    check(notesSeen == 4 && noteKeys[0] == 48 && noteKeys[1] == 60 && noteKeys[2] == 48 &&
+              noteKeys[3] == 48,
+          "octave change inside 0xC8..0xC9 plays 48, 60 and resets to 48 in the body");
+
+    akseq::play::PlayerOptions opts;
+    opts.sampleRate = kSampleRate;
+    opts.bank = std::make_shared<const akseq::play::AkaoBank>(imported.value.bank);
+    opts.loop = true;
+    akseq::play::Player player(seq, opts);
+    check(player.hasLoop(), "synthetic looping PE track exposes a single Player loop");
+    check(player.loopStartTick() == 48 && player.loopEndTick() == 144,
+          "Player loop range is exact 48..144");
+  }
+
+  // Unresolved art (art 10 < 32) and art==0 drum record must render exact silence, NEVER preview sine wave.
+  std::vector<std::uint8_t> silentImg = syntheticImage();
+  // Patch syntheticImage's 0xA1 32 -> 0xA1 10 and drum record 0 art 33 -> art 0, atten 0.
+  for (std::size_t i = 0x22; i < 0x32; ++i) {
+    if (silentImg[i] == 0xA1 && silentImg[i + 1] == 32) {
+      silentImg[i + 1] = 10;
+      break;
+    }
+  }
+  silentImg[0x40 + 0] = 0;
+  put16(silentImg, 0x40 + 2, 0);
+  auto silentImported = akseq::codec::akao::importPe(silentImg, 0x80100000);
+  check(silentImported.ok(), "unresolved-art/unused-drum image imports");
+  if (silentImported.ok()) {
+    const auto pcm = render(silentImported.value.sequence, silentImported.value.bank, 1.0);
+    check(rms(pcm) == 0.0, "unresolved art and art-0 drum record render exact silence (no sine wave)");
+  }
+}
+
 // ---- [2] the fixture set --------------------------------------------------------------------------
 
 struct Loaded {
@@ -376,18 +485,92 @@ int testFixtures(const fs::path& dir) {
     check(level > 10.0, name + ": the song renders real audio (RMS " + std::to_string(level) + ")");
     if (level > 10.0) ++rendered;
 
-    // HOW MUCH OF THE SONG THE IMPORT COVERS. A Parasite Eve track is a short setup followed by a body
-    // that jumps back to itself, so the importer unrolls each track's body in execution order until the
-    // container's `length` tag is covered. A song whose tracks loop must therefore reach the tag; one
-    // that does not loop (104 Se Il Mio Amore, whose tracks all end) plays once, exactly as the driver
-    // does - measured: the driver's last key-on for it is at 117.8 s.
+    // Counted loops must be fully executed (no leftover 0xC9) and ticks monotonic.
+    bool hasC9 = false;
+    bool monotonic = true;
+    for (const auto& track : seq.tracks) {
+      std::int32_t prevTick = -1;
+      for (const Event& e : track.events) {
+        if (e.opcode == 0xC9) hasC9 = true;
+        if (e.tick < prevTick) monotonic = false;
+        prevTick = e.tick;
+      }
+    }
+    check(!hasC9, name + ": no leftover unexpanded 0xC9 in emitted events");
+    check(monotonic, name + ": track events are monotonic in tick");
+
+    // A song whose tracks loop must expose a loop (commensurate) or reach its length tag (drifting).
     std::printf("  %-42s tracks %2zu looping %2d  unrolled %.1f s  tag %.1f s\n", name.c_str(),
                 seq.tracks.size(), loaded.import.stats.loopingTracks,
                 loaded.import.stats.sequenceSeconds, loaded.tagSeconds);
     check(loaded.import.stats.sequenceSeconds > 0.0, name + ": the import covers some of the song");
     if (loaded.import.stats.loopingTracks > 0 && loaded.tagSeconds > 0.0) {
-      check(loaded.import.stats.sequenceSeconds + 1.0 >= loaded.tagSeconds,
-            name + ": a looping song is unrolled to the container's length tag");
+      bool anyCa = false;
+      for (const auto& track : seq.tracks) {
+        for (const Event& e : track.events) {
+          if (e.opcode == 0xCA) anyCa = true;
+        }
+      }
+      if (!anyCa) {
+        check(loaded.import.stats.sequenceSeconds + 1.0 >= loaded.tagSeconds,
+              name + ": a drifting looping song is unrolled to the container's length tag");
+      }
+    }
+
+    if (name == "102 Waiting for Something Happens.psf" ||
+        name == "104 Se Il Mio Amore Sta Vincino.psf") {
+      akseq::play::PlayerOptions opts;
+      opts.sampleRate = kSampleRate;
+      opts.bank = std::make_shared<const akseq::play::AkaoBank>(bank);
+      akseq::play::Player player(seq, opts);
+      check(!player.hasLoop(), name + ": linear song has no loop");
+    } else if (name == "119 Theme of Aya.psf" || name == "107 Theme of Mitochondria.psf" ||
+               name == "204 Kyrie.psf" || name == "205 Across the View.psf" || name == "209 UB.psf") {
+      akseq::play::PlayerOptions opts;
+      opts.sampleRate = kSampleRate;
+      opts.bank = std::make_shared<const akseq::play::AkaoBank>(bank);
+      opts.loop = true;
+      akseq::play::Player player(seq, opts);
+      check(player.hasLoop(), name + ": commensurate looping song exposes a single Player loop");
+      if (name == "119 Theme of Aya.psf") {
+        check(player.loopStartTick() == 4608 && player.loopEndTick() == 6144,
+              "119 Theme of Aya loops 4608..6144");
+        check(!seq.drumKits.empty() && !seq.drumKits[0].records[0].used &&
+                  !seq.drumKits[0].records[4].used && !seq.drumKits[0].records[7].used &&
+                  !seq.drumKits[0].records[9].used,
+              "119 Theme of Aya marks art=0 atten=0 drum records as unused");
+      } else if (name == "107 Theme of Mitochondria.psf") {
+        check(player.loopStartTick() == 1536 && player.loopEndTick() == 6144,
+              "107 Theme of Mitochondria loops 1536..6144");
+      } else if (name == "204 Kyrie.psf") {
+        check(player.loopStartTick() == 2496 && player.loopEndTick() == 4032,
+              "204 Kyrie loops 2496..4032");
+      } else if (name == "209 UB.psf") {
+        check(player.loopEndTick() - player.loopStartTick() == 6144,
+              "209 UB breaks out of the 768-tick intro vamp into the 6144-tick boss loop");
+        check(loaded.import.stats.sequenceSeconds > 60.0,
+              "209 UB unrolled cycle covers > 60 s after breakout");
+        bool sawBossNotesAfterBreakout = false;
+        for (const auto& track : seq.tracks) {
+          bool onBossArt = false;
+          for (const Event& e : track.events) {
+            if (e.opcode == 0xA1) {
+              onBossArt = (e.operand == 46 || e.operand == 47 || e.operand == 48);
+            } else if (onBossArt && e.category == Category::Note && e.tick >= 2304) {
+              sawBossNotesAfterBreakout = true;
+            }
+          }
+        }
+        check(sawBossNotesAfterBreakout,
+              "209 UB emits notes using boss arts 46..48 after tick 2304");
+      } else if (name == "205 Across the View.psf" && seq.tracks.size() >= 20) {
+        // Tracks 16..19 only use unresolved art 10; playing them alone must produce exact silence.
+        Sequence unresolvedOnly = seq;
+        unresolvedOnly.tracks = {seq.tracks[16], seq.tracks[17], seq.tracks[18], seq.tracks[19]};
+        const auto silentPcm = render(unresolvedOnly, bank, 2.0);
+        check(rms(silentPcm) == 0.0,
+              "205 Across the View unresolved tracks 16..19 render exact silence (no sine wave)");
+      }
     }
 
     // THE ORACLE HALF, for the one song whose driver trace was measured. `120 Under the Progress` was
@@ -442,7 +625,7 @@ int testFixtures(const fs::path& dir) {
     Loaded loaded = loadSong(song);
     if (!loaded.ok) break;
     const double window = loaded.tagSeconds > 0.0 ? loaded.tagSeconds : 150.0;
-    const auto pcm = render(loaded.import.sequence, loaded.import.bank, window);
+    const auto pcm = render(loaded.import.sequence, loaded.import.bank, window, /*loop=*/true);
     const std::size_t frames = pcm.size();
     const std::size_t tail = std::min<std::size_t>(frames, static_cast<std::size_t>(10.0 * kSampleRate));
     std::vector<std::int16_t> last(pcm.begin() + static_cast<std::ptrdiff_t>(frames - tail), pcm.end());
@@ -457,6 +640,7 @@ int testFixtures(const fs::path& dir) {
 
 int main() {
   testSynthetic();
+  testSyntheticControlFlowAndSilence();
 
   const fs::path dir = AKSEQ_PE_DIR;
   if (!fs::exists(dir)) {

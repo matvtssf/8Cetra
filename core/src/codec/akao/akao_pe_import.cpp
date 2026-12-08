@@ -12,7 +12,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
+#include <numeric>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -35,6 +38,11 @@ constexpr int kDrumRecords = 12;
 constexpr std::size_t kDrumRecordBytes = 6;       // FF7's is 5
 constexpr int kDrumOctave = 2;
 constexpr std::size_t kMaxEventsPerTrack = 200000;
+constexpr std::int32_t kMaxCommensurateLoopPeriod = 24576;
+constexpr std::size_t kMaxAnalysisSteps = 500000;
+constexpr std::size_t kMaxEmitSteps = 2000000;
+constexpr double kDefaultDriftingSeconds = 180.0;
+constexpr std::uint32_t kSyntheticLoopOffsetBase = 0x80000000u;
 constexpr std::array<std::uint16_t, 11> kDeltaTable{192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
 
 // The model's own tempo law is `BPM = period / 214.998204` (FF7's 0x43D1 timer). VERSION_2 uses the
@@ -42,6 +50,12 @@ constexpr std::array<std::uint16_t, 11> kDeltaTable{192, 96, 48, 24, 12, 6, 3, 3
 // 1.6%, so an unrescaled word plays every PE song 1.6% fast.
 constexpr double kModelTempoDivisor = 214.998204;
 constexpr double kV2TempoDivisor = 218.453333;
+
+std::uint16_t rescaleTempoWord(std::uint16_t v2Word) noexcept {
+  const long rescaled =
+      std::lround(static_cast<double>(v2Word) * (kModelTempoDivisor / kV2TempoDivisor));
+  return static_cast<std::uint16_t>(std::clamp<long>(rescaled, 1L, 65535L));
+}
 
 std::uint16_t le16(const std::uint8_t* p) noexcept {
   return static_cast<std::uint16_t>(p[0] | (p[1] << 8));
@@ -322,7 +336,35 @@ struct Context {
   std::map<int, int> artRow;                 // articulation id -> bank row (identity, but explicit)
   std::map<std::uint32_t, Instrument> instruments;
   std::map<std::uint32_t, DrumKit> kits;
+  int silentRow = -1;
 };
+
+// Returns a silent bank row (spuStart=0, spuLoop=0 with spuDest > 0) for unresolved arts so switching
+// away from a previous valid instrument silences the track rather than keeping the old instrument.
+int ensureSilentRow(Context& ctx) {
+  if (ctx.silentRow >= 0) return ctx.silentRow;
+  if (ctx.bank == nullptr || ctx.bank->articulations.empty() || ctx.bank->spuDest == 0) return -1;
+  if (!ctx.artRow.contains(0)) {
+    if (ctx.bank->programMap.empty()) ctx.bank->programMap.resize(256, -1);
+    ctx.bank->programMap[0] = 0;
+    ctx.silentRow = 0;
+    return 0;
+  }
+  if (ctx.bank->articulations.size() < 256) {
+    play::AkaoArticulation row;
+    row.spuStart = 0;
+    row.spuLoop = 0;
+    row.storedRateHz = 44100;
+    const int idx = static_cast<int>(ctx.bank->articulations.size());
+    ctx.bank->articulations.push_back(row);
+    ctx.bank->articulationNames.push_back("PE silent");
+    ctx.bank->programMap.resize(std::max<std::size_t>(256, ctx.bank->articulations.size()), -1);
+    ctx.bank->programMap[static_cast<std::size_t>(idx)] = idx;
+    ctx.silentRow = idx;
+    return idx;
+  }
+  return -1;
+}
 
 // A key-split instrument table: 8-byte regions until a region whose first byte is >= 0x80, which is the
 // reference's terminator. The gaps between stated ranges are closed the way the reference closes them
@@ -366,7 +408,7 @@ void appendRegionRows(Context& ctx, Instrument& instrument) {
   for (Region& region : instrument.regions) {
     const auto art = ctx.artRow.find(static_cast<int>(region.art));
     if (art == ctx.artRow.end() || ctx.bank == nullptr) {
-      region.row = -1;
+      region.row = ensureSilentRow(ctx);
       ++ctx.stats->unresolvedArts;
       continue;
     }
@@ -383,7 +425,7 @@ void appendRegionRows(Context& ctx, Instrument& instrument) {
     ctx.bank->articulationNames.push_back("PE art " + std::to_string(region.art) + " (keys " +
                                           std::to_string(region.low) + ".." +
                                           std::to_string(region.high) + ")");
-    ctx.bank->programMap.resize(ctx.bank->articulations.size(), -1);
+    ctx.bank->programMap.resize(std::max<std::size_t>(256, ctx.bank->articulations.size()), -1);
     ctx.bank->programMap[static_cast<std::size_t>(region.row)] = region.row;
     ++ctx.stats->keySplitRegions;
   }
@@ -403,87 +445,585 @@ DrumKit readDrumKit(const Context& ctx, std::uint32_t at) {
     record.atten = le16(p + 2);
     record.pan = static_cast<std::uint8_t>(p[4] & 0x7F);
     record.reverb = p[5] != 0;
-    record.used = !(p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0 && p[4] == 0 && p[5] == 0);
+    const bool allZero = p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0 && p[4] == 0 && p[5] == 0;
+    record.used = !allZero && !(p[0] == 0 && record.atten == 0);
   }
   return kit;
 }
 
-// ---- the walk -------------------------------------------------------------------------------------
+// ---- Pass 1 & global tempo map --------------------------------------------------------------------
+
+struct TempoPoint {
+  std::int32_t tick = 0;
+  std::uint16_t v2Word = 0;
+};
+
+class GlobalTempoMap {
+ public:
+  void build(std::vector<TempoPoint> raw) {
+    points_.clear();
+    std::stable_sort(raw.begin(), raw.end(),
+                     [](const TempoPoint& a, const TempoPoint& b) { return a.tick < b.tick; });
+    const auto defaultWord = static_cast<std::uint16_t>(std::lround(80.0 * kV2TempoDivisor));
+    for (const TempoPoint& pt : raw) {
+      if (pt.tick < 0 || pt.v2Word == 0) continue;
+      if (!points_.empty() && points_.back().tick == pt.tick) {
+        points_.back().v2Word = pt.v2Word;
+      } else {
+        points_.push_back(pt);
+      }
+    }
+    if (points_.empty() || points_.front().tick > 0) {
+      points_.insert(points_.begin(), TempoPoint{0, defaultWord});
+    }
+  }
+
+  [[nodiscard]] std::uint16_t wordAt(std::int32_t tick) const noexcept {
+    std::uint16_t word = points_.front().v2Word;
+    for (const TempoPoint& pt : points_) {
+      if (pt.tick > tick) break;
+      word = pt.v2Word;
+    }
+    return word;
+  }
+
+  [[nodiscard]] double secondsAt(std::int32_t targetTick) const noexcept {
+    if (targetTick <= 0) return 0.0;
+    double seconds = 0.0;
+    std::int32_t prevTick = 0;
+    double bpm = static_cast<double>(points_.front().v2Word) / kV2TempoDivisor;
+    for (std::size_t i = 1; i < points_.size(); ++i) {
+      const std::int32_t t = points_[i].tick;
+      if (t >= targetTick) break;
+      if (t > prevTick) {
+        seconds += static_cast<double>(t - prevTick) * 60.0 / (bpm * 48.0);
+        prevTick = t;
+      }
+      bpm = static_cast<double>(points_[i].v2Word) / kV2TempoDivisor;
+    }
+    if (targetTick > prevTick) {
+      seconds += static_cast<double>(targetTick - prevTick) * 60.0 / (bpm * 48.0);
+    }
+    return seconds;
+  }
+
+  [[nodiscard]] std::int32_t ticksForSeconds(double targetSeconds) const noexcept {
+    if (targetSeconds <= 0.0) return 0;
+    double seconds = 0.0;
+    std::int32_t prevTick = 0;
+    double bpm = static_cast<double>(points_.front().v2Word) / kV2TempoDivisor;
+    for (std::size_t i = 1; i < points_.size(); ++i) {
+      const std::int32_t t = points_[i].tick;
+      const double segSec = static_cast<double>(t - prevTick) * 60.0 / (bpm * 48.0);
+      if (seconds + segSec >= targetSeconds) {
+        const double rem = targetSeconds - seconds;
+        const std::int32_t extra = static_cast<std::int32_t>(std::ceil(rem * bpm * 48.0 / 60.0));
+        return prevTick + std::max<std::int32_t>(0, extra);
+      }
+      seconds += segSec;
+      prevTick = t;
+      bpm = static_cast<double>(points_[i].v2Word) / kV2TempoDivisor;
+    }
+    const double rem = targetSeconds - seconds;
+    const std::int32_t extra = static_cast<std::int32_t>(std::ceil(rem * bpm * 48.0 / 60.0));
+    return prevTick + std::max<std::int32_t>(0, extra);
+  }
+
+ private:
+  std::vector<TempoPoint> points_;
+};
+
+struct TrackAnalysis {
+  bool ended = false;
+  bool loops = false;
+  bool stopped = false;
+  bool truncated = false;
+  bool hasValidAudio = false;
+  std::int32_t endTick = 0;
+  std::int32_t loopStartTick = 0;
+  std::int32_t loopEndTick = 0;
+  std::int32_t period = 0;
+  std::vector<TempoPoint> tempoPoints;
+  int candidateBreakoutCond = -1;
+  std::int32_t candidateHoldingPeriod = 0;
+};
+
+// Walk one track once in true execution order (executing 0xC8..0xC9 counted loops and 0xFC 0x06
+// jumps faithfully) to discover its exact intro/loop/end structure and tempo events.
+TrackAnalysis analyzeTrack(const Context& ctx, std::uint32_t start, int breakoutCond,
+                           std::int32_t breakoutTargetTick) {
+  TrackAnalysis out;
+  const std::size_t length = ctx.seq.size();
+  std::vector<std::int32_t> seenAtDepth0(length, -1);
+  struct LoopFrame {
+    std::uint32_t begin = 0;
+    std::uint16_t count = 0;
+  };
+  std::vector<LoopFrame> loopStack;
+  struct CondJump {
+    std::uint8_t cond = 0;
+    std::uint32_t target = 0;
+  };
+  std::vector<CondJump> condJumps;
+
+  std::uint32_t cur = start;
+  std::int32_t tick = 0;
+  std::uint8_t lastDelta = 0;
+  std::uint8_t oneTime = 0;
+  std::uint8_t deltaOverwrite = 0;
+  bool useOneTime = false;
+  bool brokeOut = false;
+  std::uint32_t lastBackEdgeCur = 0;
+  auto curTempoWord = static_cast<std::uint16_t>(std::lround(80.0 * kV2TempoDivisor));
+
+  for (std::size_t step = 0; step < kMaxAnalysisSteps; ++step) {
+    if (cur >= length) {
+      out.truncated = true;
+      out.endTick = tick;
+      break;
+    }
+    if (loopStack.empty() && (breakoutCond < 0 || brokeOut || tick > breakoutTargetTick + 4096)) {
+      if (seenAtDepth0[cur] >= 0) {
+        const std::int32_t ls = seenAtDepth0[cur];
+        const std::int32_t period = tick - ls;
+        if (breakoutCond < 0 && period > 0 && period <= 768) {
+          for (const CondJump& cj : condJumps) {
+            if (cj.target > lastBackEdgeCur && cj.target < length && seenAtDepth0[cj.target] < 0) {
+              out.candidateBreakoutCond = static_cast<int>(cj.cond);
+              out.candidateHoldingPeriod = period;
+              break;
+            }
+          }
+        }
+        if (period <= 0) {
+          out.ended = true;
+          out.endTick = tick;
+        } else {
+          out.loops = true;
+          out.loopStartTick = ls;
+          out.loopEndTick = tick;
+          out.period = period;
+        }
+        break;
+      }
+      seenAtDepth0[cur] = tick;
+    }
+
+    const std::uint8_t op = ctx.seq[cur];
+    if (op <= 0x99) {
+      std::uint8_t delta = 0;
+      if (useOneTime) {
+        delta = oneTime;
+        useOneTime = false;
+      }
+      if (deltaOverwrite != 0) delta = deltaOverwrite;
+      if (delta == 0) delta = static_cast<std::uint8_t>(kDeltaTable[op % 11]);
+      lastDelta = delta;
+      tick += delta;
+      ++cur;
+      continue;
+    }
+    if (op <= 0x9F) {
+      out.stopped = true;
+      out.endTick = tick;
+      break;
+    }
+    if (op == 0xFC) {
+      if (cur + 1 >= length) {
+        out.truncated = true;
+        out.endTick = tick;
+        break;
+      }
+      const std::uint8_t sub = ctx.seq[cur + 1];
+      const SubOp info = subOperands(sub);
+      if (!info.known) {
+        out.stopped = true;
+        out.endTick = tick;
+        break;
+      }
+      const std::uint32_t operandsAt = cur + 2;
+      if (static_cast<std::size_t>(operandsAt) + info.operands > length) {
+        out.truncated = true;
+        out.endTick = tick;
+        break;
+      }
+      const std::uint8_t* raw = ctx.seq.data() + operandsAt;
+      const std::uint32_t after = operandsAt + info.operands;
+      switch (sub) {
+        case 0x00: {
+          const std::uint16_t word = le16(raw);
+          if (word > 0) {
+            curTempoWord = word;
+            out.tempoPoints.push_back({tick, word});
+          }
+          break;
+        }
+        case 0x01: {
+          const std::uint16_t span = raw[0] == 0 ? 256 : raw[0];
+          const std::uint16_t targetWord = le16(raw + 1);
+          if (targetWord > 0) {
+            const int steps = std::clamp<int>(span, 1, 32);
+            const int startWord = static_cast<int>(curTempoWord);
+            const int deltaWord = static_cast<int>(targetWord) - startWord;
+            for (int s = 1; s <= steps; ++s) {
+              const auto w = static_cast<std::uint16_t>(
+                  std::clamp(startWord + (deltaWord * s) / steps, 1, 65535));
+              const std::int32_t at = tick + static_cast<std::int32_t>(span) * s / steps;
+              out.tempoPoints.push_back({at, w});
+            }
+            curTempoWord = targetWord;
+          }
+          break;
+        }
+        case 0x04: {
+          const auto rel = static_cast<std::int16_t>(le16(raw));
+          const auto tgt = static_cast<std::int64_t>(after) + rel;
+          if (tgt >= 0) {
+            const DrumKit kit = readDrumKit(ctx, static_cast<std::uint32_t>(tgt));
+            for (const DrumRec& rec : kit.records) {
+              if (rec.used && ctx.artRow.contains(static_cast<int>(rec.art))) {
+                out.hasValidAudio = true;
+                break;
+              }
+            }
+          }
+          break;
+        }
+        case 0x06: {
+          const auto rel = static_cast<std::int16_t>(le16(raw));
+          const auto tgt = static_cast<std::int64_t>(after) + rel;
+          if (tgt < 0 || tgt >= static_cast<std::int64_t>(length)) {
+            out.truncated = true;
+            out.endTick = tick;
+            return out;
+          }
+          if (rel < 0) lastBackEdgeCur = cur;
+          cur = static_cast<std::uint32_t>(tgt);
+          continue;
+        }
+        case 0x07: {
+          const auto rel = static_cast<std::int16_t>(le16(raw + 1));
+          const auto tgt = static_cast<std::int64_t>(after) + rel;
+          if (tgt >= 0 && tgt < static_cast<std::int64_t>(length)) {
+            const auto targetU32 = static_cast<std::uint32_t>(tgt);
+            condJumps.push_back({raw[0], targetU32});
+            if (breakoutCond >= 0 && !brokeOut && static_cast<int>(raw[0]) == breakoutCond &&
+                tick >= breakoutTargetTick) {
+              loopStack.clear();
+              std::fill(seenAtDepth0.begin(), seenAtDepth0.end(), -1);
+              brokeOut = true;
+              cur = targetU32;
+              continue;
+            }
+          }
+          break;
+        }
+        case 0x0A:
+          if (ctx.artRow.contains(static_cast<int>(raw[0]))) out.hasValidAudio = true;
+          break;
+        case 0x14: {
+          const auto rel = static_cast<std::int16_t>(le16(raw));
+          const auto tgt = static_cast<std::int64_t>(after) + rel;
+          if (tgt >= 0) {
+            const Instrument inst = readInstrument(ctx, static_cast<std::uint32_t>(tgt));
+            for (const Region& r : inst.regions) {
+              if (ctx.artRow.contains(static_cast<int>(r.art))) {
+                out.hasValidAudio = true;
+                break;
+              }
+            }
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      cur = after;
+      continue;
+    }
+    if (op == 0xE0) {
+      ++cur;
+      continue;
+    }
+    std::uint8_t operands = 0;
+    if (!baseOperands(op, operands)) {
+      out.stopped = true;
+      out.endTick = tick;
+      break;
+    }
+    const std::uint32_t operandsAt = cur + 1;
+    if (static_cast<std::size_t>(operandsAt) + operands > length) {
+      out.truncated = true;
+      out.endTick = tick;
+      break;
+    }
+    const std::uint8_t* raw = ctx.seq.data() + operandsAt;
+    const std::uint32_t after = operandsAt + operands;
+    if (op == 0xA0) {
+      out.ended = true;
+      out.endTick = tick;
+      break;
+    }
+    if (op == 0xA1 && ctx.artRow.contains(static_cast<int>(raw[0]))) {
+      out.hasValidAudio = true;
+    } else if (op == 0xA2) {
+      oneTime = raw[0];
+      lastDelta = oneTime;
+      useOneTime = true;
+    } else if (op == 0xDC) {
+      deltaOverwrite = static_cast<std::uint8_t>(
+          std::clamp(static_cast<int>(lastDelta) + static_cast<std::int8_t>(raw[0]), 1, 255));
+    } else if (op == 0xC8) {
+      if (loopStack.size() < 4) loopStack.push_back(LoopFrame{after, 0});
+    } else if (op == 0xC9) {
+      const std::uint16_t count = raw[0] == 0 ? 256 : static_cast<std::uint16_t>(raw[0]);
+      if (!loopStack.empty()) {
+        ++loopStack.back().count;
+        if (loopStack.back().count < count) {
+          cur = loopStack.back().begin;
+          continue;
+        }
+        loopStack.pop_back();
+      }
+    } else if (op == 0xCA) {
+      if (!loopStack.empty()) {
+        cur = loopStack.back().begin;
+        continue;
+      }
+      out.ended = true;
+      out.endTick = tick;
+      break;
+    }
+    cur = after;
+  }
+  return out;
+}
+
+// ---- Pass 2: emission walk ------------------------------------------------------------------------
 
 struct TrackResult {
   Track track;
   bool stopped = false;   // an opcode with no established meaning ended the walk
   bool truncated = false;
-  bool budgetHit = false;  // the song's own playback window was reached
-  bool passCapHit = false; // a back-edge ran out of passes
-  bool repeated = false;   // the track re-executed an instruction, i.e. its body loops
-  double seconds = 0.0;    // how much of the song this track's unrolled events cover
+  bool repeated = false;   // the track loops in the source sequence
+  double seconds = 0.0;    // how much of the song this track covers
 };
 
-// HOW MUCH OF THE SONG TO UNROLL. Parasite Eve writes each track as a short setup followed by a body
-// that jumps back to ITSELF, and every track's body starts at a different tick — so the Player's single
-// song-level loop range cannot express the song (it takes the LATEST track's body start, which for the
-// earlier tracks is past their material: they fall silent on every repeat). The driver's own behaviour is
-// "each track repeats its own body for as long as the song plays", which an execution-order walk
-// reproduces exactly, so the importer unrolls to the container's `length` tag and leaves the model linear.
-struct WalkBudget {
-  double maxSeconds = 0.0;   // 0 = no window; the caller passes the PSF `length` tag
-  int maxExecutions = 64;    // per instruction offset, so a back-edge always terminates
+struct TrackWalkPlan {
+  bool isLooping = false;
+  bool emitLoopMarkers = false;
+  std::int32_t loopStartTick = 0;
+  std::int32_t targetEndTick = 0;
+  int breakoutCond = -1;
+  std::int32_t breakoutTargetTick = 0;
+  const GlobalTempoMap* tempoMap = nullptr;
   std::size_t maxEvents = kMaxEventsPerTrack;
 };
 
-TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber,
-                      const WalkBudget& budget) {
+TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackIndex,
+                      const TrackWalkPlan& plan) {
   TrackResult out;
   Track& track = out.track;
   track.offset = start;
+  out.repeated = plan.isLooping;
   PeImportStats& stats = *ctx.stats;
 
   const std::size_t length = ctx.seq.size();
-  std::vector<std::uint16_t> executions(length, 0);
   std::uint32_t cur = start;
   std::int32_t tick = 0;
-  double seconds = 0.0;
-  double bpm = 80.0;  // until the track's first tempo event states its own
   int octave = 0;
   bool sawOctave = false;
   bool slur = false;
+  bool slurTouched = false;
   bool legato = false;
+  bool legatoTouched = false;
   bool drum = false;
+  bool everDrum = false;
+  std::optional<Event> lastDrumOnEvent;
   std::uint8_t lastDelta = 0;
   std::uint8_t oneTime = 0;
   std::uint8_t deltaOverwrite = 0;
   bool useOneTime = false;
-  std::array<std::uint32_t, 4> loopBegin{};
-  std::array<std::uint16_t, 4> loopCounter{};
-  int loopLayer = 0;
-  int loopDepth = 0;
-  int volume = 127;        // the model's own default track volume
-  int lastRow = -1;        // the bank row the track's program currently names
+  struct LoopFrame {
+    std::uint32_t begin = 0;
+    std::uint16_t count = 0;
+  };
+  std::vector<LoopFrame> loopStack;
+  int volume = 127;
+  int expression = 127;
+  int pan = 64;
+  int transpose = 0;
+  int tuning = 0;
+  bool reverbOn = false;
+  bool reverbTouched = false;
+  bool hasTrackTempo = false;
+  std::uint16_t curTempoWord =
+      plan.tempoMap != nullptr ? plan.tempoMap->wordAt(0)
+                               : static_cast<std::uint16_t>(std::lround(80.0 * kV2TempoDivisor));
+  std::uint8_t lastProgramOp = 0xA1;
+  int lastRow = -1;
   const Instrument* instrument = nullptr;
+  // Active ADSR field overrides (opcode -> {set, value}) since the last program change:
+  // 0:AD(AR), 1:AE(DR), 2:AF(SL), 3:B1(SR), 4:B2(RR), 5:B7(AM), 6:BB(SM), 7:BF(RM)
+  struct AdsrOverride {
+    std::uint8_t opcode = 0;
+    std::uint8_t value = 0;
+    bool set = false;
+  };
+  std::array<AdsrOverride, 8> adsrOverrides{{
+      {0xAD, 0, false},
+      {0xAE, 0, false},
+      {0xAF, 0, false},
+      {0xB1, 0, false},
+      {0xB2, 0, false},
+      {0xB7, 0, false},
+      {0xBB, 0, false},
+      {0xBF, 0, false},
+  }};
+  auto clearAdsrOverrides = [&]() {
+    for (AdsrOverride& ov : adsrOverrides) ov.set = false;
+  };
+  auto recordAdsrOverride = [&](std::uint8_t opcode, std::uint8_t val) {
+    for (AdsrOverride& ov : adsrOverrides) {
+      if (ov.opcode == opcode) {
+        ov.set = true;
+        ov.value = val;
+        return;
+      }
+    }
+  };
 
-  for (;;) {
-    if (track.events.size() >= budget.maxEvents) {
+  struct DeferredEvent {
+    std::int32_t tick = 0;
+    Event event;
+  };
+  std::vector<DeferredEvent> deferred;
+  auto queueDeferred = [&](std::int32_t atTick, const Event& ev) {
+    if (plan.isLooping && atTick > plan.targetEndTick) return;
+    deferred.push_back(DeferredEvent{atTick, ev});
+  };
+  auto flushDeferredUpTo = [&](std::int32_t upToTick) {
+    if (deferred.empty()) return;
+    std::stable_sort(deferred.begin(), deferred.end(),
+                     [](const DeferredEvent& a, const DeferredEvent& b) { return a.tick < b.tick; });
+    std::size_t consumed = 0;
+    while (consumed < deferred.size() && deferred[consumed].tick <= upToTick) {
+      if (track.events.size() < plan.maxEvents) {
+        track.events.push_back(deferred[consumed].event);
+      }
+      ++consumed;
+    }
+    if (consumed > 0) {
+      deferred.erase(deferred.begin(), deferred.begin() + static_cast<std::ptrdiff_t>(consumed));
+    }
+  };
+
+  const std::uint32_t c8Offset =
+      kSyntheticLoopOffsetBase + static_cast<std::uint32_t>(trackIndex) * 2u;
+  const std::uint32_t caOffset = c8Offset + 1u;
+  bool loopStartEmitted = false;
+  bool brokeOut = false;
+
+  auto emitLoopStartSnapshot = [&](std::int32_t atTick) {
+    track.events.push_back(makeEvent(c8Offset, 0xC8, 0, nullptr, atTick));
+    track.loops = true;
+    track.loopPoint = c8Offset;
+    // Leave loopEnd = 0 so Player derives loopEndTick_ from timeline_.musicLastTick (exact L_end)
+    // rather than adding 1 tick via std::max(e.duration, 1).
+    track.loopEnd = 0;
+
+    if (hasTrackTempo && curTempoWord > 0) {
+      const std::uint16_t rescaled = rescaleTempoWord(curTempoWord);
+      const std::uint8_t bytes[2] = {static_cast<std::uint8_t>(rescaled & 0xFF),
+                                    static_cast<std::uint8_t>(rescaled >> 8)};
+      track.events.push_back(makeEvent(c8Offset, 0xE8, 2, bytes, atTick));
+    }
+    if (drum && lastDrumOnEvent.has_value()) {
+      Event drumEv = *lastDrumOnEvent;
+      drumEv.tick = atTick;
+      track.events.push_back(drumEv);
+    } else if (everDrum) {
+      track.events.push_back(makeEvent(c8Offset, 0xED, 0, nullptr, atTick));
+    }
+    if (instrument != nullptr) {
+      lastRow = -1;  // force the next note inside the loop body to emit its key-split 0xA1
+    } else if (lastRow >= 0) {
+      const auto opByte = static_cast<std::uint8_t>(std::min(lastRow, 255));
+      track.events.push_back(makeEvent(c8Offset, lastProgramOp, 1, &opByte, atTick));
+    }
+    for (const AdsrOverride& ov : adsrOverrides) {
+      if (ov.set) track.events.push_back(makeEvent(c8Offset, ov.opcode, 1, &ov.value, atTick));
+    }
+    if (volume != 127) {
+      const auto vByte = static_cast<std::uint8_t>(std::clamp(volume, 0, 127));
+      track.events.push_back(makeEvent(c8Offset, 0xA3, 1, &vByte, atTick));
+    }
+    if (expression != 127) {
+      const auto exByte = static_cast<std::uint8_t>(std::clamp(expression, 0, 127));
+      track.events.push_back(makeEvent(c8Offset, 0xA8, 1, &exByte, atTick));
+    }
+    if (pan != 64) {
+      const auto pByte = static_cast<std::uint8_t>(std::clamp(pan, 0, 127));
+      track.events.push_back(makeEvent(c8Offset, 0xAA, 1, &pByte, atTick));
+    }
+    if (reverbTouched) {
+      track.events.push_back(makeEvent(c8Offset, reverbOn ? 0xC2 : 0xC3, 0, nullptr, atTick));
+    }
+    if (transpose != 0) {
+      const auto trByte = static_cast<std::uint8_t>(static_cast<std::int8_t>(transpose));
+      track.events.push_back(makeEvent(c8Offset, 0xC0, 1, &trByte, atTick));
+    }
+    if (tuning != 0) {
+      const auto tuByte = static_cast<std::uint8_t>(static_cast<std::int8_t>(tuning));
+      track.events.push_back(makeEvent(c8Offset, 0xD8, 1, &tuByte, atTick));
+    }
+    if (slurTouched) {
+      track.events.push_back(makeEvent(c8Offset, slur ? 0xCC : 0xCD, 0, nullptr, atTick));
+    }
+    if (legatoTouched) {
+      track.events.push_back(makeEvent(c8Offset, legato ? 0xD0 : 0xD1, 0, nullptr, atTick));
+    }
+    loopStartEmitted = true;
+  };
+
+  auto emitKeySplitProgramIfNeeded = [&](std::uint32_t offset, std::int32_t atTick, int rawKey) {
+    if (instrument == nullptr || instrument->regions.empty()) return;
+    const int effectiveKey = std::clamp(rawKey + transpose, 0, 127);
+    int row = -1;
+    bool covered = false;
+    for (const Region& region : instrument->regions) {
+      if (effectiveKey >= region.low && effectiveKey <= region.high) {
+        row = region.row;
+        covered = true;
+        break;
+      }
+    }
+    if (!covered) ++stats.regionMisses;
+    if (row >= 0 && row != lastRow) {
+      const auto operand = static_cast<std::uint8_t>(std::min(row, 255));
+      track.events.push_back(makeEvent(offset, 0xA1, 1, &operand, atTick));
+      lastRow = row;
+      ++stats.keySplitProgramChanges;
+      ++stats.programChanges;
+    }
+  };
+
+  for (std::size_t step = 0; step < kMaxEmitSteps; ++step) {
+    if (track.events.size() >= plan.maxEvents) {
       out.truncated = true;
       break;
     }
-    if (budget.maxSeconds > 0.0 && seconds >= budget.maxSeconds) {
-      out.budgetHit = true;
+    if (plan.isLooping && tick >= plan.targetEndTick) {
       break;
+    }
+    if (plan.emitLoopMarkers && !loopStartEmitted && tick >= plan.loopStartTick) {
+      flushDeferredUpTo(plan.loopStartTick);
+      emitLoopStartSnapshot(plan.loopStartTick);
     }
     if (cur >= length) {
       out.truncated = true;
       break;
     }
-    // A BACK-EDGE IS THE SONG'S OWN REPEAT, not a decoding error: the driver re-executes the body for as
-    // long as the song plays. The pass cap is what keeps an unbounded repeat finite, and the playback
-    // window above usually ends the walk first.
-    if (executions[cur] >= budget.maxExecutions) {
-      out.passCapHit = true;
-      break;
-    }
-    if (executions[cur] > 0) out.repeated = true;
-    ++executions[cur];
 
     const std::uint8_t op = ctx.seq[cur];
 
@@ -501,62 +1041,105 @@ TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber
       if (deltaOverwrite != 0) delta = deltaOverwrite;
       if (delta == 0) delta = static_cast<std::uint8_t>(deltaFromOp);
 
-      std::uint8_t duration = delta;
-      if (!slur && !legato) duration = static_cast<std::uint8_t>(std::max<int>(duration - 2, 0));
-      lastDelta = delta;
+      if (plan.isLooping && tick + delta > plan.targetEndTick) {
+        delta = static_cast<std::uint8_t>(std::max<std::int32_t>(0, plan.targetEndTick - tick));
+      }
+      if (delta == 0) break;
 
+      const auto computeDuration = [&](std::uint8_t d) -> std::uint8_t {
+        if (slur || legato) return d;
+        return static_cast<std::uint8_t>(std::max<int>(d - 2, 0));
+      };
+
+      const int noteKey =
+          (!isRest && !isTie) ? (drum ? kDrumOctave * 12 + (op / 11) : octave * 12 + (op / 11)) : -1;
+
+      if (plan.emitLoopMarkers && !loopStartEmitted && tick < plan.loopStartTick &&
+          tick + delta > plan.loopStartTick) {
+        // Split the straddling event right at loopStartTick so every looping track's 0xC8 sits at
+        // the exact same tick without losing or re-attacking held notes.
+        const auto delta1 = static_cast<std::uint8_t>(plan.loopStartTick - tick);
+        const auto delta2 = static_cast<std::uint8_t>(delta - delta1);
+
+        flushDeferredUpTo(tick);
+        Event first;
+        first.offset = cur;
+        first.opcode = op;
+        first.operandBytes = 0;
+        first.tick = tick;
+        first.deltaTime = delta1;
+        if (isRest) {
+          first.category = Category::Rest;
+          first.mnemonic = "Rest";
+          ++stats.rests;
+        } else if (isTie) {
+          first.category = Category::Tie;
+          first.mnemonic = "Tie";
+          first.duration = delta1;
+          ++stats.ties;
+        } else {
+          first.category = Category::Note;
+          first.mnemonic = "Note";
+          first.duration = delta1;
+          first.key = noteKey;
+          if (!sawOctave) ++track.notesBeforeOctave;
+          ++stats.notes;
+          emitKeySplitProgramIfNeeded(cur, tick, noteKey);
+        }
+        track.events.push_back(first);
+
+        tick = plan.loopStartTick;
+        flushDeferredUpTo(tick);
+        emitLoopStartSnapshot(tick);
+
+        Event second;
+        second.offset = cur;
+        second.opcode = isRest ? op : static_cast<std::uint8_t>(0x84 + (op % 11));
+        second.operandBytes = 0;
+        second.tick = tick;
+        second.deltaTime = delta2;
+        if (isRest) {
+          second.category = Category::Rest;
+          second.mnemonic = "Rest";
+          ++stats.rests;
+        } else {
+          second.category = Category::Tie;
+          second.mnemonic = "Tie";
+          second.duration = computeDuration(delta2);
+          ++stats.ties;
+        }
+        track.events.push_back(second);
+        tick += delta2;
+        ++cur;
+        continue;
+      }
+
+      flushDeferredUpTo(tick);
       Event e;
       e.offset = cur;
       e.opcode = op;
       e.operandBytes = 0;
       e.tick = tick;
       e.deltaTime = delta;
-
       if (isRest) {
         e.category = Category::Rest;
         e.mnemonic = "Rest";
+        ++stats.rests;
       } else if (isTie) {
         e.category = Category::Tie;
         e.mnemonic = "Tie";
-        e.duration = duration;
+        e.duration = computeDuration(delta);
+        ++stats.ties;
       } else {
         e.category = Category::Note;
         e.mnemonic = "Note";
-        e.duration = duration;
-        // VERSION_2 ignores the octave register on a drum track: the twelve relative keys map onto the
-        // kit's twelve records, so the key is 24 + relative whatever 0xA5/0xA6/0xA7 last said.
-        e.key = drum ? kDrumOctave * 12 + (op / 11) : octave * 12 + (op / 11);
+        e.duration = computeDuration(delta);
+        e.key = noteKey;
         if (!sawOctave) ++track.notesBeforeOctave;
         ++stats.notes;
-
-        // A KEY-SPLIT INSTRUMENT NAMES ITS REGION BY THE NOTE'S KEY. The model has one articulation
-        // per program, so the region becomes a program change immediately before the note — which the
-        // Player's cue builder turns into that note's own articulation (`Cue::art`), exactly as it does
-        // for an FFX stereo pair.
-        if (instrument != nullptr && !instrument->regions.empty()) {
-          int row = -1;
-          bool covered = false;
-          for (const Region& region : instrument->regions) {
-            if (e.key >= region.low && e.key <= region.high) {
-              row = region.row;
-              covered = true;
-              break;
-            }
-          }
-          if (!covered) ++stats.regionMisses;
-          if (row >= 0 && row != lastRow) {
-            const auto operand = static_cast<std::uint8_t>(std::min(row, 255));
-            track.events.push_back(makeEvent(cur, 0xA1, 1, &operand, tick));
-            lastRow = row;
-            ++stats.keySplitProgramChanges;
-            ++stats.programChanges;
-          }
-        }
+        emitKeySplitProgramIfNeeded(cur, tick, noteKey);
       }
 
-      if (isTie) ++stats.ties;
-      if (isRest) ++stats.rests;
-      seconds += static_cast<double>(delta) * 60.0 / (bpm * 48.0);
       tick += delta;
       track.events.push_back(e);
       ++cur;
@@ -564,7 +1147,6 @@ TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber
     }
 
     if (op <= 0x9F) {
-      // The format leaves 0x9A..0x9F undefined; the reference stops the track there.
       out.stopped = true;
       ++stats.unknownOpcodes;
       break;
@@ -591,25 +1173,41 @@ TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber
       const std::uint8_t* raw = ctx.seq.data() + operandsAt;
       const std::uint32_t after = operandsAt + info.operands;
 
+      flushDeferredUpTo(tick);
+
       switch (sub) {
         case 0x00: {  // Tempo -> the model's 0xE8, rescaled by the two divisors
           const std::uint16_t word = le16(raw);
-          const auto rescaled = static_cast<std::uint16_t>(std::lround(
-              static_cast<double>(word) * (kModelTempoDivisor / kV2TempoDivisor)));
-          const std::uint8_t bytes[2] = {static_cast<std::uint8_t>(rescaled & 0xFF),
-                                        static_cast<std::uint8_t>(rescaled >> 8)};
-          track.events.push_back(makeEvent(cur, 0xE8, 2, bytes, tick));
-          bpm = static_cast<double>(word) / kV2TempoDivisor;
+          if (word > 0) {
+            curTempoWord = word;
+            hasTrackTempo = true;
+            const std::uint16_t rescaled = rescaleTempoWord(word);
+            const std::uint8_t bytes[2] = {static_cast<std::uint8_t>(rescaled & 0xFF),
+                                          static_cast<std::uint8_t>(rescaled >> 8)};
+            track.events.push_back(makeEvent(cur, 0xE8, 2, bytes, tick));
+          }
           ++stats.tempoEvents;
           break;
         }
-        case 0x01: {  // TempoFade -> 0xE9 (length byte + rescaled word)
-          const std::uint16_t word = le16(raw + 1);
-          const auto rescaled = static_cast<std::uint16_t>(std::lround(
-              static_cast<double>(word) * (kModelTempoDivisor / kV2TempoDivisor)));
-          const std::uint8_t bytes[3] = {raw[0], static_cast<std::uint8_t>(rescaled & 0xFF),
-                                        static_cast<std::uint8_t>(rescaled >> 8)};
-          track.events.push_back(makeEvent(cur, 0xE9, 3, bytes, tick));
+        case 0x01: {  // TempoFade -> stepped 0xE8 events queued monotonically
+          const std::uint16_t span = raw[0] == 0 ? 256 : raw[0];
+          const std::uint16_t targetWord = le16(raw + 1);
+          if (targetWord > 0) {
+            hasTrackTempo = true;
+            const int steps = std::clamp<int>(span, 1, 32);
+            const int startWord = static_cast<int>(curTempoWord);
+            const int deltaWord = static_cast<int>(targetWord) - startWord;
+            for (int s = 1; s <= steps; ++s) {
+              const auto w = static_cast<std::uint16_t>(
+                  std::clamp(startWord + (deltaWord * s) / steps, 1, 65535));
+              const std::int32_t at = tick + static_cast<std::int32_t>(span) * s / steps;
+              const std::uint16_t rescaled = rescaleTempoWord(w);
+              const std::uint8_t bytes[2] = {static_cast<std::uint8_t>(rescaled & 0xFF),
+                                            static_cast<std::uint8_t>(rescaled >> 8)};
+              queueDeferred(at, makeEvent(cur, 0xE8, 2, bytes, at));
+            }
+            curTempoWord = targetWord;
+          }
           ++stats.tempoEvents;
           break;
         }
@@ -631,54 +1229,68 @@ TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber
             ctx.kits.emplace(target, readDrumKit(ctx, target));
             ++stats.drumKits;
           }
-          track.events.push_back(makeEvent(cur, 0xEC, 2, bytes, tick));
+          Event drumEv = makeEvent(cur, 0xEC, 2, bytes, tick);
+          track.events.push_back(drumEv);
+          lastDrumOnEvent = drumEv;
           drum = true;
+          everDrum = true;
           ++stats.drumOnEvents;
           break;
         }
         case 0x05:  // DrumOff
           track.events.push_back(makeEvent(cur, 0xED, 0, raw, tick));
           drum = false;
+          everDrum = true;
           break;
-        case 0x06: {  // UnconditionalJump -> 0xEE, and the walk follows it
+        case 0x06: {  // UnconditionalJump -> followed directly in Pass 2
           const auto relative = static_cast<std::int16_t>(le16(raw));
-          Event e = makeEvent(cur, 0xEE, 2, raw, tick);
-          e.target = static_cast<std::uint32_t>(static_cast<std::int64_t>(after) + relative);
-          track.events.push_back(e);
-          cur = e.target;
+          const auto tgt = static_cast<std::int64_t>(after) + relative;
+          if (tgt < 0 || tgt >= static_cast<std::int64_t>(length)) {
+            out.truncated = true;
+            track.endTick = tick;
+            return out;
+          }
+          cur = static_cast<std::uint32_t>(tgt);
           continue;
         }
-        case 0x07: {  // CpuConditionalJump -> 0xEF; never taken on this pass
+        case 0x07: {  // CpuConditionalJump -> taken only when Pass 1 detected a holding-loop breakout
           const auto relative = static_cast<std::int16_t>(le16(raw + 1));
-          Event e = makeEvent(cur, 0xEF, 3, raw, tick);
-          e.target = static_cast<std::uint32_t>(static_cast<std::int64_t>(after) + relative);
-          track.events.push_back(e);
+          const auto tgt = static_cast<std::int64_t>(after) + relative;
+          if (plan.breakoutCond >= 0 && !brokeOut && static_cast<int>(raw[0]) == plan.breakoutCond &&
+              tick >= plan.breakoutTargetTick && tgt >= 0 && tgt < static_cast<std::int64_t>(length)) {
+            loopStack.clear();
+            brokeOut = true;
+            cur = static_cast<std::uint32_t>(tgt);
+            continue;
+          }
           ++stats.conditionalJumps;
           break;
         }
         case 0x08:
-        case 0x09: {  // LoopBranch / LoopBreak -> 0xF0 / 0xF1; the walk falls through
-          const auto relative = static_cast<std::int16_t>(le16(raw + 1));
-          Event e = makeEvent(cur, sub == 0x08 ? 0xF0 : 0xF1, 3, raw, tick);
-          e.target = static_cast<std::uint32_t>(static_cast<std::int64_t>(after) + relative);
-          track.events.push_back(e);
+        case 0x09:  // LoopBranch / LoopBreak
           break;
-        }
         case 0x0A: {  // ProgramChangeNoAttack -> 0xF2
           const auto art = static_cast<int>(raw[0]);
           const auto row = ctx.artRow.find(art);
+          int resolved = -1;
           if (row == ctx.artRow.end()) {
             ++stats.unresolvedArts;
-            break;
+            resolved = ensureSilentRow(ctx);
+          } else {
+            resolved = row->second;
+            ++stats.programChanges;
           }
-          const auto operand = static_cast<std::uint8_t>(std::min(row->second, 255));
-          track.events.push_back(makeEvent(cur, 0xF2, 1, &operand, tick));
-          lastRow = row->second;
           instrument = nullptr;
-          ++stats.programChanges;
+          clearAdsrOverrides();
+          if (resolved >= 0) {
+            const auto operand = static_cast<std::uint8_t>(std::min(resolved, 255));
+            track.events.push_back(makeEvent(cur, 0xF2, 1, &operand, tick));
+            lastProgramOp = 0xF2;
+            lastRow = resolved;
+          }
           break;
         }
-        case 0x12: {  // VolumeFade: the model has no volume-fade opcode, so the slide becomes steps
+        case 0x12: {  // VolumeFade -> stepped 0xA3 events queued monotonically
           const std::uint16_t span = raw[0] == 0 ? 256 : raw[0];
           const int target = raw[1] & 0x7F;
           const int steps = std::clamp<int>(span, 1, 64);
@@ -686,7 +1298,7 @@ TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber
             const int value = volume + (target - volume) * s / steps;
             const std::int32_t at = tick + static_cast<std::int32_t>(span) * s / steps;
             const auto operand = static_cast<std::uint8_t>(std::clamp(value, 0, 127));
-            track.events.push_back(makeEvent(cur, 0xA3, 1, &operand, at));
+            queueDeferred(at, makeEvent(cur, 0xA3, 1, &operand, at));
           }
           volume = target;
           ++stats.volumeFades;
@@ -703,6 +1315,7 @@ TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber
             ++stats.keySplitInstruments;
           }
           instrument = &found->second;
+          clearAdsrOverrides();
           break;
         }
         case 0x15:  // TimeSignature -> 0xFD
@@ -720,6 +1333,7 @@ TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber
 
     // --- 0xE0: an unknown one-byte command the reference walks past --------------------------
     if (op == 0xE0) {
+      flushDeferredUpTo(tick);
       Event e;
       e.offset = cur;
       e.opcode = 0xE0;
@@ -747,21 +1361,55 @@ TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber
     const std::uint8_t* raw = ctx.seq.data() + operandsAt;
     const std::uint32_t after = operandsAt + operands;
 
+    flushDeferredUpTo(tick);
+
     if (op == 0xA1) {  // ProgramChange: the operand is an ARTICULATION id, not a bank slot
       const auto art = static_cast<int>(raw[0]);
       const auto row = ctx.artRow.find(art);
+      int resolved = -1;
       if (row == ctx.artRow.end()) {
         ++stats.unresolvedArts;
-        cur = after;
-        continue;
+        resolved = ensureSilentRow(ctx);
+      } else {
+        resolved = row->second;
+        ++stats.programChanges;
       }
-      const auto operand = static_cast<std::uint8_t>(std::min(row->second, 255));
-      track.events.push_back(makeEvent(cur, 0xA1, 1, &operand, tick));
-      lastRow = row->second;
       instrument = nullptr;
-      ++stats.programChanges;
+      clearAdsrOverrides();
+      if (resolved >= 0) {
+        const auto operand = static_cast<std::uint8_t>(std::min(resolved, 255));
+        track.events.push_back(makeEvent(cur, 0xA1, 1, &operand, tick));
+        lastProgramOp = 0xA1;
+        lastRow = resolved;
+      }
       cur = after;
       continue;
+    }
+
+    if (op == 0xC8) {
+      if (loopStack.size() < 4) loopStack.push_back(LoopFrame{after, 0});
+      cur = after;
+      continue;
+    }
+    if (op == 0xC9) {
+      const std::uint16_t count = raw[0] == 0 ? 256 : static_cast<std::uint16_t>(raw[0]);
+      if (!loopStack.empty()) {
+        ++loopStack.back().count;
+        if (loopStack.back().count < count) {
+          cur = loopStack.back().begin;
+          continue;
+        }
+        loopStack.pop_back();
+      }
+      cur = after;
+      continue;
+    }
+    if (op == 0xCA) {
+      if (!loopStack.empty()) {
+        cur = loopStack.back().begin;
+        continue;
+      }
+      break;
     }
 
     Event e = makeEvent(cur, op, operands, raw, tick);
@@ -777,52 +1425,32 @@ TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber
         useOneTime = true;
         break;
       case 0xA3: volume = e.operand & 0x7F; break;
+      case 0xA8: expression = e.operand & 0x7F; break;
+      case 0xAA: pan = e.operand & 0x7F; break;
+      case 0xAD:
+      case 0xAE:
+      case 0xAF:
+      case 0xB1:
+      case 0xB2:
+      case 0xB7:
+      case 0xBB:
+      case 0xBF:
+        recordAdsrOverride(op, static_cast<std::uint8_t>(e.operand));
+        break;
+      case 0xC0: transpose = e.signedOperand; break;
+      case 0xC2: reverbOn = true; reverbTouched = true; break;
+      case 0xC3: reverbOn = false; reverbTouched = true; break;
+      case 0xD8: tuning = e.signedOperand; break;
       case 0xDC:
         deltaOverwrite = static_cast<std::uint8_t>(
             std::clamp(static_cast<int>(lastDelta) + e.signedOperand, 1, 255));
         break;
-      case 0xC8:
-        ++loopDepth;
-        loopLayer = (loopLayer + 1) & 3;
-        loopBegin[static_cast<std::size_t>(loopLayer)] = cur;
-        loopCounter[static_cast<std::size_t>(loopLayer)] = 0;
-        break;
-      case 0xC9: {
-        // A COUNTED LOOP IS LEFT TO THE PLAYER, which expands it per pass exactly as the driver repeats
-        // it; the walk itself falls through. The model therefore carries NO loop range for a Parasite Eve
-        // song — the unrolled passes are the whole performance.
-        const std::uint16_t count = e.operand == 0 ? 256 : static_cast<std::uint16_t>(e.operand);
-        ++loopCounter[static_cast<std::size_t>(loopLayer)];
-        if (loopCounter[static_cast<std::size_t>(loopLayer)] >= count) {
-          if (loopDepth > 0) --loopDepth;
-          loopLayer = (loopLayer - 1) & 3;
-        }
-        break;
-      }
-      case 0xCA:
-        if (loopDepth == 0) {
-          out.stopped = true;
-          ++stats.unknownOpcodes;
-          track.events.push_back(e);
-          track.endTick = tick;
-          return out;
-        }
-        ++loopCounter[static_cast<std::size_t>(loopLayer)];
-        cur = loopBegin[static_cast<std::size_t>(loopLayer)];
-        break;
-      case 0xCC: slur = true; break;
-      case 0xCD: slur = false; break;
-      case 0xD0: legato = true; break;
-      case 0xD1: legato = false; break;
+      case 0xCC: slur = true; slurTouched = true; break;
+      case 0xCD: slur = false; slurTouched = true; break;
+      case 0xD0: legato = true; legatoTouched = true; break;
+      case 0xD1: legato = false; legatoTouched = true; break;
       default:
         break;
-    }
-
-    if ((e.category == Category::Jump || e.category == Category::Loop) && e.target >= length) {
-      out.truncated = true;
-      track.events.push_back(e);
-      track.endTick = tick;
-      return out;
     }
 
     const bool isEnd = (op == 0xA0);
@@ -833,9 +1461,14 @@ TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackNumber
     }
   }
 
+  flushDeferredUpTo(plan.isLooping ? plan.targetEndTick : std::numeric_limits<std::int32_t>::max());
+  if (plan.emitLoopMarkers) {
+    if (!loopStartEmitted) emitLoopStartSnapshot(plan.loopStartTick);
+    track.events.push_back(makeEvent(caOffset, 0xCA, 0, nullptr, tick));
+  }
+
   track.endTick = tick;
-  out.seconds = seconds;
-  (void)trackNumber;
+  out.seconds = plan.tempoMap != nullptr ? plan.tempoMap->secondsAt(tick) : 0.0;
   return out;
 }
 
@@ -963,12 +1596,90 @@ Result<PeImport> importPe(std::span<const std::uint8_t> image, std::uint32_t ima
   ctx.artRow = artRow;
 
   const int trackLimit = std::max(1, std::min(options.maxModelTracks, kMaxModelTracks));
-  WalkBudget budget;
-  budget.maxSeconds = options.maxSeconds;
-  for (int t = 0; t < info.tracks; ++t) {
-    if (t >= trackLimit) break;
+  const int trackCount = std::min(info.tracks, trackLimit);
+
+  // Pass 1: analyze every track in true execution order (0xC8..0xC9 executed, 0xFC 0x06 followed)
+  // to discover loop bounds, periods, global tempo map, and any holding-loop 0xFC 0x07 breakout.
+  std::vector<TrackAnalysis> analyses;
+  analyses.reserve(static_cast<std::size_t>(trackCount));
+  int breakoutCond = -1;
+  std::int32_t breakoutHoldingPeriod = 0;
+  for (int t = 0; t < trackCount; ++t) {
+    TrackAnalysis a = analyzeTrack(ctx, info.trackStarts[static_cast<std::size_t>(t)], -1, 0);
+    if (a.candidateBreakoutCond >= 0 && breakoutCond < 0) {
+      breakoutCond = a.candidateBreakoutCond;
+      breakoutHoldingPeriod = a.candidateHoldingPeriod;
+    }
+    analyses.push_back(std::move(a));
+  }
+  const std::int32_t breakoutTargetTick = breakoutCond >= 0 ? breakoutHoldingPeriod * 3 : 0;
+  if (breakoutCond >= 0) {
+    for (int t = 0; t < trackCount; ++t) {
+      analyses[static_cast<std::size_t>(t)] =
+          analyzeTrack(ctx, info.trackStarts[static_cast<std::size_t>(t)], breakoutCond,
+                       breakoutTargetTick);
+    }
+  }
+
+  std::vector<TempoPoint> allTempoPoints;
+  bool anyAudioLoop = false;
+  bool anyLoop = false;
+  for (const TrackAnalysis& a : analyses) {
+    allTempoPoints.insert(allTempoPoints.end(), a.tempoPoints.begin(), a.tempoPoints.end());
+    if (a.loops) {
+      anyLoop = true;
+      if (a.hasValidAudio) anyAudioLoop = true;
+    }
+  }
+  GlobalTempoMap tempoMap;
+  tempoMap.build(std::move(allTempoPoints));
+
+  std::int32_t songLoopStart = 0;
+  std::int64_t songPeriod = 0;
+  std::int32_t maxPeriod = 0;
+  for (const TrackAnalysis& a : analyses) {
+    if (!a.loops) continue;
+    if (anyAudioLoop && !a.hasValidAudio) continue;
+    songLoopStart = std::max(songLoopStart, a.loopStartTick);
+    maxPeriod = std::max(maxPeriod, a.period);
+    if (a.period > 0) {
+      if (songPeriod == 0) {
+        songPeriod = a.period;
+      } else if (songPeriod <= kMaxCommensurateLoopPeriod) {
+        const std::int64_t g = std::gcd(songPeriod, static_cast<std::int64_t>(a.period));
+        songPeriod = (songPeriod / g) * static_cast<std::int64_t>(a.period);
+      }
+    }
+  }
+
+  const bool commensurateLoop =
+      anyLoop && songPeriod > 0 && songPeriod <= kMaxCommensurateLoopPeriod;
+  std::int32_t sharedTargetTicks = 0;
+  if (anyLoop) {
+    if (commensurateLoop) {
+      sharedTargetTicks = songLoopStart + static_cast<std::int32_t>(songPeriod);
+    } else {
+      const double windowSec = options.maxSeconds > 0.0 ? options.maxSeconds : kDefaultDriftingSeconds;
+      const std::int32_t fromSec = tempoMap.ticksForSeconds(windowSec);
+      sharedTargetTicks = std::max(songLoopStart + maxPeriod, fromSec);
+    }
+  }
+
+  // Pass 2: emit every track cleanly into the model using the shared loop or lockstep unroll.
+  std::int32_t maxEndTick = 0;
+  for (int t = 0; t < trackCount; ++t) {
+    const TrackAnalysis& a = analyses[static_cast<std::size_t>(t)];
+    TrackWalkPlan plan;
+    plan.isLooping = a.loops;
+    plan.emitLoopMarkers = a.loops && commensurateLoop;
+    plan.loopStartTick = songLoopStart;
+    plan.targetEndTick = sharedTargetTicks;
+    plan.breakoutCond = breakoutCond;
+    plan.breakoutTargetTick = breakoutTargetTick;
+    plan.tempoMap = &tempoMap;
+
     TrackResult walked = walkTrack(ctx, info.trackStarts[static_cast<std::size_t>(t)],
-                                   static_cast<std::size_t>(t) + 1, budget);
+                                   static_cast<std::size_t>(t), plan);
     if (walked.stopped) {
       stats.note("track " + std::to_string(t + 1) +
                  " stopped at a byte with no established VERSION_2 meaning; the rest of that "
@@ -979,17 +1690,14 @@ Result<PeImport> importPe(std::span<const std::uint8_t> image, std::uint32_t ima
       stats.note("track " + std::to_string(t + 1) + " ran past the end of the sequence");
     }
     if (walked.repeated) ++stats.loopingTracks;
-    if (walked.passCapHit) {
-      stats.note("track " + std::to_string(t + 1) +
-                 " reached the pass cap before the playback window; its last repeat is cut");
-    }
-    stats.sequenceSeconds = std::max(stats.sequenceSeconds, walked.seconds);
+    maxEndTick = std::max(maxEndTick, walked.track.endTick);
     for (const Event& e : walked.track.events) {
       if (e.category == Category::Note) ++sequence.noteCount;
     }
     sequence.tracks.push_back(std::move(walked.track));
     ++stats.keptTracks;
   }
+  stats.sequenceSeconds = tempoMap.secondsAt(maxEndTick);
   if (info.tracks > trackLimit) {
     stats.note(std::to_string(info.tracks - trackLimit) +
                " track(s) beyond the model's ceiling were not imported");

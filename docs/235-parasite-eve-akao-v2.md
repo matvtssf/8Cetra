@@ -61,29 +61,28 @@ Measured through the PSF-SPU oracle (`120 Under the Progress`, 20 s, and `205 Ac
 * **Drums.** A drum note plays at the RECORD's relative unity key (60 in the sampled kit), with the
   record's attenuation and pan, and its reverb flag drives the voice's send.
 
-## 235.4 Why the import UNROLLS instead of looping
+## 235.4 Two-pass true execution and aligned song loops
 
-The first version of this importer kept each track's back-edge as a loop fact, exactly as the FF7
-decoder does, and the result was the user's report: *"some songs that should be 4 to 5 minutes are only
-10 to 20 seconds. Kyrie for example plays a repeat pattern and then an opera line to silence."*
+The first version of this importer either left raw per-track back-edges (`0xEE`) or fell through
+`0xC8..0xC9` without executing counted loops while unrolling `0xFC 0x06`. Both broke multi-track sync:
+counted loops inside `0xFC 0x06` bodies exploded when re-expanded, tracks without `0xFC 0x00`
+evaluated their budget at 80 BPM, and `maxExecutions = 64` cut short ostinatos early.
 
-The reason is structural. A Parasite Eve track is a short SETUP followed by a BODY that jumps back to
-itself, and **every track's body starts at a different tick** — `204 Kyrie`'s fifteen tracks loop from
-ticks between 960 and 2664. The Player collapses per-track loop facts into ONE song-level range and takes
-the LATEST body start (`player.cpp`, "the first instant at which EVERY looping track stands on its own
-loop point"), so for Kyrie the range was 2496..4032 while three tracks' material had already ended
-before 2496: they fell silent on every repeat, and three songs had no range at all (104, 118, 216).
+The importer now runs two passes in true execution order (`0xC8..0xC9` executed faithfully, `0xFC 0x06`
+followed, global tempo map built across all tracks, `0xFC 0x01` TempoFade and `0xFC 0x12` VolumeFade
+expanded monotonically, and `0xFC 0x07` holding-loop breakout detected for `209 UB.psf`):
 
-So the importer walks each track in EXECUTION ORDER instead: it re-executes the body the way the driver
-does, until the container's `length` tag is covered, and leaves the model linear. Measured against the
-driver (`204 Kyrie`, 150 s trace): the driver keys 418 notes and is still playing at the end, and the
-import now renders 153 s with the last ten seconds at RMS 1583. A song whose tracks all END is left
-alone — `104 Se Il Mio Amore` plays once and stops, which is exactly what the driver does (its last
-key-on is at 117.8 s).
-
-The unroll window is `PeImportOptions::maxSeconds`, filled from the PSF `length` tag by the registry
-adapter and by both UI paths. A counted `0xC8`/`0xC9` loop is still left to the Player, which expands it
-per pass; only the song-level back-edge is unrolled here.
+1. **Commensurate looping songs (33 of 36 looping songs):** Every looping track is aligned onto one
+   shared song loop `[L_start, L_start + lcm(periods)]` (`L_start = max(loopStartTick)`), splitting any
+   straddling event at `L_start` and emitting a single `0xC8` + state snapshot at `L_start` and `0xCA`
+   at `L_end`. All tracks stay phase-locked across infinite repeats without overflowing or desyncing.
+2. **Non-commensurate drifting songs (`106`, `111`, `201`):** Tracks are unrolled in lockstep using the
+   global tempo map to `PeImportOptions::maxSeconds` (default 180 s).
+3. **Linear songs (`102`, `104`):** Tracks run once to `0xA0` with no loop markers.
+4. **Dynamic allocation & preview-bank silence:** Parasite Eve sessions use `LowestPriority` dynamic
+   voice allocation (matching hardware release-tail staggering), and `Player` writes silent looping ADPCM
+   blocks at `0x0000`/`0x1000` whenever a real bank is loaded so unpopulated rows (`0..31`) or unused
+   drum slots never fall through into the synthetic preview sine wave.
 
 ## 235.5 What the importer does NOT do
 

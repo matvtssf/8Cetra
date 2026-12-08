@@ -419,7 +419,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
               break;
             }
           }
-          record.used = !allZero;
+          record.used = !allZero && !(stride >= 6 && record.articulation == 0 && record.attenuation == 0);
           kit.records[static_cast<std::size_t>(k)] = record;
         }
         drumKits_.push_back(kit);
@@ -427,15 +427,22 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
     }
   }
 
-  uploadPreviewBank(chip_.ram);
   bank_ = options.bank;
   if (bank_ && !bank_->empty()) {
-    bank_->upload(chip_.ram);  // the real FF7 samples replace the preview waveforms wholesale
-  if (bank_ != nullptr) pwmPulse_ = bank_->pwmPulse;
-  // THE STREAMED-SAMPLE ANIMATIONS, copied here for the same reason as the pulse: the render thread must
-  // not touch the shared bank. A bank with no measured animation leaves the vector empty and the render
-  // loop does not wake for it (`hasStreamedSamples()` is the one question both places ask).
-  if (bank_ != nullptr) streamedSamples_ = bank_->streamedSamples;
+    // Write a PS1-authentic silent looping ADPCM block at 0x0000 and 0x1000 before uploading the real
+    // bank so unpopulated articulation slots never fall through into the synthetic preview sine wave.
+    std::uint8_t silentBlock[chip::spu::kBlockBytes]{};
+    silentBlock[1] = kLoopStartFlag | kLoopEndRepeatFlags;
+    chip_.ram.writeFileBlock(0, silentBlock);
+    chip_.ram.writeFileBlock(kBankStartBlock, silentBlock);
+    bank_->upload(chip_.ram);  // the real samples replace any silent placeholder when spuDest overlaps
+    pwmPulse_ = bank_->pwmPulse;
+    // THE STREAMED-SAMPLE ANIMATIONS, copied here for the same reason as the pulse: the render thread must
+    // not touch the shared bank. A bank with no measured animation leaves the vector empty and the render
+    // loop does not wake for it (`hasStreamedSamples()` is the one question both places ask).
+    streamedSamples_ = bank_->streamedSamples;
+  } else {
+    uploadPreviewBank(chip_.ram);
   }
 
   const std::int32_t mainLevel = static_cast<std::int32_t>(
@@ -3472,29 +3479,31 @@ void Player::apply(const Cue& cue) noexcept {
             drumKits_[static_cast<std::size_t>(kitIndex)].records[static_cast<std::size_t>(drumKey)];
         if (rec.used && rec.articulation < bank_->articulationCount()) {
           const AkaoArticulation& art = bank_->articulations[rec.articulation];
-          voice.startBlock = static_cast<std::uint16_t>(art.spuStart / 16u);
-          // A drum kit record carries no ADSR of its own in VERSION_1_0, so the instrument's
-          // envelope is the right one here - not the track's, which belongs to the melodic program.
-          voice.configure(art.adsr);
-          // The drum's pitch comes from the record's own relative unity key, not from the key
-          // played: a kick is a kick whatever note triggered it.
-          voice.pitch = bank_->pitchFor(rec.relUnityKey != 0 ? rec.relUnityKey : 60, rec.articulation,
-                                        sampleRate_);
-          applyVoiceStepLimit(voice, art.storedRateHz);
-          voice.loop.repeatAddress = art.spuLoop / 16u;
-          // Attenuation is 0..127*128 in the record; 0 means no attenuation rather than silence.
-          const double attenuation =
-              rec.attenuation == 0 ? 1.0 : static_cast<double>(rec.attenuation) / (127.0 * 128.0);
-          gain = std::clamp(static_cast<std::int32_t>(static_cast<double>(gain) * attenuation), 0,
-                            kVolumeUnity);
-          pan = rec.pan;
-          drumReverbOverride = true;
-          drumReverbValue = rec.reverb;
-          drumHandled = true;
-          // A drum note is not on the melodic program any more: the zone state a previous melodic
-          // note left behind must not bend this hit's modulation.
-          if (cue.track < noiseSplitOfTrack_.size()) noiseSplitOfTrack_[cue.track] = -1;
-          ++drumNotes_;
+          if (!(bank_->spuDest > 0 && art.spuStart == 0 && art.spuLoop == 0)) {
+            voice.startBlock = static_cast<std::uint16_t>(art.spuStart / 16u);
+            // A drum kit record carries no ADSR of its own in VERSION_1_0, so the instrument's
+            // envelope is the right one here - not the track's, which belongs to the melodic program.
+            voice.configure(art.adsr);
+            // The drum's pitch comes from the record's own relative unity key, not from the key
+            // played: a kick is a kick whatever note triggered it.
+            voice.pitch = bank_->pitchFor(rec.relUnityKey != 0 ? rec.relUnityKey : 60, rec.articulation,
+                                          sampleRate_);
+            applyVoiceStepLimit(voice, art.storedRateHz);
+            voice.loop.repeatAddress = art.spuLoop / 16u;
+            // Attenuation is 0..127*128 in the record; 0 means no attenuation rather than silence.
+            const double attenuation =
+                rec.attenuation == 0 ? 1.0 : static_cast<double>(rec.attenuation) / (127.0 * 128.0);
+            gain = std::clamp(static_cast<std::int32_t>(static_cast<double>(gain) * attenuation), 0,
+                              kVolumeUnity);
+            pan = rec.pan;
+            drumReverbOverride = true;
+            drumReverbValue = rec.reverb;
+            drumHandled = true;
+            // A drum note is not on the melodic program any more: the zone state a previous melodic
+            // note left behind must not bend this hit's modulation.
+            if (cue.track < noiseSplitOfTrack_.size()) noiseSplitOfTrack_[cue.track] = -1;
+            ++drumNotes_;
+          }
         }
       }
       if (!drumHandled && drumKitOfTrack_[cue.track] >= 0) {
@@ -3565,6 +3574,9 @@ void Player::apply(const Cue& cue) noexcept {
             }
           }
           const AkaoArticulation& art = bank_->articulations[artIndex];
+          if (bank_->spuDest > 0 && art.spuStart == 0 && art.spuLoop == 0) {
+            break;
+          }
           const std::uint32_t startAddr = (noAttackOfTrack_[cue.track] && art.spuLoop >= art.spuStart)
                                               ? art.spuLoop
                                               : art.spuStart;

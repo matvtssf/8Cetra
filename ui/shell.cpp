@@ -6468,28 +6468,27 @@ void MainWindow::refreshSongPanel() {
       facts.meterNumerator = num;
     }
   }
-  for (const auto& region : akseq::edit::loopRegions(seq_)) {
-    if (!region.uncounted) continue;
-    facts.loopRanges.push_back({region.startTick, region.endTick});
-  }
-  std::sort(facts.loopRanges.begin(), facts.loopRanges.end(),
-            [](const akseq::ui::SongFacts::LoopRangeFact& a,
-               const akseq::ui::SongFacts::LoopRangeFact& b) {
-              return a.startTick != b.startTick ? a.startTick < b.startTick : a.endTick < b.endTick;
-            });
-  facts.loopRanges.erase(
-      std::unique(facts.loopRanges.begin(), facts.loopRanges.end(),
-                  [](const akseq::ui::SongFacts::LoopRangeFact& a,
-                     const akseq::ui::SongFacts::LoopRangeFact& b) {
-                    return a.startTick == b.startTick && a.endTick == b.endTick;
-                  }),
-      facts.loopRanges.end());
-  if (facts.loopRanges.empty() && playback_.hasLoop()) {
+  if (playback_.hasLoop()) {
     const std::int32_t ls = playback_.loopStartTick();
     const std::int32_t le = playback_.loopEndTick() > ls ? playback_.loopEndTick() : lastTick_;
     facts.loopRanges.push_back({ls, le});
+  } else {
+    // Only when no playback engine is loaded, collapse per-track uncounted loop regions into
+    // one song-level loop range matching the Player's collapsed loop law.
+    bool sawUncounted = false;
+    std::int32_t maxStart = 0;
+    std::int32_t maxEnd = 0;
+    for (const auto& region : akseq::edit::loopRegions(seq_)) {
+      if (!region.uncounted) continue;
+      maxStart = sawUncounted ? std::max(maxStart, region.startTick) : region.startTick;
+      maxEnd = std::max(maxEnd, region.endTick);
+      sawUncounted = true;
+    }
+    if (sawUncounted && maxEnd > maxStart) {
+      facts.loopRanges.push_back({maxStart, maxEnd});
+    }
   }
-  facts.hasLoop = playback_.hasLoop() || !facts.loopRanges.empty();
+  facts.hasLoop = !facts.loopRanges.empty();
   if (!facts.loopRanges.empty()) {
     facts.loopStart = facts.loopRanges.front().startTick;
     facts.loopEnd = facts.loopRanges.back().endTick;
@@ -20362,6 +20361,9 @@ void MainWindow::previewPlaySongImpl(int row) {
     // left half's voice away, leaving only the hard-right half, and the PS1 Hall reverb runs in place of
     // the song's SPU2 room. The 48-voice profile and the velocity lane follow the same rule as the load
     // path; the sustain switch is the session's.
+    if (isPe && options.allocation == akseq::config::ChannelAllocation::OneToOne) {
+      options.allocation = akseq::config::ChannelAllocation::LowestPriority;
+    }
     if (isFfx) {
       options.polyphonicTracks = true;
       options.useSpu2Reverb = true;

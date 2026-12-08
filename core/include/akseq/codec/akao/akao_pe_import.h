@@ -97,12 +97,12 @@ struct PeImportOptions {
   // largest song is 24 tracks, so the FF7 default (24) never truncates anything; a caller that wants
   // the model's own ceiling passes `kMaxModelTracks`.
   int maxModelTracks = 24;
-  // THE CONTAINER'S `length` TAG IN SECONDS — how much of the song to unroll. Parasite Eve writes each
-  // track as a setup followed by a body that jumps back to ITSELF, and every track's body starts at a
-  // different tick, so the Player's single song-level loop range cannot express the song: it takes the
-  // latest track's body start, which for the earlier tracks is past their material, and they fall silent
-  // on every repeat. The importer therefore walks each track in EXECUTION ORDER, repeating its body the
-  // way the driver does, until this window is covered. 0 = no window, so the pass cap alone ends it.
+  // THE CONTAINER'S `length` TAG IN SECONDS — fallback unroll window for non-commensurate drifting songs.
+  // Parasite Eve tracks each have a short setup followed by a body that jumps back to itself. The
+  // importer executes counted 0xC8..0xC9 loops faithfully and aligns all looping tracks onto one shared
+  // song loop [L_start, L_start + lcm(periods)] when their periods are commensurate (33 of 36 looping
+  // songs). For the few drifting songs whose period LCM exceeds the loop cap, it unrolls all tracks in
+  // lockstep to this window using the song's global tempo map (0 = default 180 s).
   double maxSeconds = 0.0;
 };
 

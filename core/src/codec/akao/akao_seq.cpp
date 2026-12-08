@@ -813,7 +813,7 @@ void Sequence::decodeDrumKits(std::span<const std::uint8_t> image) {
             break;
           }
         }
-        record.used = !allZero;
+        record.used = !allZero && !(stride >= 6 && record.articulation == 0 && record.attenuation == 0);
         kit.records[static_cast<std::size_t>(k)] = record;
       }
       drumKits.push_back(kit);

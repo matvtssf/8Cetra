@@ -2389,7 +2389,12 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   options.reverbWetPercent = reverbWet_;
   // THE OUTPUT DRIVER'S ALLOCATION POLICY (docs/83 §3): FF8/FF9 are lowest-priority dynamic channels,
   // FF7 is one-to-one. The shell sets this from the session driver before calling load.
-  options.allocation = allocation_;
+  // Parasite Eve (AKAO VERSION_2) also uses dynamic voice allocation on hardware so release tails
+  // ring across re-keys rather than cutting off mid-phrase.
+  options.allocation =
+      (playbackSourceDriverId_ == "pe" && allocation_ == akseq::config::ChannelAllocation::OneToOne)
+          ? akseq::config::ChannelAllocation::LowestPriority
+          : allocation_;
   options.reservedVoiceCursor = reservedVoiceCursor_;
   options.hardwareVoices = hardwareVoices_;
   // POLYPHONIC TRACKS (FFX / SQUARE-PS2): the Square PS2 driver gives every
