@@ -802,6 +802,17 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"actraiser2", "driver.title.actraiser2", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1993-10-29
 
+    // SUPER METROID — Nintendo R&D1's N-SPC "RD1" driver (2026-12-07). `Current` because this build
+    // imports and plays the user's whole 36-snapshot corpus end to end: the reader is the existing
+    // N-SPC one with an RD1 profile (`ninspc_spc.cpp`), so the hardware facts are the family's -
+    // eight SPC700 voices, 64 KiB of ARAM, eight tracks (a section is eight pointers).
+    //
+    // `writesSpcSnapshot` IS FALSE AND THAT IS THE HONEST ANSWER: there is no RD1 output writer, so
+    // this id is never an export target and the registry's fallback (the lowest target) is what an
+    // export uses. The flag describes a writer's OUTPUT, not a row's ambition.
+    {"supermetroid", "driver.title.supermetroid", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, false},  // released 1994-03-19
+
     // FF6 IS `Current` NOW, and the entry's numbers were already right for the same reason FF5's are:
     // eight SPC700 voices, 64 KiB of ARAM, and eight tracks because the V4 header is eight pointers.
     //

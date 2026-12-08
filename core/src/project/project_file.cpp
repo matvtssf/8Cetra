@@ -267,6 +267,10 @@ void writeSequence(Writer& out, const codec::akao::Sequence& seq) {
   }
   out.b(seq.driverExpressionDecaysExponential);
   out.b(seq.snesSfxFirstSlideAtKeyOn);
+  // THE SOURCE DRIVER'S PER-NOTE PITCH CURVE (Super Metroid's `playNote`). It rides on the model
+  // because the hub projection and the bridge both read it, so a saved project that dropped it would
+  // reopen with every low note up to 15 cents sharp.
+  out.b(seq.ninspcNoteCurve);
   // ---- v2: LUFIA HEADER FACTS (docs/189 189.22) ----
   out.b(seq.headTempoPeriod.has_value());
   out.u16(seq.headTempoPeriod.value_or(0));
@@ -404,6 +408,7 @@ bool readSequence(Reader& in, codec::akao::Sequence& seq, std::uint32_t version)
   }
   seq.driverExpressionDecaysExponential = in.b();
   seq.snesSfxFirstSlideAtKeyOn = in.b();
+  seq.ninspcNoteCurve = in.b();
   // ---- v2: LUFIA HEADER FACTS (docs/189 189.22); absent in version-1 files ----
   if (version >= 2) {
     const bool hasHeadTempo = in.b();

@@ -599,6 +599,9 @@ driver.title.smw = SUPER MARIO WORLD (N-SPC)
 #. reader; its default output target is the `smw` Earlier writer (the family's writer for that
 #. dialect).
 driver.title.smas = SUPER MARIO ALL-STARS (N-SPC)
+#. SUPER METROID (2026-12-07): Nintendo R&D1's N-SPC "RD1" driver, read by the existing N-SPC
+#. reader as its own profile. It has no output writer of its own.
+driver.title.supermetroid = SUPER METROID (N-SPC RD1)
 #. Impulse Tracker (2026-10-24, docs/138): the PC tracker, not a console system. An input AND output
 #. driver: a module imports into the sequencer (64 tracks, samples and instruments in their lists, LFOs
 #. translated, envelopes baked into the sequence) and the model writes back out as a module. The user

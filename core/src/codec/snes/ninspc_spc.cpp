@@ -8,6 +8,11 @@
 
 #include "akseq/codec/snes/ninspc_spc.h"
 
+// `ninSpcTempoPeriodFor`: the measured N-SPC tempo law, for the engine's INITIAL tempo. The bridge
+// owns that law and the decode must express the driver's initial value in the same period form, or
+// the two would disagree about what a head tempo means.
+#include "akseq/codec/snes/ninspc_to_akao.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -108,6 +113,35 @@ constexpr Pattern kPtnLoadInstrTableAddressSmw{
     "\x8d\x05\x8f\x00\x14\x8f\x00\x15\xcf\x7a\x14\xda\x14",
     "xxx??x??" "xx?x?", 13, "SMW instrument-table load"};
 
+// ---- SUPER METROID'S OWN THREE PATTERNS (measured on all 36 snapshots) -------------------------
+//
+// THE $FA-$FE HANDLER BLOCK. VGMTrans's `ptnRD1VCmd_FA_FE` (NinSnesScannerPatterns.cpp:591),
+// transcribed with its mask: $FA's `mov $5f,a / ret` (the percussion base), $FB's `call $18f1 / ret`
+// (skip two bytes), $FC's `inc a / mov $0400+x,a / ret`, $FD's `inc a` and $FE's
+// `mov $1b,a / jmp $1750`. It is what makes the profile nameable rather than "some driver whose
+// length table happens to be 31 entries long".
+constexpr Pattern kPtnRd1VcmdFaFe{
+    "\xc4\x5f\x6f\x3f\xf1\x18\x6f\xbc\xd5\x00\x04\x6f\xbc\xc4\x1b\x5f\x50\x17",
+    "x?xx??xx" "x??xxx?x" "??", 18, "RD1 $FA-$FE handler block"};
+
+// THE NOTE-PARAM DISPATCH, WHICH NAMES THE QUANTIZE AND VOLUME TABLES. VGMTrans's
+// `ptnDispatchNoteYI` shape: `push a; xcn a; and a,#$07; mov y,a; mov a,$quantize+y; mov $0201+x,a;
+// pop a; and a,#$0F; mov y,a; mov a,$volume+y; mov $0210+x,a`. The quantize table is the word at
+// +6 and the volume table the word at +16; measured at $5800 / $5808 in every snapshot, and their
+// contents are NOT the canonical Standard set (see `NinSpcProbe::noteTablesFromAram`).
+constexpr Pattern kPtnDispatchNoteTables{
+    "\x2d\x9f\x28\x07\xfd\xf6\x00\x00\xd5\x00\x00\xae\x28\x0f\xfd\xf6\x00\x00\xd5\x00\x00",
+    "xxxxxx??" "x??xxxxx" "??x??", 21, "note quantize/volume table dispatch"};
+
+// THE SONG LOADER, WHICH NAMES THE SONG-NUMBER CELL AND THE SONG TABLE. Super Metroid's
+// `loadNewMusicTrack` at $1740: `mov $04,a` (the song number), then `asl a; mov x,a;
+// mov a,$581F+x; mov y,a; mov a,$581E+x; movw $40,ya`. The cell is byte 1; the table's high
+// address is the word at +5 and its low address the word at +9 ($581F / $581E, so song 1 reads
+// $5820).
+constexpr Pattern kPtnSongLoader{
+    "\xc4\x00\x1c\x5d\xf5\x00\x00\xfd\xf5\x00\x00\xda\x40",
+    "x?xxx??x" "x??xx", 13, "song-number loader"};
+
 // THE EARLIER DIALECT'S PERCUSSION RECORD POINTER (2026-10-25 follow-up): the driver's percussion
 // path sets the SAME dp $14/$15 pointer pair to a constant and indexes 6-byte records by slot.
 // SPC700 `MOV dp,#imm` is encoded imm-first (`8F imm dp`), so the pointer build is
@@ -122,6 +156,14 @@ constexpr Pattern kPtnPercRecordPointerSmw{
 constexpr std::array<std::uint8_t, 27> kStandardVcmdLengthTable = {
     0x01, 0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x01, 0x02, 0x01, 0x01, 0x03, 0x00, 0x01,
     0x02, 0x03, 0x01, 0x03, 0x03, 0x00, 0x01, 0x03, 0x00, 0x03, 0x03, 0x03, 0x01};
+
+// SUPER METROID'S OWN TABLE: the canonical 27 plus the driver's four extra commands ($FB takes two
+// operand bytes, $FC/$FD/$FE none). Read out of the snapshot's own table at $1BA0 and byte-equal in
+// all 36 snapshots (the probe requires it, so this constant is a checked fact rather than a guess).
+constexpr std::array<std::uint8_t, 31> kRd1VcmdLengthTable = {
+    0x01, 0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x01, 0x02, 0x01, 0x01, 0x03, 0x00, 0x01,
+    0x02, 0x03, 0x01, 0x03, 0x03, 0x00, 0x01, 0x03, 0x00, 0x03, 0x03, 0x03, 0x01,
+    0x02, 0x00, 0x00, 0x00};
 
 // The canonical note tables (docs/132 §2.3, VGMTrans `NinSnesProfile.cpp:54-78`). The fixtures'
 // dispatch code resolves to the Standard set; SMW's are the Earlier set.
@@ -160,6 +202,7 @@ const char* ninSpcProfileId(NinSpcProfile profile) noexcept {
         case NinSpcProfile::QuintetActR: return "actraiser";
         case NinSpcProfile::QuintetActR2: return "actraiser2";
         case NinSpcProfile::Smas: return "smas";
+        case NinSpcProfile::SuperMetroid: return "supermetroid";
         case NinSpcProfile::Unknown: break;
     }
     return "ninspc";
@@ -171,6 +214,7 @@ const char* ninSpcProfileName(NinSpcProfile profile) noexcept {
         case NinSpcProfile::QuintetActR: return "ActRaiser (Quintet N-SPC)";
         case NinSpcProfile::QuintetActR2: return "ActRaiser 2 (Quintet N-SPC)";
         case NinSpcProfile::Smas: return "Super Mario All-Stars (N-SPC Standard)";
+        case NinSpcProfile::SuperMetroid: return "Super Metroid (Nintendo RD1 N-SPC)";
         case NinSpcProfile::Unknown: break;
     }
     return "N-SPC (unknown profile)";
@@ -248,6 +292,58 @@ NinSpcProbe probeNinSpcSpc(std::span<const std::uint8_t> aram) {
                 probe.percussionBase = aram[0x5F];
                 probe.sfxPercussionBase = aram[0x39];
             }
+        } else if (static_cast<std::uint32_t>(addrTable) + 62 == lenTable &&
+                   lenTable + kRd1VcmdLengthTable.size() <= kAramSize &&
+                   std::memcmp(aram.data() + lenTable, kRd1VcmdLengthTable.data(),
+                               kRd1VcmdLengthTable.size()) == 0 &&
+                   findPattern(aram, kPtnRd1VcmdFaFe) >= 0) {
+            // ---- SUPER METROID (Nintendo RD1): the Standard law with four more commands ---------
+            //
+            // The address table is 31 words (62 bytes) from the length table instead of 27, and the
+            // length table's own tail is $FB = 2 operand bytes, $FC/$FD/$FE = none. The $FA-$FE
+            // handler block is what names the profile: another driver with 31 entries is refused by
+            // name below rather than decoded by a near miss.
+            const std::int32_t notes = findPattern(aram, kPtnDispatchNoteTables);
+            const std::int32_t loader = findPattern(aram, kPtnSongLoader);
+            if (notes < 0 || loader < 0) {
+                probe.reason =
+                    "an RD1 N-SPC driver whose note-table dispatch or song loader was not found";
+                return probe;
+            }
+            probe.profile = NinSpcProfile::SuperMetroid;
+            probe.percussionBaseZp = 0x5F;
+            probe.percussionBase = aram[0x5F];
+            probe.sfxPercussionBase = aram[0x39];
+            // THE DRIVER'S OWN NOTE TABLES, from the addresses its dispatch code names. They are
+            // NOT the canonical Standard set: the quantize table is 32 65 7F 98 B2 CB E5 FC and the
+            // volume table 19 32 4C 65 72 7F 8C 98 A5 B2 BF CB D8 E5 F2 FC (what VGMTrans calls the
+            // "Intelli" values), so assuming the Standard ones would mistime and mis-level every
+            // note by up to two units in 256.
+            const std::uint16_t quantizeTable = rd16(aram, static_cast<std::uint32_t>(notes) + 6);
+            const std::uint16_t volumeTable = rd16(aram, static_cast<std::uint32_t>(notes) + 16);
+            if (quantizeTable + 8 > kAramSize || volumeTable + 16 > kAramSize) {
+                probe.reason = "an RD1 N-SPC driver whose note tables lie outside ARAM";
+                return probe;
+            }
+            for (std::size_t i = 0; i < probe.durRateTable.size(); ++i) {
+                probe.durRateTable[i] = aram[quantizeTable + i];
+            }
+            for (std::size_t i = 0; i < probe.volumeTable.size(); ++i) {
+                probe.volumeTable[i] = aram[volumeTable + i];
+            }
+            probe.noteTablesFromAram = true;
+            // THE ENGINE'S OWN SONG NUMBER AND SONG TABLE (see `NinSpcProbe::songNumberZp`).
+            probe.songNumberZp = aram[static_cast<std::size_t>(loader) + 1];
+            const std::uint16_t tableLow = rd16(aram, static_cast<std::uint32_t>(loader) + 9);
+            const std::uint16_t tableHigh = rd16(aram, static_cast<std::uint32_t>(loader) + 5);
+            if (tableHigh != tableLow + 1 || tableLow + 2 > kAramSize) {
+                probe.reason = "an RD1 N-SPC driver whose song-table address pair is not consecutive";
+                return probe;
+            }
+            probe.songTableAram = tableLow;
+            // `mov !musicTempo+1,#$20` in the engine's track initialisation: 62.5 music ticks a
+            // second before the stream's first `$E7`. Two of the 36 snapshots carry no `$E7` at all.
+            probe.initialTempoOperand = 0x20;
         } else {
             probe.reason =
                 "a non-canonical Standard N-SPC vcmd layout this build does not support";
@@ -262,16 +358,24 @@ NinSpcProbe probeNinSpcSpc(std::span<const std::uint8_t> aram) {
         std::uint16_t table = static_cast<std::uint16_t>(
             aram[static_cast<std::size_t>(load) + 7] |
             (aram[static_cast<std::size_t>(load) + 10] << 8));
-        // VGMTrans: a 0 first word means the table starts one slot in (Scanner.cpp:629-632).
-        if (table + 4 <= kAramSize && rd16(aram, table) == 0) table = static_cast<std::uint16_t>(table + 4);
+        // VGMTrans: a 0 first word means the table starts one slot in (Scanner.cpp:629-632). Super
+        // Metroid's table is a FIXED base the handler adds to (`$6C00 + A*6`), so the adjustment
+        // would move every row by one slot; measured, its first word is never $0000 (SRCN 0 with
+        // ADSR1 $FF), so the rule is skipped for that profile rather than left to fire by accident.
+        if (probe.profile != NinSpcProfile::SuperMetroid && table + 4 <= kAramSize &&
+            rd16(aram, table) == 0) {
+            table = static_cast<std::uint16_t>(table + 4);
+        }
         probe.instrTableAram = table;
         probe.instrSlotBytes = 6;
         probe.vcmdLengthTableAram = lenTable;
         probe.firstVcmd = firstVcmd;
         probe.percussionStatusMin = kStandardStatus.percussionMin;
         probe.percussionStatusMax = kStandardStatus.percussionMax;
-        probe.volumeTable = kVolumeTableStandard;
-        probe.durRateTable = kDurRateTableStandard;
+        if (!probe.noteTablesFromAram) {
+            probe.volumeTable = kVolumeTableStandard;
+            probe.durRateTable = kDurRateTableStandard;
+        }
         probe.panTable = kPanTableStandard;
         return probe;
     }
@@ -438,52 +542,84 @@ bool locateNinSpcPlaylist(std::span<const std::uint8_t> aram, const NinSpcProbe&
     std::uint16_t cursor = rd16(aram, probe.cursorZp);
     out->usedSongListFallback = false;
 
-    // A CURSOR OF $0 MEANS NO SONG WAS EVER STARTED (the Super Mario World "Nintendo Logo" rip is
-    // taken on the boot screen with the whole soundtrack already uploaded). The capture still
-    // holds the game's song list, so the locator falls back to its first entry instead of
-    // refusing - the user's "the damn nintendo logo doesn't play".
-    if (cursor < 0x0100) {
-        std::uint16_t list = 0;
-        if (findSongListByStructure(aram, &list)) {
-            cursor = rd16(aram, list);
+    // ---- THE ENGINE'S OWN SONG NUMBER, when the profile has one (Super Metroid) -----------------
+    //
+    // `loadNewMusicTrack` sets the tracker pointer to `[$songTableAram + song * 2]`, and the song
+    // number is still in the driver's `cpuIo0_write` cell. That is the engine's own answer, and on
+    // this driver it is the only correct one: the song table and the trackers share one ARAM region,
+    // so the backward walk below steps into the table and reads table entries as sections. MEASURED
+    // on `09 Wrecked Ship.spc` (real tracker $582C; the entries at $5828/$582A each pass the
+    // eight-pointer section test) and on every other snapshot in the corpus.
+    bool engineStart = false;
+    std::uint32_t start = 0;
+    if (probe.songTableAram != 0 && probe.songNumberZp != 0) {
+        std::uint8_t song = aram[probe.songNumberZp];
+        if (song == 0) {
+            // NOTHING WAS PLAYING (measured on `92 Unused Jingle.spc`: song cell 0, cursor $FFFF).
+            // The block's song table is still in ARAM, so its first song is the engine's own
+            // "song 1" — named in the decode's diagnostics rather than presented as the capture.
+            song = 1;
             out->usedSongListFallback = true;
+        }
+        const std::uint32_t entry = probe.songTableAram + 2u * song;
+        if (entry + 2 <= kAramSize) {
+            const std::uint16_t tracker = rd16(aram, entry);
+            if (tracker >= 0x0100 && tracker < 0xfff0) {
+                start = tracker;
+                engineStart = true;
+            }
         }
     }
 
-    // ---- backward: the playlist start is the first entry the cursor's run can reach -------------
-    //
-    // From the cursor, the previous entry sits at -2 (a section word) or -4 (a jump: count word at
-    // -4, destination word at -2). Both are validated; the first position where neither holds is
-    // the start. The cursor itself must be a plausible entry address (even relative to the run).
-    std::uint32_t start = cursor;
-    for (int guard = 0; guard < 0x4000; ++guard) {
-        const std::uint32_t p = start >= 0x0100 ? start - 2 : 0;
-        const std::uint32_t q = start >= 0x0104 ? start - 4 : 0;
-        bool stepped = false;
-        if (p >= 0x0100 && p + 2 <= kAramSize) {
-            const std::uint16_t w = rd16(aram, p);
-            // THE SELF-REFERENCE GUARD. A word whose "section pointer" targets the very run we
-            // are walking (ActRaiser 1: the song list's own entries validate as sections because
-            // their words are section pointers too) is the PLAYLIST, not a section — stepping
-            // there walks the walk. The measured case: "03 Descent", whose cursor $1204 sits one
-            // entry into a playlist at $1202, with the song list's $1202 entry immediately below.
-            if (w >= 0x0100 && w > start && looksLikeSection(aram, static_cast<std::uint16_t>(w))) {
-                start = p;
-                stepped = true;
+    if (!engineStart) {
+        // A CURSOR OF $0 MEANS NO SONG WAS EVER STARTED (the Super Mario World "Nintendo Logo" rip is
+        // taken on the boot screen with the whole soundtrack already uploaded). The capture still
+        // holds the game's song list, so the locator falls back to its first entry instead of
+        // refusing - the user's "the damn nintendo logo doesn't play".
+        if (cursor < 0x0100) {
+            std::uint16_t list = 0;
+            if (findSongListByStructure(aram, &list)) {
+                cursor = rd16(aram, list);
+                out->usedSongListFallback = true;
             }
         }
-        if (!stepped && q >= 0x0100 && q + 4 <= kAramSize) {
-            const std::uint16_t count = rd16(aram, q);
-            const std::uint16_t dest = rd16(aram, q + 2);
-            // A jump word is <= $00FF and points somewhere sane; its destination is the word at
-            // start-2, which must be a valid playlist position.
-            if (count != 0 && count <= 0x00ff && (dest & 0x0100) != 0 && dest < 0xfff0 &&
-                dest <= start - 2) {
-                start = q;
-                stepped = true;
+
+        // ---- backward: the playlist start is the first entry the cursor's run can reach ---------
+        //
+        // From the cursor, the previous entry sits at -2 (a section word) or -4 (a jump: count word
+        // at -4, destination word at -2). Both are validated; the first position where neither holds
+        // is the start. The cursor itself must be a plausible entry address (even relative to the
+        // run).
+        start = cursor;
+        for (int guard = 0; guard < 0x4000; ++guard) {
+            const std::uint32_t p = start >= 0x0100 ? start - 2 : 0;
+            const std::uint32_t q = start >= 0x0104 ? start - 4 : 0;
+            bool stepped = false;
+            if (p >= 0x0100 && p + 2 <= kAramSize) {
+                const std::uint16_t w = rd16(aram, p);
+                // THE SELF-REFERENCE GUARD. A word whose "section pointer" targets the very run we
+                // are walking (ActRaiser 1: the song list's own entries validate as sections because
+                // their words are section pointers too) is the PLAYLIST, not a section — stepping
+                // there walks the walk. The measured case: "03 Descent", whose cursor $1204 sits one
+                // entry into a playlist at $1202, with the song list's $1202 entry immediately below.
+                if (w >= 0x0100 && w > start && looksLikeSection(aram, static_cast<std::uint16_t>(w))) {
+                    start = p;
+                    stepped = true;
+                }
             }
+            if (!stepped && q >= 0x0100 && q + 4 <= kAramSize) {
+                const std::uint16_t count = rd16(aram, q);
+                const std::uint16_t dest = rd16(aram, q + 2);
+                // A jump word is <= $00FF and points somewhere sane; its destination is the word at
+                // start-2, which must be a valid playlist position.
+                if (count != 0 && count <= 0x00ff && (dest & 0x0100) != 0 && dest < 0xfff0 &&
+                    dest <= start - 2) {
+                    start = q;
+                    stepped = true;
+                }
+            }
+            if (!stepped) break;
         }
-        if (!stepped) break;
     }
     if (start < 0x0100 || start >= 0xfff0) {
         if (reason) {
@@ -543,7 +679,9 @@ bool locateNinSpcPlaylist(std::span<const std::uint8_t> aram, const NinSpcProbe&
     //
     // The extension is only taken when EVERY skipped word is itself a valid section pointer - i.e.
     // the destination really is a playlist position of this playlist, not an unrelated address.
-    if (!out->items.empty()) {
+    // A profile whose start came from the ENGINE'S OWN SONG NUMBER does not take it: that start is
+    // the driver's own answer, and this extension would walk it backwards into the song table.
+    if (!engineStart && !out->items.empty()) {
         for (const NinSpcPlaylist::Item& item : out->items) {
             if (item.jumpCount == 0 || item.jumpDest >= start || item.jumpDest < 0x0100) continue;
             if ((start - item.jumpDest) % 2 != 0) break;
@@ -771,7 +909,9 @@ struct SectionEvents {
                 // decode used 60 + slot, which played every drum 12 semitones sharp on Standard (the
                 // crash cymbal case) and is the wrong relation on Earlier too. The bank's drum rows
                 // use the SAME base as their natural key, so the row sounds at its recorded rate.
-                const int percussionKeyBase = probe.profile == NinSpcProfile::Earlier ? 36 : 48;
+                const int percussionKeyBase =
+                    (probe.profile == NinSpcProfile::Earlier ||
+                     probe.profile == NinSpcProfile::SuperMetroid) ? 36 : 48;
                 noteWalk(opAt, op, 0);
                 push(opAt, op, Category::Note, "Percussion", {}, span,
                      percussionKeyBase + slotIndex, span, sounded);
@@ -795,8 +935,13 @@ struct SectionEvents {
                 1, 1, 2, 3, 3, 0, 1, 2, 1, 2, 1, 3, 0, 1, 2, 3, 1, 3, 3, 0, 1, 3, 0, 3, 3};
             static constexpr std::array<std::uint8_t, 27> kStandardWidths = kStandardVcmdLengthTable;
             const bool earlier = probe.profile == NinSpcProfile::Earlier;
+            // SUPER METROID'S 31-ENTRY TABLE: the canonical 27 plus $FB (2 operand bytes) and
+            // $FC/$FD/$FE (none). The probe verified it byte for byte against the snapshot's own
+            // table, so this is the driver's table and not a hand-written guess.
+            const bool rd1 = probe.profile == NinSpcProfile::SuperMetroid;
             auto canonical = earlier ? std::span<const std::uint8_t>(kEarlierWidths)
-                                     : std::span<const std::uint8_t>(kStandardWidths);
+                                     : (rd1 ? std::span<const std::uint8_t>(kRd1VcmdLengthTable)
+                                            : std::span<const std::uint8_t>(kStandardWidths));
             // The driver's table wins when the probe located it: it is what the hardware reads.
             std::span<const std::uint8_t> driverWidths;
             if (probe.vcmdLengthTableAram != 0 &&
@@ -1007,6 +1152,31 @@ struct SectionEvents {
                 case 0x1a:  // percussion patch base (Standard)
                     push(opAt, op, Category::Control, "PercussionBase", {o[0]}, 0, -1, 0, 0);
                     break;
+                case 0x1b:  // $FB: the driver skips two operand bytes (no Super Metroid stream uses it)
+                case 0x1c:  // $FC: skip all new notes (none)
+                case 0x1d:  // $FD: stop sound effects and note processing (none)
+                case 0x1e:  // $FE: resume them (none)
+                    if (rd1) {
+                        // THE DRIVER'S FOUR EXTRA COMMANDS. They are MAPPED commands, so they are
+                        // NAMED and not counted as unknown skips: the playlist-start validation reads
+                        // that count as "this is data, not a playlist". Every one of them is
+                        // documented in the engine source as unused by any Super Metroid track, so
+                        // what matters here is that the stream stays in sync.
+                        const char* name = v == 0x1b ? "SkipBytes"
+                                           : v == 0x1c ? "SkipNewNotes"
+                                           : v == 0x1d ? "StopSfxAndNotes"
+                                                       : "ResumeSfxAndNotes";
+                        if (v == 0x1b) {
+                            push(opAt, op, Category::Control, name, {o[0], o[1]}, 0, -1, 0, 0);
+                        } else {
+                            push(opAt, op, Category::Control, name, {}, 0, -1, 0, 0);
+                        }
+                        break;
+                    }
+                    return base::Result<SectionEvents>{ {}, base::Error{
+                        base::Code::UndefinedOpcode,
+                        "track " + std::to_string(slot + 1) + ": vcmd slot $" +
+                            std::to_string(v) + " is not part of this profile's command set"}};
                 default:
                     return base::Result<SectionEvents>{ {}, base::Error{
                         base::Code::UndefinedOpcode,
@@ -1485,6 +1655,20 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
     // ---- metadata ---------------------------------------------------------------------------------
     seq.id = 0;
     seq.ppqn = akao::kPpqn;
+    // ---- THE DRIVER'S OWN PER-NOTE PITCH CURVE AND INITIAL TEMPO (Super Metroid) ----------------
+    //
+    // `playNote` bends the driver's note value before the pitch table, and the track
+    // initialisation writes `musicTempo = $2000` before the stream's first `$E7`. Both are facts
+    // about the DRIVER rather than about the stream, so they ride on the model: the hub projection
+    // and the playback bridge read `ninspcNoteCurve`, and the hub's native path reads
+    // `headTempoPeriod` (the bridge takes it as its head tempo when the caller has none - which is
+    // exactly the two snapshots that carry no `$E7` at all).
+    if (probe.profile == NinSpcProfile::SuperMetroid) {
+        seq.ninspcNoteCurve = 1;
+        if (probe.initialTempoOperand != 0) {
+            seq.headTempoPeriod = ninSpcTempoPeriodFor(probe.initialTempoOperand);
+        }
+    }
     for (int slot = 0; slot < 8; ++slot) {
         auto& track = seq.tracks[static_cast<std::size_t>(slot)];
         track.endTick = baseTick;
@@ -1663,6 +1847,23 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
         std::to_string(song.playlist.items.size()) + " playlist entr(ies), instrument table $" +
         std::to_string(probe.instrTableAram) + ", DIR page $" +
         std::to_string(probe.dirPage));
+    if (probe.profile == NinSpcProfile::SuperMetroid) {
+        // WHAT THE LOCATOR USED, because this profile's answer is the engine's own and not the
+        // cursor walk every other N-SPC profile uses.
+        song.diagnostics.push_back(
+            std::string("the tracker was located from the engine's song number (cell $") +
+            std::to_string(probe.songNumberZp) + " = " +
+            std::to_string(aram[probe.songNumberZp]) + ", table $" +
+            std::to_string(probe.songTableAram) + "); the note quantize/volume tables were read "
+            "from the driver's own addresses, and the engine's per-note pitch curve and initial "
+            "tempo ($" + std::to_string(probe.initialTempoOperand) + ") ride on the document");
+        if (song.playlist.usedSongListFallback) {
+            song.diagnostics.push_back(
+                "no song was playing in this capture (the song-number cell is 0): the block's "
+                "song 1 was opened instead, so this is that song and not necessarily the one the "
+                "capture was taken from");
+        }
+    }
     (void)anyNote;
     return base::Result<NinSpcSong>{std::move(song), base::Error{}};
 }

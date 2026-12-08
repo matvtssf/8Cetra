@@ -133,7 +133,7 @@ EnvelopeHardwareSystem envelopeSystemForDriver(std::string_view driverId) {
   if (lower == "ff5" || lower == "ff6" || lower == "lufia1" || lower == "lufia2" ||
       lower == "ct" || lower == "smw" || lower == "smas" || lower == "sd2" || lower == "sd3" ||
       lower == "rd" || lower == "smrpg" || lower == "actraiser" || lower == "actraiser2" ||
-      lower == "sfc" || lower == "spc" ||
+      lower == "supermetroid" || lower == "sfc" || lower == "spc" ||
       startsWithAny(lower, {"ff5", "ff6", "snes", "lufia", "chrono_trigger", "som", "brr",
                             "ninspc", "suzuki", "actraiser", "smw", "smas", "sd2", "sd3",
                             "smrpg"})) {

@@ -450,7 +450,7 @@ int main() {
   // asked to fix.
   constexpr const char* kExpectedOrder[] = {
       "ff1",   "ff2",  "ff3",  "smw",  "actraiser", "ff4",   "ff5",  "lufia1", "smas",  "sd2",
-      "actraiser2", "ff6", "lufia2", "ct", "sd3",  "rd",   "smrpg",     "ff7",   "xgpsx", "fftpsx",
+      "actraiser2", "supermetroid", "ff6", "lufia2", "ct", "sd3",  "rd",   "smrpg",     "ff7",   "xgpsx", "fftpsx",
       "ff5psx", "pe", "ff8", "ff6psx",
       "ctpsx", "ff9",  "ff1psx", "n64", "ffx", "gc", "ff3ds",  "ff4ds", "ctds", "nds",   "it",
   };

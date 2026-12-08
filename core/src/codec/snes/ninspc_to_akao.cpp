@@ -6,6 +6,10 @@
 #include "akseq/chip/psx_reverb.h"  // psxReverbFromEchoDelay: the export-side preset law
 #include "akseq/codec/snes/akao_snes_v1.h"          // kBpmPerPeriod
 #include "akseq/codec/snes/akao_snes_v4_convert.h"  // ff6SplitNoteLength / ff6Ff7NoteOpcode
+// `ninSpcRd1NoteCurve256`: the driver's own per-note pitch curve, for a document that carries it
+// (`Sequence::ninspcNoteCurve`). It lives with the profile's other laws in the reader's header so
+// this bridge and the hub projection read the same function.
+#include "akseq/codec/snes/ninspc_spc.h"
 #include "akseq/play/lfo_forms.h"  // kSdspSoftwareLfoShape: tell the Player this is the driver's own LFO
 
 #include <algorithm>
@@ -432,6 +436,26 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
         build.out = &out.tracks[t];
         int currentVelIndex = -1;
         std::size_t trackDrums = 0;
+        // THE DRIVER'S OWN FINE PITCH, when it has one (Super Metroid): its `$F4` subtranspose in
+        // 1/256 semitones PLUS the per-note `playNote` curve. The model's 0xD8 tuning register is
+        // ABSOLUTE, so the two are summed and written once per change, immediately before the note
+        // they apply to - which is exactly how the driver computes the pitch (per note, from the
+        // note value and the track's subtranspose cell).
+        const bool noteCurve = landed.ninspcNoteCurve != 0;
+        int tuningRaw = 0;          // the track's `$F4` operand, 1/256 semitones
+        int emittedTuningRaw = 0;   // what the model's tuning register currently holds
+        std::size_t curveTunings = 0;
+        const auto emitNoteTuning = [&](int key) {
+            if (!noteCurve) return;
+            const int combined = tuningRaw + ninSpcRd1NoteCurve256(key - 24);
+            if (combined == emittedTuningRaw) return;
+            const double cents = static_cast<double>(combined) * 100.0 / 256.0;
+            const long units = std::clamp(std::lround(cents / 9.375), -128L, 127L);
+            build.pushRaw(0xD8, Category::Control, "Tuning",
+                          {static_cast<std::uint8_t>(static_cast<std::int8_t>(units))});
+            emittedTuningRaw = combined;
+            ++curveTunings;
+        };
 
         if (t == 0) {
             // The recognition prologue the AKAO readers look for (the v4 converter's rule).
@@ -442,8 +466,16 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
             // the driver's own SFX tick (MEASURED live-gameplay median 7.96 ms/unit, ~157.04 BPM). The option
             // therefore replaces the whole tempo stream with ONE head period (source Tempo events
             // are suppressed and counted below).
+            //
+            // THE DOCUMENT'S OWN HEAD TEMPO IS THE LAST RESORT, and it is what a profile whose engine
+            // starts at a tempo of its own needs: Super Metroid's track initialisation writes
+            // `musicTempo = $2000`, and two of the 36 snapshots carry no `$E7` at all, so without
+            // this they would play at the transport's default rate. A caller that computed a head
+            // tempo from the stream (the shell does) still wins, so no existing route changes.
             const std::uint16_t headPeriod =
-                options.fixedTempoPeriod > 0 ? options.fixedTempoPeriod : options.headTempoPeriod;
+                options.fixedTempoPeriod > 0 ? options.fixedTempoPeriod
+                : (options.headTempoPeriod > 0 ? options.headTempoPeriod
+                                               : landed.headTempoPeriod.value_or(0));
             if (headPeriod > 0) {
                 build.emitTempo(headPeriod, build.tick);
             }
@@ -495,6 +527,7 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                                 ++trackDrums;
                             }
                         }
+                        emitNoteTuning(e.key);
                         build.pushNote(e.key, e.deltaTime, e.duration, &gateGaps);
                     } else {
                         if (build.lastWasPercussion && build.melodicProgram >= 0 &&
@@ -504,6 +537,7 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                             build.program = build.melodicProgram;
                         }
                         build.lastWasPercussion = false;
+                        emitNoteTuning(e.key);
                         build.pushNote(e.key, e.deltaTime, e.duration, &gateGaps);
                     }
                     break;
@@ -715,12 +749,19 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                         const double cents = static_cast<double>(e.raw[0]) * 100.0 / 256.0;
                         long units = std::lround(cents / 9.375);
                         units = std::clamp(units, -128L, 127L);
-                        build.pushRaw(0xD8, Category::Control, "Tuning",
-                                      {static_cast<std::uint8_t>(static_cast<std::int8_t>(units))});
-                        result.tally.push_back(
-                            "an N-SPC tuning byte was rescaled from 1/256 semitone to the model's "
-                            "1/128-octave step (hardware +" +
-                            std::to_string(cents) + " cents, model step " + std::to_string(units) + ")");
+                        tuningRaw = static_cast<int>(e.raw[0]);
+                        if (!noteCurve) {
+                            build.pushRaw(0xD8, Category::Control, "Tuning",
+                                          {static_cast<std::uint8_t>(static_cast<std::int8_t>(units))});
+                            result.tally.push_back(
+                                "an N-SPC tuning byte was rescaled from 1/256 semitone to the model's "
+                                "1/128-octave step (hardware +" +
+                                std::to_string(cents) + " cents, model step " + std::to_string(units) + ")");
+                        }
+                        // WITH THE DRIVER'S PER-NOTE CURVE the register is written per note
+                        // (`emitNoteTuning`) instead: the driver's pitch is the subtranspose PLUS the
+                        // curve for that note, and the model's 0xD8 is absolute, so writing the
+                        // subtranspose alone here would name a tuning the driver never plays.
                     } else if (mn == "EchoOn") {
                         // $F5: EON mask, EVOL L, EVOL R. THE MASK IS GLOBAL (see EchoTimelineEntry):
                         // the per-track sends are inserted from the timeline after the walk.
@@ -798,6 +839,13 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
             build.pushRaw(0xA0, Category::End, "End", {});
         }
         for (const std::string& line : build.tally) result.tally.push_back(line);
+        if (noteCurve && curveTunings > 0) {
+            result.tally.push_back(
+                "the driver's per-note pitch curve (playNote) and its $F4 subtranspose were carried "
+                "as the model's tuning register, written before each note whose combined value "
+                "changed (" + std::to_string(curveTunings) +
+                " change(s) on this track; the model's tuning step is 9.375 cents)");
+        }
 
         // The playlist loop, as the model's own pair, once per track — and THE LOOP FIELDS THE
         // PLAYER PAIRS THROUGH. The Player's loop region reads `Track::loopPoint`/`loopEnd`

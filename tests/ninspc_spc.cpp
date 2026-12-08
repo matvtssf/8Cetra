@@ -18,7 +18,9 @@
 #include <algorithm>
 #include <set>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -106,7 +108,137 @@ bool hasUnknownOpcodes(const codec::akao::Sequence& seq) {
     return false;
 }
 
+// A FIXTURE ROOT FROM THE ENVIRONMENT. `_dupenv_s` on Windows (`getenv` is deprecated there under
+// /W4 and this file stays warning-free); the plain call everywhere else, so the macOS build is
+// unaffected (AGENTS.md section 14).
+[[nodiscard]] std::string fixtureDirFromEnv(const char* name) {
+#ifdef _WIN32
+    char* value = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&value, &length, name) != 0 || value == nullptr) return {};
+    std::string out(value);
+    std::free(value);
+    return out;
+#else
+    const char* value = std::getenv(name);
+    return value != nullptr ? std::string(value) : std::string();
+#endif
+}
+
 }  // namespace
+
+// ---- SUPER METROID (the RD1 profile) ----------------------------------------------------------------
+//
+// The fixture directory is the user's own rip set and is never committed, so it comes from the
+// ENVIRONMENT (`AKSEQ_SUPERMETROID_DIR`) rather than a compile definition: this file's CMake target
+// is shared with the ActRaiser gate and its fixture path is configured elsewhere. Without the
+// variable the fixture half SKIPS (3, which CTest maps to SKIPPED) - but the fixture-free pins below
+// still run, because they are the part that must never regress silently.
+//
+// The phase is the gate for the profile: the probe must NAME it (never a near miss), the decode must
+// locate the tracker from the engine's song number, every snapshot must land notes with no unknown
+// opcode, the document must carry the driver's pitch curve and initial tempo, and the bank and the
+// bridge must both produce material.
+int runSuperMetroidPhase() {
+    // THE CURVE ITSELF, with no fixture: the driver's own arithmetic, pinned (AGENTS.md section
+    // 15.4 - the minimal case lives in a gate before the corpus is touched).
+    check(codec::snes::ninSpcRd1NoteCurve256(0) == -38, "the RD1 curve is -38/256 at driver note 0");
+    check(codec::snes::ninSpcRd1NoteCurve256(18) == -2, "the RD1 curve is -2/256 at driver note 18");
+    check(codec::snes::ninSpcRd1NoteCurve256(19) == 0, "the RD1 curve starts at driver note 19");
+    check(codec::snes::ninSpcRd1NoteCurve256(51) == 0, "the RD1 curve is flat up to driver note 51");
+    check(codec::snes::ninSpcRd1NoteCurve256(52) == 0, "the RD1 curve's high branch starts at 52");
+    check(codec::snes::ninSpcRd1NoteCurve256(71) == 19, "the RD1 curve is +19/256 at driver note 71");
+    check(std::string(codec::snes::ninSpcProfileId(NinSpcProfile::SuperMetroid)) == "supermetroid",
+          "the RD1 profile's id is supermetroid");
+
+    const std::string dir = fixtureDirFromEnv("AKSEQ_SUPERMETROID_DIR");
+    if (dir.empty()) {
+        std::fprintf(stderr, "skip: no AKSEQ_SUPERMETROID_DIR (the Super Metroid fixture half)\n");
+        return failures > 0 ? 1 : 3;
+    }
+    const fs::path root = dir;
+    if (!fs::exists(root)) {
+        std::fprintf(stderr, "skip: %s is absent\n", dir.c_str());
+        return failures > 0 ? 1 : 3;
+    }
+    std::vector<fs::path> spcs;
+    for (const fs::directory_entry& entry : fs::directory_iterator(root)) {
+        if (entry.path().extension() == ".spc") spcs.push_back(entry.path());
+    }
+    std::sort(spcs.begin(), spcs.end());
+    check(!spcs.empty(), "the Super Metroid folder holds snapshots");
+
+    std::size_t probed = 0;
+    std::size_t decoded = 0;
+    std::size_t fallbackSongs = 0;
+    for (const fs::path& path : spcs) {
+        const std::string name = path.filename().string();
+        const std::vector<std::uint8_t> bytes = readBytes(path);
+        if (bytes.empty()) {
+            check(false, "read " + name);
+            continue;
+        }
+        const NinSpcProbe probe =
+            probeNinSpcSpc(std::span<const std::uint8_t>(bytes).subspan(0x100, 0x10000));
+        check(probe.isNinSpc && probe.profile == NinSpcProfile::SuperMetroid,
+              name + " probes as supermetroid (" +
+                  (probe.isNinSpc ? ninSpcProfileName(probe.profile) : probe.reason) + ")");
+        if (!probe.isNinSpc || probe.profile != NinSpcProfile::SuperMetroid) continue;
+        ++probed;
+        // THE DRIVER'S OWN FACTS, which the probe must have read rather than assumed.
+        check(probe.noteTablesFromAram, name + " read the driver's own quantize/volume tables");
+        check(probe.songTableAram != 0 && probe.songNumberZp != 0,
+              name + " located the engine's song-number cell and song table");
+        check(probe.initialTempoOperand == 0x20, name + " carries the engine's initial tempo");
+        check(probe.instrSlotBytes == 6, name + " uses the Standard 6-byte instrument slots");
+
+        base::Result<NinSpcSong> song = decodeNinSpcSpc(bytes);
+        if (!song.ok()) {
+            check(false, name + " decodes: " + song.error.detail);
+            continue;
+        }
+        ++decoded;
+        check(noteCount(song.value.sequence) > 0, name + " lands at least one note");
+        check(!hasUnknownOpcodes(song.value.sequence), name + " has no unknown opcodes");
+        check(song.value.sequence.ninspcNoteCurve == 1, name + " carries the driver's pitch curve");
+        check(song.value.sequence.headTempoPeriod.value_or(0) == codec::snes::ninSpcTempoPeriodFor(0x20),
+              name + " carries the engine's initial tempo as its head tempo");
+        check(song.value.playlist.items.size() >= 2, name + " has a playlist");
+        if (song.value.playlist.usedSongListFallback) {
+            ++fallbackSongs;
+            logLine(name + ": no song was playing; the block's song 1 was opened (named in the "
+                          "document's diagnostics)");
+        }
+
+        // THE BANK, from the snapshot's own instrument table and DIR page.
+        std::string detail;
+        play::NinSpcBankMaps maps;
+        const std::shared_ptr<const play::AkaoBank> bank =
+            play::buildNinSpcBankForImport(bytes, song.value, &maps, &detail);
+        check(bank != nullptr && !bank->empty(), name + " builds a sample bank (" + detail + ")");
+
+        // THE BRIDGE, through the same options the shell fills (the BANK's own maps, as the shell
+        // does: a slot whose sample did not decode must not shift every later program).
+        song.value.programMap = maps.programMap;
+        song.value.slotToArticulation = maps.slotToArticulation;
+        codec::snes::NinSpcTargetOptions bridge;
+        bridge.logicalForByte = song.value.logicalForByte;
+        bridge.programMap = &song.value.programMap;
+        bridge.slotToArticulation = &song.value.slotToArticulation;
+        bridge.panTable = song.value.probe.panTable;
+        bridge.volumeTable = song.value.probe.volumeTable;
+        bridge.percussionStatusMin = song.value.probe.percussionStatusMin;
+        const codec::snes::NinSpcTargetSong bridged =
+            codec::snes::ninspcToAkao(song.value.sequence, bridge);
+        check(!bridged.sequence.tracks.empty() && noteCount(bridged.sequence) > 0,
+              name + " bridges to the AKAO-shaped model");
+    }
+    logLine("supermetroid: " + std::to_string(decoded) + " of " + std::to_string(probed) +
+            " probed snapshot(s) decoded, " + std::to_string(fallbackSongs) +
+            " from the song-table fallback");
+    check(probed > 0 && decoded == probed, "every probed Super Metroid snapshot decodes");
+    return failures > 0 ? 1 : 0;
+}
 
 int main(int argc, char** argv) {
     // An optional phase argument ("corpus"/"pins"/"roundtrip"/"negative"/"writer"/"bank") runs one
@@ -114,6 +246,16 @@ int main(int argc, char** argv) {
     // stderr is UNBUFFERED so a crash cannot swallow the trace that names its site.
     std::setvbuf(stderr, nullptr, _IONBF, 0);
     const std::string phase = argc > 1 ? argv[1] : std::string();
+    // THE SUPER METROID PHASE runs on its own fixture root, so it is entered BEFORE the ActRaiser
+    // gate below: a machine without the ActRaiser set still gates the RD1 profile, and a failure
+    // here is never masked by that gate's skip.
+    if (phase.empty() || phase == "metroid") {
+        const int metroid = runSuperMetroidPhase();
+        if (phase == "metroid" || metroid == 1) {
+            if (g_log != nullptr) std::fclose(g_log);
+            return metroid;
+        }
+    }
 #ifndef AKSEQ_ACTRAISER_DIR
     std::fprintf(stderr, "skip: no ActRaiser fixture directory was configured\n");
     return 3;  // CTest maps 3 to SKIPPED via SKIP_RETURN_CODE

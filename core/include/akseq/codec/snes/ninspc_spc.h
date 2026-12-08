@@ -44,10 +44,38 @@ enum class NinSpcProfile : std::uint8_t {
     // Standard slots), DSP DIR page $3C. Earlier-dialect content stays Earlier; this value only
     // selects the STANDARD status/vcmd law for the All-Stars driver.
     Smas,
+    // SUPER METROID (Nintendo R&D1's N-SPC "RD1" driver). MEASURED on the 36 snapshots in
+    // `I:\Music Work\SPC\supermetroid`: the Standard status/vcmd law ($80-$C7 notes, $C8 tie,
+    // $C9 rest, $CA-$DF percussion, $E0-$FA the canonical Standard commands) plus FOUR commands the
+    // canonical set does not have - $FB (two operand bytes, a skip) and $FC/$FD/$FE (none) - with
+    // the driver's own vcmd tables laid out 31 entries apart instead of 27, its own note
+    // quantize/volume tables at ARAM $5800/$5808, an equal-tempered pitch table whose note-36
+    // multiplier is $0217 (the same word the Standard drum law already uses), a per-track
+    // subtranspose on $F4 in 1/256-semitone units, and a `playNote` pitch curve
+    // (`Sequence::ninspcNoteCurve`).
+    //
+    // The tracker (playlist) is located from the engine's OWN song number rather than by walking the
+    // cursor backwards, because the driver's song table and its trackers share one ARAM region.
+    SuperMetroid,
 };
 
 [[nodiscard]] const char* ninSpcProfileId(NinSpcProfile profile) noexcept;   // "actraiser" ...
 [[nodiscard]] const char* ninSpcProfileName(NinSpcProfile profile) noexcept; // display name
+
+// SUPER METROID'S PER-NOTE PITCH CURVE, in the driver's own 1/256-semitone units (`playNote`, see
+// `Sequence::ninspcNoteCurve`). `driverNote` is the driver's note VALUE - the decoded key minus 24 -
+// which is what the engine bends: `note += (note - 19) / 128` below 19 (the 16-bit addend is
+// $FF00 + 2*(note-19), i.e. -2*(19-note)/256) and `note += (note - 52) / 256` from 52 up.
+//
+// MEASURED, not read off a comment: the corpus's note values run 0..71 and 43% of its notes sit
+// below 19, so the low branch is the one that matters (-14.8 cents at note 0). Shared by the hub
+// projection (the native S-DSP path) and the playback bridge (the AKAO-shaped fallback) so the two
+// cannot disagree about what the driver plays.
+[[nodiscard]] constexpr int ninSpcRd1NoteCurve256(int driverNote) noexcept {
+    if (driverNote < 19) return 2 * (driverNote - 19);
+    if (driverNote >= 52) return driverNote - 52;
+    return 0;
+}
 
 // Everything the probe learned about a snapshot's driver. The byte patterns live in the .cpp with
 // their VGMTrans citations; this struct is the contract the rest of the build reads.
@@ -82,6 +110,32 @@ struct NinSpcProbe {
     // The number of valid entries at the DIR page (0 = unknown): the percussion records' SRCNs are
     // validated against it, and the melodic table's size is bounded by the record base.
     std::uint8_t dirEntryCount = 0;
+
+    // ---- THE ENGINE'S OWN "WHICH SONG" FACT (Super Metroid) ----------------------------------------
+    //
+    // `loadNewMusicTrack` writes the song number into its `cpuIo0_write` zero-page cell and sets the
+    // tracker pointer to `[$songTableAram + song * 2]`. That pair is the engine's own answer to
+    // "where does this song's tracker start", and it is the only answer that survives the driver's
+    // data layout: the song table and the trackers share one ARAM region, so a cursor walked
+    // backwards steps into the table and reads a table entry as if it were a section.
+    // MEASURED on `09 Wrecked Ship.spc`: the real tracker starts at $582C while the table entries
+    // at $5828-$582A each pass the eight-pointer section test, so the backward walk built a
+    // playlist out of the table and the decode then walked section headers as track data until it
+    // hit a `$FF`. With the song number every one of the 35 snapshots that has a song playing
+    // resolves to a tracker that contains the live cursor as one of its entries.
+    //
+    // 0 = this profile has no such table, and the locator keeps the cursor walk.
+    std::uint8_t songNumberZp = 0;
+    std::uint16_t songTableAram = 0;
+    // THE ENGINE'S INITIAL TEMPO, as the `$E7` operand its initialisation writes (`$20` on Super
+    // Metroid: `mov !musicTempo+1,#$20`, i.e. 62.5 music ticks a second). Two of the 36 snapshots
+    // carry no `$E7` at all, so the document needs this as its head tempo or it would play at the
+    // transport's default rate. 0 = not measured / not applicable.
+    std::uint8_t initialTempoOperand = 0;
+    // True when `volumeTable`/`durRateTable` were read from the addresses the driver's own dispatch
+    // code names, rather than from the canonical set for the profile. Super Metroid's are the
+    // "Intelli" values (0x19, 0x32, 0x4C, 0x65 ... against Standard's 0x19, 0x33, 0x4C, 0x66 ...).
+    bool noteTablesFromAram = false;
     // Zero-page percussion base VALUE (the snapshot's live $5F), and the SFX-path base ($39).
     std::uint8_t percussionBaseZp = 0x5F;
     std::uint8_t percussionBase = 0;

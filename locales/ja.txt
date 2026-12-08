@@ -528,6 +528,9 @@ driver.title.smw = スーパーマリオワールド (N-SPC)
 #. カートリッジ（SnesLab の Prototype 版 SMAS コピー）。Earlier 方言で、独自のカートリッジ
 #. リーダーを持ちます。既定の出力先は `smw` の Earlier ライターです。
 driver.title.smas = スーパーマリオコレクション (N-SPC)
+#. スーパーメトロイド（2026-12-07）: 任天堂 R&D1 の N-SPC「RD1」ドライバー。既存の N-SPC
+#. リーダーが独自のプロファイルとして読みます。専用の出力ライターはありません。
+driver.title.supermetroid = スーパーメトロイド (N-SPC RD1)
 driver.alloc = チャンネル割り当て
 driver.alloc.onetoone = トラックとチャンネルは 1 対 1 で対応します
 driver.alloc.alterning = トラックとチャンネルは 1 対 1 ですが、ADSR リリースが鳴っている間は別のチャンネルを使うことがあります

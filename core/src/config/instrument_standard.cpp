@@ -462,6 +462,11 @@ constexpr DriverInstrumentProfile kSmw = makeProfile("smw", false, kMelodicNinSp
 // table layout as Super Mario World, so the same methods row; the row exists because every
 // catalogue driver must have a profile and an All-Stars session is its own driver id.
 constexpr DriverInstrumentProfile kSmas = makeProfile("smas", false, kMelodicNinSpc, kMelodicNinSpc);
+// SUPER METROID (the RD1 profile): the same six-byte instrument slot as the rest of the N-SPC family
+// (SRCN, ADSR1, ADSR2, GAIN, two pitch bytes) and the same sequence commands for volume, pan and
+// echo, so the same methods row. Its own row because a Super Metroid session is its own driver id.
+constexpr DriverInstrumentProfile kSuperMetroid =
+    makeProfile("supermetroid", false, kMelodicNinSpc, kMelodicNinSpc);
 
 // ---- SD2: AKAO SNES V3-SD2 (docs/133) -----------------------------------------------------------------
 //
@@ -610,7 +615,7 @@ constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf
                                                  kRd,     kFf5Psx,  kFf1Psx, kFf6Psx, kCtPsx,
                                                  kXgPsx,  kFftPsx, kPe,     kFfx,    kCtDs,   kFf3Ds,  kFf4Ds,
                                                  kNds,    kN64,     kActraiser, kActraiser2, kSmw,
-                                                 kSmas,   kSd2,     kSd3,    kSmrpg,  kLufia1, kLufia2, kIt,
+                                                 kSmas,   kSuperMetroid, kSd2, kSd3,    kSmrpg,  kLufia1, kLufia2, kIt,
                                                  kGc};
 
 constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexcept {

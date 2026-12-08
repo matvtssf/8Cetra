@@ -77,7 +77,8 @@ codec::akao::SnesEchoState echoStateOf(const hub::HubEchoState& hub) noexcept {
 void sdspPanGains(double rawPan, std::string_view sourceDriver, double* leftOut, double* rightOut) noexcept {
   const double pan = std::clamp(rawPan, -1.0, 1.0);
   if (sourceDriver == "ninspc" || sourceDriver == "n-spc" || sourceDriver == "actraiser" ||
-      sourceDriver == "actraiser2" || sourceDriver == "smw" || sourceDriver == "smas") {
+      sourceDriver == "actraiser2" || sourceDriver == "smw" || sourceDriver == "smas" ||
+      sourceDriver == "supermetroid") {
     constexpr std::array<double, 21> kNinSpcPanTable = {
         0.0 / 127.0,   1.0 / 127.0,   3.0 / 127.0,   7.0 / 127.0,   13.0 / 127.0,  21.0 / 127.0,  30.0 / 127.0,
         41.0 / 127.0,  52.0 / 127.0,  66.0 / 127.0,  81.0 / 127.0,  94.0 / 127.0,  103.0 / 127.0, 110.0 / 127.0,
@@ -444,7 +445,8 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       schedule_.sourceDriver == "ninspc" || schedule_.sourceDriver == "n-spc" ||
       schedule_.sourceDriver == "actraiser" ||
       schedule_.sourceDriver == "actraiser2" || schedule_.sourceDriver == "smw" ||
-      schedule_.sourceDriver == "smas" || schedule_.sourceDriver == "suzuki" ||
+      schedule_.sourceDriver == "smas" || schedule_.sourceDriver == "supermetroid" ||
+      schedule_.sourceDriver == "suzuki" ||
       schedule_.sourceDriver == "sd2" || schedule_.sourceDriver == "sd3" ||
       schedule_.sourceDriver == "smrpg" || schedule_.sourceDriver == "nes" ||
       schedule_.sourceDriver == "ff1" || schedule_.sourceDriver == "ff2" ||
@@ -1461,7 +1463,7 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       schedule_.sourceDriver == "ninspc" || schedule_.sourceDriver == "n-spc" ||
       schedule_.sourceDriver == "actraiser" ||
       schedule_.sourceDriver == "actraiser2" || schedule_.sourceDriver == "smw" ||
-      schedule_.sourceDriver == "smas";
+      schedule_.sourceDriver == "smas" || schedule_.sourceDriver == "supermetroid";
   const bool isBsGameGlobal =
       schedule_.sourceDriver == "rd" || schedule_.sourceDriver == "ct";
   const double bsGameSongGain = isBsGameGlobal ? config_.songMasterGain : 1.0;
