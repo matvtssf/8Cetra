@@ -861,15 +861,20 @@ void SongListDialog::setPreviewStatus(bool playing) {
 // THE "OPEN GROUP" QUERY (2026-12-06). The shell owns what a channel group IS; the dialog only asks and shows
 // its button for a row that has one. Setting the query re-evaluates the row the list is already on, so a dialog
 // whose rows were filled before the shell answered cannot keep a stale button.
+//
+// THE PICKER MUST BE THE SET'S OWN (the user, 2026-12-07: "it's showing for other drivers, and when you click
+// it, it opens an unrelated Mega Man song"). Only the GameCube/Wii picker lists the set's own documents, so a
+// query installed on any other list is refused HERE as well as in the shell: a folder, ROM, disc or N64 picker
+// can never grow the button, whatever the session happens to hold.
 void SongListDialog::setGroupQuery(std::function<bool(int row, QString* detail)> query) {
-  groupQuery_ = std::move(query);
+  groupQuery_ = mode_ == Mode::Gc ? std::move(query) : std::function<bool(int, QString*)>{};
   updateGroupButton(selectedRow());
 }
 
 void SongListDialog::updateGroupButton(int row) {
   if (groupOpenButton_ == nullptr) return;
   QString detail;
-  const bool offered = row >= 0 && groupQuery_ && groupQuery_(row, &detail);
+  const bool offered = mode_ == Mode::Gc && row >= 0 && groupQuery_ && groupQuery_(row, &detail);
   if (offered) {
     groupOpenButton_->setToolTip(QString::fromStdString(
         akseq::loc::tr("songlist.group.open.hint", {{"detail", detail.toStdString()}})));

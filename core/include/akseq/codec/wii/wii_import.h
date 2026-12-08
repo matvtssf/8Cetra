@@ -35,7 +35,12 @@
 namespace akseq::codec::wii {
 
 inline constexpr std::uint8_t kWiiSetMagic[4] = {'W', 'J', '2', 'S'};
-inline constexpr std::uint32_t kWiiSetVersion = 1;
+// VERSION 2 (2026-12-07) carries the sound archive's OWN name beside its bytes. The name is what identifies
+// whose set this is - the BRSAR's 232 symbol names carry no game name at all (measured) - and keeping it in the
+// envelope means the answer travels WITH the bytes: a session that loads another source cannot keep the
+// previous source's identity, which is how a Mega Man set used to answer for an unrelated list.
+inline constexpr std::uint32_t kWiiSetVersion = 2;
+inline constexpr std::uint32_t kWiiSetOldestVersion = 1;  // v1 carries no name; it still opens, with ""
 
 struct WiiSequenceInfo {
   std::string name;      // the BRSAR SYMB `SEQ_*` name
@@ -102,13 +107,17 @@ struct WiiGroupMember {
 [[nodiscard]] Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int sequenceIndex);
 
 // Build the WJ2S envelope from a ShowMiiWads extracted folder (`.app` contents, plaintext). Finds the U8
-// archive and the `.brsar` member inside it. Pure I/O helper for the open route; no key is involved.
+// archive and the `.brsar` member inside it, and records that member's own path in the envelope. Pure I/O
+// helper for the open route; no key is involved.
 [[nodiscard]] Result<std::vector<std::uint8_t>> buildWiiSetFromExtractedFolder(
     const std::filesystem::path& folder, std::string* error = nullptr);
 
 
-// The WJ2S envelope: magic/version/BRSAR bytes. `parseWiiSet` returns the BRSAR span.
+// The WJ2S envelope: magic/version/BRSAR bytes. `parseWiiSet` returns the BRSAR span;
+// `wiiSetBrsarName` returns the archive's own name the envelope carries ("" for a v1 envelope or a name-less
+// one), which is the only positive way to tell whose set this is.
 [[nodiscard]] bool looksLikeWiiSet(std::span<const std::uint8_t> bytes) noexcept;
 [[nodiscard]] Result<std::span<const std::uint8_t>> parseWiiSet(std::span<const std::uint8_t> bytes);
+[[nodiscard]] std::string wiiSetBrsarName(std::span<const std::uint8_t> bytes);
 
 }  // namespace akseq::codec::wii

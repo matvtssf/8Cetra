@@ -7,6 +7,7 @@
 #include "akseq/edit/song_edit.h"
 #include "akseq/play/hub_schedule.h"
 
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -46,6 +47,21 @@ int main() {
   if (!set.ok()) {
     std::printf("  %s\n", error.c_str());
     return 1;
+  }
+  // THE ARCHIVE'S OWN NAME (2026-12-07): the only positive way to tell a Mega Man 9/10 set from any other
+  // Wii JAudio2 source, and what gates the Open Group button. It travels INSIDE the set envelope, so it can
+  // never outlive the bytes it describes. Measured: the BRSAR's 232 symbol names carry no game name at all.
+  {
+    const std::string brsarName = akseq::codec::wii::wiiSetBrsarName(set.value);
+    std::string flat;
+    for (const char c : brsarName) {
+      if (std::isalnum(static_cast<unsigned char>(c))) {
+        flat += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      }
+    }
+    std::printf("  brsar member: %s\n", brsarName.c_str());
+    check(!brsarName.empty(), "the set envelope carries its sound archive's own name");
+    check(flat.find("rockman9") != std::string::npos, "the Mega Man 9 archive names itself rockman9");
   }
   auto brsar = akseq::codec::wii::parseWiiSet(set.value);
   check(brsar.ok(), "the WJ2S set carries a BRSAR");
@@ -412,6 +428,20 @@ int main() {
         auto shopSfx = akseq::codec::wii::importBrsarSong(shopBrsar.value, 0);
         check(shopSfx.ok() && shopSfx.value.bankLabel.find("11 waves, 11 programs") != std::string::npos,
               "a Shop sound-effect document stays on the 11-program bank and its 11-wave archive");
+        // THE NEGATIVE HALF OF THE OPEN-GROUP GATE (2026-12-07): the Shop is a Wii JAudio2 set too, and its
+        // archive must NOT name a Mega Man title - otherwise every Wii set would be offered the button.
+        const std::string shopBrsarName = akseq::codec::wii::wiiSetBrsarName(shopSet.value);
+        std::string shopFlat;
+        for (const char c : shopBrsarName) {
+          if (std::isalnum(static_cast<unsigned char>(c))) {
+            shopFlat += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+          }
+        }
+        std::printf("  shop brsar member: %s\n", shopBrsarName.c_str());
+        check(!shopBrsarName.empty() && shopFlat.find("rockman") == std::string::npos &&
+                  shopFlat.find("megaman") == std::string::npos && shopFlat.find("mm9") == std::string::npos &&
+                  shopFlat.find("mm10") == std::string::npos,
+              "the Wii Shop archive does not name itself as a Mega Man title");
         // The Shop's documents are named `SEQ_<n>`, so none of them belongs to a channel group: the group
         // lookup must refuse by name rather than invent a group of one document.
         auto shopGroup = akseq::codec::wii::listBrsarGroup(shopBrsar.value, 4);

@@ -218,20 +218,59 @@ bool looksLikeWiiSet(std::span<const std::uint8_t> bytes) noexcept {
   return bytes.size() >= 12 && std::memcmp(bytes.data(), kWiiSetMagic, 4) == 0;
 }
 
+// THE ENVELOPE LAYOUT. v1 is `WJ2S | u32 version | u32 brsarSize | brsar`. v2 inserts the archive's own name
+// between the size and the bytes: `WJ2S | u32 version | u32 brsarSize | u32 nameSize | name | brsar`. One reader
+// for both, so a v1 envelope still opens (it simply has no name).
+namespace {
+
+[[nodiscard]] bool wiiSetHeader(std::span<const std::uint8_t> bytes, std::uint32_t* version,
+                                std::uint32_t* brsarSize, std::uint32_t* nameSize, std::size_t* brsarAt) {
+  if (!looksLikeWiiSet(bytes)) return false;
+  *version = readBe32(bytes, 4);
+  if (*version < kWiiSetOldestVersion || *version > kWiiSetVersion) return false;
+  *brsarSize = readBe32(bytes, 8);
+  *nameSize = 0;
+  *brsarAt = 12;
+  if (*version >= 2) {
+    if (!inBounds(bytes, 12, 4)) return false;
+    *nameSize = readBe32(bytes, 12);
+    *brsarAt = 16 + static_cast<std::size_t>(*nameSize);
+  }
+  return true;
+}
+
+}  // namespace
+
+std::string wiiSetBrsarName(std::span<const std::uint8_t> bytes) {
+  std::uint32_t version = 0;
+  std::uint32_t brsarSize = 0;
+  std::uint32_t nameSize = 0;
+  std::size_t brsarAt = 0;
+  if (!wiiSetHeader(bytes, &version, &brsarSize, &nameSize, &brsarAt)) return {};
+  if (version < 2 || nameSize == 0 || !inBounds(bytes, 16, nameSize)) return {};
+  return std::string(bytes.begin() + 16, bytes.begin() + 16 + nameSize);
+}
+
 Result<std::span<const std::uint8_t>> parseWiiSet(std::span<const std::uint8_t> bytes) {
   if (!looksLikeWiiSet(bytes)) {
     return {.error = refuse(base::Code::BadSignature, "not a Wii JAudio2 set (expected WJ2S)")};
   }
-  const std::uint32_t version = readBe32(bytes, 4);
-  if (version != kWiiSetVersion) {
-    return {.error = refuse(base::Code::UnsupportedVersion,
-                  "Wii JAudio2 set version " + std::to_string(version) + " is not supported", 4)};
+  std::uint32_t version = 0;
+  std::uint32_t size = 0;
+  std::uint32_t nameSize = 0;
+  std::size_t brsarAt = 0;
+  if (!wiiSetHeader(bytes, &version, &size, &nameSize, &brsarAt)) {
+    const std::uint32_t stated = bytes.size() >= 8 ? readBe32(bytes, 4) : 0;
+    if (stated > kWiiSetVersion) {
+      return {.error = refuse(base::Code::UnsupportedVersion,
+                    "Wii JAudio2 set version " + std::to_string(stated) + " is not supported", 4)};
+    }
+    return {.error = refuse(base::Code::CorruptHeader, "Wii JAudio2 set header leaves the input", 8)};
   }
-  const std::uint32_t size = readBe32(bytes, 8);
-  if (size > kMaxBrsarBytes || !inBounds(bytes, 12, size)) {
+  if (size > kMaxBrsarBytes || !inBounds(bytes, brsarAt, size)) {
     return {.error = refuse(base::Code::CorruptHeader, "Wii JAudio2 set BRSAR size leaves the input", 8)};
   }
-  return {.value = bytes.subspan(12, size)};
+  return {.value = bytes.subspan(brsarAt, size)};
 }
 
 Result<std::vector<WiiSequenceInfo>> listBrsarSequences(std::span<const std::uint8_t> brsar) {
@@ -1291,8 +1330,14 @@ Result<std::vector<std::uint8_t>> buildWiiSetFromExtractedFolder(const std::file
                      [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
       if (!path.ends_with(".brsar")) continue;
       if (!inBounds(bytes, member.offset, member.size)) continue;
+      // THE ARCHIVE'S OWN NAME TRAVELS IN THE ENVELOPE (v2), as the game's own U8 archive states it
+      // (`rockman9.brsar`). It is the only positive identification of the game available - the BRSAR's symbol
+      // names carry none (measured) - and keeping it WITH the bytes means a session that loads another source
+      // cannot keep this one's identity.
+      constexpr std::size_t kMaxNameBytes = 4096;
+      const std::string name = member.path.size() <= kMaxNameBytes ? member.path : std::string();
       std::vector<std::uint8_t> set;
-      set.reserve(12 + member.size);
+      set.reserve(20 + name.size() + member.size);
       set.insert(set.end(), std::begin(kWiiSetMagic), std::end(kWiiSetMagic));
       auto appendU32 = [&set](std::uint32_t v) {
         set.push_back(static_cast<std::uint8_t>(v >> 24));
@@ -1302,6 +1347,8 @@ Result<std::vector<std::uint8_t>> buildWiiSetFromExtractedFolder(const std::file
       };
       appendU32(kWiiSetVersion);
       appendU32(member.size);
+      appendU32(static_cast<std::uint32_t>(name.size()));
+      set.insert(set.end(), name.begin(), name.end());
       set.insert(set.end(), bytes.begin() + static_cast<std::ptrdiff_t>(member.offset),
                  bytes.begin() + static_cast<std::ptrdiff_t>(member.offset + member.size));
       return {.value = std::move(set)};

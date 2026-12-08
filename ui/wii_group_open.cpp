@@ -26,6 +26,8 @@
 #include <QPushButton>
 #include <QStatusBar>
 
+#include <cctype>
+
 namespace akseq::ui {
 
 namespace {
@@ -43,8 +45,40 @@ namespace {
 
 }  // namespace
 
+// IS THIS SET MEGA MAN 9 / MEGA MAN 10? (the user, 2026-12-07: "make the Open Group button only show when Mega
+// Man 9 and Mega Man 10 music is played ... right now it's showing for other drivers, and when you click it, it
+// opens an unrelated Mega Man song".)
+//
+// THE SIGNAL IS THE ARCHIVE'S OWN NAME, which travels INSIDE the set envelope (`rockman9.brsar`; Mega Man 10's
+// is the same shape). Nothing inside the BRSAR names the game - measured on the fixture: 232 symbol names, not
+// one carrying a game name - so the member name is the only positive answer. Because it lives in the envelope,
+// the answer cannot outlive the bytes it describes: a session that loads another source has another envelope.
+// A set whose archive is named anything else (the Wii Shop Channel's `IplSound.brsar`, FF4 Wii, a GameCube
+// set, a PSF folder) is NOT offered the button at all.
+namespace {
+
+[[nodiscard]] bool looksLikeMegaManArchive(std::string_view name) {
+  if (name.empty()) return false;
+  std::string flat;
+  flat.reserve(name.size());
+  for (const char c : name) {
+    if (std::isalnum(static_cast<unsigned char>(c))) {
+      flat += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+  }
+  // Rockman is the Japanese name of the same series, and both spellings appear on rips; the digits are what
+  // separate the two games this feature is for from every other Wii JAudio2 title.
+  for (const char* token : {"rockman9", "rockman10", "megaman9", "megaman10", "mm9", "mm10"}) {
+    if (flat.find(token) != std::string::npos) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
 bool MainWindow::canOpenWiiGroup(int row) const {
   if (row < 0) return false;
+  if (!looksLikeMegaManArchive(akseq::codec::wii::wiiSetBrsarName(gcSetBytes_))) return false;
   const auto brsar = loadedWiiBrsar(gcSetBytes_);
   if (!brsar.ok()) return false;
   // A group needs the row's own document name to carry a channel suffix AND at least one sibling; the lookup
@@ -140,6 +174,16 @@ bool MainWindow::openWiiGroup(int row, QString* error) {
 }
 
 bool MainWindow::applyGroupOpenFromDialog(SongListDialog& dialog, QString* error) {
+  // THE PICKER MUST BE THE SET'S OWN. This is the defect the user reported: a picker over ANY other source
+  // (a PSF folder, a ROM, an N64 set) answered the row query out of the Mega Man set the session still held,
+  // so the button appeared there and pressing it imported that row number out of the stale Mega Man archive.
+  // A group open is only ever legal from the GameCube/Wii picker's own list, whose rows ARE this set's rows.
+  if (dialog.mode() != SongListDialog::Mode::Gc) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Open Group belongs to the GameCube/Wii song picker, not to this list");
+    }
+    return false;
+  }
   if (!dialog.groupOpenRequested()) {
     if (error != nullptr) *error = QStringLiteral("the dialog was not accepted with Open Group");
     return false;
@@ -250,6 +294,19 @@ bool MainWindow::clickOpenGroupForCheck(QString* report) {
     return false;
   };
   if (gcSetBytes_.empty() || gcSongTitles_.empty()) return fail("no GameCube/Wii set is installed");
+  // THE OTHER PICKERS OFFER NOTHING (the user's report, 2026-12-07): a picker over any other source must not
+  // show the button even while a Mega Man set is installed, because the shell installs the query for the
+  // GameCube/Wii picker only. This builds a folder picker the way `showSongListDialog` builds one - no query -
+  // over a row of its own, and requires the button to stay hidden.
+  {
+    SongListDialog folderDialog(theme_, SongListDialog::Mode::Folder, this);
+    folderDialog.setFolderSongs({std::filesystem::path("song.minipsf")}, 0);
+    auto* folderButton = folderDialog.findChild<QPushButton*>(QStringLiteral("songListGroupOpen"));
+    if (folderButton == nullptr) return fail("the song-list modal has no Open Group button");
+    if (!folderButton->isHidden()) {
+      return fail("a folder picker offers Open Group while a Mega Man set is installed");
+    }
+  }
   SongListDialog dialog(theme_, SongListDialog::Mode::Gc, this);
   dialog.setGroupQuery([this](int row, QString* detail) {
     if (!canOpenWiiGroup(row)) return false;
