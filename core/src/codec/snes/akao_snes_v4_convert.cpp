@@ -1401,11 +1401,13 @@ std::size_t adsrSlotEvents = 0;
     const bool hasLoop = source.end == Ff6TrackEnd::GotoLoop || source.ctContinuationRomAddress != 0;
     const std::uint32_t loopTick =
         hasLoop ? static_cast<std::uint32_t>(std::max(0, source.loopTick)) : 0;
-    // A CT CONTINUATION CLOSES THE LOOP AT THE GAME'S LOOP END, NOT AT THE TRACK'S END (docs/175 WP-H):
-    // `ctContinuationRomAddress != 0` means the walk decoded the coda the game's `$FA` exit lands on, so the
-    // model's events after `ctLoopEndTick` are the ending, not another pass of the loop.
+    // A CT CONTINUATION CLOSES THE LOOP AT THE GAME'S LOOP END WHEN IT ENDS AFTER THE CODA (e.g. CT 102
+    // / CT 122, where `source.end == End`). When the continuation itself reaches a terminal `$F6` loop
+    // (`source.end == GotoLoop`, e.g. CT 205 Lavos' Theme or FF6 Dancing Mad), the final loop spans up to
+    // the track's own end so the entire multi-loop sequence plays cleanly before wrapping.
     const bool continuesAfterLoop =
-        source.ctContinuationRomAddress != 0 && source.ctLoopEndTick >= 0;
+        source.ctContinuationRomAddress != 0 && source.ctLoopEndTick >= 0 &&
+        source.end != Ff6TrackEnd::GotoLoop;
     bool loopMarked = false;
     bool loopClosed = false;
 
@@ -2900,19 +2902,30 @@ std::size_t adsrSlotEvents = 0;
     // so the block is skipped for that variant rather than emitting a generic "Section 1" marker.
     if (variant == Ff6Variant::FinalFantasy6) {
       using akseq::codec::akao::SequenceMarker;
+      const std::vector<std::int32_t>* contTicks = nullptr;
+      for (const Ff6Track& tr : song.tracks) {
+        if (!tr.continuationTicks.empty()) {
+          contTicks = &tr.continuationTicks;
+          break;
+        }
+      }
+      const auto tierTickAt = [&](std::size_t idx, std::int32_t fallback) -> std::int32_t {
+        if (contTicks != nullptr && idx < contTicks->size()) return (*contTicks)[idx];
+        return fallback;
+      };
       if (song.title.find("Dancing Mad") != std::string::npos || options.songOrdinal == 52) {
         seq.markers.push_back(SequenceMarker{0, "Tier 1", "Allegro / Pipe Organ"});
-        seq.markers.push_back(SequenceMarker{2688, "Tier 2", "Arpeggio / Drums"});
-        seq.markers.push_back(SequenceMarker{7584, "Tier 3", "Solemn Choir"});
+        seq.markers.push_back(SequenceMarker{tierTickAt(0, 2688), "Tier 2", "Arpeggio / Drums"});
+        seq.markers.push_back(SequenceMarker{tierTickAt(1, 7584), "Tier 3", "Solemn Choir"});
       } else if (song.title.find("Train") != std::string::npos) {
         seq.markers.push_back(SequenceMarker{0, "Movement 1", "Train Moving"});
-        seq.markers.push_back(SequenceMarker{288, "Movement 2", "Train Stopped"});
+        seq.markers.push_back(SequenceMarker{tierTickAt(0, 288), "Movement 2", "Train Stopped"});
       } else if (song.title.find("Ending") != std::string::npos) {
         seq.markers.push_back(SequenceMarker{0, "Movement 1", "Opening"});
-        seq.markers.push_back(SequenceMarker{5184, "Movement 2", "Transition"});
+        seq.markers.push_back(SequenceMarker{tierTickAt(0, 5184), "Movement 2", "Transition"});
       } else {
         seq.markers.push_back(SequenceMarker{0, "Section 1", "Opening"});
-        seq.markers.push_back(SequenceMarker{2688, "Section 2", "Gate Branch"});
+        seq.markers.push_back(SequenceMarker{tierTickAt(0, 2688), "Section 2", "Gate Branch"});
       }
     }
   }
@@ -2980,7 +2993,6 @@ std::size_t adsrSlotEvents = 0;
     for (const Event& e : target.events) {
       if (e.category == Category::Loop && e.opcode == 0xC8) {
         point = e.offset;
-        break;
       }
     }
     target.loopPoint = point;
@@ -2988,7 +3000,6 @@ std::size_t adsrSlotEvents = 0;
     for (const Event& e : target.events) {
       if (e.category == Category::Loop && e.opcode == 0xCA) {
         target.loopEnd = e.offset;
-        break;
       }
     }
   }
@@ -3177,6 +3188,22 @@ std::size_t adsrSlotEvents = 0;
           });
       if (duplicate) continue;
       seq.markers.push_back(SequenceMarker{tick, name, description});
+    }
+    // Emit interior section-loop markers for multi-tier / multi-loop songs (e.g. Dancing Mad,
+    // Phantom Train, Chrono Trigger Lavos' Theme) so every interior loop range is visible on the
+    // Markers tab even when playback continues straight into the next section.
+    for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+      const Ff6Track& source = song.tracks[static_cast<std::size_t>(sourceIndexForTrack[t])];
+      for (const Ff6SectionLoop& sl : source.sectionLoops) {
+        if (!sl.continuedAfter) continue;
+        const std::string desc = "track " + std::to_string(t) + ": interior loop " +
+                                 std::to_string(sl.startTick) + ".." + std::to_string(sl.endTick);
+        const bool dup =
+            std::any_of(seq.markers.begin(), seq.markers.end(), [&](const SequenceMarker& m) {
+              return m.tick == sl.startTick && m.name == "0xF6 Loop";
+            });
+        if (!dup) seq.markers.push_back(SequenceMarker{sl.startTick, "0xF6 Loop", desc});
+      }
     }
     // Ordered by POSITION, which is the order every view draws and the Markers page lists in.
     std::stable_sort(seq.markers.begin(), seq.markers.end(),

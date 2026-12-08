@@ -207,10 +207,22 @@ ExpandedTimeline buildExpandedTimeline(const Sequence& sequence) {
             // music's length, rounded UP so the last, partial pass is emitted and then cut.
             int count = 0;
             if (closer.second) {
-              if (!repeatInfinite || bodyLength <= 0) {
-                count = 1;  // the measuring pass: one pass, so what it reports IS the music's length
+              // An interior `0xC8..0xCA` (followed by timed continuation/ending events in this track,
+              // such as Chrono Trigger 102's `$FA` exit bridge/ending) is kept as ONE pass so padding
+              // does not repeat the loop body across and overwrite the continuation. Only a terminal
+              // `0xC8..0xCA` fills out to `musicEnd`.
+              bool timedAfterCloser = false;
+              for (std::size_t k = j + 1; k < end; ++k) {
+                if (events[k].deltaTime > 0 || events[k].duration > 0) {
+                  timedAfterCloser = true;
+                  break;
+                }
+              }
+              if (!repeatInfinite || timedAfterCloser || bodyLength <= 0) {
+                count = 1;  // the measuring pass or an interior loop: one pass preserves any coda
               } else {
-                const std::int64_t wanted = static_cast<std::int64_t>(musicEnd) - e.tick;
+                const std::int64_t wanted =
+                    static_cast<std::int64_t>(musicEnd) - (static_cast<std::int64_t>(e.tick) + shift);
                 count = static_cast<int>(wanted <= 0 ? 1 : (wanted + bodyLength - 1) / bodyLength);
               }
             } else {

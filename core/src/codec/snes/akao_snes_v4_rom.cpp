@@ -338,6 +338,8 @@ base::Result<akseq::codec::akao::Sequence> decodeFf6RomSongToFf7(
   // exit lands exactly on the byte after that track's `$F6` back-edge, so FF6/BSGAME decodes are
   // unchanged and only a CT song with that measured shape grows.
   decodeOptions.ctContinuation = probe.variant == Ff6Variant::ChronoTrigger;
+  decodeOptions.ff6Continuation =
+      (probe.variant == Ff6Variant::FinalFantasy6 && options.cpuJumpBranch == 0);
   // THE VARIANT THE PROBE ESTABLISHED, so the walk uses the right command table and opcode meanings.
   decodeOptions.variant = probe.variant;
   auto decoded = decodeFf6RomSong(rom, song, decodeOptions, probe.driverRomBase);

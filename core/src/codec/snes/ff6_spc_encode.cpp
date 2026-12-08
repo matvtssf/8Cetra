@@ -864,6 +864,8 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
   // The decoder only takes it where an exit lands exactly on the byte after that track's `$F6` back-edge
   // (measured on this song); every other CT/FF6/BSGAME decode is unchanged.
   decodeOptions.ctContinuation = probe.variant == Ff6Variant::ChronoTrigger;
+  decodeOptions.ff6Continuation =
+      (probe.variant == Ff6Variant::FinalFantasy6 && options.cpuJumpBranch == 0);
   // THE VOICE'S INITIAL SRCN: 0 for every existing caller (music is byte-identical); 2 for the CT
   // sound-effect decode, which reads the driver's SFX start. See Ff6ConvertOptions::initialProgram.
   decodeOptions.initialProgram = options.initialProgram;

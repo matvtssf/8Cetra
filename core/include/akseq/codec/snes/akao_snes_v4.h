@@ -656,6 +656,13 @@ struct Ff6LfoSetting {
   std::uint8_t amplitudeOperand = 0;  // operand 3, ALREADY masked to $3F: cents p-p ~= 0.783 * this
 };
 
+struct Ff6SectionLoop {
+  std::int32_t startTick = 0;
+  std::int32_t endTick = 0;
+  std::uint32_t targetRomAddress = 0;
+  bool continuedAfter = false;
+};
+
 struct Ff6Track {
   int index = 0;
   std::uint16_t startPointer = 0;   // the raw u16 from the header (ROM-side)
@@ -731,6 +738,11 @@ struct Ff6Track {
   std::vector<std::uint32_t> ctExitDestinations;
   std::uint32_t ctContinuationRomAddress = 0;
   std::int32_t ctLoopEndTick = -1;
+  // Multi-section / multi-loop metadata for songs whose tracks continue past an interior `$F6`
+  // loop via a CPU-controlled jump (`$FC` in FF6, `$FA` in Chrono Trigger).
+  std::vector<Ff6SectionLoop> sectionLoops;
+  std::vector<std::uint32_t> ff6ExitDestinations;
+  std::vector<std::int32_t> continuationTicks;
 
   // CHRONO TRIGGER'S PERCUSSION MODE, as it stands at the end of the track. CT's `$FB`/`$FC` switch
   // the driver's percussion interpretation on and off (VGMTrans' AKAOSNES_V4_CT map; FF6 has no such
@@ -916,6 +928,10 @@ struct Ff6DecodeOptions {
   // `decodeFf6AramSongToFf7` turns it on for a CT snapshot, so ROM decodes, FF6/BSGAME and every existing
   // caller are byte-identical.
   bool ctContinuation = false;
+  // TAKE FF6'S CAPTURED `$FC CpuControlledJump` TIER CONTINUATIONS: fall through `$FC` (recording
+  // its destination) and when the current tier reaches its `$F6` loop back-edge, record the loop in
+  // `sectionLoops` and continue into the recorded `$FC` destination rather than stopping early.
+  bool ff6Continuation = false;
   // THE SRCN A VOICE STARTS WITH, before its stream's first `$DC`. 0 (the default) means "the driver has
   // no program yet": `Ff6Track::lastProgram` and `initialProgram` stay -1 and every music decode is
   // byte-identical. A positive value is the CT SOUND-EFFECT law -- the SFX start leaves SRCN at 2

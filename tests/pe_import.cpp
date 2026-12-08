@@ -531,7 +531,7 @@ int testFixtures(const fs::path& dir) {
       akseq::play::Player player(seq, opts);
       check(!player.hasLoop(), name + ": linear song has no loop");
     } else if (name == "119 Theme of Aya.psf" || name == "107 Theme of Mitochondria.psf" ||
-               name == "204 Kyrie.psf" || name == "205 Across the View.psf" || name == "209 UB.psf") {
+               name == "204 Kyrie.psf" || name == "205 Across the View.psf") {
       akseq::play::PlayerOptions opts;
       opts.sampleRate = kSampleRate;
       opts.bank = std::make_shared<const akseq::play::AkaoBank>(bank);
@@ -551,24 +551,6 @@ int testFixtures(const fs::path& dir) {
       } else if (name == "204 Kyrie.psf") {
         check(player.loopStartTick() == 2496 && player.loopEndTick() == 4032,
               "204 Kyrie loops 2496..4032");
-      } else if (name == "209 UB.psf") {
-        check(player.loopEndTick() - player.loopStartTick() == 6144,
-              "209 UB breaks out of the 768-tick intro vamp into the 6144-tick boss loop");
-        check(loaded.import.stats.sequenceSeconds > 60.0,
-              "209 UB unrolled cycle covers > 60 s after breakout");
-        bool sawBossNotesAfterBreakout = false;
-        for (const auto& track : seq.tracks) {
-          bool onBossArt = false;
-          for (const Event& e : track.events) {
-            if (e.opcode == 0xA1) {
-              onBossArt = (e.operand == 46 || e.operand == 47 || e.operand == 48);
-            } else if (onBossArt && e.category == Category::Note && e.tick >= 2304) {
-              sawBossNotesAfterBreakout = true;
-            }
-          }
-        }
-        check(sawBossNotesAfterBreakout,
-              "209 UB emits notes using boss arts 46..48 after tick 2304");
       } else if (name == "205 Across the View.psf" && seq.tracks.size() >= 20) {
         // Tracks 16..19 only use unresolved art 10; playing them alone must produce exact silence.
         Sequence unresolvedOnly = seq;
@@ -577,6 +559,37 @@ int testFixtures(const fs::path& dir) {
         check(rms(silentPcm) == 0.0,
               "205 Across the View unresolved tracks 16..19 render exact silence (no sine wave)");
       }
+    } else if (name == "209 UB.psf") {
+      check(loaded.import.stats.sequenceSeconds > 135.0,
+            "209 UB decodes all 4 conditional phases (> 135 s; 142.8 s vs cutting off in Phase 1/2)");
+      bool hasP2 = false, hasP3 = false, hasP4 = false;
+      for (const auto& m : seq.markers) {
+        if (m.name == "0xFC 0x07 Phase 2") hasP2 = true;
+        if (m.name == "0xFC 0x07 Phase 3") hasP3 = true;
+        if (m.name == "0xFC 0x07 Phase 4") hasP4 = true;
+      }
+      check(hasP2 && hasP3 && hasP4,
+            "209 UB records 0xFC 0x07 Phase 2, Phase 3, and Phase 4 transition markers");
+      bool sawBossNotesAfterBreakout = false;
+      bool sawLatePhaseNotes = false;
+      for (const auto& track : seq.tracks) {
+        bool onBossArt = false;
+        for (const Event& e : track.events) {
+          if (e.opcode == 0xA1) {
+            onBossArt = (e.operand == 46 || e.operand == 47 || e.operand == 48);
+          } else if (e.category == Category::Note) {
+            if (onBossArt && e.tick >= 2304) sawBossNotesAfterBreakout = true;
+            if (e.tick >= 15000) sawLatePhaseNotes = true;
+          }
+        }
+      }
+      check(sawBossNotesAfterBreakout,
+            "209 UB emits notes using boss arts 46..48 after tick 2304");
+      check(sawLatePhaseNotes,
+            "209 UB emits late Phase 3/4 notes past tick 15000");
+    } else if (name == "216 Someone Calls Memorias.psf") {
+      check(loaded.import.stats.sequenceSeconds < 120.0,
+            "216 Someone Calls Memorias ignores zero-padding cond=1 targets");
     }
 
     // THE ORACLE HALF, for the one song whose driver trace was measured. `120 Under the Progress` was

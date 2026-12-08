@@ -475,10 +475,10 @@ int main() {
     Check((lfoSites - smoothSites) * 10 < lfoSites,
           "and the square fallback stays a minority (" + std::to_string(lfoSites - smoothSites) + " of " +
               std::to_string(lfoSites) + ")");
-    // THE ONSET RAMP: 337 of the 340 corpus sites have a non-zero delay operand, and every one of them
-    // must emit a ramped form; the three delay-0 sites must not. This is the "ramp up" law's gate.
-    Check(delayedSites == 337,
-          "337 of the corpus's vibrato sites carry a non-zero delay operand (" +
+    // THE ONSET RAMP: 357 corpus sites (after Ending Theme part 2 decodes completely to 55104) carry
+    // a non-zero delay operand, and every one of them must emit a ramped form; the delay-0 sites must not.
+    Check(delayedSites == 357,
+          "357 of the corpus's vibrato sites carry a non-zero delay operand (" +
               std::to_string(delayedSites) + ")");
     Check(rampedSites == delayedSites,
           "every delayed site emits a ramped FF7 form and only those do (" + std::to_string(rampedSites) +
@@ -547,10 +547,13 @@ int main() {
         }
       }
     }
-    Check(dd == 320 && df == 4 && e0 == 442 && de == 0,
+    Check(dd == 326 && df == 4 && e0 == 448 && de == 0,
           "the corpus carries FF6's explicit ADSR commands in the measured counts ($DD " +
               std::to_string(dd) + ", $DE " + std::to_string(de) + ", $DF " + std::to_string(df) +
               ", $E0 " + std::to_string(e0) + "); a change here means the corpus moved");
+    // Updated (+6 $DD, +6 $E0, +20 delayed vibrato sites) when loop-stack-aware visited tracking
+    // stopped false-terminating `3.15 - Ending theme #2 fixed for TSSF` (song 76) at tick 20160 and
+    // decoded its full sequence to End at tick 55104.
     // WHY THESE FOUR NUMBERS MOVED A SECOND TIME (321/$DD and 444/$E0 -> 320 and 442) AND WHY THAT IS
     // EXPECTED. They count EXECUTIONS, so any change to the WALK moves them, and this round fixed the walk:
     // `$F5 LoopBreak` used to jump on its `count`-th VISIT TO THE SITE, so it abandoned the enclosing loop

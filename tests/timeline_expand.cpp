@@ -254,6 +254,39 @@ int main() {
     check(timeline.lastTick != modelLast, "the two timelines are not the same length");
   }
 
+  // ---- an interior 0xC8..0xCA followed by a continuation coda preserves the coda ----------------
+  //
+  // Chrono Trigger 102's `$FA` exit places the bridge & ending AFTER the track's `0xC8..0xCA` loop.
+  // An interior `0xCA` must run ONE pass so padding does not repeat the loop over the continuation.
+  {
+    Sequence seq;
+    seq.tracks.resize(2);
+    // Track 0: short terminal 0xC8..0xCA of period 48 that needs padding up to 240.
+    seq.tracks[0].events.push_back(marker(0xC8, 0, 0x10));
+    seq.tracks[0].events.push_back(note(0x11, 0, 60, 48));
+    seq.tracks[0].events.push_back(marker(0xCA, 48, 0x12));
+    // Track 1: interior 0xC8..0xCA (48..96) followed by coda notes at ticks 96 and 144 (ending 190).
+    seq.tracks[1].events.push_back(note(0x20, 0, 55, 48));
+    seq.tracks[1].events.push_back(marker(0xC8, 48, 0x21));
+    seq.tracks[1].events.push_back(note(0x22, 48, 60, 48));
+    seq.tracks[1].events.push_back(marker(0xCA, 96, 0x23));
+    seq.tracks[1].events.push_back(note(0x24, 96, 67, 48));
+    seq.tracks[1].events.push_back(note(0x25, 144, 72, 48));
+
+    const auto timeline = buildExpandedTimeline(seq);
+    check(timeline.musicLastTick == 190,
+          "interior 0xCA coda sets musicLastTick at the continuation end (190)");
+    int coda67 = 0, coda72 = 0;
+    for (const Event& e : timeline.tracks[1].events) {
+      if (e.category == Category::Note && e.tick == 96 && e.key == 67) ++coda67;
+      if (e.category == Category::Note && e.tick == 144 && e.key == 72) ++coda72;
+    }
+    check(coda67 == 1 && coda72 == 1,
+          "interior 0xCA keeps all continuation coda notes at their exact ticks");
+    check(noteCount(timeline.tracks[0].events) >= 4,
+          "terminal 0xCA track still fills across the continuation length");
+  }
+
   // ---- WHAT A DRAG CAN ACTUALLY REACH, MEASURED FROM THE FORMAT RATHER THAN ASSUMED ---------------
   //
   // This is the note-move contract, and the reason it is written as a sweep over every delta pair.

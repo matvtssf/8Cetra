@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstring>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace akseq::codec::snes {
 namespace {
@@ -599,7 +601,44 @@ struct TrackState {
   // played pass 1 and then spun silently. Measured against the user's VGMTrans MIDI of the same song,
   // the two nylon-guitar tracks carried 246 notes each against the MIDI's 1024 over the same span --
   // the whole second pass never sounded.
-  std::map<std::uint32_t, std::int32_t> visitedAt;
+  // Visit maps keyed so forward jumps inside counted `$E2..$E3` loops do not trip false loop stops
+  // (`315b Ending Theme (part 2)`), while any `$F6` returning to depth-0 code, the same pass, or the same
+  // nested loop state still stops or continues cleanly.
+  struct LoopStackKey {
+    std::uint32_t pc = 0;
+    int depth = 0;
+    std::array<std::uint32_t, kFf6LoopLevelMax> start{};
+    std::array<int, kFf6LoopLevelMax> rem{};
+    bool operator==(const LoopStackKey& o) const noexcept {
+      return pc == o.pc && depth == o.depth && start == o.start && rem == o.rem;
+    }
+  };
+  struct LoopStackKeyHash {
+    std::size_t operator()(const LoopStackKey& k) const noexcept {
+      std::size_t h = std::hash<std::uint32_t>{}(k.pc) ^ (static_cast<std::size_t>(k.depth) << 1);
+      for (int i = 0; i < k.depth; ++i) {
+        const std::size_t idx = static_cast<std::size_t>(i);
+        h ^= std::hash<std::uint32_t>{}(k.start[idx]) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= static_cast<std::size_t>(k.rem[idx]) << (idx * 4);
+      }
+      return h;
+    }
+  };
+  LoopStackKey makeLoopKey(std::uint32_t address) const noexcept {
+    LoopStackKey k;
+    k.pc = address;
+    k.depth = loopLevel;
+    for (int i = 0; i < loopLevel && i < kFf6LoopLevelMax; ++i) {
+      const std::size_t idx = static_cast<std::size_t>(i);
+      k.start[idx] = loops[idx].startRomAddress;
+      k.rem[idx] = loops[idx].remaining;
+    }
+    return k;
+  }
+  std::unordered_map<std::uint32_t, std::int32_t> visitedAtDepth0;
+  std::unordered_map<std::uint32_t, std::int32_t> visitedCurrentPass;
+  std::unordered_map<LoopStackKey, std::int32_t, LoopStackKeyHash> visitedWithStack;
+  std::unordered_set<std::uint32_t> usedExits;
 };
 
 void addDiagnostic(Ff6Song& song, std::string text) {
@@ -859,7 +898,9 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
       ++events;
       // `emplace` KEEPS THE FIRST VISIT, which is what "the loop point is the place the track first
       // stood" means: a counted loop or a second `$F6` re-reaching the same byte must not move it.
-      state.visitedAt.emplace(pc, tick);
+      if (state.loopLevel == 0) state.visitedAtDepth0.emplace(pc, tick);
+      state.visitedCurrentPass.emplace(pc, tick);
+      state.visitedWithStack.emplace(state.makeLoopKey(pc), tick);
       const std::uint8_t opcode = img.at(pc);
 
       // --- a NOTE, a TIE or a REST ---------------------------------------------------------------
@@ -1090,6 +1131,7 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
             frame.pass = 1;
             state.loops[static_cast<std::size_t>(state.loopLevel)] = frame;
             ++state.loopLevel;
+            state.visitedCurrentPass.clear();
           } else {
             addDiagnostic(out, "track " + std::to_string(t) +
                                    ": a loop nested deeper than the four levels the driver supports");
@@ -1136,9 +1178,11 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           if (frame.remaining > 0) {
             --frame.remaining;
             pc = frame.startRomAddress;
+            state.visitedCurrentPass.clear();
             continue;  // without advancing `next`
           }
           --state.loopLevel;
+          state.visitedCurrentPass.clear();
           break;
         }
         case 0xE4:  // SlurOn
@@ -1256,6 +1300,7 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           if (taken) {
             if (destination >= regionStart && destination < regionEnd) {
               pc = destination;
+              state.visitedCurrentPass.clear();
               continue;
             }
             addDiagnostic(out, "track " + std::to_string(t) +
@@ -1289,26 +1334,72 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           // the track: the music before it played once and the track then spun on its last byte. Every
           // FF6 song was affected; the two that lost music outright were Gau's nylon guitars, whose
           // `$F6` sits 0x5F bytes AFTER its own destination.
-          const auto visited = state.visitedAt.find(destination);
-          if (visited != state.visitedAt.end()) {
-            track.loopRomAddress = destination;
-            track.loopTick = visited->second;
-            // THE CAPTURED GAME EXIT INTO THE CONTINUATION (docs/175 WP-H). MEASURED on `102 Chrono
-            // Trigger`: the loop body carries a CT `$FA CpuControlledJumpV2` whose destination is the byte
-            // immediately after this `$F6`. That is the game's own exit into the bridge and ending; a
-            // straight-through play must reach it, while the LOOP RANGE must stay this back-edge's range.
-            // With `ctContinuation` on, record the loop end and keep walking at the exit instead of ending
-            // the track -- the coda's events are then appended after the loop body.
-            if (ct && options.ctContinuation && track.ctContinuationRomAddress == 0) {
-              const auto exit = std::find(track.ctExitDestinations.begin(),
-                                          track.ctExitDestinations.end(), next);
-              if (exit != track.ctExitDestinations.end()) {
-                track.ctContinuationRomAddress = next;
-                track.ctLoopEndTick = tick;
-                pc = next;
+          std::optional<std::int32_t> revisitedTick;
+          if (const auto it = state.visitedAtDepth0.find(destination); it != state.visitedAtDepth0.end()) {
+            revisitedTick = it->second;
+          } else if (const auto itCur = state.visitedCurrentPass.find(destination);
+                     itCur != state.visitedCurrentPass.end()) {
+            revisitedTick = itCur->second;
+          } else if (const auto itStack = state.visitedWithStack.find(state.makeLoopKey(destination));
+                     itStack != state.visitedWithStack.end()) {
+            revisitedTick = itStack->second;
+          }
+          if (revisitedTick.has_value()) {
+            const std::int32_t loopStartTick = *revisitedTick;
+            track.sectionLoops.push_back(Ff6SectionLoop{loopStartTick, tick, destination, false});
+
+            if (ct && options.ctContinuation) {
+              std::uint32_t chosenExit = 0;
+              if (std::find(track.ctExitDestinations.begin(), track.ctExitDestinations.end(), next) !=
+                      track.ctExitDestinations.end() &&
+                  !state.usedExits.contains(next)) {
+                chosenExit = next;
+              } else {
+                for (const std::uint32_t candidate : track.ctExitDestinations) {
+                  if (candidate >= regionStart && candidate < regionEnd &&
+                      !state.usedExits.contains(candidate) &&
+                      !state.visitedAtDepth0.contains(candidate)) {
+                    chosenExit = candidate;
+                    break;
+                  }
+                }
+              }
+              if (chosenExit != 0) {
+                track.sectionLoops.back().continuedAfter = true;
+                state.usedExits.insert(chosenExit);
+                if (track.ctContinuationRomAddress == 0) {
+                  track.ctContinuationRomAddress = chosenExit;
+                  track.ctLoopEndTick = tick;
+                  track.loopRomAddress = destination;
+                  track.loopTick = loopStartTick;
+                }
+                track.continuationTicks.push_back(tick);
+                state.visitedCurrentPass.clear();
+                pc = chosenExit;
+                continue;
+              }
+            } else if (!ct && !bsg && options.ff6Continuation && options.cpuJumpBranch == 0) {
+              std::uint32_t chosenExit = 0;
+              for (const std::uint32_t candidate : track.ff6ExitDestinations) {
+                if (candidate >= regionStart && candidate < regionEnd &&
+                    !state.usedExits.contains(candidate) &&
+                    !state.visitedAtDepth0.contains(candidate)) {
+                  chosenExit = candidate;
+                  break;
+                }
+              }
+              if (chosenExit != 0) {
+                track.sectionLoops.back().continuedAfter = true;
+                state.usedExits.insert(chosenExit);
+                track.continuationTicks.push_back(tick);
+                state.visitedCurrentPass.clear();
+                pc = chosenExit;
                 continue;
               }
             }
+
+            track.loopRomAddress = destination;
+            track.loopTick = loopStartTick;
             track.end = Ff6TrackEnd::GotoLoop;
             done = true;
             break;
@@ -1405,7 +1496,7 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           track.cpuJumpDestinations.push_back(destination);
           out.cpuJumpSites++;
 
-          if (options.cpuJumpBranch == 0) {
+          if (options.cpuJumpBranch == 0 && !options.ff6Continuation) {
             track.end = Ff6TrackEnd::CpuJump;
             track.stoppedOnCpuJump = true;
             track.endRomAddress = pc;
@@ -1418,6 +1509,15 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
                                    "alone (docs/51)");
             done = true;
             break;
+          } else if (options.cpuJumpBranch == 0 && options.ff6Continuation) {
+            // Record the `$FC` exit destination and fall through so the current tier plays out to its
+            // `$F6` loop point before continuing into this destination (no truncated tiers).
+            if (std::find(track.ff6ExitDestinations.begin(), track.ff6ExitDestinations.end(), destination) ==
+                track.ff6ExitDestinations.end()) {
+              track.ff6ExitDestinations.push_back(destination);
+            }
+            pc += 3;
+            continue;
           } else if (options.cpuJumpBranch == 1) {
             // Fall through: treat CPU bit as 0, continue to the section's loop
             pc += 3;

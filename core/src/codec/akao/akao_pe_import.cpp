@@ -533,6 +533,103 @@ class GlobalTempoMap {
   std::vector<TempoPoint> points_;
 };
 
+struct CondTransition {
+  int cond = 0;
+  std::int32_t atTick = 0;
+};
+
+int currentScheduleCond(const std::vector<CondTransition>& schedule, std::int32_t tick) noexcept {
+  int c = 0;
+  for (const CondTransition& t : schedule) {
+    if (tick >= t.atTick) c = t.cond;
+  }
+  return c;
+}
+
+struct ConditionDiscovery {
+  std::vector<int> multiTrackConds;
+  std::vector<std::set<int>> trackConds;
+};
+
+ConditionDiscovery discoverMultiTrackConditions(const Context& ctx,
+                                                const std::vector<std::uint32_t>& starts) {
+  ConditionDiscovery out;
+  out.trackConds.resize(starts.size());
+  const std::size_t length = ctx.seq.size();
+  std::map<int, std::set<std::size_t>> tracksByCond;
+
+  for (std::size_t t = 0; t < starts.size(); ++t) {
+    std::vector<bool> visited(length, false);
+    std::vector<std::uint32_t> stack;
+    if (starts[t] < length) stack.push_back(starts[t]);
+
+    while (!stack.empty()) {
+      const std::uint32_t cur = stack.back();
+      stack.pop_back();
+      if (cur >= length || visited[cur]) continue;
+      visited[cur] = true;
+
+      const std::uint8_t op = ctx.seq[cur];
+      if (op <= 0x99) {
+        if (cur + 1 < length) stack.push_back(cur + 1);
+        continue;
+      }
+      if (op <= 0x9F) continue;
+      if (op == 0xFC) {
+        if (cur + 1 >= length) continue;
+        const std::uint8_t sub = ctx.seq[cur + 1];
+        const SubOp info = subOperands(sub);
+        if (!info.known) continue;
+        const std::uint32_t operandsAt = cur + 2;
+        const std::uint32_t after = operandsAt + info.operands;
+        if (after > length) continue;
+        const std::uint8_t* raw = ctx.seq.data() + operandsAt;
+        if (sub == 0x06) {
+          const auto rel = static_cast<std::int16_t>(le16(raw));
+          const auto tgt = static_cast<std::int64_t>(after) + rel;
+          if (tgt >= 0 && tgt < static_cast<std::int64_t>(length)) {
+            stack.push_back(static_cast<std::uint32_t>(tgt));
+          }
+          continue;
+        }
+        if (sub == 0x07) {
+          const int cond = static_cast<int>(raw[0]);
+          const auto rel = static_cast<std::int16_t>(le16(raw + 1));
+          const auto tgt = static_cast<std::int64_t>(after) + rel;
+          if (cond > 0 && tgt >= 0 && tgt + 4 <= static_cast<std::int64_t>(length)) {
+            const auto targetU32 = static_cast<std::uint32_t>(tgt);
+            // Ignore dummy targets that jump into empty 00-byte padding (e.g. `216 Someone Calls Memorias`).
+            const bool zeroPadding = ctx.seq[targetU32] == 0 && ctx.seq[targetU32 + 1] == 0 &&
+                                     ctx.seq[targetU32 + 2] == 0 && ctx.seq[targetU32 + 3] == 0;
+            if (!zeroPadding) {
+              tracksByCond[cond].insert(t);
+              out.trackConds[t].insert(cond);
+              stack.push_back(targetU32);
+            }
+          }
+        }
+        if (after < length) stack.push_back(after);
+        continue;
+      }
+      if (op == 0xE0) {
+        if (cur + 1 < length) stack.push_back(cur + 1);
+        continue;
+      }
+      std::uint8_t operands = 0;
+      if (!baseOperands(op, operands)) continue;
+      const std::uint32_t after = cur + 1 + operands;
+      if (after > length) continue;
+      if (op == 0xA0) continue;
+      if (after < length) stack.push_back(after);
+    }
+  }
+
+  for (const auto& [cond, tracks] : tracksByCond) {
+    if (tracks.size() >= 2) out.multiTrackConds.push_back(cond);
+  }
+  return out;
+}
+
 struct TrackAnalysis {
   bool ended = false;
   bool loops = false;
@@ -544,14 +641,13 @@ struct TrackAnalysis {
   std::int32_t loopEndTick = 0;
   std::int32_t period = 0;
   std::vector<TempoPoint> tempoPoints;
-  int candidateBreakoutCond = -1;
-  std::int32_t candidateHoldingPeriod = 0;
 };
 
-// Walk one track once in true execution order (executing 0xC8..0xC9 counted loops and 0xFC 0x06
-// jumps faithfully) to discover its exact intro/loop/end structure and tempo events.
-TrackAnalysis analyzeTrack(const Context& ctx, std::uint32_t start, int breakoutCond,
-                           std::int32_t breakoutTargetTick) {
+// Walk one track once in true execution order (executing 0xC8..0xC9 counted loops, 0xFC 0x06
+// jumps, and scheduled 0xFC 0x07 transitions) to discover its intro/loop/end structure and tempo events.
+TrackAnalysis analyzeTrack(const Context& ctx, std::uint32_t start,
+                           const std::vector<CondTransition>& schedule,
+                           const std::set<int>& trackConds) {
   TrackAnalysis out;
   const std::size_t length = ctx.seq.size();
   std::vector<std::int32_t> seenAtDepth0(length, -1);
@@ -560,11 +656,15 @@ TrackAnalysis analyzeTrack(const Context& ctx, std::uint32_t start, int breakout
     std::uint16_t count = 0;
   };
   std::vector<LoopFrame> loopStack;
-  struct CondJump {
-    std::uint8_t cond = 0;
-    std::uint32_t target = 0;
-  };
-  std::vector<CondJump> condJumps;
+
+  int targetCond = 0;
+  std::int32_t targetScheduleTick = 0;
+  for (const CondTransition& tr : schedule) {
+    if (trackConds.contains(tr.cond)) {
+      targetCond = tr.cond;
+      targetScheduleTick = tr.atTick;
+    }
+  }
 
   std::uint32_t cur = start;
   std::int32_t tick = 0;
@@ -572,8 +672,7 @@ TrackAnalysis analyzeTrack(const Context& ctx, std::uint32_t start, int breakout
   std::uint8_t oneTime = 0;
   std::uint8_t deltaOverwrite = 0;
   bool useOneTime = false;
-  bool brokeOut = false;
-  std::uint32_t lastBackEdgeCur = 0;
+  int tookCond = 0;
   auto curTempoWord = static_cast<std::uint16_t>(std::lround(80.0 * kV2TempoDivisor));
 
   for (std::size_t step = 0; step < kMaxAnalysisSteps; ++step) {
@@ -582,19 +681,12 @@ TrackAnalysis analyzeTrack(const Context& ctx, std::uint32_t start, int breakout
       out.endTick = tick;
       break;
     }
-    if (loopStack.empty() && (breakoutCond < 0 || brokeOut || tick > breakoutTargetTick + 4096)) {
+    const bool inTargetPhase =
+        (tookCond == targetCond) || (targetCond > 0 && tick > targetScheduleTick + 65536);
+    if (loopStack.empty() && inTargetPhase) {
       if (seenAtDepth0[cur] >= 0) {
         const std::int32_t ls = seenAtDepth0[cur];
         const std::int32_t period = tick - ls;
-        if (breakoutCond < 0 && period > 0 && period <= 768) {
-          for (const CondJump& cj : condJumps) {
-            if (cj.target > lastBackEdgeCur && cj.target < length && seenAtDepth0[cj.target] < 0) {
-              out.candidateBreakoutCond = static_cast<int>(cj.cond);
-              out.candidateHoldingPeriod = period;
-              break;
-            }
-          }
-        }
         if (period <= 0) {
           out.ended = true;
           out.endTick = tick;
@@ -697,24 +789,20 @@ TrackAnalysis analyzeTrack(const Context& ctx, std::uint32_t start, int breakout
             out.endTick = tick;
             return out;
           }
-          if (rel < 0) lastBackEdgeCur = cur;
           cur = static_cast<std::uint32_t>(tgt);
           continue;
         }
         case 0x07: {
           const auto rel = static_cast<std::int16_t>(le16(raw + 1));
           const auto tgt = static_cast<std::int64_t>(after) + rel;
-          if (tgt >= 0 && tgt < static_cast<std::int64_t>(length)) {
-            const auto targetU32 = static_cast<std::uint32_t>(tgt);
-            condJumps.push_back({raw[0], targetU32});
-            if (breakoutCond >= 0 && !brokeOut && static_cast<int>(raw[0]) == breakoutCond &&
-                tick >= breakoutTargetTick) {
-              loopStack.clear();
-              std::fill(seenAtDepth0.begin(), seenAtDepth0.end(), -1);
-              brokeOut = true;
-              cur = targetU32;
-              continue;
-            }
+          const int cond = static_cast<int>(raw[0]);
+          if (tgt >= 0 && tgt < static_cast<std::int64_t>(length) &&
+              currentScheduleCond(schedule, tick) >= cond && cond > tookCond) {
+            loopStack.clear();
+            std::fill(seenAtDepth0.begin(), seenAtDepth0.end(), -1);
+            tookCond = cond;
+            cur = static_cast<std::uint32_t>(tgt);
+            continue;
           }
           break;
         }
@@ -814,8 +902,7 @@ struct TrackWalkPlan {
   bool emitLoopMarkers = false;
   std::int32_t loopStartTick = 0;
   std::int32_t targetEndTick = 0;
-  int breakoutCond = -1;
-  std::int32_t breakoutTargetTick = 0;
+  std::vector<CondTransition> schedule;
   const GlobalTempoMap* tempoMap = nullptr;
   std::size_t maxEvents = kMaxEventsPerTrack;
 };
@@ -922,7 +1009,7 @@ TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackIndex,
       kSyntheticLoopOffsetBase + static_cast<std::uint32_t>(trackIndex) * 2u;
   const std::uint32_t caOffset = c8Offset + 1u;
   bool loopStartEmitted = false;
-  bool brokeOut = false;
+  int tookCond = 0;
 
   auto emitLoopStartSnapshot = [&](std::int32_t atTick) {
     track.events.push_back(makeEvent(c8Offset, 0xC8, 0, nullptr, atTick));
@@ -1253,13 +1340,14 @@ TrackResult walkTrack(Context& ctx, std::uint32_t start, std::size_t trackIndex,
           cur = static_cast<std::uint32_t>(tgt);
           continue;
         }
-        case 0x07: {  // CpuConditionalJump -> taken only when Pass 1 detected a holding-loop breakout
+        case 0x07: {  // CpuConditionalJump -> taken along the song-wide phase schedule
           const auto relative = static_cast<std::int16_t>(le16(raw + 1));
           const auto tgt = static_cast<std::int64_t>(after) + relative;
-          if (plan.breakoutCond >= 0 && !brokeOut && static_cast<int>(raw[0]) == plan.breakoutCond &&
-              tick >= plan.breakoutTargetTick && tgt >= 0 && tgt < static_cast<std::int64_t>(length)) {
+          const int cond = static_cast<int>(raw[0]);
+          if (tgt >= 0 && tgt < static_cast<std::int64_t>(length) &&
+              currentScheduleCond(plan.schedule, tick) >= cond && cond > tookCond) {
             loopStack.clear();
-            brokeOut = true;
+            tookCond = cond;
             cur = static_cast<std::uint32_t>(tgt);
             continue;
           }
@@ -1598,27 +1686,49 @@ Result<PeImport> importPe(std::span<const std::uint8_t> image, std::uint32_t ima
   const int trackLimit = std::max(1, std::min(options.maxModelTracks, kMaxModelTracks));
   const int trackCount = std::min(info.tracks, trackLimit);
 
-  // Pass 1: analyze every track in true execution order (0xC8..0xC9 executed, 0xFC 0x06 followed)
-  // to discover loop bounds, periods, global tempo map, and any holding-loop 0xFC 0x07 breakout.
+  // Pass 1: discover multi-track `0xFC 0x07` phase transitions (e.g. `209 UB.psf`) and analyze
+  // every track cleanly up through the final phase.
+  std::vector<std::uint32_t> trackStarts;
+  trackStarts.reserve(static_cast<std::size_t>(trackCount));
+  for (int t = 0; t < trackCount; ++t) {
+    trackStarts.push_back(info.trackStarts[static_cast<std::size_t>(t)]);
+  }
+  const ConditionDiscovery conds = discoverMultiTrackConditions(ctx, trackStarts);
+  std::vector<CondTransition> schedule;
+  for (std::size_t idx = 0; idx < conds.multiTrackConds.size(); ++idx) {
+    const int nextCond = conds.multiTrackConds[idx];
+    std::int32_t phaseLoopStart = 0;
+    std::int32_t phaseEnd = 0;
+    bool haveLoop = false;
+    for (int t = 0; t < trackCount; ++t) {
+      const TrackAnalysis a =
+          analyzeTrack(ctx, trackStarts[static_cast<std::size_t>(t)], schedule,
+                       conds.trackConds[static_cast<std::size_t>(t)]);
+      if (a.loops && a.loopEndTick > phaseEnd) {
+        phaseLoopStart = std::max(phaseLoopStart, a.loopStartTick);
+        phaseEnd = a.loopEndTick;
+        haveLoop = true;
+      }
+    }
+    if (!haveLoop) break;
+    if (phaseLoopStart < phaseEnd) {
+      sequence.markers.push_back(SequenceMarker{
+          phaseLoopStart,
+          "Loop (Phase " + std::to_string(idx + 1) + ")",
+          "0xFC 0x06 loop " + std::to_string(phaseLoopStart) + ".." + std::to_string(phaseEnd)});
+    }
+    sequence.markers.push_back(SequenceMarker{
+        phaseEnd,
+        "0xFC 0x07 Phase " + std::to_string(nextCond),
+        "phase transition at tick " + std::to_string(phaseEnd)});
+    schedule.push_back(CondTransition{nextCond, phaseEnd});
+  }
+
   std::vector<TrackAnalysis> analyses;
   analyses.reserve(static_cast<std::size_t>(trackCount));
-  int breakoutCond = -1;
-  std::int32_t breakoutHoldingPeriod = 0;
   for (int t = 0; t < trackCount; ++t) {
-    TrackAnalysis a = analyzeTrack(ctx, info.trackStarts[static_cast<std::size_t>(t)], -1, 0);
-    if (a.candidateBreakoutCond >= 0 && breakoutCond < 0) {
-      breakoutCond = a.candidateBreakoutCond;
-      breakoutHoldingPeriod = a.candidateHoldingPeriod;
-    }
-    analyses.push_back(std::move(a));
-  }
-  const std::int32_t breakoutTargetTick = breakoutCond >= 0 ? breakoutHoldingPeriod * 3 : 0;
-  if (breakoutCond >= 0) {
-    for (int t = 0; t < trackCount; ++t) {
-      analyses[static_cast<std::size_t>(t)] =
-          analyzeTrack(ctx, info.trackStarts[static_cast<std::size_t>(t)], breakoutCond,
-                       breakoutTargetTick);
-    }
+    analyses.push_back(analyzeTrack(ctx, trackStarts[static_cast<std::size_t>(t)], schedule,
+                                    conds.trackConds[static_cast<std::size_t>(t)]));
   }
 
   std::vector<TempoPoint> allTempoPoints;
@@ -1663,6 +1773,10 @@ Result<PeImport> importPe(std::span<const std::uint8_t> image, std::uint32_t ima
       const std::int32_t fromSec = tempoMap.ticksForSeconds(windowSec);
       sharedTargetTicks = std::max(songLoopStart + maxPeriod, fromSec);
     }
+    sequence.markers.push_back(SequenceMarker{
+        songLoopStart,
+        "0xFC 0x06 Loop",
+        "loop " + std::to_string(songLoopStart) + ".." + std::to_string(sharedTargetTicks)});
   }
 
   // Pass 2: emit every track cleanly into the model using the shared loop or lockstep unroll.
@@ -1674,8 +1788,7 @@ Result<PeImport> importPe(std::span<const std::uint8_t> image, std::uint32_t ima
     plan.emitLoopMarkers = a.loops && commensurateLoop;
     plan.loopStartTick = songLoopStart;
     plan.targetEndTick = sharedTargetTicks;
-    plan.breakoutCond = breakoutCond;
-    plan.breakoutTargetTick = breakoutTargetTick;
+    plan.schedule = schedule;
     plan.tempoMap = &tempoMap;
 
     TrackResult walked = walkTrack(ctx, info.trackStarts[static_cast<std::size_t>(t)],

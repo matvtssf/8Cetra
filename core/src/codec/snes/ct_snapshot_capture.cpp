@@ -65,6 +65,8 @@ constexpr std::uint16_t kDpDelta = 0x0000;
 constexpr std::uint16_t kDpTrackCursors = 0x0002;
 constexpr std::uint16_t kDpSfxCursor0 = 0x1E;
 constexpr std::uint16_t kDpSfxCursor1 = 0x20;
+// Active SFX voice bitmask (`tset1/tclr1 !$005b` at ARAM $0634/$063F/$0648/$0DBF); bits 6..7 = voices 7-8.
+constexpr std::uint16_t kDpSfxActiveMask = 0x5B;
 constexpr std::uint16_t kDpEffectId = 0x8E;
 
 // THE RESIDENT CT EFFECT BANK (docs/130 section 1): 256 x two LE u16 at $2F00, streams
@@ -291,8 +293,10 @@ base::Result<CtSnapshotCapture> readCtSnapshotCapture(const SpcSnapshot& snapsho
       ff6DocumentedCommandLengthsForVariant(Ff6Variant::ChronoTrigger);
   const int activeId =
       capture.effectBankPresent ? activeEffectRow(effectBlock, capture.sfxCursor, widths) : -1;
+  const bool sfxVoicesActive = (aram[kDpSfxActiveMask] & 0xC0u) != 0;
   const bool musicVoicesIdle = (capture.keyOnMask & 0x3F) == 0;
-  capture.effectCapture = activeId >= 0 && musicVoicesIdle && capture.silentVoiceCount >= 1;
+  capture.effectCapture = activeId >= 0 && sfxVoicesActive && musicVoicesIdle &&
+                          capture.silentVoiceCount >= 1;
   capture.effectId = capture.effectCapture ? activeId : -1;
 
   capture.detail =

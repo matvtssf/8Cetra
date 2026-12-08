@@ -30311,18 +30311,10 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
     opts.arrange = snesArrange_;
     opts.replaceSoundbank = replaceSnesBank_;
     const QString snesTitle = QString::fromStdString(snesEntry.title);
-    // THE MULTI-TIER `$FC` HEURISTIC IS FF6'S, NOT THE V4 FAMILY'S. It selects FF6's `cpuJumpBranch` by
-    // matching FF6's own song names ("DANCING MAD", "PHANTOM TRAIN", "ENDING THEME"), which FF6's generated
-    // table supplies. A Chrono Trigger song now has a real title too (from its matched snapshot), and one of
-    // CT's names containing that vocabulary would silently select an FF6 control-flow rule; the variant gate
-    // keeps the heuristic to the cartridge whose driver it was measured on.
-    const bool ctRomImage = akseq::codec::snes::probeFf6Rom(romBytes_).variant ==
-                            akseq::codec::snes::Ff6Variant::ChronoTrigger;
-    const bool isMultiTier =
-        !ctRomImage && (snesTitle.contains("DANCING MAD", Qt::CaseInsensitive) ||
-                        snesTitle.contains("PHANTOM TRAIN", Qt::CaseInsensitive) ||
-                        snesTitle.contains("ENDING THEME", Qt::CaseInsensitive));
-    opts.cpuJumpBranch = isMultiTier ? 3 : 0;
+    // Multi-tier FF6 songs (Dancing Mad, Phantom Train, Ending Theme) now decode all tiers linearly via
+    // `ff6Continuation` in `decodeFf6RomSongToFf7` when `cpuJumpBranch == 0`, so every tier and its
+    // interior loop points remain in the sequence without skipping parts of Tier 1 or Tier 2.
+    opts.cpuJumpBranch = 0;
 
     if (importDriver->decodeRomSong == nullptr) {
       if (error) *error = QStringLiteral("FF6 decode: this build's FF6 driver cannot decode a ROM song");

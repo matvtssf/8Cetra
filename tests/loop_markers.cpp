@@ -252,8 +252,19 @@ int main() {
       const akseq::play::ExpandedTimeline timeline = akseq::play::buildExpandedTimeline(plain.sequence);
       std::printf("  CT 102: played length %d ticks (model last note ends the song)\n",
                   timeline.musicLastTick);
-      check(timeline.musicLastTick >= 4656,
-            "A2 the played timeline reaches the loop end at least (no early cutoff at the loop point)");
+      check(timeline.musicLastTick >= 9400,
+            "A2 the played timeline reaches the full CT 102 continuation ending (~9456 ticks)");
+      bool expandedHasEndingNote = false;
+      for (const auto& track : timeline.tracks) {
+        for (const auto& e : track.events) {
+          if (e.category == akseq::codec::akao::Category::Note && e.tick >= 6000) {
+            expandedHasEndingNote = true;
+            break;
+          }
+        }
+      }
+      check(expandedHasEndingNote,
+            "A2b buildExpandedTimeline keeps CT 102's ending notes past tick 6000 (not overwritten by 0xCA padding)");
 
       // A3. THE PLAYBACK POLICY. Default (followSongLoops FALSE, the shell's setting for an import):
       // the whole song plays once and the loop range is still reported so the tab can show it.
@@ -425,19 +436,74 @@ int main() {
       check(!straight.looping(), std::string("C") + std::to_string(i) +
                                      ": the default policy plays it straight through");
       if (i == 1) {
-        // The looping split: its loop is the song's own region, and the markers name the opcode.
-        check(straight.hasLoop(), "C3 part 2 carries the song's loop");
-        check(straight.loopStartTick() == 13248, "C3b its loop starts at tick 13248");
-        check(straight.loopEndTick() >= 20160 && straight.loopEndTick() <= 20161,
-              "C3c and ends at tick 20160 (the same one-tick overhang every loop range carries)");
+        // With counted-loop-aware `$F6` forward-jump handling, retail `315b Ending Theme (part 2)` now
+        // decodes past the counted `$E2` loop to `End` at tick 55104, matching `3.15 fixed for TSSF`.
+        std::int32_t maxEnd = 0;
+        bool allEnd = true;
+        for (const auto& track : roll.sequence.tracks) {
+          maxEnd = std::max(maxEnd, track.endTick);
+          allEnd = allEnd && track.reachedEnd;
+        }
+        check(allEnd && maxEnd == 55104,
+              "C3 part 2 decodes completely to End at tick 55104 (matching 3.15 fixed)");
         check(!markersNamed(roll.sequence, "0xF6 Goto").empty(),
-              "C3d the $F6 back-edge is a named marker");
-        options.followSongLoops = true;
-        akseq::play::Player looped(roll.sequence, options);
-        check(looped.looping(), "C3e following ON wraps the looping split");
+              "C3d the $F6 jumps are named markers");
       } else {
         check(!straight.hasLoop(), "C2 part 1 has no song loop: it is a straight playthrough");
       }
+    }
+  }
+
+  // =============================================================================================
+  // D. MULTI-TIER / MULTI-LOOP CONTINUATIONS: DANCING MAD, PHANTOM TRAIN, LAVOS' THEME
+  // =============================================================================================
+  if (ff6Present) {
+    Fixture dancingMad;
+    if (loadFixture(ff6Dir, "314a Dancing Mad (part 1).spc", dancingMad)) {
+      akseq::play::PlayerOptions opts;
+      opts.sampleRate = 44100;
+      opts.loop = true;
+      opts.followSongLoops = false;
+      akseq::play::Player player(dancingMad.sequence, opts);
+      const akseq::play::ExpandedTimeline tl = akseq::play::buildExpandedTimeline(dancingMad.sequence);
+      std::printf("  314a Dancing Mad: played %d ticks, markers %zu\n",
+                  tl.musicLastTick, dancingMad.sequence.markers.size());
+      check(tl.musicLastTick >= 22000,
+            "D1 Dancing Mad decodes all 3 tiers past tick 22000 (not cut off at Tier 1's 5958)");
+      check(!player.looping(), "D1b Dancing Mad plays straight through when followSongLoops is off");
+      check(!markersNamed(dancingMad.sequence, "0xFC CpuJump").empty(),
+            "D1c Dancing Mad records $FC CpuJump markers");
+      check(!markersNamed(dancingMad.sequence, "0xF6 Loop").empty(),
+            "D1d Dancing Mad records interior $F6 loop markers");
+    }
+    Fixture train;
+    if (loadFixture(ff6Dir, "116 The Phantom Train.spc", train)) {
+      const akseq::play::ExpandedTimeline tl = akseq::play::buildExpandedTimeline(train.sequence);
+      std::printf("  116 Phantom Train: played %d ticks, markers %zu\n",
+                  tl.musicLastTick, train.sequence.markers.size());
+      check(tl.musicLastTick >= 4000,
+            "D2 Phantom Train decodes both movements past tick 4000 (not cut at 288)");
+      check(!markersNamed(train.sequence, "0xF6 Loop").empty(),
+            "D2b Phantom Train records its interior $F6 loop marker");
+    }
+  }
+  if (ctPresent && fileExists(joinPath(ctDir, "205 Lavos' Theme.spc"))) {
+    Fixture lavos;
+    if (loadFixture(ctDir, "205 Lavos' Theme.spc", lavos)) {
+      akseq::play::PlayerOptions opts;
+      opts.sampleRate = 44100;
+      opts.loop = true;
+      opts.followSongLoops = false;
+      akseq::play::Player player(lavos.sequence, opts);
+      const akseq::play::ExpandedTimeline tl = akseq::play::buildExpandedTimeline(lavos.sequence);
+      std::printf("  205 Lavos' Theme: played %d ticks, markers %zu\n",
+                  tl.musicLastTick, lavos.sequence.markers.size());
+      check(tl.musicLastTick >= 13900,
+            "D3 CT 205 Lavos' Theme decodes both loops past tick 13900 (not cut at 7776)");
+      check(!player.looping(), "D3b Lavos' Theme plays straight through when followSongLoops is off");
+      check(!markersNamed(lavos.sequence, "0xF6 Loop").empty() &&
+                !markersNamed(lavos.sequence, "0xFA CpuJump").empty(),
+            "D3c Lavos' Theme records interior loop and $FA markers");
     }
   }
 
