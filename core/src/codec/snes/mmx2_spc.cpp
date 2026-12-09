@@ -425,6 +425,14 @@ base::Result<Mmx2Song> decodeMmx2Aram(std::span<const std::uint8_t> aram) {
   song.headTempoFieldLo = static_cast<std::uint8_t>(headTempo & 0xFF);
   song.headBpm = mmx2BpmFor(headTempo);
 
+  // THE STATUS BAR'S NOTE COUNT reads Sequence::noteCount (the Lufia/N-SPC decoders fill it the
+  // same way); a reader that leaves it 0 shows "8 tracks | 0 notes" under a full piano roll.
+  for (const Track& tr : song.sequence.tracks) {
+    for (const Event& ev : tr.events) {
+      if (ev.category == Category::Note) ++song.sequence.noteCount;
+    }
+  }
+
   // ---- echo boot state (docs/237 §237.7): EVOL $B0/$50, MVOL $70; presets [?] ----
   song.sequence.snesEcho.present = true;
   song.sequence.snesEcho.enabled = true;

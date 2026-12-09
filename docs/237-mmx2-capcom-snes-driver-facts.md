@@ -58,7 +58,7 @@ Every factual cell cites the research doc section or the census command that rep
 | 8 | 17-pt volume / 22-pt pan curves, verbatim at `$0C6C`/`$0C7D` | `[V]` | 237.6 |
 | 9 | LFO types 0/1/2/3; rate step 1000/16384 Hz | `[C-vgmtrans, receipt]` | 237.7 |
 | 10 | 8 voices, 1:1 with tracks | `[V]` | 237.7 |
-| 11 | 42-row instrument table @ `$39C8`; DIR `$39`; pitch law `pitch = instrPitch × semTab[s] >> 12` (`$0D85`, C=`$10BE`) | `[V]` | 237.6 |
+| 11 | instrument table @ `$39C8` (rows 0-41 shared; 42-47 per-song tail, blanks possible; Title carries 47 valid, corpus programs 0..47); DIR `$39`; pitch law `pitch = instrPitch × semTab[s] >> 12` (`$0D85`, C=`$10BE`) | `[V]` | 237.6/237.10a |
 | 12 | SFX = ROM `$89:8C34+` cluster, same format, 27 one-shots — deferred | `[V]` decode | 237.5/237.9 |
 | 13 | no name tables in the driver/ROM (evidence-based naming only) | `[V]` absence | 237.8 |
 

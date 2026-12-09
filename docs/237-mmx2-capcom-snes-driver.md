@@ -157,8 +157,13 @@ name.** Result on the 32 dumps:
   `$10B0` for that neutral C after its low-nibble pitch quantization" — `$10BE` truncated to nibble
   = `$10B0`, −5.66 cents). Pitch law: `DSP P(reg) = instrumentPitch × table[semitone] >> 12`.
   **`$085F × 2 = $10BE`** — the table spans exactly one octave, C to C.
-- **Instrument table [V]** — `$39C8`, 42 valid 6-byte rows `srcn ADSR1 ADSR2 GAIN pitchHi pitchLo`
-  (blank slots of `$00/$FF` skipped — VGMTrans notes MMX2 specifically has these). Sample per SRCN
+- **Instrument table [V]** — `$39C8`, 6-byte rows `srcn ADSR1 ADSR2 GAIN pitchHi pitchLo`
+  (blank slots of `$00/$FF` skipped — VGMTrans notes MMX2 specifically has these).
+  **CORRECTED 2026-12-08 (the --spc round): rows 0-41 are byte-constant across the corpus, but
+  rows 42-47 are a PER-SONG TAIL — the byte-constant map's `$3AC4-$3AE8` hole is exactly this
+  region.** The Title Screen dump carries 47 valid rows (0-44, blank slot 45, 46-47), which
+  matches the corpus program range 0..47; the earlier "42 rows" figure was one dump's count.
+  The reader scans per snapshot, which is what the bank builder wants. Sample per SRCN
   from DIR page `$39`; all 42 rows' (start ≤ loop, (loop−start) % 9 == 0) hold. Pitch field
   histogram: `0200 02D0 0300 0320 03C0 0400 0760 07A8 0900 1200 1210` — `$0400` (quarter-rate =
   ~8 kHz samples) dominates the melodic rows; `1200/1210` rows are the over-rate ones.
@@ -206,6 +211,19 @@ name.** Result on the 32 dumps:
 - Sample bank: DIR page matches ROM at file `$04A7C7`; BRR rows sit verbatim in ROM around it.
   Bank bounds = DIR min start → max loop end across the 48 entries (last DIR rows are `$FFFF`
   residue — the reader stops at the first zero/FFFF row).
+
+## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
+
+The shell route landed (`openSpcBytes` probe block + `openMmx2Spc`, the Lufia route's shape) and
+the first `--spc` check caught a REAL defect the unit gates could not see: the route landed the
+8-track model correctly, but the session's output target — with no writer under `mmx2` — fell to
+ff7, and the load path's chord adaptation (`maybeOfferTargetAdaptation` →
+`applyAdaptedHubToSession`) REPLACED the document with an ff7-shaped hub projection: the report
+showed 24 single-note tracks of "Instrument 46" where the driver decoded 8. The screenshot is the
+receipt (`scratch/mmx2/open_mmx2.png` vs `open_mmx2_fixed.png`). The fix is the SD2 precedent
+(docs/133): a `PendingSnesOutputDriver` stub registered under the `mmx2` id so the same-id target
+rule resolves to the family itself and the adaptation path never fires. The catalogue row's
+`writesSpcSnapshot` stays FALSE until a real writer emits bytes.
 
 ## 237.9 Open facts (`[?]`)
 

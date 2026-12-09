@@ -1457,6 +1457,13 @@ const Sd2SuzukiOutputDriver kSd3Output{"sd3", config::AkaoVersion::SuzukiSnes};
 const Sd2SuzukiOutputDriver kSmrpgOutput{"smrpg", config::AkaoVersion::SuzukiSnes};
 const LufiaOutputDriver kLufia1Output{"lufia1", config::AkaoVersion::LufiaSnes};
 const LufiaOutputDriver kLufia2Output{"lufia2", config::AkaoVersion::LufiaSnes};
+// MEGA MAN X2 (docs/237): the pending stub closes the list the same way — an `mmx2` source
+// resolves to itself through the same-id rule, never ff7. THIS IS NOT COSMETIC: with no writer,
+// an MMX2 session's target fell to ff7 and the load path's chord adaptation REPLACED the
+// landed document with an ff7-shaped hub projection (measured 2026-12-08: the --spc report
+// showed 24 single-note tracks where the driver decoded 8). The catalogue row's
+// `writesSpcSnapshot` stays FALSE until a real writer emits bytes.
+const PendingSnesOutputDriver kMmx2Output{"mmx2", "Mega Man X2", config::AkaoVersion::CapcomSnesV3};
 
 }  // namespace
 
@@ -1504,6 +1511,7 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
                                                  &kFfxOutput, &kActraiserOutput, &kActraiser2Output,
                                                  &kSmwOutput, &kSd2Output, &kSd3Output,
                                                  &kSmrpgOutput, &kLufia1Output, &kLufia2Output,
+                                                 &kMmx2Output,
                                                  builtinItOutputDriver(),
                                                  // NINTENDO 64 (docs/165-170): the sequence writer + anchor
                                                  // passthrough. Appended last, so the lowest-target fallback

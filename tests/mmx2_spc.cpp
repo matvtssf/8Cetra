@@ -8,6 +8,7 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/mmx2_spc.h"
+#include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/mmx2_to_akao.h"
 #include "akseq/play/akao_bank.h"
 
@@ -177,8 +178,7 @@ bool testSynthetic() {
 
   // THE BRIDGE.
   codec::snes::Mmx2TargetOptions options;
-  const std::vector<std::int32_t> programMap = {0};
-  options.programMap = &programMap;
+  options.programMap = {0};
   options.headTempoPeriod = codec::snes::mmx2TempoPeriodFor(0x0200);
   const codec::snes::Mmx2TargetSong bridged = codec::snes::mmx2ToAkao(song.sequence, options);
   expect(bridged.sequence.driver == codec::akao::SourceDriver::Akao, "bridge emits Akao driver");
@@ -253,6 +253,21 @@ bool testCorpus() {
   std::size_t totalNotes = 0;
   for (const auto& p : spcs) {
     const std::vector<std::uint8_t> bytes = readFile(p);
+    // THE SHELL'S PARSE PATH, not just the codec's: openSpcBytes hands loadSpc()'s SpcFile views
+    // to probeMmx2Spc, so the gate must prove THAT route recognises every dump too. (The first
+    // --spc run fell through to a generic reader; this check is how the routing bug gets caught
+    // without an app launch.)
+    const auto loaded = codec::snes::loadSpc(bytes);
+    expect(loaded.ok(), "loadSpc accepts the snapshot");
+    if (loaded.ok()) {
+      const codec::snes::Mmx2Probe viaShell =
+          codec::snes::probeMmx2Spc(loaded.value.aram, loaded.value.dsp);
+      if (!viaShell.isMmx2) {
+        std::printf("FAIL: %s: shell-route probe did not recognise the driver (%s)\n",
+                    p.filename().string().c_str(), viaShell.reason.c_str());
+        ++g_failures;
+      }
+    }
     const auto decoded = codec::snes::decodeMmx2Spc(bytes);
     if (!decoded.ok()) {
       std::printf("FAIL: %s refused: %s\n", p.filename().string().c_str(),
@@ -261,6 +276,20 @@ bool testCorpus() {
       continue;
     }
     ++decodedOk;
+    // ROUTE GROUND TRUTH: the app's --spc report once showed 24 tracks / 47 bank rows where the
+    // format has 8 and 42. Print the decode's own shapes for the file the app opened, so a
+    // divergence between the gate and the app is visible instead of inferred.
+    if (p.filename().string().find("03 Title") != std::string::npos) {
+      std::size_t noteCount = 0;
+      for (const auto& tr : decoded.value.sequence.tracks) {
+        for (const auto& ev : tr.events) {
+          if (ev.category == codec::akao::Category::Note) ++noteCount;
+        }
+      }
+      std::printf("title-screen decode: tracks=%zu instruments=%zu notes=%zu loopTick=%d\n",
+                  decoded.value.sequence.tracks.size(), decoded.value.instruments.size(),
+                  noteCount, decoded.value.loopStartTick);
+    }
     for (const auto& tr : decoded.value.sequence.tracks) {
       for (const auto& ev : tr.events) {
         if (ev.category == codec::akao::Category::Unknown) ++unknownEvents;
