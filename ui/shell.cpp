@@ -118,6 +118,7 @@
 #include "akseq/codec/snes/snescart_rom.h"   // SD2/SD3/SMRPG cartridge tables (docs/133/134)
 #include "akseq/codec/snes/snes_cart_header.h"  // the cartridge's own internal title, for the GAME row
 #include "akseq/codec/snes/lufia_spc.h"      // Neverland SNES (Lufia 1/2) SPC probe & decoder (docs/179)
+#include "akseq/codec/snes/mmx2_spc.h"       // Mega Man X2 (Capcom SNES V3) SPC probe & decoder (docs/237)
 #include "akseq/codec/snes/lufia_rom.h"      // Neverland SNES (Lufia 1/2 / Estpolis Denki 1/2) ROM loader (docs/179)
 #include "akseq/codec/snes/lufia_to_akao.h"  // Neverland SNES -> AKAO playback bridge (docs/179)
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
@@ -188,6 +189,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QHash>
 #include <QTemporaryDir>
 #include <QFileSystemWatcher>
 #include <QFile>
@@ -10785,6 +10787,24 @@ void MainWindow::rebuildRecentMenus() {
       auto* empty = recentSongMenu_->addAction(uiText("menu.file.recent.empty"));
       empty->setEnabled(false);
     } else {
+      // TITLES COLLIDE ACROSS SOURCES (2026-12-07, the user's "I see SEQ_STAFFROLL twice"): FF6's own
+      // staff roll (kind snes, from the cartridge's table) and the Mega Man 9 staff-roll GROUP (kind gc,
+      // "Open Group") both display exactly "SEQ_STAFFROLL", and a menu that shows the same text twice
+      // cannot tell the user which click loads which song — the report was filed as "the second version
+      // doesn't load anything". The rows are genuinely different entries (their kind+row+source differ),
+      // so this is a display problem, not a dedupe one: for a label that appears more than once, every
+      // row carrying it shows the source's own file name beside it. The persisted label is untouched —
+      // only the menu text widens, and only on a collision.
+      QHash<QString, int> labelUses;
+      for (const auto& entry : recentSongs_) {
+        QString label = QString::fromStdString(entry.label);
+        if (label.isEmpty()) {
+          const std::filesystem::path fsPath =
+              akseq::ui::songPath(QString::fromStdString(entry.sourcePath));
+          label = akseq::ui::pathText(fsPath.filename());
+        }
+        ++labelUses[label];
+      }
       for (std::size_t i = 0; i < recentSongs_.size(); ++i) {
         const auto entry = recentSongs_[i];
         QString label = QString::fromStdString(entry.label);
@@ -10792,6 +10812,14 @@ void MainWindow::rebuildRecentMenus() {
           const std::filesystem::path fsPath =
               akseq::ui::songPath(QString::fromStdString(entry.sourcePath));
           label = akseq::ui::pathText(fsPath.filename());
+        }
+        if (labelUses.value(label, 0) > 1) {
+          const std::filesystem::path fsPath =
+              akseq::ui::songPath(QString::fromStdString(entry.sourcePath));
+          const QString sourceName = akseq::ui::pathText(fsPath.filename());
+          if (!sourceName.isEmpty() && !label.contains(sourceName, Qt::CaseInsensitive)) {
+            label = QStringLiteral("%1 — %2").arg(label, sourceName);
+          }
         }
         auto* action = recentSongMenu_->addAction(
             QStringLiteral("%1. %2").arg(static_cast<int>(i + 1)).arg(label));
@@ -18650,6 +18678,8 @@ static std::string spcPreviewSourceId(const std::filesystem::path& path) {
   if (lufia.isLufia && lufia.version != snes::LufiaVersion::Unknown) {
     return snes::lufiaVersionId(lufia.version);
   }
+  const auto mmx2 = snes::probeMmx2Spc(spc.value.aram, spc.value.dsp);
+  if (mmx2.isMmx2) return "mmx2";
   const auto v4 = snes::probeFf6SpcAram(spc.value.aram);
   if (v4.isFf6) {
     // THE V4 FAMILY HAS THREE MINORS NOW (docs/94, docs/137), and this id is what the Song List's target
@@ -19177,6 +19207,47 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
         return true;
       }
       snes::LufiaTargetSong bridged = snes::lufiaToAkao(song.sequence, bridge);
+      if (bridged.sequence.tracks.empty()) return false;
+      sequence = std::move(bridged.sequence);
+      akseq::play::PlayerOptions options;
+      options.sampleRate = sampleRate;
+      options.bank = bank;
+      options.image = flattened_;
+      options.loop = true;
+      applyPreviewOutputTarget(options, targetDriver);
+      auto player = std::make_unique<akseq::play::Player>(sequence, options);
+      playback_.playSandbox(std::move(player));
+      previewPlaying_ = true;
+      if (transport_ != nullptr) transport_->setHasSong(false);
+      songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+      if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+      return true;
+    }
+  }
+  // ---- A MEGA MAN X2 SNAPSHOT PREVIEWS THROUGH ITS OWN READER AND ENGINE (docs/237) ----------------
+  // THE LANDED MODEL IS THE PREVIEW (the loaded session's engine route): startSdspPreviewEngine
+  // plans from the source bytes the same way buildSdspEngine does; the bridged AKAO copy stays
+  // for the documented Player fallback only.
+  {
+    const snes::Mmx2Probe mmx2 = snes::probeMmx2Spc(spc.value.aram, spc.value.dsp);
+    if (mmx2.isMmx2) {
+      base::Result<snes::Mmx2Song> decoded = snes::decodeMmx2Spc(bytes);
+      if (!decoded.ok()) return false;
+      snes::Mmx2Song song = std::move(decoded.value);
+      std::vector<std::int32_t> mmx2ProgramMap;
+      bank = akseq::play::buildMmx2SpcBankForImport(bytes, song, &mmx2ProgramMap, &bankDetail);
+      akseq::codec::akao::Sequence mmx2PreviewModel = song.sequence;
+      mmx2PreviewModel.headTempoPeriod = snes::mmx2TempoPeriodFor(
+          static_cast<std::uint16_t>((song.headTempoFieldHi << 8) | song.headTempoFieldLo));
+      if (startSdspPreviewEngine(mmx2PreviewModel, bank, "mmx2", bytes, sampleRate)) {
+        return true;
+      }
+      snes::Mmx2TargetOptions bridge;
+      bridge.programMap = std::move(mmx2ProgramMap);
+      bridge.loopStartTick = song.loopStartTick;
+      bridge.loopEndTick = song.loopEndTick;
+      bridge.headTempoPeriod = mmx2PreviewModel.headTempoPeriod.value_or(0);
+      snes::Mmx2TargetSong bridged = snes::mmx2ToAkao(song.sequence, bridge);
       if (bridged.sequence.tracks.empty()) return false;
       sequence = std::move(bridged.sequence);
       akseq::play::PlayerOptions options;
@@ -27437,7 +27508,14 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
                               const QString& label, bool replaceBank, bool fromRom) {
   // THE ROUTE A `--replace-bank` OR A ROM IMPORT TAKES HAS NO IT VELOCITY EXTENSION (docs/138 §4.6).
   clearVelocityExtension();
-  if (!label.isEmpty()) songDisplayTitle_ = label.toStdString();
+  if (!label.isEmpty()) {
+    songDisplayTitle_ = label.toStdString();
+  } else {
+    // A TAG-LESS SNAPSHOT MUST NOT INHERIT THE PREVIOUS DOCUMENT'S TITLE (2026-12-07, the FF6 leak's
+    // law): clear it so `currentSongLabel()` falls back to the honest "[source] title" shape this
+    // function assembles from the decode, rather than answering with whatever was loaded before.
+    songDisplayTitle_.clear();
+  }
   // THE BANK DECISION REACHES THIS PATH ONLY FROM HERE. The FF5 import below consumes
   // `snesForceReplaceBank_` (it is what sets the converter's `useSampleIdsAsPrograms`, so the sequence names
   // the FF5 SAMPLE ID the FF5 bank's program map is keyed by), and until this parameter existed NOTHING on
@@ -27582,6 +27660,23 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
       }
       return finish(openLufiaSpc(bytes, error,
                                  label.isEmpty() ? QString::fromStdString(spc.title) : label, fromRom));
+    }
+  }
+
+  // ---- A MEGA MAN X2 SNAPSHOT: CAPCOM SNES "V3" (docs/237) ------------------------------------------
+  //
+  // Probed after the Lufia block and BEFORE the FF5/SD2 pair, for the same reason every named
+  // family sits where it does: a snapshot carrying MMX2's driver must never fall through to a
+  // near-miss reader. The discriminator is the V3 loader's own BGM-address constant ($0DCF,
+  // anchored by byte pattern in the driver image) plus the DSP-init anchor's DIR page — both
+  // measured across the whole 32-dump corpus, and both absent from every other family this
+  // dispatcher knows.
+  {
+    const akseq::codec::snes::Mmx2Probe mmx2 =
+        akseq::codec::snes::probeMmx2Spc(spc.aram, spc.dsp);
+    if (mmx2.isMmx2) {
+      return finish(openMmx2Spc(bytes, error,
+                                label.isEmpty() ? QString::fromStdString(spc.title) : label, fromRom));
     }
   }
 
@@ -28606,6 +28701,114 @@ bool MainWindow::openLufiaSpc(std::vector<std::uint8_t>& bytes, QString* error, 
   return true;
 }
 
+// ---- MEGA MAN X2 (docs/237): Capcom SNES "V3", the Lufia route's shape -----------------------------
+//
+// (route receipt: the one std::printf names the model the route landed, so a --spc script can
+// see the document the driver produced rather than inferring it from the report below it.)
+//
+// Decode, build the shared bank from the snapshot's own instrument table ($39C8) and DIR page
+// ($39), bridge the landed source bytes onto the S-DSP engine, load. No translation modal: the
+// driver's own bytes ARE the document, the same ruling every SNES family session follows.
+bool MainWindow::openMmx2Spc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
+                             bool fromRom) {
+  namespace snes = akseq::codec::snes;
+  auto decoded = snes::decodeMmx2Spc(bytes);
+  if (!decoded.ok()) {
+    if (error) {
+      *error = QStringLiteral("Mega Man X2 decode: %1").arg(QString::fromStdString(decoded.error.detail));
+    }
+    return false;
+  }
+  snes::Mmx2Song song = std::move(decoded.value);
+  std::string title = label.isEmpty() ? std::string() : label.toStdString();
+  if (title.empty()) title = song.songName;  // empty on this family: no name table (docs/237 §237.8)
+  const std::string driverId = "mmx2";
+
+  // ---- THE BANK, from the snapshot's shared instrument table and DIR page ---------------------------
+  std::string bankDetail;
+  std::vector<std::int32_t> programMap;
+  std::shared_ptr<const akseq::play::AkaoBank> bank =
+      akseq::play::buildMmx2SpcBankForImport(bytes, song, &programMap, &bankDetail);
+  snesBankDetail_ = bankDetail;
+  replaceSnesBank_ = bank != nullptr && !bank->empty();
+  snesForceReplaceBank_ = false;
+  rememberedSnesMapping_.clear();
+  rememberedSnesTranspose_.clear();
+  rememberedSnesReverb_ = -1;
+
+  seq_ = std::move(song.sequence);
+
+  driverId_ = driverId;
+  snesMappingDecision_ = "skipped: MMX2 -> its own driver needs no translation (PASS)";
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
+
+  // ---- THE PLAYBACK BRIDGE OPTIONS, from the decode's loop points and head tempo --------------------
+  // The map MOVES INTO THE BRIDGE (by value), so the rows outlive this route: every later
+  // playback_.load (an edit, a seek, a setting change) re-bridges through the controller's
+  // stored options without this route running again.
+  snes::Mmx2TargetOptions bridge;
+  bridge.programMap = std::move(programMap);
+  bridge.loopStartTick = song.loopStartTick;
+  bridge.loopEndTick = song.loopEndTick;
+  bridge.headTempoPeriod = snes::mmx2TempoPeriodFor(
+      static_cast<std::uint16_t>((song.headTempoFieldHi << 8) | song.headTempoFieldLo));
+  playback_.setMmx2Bridge(bridge);
+  // The same header fact for the native engine's plan (the Lufia route's docs/189 189.22 note).
+  seq_.headTempoPeriod = bridge.headTempoPeriod;
+
+  if (flattened_.empty()) {
+    std::filesystem::path defaultPsf = songFolder_.empty()
+                                           ? std::filesystem::path()
+                                           : (songFolder_ / "101 The Prelude.minipsf");
+    if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
+      defaultPsf = fallbackFf7HostPsf();
+    }
+    if (std::filesystem::exists(defaultPsf)) {
+      auto hostChain = akseq::psf::loadChain(defaultPsf);
+      if (hostChain.ok()) {
+        auto hostFlat = akseq::psf::flatten(hostChain.value);
+        if (hostFlat.ok()) flattened_ = hostFlat.value.image;
+      }
+    }
+  }
+
+  std::string playError;
+  std::string bankLabel;
+  if (bank != nullptr && !bank->empty()) {
+    bankLabel = "MMX2 sample bank (" + std::to_string(bank->articulationCount()) +
+                " articulation" + (bank->articulationCount() == 1 ? "" : "s") +
+                ", from this snapshot)";
+    loadedSourceBank_ = bank;
+  } else {
+    loadedSourceBank_.reset();
+  }
+  clearUnarrangedBase();
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
+    statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
+  }
+
+  undo_.reset(seq_);
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  refreshEditActions();
+  resetReverbPlaybackState();
+  songDisplayTitle_ = title;
+  songPath_ = QStringLiteral("[%1] %2")
+                  .arg(songSourceLabel_.isEmpty() ? QString::fromStdString(title) : songSourceLabel_)
+                  .arg(QString::fromStdString(title));
+  setLoadedDocument(bytes, label, "spc");
+  sourceSpcFromRom_ = fromRom;
+  refreshFromModel();
+
+  sourceSpcBytes_ = bytes;
+  sourceSpcDriverId_ = driverId;
+  hexSequenceMatchesImage_ = false;
+  std::printf("mmx2: route landed seq tracks=%zu bank rows=%s\n", seq_.tracks.size(),
+              bank != nullptr ? std::to_string(bank->articulationCount()).c_str() : "0");
+  std::fflush(stdout);
+  return true;
+}
+
 bool MainWindow::openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
                                bool fromRom) {
   namespace snes = akseq::codec::snes;
@@ -28935,6 +29138,11 @@ bool MainWindow::openV4Spc(std::vector<std::uint8_t>& bytes, QString* error, con
 std::vector<std::string> MainWindow::spcImportReport() const {
   std::vector<std::string> out;
   out.push_back("spc-label: " + songPath_.toStdString());
+  // ROUTE TRUTH (docs/237 follow-up): names WHICH session state the report describes — a route
+  // that lands 8 tracks and a report that sees 24 is a replacement between the two, and this
+  // line is what proves it.
+  out.push_back("spc-route: driverId_=" + driverId_ + " currentDriverId_=" + currentDriverId_ +
+                " tracks=" + std::to_string(seq_.tracks.size()));
   out.push_back("spc-tracks: " + std::to_string(seq_.tracks.size()));
   // THE TICK LENGTH OF THE WHOLE PIECE, which is the header's own `length` field — the number
   // `akao::encode()` has to agree with, so printing it makes a silent length regression visible.
@@ -29805,6 +30013,64 @@ QString MainWindow::recentRecordingReportForCheck() const {
   return out;
 }
 
+QString MainWindow::recentClickForCheck(int index) {
+  return recentClickListForCheck(QString::number(index));
+}
+
+// THE COMMA-LIST FORM (`--recent-click 3,2`) REPRODUCES A SEQUENCE: the user's report was about the
+// SECOND click of two, with the group already loaded — a state a single click cannot reach. Each click
+// prints its own line, in order.
+QString MainWindow::recentClickListForCheck(const QString& list) {
+  const auto loaded = akseq::config::loadSettings(activeSettingsPath());
+  if (!loaded.ok()) return QStringLiteral("recent-click: FAIL cannot read settings");
+  const QStringList indices = list.split(QLatin1Char(','), Qt::SkipEmptyParts);
+  if (indices.isEmpty()) return QStringLiteral("recent-click: FAIL no entry number given");
+  QString out;
+  for (const QString& token : indices) {
+    bool parsed = false;
+    const int index = token.toInt(&parsed);
+    if (!parsed || index < 0 || index >= static_cast<int>(loaded.value.recentSongs.size())) {
+      out += QStringLiteral("recent-click: FAIL entry %1 out of range (%2 entr(ies))\n")
+                 .arg(token)
+                 .arg(static_cast<int>(loaded.value.recentSongs.size()));
+      continue;
+    }
+    const auto entry = loaded.value.recentSongs[static_cast<std::size_t>(index)];
+    openRecentSongEntry(entry);
+    std::size_t notes = 0;
+    for (const akseq::hub::HubTrack& track : sessionHubScore_.tracks) notes += track.notes.size();
+    out += QStringLiteral("recent-click: entry %1 kind=%2 index=%3 -> title=%4 driver=%5 "
+                          "track(s)=%6 note(s)=%7\n")
+               .arg(index)
+               .arg(QString::fromStdString(entry.kind))
+               .arg(entry.songIndex)
+               .arg(QString::fromStdString(songDisplayTitle_))
+               .arg(QString::fromStdString(currentDriverId_))
+               .arg(static_cast<qulonglong>(sessionHubScore_.tracks.size()))
+               .arg(static_cast<qulonglong>(notes));
+  }
+  return out.trimmed();
+}
+
+QString MainWindow::recentMenuLabelReportForCheck() {
+  const std::vector<akseq::config::Settings::RecentSongEntry> saved = recentSongs_;
+  recentSongs_.clear();
+  // The user's exact collision, as entries: same label, different kinds, different sources.
+  recentSongs_.push_back({"snes", 76, "C:/Games/FF6SNES/Final Fantasy VI (Japan).sfc", "SEQ_STAFFROLL"});
+  recentSongs_.push_back({"gc", 104, "C:/Games/gc/mm9/Mega Man 9 (USA) (WiiWare)", "SEQ_STAFFROLL", true});
+  rebuildRecentMenus();
+  QString out;
+  if (recentSongMenu_ != nullptr) {
+    for (QAction* action : recentSongMenu_->actions()) {
+      out += action->text();
+      out += QLatin1Char('\n');
+    }
+  }
+  recentSongs_ = saved;
+  rebuildRecentMenus();
+  return out.trimmed();
+}
+
 bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBankForThisImport) {
   clearVelocityExtension();  // a SNES song import has no per-note velocity extension (docs/138 §4.6)
   if (songIndex < 0 || songIndex >= static_cast<int>(snesSongs_.size())) return false;
@@ -30337,7 +30603,14 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
     songPath_ = QStringLiteral("[%1] %2")
                     .arg(akseq::ui::pathText(romPath_.stem()))
                     .arg(QString::fromStdString(snesEntry.title));
-
+    // THE TITLE IS THE SONG'S OWN (2026-12-07, the user's duplicated SEQ_STAFFROLL recents row): this
+    // branch decoded straight into `seq_` and never touched `songDisplayTitle_`, so it stayed at the
+    // PREVIOUS document's title. The user loaded the Mega Man 9 staff-roll group and then FF6's ending
+    // as a test — and the FF6 session still answered `currentSongLabel()` with the group's
+    // "SEQ_STAFFROLL", which is the label the recent-song record then stored. FF6's ending is titled
+    // "3.15 - Ending theme #2 fixed for TSSF" in the generated table; that is what every surface should
+    // have said. Same shape as the FF5 route's bare-table-title law (the comment at `applyWindowTitle`).
+    songDisplayTitle_ = snesEntry.title;
     // THE IMPORT'S OWN DIAGNOSTICS TRAVEL INTO THE SEQUENCE, so the trace of what Convert gave up (a
     // dropped FIR, a per-voice echo the target cannot express) is visible rather than inferred.
     std::string playError;
@@ -30692,6 +30965,11 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
   songPath_ = QStringLiteral("[%1] %2")
                   .arg(akseq::ui::pathText(romPath_.stem()))
                   .arg(QString::fromStdString(snesEntry.title));
+  // THE SAME TITLE LEAK THE FF6 BRANCH HAD (2026-12-07): this branch decoded straight into `seq_` and
+  // never set `songDisplayTitle_`, so the session kept the PREVIOUS document's title and the recent-song
+  // record stored it as this song's label. The bare-table-title law is the intent (the comment at
+  // `applyWindowTitle`); FF5 has followed it through `openSpcBytes` since docs/44.
+  songDisplayTitle_ = snesEntry.title;
 
   std::string playError;
   // ---- "REPLACE SOUNDBANK" NOW DOES WHAT IT SAYS --------------------------------------------------
@@ -30988,6 +31266,10 @@ bool MainWindow::openSnesSoundEffectImpl(int sfxIndex, QString* error) {
   songPath_ = QStringLiteral("[%1] %2")
                   .arg(akseq::ui::pathText(romPath_.stem()))
                   .arg(QString::fromStdString(effectTitle));
+  // THE SAME TITLE LEAK (2026-12-07): without this the effect session kept the previous document's
+  // title, and every surface that reads `currentSongLabel()` — the window, Song Info, an export's
+  // default title — said the wrong song's name.
+  songDisplayTitle_ = effectTitle;
 
   applyOutputTarget(outputTargetForLoadedSong(driverId_));
   std::string playError;
@@ -37050,7 +37332,21 @@ void MainWindow::refreshSessionHubProjection() {
   }
   akseq::driver::HubCarrierResult result =
       akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_),
-                                  velocities_.get());
+                                  velocities_.get(),
+                                  // THE SOURCE'S OWN LOOP (docs/237): an MMX2 decode marks the
+                                  // backward goto's destination and the jump that closes it; the
+                                  // bridge carries both, so the hub's loop lane states the same
+                                  // fact instead of None.
+                                  playback_.mmx2Bridge().has_value() &&
+                                          playback_.mmx2Bridge()->loopEndTick >
+                                              playback_.mmx2Bridge()->loopStartTick
+                                      ? std::optional<std::int32_t>(playback_.mmx2Bridge()->loopStartTick)
+                                      : std::nullopt,
+                                  playback_.mmx2Bridge().has_value() &&
+                                          playback_.mmx2Bridge()->loopEndTick >
+                                              playback_.mmx2Bridge()->loopStartTick
+                                      ? std::optional<std::int32_t>(playback_.mmx2Bridge()->loopEndTick)
+                                      : std::nullopt);
   sessionHubScore_ = std::move(result.score);
   sessionHubReport_ = std::move(result.report);
   sessionHubAttempted_ = result.attempted;

@@ -11,6 +11,7 @@
 #include "akseq/hub/source_byte_projection.h"
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/snes/ninspc_spc.h"
 #include "akseq/hub/hub_score.h"
 #include "akseq/hub/planner.h"
 #include "akseq/play/akao_bank.h"
@@ -18,6 +19,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -659,6 +662,174 @@ int main() {
     check(instrumentReport.find("instrument event(s) projected as program change(s)") !=
               std::string::npos,
           "nes: the report says the instrument events reached the plan");
+  }
+
+  std::printf("== n-spc projection: PitchSlide readahead timing, +24 scale, and transpose ==\n");
+  {
+    const auto makeSlideSeq = [](std::int32_t slideTick, std::int32_t slideKey,
+                                 int noteKey, std::uint8_t noteOpcode,
+                                 std::uint8_t delay, std::uint8_t len, std::uint8_t targetRaw) {
+      Sequence s;
+      s.ppqn = 48;
+      s.driver = SourceDriver::NinSnes;
+      Track tr;
+      tr.endTick = 48;
+      Event tempo = makeEvent(Category::Tempo, 0, "Tempo");
+      tempo.opcode = 0xE7;
+      tempo.operandBytes = 1;
+      tempo.raw = {48, 0, 0};
+      tempo.operand = 48;
+      tr.events.push_back(tempo);
+      Event n = makeEvent(Category::Note, 0, "Note");
+      n.opcode = noteOpcode;
+      n.key = noteKey;
+      n.duration = 34;
+      n.deltaTime = 36;
+      tr.events.push_back(n);
+      Event slide = makeEvent(Category::Control, slideTick, "PitchSlide");
+      slide.opcode = 0xF9;
+      slide.operandBytes = 3;
+      slide.raw = {delay, len, targetRaw};
+      slide.key = slideKey;
+      tr.events.push_back(slide);
+      s.tracks.push_back(std::move(tr));
+      return s;
+    };
+
+    // Case 1: pre-readahead layout (PitchSlide tick == note end tick 36, key == -1).
+    const Sequence pre = makeSlideSeq(36, -1, 68, 0xAC, 6, 8, 0xAD);
+    const SourceByteProjectionResult preProj = projectSourceByteSequence(pre, &bank, options);
+    check(preProj.score.tracks[0].slides.size() == 1 &&
+              preProj.score.tracks[0].slides[0].tick == 6 &&
+              preProj.score.tracks[0].slides[0].durationTicks == 8 &&
+              std::abs(preProj.score.tracks[0].slides[0].endPitch - 69.0) < 1e-6,
+          "n-spc PitchSlide: pre-readahead layout anchors to noteStart + delay (6) and +24 scale (69.0)");
+
+    // Case 2: re-anchored layout (PitchSlide already at note start tick 0, key == 69).
+    const Sequence post = makeSlideSeq(0, 69, 68, 0xAC, 6, 8, 0xAD);
+    const SourceByteProjectionResult postProj = projectSourceByteSequence(post, &bank, options);
+    check(postProj.score.tracks[0].slides.size() == 1 &&
+              postProj.score.tracks[0].slides[0].tick == 6 &&
+              postProj.score.tracks[0].slides[0].durationTicks == 8 &&
+              std::abs(postProj.score.tracks[0].slides[0].endPitch - 69.0) < 1e-6,
+          "n-spc PitchSlide: re-anchored layout gives identical tick (6) and endPitch (69.0)");
+
+    // Case 3: transposed note (opcode 0xA2 -> untranposed 58, key 48 => -10 transpose) -> $A4 bends to 50.0.
+    const Sequence transposed = makeSlideSeq(36, -1, 48, 0xA2, 0, 15, 0xA4);
+    const SourceByteProjectionResult trProj = projectSourceByteSequence(transposed, &bank, options);
+    check(trProj.score.tracks[0].slides.size() == 1 &&
+              trProj.score.tracks[0].slides[0].tick == 0 &&
+              trProj.score.tracks[0].slides[0].durationTicks == 15 &&
+              std::abs(trProj.score.tracks[0].slides[0].endPitch - 50.0) < 1e-6,
+          "n-spc PitchSlide: recovers effective transpose (-10) so $A2->$A4 bends +2 (48 -> 50)");
+
+    const auto readFile = [](const std::filesystem::path& path, std::vector<std::uint8_t>& outBytes) {
+      std::ifstream f(path, std::ios::binary);
+      if (!f) return false;
+      outBytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+      return !outBytes.empty();
+    };
+    const auto findFixture = [](const char* rel) -> std::filesystem::path {
+      for (const char* prefix : {"", "../", "../../"}) {
+        const std::filesystem::path p = std::filesystem::path(prefix) / rel;
+        if (std::filesystem::exists(p)) return p;
+      }
+      return {};
+    };
+
+    if (const auto p = findFixture("SMKSNES/06 Race Start.spc"); !p.empty()) {
+      std::vector<std::uint8_t> spc;
+      if (readFile(p, spc)) {
+        const auto dec = akseq::codec::snes::decodeNinSpcSpc(spc);
+        check(dec.ok(), "fixture: decode SMKSNES/06 Race Start.spc");
+        if (dec.ok()) {
+          SourceByteProjectionOptions smkOpts = options;
+          smkOpts.sourceDriver = "smas";
+          const auto res = projectSourceByteSequence(dec.value.sequence, nullptr, smkOpts);
+          check(res.score.tracks.size() > 1 && !res.score.tracks[1].slides.empty() &&
+                    !res.score.tracks[1].notes.empty(),
+                "SMKSNES 06 Race Start: track 1 projects slides and notes");
+          if (res.score.tracks.size() > 1 && !res.score.tracks[1].slides.empty() &&
+              !res.score.tracks[1].notes.empty()) {
+            const auto& s0 = res.score.tracks[1].slides[0];
+            const auto& n0 = res.score.tracks[1].notes[0];
+            check(s0.tick == 0 && s0.durationTicks == 15 &&
+                      std::abs((s0.endPitch - n0.pitch) - 2.0) < 1e-6,
+                  "SMKSNES 06 Race Start: first track-1 slide starts at tick 0, len 15, +2.0 semitones");
+          }
+        }
+      }
+    }
+    if (const auto p = findFixture("SMKSNES/21 Rainbow Road.spc"); !p.empty()) {
+      std::vector<std::uint8_t> spc;
+      if (readFile(p, spc)) {
+        const auto dec = akseq::codec::snes::decodeNinSpcSpc(spc);
+        check(dec.ok(), "fixture: decode SMKSNES/21 Rainbow Road.spc");
+        if (dec.ok()) {
+          SourceByteProjectionOptions smkOpts = options;
+          smkOpts.sourceDriver = "smas";
+          const auto res = projectSourceByteSequence(dec.value.sequence, nullptr, smkOpts);
+          check(res.score.tracks.size() > 2 && !res.score.tracks[2].slides.empty() &&
+                    !res.score.tracks[2].notes.empty(),
+                "SMKSNES 21 Rainbow Road: track 2 projects slides and notes");
+          if (res.score.tracks.size() > 2 && !res.score.tracks[2].slides.empty() &&
+              !res.score.tracks[2].notes.empty()) {
+            const auto& s0 = res.score.tracks[2].slides[0];
+            const auto& n0 = res.score.tracks[2].notes[0];
+            check(s0.tick == 6 && s0.durationTicks == 8 &&
+                      std::abs((s0.endPitch - n0.pitch) - 1.0) < 1e-6,
+                  "SMKSNES 21 Rainbow Road: first track-2 slide starts at tick 6, len 8, +1.0 semitone");
+          }
+        }
+      }
+    }
+    if (const auto p = findFixture("SMKSNES/11 Ghost Valley.spc"); !p.empty()) {
+      std::vector<std::uint8_t> spc;
+      if (readFile(p, spc)) {
+        const auto dec = akseq::codec::snes::decodeNinSpcSpc(spc);
+        check(dec.ok(), "fixture: decode SMKSNES/11 Ghost Valley.spc");
+        if (dec.ok()) {
+          SourceByteProjectionOptions smkOpts = options;
+          smkOpts.sourceDriver = "smas";
+          const auto res = projectSourceByteSequence(dec.value.sequence, nullptr, smkOpts);
+          check(res.score.tracks.size() > 1 && !res.score.tracks[1].slides.empty() &&
+                    !res.score.tracks[1].notes.empty(),
+                "SMKSNES 11 Ghost Valley: track 1 projects slides and notes");
+          if (res.score.tracks.size() > 1 && !res.score.tracks[1].slides.empty() &&
+              !res.score.tracks[1].notes.empty()) {
+            const auto& s0 = res.score.tracks[1].slides[0];
+            const auto& n0 = res.score.tracks[1].notes[0];
+            check(s0.tick == 22 && s0.durationTicks == 40 &&
+                      std::abs((s0.endPitch - n0.pitch) - (-5.0)) < 1e-6,
+                  "SMKSNES 11 Ghost Valley: first track-1 slide starts at tick 22, len 40, -5.0 semitones");
+          }
+        }
+      }
+    }
+    if (const auto p = findFixture("ActRaiser1and2/1/01 Opening.spc"); !p.empty()) {
+      std::vector<std::uint8_t> spc;
+      if (readFile(p, spc)) {
+        const auto dec = akseq::codec::snes::decodeNinSpcSpc(spc);
+        check(dec.ok(), "fixture: decode ActRaiser1and2/1/01 Opening.spc");
+        if (dec.ok()) {
+          const auto res = projectSourceByteSequence(dec.value.sequence, nullptr, options);
+          bool foundOctaveSlide = false;
+          for (const HubTrack& tr : res.score.tracks) {
+            for (const HubPitchSlide& s : tr.slides) {
+              if (s.durationTicks == 18 && std::abs(s.endPitch - 82.0) < 1e-6) {
+                for (const HubNote& n : tr.notes) {
+                  if (n.startTick + 30 == s.tick && std::abs(n.pitch - 70.0) < 1e-6) {
+                    foundOctaveSlide = true;
+                  }
+                }
+              }
+            }
+          }
+          check(foundOctaveSlide,
+                "ActRaiser 01 Opening: $AE->$BA slide bends +12 semitones (70 -> 82) at noteStart + 30");
+        }
+      }
+    }
   }
 
   std::printf("source-byte projection: %d check(s), %d failure(s)\n", g_checks, g_failures);

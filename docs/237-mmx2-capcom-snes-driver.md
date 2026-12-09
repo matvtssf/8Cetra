@@ -212,6 +212,76 @@ name.** Result on the 32 dumps:
   Bank bounds = DIR min start → max loop end across the 48 entries (last DIR rows are `$FFFF`
   residue — the reader stops at the first zero/FFFF row).
 
+## 237.10b The sequence rewrite (2026-12-09, the owner's "its sequence data is very bad")
+
+The owner's report after actually using the driver: the sequence data was wrong. The audit found
+the reader decoded "cover-once" — every repeat body played ONCE — while the driver FOLLOWS its
+jumps. Every law below was read out of the driver image and then validated against the dumps'
+OWN live per-voice state (each snapshot carries the running driver's stream PC, attribute word,
+duration rate and repeat-slot counters): **216/216 voices match on (PC, counters)**, with attrs,
+rate, pan and program agreeing on every one.
+
+**The dispatcher (measured, correcting §237.4's claims):** the handler table is at **`$08F0`**
+(32 u16 LE entries, commands `$00-$1F`), entered from `$079A` through **`$08C2`** — which reads
+the event byte, returns it unchanged when `>= $20` (a note/rest), and otherwise stores it at
+`dp$A7` and reads ONE operand byte for every command `>= $04` (so `$1E/$1F` consume an operand,
+which the old reader missed and the corpus decodes past). `$16` goto and `$17` end are handled
+outside the table. `$08DF` is "read the next stream byte".
+
+**The laws the reader now implements** (receipt = handler disassembly + live-state validation):
+- repeat-until `$0E-$11`: per-slot counter (dp$30/$38/$40/$48 + voice); first hit arms
+  (`counter = times`, jump), later hits decrement and jump while non-zero, exhausted falls
+  through. Body plays `times + 1` times.
+- repeat-break `$12-$15`: exits on `counter == 1`, applying the attribute operand and jumping.
+- `$04` attributes: **`attrs = (attrs & $97) | operand`** — ONE byte carrying the octave field
+  (bits 0-2), `$08` octave-up, `$10` dotted, `$20` triplet, `$40` slur, `$80` previous-slurred.
+  The old reader read only `$08/$20/$40` as flags and lost the octave field and dotted bit.
+  `$00-$03` toggle bits; `$09` writes the octave field (`attrs & $F8 | op`).
+- length tables are the driver's OWN (`$08A4` plain `3,6,12,24,48,96,192`; `$089D` triplet;
+  `$08AB` dotted `0,9,18,36,72,144,0` — dotted is consumed by the note and wins over triplet).
+- key = `(keyIndex - 1) + $08B2[nibble] + transposes`; the default octave field is **0** (the
+  loader never writes the attribute word), NOT 4 — the old reader played everything 48
+  semitones off the driver's key space. The `-1` that makes this the sounding pitch lives in
+  the driver's PITCH routine (`DEC Y` at `$0CE6`), so the reader's key law is unchanged in
+  form and now correct in default.
+- **the loader assigns track t to voice 7 - t** (`$05C1`: X counts down while the header walks
+  up) — measured against the dumps' own stream-PC cells, not 1:1.
+- **the pitch law was measured by EXECUTING the driver's routine** (`$0CA6`) in the repo's
+  SPC700 interpreter: P(key) doubles per octave, P(96) = `$3FD0`; keys below ~24 carry a small
+  stretch the bank model ignores (reported). The dumps' DSP register block is empty, so this
+  is the only route to the law.
+
+**The loop:** a `$16` goto back to already-decoded bytes is THE song loop point (all observed
+corpus loops). The reader unfolds all repeats inside the song, stops at the loop goto, and
+hands the loop ticks to the hub (the shell's session hub now passes them — the hub loop was
+None for every source-byte family before). Weather Wizard decodes to **1030 notes** (was 780)
+with loop 12..6240; Title Screen 439 (was 259); corpus play-through total 19,311 notes (was
+10,549 cover-once).
+
+**The spin guard:** two repeat-until commands sharing a slot can re-arm each other forever
+("15 Dust Devil" t5, "21 Base of Operations" t2 — the driver's own control flow never reaches
+their song goto; confirmed by executing the driver's real dispatcher through the corrected
+interpreter). The reader detects a repeated (PC, counters, attrs, rate) state, truncates the
+track at that state's first visit and reports it — the decode always terminates.
+
+**The hub (WYSIWYG, docs/16):** velocity is now fixed 1.0 (the old projection leaked the N-SPC
+velocity table's index-15 = 0.992); the gate law `gate = len * rate >> 8` (slurred or rate 0 =
+full) is applied to note durations (the editor showed full-length notes while the bridge played
+gated ones); volume runs through the driver's own 17-point curve (the same scalar the bridge's
+`0xA3` uses, now exported as `mmx2VolumeScalarFor`), master volume as expression, pan as the
+biased byte's linear span, echo on/off as the reverb send, `$0C` tuning folds into note pitch;
+every note-carrying track carries an `endTick` (all were 0); the report names the family's own
+laws instead of the N-SPC/Suzuki ones.
+
+**Tool receipt:** `scratch/mmx2/driver_state_check.py` (the live-state validation), `scratch/mmx2/
+ref_decode.py` (the reference decode), `scratch/mmx2/driver_exec_check.py` + `scratch/mmx2/
+spc700_fixes.py` (the real-driver execution; the harness patches three interpreter bugs — the
+`dp,#imm` operand order is IMMEDIATE-FIRST per the IPL ROM's own `8F AA F4` handshake, the
+interpreter ran that family as `A,#imm`, and its TCALL vectors read from `$0000` instead of
+`$FFDE` — the repo's `spc700run.py` and `spc700.py` carry those bugs and `spc700dis.py` does
+not). Gate pins: `tests/mmx2_spc.cpp` (repeat unfold, `$04` law, key 30, `$1E` operand, spin
+bound + report; Weather 1030/loop, Title plan span, Dust Devil + Base of Operations terminate).
+
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
 The shell route landed (`openSpcBytes` probe block + `openMmx2Spc`, the Lufia route's shape) and

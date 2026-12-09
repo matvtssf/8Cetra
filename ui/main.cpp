@@ -466,6 +466,22 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
   }
 
+  // CLICK A RECENT ENTRY THE WAY THE MENU DOES (2026-12-07, the duplicated SEQ_STAFFROLL report): the
+  // entries come from the active settings file — point AKSEQ_SETTINGS_FILE at a private copy so the run
+  // neither reads nor writes the real one — and what loads is exactly what File > Open Recent > Songs
+  // loads. The printed line names the document, its driver and its hub shape.
+  if (parser.isSet(opts.recentClickOption)) {
+    std::printf("%s\n",
+                window.recentClickListForCheck(parser.value(opts.recentClickOption))
+                    .toUtf8()
+                    .constData());
+    std::fflush(stdout);
+  }
+  if (parser.isSet(opts.recentMenuLabelsOption)) {
+    std::printf("%s\n", window.recentMenuLabelReportForCheck().toUtf8().constData());
+    std::fflush(stdout);
+  }
+
   if (parser.isSet(opts.n64RomOption)) {
     // THE NINTENDO 64 OPEN ROUTE, END TO END (docs/165-170). One call runs the shipping path: read the
     // user's source (read-only), build/locate the loader's SET IMAGE, install it, and import a member

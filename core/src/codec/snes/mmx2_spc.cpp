@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <set>
 
@@ -35,26 +37,9 @@ constexpr std::array<std::uint8_t, 16> kPtnDspInit = {
 constexpr std::array<std::uint8_t, 16> kMaskDspInit = {
     1, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1};
 
-// OPERAND WIDTHS for commands with a flat shape (docs/237 §237.4). The four structured
-// shapes (tempo u16 BE, repeat until/break 1+u16 BE, goto u16 BE, LFO 1+1) are handled in
-// the decode switch so the operand semantics and the byte advance stay in one place.
-struct CommandShape {
-  std::uint8_t operands;  // 0xFF = structured, handled inline
-  const char* mnemonic;
-};
-constexpr CommandShape kCommands[0x20] = {
-    {0, "TripletToggle"},    {0, "SlurToggle"},      {0, "DottedFlag"},
-    {0, "OctaveUpToggle"},   {1, "NoteAttributes"},  {0xFF, "Tempo"},
-    {1, "Duration"},         {1, "Volume"},          {1, "ProgramChange"},
-    {1, "Octave"},           {1, "GlobalTranspose"}, {1, "Transpose"},
-    {1, "Tuning"},           {1, "PortamentoTime"},  {0xFF, "RepeatUntil1"},
-    {0xFF, "RepeatUntil2"},  {0xFF, "RepeatUntil3"}, {0xFF, "RepeatUntil4"},
-    {0xFF, "RepeatBreak1"},  {0xFF, "RepeatBreak2"}, {0xFF, "RepeatBreak3"},
-    {0xFF, "RepeatBreak4"},  {0xFF, "Goto"},         {0, "End"},
-    {1, "Pan"},              {1, "MasterVolume"},    {0xFF, "Lfo"},
-    {2, "EchoParam"},        {1, "EchoOnOff"},       {1, "ReleaseRate"},
-    {0, "Nop"},              {0, "Nop"},
-};
+// OPERAND WIDTHS are decoded inline in the track decoder's switch so the operand
+// semantics and the byte advance stay in one place (the dispatcher's uniform
+// one-operand read at $08C2 is what the widths encode).
 
 constexpr int kPpqn = 48;
 constexpr std::uint16_t kDefaultTempoField = 0x0200;  // 156.25 BPM, the corpus norm
@@ -63,77 +48,138 @@ constexpr std::uint16_t kDefaultTempoField = 0x0200;  // 156.25 BPM, the corpus 
   return static_cast<std::uint16_t>((p[0] << 8) | p[1]);
 }
 
-// NOTE LENGTH LAW: len = 192 >> (7 - lenIndex), dotted +len/2 (consumed by the note),
-// triplet x2/3 (persists) — docs/237 §237.4, whole-corpus receipt.
-[[nodiscard]] int noteLengthTicks(std::uint8_t lenIndex, bool dotted, bool triplet) noexcept {
-  int len = 192 >> (7 - (lenIndex & 7));
-  if (dotted) {
-    if (len % 2 == 0 && len < 0x80) len += len / 2;  // else the length overflows a byte: base
-  } else if (triplet) {
-    len = len * 2 / 3;
-  }
-  return len;
-}
+// NOTE LENGTH LAWS, the driver's OWN tables (read out of the image at $08A4 / $089D / $08AB;
+// docs/237 §237.4, receipt = the handler disassembly + whole-corpus decode). Plain,
+// triplet ($00 / attributes $20), dotted ($02 / attributes $10 — the dotted bit is
+// CONSUMED by the note and wins when both are set, the driver's own $07AC-$07C4 order).
+constexpr int kPlainLength[8] = {0, 3, 6, 12, 24, 48, 96, 192};
+constexpr int kTripletLength[8] = {0, 2, 4, 8, 16, 32, 64, 128};
+constexpr int kDottedLength[8] = {0, 0, 9, 18, 36, 72, 144, 0};
 
-// COVER-ONCE TRACK DECODER (docs/237 §237.5): each byte position is decoded at most once;
-// repeat/goto jumps are never followed — a revisit closes the stream and a backward goto
-// marks the loop point. This is what the reader and the census agree on; the driver's own
-// u8 slot machine is runtime state the reader does not model.
+// THE KEY-OFFSET TABLE at driver `$08B2`, indexed by the attribute word's low nibble
+// (octave field | octave-up << 3): key = keyIndex + table[nibble]. The -1 that makes
+// this the sounding pitch lives in the driver's PITCH routine (the `DEC Y` at $0CE6),
+// so the model bakes (keyIndex - 1) + table[nibble] + transposes (docs/237 §237.6).
+constexpr int kKeyOffset[16] = {0, 12, 24, 36, 48, 60, 72, 84,
+                                24, 36, 48, 60, 72, 84, 96, 108};
+
+// COVER-ONCE-PLUS-REPEATS TRACK DECODER. The driver FOLLOWS its jumps: repeat-until
+// arms/decrements a per-slot counter and jumps while it is non-zero, repeat-break
+// exits on counter==1, and `$16` goto is unconditional. The reader unfolds the same
+// flow. A jump whose destination was already decoded is THE SONG LOOP POINT — the
+// driver would replay it forever, so the reader stops there (all repeats INSIDE the
+// song are already unfolded; only the outer loop is not).
+//
+// THE SPIN GUARD: two repeat-until commands sharing a slot can re-arm each other
+// forever ("15 Dust Devil" t5, "21 Base of Operations" t2 — the driver escapes only
+// because its note path shares those cells with legato bookkeeping). The reader
+// detects a repeated (PC, counters, attributes) state — a state the driver can never
+// leave — truncates the track at that state's first visit and reports it.
 struct TrackDecoder {
   std::span<const std::uint8_t> aram;
   Track* dst = nullptr;
   std::map<std::uint16_t, std::int32_t> tickAt;  // byte address -> first-visit tick
-  std::int32_t loopStartTick = -1;               // tick of the backward goto's destination
-  std::int32_t loopEndTick = -1;                 // tick of the backward goto itself
+  std::int32_t loopStartTick = -1;               // tick of the loop destination
+  std::int32_t loopEndTick = -1;                 // tick of the jump that closes the loop
   bool reachedEnd = false;
   bool reachedLoop = false;
+  bool hitCycle = false;                         // the spin guard fired
+  std::int32_t cycleTick = -1;                   // where the spin was cut
+  std::uint16_t cyclePc = 0;                     // the state that repeated (diagnostics)
+  std::uint8_t cycleCounters[4] = {0, 0, 0, 0};
+  std::uint8_t cycleAttrs = 0;
 
-  // RUNNING STATE THAT SHAPES NOTES (docs/237 §237.4):
-  int octave = 4;                  // `$09`; the model's starting octave
-  bool octaveUp = false;           // `$03` / attributes $08: +24 semitones
-  bool triplet = false;            // `$00` / attributes $20: persists
-  bool dotted = false;             // `$02`: consumed by the next note
-  bool slurred = false;            // `$01` / attributes $40: full-length gate
-  std::uint8_t durationRate = 0;   // `$06`: gate = len * rate >> 8
+  // RUNNING STATE THAT SHAPES NOTES (the driver's own cells; docs/237 §237.4):
+  // the attribute word at dp$10+X is ONE byte: bits 0-2 octave field, $08 octave-up,
+  // $10 dotted (consumed by the note), $20 triplet, $40 slur, $80 previous-note-slurred.
+  std::uint8_t attrs = 0;
+  std::uint8_t durationRate = 0;   // `$06`: gate = len * rate >> 8 (rate 0 = full)
   int transpose = 0;               // `$0B`, per track
   int globalTranspose = 0;         // `$0A`, song-wide
+  std::uint8_t counters[4] = {0, 0, 0, 0};  // the repeat slots, dp$30/$38/$40/$48
 };
+
+namespace {
+
+// The deterministic-control-flow state: PC + counters + attributes. A repeat of
+// this state means the driver replays the same future forever.
+[[nodiscard]] std::array<std::uint8_t, 8> cycleKey(std::uint16_t pc,
+                                                   const TrackDecoder& d) noexcept {
+  return {static_cast<std::uint8_t>(pc & 0xFF), static_cast<std::uint8_t>(pc >> 8),
+          d.counters[0], d.counters[1], d.counters[2], d.counters[3], d.attrs,
+          static_cast<std::uint8_t>(d.durationRate)};
+}
+
+}  // namespace
 
 void decodeMmx2Track(TrackDecoder& d) {
   Track& out = *d.dst;
-  std::set<std::uint16_t> visited;
   const std::int32_t n = static_cast<std::int32_t>(d.aram.size());
   std::int32_t cur = d.dst->offset;
   std::int32_t tick = 0;
   int guard = 0;
-  const int kGuardMax = 300000;
+  const int kGuardMax = 400000;
+  std::set<std::array<std::uint8_t, 8>> seenStates;
+  std::map<std::array<std::uint8_t, 8>, std::int32_t> stateFirstTick;
+  const bool kTrace = std::getenv("MMX2_TRACE") != nullptr;
 
+  // One event: returns the next PC, or -1 when the stream closed (end / loop / cycle).
+  // Emits the event; commands take no grid time.
   while (guard++ < kGuardMax) {
     if (cur < 0 || cur >= n) {
       d.reachedEnd = true;  // ran off the image: the caller refuses by name
       break;
     }
     const std::uint16_t curAddr = static_cast<std::uint16_t>(cur);
-    if (visited.count(curAddr) != 0) {
-      d.reachedLoop = true;  // the stream closed onto itself
-      break;
-    }
-    visited.insert(curAddr);
+    // EVERY event start (commands too — the song loop's goto lands on the prologue's
+    // first command) is recorded, so a goto back to decoded bytes is recognised as
+    // the loop point wherever it lands.
     d.tickAt.emplace(curAddr, tick);
     const std::uint8_t b = d.aram[static_cast<std::size_t>(cur)];
 
     // ---- A NOTE OR A REST ($20-$FF) ----
     if (b >= 0x20) {
+      const std::array<std::uint8_t, 8> stateKey = cycleKey(curAddr, d);
+      const auto seen = seenStates.insert(stateKey);
+      if (!seen.second) {
+        // The state repeats: the driver replays this forever. Truncate at the
+        // state's first visit — everything before it is real music.
+        if (kTrace) {
+          std::fprintf(stderr, "  CYCLE pc=$%04X tick=%d first=%d cnt=%u/%u/%u/%u attrs=$%02X\n",
+                       curAddr, tick, stateFirstTick[stateKey], d.counters[0], d.counters[1],
+                       d.counters[2], d.counters[3], d.attrs);
+        }
+        d.hitCycle = true;
+        d.cycleTick = stateFirstTick[stateKey];
+        d.cyclePc = curAddr;
+        std::copy(std::begin(d.counters), std::end(d.counters), std::begin(d.cycleCounters));
+        d.cycleAttrs = d.attrs;
+        break;
+      }
+      stateFirstTick.emplace(stateKey, tick);
       ++cur;
       const std::uint8_t keyIndex = static_cast<std::uint8_t>(b & 0x1F);
-      const int len = noteLengthTicks(static_cast<std::uint8_t>(b >> 5), d.dotted, d.triplet);
-      d.dotted = false;  // dotted is consumed by the next note
-
+      const int lenIndex = b >> 5;
+      int len = 0;
+      if ((d.attrs & 0x30) == 0) {
+        len = kPlainLength[lenIndex];
+      } else if ((d.attrs & 0x10) != 0) {
+        len = kDottedLength[lenIndex];
+        d.attrs = static_cast<std::uint8_t>(d.attrs & ~0x10);  // consumed by the note
+      } else {
+        len = kTripletLength[lenIndex];
+      }
+      // THE SLUR/TIE BOOKKEEPING (the driver's $080 bit): a slurred note marks the
+      // word; the note path's legato cells decide ties, which the bridge re-derives
+      // from (key, slurred, previous) — the model carries the two inputs it needs.
+      const bool slurred = (d.attrs & 0x40) != 0;
+      const bool continuation = (d.attrs & 0x80) != 0;
       Event ev;
       ev.offset = static_cast<std::uint32_t>(out.events.size());
       ev.opcode = b;
       ev.tick = tick;
-      ev.raw = {d.durationRate, static_cast<std::uint8_t>(d.slurred ? 1 : 0), 0};
+      ev.raw = {d.durationRate, static_cast<std::uint8_t>(slurred ? 1 : 0),
+                static_cast<std::uint8_t>(continuation ? 1 : 0)};
 
       if (keyIndex == 0) {
         ev.category = Category::Rest;
@@ -145,7 +191,7 @@ void decodeMmx2Track(TrackDecoder& d) {
         continue;
       }
 
-      int key = (keyIndex - 1) + d.octave * 12 + (d.octaveUp ? 24 : 0);
+      int key = (keyIndex - 1) + kKeyOffset[d.attrs & 0x0F];
       key += d.transpose + d.globalTranspose;
 
       ev.category = Category::Note;
@@ -156,110 +202,244 @@ void decodeMmx2Track(TrackDecoder& d) {
       ev.deltaTime = len;
       out.events.push_back(std::move(ev));
       tick += len;
+      d.attrs = static_cast<std::uint8_t>((d.attrs & 0x7F) | (slurred ? 0x80 : 0));
       continue;
     }
 
     // ---- A COMMAND ($00-$1F) ----
-    const CommandShape& shape = kCommands[b & 0x1F];
+    // The dispatcher ($08C2) reads one operand byte for every command >= $04;
+    // $00-$03 take none. Structured shapes (tempo / repeats / goto / LFO) decode
+    // their operands inline; the byte advance stays in one place.
+    const std::uint8_t slotCommand = b;
     Event ev;
     ev.offset = static_cast<std::uint32_t>(out.events.size());
     ev.opcode = b;
     ev.tick = tick;
     ev.category = Category::Control;
-    ev.mnemonic = shape.mnemonic;
     std::int32_t after = cur + 1;
-
-    if (shape.operands != 0xFF) {
-      for (int k = 0; k < shape.operands && after + k < n; ++k) {
-        ev.raw[k] = d.aram[static_cast<std::size_t>(after + k)];
-      }
-      ev.operandBytes = shape.operands;
-      ev.operand = shape.operands > 0 ? ev.raw[0] : 0;
-      after += shape.operands;
-    }
+    const std::uint8_t op1 = (after < n) ? d.aram[static_cast<std::size_t>(after)] : 0;
+    const std::uint8_t op2 = (after + 1 < n) ? d.aram[static_cast<std::size_t>(after + 1)] : 0;
+    const std::uint8_t op3 = (after + 2 < n) ? d.aram[static_cast<std::size_t>(after + 2)] : 0;
 
     switch (b) {
-      case 0x00: d.triplet = !d.triplet; break;
-      case 0x01: d.slurred = !d.slurred; break;
-      case 0x02: d.dotted = true; break;
-      case 0x03: d.octaveUp = !d.octaveUp; break;
-      case 0x04:  // attributes: masks $08 oct-up, $20 triplet, $40 slur
-        d.octaveUp = (ev.raw[0] & 0x08) != 0;
-        d.triplet = (ev.raw[0] & 0x20) != 0;
-        d.slurred = (ev.raw[0] & 0x40) != 0;
+      case 0x00: d.attrs ^= 0x20; after = cur + 1; ev.mnemonic = "TripletToggle"; break;
+      case 0x01: d.attrs ^= 0x40; after = cur + 1; ev.mnemonic = "SlurToggle"; break;
+      case 0x02: d.attrs |= 0x10; after = cur + 1; ev.mnemonic = "DottedFlag"; break;
+      case 0x03: d.attrs ^= 0x08; after = cur + 1; ev.mnemonic = "OctaveUpToggle"; break;
+      case 0x04:  // attrs = (attrs & $97) | operand — the driver's $0A1F; the octave
+                  // field and the dotted bit are written here, the $08/$20/$40 bits
+                  // are ORed over whatever the toggles left.
+        d.attrs = static_cast<std::uint8_t>((d.attrs & 0x97) | op1);
+        after = cur + 2;
+        ev.mnemonic = "NoteAttributes";
+        ev.operandBytes = 1;
+        ev.raw = {op1, 0, 0};
+        ev.operand = op1;
         break;
       case 0x05: {  // tempo, u16 BE
         ev.category = Category::Tempo;
+        ev.mnemonic = "Tempo";
         ev.operandBytes = 2;
-        ev.raw[0] = d.aram[static_cast<std::size_t>(cur + 1)];
-        ev.raw[1] = d.aram[static_cast<std::size_t>(cur + 2)];
-        ev.operand = (ev.raw[0] << 8) | ev.raw[1];
+        ev.raw = {op1, op2, 0};
+        ev.operand = static_cast<std::uint16_t>((op1 << 8) | op2);
         after = cur + 3;
         break;
       }
-      case 0x06: d.durationRate = ev.raw[0]; break;
-      case 0x09: d.octave = ev.raw[0] & 0x07; break;
-      case 0x0A: d.globalTranspose = static_cast<std::int8_t>(ev.raw[0]); break;
-      case 0x0B: d.transpose = static_cast<std::int8_t>(ev.raw[0]); break;
+      case 0x06:
+        d.durationRate = op1;
+        after = cur + 2;
+        ev.mnemonic = "Duration";
+        ev.operandBytes = 1;
+        ev.raw = {op1, 0, 0};
+        ev.operand = op1;
+        break;
+      case 0x07:
+        after = cur + 2;
+        ev.mnemonic = "Volume";
+        ev.operandBytes = 1;
+        ev.raw = {op1, 0, 0};
+        ev.operand = op1;
+        break;
+      case 0x08:
+        after = cur + 2;
+        ev.mnemonic = "ProgramChange";
+        ev.operandBytes = 1;
+        ev.raw = {op1, 0, 0};
+        ev.operand = op1;
+        break;
+      case 0x09:
+        d.attrs = static_cast<std::uint8_t>((d.attrs & 0xF8) | (op1 & 0x07));
+        after = cur + 2;
+        ev.mnemonic = "Octave";
+        ev.operandBytes = 1;
+        ev.raw = {op1, 0, 0};
+        ev.operand = op1;
+        break;
+      case 0x0A:
+        d.globalTranspose = static_cast<std::int8_t>(op1);
+        after = cur + 2;
+        ev.mnemonic = "GlobalTranspose";
+        ev.operandBytes = 1;
+        ev.raw = {op1, 0, 0};
+        ev.operand = op1;
+        break;
+      case 0x0B:
+        d.transpose = static_cast<std::int8_t>(op1);
+        after = cur + 2;
+        ev.mnemonic = "Transpose";
+        ev.operandBytes = 1;
+        ev.raw = {op1, 0, 0};
+        ev.operand = op1;
+        break;
+      case 0x0C:
+        after = cur + 2;
+        ev.mnemonic = "Tuning";
+        ev.operandBytes = 1;
+        ev.raw = {op1, 0, 0};
+        ev.operand = op1;
+        break;
+      case 0x0D:
+        after = cur + 2;
+        ev.mnemonic = "PortamentoTime";
+        ev.operandBytes = 1;
+        ev.raw = {op1, 0, 0};
+        ev.operand = op1;
+        break;
       case 0x0E:
       case 0x0F:
       case 0x10:
       case 0x11: {  // repeat until: times + u16 BE destination
-        ev.category = Category::Loop;
-        ev.operandBytes = 3;
-        ev.raw[0] = d.aram[static_cast<std::size_t>(cur + 1)];
-        ev.raw[1] = d.aram[static_cast<std::size_t>(cur + 2)];
-        ev.raw[2] = d.aram[static_cast<std::size_t>(cur + 3)];
+        const int slot = b - 0x0E;
+        const std::uint16_t dest = static_cast<std::uint16_t>((op2 << 8) | op3);
         after = cur + 4;
-        break;
+        ev.category = Category::Loop;
+        ev.mnemonic = slotCommand == 0x0E ? "RepeatUntil1" : "RepeatUntil";
+        ev.operandBytes = 3;
+        ev.raw = {op1, op2, op3};
+        ev.operand = op1;
+        // THE DRIVER'S LAW ($09E9-$0A13): first hit arms (counter = times, jump);
+        // later hits decrement and jump while non-zero; exhausted falls through.
+        // NOTE: the repeat body sits BEFORE the command in the stream, so these
+        // jumps always revisit decoded bytes — that is the mechanism working, not
+        // the song loop. Only a `$16` goto marks the loop point.
+        if (d.counters[slot] == 0) {
+          d.counters[slot] = op1;
+          cur = dest;
+        } else {
+          d.counters[slot] -= 1;
+          if (d.counters[slot] != 0) {
+            cur = dest;
+          } else {
+            cur = after;
+          }
+        }
+        out.events.push_back(std::move(ev));
+        continue;
       }
       case 0x12:
       case 0x13:
       case 0x14:
       case 0x15: {  // repeat break: attributes + u16 BE destination
-        ev.category = Category::Loop;
-        ev.operandBytes = 3;
-        ev.raw[0] = d.aram[static_cast<std::size_t>(cur + 1)];
-        ev.raw[1] = d.aram[static_cast<std::size_t>(cur + 2)];
-        ev.raw[2] = d.aram[static_cast<std::size_t>(cur + 3)];
+        const int slot = b - 0x12;
+        const std::uint16_t dest = static_cast<std::uint16_t>((op2 << 8) | op3);
         after = cur + 4;
-        break;
+        ev.category = Category::Loop;
+        ev.mnemonic = "RepeatBreak";
+        ev.operandBytes = 3;
+        ev.raw = {op1, op2, op3};
+        ev.operand = op1;
+        // THE DRIVER'S LAW ($09FA-$0A06): counter==1 exits the slot, applies the
+        // attribute operand ($0A1F) and jumps.
+        if (d.counters[slot] == 1) {
+          d.counters[slot] = 0;
+          d.attrs = static_cast<std::uint8_t>((d.attrs & 0x97) | op1);
+          cur = dest;
+        } else {
+          cur = after;
+        }
+        out.events.push_back(std::move(ev));
+        continue;
       }
-      case 0x16: {  // goto: u16 BE destination
+      case 0x16: {  // goto: unconditional BE jump ($0A0D)
+        const std::uint16_t dest = static_cast<std::uint16_t>((op1 << 8) | op2);
+        after = cur + 3;
+        if (kTrace) std::fprintf(stderr, "  GOTO $%04X -> $%04X tick=%d\n", curAddr, dest, tick);
         ev.category = Category::Loop;
         ev.operandBytes = 2;
-        ev.raw[0] = d.aram[static_cast<std::size_t>(cur + 1)];
-        ev.raw[1] = d.aram[static_cast<std::size_t>(cur + 2)];
-        after = cur + 3;
-        const std::uint16_t dest = static_cast<std::uint16_t>((ev.raw[0] << 8) | ev.raw[1]);
-        if (dest != 0 && dest < curAddr) {
-          // THE SONG LOOP POINT (docs/237 §237.5): every observed MMX2 loop is a backward goto.
+        ev.raw = {op1, op2, 0};
+        ev.operand = dest;
+        cur = dest;
+        if (d.tickAt.count(dest) != 0 && d.tickAt[dest] <= tick) {
           ev.mnemonic = "LoopPoint";
           d.reachedLoop = true;
-          d.loopStartTick = d.tickAt.count(dest) != 0 ? d.tickAt[dest] : -1;
+          d.loopStartTick = d.tickAt[dest];
           d.loopEndTick = tick;
           out.events.push_back(std::move(ev));
-          cur = after;
-          guard = kGuardMax;  // stop the walk here; the stream past the loop is unvisited tail
-          break;
+          return;
         }
         ev.mnemonic = "Goto";
-        break;
+        out.events.push_back(std::move(ev));
+        continue;
       }
       case 0x17:  // end
         ev.category = Category::End;
+        ev.mnemonic = "End";
         out.events.push_back(std::move(ev));
         d.reachedEnd = true;
         return;
-      case 0x1A: {  // LFO: type + amount
-        ev.operandBytes = 2;
-        ev.raw[0] = d.aram[static_cast<std::size_t>(cur + 1)];
-        ev.raw[1] = d.aram[static_cast<std::size_t>(cur + 2)];
-        after = cur + 3;
-        ev.operand = ev.raw[0];
+      case 0x18:
+        after = cur + 2;
+        ev.mnemonic = "Pan";
+        ev.operandBytes = 1;
+        ev.raw = {op1, 0, 0};
+        ev.operand = op1;
         break;
-      }
+      case 0x19:
+        after = cur + 2;
+        ev.mnemonic = "MasterVolume";
+        ev.operandBytes = 1;
+        ev.raw = {op1, 0, 0};
+        ev.operand = op1;
+        break;
+      case 0x1A:  // LFO: type + amount
+        after = cur + 3;
+        ev.mnemonic = "Lfo";
+        ev.operandBytes = 2;
+        ev.raw = {op1, op2, 0};
+        ev.operand = op1;
+        break;
+      case 0x1B:
+        after = cur + 3;
+        ev.mnemonic = "EchoParam";
+        ev.operandBytes = 2;
+        ev.raw = {op1, op2, 0};
+        ev.operand = op1;
+        break;
+      case 0x1C:
+        after = cur + 2;
+        ev.mnemonic = "EchoOnOff";
+        ev.operandBytes = 1;
+        ev.raw = {op1, 0, 0};
+        ev.operand = op1;
+        break;
+      case 0x1D:
+        after = cur + 2;
+        ev.mnemonic = "ReleaseRate";
+        ev.operandBytes = 1;
+        ev.raw = {op1, 0, 0};
+        ev.operand = op1;
+        break;
+      case 0x1E:
+      case 0x1F:  // the dispatcher reads one operand byte ($08C2's uniform read)
+        after = cur + 2;
+        ev.mnemonic = "Nop";
+        ev.operandBytes = 1;
+        ev.raw = {op1, 0, 0};
+        ev.operand = op1;
+        break;
       default:
+        ev.mnemonic = "Unknown";
+        after = cur + 1;
         break;
     }
     out.events.push_back(std::move(ev));
@@ -399,11 +579,35 @@ base::Result<Mmx2Song> decodeMmx2Aram(std::span<const std::uint8_t> aram) {
     d.aram = aram;
     d.dst = &song.sequence.tracks.back();
     decodeMmx2Track(d);
-    if (!d.reachedEnd && !d.reachedLoop) {
+    if (!d.reachedEnd && !d.reachedLoop && !d.hitCycle) {
       result.error.code = base::Code::TrackOutOfRange;
       result.error.detail = "track " + std::to_string(t) + " never reached end or loop (corrupt?)";
       return result;
     }
+    if (d.hitCycle) {
+      song.report.push_back(
+          "track " + std::to_string(t) +
+          ": a repeat-slot state repeats (pc $" + std::to_string(d.cyclePc) + ", counters " +
+          std::to_string(d.cycleCounters[0]) + "/" + std::to_string(d.cycleCounters[1]) + "/" +
+          std::to_string(d.cycleCounters[2]) + "/" + std::to_string(d.cycleCounters[3]) +
+          ", attrs $" + std::to_string(d.cycleAttrs) + "); unfolded to tick " +
+          std::to_string(d.cycleTick) + " and truncated there");
+      // THE TRUNCATION: drop everything the spin produced past the cycle's start —
+      // the spin repeats one phrase forever and no other track plays that far.
+      Track& tr = song.sequence.tracks[static_cast<std::size_t>(t)];
+      std::vector<Event> kept;
+      kept.reserve(tr.events.size());
+      for (Event& ev2 : tr.events) {
+        if (ev2.tick < d.cycleTick) kept.push_back(std::move(ev2));
+      }
+      tr.events = std::move(kept);
+    }
+    Track& tr2 = song.sequence.tracks[static_cast<std::size_t>(t)];
+    std::int32_t trackEnd = 0;
+    for (const Event& ev2 : tr2.events) {
+      trackEnd = std::max(trackEnd, ev2.tick + std::max(0, ev2.duration));
+    }
+    tr2.endTick = trackEnd;
     if (d.loopStartTick >= 0 && song.loopStartTick < 0) {
       song.loopStartTick = d.loopStartTick;
       song.loopEndTick = d.loopEndTick;
@@ -429,11 +633,14 @@ base::Result<Mmx2Song> decodeMmx2Aram(std::span<const std::uint8_t> aram) {
 
   // THE STATUS BAR'S NOTE COUNT reads Sequence::noteCount (the Lufia/N-SPC decoders fill it the
   // same way); a reader that leaves it 0 shows "8 tracks | 0 notes" under a full piano roll.
+  // LENGTH is the last note's END, not its onset — a song whose final note starts at tick N
+  // still sounds past N.
   for (const Track& tr : song.sequence.tracks) {
     for (const Event& ev : tr.events) {
       if (ev.category == Category::Note) ++song.sequence.noteCount;
-      if (ev.tick > static_cast<std::int32_t>(song.sequence.length)) {
-        song.sequence.length = static_cast<std::uint32_t>(ev.tick);
+      const std::int32_t end = ev.tick + std::max(0, ev.duration);
+      if (end > static_cast<std::int32_t>(song.sequence.length)) {
+        song.sequence.length = static_cast<std::uint32_t>(end);
       }
     }
   }

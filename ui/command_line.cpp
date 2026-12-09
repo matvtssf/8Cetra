@@ -159,6 +159,21 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
                      "through the settings writer/parser, click the recent entry as the file held it, and "
                      "require the consolidated group to come back."));
   parser.addOption(opts.gcOpenGroupRecentOption);
+  opts.recentClickOption = QCommandLineOption(
+      QStringLiteral("recent-click"),
+      QStringLiteral("With one entry number or a comma list (3,2), read the recent-songs list from the "
+                     "active settings file (AKSEQ_SETTINGS_FILE names a private copy for a check run), "
+                     "run the menu's own restore body on each entry in order, and print what the session "
+                     "holds after each."),
+      QStringLiteral("N[,M,...]"));
+  parser.addOption(opts.recentClickOption);
+  // THE COLLIDING-LABEL MENU (2026-12-07): prints what File > Open Recent > Songs shows for two entries
+  // whose titles are identical across two sources — the FF6 staff roll beside the MM9 staff-roll group.
+  opts.recentMenuLabelsOption = QCommandLineOption(
+      QStringLiteral("recent-menu-labels"),
+      QStringLiteral("Seed the user's SEQ_STAFFROLL collision, rebuild the recents menu, and print its "
+                     "row texts so a check can require the rows to be distinguishable."));
+  parser.addOption(opts.recentMenuLabelsOption);
   // EXPORT THE PSF WITHOUT A DIALOG. The export was reachable only through the Export dialog's PSF
   // tab, so no script could check what the file it writes actually CONTAINS - which is exactly where
   // the two reported defects lived ("the PSF export still exports the FF7 samples even though we've

@@ -89,24 +89,53 @@ std::vector<std::uint8_t> buildSyntheticSpc() {
   w8(0x0467, 0x00);
   w8(0x0468, 0x39);
 
-  // Header: track 0 = $0DE0, track 1 = $0F00, the rest absent.
+  // Header: track 0 = $0DE0, track 1 = $0F00, track 2 = $0F20 (the spin), the rest absent.
   w16(0x0DD0, 0x0DE0);
   w16(0x0DD2, 0x0F00);
-  for (int t = 2; t < 8; ++t) w16(0x0DD0 + t * 2, 0x0000);
+  w16(0x0DD4, 0x0F20);
+  for (int t = 3; t < 8; ++t) w16(0x0DD0 + t * 2, 0x0000);
 
-  // Track 0.
+  // Track 0: tempo, program, volume, duration, note, attributes (octave 3), a repeat-until
+  // that jumps back to THE NOTE, end. The repeat body plays three times total and the second
+  // pass sounds an octave higher ($04's octave field) — both facts the old cover-once reader
+  // with its wrong attribute law got wrong.
   {
     std::size_t a = 0x0DE0;
     w8(a, 0x05); w8(a + 1, 0x02); w8(a + 2, 0x00); a += 3;   // tempo $0200 = 156.25 BPM
     w8(a, 0x08); w8(a + 1, 0x00); a += 2;                    // program 0
     w8(a, 0x07); w8(a + 1, 0x40); a += 2;                    // volume $40
     w8(a, 0x06); w8(a + 1, 0x80); a += 2;                    // duration rate $80
+    const std::size_t noteAt = a;
     w8(a, 0xFF); ++a;                                        // note keyIndex 31 len 7 (192 ticks)
+    w8(a, 0x04); w8(a + 1, 0x03); a += 2;                    // attrs: octave field 3
+    w8(a, 0x0E); w8(a + 1, 0x02);                            // repeat-until 1, times 2 ...
+    w8(a + 2, static_cast<std::uint8_t>(noteAt >> 8));
+    w8(a + 3, static_cast<std::uint8_t>(noteAt & 0xFF));
+    a += 4;
     w8(a, 0x17); ++a;                                        // end
   }
-  // Track 1: a rest (keyIndex 0, lenIndex 7) then end.
-  w8(0x0F00, 0x20 | 7);
-  w8(0x0F01, 0x17);
+  // Track 1: the `$1E` nop (the dispatcher reads ONE operand byte) then end. The old reader
+  // consumed none, so the operand byte decoded as a note.
+  w8(0x0F00, 0x1E);
+  w8(0x0F01, 0x77);
+  w8(0x0F02, 0x17);
+  // Track 2: THE SPIN — two repeat-until 1 commands share a slot and re-arm each other
+  // forever (the Dust Devil / Base of Operations pattern). The decode must terminate and
+  // report the truncation.
+  {
+    std::size_t a = 0x0F20;
+    const std::size_t noteAt = a;
+    w8(a, 0xFF); ++a;                                        // note, 192 ticks
+    w8(a, 0x0E); w8(a + 1, 0x01);                            // repeat-until 1, times 1
+    w8(a + 2, static_cast<std::uint8_t>(noteAt >> 8));
+    w8(a + 3, static_cast<std::uint8_t>(noteAt & 0xFF));
+    a += 4;
+    w8(a, 0x0E); w8(a + 1, 0x03);                            // repeat-until 1 again, times 3
+    w8(a + 2, static_cast<std::uint8_t>(noteAt >> 8));
+    w8(a + 3, static_cast<std::uint8_t>(noteAt & 0xFF));
+    a += 4;
+    w8(a, 0x17); ++a;                                        // end (never reached)
+  }
 
   // DIR page $39: entry 0 -> start $3B00, loop $3B09 (one BRR block later; the join must be a
   // multiple of 9 or the decode breaks the instrument scan — the corpus rows all are).
@@ -158,21 +187,52 @@ bool testSynthetic() {
   expect(song.instruments.size() == 1, "one instrument row");
   expect(song.instruments[0].pitch == 0x0400, "instrument pitch $0400");
   expect(song.sequence.tracks.size() == 8, "eight track rows");
-  expect(song.sequence.tracks[0].events.size() == 6, "track 0 has tempo+program+vol+dur+note+end");
-  expect(song.sequence.tracks[1].events.size() == 2, "track 1 has rest+end");
+  // 4 prologue events + 3 passes of (note, attrs, repeat-command) + end = 14. The body
+  // spans from the note through the repeat command, so every pass carries all three.
+  expect(song.sequence.tracks[0].events.size() == 14,
+         "track 0: 3 repeat passes of (note+attrs+command) over the 4-event prologue + end");
+  expect(song.sequence.tracks[1].events.size() == 2, "track 1 has nop+end");
 
-  // The note: keyIndex 31 -> key 30 + octave*12 (default 4) = 78; len 192; gate 192*$80>>8 = 96.
-  bool noteChecked = false;
+  // THE NOTE LAW, from the driver's own bytes (the loader leaves the attribute word at 0,
+  // so the default octave field is 0 — validated against the dumps' live cells; the -1
+  // that makes this the sounding pitch lives in the driver's PITCH routine):
+  // key = (keyIndex - 1) + kKeyOffset[attrs & $0F] + transposes. The old reader defaulted
+  // octave 4 (key 78) — 48 semitones off the driver.
+  std::size_t track0Notes = 0;
+  std::vector<int> track0Keys;
   for (const auto& ev : song.sequence.tracks[0].events) {
     if (ev.category != codec::akao::Category::Note) continue;
-    expect(ev.key == 78, "note key = (31-1)+4*12 = 78");
+    ++track0Notes;
+    track0Keys.push_back(ev.key);
     expect(ev.duration == 192, "note length = 192 ticks");
     expect(ev.raw[0] == 0x80, "raw carries durationRate");
     expect(ev.raw[1] == 0, "raw carries slurred=0");
     expect(ev.velocity == 127, "velocity fixed at 127");
-    noteChecked = true;
   }
-  expect(noteChecked, "a note event exists");
+  expect(track0Notes == 3, "THE REPEAT UNFOLDS: the body plays 3 times (old: 1)");
+  expect(track0Keys.size() == 3 && track0Keys[0] == 30,
+         "note key = (31-1) + octave field 0 = 30 (the driver's default)");
+  expect(track0Keys.size() == 3 && track0Keys[1] == 66 && track0Keys[2] == 66,
+         "THE $04 ATTRS LAW: octave field 3 raises the repeat passes to 66 "
+         "(the old law read $03 as oct-up/triplet/slur and baked nothing)");
+  expect(song.sequence.tracks[0].endTick == 576, "track 0 endTick = 3 * 192");
+  // Track 1: the $1E operand is consumed — no bogus note.
+  for (const auto& ev : song.sequence.tracks[1].events) {
+    expect(ev.category != codec::akao::Category::Note,
+           "$1E consumes its operand byte (the old reader decoded $77 as a note)");
+  }
+  // Track 2: the spin terminates and is reported (the state-cycle guard, not the old
+  // cover-once rule, is what bounds it — the old reader gave 1 note and no report).
+  std::size_t track2Notes = 0;
+  for (const auto& ev : song.sequence.tracks[2].events) {
+    if (ev.category == codec::akao::Category::Note) ++track2Notes;
+  }
+  expect(track2Notes >= 1, "the spin's first pass decodes");
+  bool spinReported = false;
+  for (const std::string& line : song.report) {
+    if (line.find("state repeats") != std::string::npos) spinReported = true;
+  }
+  expect(spinReported, "the spin truncation is named in the decode's report");
 
   // Head tempo: $0200 -> 156.25 BPM.
   expect(std::abs(song.headBpm - 156.25) < 0.01, "head BPM = 156.25");
@@ -359,6 +419,46 @@ bool testCorpus() {
         expect(planned.plan.loop.endTick == 0,
                "a song with no loop point plans no loop (Title Screen has none)");
       }
+    }
+    // THE UNFOLD RECEIPT on a LOOPING song (the owner's "sequence data is very bad"):
+    // Weather Wizard unfolds to ~1030 notes (the cover-once reader produced 780) and the
+    // song's backward goto marks the hub loop. Both pins fail on the old reader.
+    if (p.filename().string().find("08 Weather") != std::string::npos) {
+      std::size_t noteCount = 0;
+      for (const auto& tr : decoded.value.sequence.tracks) {
+        for (const auto& ev : tr.events) {
+          if (ev.category == codec::akao::Category::Note) ++noteCount;
+        }
+      }
+      std::printf("weather-wizard decode: notes=%zu loop=%d..%d\n", noteCount,
+                  decoded.value.loopStartTick, decoded.value.loopEndTick);
+      for (const std::string& line : decoded.value.report) {
+        std::printf("  report: %s\n", line.c_str());
+      }
+      expect(noteCount >= 950 && noteCount <= 1100,
+             "Weather Wizard: the repeat bodies unfold (old cover-once count: 780)");
+      expect(decoded.value.loopStartTick >= 0,
+             "Weather Wizard: the song's loop point is marked");
+      for (const auto& tr : decoded.value.sequence.tracks) {
+        const bool carriesNotes = std::any_of(tr.events.begin(), tr.events.end(),
+                                              [](const auto& ev) {
+                                                return ev.category ==
+                                                       codec::akao::Category::Note;
+                                              });
+        expect(tr.endTick > 0 || !carriesNotes,
+               "Weather Wizard: every note-carrying track carries an endTick");
+      }
+    }
+    // THE TWO PATHOLOGICAL SONGS terminate (they once hung the reference decoder; the
+    // product reader must always terminate and report the truncation).
+    if (p.filename().string().find("15 Dust Devil") != std::string::npos ||
+        p.filename().string().find("21 Base of Operations") != std::string::npos) {
+      bool spinReported = false;
+      for (const std::string& line : decoded.value.report) {
+        if (line.find("state repeats") != std::string::npos) spinReported = true;
+      }
+      expect(spinReported,
+             (p.filename().string() + ": the shared-slot spin is bounded and named").c_str());
     }
     for (const auto& tr : decoded.value.sequence.tracks) {
       for (const auto& ev : tr.events) {

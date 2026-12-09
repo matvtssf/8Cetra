@@ -814,6 +814,9 @@ class MainWindow : public QMainWindow {
                      bool fromRom);
   bool openLufiaSpc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
                     bool fromRom);
+  // MEGA MAN X2 (docs/237): Capcom SNES "V3" snapshots, the same shape as the Lufia route.
+  bool openMmx2Spc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
+                   bool fromRom);
 
   // WHAT THE LAST FF5 IMPORT ACTUALLY LOADED, as printable lines.
   //
@@ -954,6 +957,19 @@ class MainWindow : public QMainWindow {
   // formatSettings/parseSettings round-trip, then invokes `openRecentSongEntry` — the function the
   // File > Open Recent > Songs menu calls — and requires the consolidated group to be what came back.
   bool reopenRecentGroupForCheck(QString* report);
+  // CLICK A RECENT ENTRY THE WAY THE MENU DOES (2026-12-07, the duplicated SEQ_STAFFROLL report): reads
+  // the entries from the active settings file (`AKSEQ_SETTINGS_FILE` names a private copy for a check
+  // run), runs `openRecentSongEntry` on entry N, and reports what the session holds afterwards — title,
+  // driver, hub track count. This is the seam that can answer "what does clicking this row actually do".
+  QString recentClickForCheck(int index);
+  // The comma-list form (`--recent-click 3,2`): each entry is clicked in order, so a check can reach
+  // the state the user's report describes — the second click with the first entry's document loaded.
+  QString recentClickListForCheck(const QString& list);
+  // THE COLLIDING-LABEL MENU, PRINTED (2026-12-07): seeds two entries whose labels are identical across
+  // two sources (the FF6 staff roll and the MM9 staff-roll group), rebuilds the REAL menu, and returns
+  // its row texts. The check passes only when the rows are distinguishable; the session's own list is
+  // restored before returning.
+  QString recentMenuLabelReportForCheck();
   [[nodiscard]] std::vector<std::string> gcSongTitles() const { return gcSongTitles_; }
   [[nodiscard]] std::vector<std::string> gcImportReport() const { return gcImportReport_; }
   // ONE SOUND EFFECT OF THE OPENED SET, like a music row (docs/167 §167.7 rule 2: an effect row decodes to

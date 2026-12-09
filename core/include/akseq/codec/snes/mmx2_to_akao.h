@@ -13,8 +13,10 @@ namespace akseq::codec::snes {
 
 struct Mmx2TargetOptions {
   // program number -> articulation row the bank builder produced (-1 = no playable row);
-  // the bridge emits `0xA1` with the ROW index, the same convention the other source bridges use.
-  const std::vector<std::int32_t>* programMap = nullptr;
+  // the bridge emits `0xA1` with the ROW index, the same convention the other source bridges
+  // use. HELD BY VALUE so the controller's stored options outlive the open route (the
+  // N-SPC route stores session members for the same reason; MMX2's map is 42 entries).
+  std::vector<std::int32_t> programMap;
   std::int32_t loopStartTick = -1;
   std::int32_t loopEndTick = -1;
   // THE AKAO SNES TEMPO PERIOD for the head tempo (mmx2TempoPeriodFor of the song's first `$05`).
@@ -29,6 +31,11 @@ struct Mmx2TargetSong {
 // LAW: BPM = 78.125 * (tempo/256) -> the AKAO SNES tempo period, the same inverse
 // `lufiaTempoPeriodFor` uses (`period = round(bpm / kBpmPerPeriod)`).
 [[nodiscard]] std::uint16_t mmx2TempoPeriodFor(std::uint16_t tempoField) noexcept;
+
+// THE DRIVER'S 17-POINT LOUDNESS CURVE (byte-verbatim at ARAM `$0C6C`, docs/237 §237.6):
+// the `$07` volume byte's DSP VxVOL value 0..255. The hub projection uses it too, so the
+// editor's volume lane and the bridge's 0xA3 operand cannot disagree about what `$40` means.
+[[nodiscard]] int mmx2VolumeScalarFor(std::uint8_t sourceVolume) noexcept;
 
 [[nodiscard]] Mmx2TargetSong mmx2ToAkao(const akao::Sequence& landed,
                                         const Mmx2TargetOptions& options);

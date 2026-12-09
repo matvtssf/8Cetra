@@ -95,6 +95,14 @@ struct CommandLineOptions {
   // `openRecentSongEntry` — the function the File > Open Recent > Songs menu calls — and require the
   // consolidated group, not the member document, to be what came back.
   QCommandLineOption gcOpenGroupRecentOption{QStringLiteral("uninitialised")};
+  // CLICK A RECENT ENTRY AS THE MENU DOES (2026-12-07): with an entry number N, read the recents from the
+  // active settings file (AKSEQ_SETTINGS_FILE names a private copy for a check run), run the menu's own
+  // restore body on entry N, and print what the session holds afterwards.
+  QCommandLineOption recentClickOption{QStringLiteral("uninitialised")};
+  // THE COLLIDING-LABEL MENU, PRINTED (2026-12-07): with this flag the recents menu is rebuilt around
+  // two entries whose labels are identical across two sources and its row texts are printed, so a check
+  // can require them to be distinguishable.
+  QCommandLineOption recentMenuLabelsOption{QStringLiteral("uninitialised")};
   // THE PLAYSTATION NON-AKAO IMPORT ROUND'S headless integration check (2026-10-20, docs/100-105): opens
   // one document per family through the same `openSong` path a Song List click uses, and asserts the
   // session state the user's imports depend on (source driver id, notes, sample bank, default ff9 target).

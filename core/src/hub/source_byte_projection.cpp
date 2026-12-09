@@ -12,6 +12,7 @@
 // other laws in the reader's header so this projection and the playback bridge read the same
 // function (the native S-DSP path and the AKAO-shaped fallback must not disagree).
 #include "akseq/codec/snes/ninspc_spc.h"
+#include "akseq/codec/snes/mmx2_to_akao.h"  // mmx2VolumeScalarFor: the driver's own volume curve
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/hub/articulation_envelope.h"
 #include "akseq/hub/echo_units.h"
@@ -527,6 +528,20 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           lastNoteOrTieStartTick = event.tick;
           lastNoteOrTieEndTick = event.tick + std::max<std::int32_t>(0, event.deltaTime);
           std::int32_t dur = codec::akao::audibleTicksOfNote(source, eventIndex);
+          // THE MMX2 GATE LAW (docs/237 §237.4, the driver's own note-off timer):
+          // gate = len * durationRate >> 8 with VGMTrans's +$80 rounding; a slurred note
+          // or rate 0 never keys off (full length). Without this the editor showed
+          // full-length notes while the bridge played gated ones — the WYSIWYG split.
+          if (driver == SourceDriver::CapcomSnes) {
+            const std::uint8_t rate = event.raw.size() > 0 ? event.raw[0] : 0;
+            const bool slurred = event.raw.size() > 1 && event.raw[1] != 0;
+            const int len = std::max(0, event.duration);
+            int gate = len;
+            if (!slurred && rate != 0) {
+              gate = std::min(len, std::max(1, (len * rate + 0x80) >> 8));
+            }
+            dur = std::max(0, gate);
+          }
           if (driver == SourceDriver::SuzukiSnes && suzukiDurationRate > 0) {
             dur = suzukiDurationRate >= 15 ? std::max(1, dur - 1)
                                            : std::max(1, dur * suzukiDurationRate / 16 + 1);
@@ -558,8 +573,10 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
                           : 0.0;
           note.pitch = static_cast<double>(event.key) + (isPercussionHit ? 0.0 : tuningSemitones) +
                        noteCurve;
-          note.velocity = ninSpcVelocityGain(velocityIndex, isEarlierNinSpc, isRd1NinSpc);
-          if (velocityIndex != 15) ++velocityNotes;
+          note.velocity = driver == SourceDriver::CapcomSnes
+                              ? 1.0  // the driver has no velocity events: fixed 127
+                              : ninSpcVelocityGain(velocityIndex, isEarlierNinSpc, isRd1NinSpc);
+          if (velocityIndex != 15 && driver != SourceDriver::CapcomSnes) ++velocityNotes;
           if (isPercussionHit && bank != nullptr) {
             const int drumIndex = event.key - 60;
             std::size_t drumRow = 0;
@@ -658,6 +675,53 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           }
           if (driver == SourceDriver::NinSnes && mn == "Tuning" && event.operandBytes >= 1) {
             tuningSemitones = static_cast<double>(event.raw[0]) / 256.0;
+            break;
+          }
+          // THE MMX2 CONTROL COMMANDS (docs/237 §237.4/237.6). The editor's lanes were empty
+          // because this walker only spoke N-SPC/Suzuki mnemonics; the volume lane ran through
+          // the driver's own 17-point curve (the same scalar the bridge's 0xA3 operand uses),
+          // pan is the biased byte's linear span, echo on/off is the reverb-send switch, and
+          // tuning folds into the note pitch like the N-SPC law.
+          if (driver == SourceDriver::CapcomSnes && mn == "Volume" && event.operandBytes >= 1) {
+            HubControlPoint point;
+            point.tick = event.tick;
+            point.param = HubLevelParam::Volume;
+            point.value = std::clamp(akseq::codec::snes::mmx2VolumeScalarFor(event.raw[0]) / 255.0, 0.0, 1.0);
+            track.controls.push_back(point);
+            ++controlPoints;
+            break;
+          }
+          if (driver == SourceDriver::CapcomSnes && mn == "MasterVolume" &&
+              event.operandBytes >= 1) {
+            HubControlPoint point;
+            point.tick = event.tick;
+            point.param = HubLevelParam::Expression;
+            point.value = std::clamp(akseq::codec::snes::mmx2VolumeScalarFor(event.raw[0]) / 255.0, 0.0, 1.0);
+            track.controls.push_back(point);
+            ++controlPoints;
+            break;
+          }
+          if (driver == SourceDriver::CapcomSnes && mn == "Pan" && event.operandBytes >= 1) {
+            HubControlPoint point;
+            point.tick = event.tick;
+            point.param = HubLevelParam::Pan;
+            point.value = std::clamp((static_cast<int>(event.raw[0]) - 128) / 127.0, -1.0, 1.0);
+            track.controls.push_back(point);
+            ++controlPoints;
+            break;
+          }
+          if (driver == SourceDriver::CapcomSnes && mn == "EchoOnOff" &&
+              event.operandBytes >= 1) {
+            HubControlPoint point;
+            point.tick = event.tick;
+            point.param = HubLevelParam::ReverbSend;
+            point.value = (event.raw[0] & 1) != 0 ? 1.0 : 0.0;
+            track.controls.push_back(point);
+            ++controlPoints;
+            break;
+          }
+          if (driver == SourceDriver::CapcomSnes && mn == "Tuning" && event.operandBytes >= 1) {
+            tuningSemitones = static_cast<double>(static_cast<std::int8_t>(event.raw[0])) / 256.0;
             break;
           }
           if (driver == SourceDriver::SuzukiSnes && event.opcode == 0xCF && event.operandBytes >= 1) {
@@ -1075,13 +1139,22 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   result.report.push_back(label + " projection: " + std::to_string(envelopePoints) +
                           " envelope point(s) seeded from the bank row each program change selects "
                           "(the row's own ADSR1/ADSR2 through the S-DSP time law)");
-  result.report.push_back(label + " projection: " + std::to_string(velocityNotes) +
-                          " note(s) carry the note param's velocity nibble through the driver's 16-entry table "
-                          "(gain = table[index]/2 over the cell scale); the rest keep the hub default 1.0");
-  result.report.push_back(label +
-                          (driver == SourceDriver::NinSnes
-                               ? " projection: tempo uses the family law BPM = 625*operand/256 (docs/132 §2.3)"
-                               : " projection: tempo uses the family law BPM = 10000/operand (docs/134 §5)"));
+  if (driver == SourceDriver::CapcomSnes) {
+    result.report.push_back(
+        label + " projection: velocity is fixed at 1.0 (the driver has no velocity events, "
+                "docs/237 section 237.4)");
+    result.report.push_back(
+        label + " projection: tempo uses the family law BPM = 78.125*(field/256), PPQN 48 "
+                "(docs/237 section 237.6)");
+  } else {
+    result.report.push_back(label + " projection: " + std::to_string(velocityNotes) +
+                            " note(s) carry the note param's velocity nibble through the driver's 16-entry table "
+                            "(gain = table[index]/2 over the cell scale); the rest keep the hub default 1.0");
+    result.report.push_back(label +
+                            (driver == SourceDriver::NinSnes
+                                 ? " projection: tempo uses the family law BPM = 625*operand/256 (docs/132 §2.3)"
+                                 : " projection: tempo uses the family law BPM = 10000/operand (docs/134 §5)"));
+  }
   if (score.timing.loop.kind != HubLoopKind::None) {
     result.report.push_back(label + " projection: loop supplied by the caller from the source playlist: " +
                             std::to_string(score.timing.loop.startTick) + ".." +

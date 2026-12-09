@@ -28,15 +28,8 @@ using akseq::codec::akao::Track;
 // byte-verbatim at `$0C6C` (docs/237 §237.6); its output is the DSP VxVOL register value
 // 0..255, which is exactly what the AKAO SNES volume operand writes — the FF5/FF6 driver's
 // own volume command has the same register semantics, so the curve is applied here and the
-// engine's register path is untouched.
-[[nodiscard]] int mmx2VolumeScalar(std::uint8_t sourceVolume) noexcept {
-  static constexpr int kVolTable[17] = {0x00, 0x0C, 0x19, 0x26, 0x33, 0x40, 0x4C, 0x59,
-                                        0x66, 0x73, 0x80, 0x8C, 0x99, 0xB3, 0xCC, 0xE6, 0xFF};
-  if (sourceVolume >= 0x80) return kVolTable[16];
-  const int index = sourceVolume >> 3;
-  const int frac = ((sourceVolume & 0x07) << 5) | 0x1F;
-  return kVolTable[index] + ((kVolTable[index + 1] - kVolTable[index]) * frac >> 8);
-}
+// engine's register path is untouched. DEFINED once at namespace scope (mmx2VolumeScalarFor)
+// because the hub projection reads the same function.
 
 [[nodiscard]] constexpr std::uint8_t tieOpcode(int lengthIndex) noexcept {
   return static_cast<std::uint8_t>(0x84 + lengthIndex);
@@ -116,6 +109,15 @@ void emitTempo(Track& dst, std::int32_t tick, std::uint16_t period) {
 }
 
 }  // namespace
+
+int mmx2VolumeScalarFor(std::uint8_t sourceVolume) noexcept {
+  static constexpr int kVolTable[17] = {0x00, 0x0C, 0x19, 0x26, 0x33, 0x40, 0x4C, 0x59,
+                                        0x66, 0x73, 0x80, 0x8C, 0x99, 0xB3, 0xCC, 0xE6, 0xFF};
+  if (sourceVolume >= 0x80) return kVolTable[16];
+  const int index = sourceVolume >> 3;
+  const int frac = ((sourceVolume & 0x07) << 5) | 0x1F;
+  return kVolTable[index] + ((kVolTable[index + 1] - kVolTable[index]) * frac >> 8);
+}
 
 std::uint16_t mmx2TempoPeriodFor(std::uint16_t tempoField) noexcept {
   const double bpm = mmx2BpmFor(tempoField);
@@ -244,15 +246,14 @@ Mmx2TargetSong mmx2ToAkao(const akao::Sequence& landed, const Mmx2TargetOptions&
             case 0x07:  // volume through the driver's own curve
               pushControl(dst, tick, 0xA3,
                           static_cast<std::uint8_t>(
-                              std::clamp(mmx2VolumeScalar(ev.raw[0]), 0, 255)),
+                              std::clamp(mmx2VolumeScalarFor(ev.raw[0]), 0, 255)),
                           "vol");
               break;
             case 0x08: {  // program change -> the bank row
-              if (options.programMap == nullptr) break;
               const int prog = ev.raw[0];
               const int row = (prog >= 0 &&
-                               prog < static_cast<int>(options.programMap->size()))
-                                  ? (*options.programMap)[static_cast<std::size_t>(prog)]
+                               prog < static_cast<int>(options.programMap.size()))
+                                  ? options.programMap[static_cast<std::size_t>(prog)]
                                   : -1;
               if (row < 0) {
                 ++skippedPrograms;

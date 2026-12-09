@@ -12,16 +12,25 @@
 //     Mega Man X family; the whole 32-song corpus decodes with zero unknown events, and the
 //     volume/pan curves and the 13-entry semitone pitch table (`$0D85`, C = `$10BE`) are
 //     byte-verbatim in the driver image, which is the transplant receipt;
-//   * the song loop is a BACKWARD `$16` goto (25/32 songs) — the reader decodes cover-once
-//     (each byte position at most once), so repeat-until slot semantics never need emulating;
+//   * THE DRIVER FOLLOWS ITS JUMPS, and so does the reader (docs/237 §237.5, the 2026-12-09
+//     rewrite): repeat-until `$0E-$11` arms a per-slot counter on the first hit and jumps
+//     while it is non-zero, repeat-break `$12-$15` exits on counter==1 applying its
+//     attribute operand, and `$16` goto is unconditional. A jump back to already-decoded
+//     bytes is THE SONG LOOP POINT (all repeats inside the song are unfolded; the outer
+//     loop is not). The attribute word is ONE byte (octave field, `$08` octave-up, `$10`
+//     dotted, `$20` triplet, `$40` slur, `$80` previous-slurred); `$04` writes
+//     `(attrs & $97) | operand`. Two repeat-untils sharing a slot can re-arm each other
+//     forever ("15 Dust Devil" t5, "21 Base of Operations" t2): the reader detects a
+//     repeated (PC, counters, attrs) state, truncates there and reports it;
 //   * instrument table at ARAM `$39C8`: 6-byte rows `srcn ADSR1 ADSR2 GAIN pitchHi pitchLo`;
 //     S-DSP sample directory page `$39`.
 //
-// The landed model's note events carry `raw = { durationRate, slurred }` (the gate law's two
-// inputs: gate = len * durationRate >> 8, slurred notes take the full length) so the playback
-// bridge can convert without re-walking state. Transpose/octave/tuning are BAKED into each
-// note's key at decode time; their source events stay in the model for fidelity and the bridge
-// skips them (the Player reads the absolute key).
+// The landed model's note events carry `raw = { durationRate, slurred, continuation }`
+// (the gate law's three inputs: gate = len * durationRate >> 8, slurred and
+// continuation notes take the full length) so the playback bridge can convert without
+// re-walking state. Transpose/octave/tuning are BAKED into each note's key at decode
+// time; their source events stay in the model for fidelity and the bridge skips them
+// (the Player reads the absolute key).
 
 #pragma once
 

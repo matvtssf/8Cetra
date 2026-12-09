@@ -9,7 +9,9 @@ namespace akseq::driver {
 
 HubCarrierResult projectToHub(const codec::akao::Sequence& sequence, const play::AkaoBank* bank,
                               std::string_view sourceDriverId, std::string_view sourceContainer,
-                              const edit::NoteVelocities* velocities) {
+                              const edit::NoteVelocities* velocities,
+                              std::optional<std::int32_t> loopStartTick,
+                              std::optional<std::int32_t> loopEndTick) {
   HubCarrierResult result;
   result.attempted = true;
   if (sourceDriverId.empty()) {
@@ -26,6 +28,11 @@ HubCarrierResult projectToHub(const codec::akao::Sequence& sequence, const play:
   options.sourceContainer = std::string(sourceContainer);
   options.nativeAnchor = true;
   options.velocities = velocities;
+  options.loopStartTick = loopStartTick;
+  options.loopEndTick = loopEndTick;
+  if (loopStartTick.has_value() && loopEndTick.has_value() && *loopEndTick > *loopStartTick) {
+    options.loopKind = hub::HubLoopKind::Infinite;  // the corpus loops are all unbounded
+  }
   hub::DocumentProjectionResult projection = hub::projectDocument(sequence, bank, options);
   if (!projection.projected) {
     result.report.push_back("hub: refused by name: " + projection.reason);
