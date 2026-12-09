@@ -11,6 +11,7 @@
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/mmx2_to_akao.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/session_build.h"
 
 #include <algorithm>
 #include <cmath>
@@ -198,6 +199,25 @@ bool testSynthetic() {
     if (ev.opcode == 0xA3) expect(ev.operand == 103, "volume scalar through the curve = 103");
   }
 
+  // THE PLAYBACK CHAIN'S OWN SHAPE (the owner's "plays one chord and loops it"): the engine plans
+  // from the BRIDGED document through buildSessionPlan, so the plan's length must cover the song.
+  // The synthetic song is one note, so this only checks the chain runs; the corpus block below
+  // measures the real Title Screen.
+  {
+    play::SessionPlanRequest planRequest;
+    planRequest.document = &bridged.sequence;
+    planRequest.sourceDriverId = "mmx2";
+    const play::SessionPlan planned = play::buildSessionPlan(planRequest);
+    if (!planned.refusal.empty()) {
+      std::printf("plan refusal: %s\n", planned.refusal.c_str());
+      ++g_failures;
+    } else {
+      std::printf("synthetic plan: tracks=%zu lengthTicks=%d\n", planned.plan.tracks.size(),
+                  planned.plan.lengthTicks);
+      expect(planned.plan.lengthTicks >= 192, "the synthetic plan covers the 192-tick note");
+    }
+  }
+
   // THE BANK.
   std::vector<std::int32_t> bankMap;
   std::string detail;
@@ -278,17 +298,67 @@ bool testCorpus() {
     ++decodedOk;
     // ROUTE GROUND TRUTH: the app's --spc report once showed 24 tracks / 47 bank rows where the
     // format has 8 and 42. Print the decode's own shapes for the file the app opened, so a
-    // divergence between the gate and the app is visible instead of inferred.
+    // divergence between the gate and the app is visible instead of inferred. The bridge + plan
+    // measurements are the owner's "plays one chord and loops it" diagnostic: the engine plans
+    // from the BRIDGED document, so whichever stage truncates names itself.
     if (p.filename().string().find("03 Title") != std::string::npos) {
       std::size_t noteCount = 0;
+      std::int32_t landedMaxTick = 0;
       for (const auto& tr : decoded.value.sequence.tracks) {
         for (const auto& ev : tr.events) {
           if (ev.category == codec::akao::Category::Note) ++noteCount;
+          landedMaxTick = std::max(landedMaxTick, ev.tick);
         }
       }
-      std::printf("title-screen decode: tracks=%zu instruments=%zu notes=%zu loopTick=%d\n",
+      std::printf("title-screen decode: tracks=%zu instruments=%zu notes=%zu maxTick=%d loopTick=%d\n",
                   decoded.value.sequence.tracks.size(), decoded.value.instruments.size(),
-                  noteCount, decoded.value.loopStartTick);
+                  noteCount, landedMaxTick, decoded.value.loopStartTick);
+
+      codec::snes::Mmx2TargetOptions bridgeOptions;
+      bridgeOptions.programMap.clear();
+      bridgeOptions.programMap.assign(decoded.value.instruments.size(), -1);
+      bridgeOptions.headTempoPeriod =
+          codec::snes::mmx2TempoPeriodFor(static_cast<std::uint16_t>(
+              (decoded.value.headTempoFieldHi << 8) | decoded.value.headTempoFieldLo));
+      const codec::snes::Mmx2TargetSong bridged =
+          codec::snes::mmx2ToAkao(decoded.value.sequence, bridgeOptions);
+      std::size_t bridgedNotes = 0;
+      std::int32_t bridgedMaxTick = 0;
+      for (const auto& tr : bridged.sequence.tracks) {
+        for (const auto& ev : tr.events) {
+          if (ev.category == codec::akao::Category::Note) ++bridgedNotes;
+          bridgedMaxTick = std::max(bridgedMaxTick, ev.tick);
+        }
+      }
+      std::printf("title-screen bridge: tracks=%zu notes=%zu maxTick=%d\n",
+                  bridged.sequence.tracks.size(), bridgedNotes, bridgedMaxTick);
+
+      // THE APP'S ENGINE ROUTE: buildSdspEngine plans from the LANDED source-byte document (the
+      // bridge copy feeds only the PSX-fallback path), so the plan request must take the LANDED
+      // sequence — a plan from the landed model is what the user actually hears.
+      play::SessionPlanRequest planRequest;
+      planRequest.document = &decoded.value.sequence;
+      planRequest.sourceDriverId = "mmx2";
+      const play::SessionPlan planned = play::buildSessionPlan(planRequest);
+      if (!planned.refusal.empty()) {
+        std::printf("title-screen plan REFUSED: %s\n", planned.refusal.c_str());
+        ++g_failures;
+      } else {
+        std::size_t planNotes = 0;
+        for (const auto& t : planned.plan.tracks) planNotes += t.notes.size();
+        std::printf("title-screen plan (landed): tracks=%zu notes=%zu lengthTicks=%d loop=%d..%d\n",
+                    planned.plan.tracks.size(), planNotes, planned.plan.lengthTicks,
+                    planned.plan.loop.startTick, planned.plan.loop.endTick);
+        // THE OWNER'S DEFECT AS A PIN: the plan must span the song and carry its notes. It once
+        // held one measure (192 ticks at 170 BPM = the 1.41 s chord the user heard looping)
+        // because the decoder left every event at tick 0.
+        expect(planned.plan.lengthTicks >= landedMaxTick / 2,
+               "the plan spans the song, not its first measure");
+        expect(planNotes >= noteCount / 2,
+               "the plan carries the decoded notes, not just the first chord");
+        expect(planned.plan.loop.endTick == 0,
+               "a song with no loop point plans no loop (Title Screen has none)");
+      }
     }
     for (const auto& tr : decoded.value.sequence.tracks) {
       for (const auto& ev : tr.events) {

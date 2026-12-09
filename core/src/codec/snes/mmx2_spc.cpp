@@ -132,6 +132,7 @@ void decodeMmx2Track(TrackDecoder& d) {
       Event ev;
       ev.offset = static_cast<std::uint32_t>(out.events.size());
       ev.opcode = b;
+      ev.tick = tick;
       ev.raw = {d.durationRate, static_cast<std::uint8_t>(d.slurred ? 1 : 0), 0};
 
       if (keyIndex == 0) {
@@ -163,6 +164,7 @@ void decodeMmx2Track(TrackDecoder& d) {
     Event ev;
     ev.offset = static_cast<std::uint32_t>(out.events.size());
     ev.opcode = b;
+    ev.tick = tick;
     ev.category = Category::Control;
     ev.mnemonic = shape.mnemonic;
     std::int32_t after = cur + 1;
@@ -430,6 +432,9 @@ base::Result<Mmx2Song> decodeMmx2Aram(std::span<const std::uint8_t> aram) {
   for (const Track& tr : song.sequence.tracks) {
     for (const Event& ev : tr.events) {
       if (ev.category == Category::Note) ++song.sequence.noteCount;
+      if (ev.tick > static_cast<std::int32_t>(song.sequence.length)) {
+        song.sequence.length = static_cast<std::uint32_t>(ev.tick);
+      }
     }
   }
 

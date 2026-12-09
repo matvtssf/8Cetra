@@ -20,6 +20,8 @@
 #include "akseq/codec/snes/ninspc_spc.h"       // probeNinSpcSpc: N-SPC folder rows
 #include "akseq/codec/snes/reverb_to_echo.h"   // snesHouseEchoFor: the ECHO row's measured per-driver values
 #include "akseq/codec/snes/suzuki_spc.h"       // probeSuzukiSpc: SD3/SMRPG folder rows
+#include "akseq/codec/snes/lufia_spc.h"        // probeLufiaSpc: Lufia 1/2 folder rows
+#include "akseq/codec/snes/mmx2_spc.h"         // probeMmx2Spc: Mega Man X2 folder rows (docs/237)
 #include "akseq/config/driver.h"
 #include "akseq/driver/driver_repository.h"
 #include "akseq/driver/registry.h"  // outputDrivers(): the writer list is the plugin registry's, not a literal
@@ -1113,6 +1115,18 @@ void SongListDialog::onRowChanged(int row) {
               const auto suzuki = akseq::codec::snes::probeSuzukiSpc(aram);
               if (suzuki.isSuzuki && suzuki.version != akseq::codec::snes::SuzukiVersion::Unknown) {
                 sourceId = akseq::codec::snes::suzukiVersionId(suzuki.version);
+              }
+            }
+            if (sourceId.empty()) {
+              const auto lufia = akseq::codec::snes::probeLufiaSpc(aram, spc.value.dsp);
+              if (lufia.isLufia && lufia.version != akseq::codec::snes::LufiaVersion::Unknown) {
+                sourceId = akseq::codec::snes::lufiaVersionId(lufia.version);
+              }
+            }
+            if (sourceId.empty()) {
+              const auto mmx2 = akseq::codec::snes::probeMmx2Spc(aram, spc.value.dsp);
+              if (mmx2.isMmx2) {
+                sourceId = "mmx2";
               }
             }
             if (sourceId.empty()) {
