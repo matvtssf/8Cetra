@@ -315,7 +315,7 @@ bool detectEarlierNinSpc(const codec::akao::Sequence& sequence,
 
 void upsertEnvelopeLane(std::vector<HubAdsrLane>& envelopes, std::int32_t tick,
                         const play::AkaoArticulation& articulation) {
-  HubAdsrLane seeded = hub::envelopeLaneFromArticulation(articulation);
+  HubAdsrLane seeded = hub::envelopeLaneForArticulation(articulation);
   seeded.tick = tick;
   for (HubAdsrLane& lane : envelopes) {
     if (lane.tick == tick) {
@@ -1112,6 +1112,14 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
       }
       if (!replacedTickZero) score.timing.tempoMap.push_back(HubTempoPoint{0, bpm});
       ++tempoPoints;
+      // THE HEAD POINT MUST NOT BE APPENDED AFTER THE SORT. A family whose first stream tempo lands
+      // after tick 0 (MMX2's `$05` sits a few ticks into the track) gets its tick-0 head point pushed
+      // on to the END here, so the map reads [tick N ... tick 0] and the plan validator refuses the
+      // whole schedule - which silently drops the native engine to the PS1 SPU fallback on every
+      // MMX2 ROM song (measured: "hub schedule: tempo points are out of tick order"). Re-sort after
+      // the insert so the one authoritative ordering holds for every family.
+      std::stable_sort(score.timing.tempoMap.begin(), score.timing.tempoMap.end(),
+                       [](const HubTempoPoint& a, const HubTempoPoint& b) { return a.tick < b.tick; });
     }
   }
   score.timing.lengthTicks = lengthTicks;

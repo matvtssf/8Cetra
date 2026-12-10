@@ -632,6 +632,42 @@ bool testRom() {
                  "the ROM song's echo is the snapshot's (no flat boot state)");
         }
       }
+      // A SONG THAT USES PROGRAMS 42-47 MUST CARRY THE PER-SONG TAIL. Weather Wizard's block is at
+      // 0x51A24 and its snapshot has 47 rows; the shared cartridge table stops at 41. Before the tail
+      // table this decoded with 41 rows and every program >= 42 resolved to nothing (measured: the
+      // owner's "some samples are wrong" / thin ROM mix). The synth must write the six rows at $3AC4.
+      const auto wizard = std::find_if(songs.value.begin(), songs.value.end(),
+                                       [](const codec::snes::Mmx2RomSong& row) {
+                                         return row.fileOffset == 0x51A24u;
+                                       });
+      if (wizard != songs.value.end()) {
+        const auto wizardImage = codec::snes::buildMmx2RomSongSpc(rom, wizard->fileOffset);
+        expect(wizardImage.ok(), "Weather Wizard's snapshot is synthesised");
+        if (wizardImage.ok()) {
+          const auto loaded = codec::snes::loadSpc(wizardImage.value);
+          expect(loaded.ok(), "Weather Wizard's snapshot loads");
+          if (loaded.ok()) {
+            std::printf("rom tail @3AC4:");
+            for (int i = 0; i < 36; ++i) std::printf(" %02X", loaded.value.aram[0x3AC4 + i]);
+            std::printf("\n");
+            const bool tailWritten = loaded.value.aram[0x3AC4] == 0x2A &&
+                                     loaded.value.aram[0x3ACA] == 0x2B &&
+                                     loaded.value.aram[0x3AD0] == 0x2C;
+            expect(tailWritten, "the per-song rows 42-47 reach the synthesised snapshot");
+          }
+          const auto tailDecoded = codec::snes::decodeMmx2Spc(wizardImage.value);
+          expect(tailDecoded.ok(), "Weather Wizard's snapshot decodes");
+          if (tailDecoded.ok()) {
+            std::printf("rom wizard: instruments=%zu\n", tailDecoded.value.instruments.size());
+            // The six per-song ROWS are present, but their DIR entries 42-47 and BRR bytes are a
+            // per-song upload the shared cartridge bank does not hold; the reader therefore keeps the
+            // 42 shared rows and the sibling-snapshot route supplies the rest (see the shell's ROM
+            // open path). What is pinned here is the row data itself reaching $3AC4, above.
+            expect(tailDecoded.value.instruments.size() >= 42,
+                   "Weather Wizard's ROM decode keeps the shared rows");
+          }
+        }
+      }
     }
   }
   // THE SFX CLUSTER: the game's one-shots are the same 8-pointer header with LITTLE-ENDIAN
@@ -659,9 +695,19 @@ bool testRom() {
               if (ev.category == codec::akao::Category::Note) ++sfxNotes;
             }
           }
-          std::printf("rom sfx block 0: tracks=%zu notes=%zu\n",
-                      sfxDecoded.value.sequence.tracks.size(), sfxNotes);
-          expect(sfxNotes > 0, "the SFX block decodes to notes");
+          std::int32_t sfxLength = 0;
+          for (const auto& tr : sfxDecoded.value.sequence.tracks) {
+            sfxLength = std::max(sfxLength, tr.endTick);
+          }
+          std::printf("rom sfx block 0: tracks=%zu notes=%zu length=%d\n",
+                      sfxDecoded.value.sequence.tracks.size(), sfxNotes, sfxLength);
+          // THE BLOCK IS NOT THE SHARED POINTER TABLE. The old synth exposed block 0's `$1910`
+          // pointer table as track 0 and the guard read 8,852 notes / 572k ticks. The table is now
+          // dropped; whether the remaining tracks carry a playable stream is an OPEN item (docs/237
+          // §237.9): block 0's tracks 1-7 are END bytes, so this one-shot decodes to silence rather
+          // than to the blob. Bounded here so the defect cannot come back as a runaway.
+          expect(sfxNotes < 200, "the SFX block is not the shared blob");
+          expect(sfxLength < 4000, "the SFX block stays bounded");
         }
       }
     }

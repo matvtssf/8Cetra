@@ -972,10 +972,18 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   target->step = (sample.sourceRate / static_cast<double>(config_.sampleRate)) *
                  std::pow(2.0, (note.pitch - static_cast<double>(sample.rootKey)) / 12.0) *
                  std::pow(2.0, static_cast<double>(sample.tuneCents) / 1200.0);
-  target->step = std::clamp(target->step, 1.0 / 64.0,
-                            config_.maxPitchStep > 1.0 ? config_.maxPitchStep : 64.0);
-  // THE PMON BASE: samples advanced per S-DSP 32 kHz tick before modulation (the hardware's 14-bit pitch register).
-  target->baseStep32k = target->step * (config_.sampleRate / 32000.0);
+  // THE 14-BIT PITCH REGISTER IS A HARDWARE CEILING, NOT A MIXER LIMIT (docs/46 §2.4, docs/237 §237.6).
+  // `P(key) = 2^(key/12) * pitchScale / 16` saturates at the driver's top value `$3FD0` (the table's own C),
+  // i.e. a step of ~4.0 at the S-DSP's 32 kHz. MMX2's percussive `$1210` row at key 82 asks for 5.33x; the
+  // unclamped engine therefore ran the cymbal past Nyquist and the FFT found its energy at 21-24 kHz
+  // (measured against SPCPlay channel 2, whose game render peaks at ~2.3 kHz). Clamp in the 32 kHz domain
+  // where the register lives, then convert back to the host step: the pitch law's own ceiling, not a guess.
+  constexpr double kMaxPitchRegister = 0x3FD0 / 4096.0;  // 4.0 - the driver's measured $3FD0 at 0x1000 unity
+  constexpr double kMinPitchRegister = 1.0 / 4096.0;
+  double baseStep32k = target->step * (config_.sampleRate / 32000.0);
+  baseStep32k = std::clamp(baseStep32k, kMinPitchRegister, kMaxPitchRegister);
+  target->baseStep32k = baseStep32k;
+  target->step = baseStep32k * (32000.0 / config_.sampleRate);
   target->slot = static_cast<int>(target - voices_.data());
   ++status_.notesStarted;
   if (note.defaultInstrument) ++status_.notesDefaultInstrument;

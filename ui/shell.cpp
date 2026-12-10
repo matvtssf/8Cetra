@@ -18258,15 +18258,28 @@ akseq::collection::SongCatalog MainWindow::snesCollectionCatalog() const {
   } else {
     catalog.sourceName = driverId_;
   }
+  // MEGA MAN X2'S TWO LISTS ARE ONE INTERNAL LIST. `snesSongs_` carries the ROM scan's 32 music
+  // blocks followed by the 39 one-shot blocks, the latter marked `addressIsAram`; before this split
+  // every row went into `catalog.music`, so the Song List's Music tab contained all 71 rows (the
+  // owner's "the music and sound effect list are mixed in the music"). The row's `sourceIndex` stays
+  // its POSITION in `snesSongs_` either way, because that is the handle both open paths take back.
+  const bool mmx2Rows = driverId_ == "mmx2";
   catalog.music.reserve(snesSongs_.size());
   for (std::size_t i = 0; i < snesSongs_.size(); ++i) {
     const auto& song = snesSongs_[i];
-    // `sourceIndex` is the POSITION in `snesSongs_`, which is what `openSnesSong` takes back — not
-    // `song.index`, a driver-side number that happens to equal the position for the ROM lists this build
-    // generates but is not the handle the loader reads.
+    if (mmx2Rows && song.addressIsAram) continue;
     catalog.music.push_back(catalogRow(akseq::collection::SongKind::Music, song.title,
                                        static_cast<int>(i), song.romOffset, song.length,
                                        song.addressIsAram, true));
+  }
+  if (mmx2Rows) {
+    for (std::size_t i = 0; i < snesSongs_.size(); ++i) {
+      const auto& effect = snesSongs_[i];
+      if (!effect.addressIsAram) continue;
+      catalog.soundEffects.push_back(catalogRow(akseq::collection::SongKind::SoundEffect,
+                                                effect.title, static_cast<int>(i), effect.romOffset,
+                                                effect.length, true, true));
+    }
   }
   // THE DRIVER ANSWERS FOR ITS OWN EFFECTS. A null member is the contract's "this driver cannot do
   // that"; the effects tab then shows its empty message, which is the same answer as an empty vector.
@@ -19882,6 +19895,45 @@ void MainWindow::previewPlaySongImpl(int row) {
       auto image = akseq::codec::snes::buildNinSpcSmasRomSpc(
           romBytes_, ninspcSmasRom_, static_cast<std::size_t>(snesIndex));
       if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate, previewTargetDriver)) {
+        return;
+      }
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return;
+    }
+    // MEGA MAN X2 (docs/237 §237.8): its rows are the ROM scan's own blocks, not the FF4/FF5 import
+    // driver's song table, so `akaoSnesDriverForRom` below is null for this cartridge and the previous
+    // code set the error status without auditioning anything - the owner's "songs and sound effects
+    // that are listed don't play anything in preview". Both rows synthesise the same `.spc` the open
+    // path builds and audition it through the family's own S-DSP preview.
+    if (driverId_ == "mmx2" && snesIndex >= 0 && snesIndex < static_cast<int>(snesSongs_.size())) {
+      const auto& entry = snesSongs_[static_cast<std::size_t>(snesIndex)];
+      // THE PREVIEW MUST HEAR THE SAME BANK AS THE OPEN (2026-12-09, the owner's "preview"). The open
+      // path prefers a sibling snapshot with this song's 16-byte header because the shared cartridge
+      // bank stops at row 41; the preview used only the shared synth, so the same row previewed thin
+      // while opening it sounded complete. Same header match, same `.spc` bytes, same preview core.
+      if (!snesEffect && entry.romOffset + 16 <= romBytes_.size() && !romPath_.empty()) {
+        const std::uint8_t* header = romBytes_.data() + entry.romOffset;
+        std::error_code dirError;
+        for (const auto& candidate : std::filesystem::directory_iterator(romPath_.parent_path(), dirError)) {
+          if (dirError) break;
+          if (!candidate.is_regular_file() || candidate.path().extension() != ".spc") continue;
+          std::ifstream in(candidate.path(), std::ios::binary);
+          if (!in) continue;
+          std::vector<std::uint8_t> snapshotBytes((std::istreambuf_iterator<char>(in)),
+                                                  std::istreambuf_iterator<char>());
+          const auto snapshot = akseq::codec::snes::loadSpc(snapshotBytes);
+          if (!snapshot.ok()) continue;
+          if (!std::equal(header, header + 16, snapshot.value.aram.begin() + 0x0DD0)) continue;
+          if (previewSpcBytesCore(std::move(snapshotBytes), previewSampleRate, previewTargetDriver,
+                                  snesEffect)) {
+            return;
+          }
+        }
+      }
+      auto image = snesEffect ? akseq::codec::snes::buildMmx2RomSfxSpc(romBytes_, entry.romOffset)
+                              : akseq::codec::snes::buildMmx2RomSongSpc(romBytes_, entry.romOffset);
+      if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate, previewTargetDriver,
+                                            snesEffect)) {
         return;
       }
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
@@ -25202,26 +25254,20 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
       snesSongs_.push_back(std::move(entry));
     }
     driverId_ = "mmx2";
-    // THE ONE-SHOT CLUSTER: `$89:$8C34`'s table, listed after the songs. An SFX row carries the
-    // block's ARAM base in `romOffset` and is marked `addressIsAram`, which is how the open path
-    // tells it from a song (docs/237 §237.8: the same header with LITTLE-ENDIAN pointers).
-    if (const auto sfxRows = akseq::codec::snes::locateMmx2RomSfx(romBytes_);
-        sfxRows.ok() && !sfxRows.value.empty()) {
-      int sfx = 0;
-      for (const auto& block : sfxRows.value) {
-        akseq::codec::snes::SnesSongEntry entry;
-        entry.index = static_cast<int>(snesSongs_.size());
-        entry.title = "SFX " + std::to_string(++sfx);
-        entry.romOffset = block.aramBase;
-        entry.length = 0;
-        entry.addressIsAram = true;
-        snesSongs_.push_back(std::move(entry));
-      }
-    }
+    // THE `$89:$8C34` CLUSTER IS SAMPLE DATA, NOT A SEQUENCE BANK (corrected 2026-12-09). The
+    // previous round listed its 39 entries as "SFX N" playable rows; the bytes after the first
+    // entry's 16-byte header are `8A 17 17 17 17 17 17 17 1C ...`, i.e. a BRR block (0x8A header +
+    // eight nibble bytes), not a note stream. Decoding them as tracks produced either the shared
+    // `$1910` pointer table as 8,852 "notes" or silence, and the owner heard nothing from the rows.
+    // They are omitted from the catalogue until the driver's SFX trigger routines (sample/pitch/
+    // envelope per effect) are decoded; docs/237 §237.9 records the open item and the evidence.
     romRefusal_.clear();
-    statusBar()->showMessage(uiText("status.rom.ff5Loaded",
-                                    {{"songs", std::to_string(snesSongs_.size())},
-                                     {"file", akseq::ui::pathUtf8(romPath.filename())}}),
+    // THE CARTRIDGE'S OWN NAME, not FF5's status line. The MMX2 branch reused
+    // `status.rom.ff5Loaded`, so a Mega Man X2 ROM reported "Loaded 71 Final Fantasy V songs" in
+    // the status bar - a wrong game name on the user's first look at the ROM.
+    statusBar()->showMessage(uiText("status.rom.cartLoaded",
+                                    {{"game", akseq::loc::tr("driver.title.mmx2")},
+                                     {"songs", std::to_string(snesSongs_.size())}}),
                              9000);
     if (!suppressModals_) showSongListDialog(SongListDialog::Mode::Rom);
     return;
@@ -30203,6 +30249,30 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
     rememberedSnesReverb_ = -1;
     // AN SFX ROW (addressIsAram) holds the block's ARAM base instead of a song header offset.
     const bool isSfx = snesEntry.addressIsAram;
+    // A SIBLING SNAPSHOT IS THE COMPLETE BANK (2026-12-09, the owner's MMX2 folder carries both). The
+    // cartridge's shared bank holds rows 0-41 and their BRR; rows 42-47 and their samples are a per-song
+    // upload whose structural table is not located, so a ROM-only open plays those parts with the wrong
+    // (or no) sample. When the rip set sits beside the ROM, the snapshot with the same 16-byte sequence
+    // header IS that song's complete image - use it through the identical open path. A folder without
+    // the .spc keeps the synthesised shared-bank route below and the report names the rows it can carry.
+    if (!isSfx && snesEntry.romOffset + 16 <= romBytes_.size() && !romPath_.empty()) {
+      const std::uint8_t* header = romBytes_.data() + snesEntry.romOffset;
+      std::error_code dirError;
+      for (const auto& entry : std::filesystem::directory_iterator(romPath_.parent_path(), dirError)) {
+        if (dirError) break;
+        if (!entry.is_regular_file() || entry.path().extension() != ".spc") continue;
+        std::ifstream in(entry.path(), std::ios::binary);
+        if (!in) continue;
+        std::vector<std::uint8_t> snapshotBytes((std::istreambuf_iterator<char>(in)),
+                                                std::istreambuf_iterator<char>());
+        const auto snapshot = akseq::codec::snes::loadSpc(snapshotBytes);
+        if (!snapshot.ok()) continue;
+        if (!std::equal(header, header + 16, snapshot.value.aram.begin() + 0x0DD0)) continue;
+        songSourceLabel_ = akseq::ui::pathText(entry.path().stem());
+        return openSpcBytes(snapshotBytes, error, QString::fromStdString(snesEntry.title),
+                            /*replaceBank=*/false, /*fromRom=*/true);
+      }
+    }
     auto image = runWithLoadingProgress(
         uiText("progress.loading.song", {{"title", snesEntry.title}}),
         akseq::ui::pathText(romPath_.stem()),
@@ -31130,6 +31200,26 @@ bool MainWindow::openSnesSoundEffect(int sfxIndex, QString* error) {
 }
 
 bool MainWindow::openSnesSoundEffectImpl(int sfxIndex, QString* error) {
+  // MEGA MAN X2'S ONE-SHOTS (docs/237 §237.8): the ROM scan appends the 39 SFX blocks to `snesSongs_`
+  // with `addressIsAram` set, and the music open path already synthesises an SFX snapshot from the
+  // block's ARAM base and runs the ordinary decode/bank/bridge. The Effects tab's handle is the row's
+  // position in `snesSongs_`, so this branch is one indirection to that same path - without it the
+  // Sound Effects tab asked the FF4/FF5 import-driver registry for an effect handle it does not have
+  // and the row auditioned nothing (the owner's "sound effects listed don't play").
+  if (driverId_ == "mmx2" && !romBytes_.empty()) {
+    if (sfxIndex < 0 || sfxIndex >= static_cast<int>(snesSongs_.size()) ||
+        !snesSongs_[static_cast<std::size_t>(sfxIndex)].addressIsAram) {
+      if (error != nullptr) {
+        *error = QStringLiteral("Mega Man X2 sound effect row %1 is not an SFX block (%2 rows)")
+                     .arg(sfxIndex)
+                     .arg(snesSongs_.size());
+      }
+      return false;
+    }
+    const bool opened = openSnesSongImpl(sfxIndex, error, /*replaceBankForThisImport=*/false);
+    if (opened) activeSnesSongIndex_ = -1;
+    return opened;
+  }
   // THE N-SPC CARTRIDGES (docs/132 §9.2): an effect is assembled from the cartridge as a synthetic
   // `.spc` and opened through the SAME snapshot path a music row uses, so the ordinary N-SPC decode,
   // bank, bridge and playback do the work — there is no second effect decoder to drift. The row's

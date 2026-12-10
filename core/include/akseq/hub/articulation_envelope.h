@@ -15,6 +15,7 @@
 // which simulate the measured S-DSP ramp rather than a guessed byte table.
 #pragma once
 
+#include "akseq/chip/snes_sdsp_envelope.h"
 #include "akseq/hub/adsr_time_law.h"
 #include "akseq/hub/hub_score.h"
 #include "akseq/play/akao_bank.h"
@@ -66,6 +67,79 @@ inline HubAdsrLane envelopeLaneFromArticulation(const play::AkaoArticulation& ar
   if (!std::isfinite(lane.decaySeconds)) lane.decaySeconds = 60.0;
   if (measured.releaseHolds || !std::isfinite(lane.releaseSeconds)) lane.releaseSeconds = 60.0;
   return lane;
+}
+
+// THE RAW S-DSP REGISTER PAIR, SIMULATED (docs/46 §2.2-§2.7; the class is the chip's own generator).
+//
+// WHY THIS EXISTS SEPARATELY FROM `envelopeLaneFromArticulation`. That function is the PSX side's inverse: it
+// measures the project's EIGHT-FIELD descriptor, whose attack/decay bytes are PSX rate fields rewritten from
+// the S-DSP pair by the FF5 conversion tables, and whose release is a family constant. For a driver whose bank
+// carries the S-DSP's own ADSR1/ADSR2 bytes (MMX2, Lufia) that chain is lossy: `measurePsxEnvelope` collapses
+// every attack rate above ~0x0C to its 0.07 ms floor, so 0xFC/0xFD/0xFE rows (6-24 ms hardware attacks) all
+// sounded like instant clicks, and the hardware's 8 ms key-off release became 17.7 ms. The S-DSP generator
+// states the true segment lengths, so simulate it directly and let the lane carry seconds.
+//
+// `driverAdsr1 == 0` means the row has no raw bytes (the AKAO families), and the PSX inverse stays correct.
+inline HubAdsrLane envelopeLaneFromSdspRegisters(std::uint8_t adsr1, std::uint8_t adsr2) noexcept {
+  chip::SdspEnvelope env;
+  chip::SdspEnvelope::Registers registers;
+  registers.attackRate = adsr1 & 0x0F;
+  registers.decayRate = (adsr1 >> 4) & 0x07;
+  registers.sustainLevel = (adsr2 >> 5) & 0x07;
+  registers.sustainRate = adsr2 & 0x1F;
+  env.configure(registers);
+
+  constexpr int kRate = 32000;          // the S-DSP envelope's own sample clock
+  constexpr int kMaxAttack = kRate * 8; // AR0 is ~4.1 s
+  constexpr int kMaxDecay = kRate * 60;
+  constexpr int kMaxSustain = kRate * 120;
+  constexpr int kMaxRelease = kRate * 2;
+
+  int attackFrames = 0;
+  while (env.stage() == chip::SdspEnvelopeStage::Attack && attackFrames < kMaxAttack) {
+    env.step();
+    ++attackFrames;
+  }
+  int decayFrames = 0;
+  while (env.stage() == chip::SdspEnvelopeStage::Decay && decayFrames < kMaxDecay) {
+    env.step();
+    ++decayFrames;
+  }
+  const double sustainLevel = static_cast<double>(env.level()) / 2047.0;
+  int sustainFrames = 0;
+  if (registers.sustainRate > 0) {
+    while (!env.silent() && sustainFrames < kMaxSustain) {
+      env.step();
+      ++sustainFrames;
+    }
+  }
+  env.keyOff();
+  int releaseFrames = 0;
+  while (!env.silent() && releaseFrames < kMaxRelease) {
+    env.step();
+    ++releaseFrames;
+  }
+
+  HubAdsrLane lane;
+  lane.attackSeconds = std::max(0.0001, static_cast<double>(attackFrames) / kRate);
+  lane.decaySeconds = static_cast<double>(decayFrames) / kRate;
+  lane.sustainLevel = std::clamp(sustainLevel, 0.0, 1.0);
+  // SR=0 is the hardware's HOLD: the sustain segment never falls, which the lane states as no sustain decay
+  // rather than as an invented 120 s.
+  lane.sustainDecaySeconds = registers.sustainRate == 0
+                                 ? 0.0
+                                 : std::min(60.0, static_cast<double>(sustainFrames) / kRate);
+  lane.releaseSeconds = static_cast<double>(releaseFrames) / kRate;
+  lane.exponentialAttack = false;  // the S-DSP attack segment is linear (docs/46 §2.3)
+  return lane;
+}
+
+// THE ROW'S ENVELOPE, THROUGH WHICHEVER LAW ITS BANK ACTUALLY CARRIES.
+inline HubAdsrLane envelopeLaneForArticulation(const play::AkaoArticulation& articulation) noexcept {
+  if (articulation.driverAdsr1 != 0) {
+    return envelopeLaneFromSdspRegisters(articulation.driverAdsr1, articulation.driverAdsr2);
+  }
+  return envelopeLaneFromArticulation(articulation);
 }
 
 // Envelope lanes are breakpoints: a point states the WHOLE envelope in force from its tick on, so a command

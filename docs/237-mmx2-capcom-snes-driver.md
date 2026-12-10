@@ -362,6 +362,65 @@ snapshot and bank the app does (`buildSdspSession`), renders two seconds and mea
 the projected bank genuinely sound, not a silent placeholder plan. That pin is what separates
 "the model is right" from "the user hears it".
 
+## 237.10d The audit round (2026-12-09 evening, the owner's listening list)
+
+The owner played the ROM route and reported four things: the music and SFX lists were mixed, pitch
+bends / legato / portamentos did not work, some samples were wrong, and the listed songs/SFX did not
+play in preview. Each was reproduced on `build-ui` before a change, and each receipt is below.
+
+1. **THE ROM BLOCK WAS MAPPED 16 BYTES EARLY.** The cartridge's song offset is the **16-byte, eight-
+   pointer header** (`$0DD0` in the snapshot geometry), but `scanMmx2RomSongs` / `decodeMmx2RomSong` /
+   `buildMmx2RomSongSpc` copied it to `$0DC0`. Every "track pointer" was therefore the first bytes of
+   track 0's data: Red Alert's `$19 $77` (master volume) became a track pointer, the first `$05` bytes
+   decoded as a tempo field `$8D02`, and the engine ran at 11,015 BPM — the loud noise the owner heard
+   when the S-DSP engine first activated. All three copies now target `$0DD0`; a real block's first
+   pointer is `$0DE0` and its tracks decode from their own bytes.
+2. **THE SCAN'S SHAPE RULE.** With the header at the right address the byte scan admitted 37 blocks
+   (shifted copies and data tables). A real header has **all eight non-zero, non-decreasing pointers**,
+   track 0 `$0DE0`, track 1 strictly above it, and every present track decodes; that yields **32
+   blocks** — the 31 distinct snapshot headers plus the extra block at `$8A:8934`. Pins: `rom songs:
+   32`, `rom song 0: 107 notes`.
+3. **THE CATALOGUE IS TWO LISTS.** `snesCollectionCatalog` put every `snesSongs_` row in `music`, so
+   the Song List's Music tab carried the 39 appended "SFX N" rows as well. The MMX2 rows are now split
+   by `addressIsAram`; the Music tab is the 32 songs. **The 39 SFX rows were REMOVED, not fixed**: the
+   `$89:$8C34` cluster's bytes after its 16-byte header are `8A 17 17 17 17 17 17 17 1C ...` — a BRR
+   block, not a note stream. The previous round had decoded the shared `$1910` pointer table as track 0
+   (8,852 "notes", 572k ticks). Listing sample data as playable one-shots is what made the Effects tab
+   silent; the cluster is a sample/upload table and the driver's SFX trigger routines are the open item
+   (§237.9). The ROM now reports `32 song(s)`.
+4. **THE NATIVE ENGINE NEVER BUILT.** `--report`'s new engine line showed `the plan failed validation:
+   hub schedule: tempo points are out of tick order`. The head-tempo block in
+   `source_byte_projection.cpp` appends its tick-0 point **after** the map's stable sort; MMX2's first
+   stream tempo lands after tick 0, so the map read `[tick N … tick 0]` and the S-DSP engine refused,
+   leaving the PS1 SPU fallback with a BRR bank. The map is re-sorted after the insert; the session now
+   reports `playback 'SNES S-DSP'` and `engine refusal: <none>`.
+5. **ADSR WAS THE PSX APPROXIMATION.** `envelopeLaneFromArticulation` measures the eight-field PSX
+   descriptor; every MMX2 row is an S-DSP ADSR pair, and the conversion collapsed `$FC/$FD/$FE` attacks
+   to its 0.07 ms floor and turned the hardware's 8 ms key-off into 17.7 ms. A new
+   `envelopeLaneFromSdspRegisters` simulates `chip::SdspEnvelope` directly (attack/decay/sustain/release
+   frames at 32 kHz) and is used when `driverAdsr1 != 0` (MMX2, Lufia).
+6. **THE 14-BIT PITCH REGISTER.** The cymbal row (`pitch $1210`) asks for 5.33x at key 82; the S-DSP
+   register saturates at the driver's `$3FD0` (~4.0x), but the engine only clamped at 64x. Offline
+   SPCPlay comparison put the app's energy at 21-24 kHz against the game's ~2.35 kHz. The engine now
+   clamps the 32 kHz-domain step to `$3FD0/4096`, moving the same hit to ~10.4 kHz. **Still open:** the
+   remaining ~2 octaves are the per-song sample/DIR join (item 7), not the register.
+7. **PER-SONG ROWS 42-47.** The shared cartridge table stops at row 41; every song uses programs 42-47.
+   The rows are now carried in `kMmx2RomRowTails` (31 header-keyed 36-byte tails harvested from the
+   snapshot corpus) and written to `$3AC4` by the ROM synth/decode. Their **DIR entries and BRR bytes are
+   a per-song upload the shared bank does not hold**, so a ROM-only open still keeps the 42 shared rows
+   (pin: `rom wizard: instruments=42`). When the rip set sits beside the ROM, the shell matches the
+   16-byte header to a sibling `.spc` and opens that complete snapshot (pin: Weather Wizard →
+   `48 row(s), 0 skipped`).
+8. **SLURS ARE IN THE PLAN.** `--export-hub` still shows six slides (tracks 0 and 7, ticks 1758-1834)
+   and a rendered track 0 moves from ~648 Hz to ~727 Hz at 12.92 s — the +2-semitone target. The
+   owner's "not working" was measured on a build whose engine was still falling back; the packaged
+   binary is the one to re-judge.
+9. **GLOBAL PITCH `-2` REMAINS OPEN.** The owner hears the whole mix about two semitones flat. The
+   per-note FFT/autocorrelation comparisons are ambiguous at the harmonics (track 0 vs channel 8 gave
+   +1262c on one note and a subharmonic on another), so no key-law offset is applied on that evidence.
+   The next measurement is the live DSP PITCH register for a named voice against the app's engine
+   register at the same tick (Mesen `/tools/mesen_launch.ps1`), not a whole-mix FFT.
+
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
 The shell route landed (`openSpcBytes` probe block + `openMmx2Spc`, the Lufia route's shape) and
@@ -384,10 +443,18 @@ rule resolves to the family itself and the adaptation path never fires. The cata
    under VGMTrans's slot model — `15 Dust Devil` t5, `21 Base of Operations` t2) — unmeasured; the
    reader does not need it (cover-once), but a player-side exact-loop replay of nested slots would.
 3. **`$196C-$3400` and `$3400-$3860`** ARAM regions — extents verified, contents unattributed.
-4. **SFX cluster productisation** — decodes in-format; deferred (S-IN-03 lets the tab be empty with
-   a reported reason until then).
-5. **The 65816 upload table** — not found (§237.8); irrelevant to the scanning reader.
-6. **Residual decode desync tails** — a handful of low-count nonsense rows in the corpus-wide
+4. **SFX cluster** — the `$89:$8C34` table points at **BRR sample/upload blocks**, not sequences (the
+   bytes after the 16-byte header are a BRR block: `8A 17 … 1C`). The playable one-shots need the
+   driver's SFX trigger routines (sample id, pitch, envelope and channel per effect). The tab is empty
+   until then rather than listing dead rows (S-IN-03's reported-reason form).
+5. **Per-song DIR entries and BRR for rows 42-47** — the shared cartridge bank holds rows 0-41 only;
+   the six per-song rows are now carried (see §237.10d item 7) but their samples are a per-song upload.
+   A sibling `.spc` supplies the complete bank; the ROM-only structural upload stream is the open item.
+6. **Global pitch (`-2` semitones by ear)** — no offset applied; the whole-mix estimators are
+   ambiguous. Measure the live DSP PITCH register for a named voice (Mesen) against the engine's
+   register at the same tick before changing the key law.
+7. **The 65816 upload table** — not found (§237.8); irrelevant to the scanning reader.
+8. **Residual decode desync tails** — a handful of low-count nonsense rows in the corpus-wide
    echo/LFO histograms (my cover-once scanner walking past a loop into the next track's data
    before the revisit check catches it). Per-track decodes for the product stop at their own
    end/revisit; quantify with the emulator once a runnable snapshot or reconstructed `$FF`-page

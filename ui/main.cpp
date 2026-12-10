@@ -803,6 +803,13 @@ int main(int argc, char** argv) {
     for (const std::string& line : window.geometryReport()) {
       std::printf("  %s\n", line.c_str());
     }
+    // THE ENGINE AND ITS MATERIAL, as the session holds them. `--report` otherwise shows the
+    // DECLARED-vs-RUNNING label but not the refusal that caused a fallback, which is exactly the
+    // fact a family route needs when a loaded song sounds unlike its own preview (docs/237).
+    if (window.hasSong()) {
+      std::printf("  engine refusal: %s\n", window.sdspEngineRefusalForCheck().toUtf8().constData());
+      std::printf("  engine material: %s\n", window.sdspMaterialReportForCheck().toUtf8().constData());
+    }
     std::fflush(stdout);
   });
 
