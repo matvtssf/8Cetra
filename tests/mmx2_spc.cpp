@@ -729,8 +729,20 @@ bool testRom() {
               if (ev.category == codec::akao::Category::Note) ++upNotes;
             }
           }
-          std::printf("sfx 25 (1-up): notes=%zu length=%d\n", upNotes, upLength);
+          int upRelease = 0;
+          int upReleaseOperand = -1;
+          for (const auto& tr : upDecoded.value.sequence.tracks) {
+            for (const auto& ev : tr.events) {
+              if (std::string(ev.mnemonic) == "ReleaseRate") {
+                ++upRelease;
+                upReleaseOperand = ev.operand;
+              }
+            }
+          }
+          std::printf("sfx 25 (1-up): notes=%zu length=%d releaseEvents=%d lastOperand=%d\n", upNotes,
+                      upLength, upRelease, upReleaseOperand);
           expect(upNotes >= 2, "SFX 25 keeps its multi-note arpeggio");
+          expect(upRelease >= 1, "SFX 25's own $1D release survives the stream copy");
         }
       }
     }

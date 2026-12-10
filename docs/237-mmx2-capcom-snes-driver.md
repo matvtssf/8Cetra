@@ -459,7 +459,8 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     track-0 stream through its `$17` END gives **13 notes / 144 ticks**. The block samples' END
     blocks carried the LOOP bit, which sustained a tone under the effect; the synth now clears it
     (pin `the effect sample is one-shot`). `--snes-sfx 24` (catalogue SFX 25) opens the 13-note
-    arpeggio. The 16-byte header's per-effect volume/pitch parameter words remain open (§237.9).
+    arpeggio; its stream carries one `$1D` release (operand 25 -> 0.44 s), so the notes ring rather
+    than snapping. The 16-byte header's per-effect volume/pitch parameter words remain open (§237.9).
 
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
