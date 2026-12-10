@@ -25184,19 +25184,18 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   //
   // The driver registry does not carry this family yet (its songs are not in a header table the
   // registry's listSongs looks for), so the reader's own scan supplies the rows. It walks banks
-  // $89-$8B and validates each block by DECODING it, so the list contains the cartridge's 32
-  // music blocks AND the 27 one-shot SFX of the $89:$8C34 cluster, which the owner asked to have
-  // detected and playable. The $89 bank is the SFX cluster; music lives in $8A/$8B.
+  // $89-$8B and validates each block by DECODING it, which yields the cartridge's 30 distinct
+  // music blocks (32 snapshot entries, two of which share one header). The SFX cluster at
+  // $89:$8C34 is a pointer table whose blocks are not in the 8-pointer header shape; it is NOT
+  // listed yet (docs/237 §237.8 records that as the open item).
   if (const auto mmx2Rows = akseq::codec::snes::scanMmx2RomSongs(romBytes_);
       mmx2Rows.ok() && !mmx2Rows.value.empty()) {
     snesSongs_.clear();
     int music = 0;
-    int sfx = 0;
     for (const auto& row : mmx2Rows.value) {
       akseq::codec::snes::SnesSongEntry entry;
       entry.index = static_cast<int>(snesSongs_.size());
-      const bool isSfx = row.fileOffset < 0x50000;  // bank $89: the one-shot cluster
-      entry.title = (isSfx ? "SFX " : "Song ") + std::to_string(isSfx ? ++sfx : ++music);
+      entry.title = "Song " + std::to_string(++music);
       entry.romOffset = row.fileOffset;
       entry.length = 0;  // the block's length is not stated by the header; the decode bounds it
       entry.addressIsAram = false;

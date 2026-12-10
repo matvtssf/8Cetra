@@ -459,6 +459,47 @@ bool testCorpus() {
         for (const auto& t : planned.plan.tracks) glideCount += t.slides.size();
         std::printf("title-screen plan: %zu glide(s)\n", glideCount);
         expect(glideCount > 0, "Title Screen's slur continuations produce pitch slides");
+        // THE AUDIO PIN: the plan + the projected bank must actually SOUND through the engine
+        // (the owner's report was about what they hear). Build the session engine from the same
+        // snapshot + bank the app does, render two seconds and require a non-silent peak.
+        if (loaded.ok() && titleBank != nullptr) {
+          play::SdspSessionRequest sessionRequest;
+          sessionRequest.plan = planRequest;
+          sessionRequest.material.aram.assign(loaded.value.aram.begin(), loaded.value.aram.end());
+          sessionRequest.material.directoryPage = decoded.value.probe.dirPage;
+          sessionRequest.material.dspRegisters.assign(loaded.value.dsp.begin(),
+                                                      loaded.value.dsp.end());
+          sessionRequest.sampleRate = 44100.0;
+          sessionRequest.targetDriverId = "mmx2";
+          const play::SdspSessionBuild session = play::buildSdspSession(sessionRequest);
+          if (session.renderer == nullptr) {
+            std::printf("title-screen engine refused: %s\n", session.refusal.c_str());
+            expect(false, "the engine builds for the Title Screen session");
+          } else {
+            std::string renderError;
+            if (!session.renderer->configureFromPlan(session.plan, &renderError)) {
+              std::printf("title-screen render refused: %s\n", renderError.c_str());
+              expect(false, "the engine configures for the Title Screen plan");
+            } else {
+              constexpr std::size_t kFrames = 44100 * 2;
+              std::vector<float> left(kFrames, 0.0f);
+              std::vector<float> right(kFrames, 0.0f);
+              session.renderer->render(left.data(), right.data(), kFrames);
+              float peak = 0.0f;
+              double energy = 0.0;
+              for (std::size_t i = 0; i < kFrames; ++i) {
+                peak = std::max(peak, std::max(std::abs(left[i]), std::abs(right[i])));
+                energy += static_cast<double>(left[i]) * left[i];
+              }
+              const double rms = std::sqrt(energy / static_cast<double>(kFrames));
+              std::printf("title-screen audio: peak=%.4f rms=%.5f notesWithSample=%zu\n", peak,
+                          rms, session.planNotesWithSample);
+              expect(session.planNotesWithSample > 0,
+                     "the plan's notes resolve to bank samples (not silent placeholders)");
+              expect(peak > 0.01f, "the Title Screen plan renders audible audio (not silence)");
+            }
+          }
+        }
       }
     }
     // THE UNFOLD RECEIPT on a LOOPING song (the owner's "sequence data is very bad"):
@@ -546,13 +587,17 @@ bool testRom() {
   expect(songs.ok(), "the cartridge's song blocks are listed");
   if (songs.ok()) {
     std::printf("rom songs: %zu block(s)\n", songs.value.size());
-    expect(songs.value.size() >= 32, "at least the 32 music blocks are listed (music + SFX)");
-    // The music blocks live in $8A/$8B; $89 carries the SFX family.
+    // THE CARTRIDGE'S OWN COUNT: 32 snapshot entries, but two of them share one header
+    // (14 Sinister Gleam / 20 Mentor's Gift) and a block must present at least 3 voices, which
+    // leaves 30 distinct music blocks. One block per song the user can pick.
+    expect(songs.value.size() >= 30, "the music blocks are listed (30 distinct blocks)");
+    // The music blocks live in $8A/$8B; the $89 range carries the driver's constant blob and the
+    // SFX cluster's pointer table (not yet decoded — see docs/237 §237.8).
     std::size_t music = 0;
     for (const auto& row : songs.value) {
       if (row.fileOffset >= 0x50000u) ++music;
     }
-    expect(music >= 32, "the music blocks are listed (not just the SFX cluster)");
+    expect(music >= 30, "the music blocks are listed");
     // A music block opens through the synthesised snapshot.
     if (!songs.value.empty()) {
       std::size_t picked = 0;

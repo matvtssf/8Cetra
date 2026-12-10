@@ -799,6 +799,10 @@ base::Result<std::vector<Mmx2RomSong>> scanMmx2RomSongs(std::span<const std::uin
 
   std::vector<std::uint8_t> aramBuf(0x10000, 0);
   const std::span<std::uint8_t> aram(aramBuf);
+  // THE SAME SONG'S BLOCK APPEARS MORE THAN ONCE IN THE IMAGE (the cartridge shares headers
+  // between blocks, and shifted matches decode too), so a header already listed is skipped: the
+  // list is the songs the user can pick, not every byte offset whose window decodes.
+  std::vector<std::array<std::uint8_t, 16>> seenHeaders;
   std::uint32_t i = kWindowLo;
   while (i + 16 < hi) {
     bool shaped = true;
@@ -855,7 +859,18 @@ base::Result<std::vector<Mmx2RomSong>> scanMmx2RomSongs(std::span<const std::uin
       // spin is not a sequence (the guard would otherwise accept random bytes that happen to
       // decode once around a cycle).
       if (cycled > 1) allOk = false;
-      if (allOk && present >= 2) {
+      // A REAL SONG CARRIES MOST OF ITS VOICES: the 32 music blocks present 5-8 tracks ("31 The
+      // Wake of Destruction" is the sparsest at 5). Shifted/duplicate matches and short SFX-like
+      // tables fall below that, and two DIFFERENT songs share a header (14 Sinister Gleam and 20
+      // Mentor's Gift), so the header alone is not an identity test.
+      if (allOk && present >= 3) {
+        std::array<std::uint8_t, 16> header{};
+        for (int k = 0; k < 16; ++k) header[static_cast<std::size_t>(k)] = romBytes[i + k];
+        if (std::find(seenHeaders.begin(), seenHeaders.end(), header) != seenHeaders.end()) {
+          ++i;
+          continue;
+        }
+        seenHeaders.push_back(header);
         Mmx2RomSong row;
         row.fileOffset = i;
         const std::uint32_t bank = 0x80 + i / 0x8000;

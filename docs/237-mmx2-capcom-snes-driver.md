@@ -290,16 +290,22 @@ cause, and its receipt. All numbers are from `build-ui/tests/mmx2_spc.exe` (GREE
 
 1. **ROM not loading music / SFX undetected (#0).** The ROM route did not exist: `scanMmx2RomSongs`
    and `decodeMmx2RomSong` had no caller in `ui/`. The cartridge's blocks ARE listable: every real
-   block's track 0 points at `$0DE0` (measured over all 82 shaped blocks in `$89-$8B`; the two
-   false rows have a zero first pointer), which yields **53 blocks** (32 music in `$8A/$8B`, the
-   `$89:$8C34` SFX family), and the shared bank is a PACKED block at per-region offsets — DIR
-   window `0x4A7C7` (172 bytes), the 42x6 rows `0x4A873`, the first BRR byte (ARAM `$3AF4`)
-   `0x4A973` — located STRUCTURALLY by `locateMmx2RomBank` (42 valid rows + the 172-byte DIR
-   window before + loop-flagged BRR after; the DIR entries are LITTLE-endian, which is why the
+   block's track 0 points at `$0DE0` (measured over the shaped blocks in `$89-$8B`) and a real
+   song presents at least 3 voices, which yields **30 distinct music blocks** (the snapshot set's
+   32 entries include a header two songs share — 14 Sinister Gleam / 20 Mentor's Gift — and
+   shifted duplicates the scan now rejects). The shared bank is a PACKED block at per-region
+   offsets — DIR window `0x4A7C7` (172 bytes), the 42x6 rows `0x4A873`, the first BRR byte (ARAM
+   `$3AF4`) `0x4A973` — located STRUCTURALLY by `locateMmx2RomBank` (42 valid rows + the 172-byte
+   DIR window before + loop-flagged BRR after; the DIR entries are LITTLE-endian, which is why the
    first finder rejected everything). `buildMmx2RomSongSpc` synthesises the snapshot (anchors,
    block at `$0DC0`, bank at the `.spc` geometry, the measured DSP block) so the ROM route runs
-   the SAME `openSpcBytes` path as a snapshot. Pin: `testRom` — bank offsets exact, 53 blocks,
-   the first music block decodes as 8 tracks / 42 rows / 497 notes.
+   the SAME `openSpcBytes` path as a snapshot. Pin: `testRom` — bank offsets exact, 30 blocks,
+   a music block decoding as 8 tracks / 42 rows / 497 notes. Verified through the binary:
+   `--rom … --snes-song 0` reports 30 songs and imports.
+   **STILL OPEN: the SFX cluster.** `$89:$8C34` is a 96-pointer table whose blocks are NOT in the
+   8-pointer header shape (decoding the pointed-to ARAM at `$1972` gives garbage tracks), so the
+   one-shots need their own layout measurement before they can be listed. They are NOT listed
+   today; the list is the 30 music blocks.
 2. **Cymbal an octave too high / notes off pitch (#1, #4).** The pitch law, measured by EXECUTING
    the driver's own routine `$0CA6` (single-stepped; the register written per key and row), is
    `P(key, pitch) = G(key) * pitch / 1024` with `G(key) = 256 * 2^(key/12)` minus the routine's
@@ -337,9 +343,15 @@ cause, and its receipt. All numbers are from `build-ui/tests/mmx2_spc.exe` (GREE
    string" is consistent with the pitch defect: a looped string played ~23 semitones sharp
    collapses to a blip. Verification needs the app; the pitch pin above is the measurable part.
 
-Receipts: `scratch/mmx2/pitch_trace.py`, `scratch/mmx2/db1bcount.py` (the `$1B` census),
+Receipts: `scratch/mmx2/pitch_trace.py`, `scratch/mmx2/dbg_1bcount.py` (the `$1B` census),
 `scratch/mmx2/dbg_dir.py` (LE DIR), `scratch/mmx2/dbg_bootdsp.py` (boot EON/FLG), and the
 `tests/mmx2_spc.cpp` pins named above.
+
+**THE AUDIO PIN (what the user hears).** The gate now builds the session engine from the SAME
+snapshot and bank the app does (`buildSdspSession`), renders two seconds and measures the result:
+**peak 0.6126, rms 0.1059 with 414 of 414 plan notes resolved to bank samples** — the plan and
+the projected bank genuinely sound, not a silent placeholder plan. That pin is what separates
+"the model is right" from "the user hears it".
 
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
