@@ -4881,17 +4881,22 @@ std::shared_ptr<const AkaoBank> buildMmx2SpcBankForImport(
       art.driverAdsr2 = 0xE0;
     }
     art.adsr = adsrFromFields(art.adsrFields.data());
-    // THE PITCH LAW (docs/237 §237.6): the driver writes
-    // `P = instrPitch x semitoneTable >> 12`; table C is $10BE and the WRITTEN neutral-C
-    // register is $10B0 (the low-nibble quantisation). Model each row at reference key 96
-    // (C7) through that written value — VGMTrans's MMX model with the verbatim-table receipt.
-    constexpr double kReferencePitch = 0x10B0 / 4096.0;
-    const double ratioAtKey = ins.pitch != 0
-                                  ? (static_cast<double>(ins.pitch) / 256.0) * kReferencePitch
-                                  : 1.0;
-    const double mmx2St = (ratioAtKey > 0.0) ? (12.0 * std::log2(ratioAtKey)) : 0.0;
+    // THE PITCH LAW, MEASURED BY EXECUTING THE DRIVER'S OWN ROUTINE (docs/237 §237.10b, the
+    // 2026-12-09 calibration): the routine at $0CA6 writes P(key) = G(key) * pitchScale / 1024
+    // with G(key) = 256 * 2^(key/12) minus a small rounding its interpolation leaves (measured
+    // -27 cents at key 48 growing to ~-200 at the bottom of the range; reported, not folded).
+    // The register's unity (4096) therefore sits at rootKey = 192 - 12*log2(pitchScale) -
+    // INDEPENDENT of key - so the row's offset against the reference key 96 is
+    // driverSt = 96 - rootKeyExact, the same slot the Lufia builder fills with its own
+    // register law. The old model (VGMTrans's MMX1 transplant: 12*log2(pitch/256 *
+    // $10B0/4096) against unity 96) sounded every row ~26 semitones sharp - the owner's
+    // "notes are off pitch", and a looped string played that sharp is exactly the "short
+    // tone sample" they also reported.
+    constexpr double kMmx2PitchReferenceKey = 96.0;
+    const double rootKeyExact = 192.0 - 12.0 * std::log2(static_cast<double>(ins.pitch));
+    const double mmx2St = kMmx2PitchReferenceKey - rootKeyExact;
     art.driverPitchSemitones = mmx2St;
-    art.driverReferenceKey = 96;
+    art.driverReferenceKey = kMmx2PitchReferenceKey;
     const double totalSt = 12.0 * std::log2(transcoded.storedRateHz / 44100.0) + mmx2St;
     const int totalInt = static_cast<int>(std::lround(totalSt));
     const int totalCents =

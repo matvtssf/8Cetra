@@ -367,6 +367,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   int programChanges = 0;
   int resolvedPrograms = 0;    // a program inside the bank's rows, named by the row's own id
   int unresolvedPrograms = 0;  // a program past the bank's rows (named, never pointed at a wrong row)
+  int mmx2StalledSlurs = 0;    // a slur with no `$0D` rate: the driver's glide stalls on a downward target
   int vibratoPoints = 0;
   int projectedVibratoPoints = 0;  // the Control-event path's own vibrato, projected at the measured LFO law
   int tremoloPoints = 0;
@@ -507,6 +508,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     bool drumProgramInForce = false;
     bool slurActive = false;
     int suzukiDurationRate = 0;
+    int mmx2PortamentoTime = 0;  // the last `$0D`: the slur/legato glide rate
     double tuningSemitones = 0.0;
     int lastGlobalTranspose = 0;
     int lastTrackTranspose = 0;
@@ -546,6 +548,41 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             dur = suzukiDurationRate >= 15 ? std::max(1, dur - 1)
                                            : std::max(1, dur * suzukiDurationRate / 16 + 1);
           }
+          // MMX2 SLUR = LEGATO GLIDE (docs/237 §237.10b): a note whose carry byte says the
+          // PREVIOUS note was slurred does not re-key. The driver holds the sounding voice and
+          // glides its pitch to the new key at the `$0D` portamento rate (2*time per tick in
+          // 1/256-semitone units = time/128 semitones per tick; the driver tick IS the hub tick,
+          // both 48 PPQN). The hub expresses that as a pitch slide on the SOUNDING note — the
+          // old projection dropped the note entirely, which is the owner's "brass sliding
+          // downward are pitch bent so it's likely they have a slur command that's being ignored".
+          if (driver == SourceDriver::CapcomSnes && event.raw.size() > 2 && event.raw[2] != 0 &&
+              !track.notes.empty()) {
+            const double targetPitch = static_cast<double>(event.key) + tuningSemitones;
+            HubNote& sounding = track.notes.back();
+            sounding.durationTicks =
+                std::max(sounding.durationTicks,
+                         (event.tick + std::max(0, dur)) - sounding.startTick);
+            const double deltaTicks = std::abs(targetPitch - sounding.pitch);
+            if (deltaTicks > 1e-6) {
+              if (mmx2PortamentoTime > 0) {
+                const double perTick = static_cast<double>(mmx2PortamentoTime) / 128.0;
+                HubPitchSlide slide;
+                slide.tick = event.tick;
+                slide.durationTicks = std::max<std::int32_t>(
+                    1, static_cast<std::int32_t>(std::lround(deltaTicks / perTick)));
+                slide.endPitch = targetPitch;
+                track.slides.push_back(slide);
+              } else {
+                // No `$0D`: STEP 0. The driver's glide compares against the target with a zero
+                // step — it snaps upward and stalls downward (measured at $0B77-$0BC1); the
+                // sounding note keeps its pitch. Reported rather than invented.
+                ++mmx2StalledSlurs;
+              }
+            }
+            ++ties;
+            break;
+          }
+
           // SUZUKI SLUR LAW: a note inside a SlurOn..SlurOff span at the previous note's key extends that
           // note instead of re-attacking (the bridge's tie rule).
           if (slurActive && !track.notes.empty() &&
@@ -702,10 +739,16 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             break;
           }
           if (driver == SourceDriver::CapcomSnes && mn == "Pan" && event.operandBytes >= 1) {
+            // THE DRIVER'S PAN LAW ($0A65): biased = operand + $80 ($00..$FF, $80 = centre,
+            // hard left at biased $00, hard right at biased $FF). The operand is UNBIASED,
+            // so the hub pan is operand/127.5 — the old (operand-128)/127 mirrored it, the
+            // user's "panning seems to be opposite of what it should be".
             HubControlPoint point;
             point.tick = event.tick;
             point.param = HubLevelParam::Pan;
-            point.value = std::clamp((static_cast<int>(event.raw[0]) - 128) / 127.0, -1.0, 1.0);
+            point.value =
+                std::clamp(static_cast<double>(static_cast<std::int8_t>(event.raw[0])) / 127.5,
+                           -1.0, 1.0);
             track.controls.push_back(point);
             ++controlPoints;
             break;
@@ -718,6 +761,13 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             point.value = (event.raw[0] & 1) != 0 ? 1.0 : 0.0;
             track.controls.push_back(point);
             ++controlPoints;
+            break;
+          }
+          if (driver == SourceDriver::CapcomSnes && mn == "PortamentoTime" &&
+              event.operandBytes >= 1) {
+            // `$0D`: the glide rate the slur/legato slide is measured from (2*time per tick in
+            // 1/256-semitone units; the driver tick is the hub tick at 48 PPQN).
+            mmx2PortamentoTime = static_cast<int>(event.raw[0]);
             break;
           }
           if (driver == SourceDriver::CapcomSnes && mn == "Tuning" && event.operandBytes >= 1) {
@@ -1135,6 +1185,15 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   if (ties > 0) {
     result.report.push_back(label + " projection: " + std::to_string(ties) +
                             " tie(s) are folded into the preceding note's audible length");
+  }
+  if (driver == SourceDriver::CapcomSnes) {
+    std::size_t glideCount = 0;
+    for (const HubTrack& t : score.tracks) glideCount += t.slides.size();
+    result.report.push_back(
+        label + " projection: " + std::to_string(glideCount) +
+        " slur/legato glide(s) projected as pitch slides (rate from $0D: time/128 semitones per "
+        "tick); " + std::to_string(mmx2StalledSlurs) +
+        " slur(s) with no $0D rate left at the sounding pitch (the driver's glide stalls)");
   }
   result.report.push_back(label + " projection: " + std::to_string(envelopePoints) +
                           " envelope point(s) seeded from the bank row each program change selects "

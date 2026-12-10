@@ -25180,6 +25180,38 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   }
 
 
+  // ---- THE CAPCOM V3 CARTRIDGE (MMX2): its own scanner lists the songs (docs/237 §237.8) ----------
+  //
+  // The driver registry does not carry this family yet (its songs are not in a header table the
+  // registry's listSongs looks for), so the reader's own scan supplies the rows. It walks banks
+  // $89-$8B and validates each block by DECODING it, so the list contains the cartridge's 32
+  // music blocks AND the 27 one-shot SFX of the $89:$8C34 cluster, which the owner asked to have
+  // detected and playable. The $89 bank is the SFX cluster; music lives in $8A/$8B.
+  if (const auto mmx2Rows = akseq::codec::snes::scanMmx2RomSongs(romBytes_);
+      mmx2Rows.ok() && !mmx2Rows.value.empty()) {
+    snesSongs_.clear();
+    int music = 0;
+    int sfx = 0;
+    for (const auto& row : mmx2Rows.value) {
+      akseq::codec::snes::SnesSongEntry entry;
+      entry.index = static_cast<int>(snesSongs_.size());
+      const bool isSfx = row.fileOffset < 0x50000;  // bank $89: the one-shot cluster
+      entry.title = (isSfx ? "SFX " : "Song ") + std::to_string(isSfx ? ++sfx : ++music);
+      entry.romOffset = row.fileOffset;
+      entry.length = 0;  // the block's length is not stated by the header; the decode bounds it
+      entry.addressIsAram = false;
+      snesSongs_.push_back(std::move(entry));
+    }
+    driverId_ = "mmx2";
+    romRefusal_.clear();
+    statusBar()->showMessage(uiText("status.rom.ff5Loaded",
+                                    {{"songs", std::to_string(snesSongs_.size())},
+                                     {"file", akseq::ui::pathUtf8(romPath.filename())}}),
+                             9000);
+    if (!suppressModals_) showSongListDialog(SongListDialog::Mode::Rom);
+    return;
+  }
+
   auto info = akseq::codec::snes::probeSnesRom(romBytes_);
   if (!info.valid) {
     statusBar()->showMessage(
@@ -30137,6 +30169,37 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
     // code `openSpc` runs after reading a snapshot. One path, so the mapping modal, the conversion, the
     // bank choice and the per-import resets all apply to a ROM song exactly as they do to a `.spc`.
     //
+    songSourceLabel_ = akseq::ui::pathText(romPath_.stem());
+    return openSpcBytes(*image, error, QString::fromStdString(snesEntry.title), /*replaceBank=*/false,
+                        /*fromRom=*/true);
+  }
+
+  // ---- A CAPCOM V3 (MMX2) CARTRIDGE SONG: THE SAME SYNTHESISE-THEN-ONE-PATH SHAPE ---------------
+  //
+  // `buildMmx2RomSongSpc` assembles a complete snapshot for the chosen block: the probe anchors the
+  // driver-image scan needs, the song's upload block at $0DC0, and the cartridge's located shared
+  // bank (DIR + instrument rows + BRR). `openSpcBytes` then runs the ONE snapshot path, so a ROM
+  // song gets the ordinary MMX2 decode, bank, bridge and playback. This is what the owner asked for
+  // ("ROM is not loading music files like other inputs"); the SFX rows the scan lists open the same
+  // way, since a one-shot is the same sequence format (docs/237 §237.8).
+  if (driverId_ == "mmx2" && !romBytes_.empty()) {
+    rememberedSnesMapping_.clear();
+    rememberedSnesTranspose_.clear();
+    rememberedSnesReverb_ = -1;
+    auto image = runWithLoadingProgress(
+        uiText("progress.loading.song", {{"title", snesEntry.title}}),
+        akseq::ui::pathText(romPath_.stem()),
+        [&](akseq::ui::LoadingProgressReporter&) {
+          return akseq::codec::snes::buildMmx2RomSongSpc(romBytes_,
+                                                         snesEntry.romOffset);
+        });
+    if (!image.ok()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("Mega Man X2 ROM image: %1")
+                     .arg(QString::fromStdString(image.error.detail));
+      }
+      return false;
+    }
     songSourceLabel_ = akseq::ui::pathText(romPath_.stem());
     return openSpcBytes(*image, error, QString::fromStdString(snesEntry.title), /*replaceBank=*/false,
                         /*fromRom=*/true);

@@ -123,6 +123,40 @@ struct Mmx2RomSongData {
 [[nodiscard]] base::Result<Mmx2RomSongData> decodeMmx2RomSong(
     std::span<const std::uint8_t> romBytes, std::uint32_t headerFileOffset);
 
+// ---------------------------------------------------------------------------
+// THE ROM'S SHARED SAMPLE BANK (docs/237 §237.8)
+// ---------------------------------------------------------------------------
+//
+// The cartridge stores the bank as a packed block (DIR entries, the 42 x 6 instrument
+// rows, then the BRR data), NOT at its ARAM addresses: in the MMX2 USA image the DIR
+// window sits at ROM 0x4A7C7, the table at 0x4A873 and the first BRR byte (ARAM $3AF4) at
+// 0x4A97F. The finder locates that block STRUCTURALLY (42 valid rows, the 43 DIR entries
+// immediately before them, the BRR data immediately after) so a revised image works without
+// a hard-coded offset.
+struct Mmx2RomBank {
+  bool found = false;
+  std::string why;
+  std::uint32_t dirRomOffset = 0;    // the DIR entry bytes (43 x 4 in this image)
+  std::uint32_t dirEntries = 0;
+  std::uint32_t instrRomOffset = 0;  // 42 x 6 instrument rows
+  std::uint32_t brrRomOffset = 0;    // the first BRR byte, whose ARAM address is $3AF4
+  std::uint32_t brrBytes = 0;
+};
+[[nodiscard]] Mmx2RomBank locateMmx2RomBank(std::span<const std::uint8_t> romBytes);
+
+// Build a 64 KiB ARAM-shaped image carrying the ROM's shared bank at the .spc geometry
+// (DIR $3900, rows $39C8, BRR $3AF4), so the ONE bank builder reads a ROM song's bank.
+[[nodiscard]] base::Result<std::vector<std::uint8_t>> mmx2RomBankAramImage(
+    std::span<const std::uint8_t> romBytes, const Mmx2RomBank& bank);
+
+// THE SYNTHESISED SNAPSHOT (the FF5/N-SPC ROM routes' shape): a complete `.spc` image for one
+// cartridge song — the 256-byte header, the probe anchors the driver-image scan needs, the
+// song's upload block at $0DC0, and the ROM's located bank at the .spc geometry. It opens
+// through the ordinary `openSpcBytes` path, so the decode, bank, bridge and playback are the
+// same code an SPC snapshot runs (docs/237 §237.8).
+[[nodiscard]] base::Result<std::vector<std::uint8_t>> buildMmx2RomSongSpc(
+    std::span<const std::uint8_t> romBytes, std::uint32_t headerFileOffset);
+
 // LAW: BPM = 78.125 * (tempo/256) — T0 ticks at 8000 Hz / (32768/tempo), PPQN 48
 // (docs/237 §237.6, verified against the boot write of T0 target $40 at tempo $0200).
 [[nodiscard]] constexpr double mmx2BpmFor(std::uint16_t tempoField) noexcept {

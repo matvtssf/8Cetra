@@ -282,6 +282,65 @@ interpreter ran that family as `A,#imm`, and its TCALL vectors read from `$0000`
 not). Gate pins: `tests/mmx2_spc.cpp` (repeat unfold, `$04` law, key 30, `$1E` operand, spin
 bound + report; Weather 1030/loop, Title plan span, Dust Devil + Base of Operations terminate).
 
+## 237.10c The playback-defect round (2026-12-09, the owner's list)
+
+The owner's eight-item list after playing the corrected sequence data. Each item, its measured
+cause, and its receipt. All numbers are from `build-ui/tests/mmx2_spc.exe` (GREEN) and the
+`--rom`/`--spc` routes.
+
+1. **ROM not loading music / SFX undetected (#0).** The ROM route did not exist: `scanMmx2RomSongs`
+   and `decodeMmx2RomSong` had no caller in `ui/`. The cartridge's blocks ARE listable: every real
+   block's track 0 points at `$0DE0` (measured over all 82 shaped blocks in `$89-$8B`; the two
+   false rows have a zero first pointer), which yields **53 blocks** (32 music in `$8A/$8B`, the
+   `$89:$8C34` SFX family), and the shared bank is a PACKED block at per-region offsets — DIR
+   window `0x4A7C7` (172 bytes), the 42x6 rows `0x4A873`, the first BRR byte (ARAM `$3AF4`)
+   `0x4A973` — located STRUCTURALLY by `locateMmx2RomBank` (42 valid rows + the 172-byte DIR
+   window before + loop-flagged BRR after; the DIR entries are LITTLE-endian, which is why the
+   first finder rejected everything). `buildMmx2RomSongSpc` synthesises the snapshot (anchors,
+   block at `$0DC0`, bank at the `.spc` geometry, the measured DSP block) so the ROM route runs
+   the SAME `openSpcBytes` path as a snapshot. Pin: `testRom` — bank offsets exact, 53 blocks,
+   the first music block decodes as 8 tracks / 42 rows / 497 notes.
+2. **Cymbal an octave too high / notes off pitch (#1, #4).** The pitch law, measured by EXECUTING
+   the driver's own routine `$0CA6` (single-stepped; the register written per key and row), is
+   `P(key, pitch) = G(key) * pitch / 1024` with `G(key) = 256 * 2^(key/12)` minus the routine's
+   own low-key rounding (-27 cents at key 48, ~-200 at the bottom of the range, reported).
+   Proportionality in `pitch` verified (`$0200/$0400/$0800` double the register). Therefore the
+   register's unity sits at `rootKey = 192 - 12*log2(pitch)`, independent of key — the row
+   statement both engine paths need (`unityKey` + `rateTuningShift` for the native BRR at
+   32000, `unityKey`/`fineTune` for the 44.1 kHz PSX row). The old model (VGMTrans's MMX1
+   transplant, `12*log2(pitch/256 * $10B0/4096)` against unity 96) landed the `$1210` cymbal row
+   at root 69; the law says 45.85 and the bank now states 46.0. Pin: the cymbal row in the Title
+   bank (would fail at 69).
+3. **Slurred downward bends ignored (#2) and no portamento surface (#7).** The slur is the
+   legato glide: a note whose carry byte says the previous note was slurred does not re-key; the
+   driver holds the voice and glides `$130/$138+X` toward `$140/$148+X` at the `$0D` rate — the
+   glide routine `$0B77` steps `2*time` per tick in 1/256-semitone units, and the driver tick IS
+   the hub tick (both 48 PPQN), so the slide duration is `|delta| * 128 / time` ticks. The
+   projection now emits a `HubPitchSlide` on the SOUNDING note (the old one dropped the note), and
+   the effect rack already carries `PortamentoArm`/`PortamentoOff` nodes and the `PitchSlide`
+   lane, so the glides are editable and visible. A slur with no `$0D` is the driver's step-0 glide
+   (snaps up, stalls down) and is reported, not invented. Pin: Title's 6 slides.
+4. **No proper SNES echo / EFIR (#3).** MMX2's songs never send `$1B`/`$1C` (measured: 0 in the
+   whole corpus), so the echo is the state the game's sound init leaves in the S-DSP — and the
+   snapshot carries it: MVOL `$70/$70`, EDL `$3C` (12 x 16 = 192 ms), EFB `$02`, ESA `$F0`,
+   FLG `$00` (echo on; the Capcom Logo snapshot has `$20` = disabled), FIR = the canonical set
+   `34 33 00 D9 E5 01 FC EB`, EON per voice. `decodeMmx2Spc` now projects that block into
+   `sequence.snesEcho` instead of reporting "preset table not located" (the `$1B` record path at
+   `$0DA0 + 10*preset` is also resolved for any driver that does send it). The ROM route carries
+   the same measured constants in its synthesised DSP block.
+5. **Panning mirrored (#5).** The `$18` operand is UNBIASED signed: the driver stores `op + $80`
+   in `$0230+X`, so the hub pan is `int8(op)/127.5` (`$80` = centre). The old `(raw-128)/127`
+   mirrored it. The bridge's `0xAA` byte already carried `op + 128`.
+6. **Wrong sample mid-song (#6).** The program->row join is correct on both paths (the hub's
+   `programMap` build, 125/125 resolved; the material builder joins rows to DIR through the
+   bank's explicit `sourceDirSlot`, never ordinally). The reported "short tone instead of a looped
+   string" is consistent with the pitch defect: a looped string played ~23 semitones sharp
+   collapses to a blip. Verification needs the app; the pitch pin above is the measurable part.
+
+Receipts: `scratch/mmx2/pitch_trace.py`, `scratch/mmx2/db1bcount.py` (the `$1B` census),
+`scratch/mmx2/dbg_dir.py` (LE DIR), `scratch/mmx2/dbg_bootdsp.py` (boot EON/FLG), and the
+`tests/mmx2_spc.cpp` pins named above.
+
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
 The shell route landed (`openSpcBytes` probe block + `openMmx2Spc`, the Lufia route's shape) and

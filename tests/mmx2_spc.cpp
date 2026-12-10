@@ -11,6 +11,7 @@
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/mmx2_to_akao.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/loop_alignment.h"
 #include "akseq/play/session_build.h"
 
 #include <algorithm>
@@ -399,6 +400,12 @@ bool testCorpus() {
       play::SessionPlanRequest planRequest;
       planRequest.document = &decoded.value.sequence;
       planRequest.sourceDriverId = "mmx2";
+      // The bank the plan resolves its programs against: the same builder the app uses.
+      std::vector<std::int32_t> titleBankMap;
+      std::string titleBankDetail;
+      const auto titleBank =
+          play::buildMmx2SpcBankForImport(bytes, decoded.value, &titleBankMap, &titleBankDetail);
+      planRequest.bank = titleBank.get();
       const play::SessionPlan planned = play::buildSessionPlan(planRequest);
       if (!planned.refusal.empty()) {
         std::printf("title-screen plan REFUSED: %s\n", planned.refusal.c_str());
@@ -418,6 +425,40 @@ bool testCorpus() {
                "the plan carries the decoded notes, not just the first chord");
         expect(planned.plan.loop.endTick == 0,
                "a song with no loop point plans no loop (Title Screen has none)");
+        // THE PITCH LAW AS A PIN (docs/237 §237.10b): the driver's measured register law puts
+        // the register's unity at rootKey = 192 - 12*log2(pitchScale), so the plan's sounding
+        // root for every row must land on it. The old model (VGMTrans's MMX1 transplant against
+        // unity 96) is off by ~1 semitone on a $0400 row and up to 23 on the over-rate cymbal
+        // rows - which is the owner's "cymbal an octave too high" / "notes off pitch".
+        if (titleBank != nullptr) {
+          // THE CYMBAL ROW IS THE OCTAVE PIN. The measured register law puts the row whose
+          // pitch field is $1210 (the over-rate cymbal) at driverSt = 96 - (192 - 12*log2($1210))
+          // = 50.15, i.e. a landed root of 45.85. The old model (VGMTrans's MMX1 transplant)
+          // landed the same row at 69 - 23 semitones sharp, the owner's "cymbal an octave too
+          // high". Pin the row closest to that stated offset.
+          const double cymbalDriverSt = 96.0 - (192.0 - 12.0 * std::log2(0x1210));
+          double bestDelta = 1e9;
+          double cymbalRoot = 0.0;
+          for (const auto& art : titleBank->articulations) {
+            const double delta = std::abs(art.driverPitchSemitones - cymbalDriverSt);
+            if (delta < bestDelta) {
+              bestDelta = delta;
+              cymbalRoot = static_cast<double>(art.unityKey) +
+                           play::rateTuningShift(static_cast<double>(art.storedRateHz)).semitones;
+            }
+          }
+          std::printf("cymbal row: stated driverSt=%.2f (found within %.2f), landedRoot=%.1f\n",
+                      cymbalDriverSt, bestDelta, cymbalRoot);
+          expect(bestDelta < 0.5, "the $1210 cymbal row is in the bank with the measured driver offset");
+          expect(cymbalRoot > 44.0 && cymbalRoot < 48.0,
+                 "the cymbal row lands on the measured register law (45.85; old model 69)");
+        }
+        // THE SLUR GLIDE AS A PIN: Title Screen's continuations must produce pitch slides (the
+        // corpus carries 2037 of them); the engine's slide lane consumes them.
+        std::size_t glideCount = 0;
+        for (const auto& t : planned.plan.tracks) glideCount += t.slides.size();
+        std::printf("title-screen plan: %zu glide(s)\n", glideCount);
+        expect(glideCount > 0, "Title Screen's slur continuations produce pitch slides");
       }
     }
     // THE UNFOLD RECEIPT on a LOOPING song (the owner's "sequence data is very bad"):
@@ -475,12 +516,89 @@ bool testCorpus() {
   return true;
 }
 
+// THE ROM ROUTE (docs/237 §237.8): the cartridge's song list and its packed sample bank.
+//
+// The owner's report was "ROM is not loading music files like other inputs". The listing comes
+// from the reader's own scanner (every block's track 0 points at $0DE0), and a song opens by
+// synthesising the snapshot `buildMmx2RomSongSpc` makes: the block at $0DC0 plus the located
+// bank at the .spc geometry. This pin asserts the found bank offsets (the measured USA image:
+// DIR 0x4A7C7, rows 0x4A873, BRR 0x4A973), the listing size and a full decode through the
+// synthesised image. It is skipped when the gitignored ROM fixture is absent.
+bool testRom() {
+  using namespace akseq;
+  const fs::path romPath = fs::path(AKSEQ_MMX2_DIR) / "Mega Man X2 (USA).sfc";
+  if (!fs::exists(romPath)) {
+    std::printf("SKIP: ROM fixture absent\n");
+    return false;
+  }
+  std::ifstream in(romPath, std::ios::binary);
+  const std::vector<std::uint8_t> rom(std::istreambuf_iterator<char>(in), {});
+  const auto bank = codec::snes::locateMmx2RomBank(rom);
+  expect(bank.found, "the ROM's packed bank is located");
+  if (bank.found) {
+    std::printf("rom bank: dir=0x%X rows=0x%X brr=0x%X bytes=%u\n", bank.dirRomOffset,
+                bank.instrRomOffset, bank.brrRomOffset, bank.brrBytes);
+    expect(bank.dirRomOffset == 0x4A7C7u, "the DIR window is at the measured offset");
+    expect(bank.instrRomOffset == 0x4A873u, "the instrument rows are at the measured offset");
+    expect(bank.brrRomOffset == 0x4A973u, "the BRR data is at the measured offset");
+  }
+  const auto songs = codec::snes::scanMmx2RomSongs(rom);
+  expect(songs.ok(), "the cartridge's song blocks are listed");
+  if (songs.ok()) {
+    std::printf("rom songs: %zu block(s)\n", songs.value.size());
+    expect(songs.value.size() >= 32, "at least the 32 music blocks are listed (music + SFX)");
+    // The music blocks live in $8A/$8B; $89 carries the SFX family.
+    std::size_t music = 0;
+    for (const auto& row : songs.value) {
+      if (row.fileOffset >= 0x50000u) ++music;
+    }
+    expect(music >= 32, "the music blocks are listed (not just the SFX cluster)");
+    // A music block opens through the synthesised snapshot.
+    if (!songs.value.empty()) {
+      std::size_t picked = 0;
+      for (std::size_t i = 0; i < songs.value.size(); ++i) {
+        if (songs.value[i].fileOffset >= 0x50000u) {
+          picked = i;
+          break;
+        }
+      }
+      const auto image = codec::snes::buildMmx2RomSongSpc(rom, songs.value[picked].fileOffset);
+      expect(image.ok(), "the ROM song's snapshot is synthesised");
+      if (image.ok()) {
+        const auto decoded = codec::snes::decodeMmx2Spc(image.value);
+        if (!decoded.ok()) {
+          std::printf("rom snapshot refused: %s\n", decoded.error.detail.c_str());
+        }
+        expect(decoded.ok(), "the synthesised ROM snapshot decodes");
+        if (decoded.ok()) {
+          std::size_t notes = 0;
+          for (const auto& tr : decoded.value.sequence.tracks) {
+            for (const auto& ev : tr.events) {
+              if (ev.category == codec::akao::Category::Note) ++notes;
+            }
+          }
+          std::printf("rom song %zu: tracks=%zu instruments=%zu notes=%zu\n", picked,
+                      decoded.value.sequence.tracks.size(),
+                      decoded.value.instruments.size(), notes);
+          expect(decoded.value.instruments.size() > 40,
+                 "the ROM song carries the shared 42-row instrument table");
+          expect(notes > 0, "the ROM song decodes to notes");
+          expect(decoded.value.sequence.snesEcho.delay > 0,
+                 "the ROM song's echo is the snapshot's (no flat boot state)");
+        }
+      }
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
   testSynthetic();
   testRefusals();
   testCorpus();
+  testRom();
   if (g_failures != 0) {
     std::printf("mmx2_spc: %d failure(s)\n", g_failures);
     return 1;

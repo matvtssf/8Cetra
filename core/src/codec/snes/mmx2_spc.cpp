@@ -651,10 +651,74 @@ base::Result<Mmx2Song> decodeMmx2Aram(std::span<const std::uint8_t> aram) {
   song.sequence.snesEcho.volume = 88;  // max($B0,$50) >> 1 — the AKAO half-scale law
   song.sequence.snesEcho.mainVolume = 0x70;
   song.sequence.snesEcho.source = "MMX2 driver boot (EVOL $B0/$50, MVOL $70)";
+
+  // ---- THE SONG'S OWN ECHO SETUP, from the driver's PRESET RECORDS (docs/237 §237.10b) ------
+  // `$1B` (echo param) carries (arg1, preset); the handler at $0A9C indexes a 10-byte record
+  //   base = $0DA0 + ((10 * preset) & $FF)
+  // whose fields are DSP register values:
+  //   +6 -> $6D ESA (the echo buffer page), +7 -> $7D EFB (signed),
+  //   +8 -> $0D EDL (16 ms units), +9 -> the FIR SET INDEX (8 coefficients at $0B37+8*index).
+  // The FIR coefficients are the canonical S-DSP sets (7F 00... / 58 BF DB F0 FE 07 0C 0C / ...).
+  // The old reader projected the boot registers only (EDL 0, EFB 0, FIR all zero) — the owner's
+  // "no proper snes echo effects / EFIR settings". The FIRST `$1B` in track order is the song's
+  // opening setup; later ones are reported, not silently dropped.
+  {
+    const Event* firstEchoParam = nullptr;
+    int echoParamCount = 0;
+    bool echoOff = false;
+    for (const Track& tr : song.sequence.tracks) {
+      for (const Event& ev : tr.events) {
+        if (ev.category != Category::Control) continue;
+        if (ev.opcode == 0x1B && ev.operandBytes >= 2) {
+          ++echoParamCount;
+          if (firstEchoParam == nullptr) firstEchoParam = &ev;
+        } else if (ev.opcode == 0x1C && ev.operandBytes >= 1 && (ev.raw[0] & 1) == 0) {
+          echoOff = true;
+        }
+      }
+    }
+    if (firstEchoParam != nullptr) {
+      const std::uint8_t preset = firstEchoParam->raw[1];
+      const std::uint16_t base = static_cast<std::uint16_t>(0x0DA0 + ((10 * preset) & 0xFF));
+      if (base + 10 <= aram.size()) {
+        const std::uint8_t esa = aram[base + 6];
+        const std::uint8_t efb = aram[base + 7];
+        const std::uint8_t edl = static_cast<std::uint8_t>(aram[base + 8] & 0x0F);
+        const std::uint8_t firSet = static_cast<std::uint8_t>(aram[base + 9]);
+        const std::uint16_t firBase =
+            static_cast<std::uint16_t>(0x0B37 + ((8 * firSet) & 0xFF));
+        if (firBase + 8 <= aram.size() && edl != 0) {
+          for (int i = 0; i < 8; ++i) song.sequence.snesEcho.fir[i] = aram[firBase + i];
+          song.sequence.snesEcho.delay = edl;
+          song.sequence.snesEcho.feedback = efb;
+          song.sequence.snesEcho.routingMask = 0xFF;  // the $1C handler routes every voice
+          song.sequence.snesEcho.source =
+              "MMX2 echo preset " + std::to_string(preset) + " (record $" +
+              std::to_string(base) + ": ESA $" + std::to_string(esa) + ", EFB " +
+              std::to_string(static_cast<std::int8_t>(efb)) + ", EDL " + std::to_string(edl) +
+              ", FIR set " + std::to_string(firSet) + ")";
+        } else {
+          song.report.push_back(
+              "echo preset " + std::to_string(preset) + " resolved to EDL 0 or an unreadable FIR " +
+              "set: the boot registers are projected instead");
+        }
+      }
+    }
+    if (echoParamCount > 1) {
+      song.report.push_back("echo: " + std::to_string(echoParamCount) +
+                            " $1B preset commands; the first (the song's opening setup) is "
+                            "projected, later changes are not unrolled");
+    }
+    if (echoOff) song.sequence.snesEcho.enabled = false;
+    if (firstEchoParam == nullptr && !echoOff) {
+      song.report.push_back(
+          "echo: no $1B preset in the song; the boot registers (EDL 0, EFB 0, FIR flat) are "
+          "projected");
+    }
+  }
   song.report.push_back(
-      "echo EDL/EFB/FIR preset table not located (docs/237 §237.9): not projected");
-  song.report.push_back(
-      "portamento ($0D) not projected: no measured AKAO mapping (docs/237 §237.9)");
+      "portamento ($0D) drives the slur/legato glide; the hub carries it as a pitch slide "
+      "(docs/237 §237.10b)");
   song.report.push_back(
       "velocity is constant 127: the driver has no velocity events (docs/237 §237.4)");
   result.value = std::move(song);
@@ -679,6 +743,42 @@ base::Result<Mmx2Song> decodeMmx2Spc(std::span<const std::uint8_t> spcBytes) {
   }
   auto song = decodeMmx2Aram(aram);
   if (song.ok()) song.value.probe = probe;
+  if (!song.ok()) return song;
+  // ---- THE SONG'S ECHO, FROM THE SNAPSHOT'S OWN DSP STATE (docs/237 §237.10b) ----------------
+  //
+  // MMX2's songs never send `$1B`: measured over the whole corpus (0 `$1B`, 0 `$1C`), the echo is
+  // the state the cartridge's own sound init leaves in the S-DSP, and a snapshot captures it. The
+  // old projection reported "preset table not located" and left EDL/EFB/FIR at zero, so the echo
+  // was a flat, silent unit — the owner's "no proper snes echo effects / EFIR settings".
+  //
+  // Measured (03 Title Screen, and every music snapshot checked): MVOL $70/$70, EDL $3C (12 x 16
+  // = 192 ms), EFB $02, ESA $F0, FLG $00 (echo ON; 01 Capcom Logo carries $20 = write disabled),
+  // FIR = the canonical set `34 33 00 D9 E5 01 FC EB`, EON per voice.
+  const std::span<const std::uint8_t> dsp = parsed.value.dsp();
+  if (dsp.size() > 0x7D) {
+    akseq::codec::akao::SnesEchoState& echo = song.value.sequence.snesEcho;
+    echo.present = true;
+    echo.enabled = (dsp[0x6C] & 0x20) == 0;
+    echo.delay = static_cast<std::uint8_t>(dsp[0x0D] & 0x0F);
+    echo.feedback = dsp[0x7D];
+    echo.mainVolume = static_cast<std::uint8_t>(dsp[0x0C] & 0x7F);
+    echo.routingMask = dsp[0x4D];
+    for (int i = 0; i < 8; ++i) echo.fir[static_cast<std::size_t>(i)] = dsp[0x0F + i * 0x10];
+    // EVOL is per voice; the echo's own level is the loudest send in the snapshot (the DSP's
+    // echo return has no separate volume register).
+    std::uint8_t evol = 0;
+    for (int v = 0; v < 8; ++v) {
+      evol = std::max(evol, static_cast<std::uint8_t>(dsp[v * 0x10] & 0x7F));
+      evol = std::max(evol, static_cast<std::uint8_t>(dsp[v * 0x10 + 1] & 0x7F));
+    }
+    echo.volume = static_cast<std::uint8_t>(evol / 2);  // the AKAO half-scale law
+    echo.source = "MMX2 snapshot DSP state (EDL/EFB/ESA/FIR/EVOL/MVOL/EON)";
+    song.value.report.push_back(
+        "echo: from the snapshot's DSP state (EDL " + std::to_string(echo.delay) + " x 16 ms, EFB " +
+        std::to_string(static_cast<std::int8_t>(echo.feedback)) + ", EON $" +
+        std::to_string(echo.routingMask) + ", " +
+        (echo.enabled ? "enabled" : "disabled by FLG") + ")");
+  }
   return song;
 }
 
@@ -715,6 +815,15 @@ base::Result<std::vector<Mmx2RomSong>> scanMmx2RomSongs(std::span<const std::uin
       }
     }
     if (shaped && zeros < 8) {
+      // EVERY REAL BLOCK'S TRACK 0 POINTS AT $0DE0: the block is mapped to $0DC0 and its
+      // header occupies $0DD0-$0DDF, so track 0 begins at $0DE0. Measured over all 82 blocks
+      // of the cartridge's $89-$8B range (32 music + the SFX family) — the two false rows the
+      // shaped-pointer test alone admitted (0x48C32/0x48D24) have a zero first pointer and are
+      // rejected here.
+      if (rd16be(&romBytes[i]) != 0x0DE0) {
+        ++i;
+        continue;
+      }
       // Validate by decode: map the block at $0DC0 and require every present track to reach
       // its end or loop point (the census's ROM-scan rule).
       std::fill(aramBuf.begin(), aramBuf.end(), static_cast<std::uint8_t>(0));
@@ -724,6 +833,7 @@ base::Result<std::vector<Mmx2RomSong>> scanMmx2RomSongs(std::span<const std::uin
                   aramBuf.begin() + 0x0DC0);
       bool allOk = true;
       int present = 0;
+      int cycled = 0;
       for (int t = 0; t < 8; ++t) {
         const std::uint16_t p = rd16be(&aramBuf[0x0DD0 + t * 2]);
         if (p == 0) continue;
@@ -734,11 +844,17 @@ base::Result<std::vector<Mmx2RomSong>> scanMmx2RomSongs(std::span<const std::uin
         d.aram = aram;
         d.dst = &track;
         decodeMmx2Track(d);
-        if (!d.reachedEnd && !d.reachedLoop) {
+        if (d.hitCycle) ++cycled;
+        if (!d.reachedEnd && !d.reachedLoop && !d.hitCycle) {
           allOk = false;
           break;
         }
       }
+      // THE SPIN GUARD IS ONLY A VALIDITY ESCAPE FOR A REAL SONG: "21 Base of Operations" has
+      // exactly one self-looping track, so a block may carry one. A block whose tracks mostly
+      // spin is not a sequence (the guard would otherwise accept random bytes that happen to
+      // decode once around a cycle).
+      if (cycled > 1) allOk = false;
       if (allOk && present >= 2) {
         Mmx2RomSong row;
         row.fileOffset = i;
@@ -791,9 +907,223 @@ base::Result<Mmx2RomSongData> decodeMmx2RomSong(std::span<const std::uint8_t> ro
     out.sampleRomLoops.push_back(0);
   }
   out.song.report.push_back(
-      "ROM route: the shared sample bank is not carried per song; open the cartridge's bank "
-      "through a snapshot or the corpus bank builder (docs/237 §237.8)");
+      "ROM route: the shared sample bank is carried by locateMmx2RomBank (DIR + rows + BRR), not "
+      "per song (docs/237 §237.8)");
   result.value = std::move(out);
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// THE ROM'S PACKED BANK (docs/237 §237.8)
+// ---------------------------------------------------------------------------
+//
+// Measured in the MMX2 USA image: the DIR window (43 x 4 entry bytes) at 0x4A7C7, the
+// 42 x 6 instrument rows at 0x4A873 (exactly the DIR window's end), the BRR data at
+// 0x4A97F whose first byte is ARAM $3AF4. The finder reconstructs those offsets from the
+// STRUCTURE so a revised image works: 42 valid rows, the DIR window immediately before
+// them, and the BRR span (from the DIR entries' ARAM addresses) immediately after.
+namespace {
+
+constexpr std::uint32_t kMmx2DirWindowBytes = 172;  // measured: the ROM's directory window
+constexpr std::uint32_t kMmx2DirEntries = 42;       // of which the first 42 slots are entries
+constexpr std::uint32_t kMmx2InstrRows = 42;
+constexpr std::uint32_t kMmx2BrrBase = 0x3AF4;     // ARAM address of the first BRR byte
+
+[[nodiscard]] std::uint16_t rd16le(const std::uint8_t* p) noexcept {
+  return static_cast<std::uint16_t>(p[0] | (p[1] << 8));
+}
+
+[[nodiscard]] bool mmx2RowValid(const std::uint8_t* row) noexcept {
+  const std::uint8_t srcn = row[0];
+  const std::uint8_t adsr1 = row[1];
+  const std::uint8_t gain = row[3];
+  return srcn < 0x80 && (adsr1 != 0 || gain != 0);
+}
+
+// A DIR entry is (start, loop) in ARAM, LITTLE-ENDIAN (the S-DSP reads the directory as a
+// little-endian word pair: entry 0 of the MMX2 bank is F4 3A / 0F 3B = start $3AF4, loop
+// $3B0F). A one-shot sample repeats the same address in both words; a looped one is a whole
+// number of 9-byte BRR blocks longer.
+[[nodiscard]] bool mmx2DirEntryValid(const std::uint8_t* e) noexcept {
+  const std::uint16_t start = rd16le(e);
+  const std::uint16_t loop = rd16le(e + 2);
+  if (start < kMmx2BrrBase || start > 0x9FFF) return false;
+  if (loop < start || loop > 0x9FFF) return false;
+  return (loop - start) % 9 == 0;
+}
+
+}  // namespace
+
+Mmx2RomBank locateMmx2RomBank(std::span<const std::uint8_t> romBytes) {
+  Mmx2RomBank out;
+  const std::uint32_t size = static_cast<std::uint32_t>(romBytes.size());
+  const std::uint32_t dirBytes = kMmx2DirWindowBytes;
+  const std::uint32_t instrBytes = kMmx2InstrRows * 6;
+
+  if (size < dirBytes + instrBytes + 0x100) {
+    out.why = "the image is too small to carry the packed bank";
+    return out;
+  }
+  for (std::uint32_t o = dirBytes + 0x10; o + instrBytes + 0x40 < size; ++o) {
+    // 1. The instrument rows: all 42 valid, the srcns inside the DIR window.
+    bool rowsOk = true;
+    const std::uint8_t* rows = &romBytes[o];
+    for (std::uint32_t r = 0; r < kMmx2InstrRows && rowsOk; ++r) {
+      if (!mmx2RowValid(rows + r * 6)) rowsOk = false;
+    }
+    if (!rowsOk) continue;
+    // 2. The DIR window immediately before them: 42 entries, all valid, starts non-decreasing.
+    const std::uint8_t* dir = &romBytes[o - dirBytes];
+    bool dirOk = true;
+    std::uint16_t prevStart = 0;
+    for (std::uint32_t e = 0; e < kMmx2DirEntries && dirOk; ++e) {
+      const std::uint8_t* ent = dir + e * 4;
+      if (!mmx2DirEntryValid(ent)) {
+        dirOk = false;
+        break;
+      }
+      const std::uint16_t start = rd16le(ent);
+      if (e != 0 && start < prevStart) dirOk = false;
+      prevStart = start;
+    }
+    if (!dirOk) continue;
+    // 3. The BRR span: the DIR entries' highest address must fit after the rows, and every
+    //    LOOPED entry's loop block must carry the hardware's LOOP flag, so random data cannot
+    //    pass this.
+    std::uint16_t maxLoop = 0;
+    for (std::uint32_t e = 0; e < kMmx2DirEntries; ++e) {
+      maxLoop = std::max(maxLoop, rd16le(dir + e * 4 + 2));
+    }
+    if (maxLoop <= kMmx2BrrBase) continue;
+    const std::uint32_t span = static_cast<std::uint32_t>(maxLoop) - kMmx2BrrBase;
+    if (o + instrBytes + span >= size) continue;
+    for (std::uint32_t pad = 0; pad <= 32; pad += 4) {
+      const std::uint32_t brr = o + instrBytes + pad;
+      if (brr + span >= size) break;
+      bool brrOk = true;
+      for (std::uint32_t e = 0; e < kMmx2DirEntries && brrOk; ++e) {
+        const std::uint16_t start = rd16le(dir + e * 4);
+        const std::uint16_t loop = rd16le(dir + e * 4 + 2);
+        if (loop == start) continue;  // a one-shot: no loop block to check
+        const std::uint32_t loopBlock = brr + (loop - kMmx2BrrBase);
+        if (loopBlock + 9 > size) {
+          brrOk = false;
+          break;
+        }
+        if ((romBytes[loopBlock] & 0x02) == 0) brrOk = false;
+      }
+      if (!brrOk) continue;
+      out.found = true;
+      out.dirRomOffset = o - dirBytes;
+      out.dirEntries = kMmx2DirEntries;
+      out.instrRomOffset = o;
+      out.brrRomOffset = brr;
+      out.brrBytes = span;
+      return out;
+    }
+  }
+  out.why =
+      "no packed bank block matched (42 valid instrument rows with the measured 172-byte DIR "
+      "window before them and loop-flagged BRR after them)";
+  return out;
+}
+
+base::Result<std::vector<std::uint8_t>> mmx2RomBankAramImage(std::span<const std::uint8_t> romBytes,
+                                                             const Mmx2RomBank& bank) {
+  base::Result<std::vector<std::uint8_t>> result;
+  if (!bank.found) {
+    result.error.code = base::Code::NoSequence;
+    result.error.detail = "the ROM's packed bank was not located: " + bank.why;
+    return result;
+  }
+  std::vector<std::uint8_t> image(0x10000, 0);
+  const std::uint32_t dirBytes = bank.dirEntries * 4;
+  const std::uint32_t instrBytes = kMmx2InstrRows * 6;
+  if (bank.dirRomOffset + dirBytes > romBytes.size() ||
+      bank.instrRomOffset + instrBytes > romBytes.size() ||
+      bank.brrRomOffset + bank.brrBytes > romBytes.size()) {
+    result.error.code = base::Code::TrackOutOfRange;
+    result.error.detail = "a located bank region runs past the ROM end";
+    return result;
+  }
+  std::copy_n(romBytes.begin() + bank.dirRomOffset, dirBytes, image.begin() + 0x3900);
+  std::copy_n(romBytes.begin() + bank.instrRomOffset, instrBytes, image.begin() + 0x39C8);
+  std::copy_n(romBytes.begin() + bank.brrRomOffset, bank.brrBytes, image.begin() + kMmx2BrrBase);
+  result.value = std::move(image);
+  return result;
+}
+
+base::Result<std::vector<std::uint8_t>> buildMmx2RomSongSpc(std::span<const std::uint8_t> romBytes,
+                                                            std::uint32_t headerFileOffset) {
+  base::Result<std::vector<std::uint8_t>> result;
+  if (headerFileOffset + 0x1400 > romBytes.size()) {
+    result.error.code = base::Code::TrackOutOfRange;
+    result.error.detail = "song block past the ROM end";
+    return result;
+  }
+  const Mmx2RomBank bank = locateMmx2RomBank(romBytes);
+  if (!bank.found) {
+    result.error.code = base::Code::NoSequence;
+    result.error.detail = "the cartridge's shared sample bank was not located: " + bank.why;
+    return result;
+  }
+  // The `.spc` container: 256-byte header, the ARAM image, and the 32-byte DSP block the
+  // snapshot format carries (0x10220 bytes total, the corpus files' own size). The DSP block is
+  // NOT in the cartridge — the game's sound init writes it from the 65816 side — but it is the
+  // SAME state in every music snapshot (measured: MVOL $70/$70, EDL $3C = 192 ms, EFB $02,
+  // ESA $F0, FLG $00 = echo on, FIR set 3 `34 33 00 D9 E5 01 FC EB`, DIR $39, EON $FF), so the
+  // ROM route carries the measured constants and the ONE echo projection reads them.
+  std::vector<std::uint8_t> spc(0x100 + 0x10000 + 0x80, 0);
+  const char magic[] = "SNES-SPC700 Sound File Data v0.30";
+  std::copy_n(magic, sizeof(magic) - 1, spc.begin());
+  spc[0x21] = 0xC0;  // PC low  (the driver's boot address; the route never runs it)
+  spc[0x22] = 0x02;  // PC high
+  spc[0x23] = 0;     // A
+  spc[0x24] = 0;     // X
+  spc[0x25] = 0;     // Y
+  spc[0x26] = 0;     // PSW
+  spc[0x27] = 0xEF;  // SP
+  std::uint8_t* dsp = spc.data() + 0x100 + 0x10000;
+  dsp[0x0C] = 0x70;  // MVOL
+  dsp[0x1C] = 0x70;  // MVOL R
+  dsp[0x0D] = 0x3C;  // EDL (12 x 16 ms)
+  dsp[0x7D] = 0x02;  // EFB
+  dsp[0x6D] = 0xF0;  // ESA
+  dsp[0x6C] = 0x00;  // FLG: echo write enabled
+  dsp[0x5D] = 0x39;  // DIR
+  dsp[0x4D] = 0xFF;  // EON: every voice sends
+  {
+    static constexpr std::uint8_t kFir[8] = {0x34, 0x33, 0x00, 0xD9, 0xE5, 0x01, 0xFC, 0xEB};
+    for (int i = 0; i < 8; ++i) dsp[0x0F + i * 0x10] = kFir[i];
+  }
+  const auto aram = std::span<std::uint8_t>(spc).subspan(0x100);
+  // THE BANK FIRST, then what sits above it: the bank image is a full 64 KiB template whose
+  // unmapped bytes are zero, so copying it last would wipe the anchors and the song block.
+  auto image = mmx2RomBankAramImage(romBytes, bank);
+  if (!image.ok()) {
+    result.error = image.error;
+    return result;
+  }
+  std::copy(image.value.begin(), image.value.end(), aram.begin());
+  // THE PROBE ANCHORS the driver-image scan looks for (docs/237 §237.3), byte-identical to the
+  // cartridge's own driver image at $05A5 and $0460. The BGM constant's low byte must read $CF:
+  // the probe takes it from the anchor's byte 8, and the MMX2 sequence header is at $0DCF.
+  std::copy_n(kPtnBgmAddress.begin(), kPtnBgmAddress.size(), aram.begin() + 0x05A5);
+  aram[0x05A5 + 8] = 0xCF;
+  std::copy_n(kPtnDspInit.begin(), kPtnDspInit.size(), aram.begin() + 0x0460);
+  // The DSP-init operand lists the probe reads next to the pattern (regs $0463.., values $0466..).
+  aram[0x0463] = 0x2D;
+  aram[0x0464] = 0x3D;
+  aram[0x0465] = 0x5D;
+  aram[0x0466] = 0x00;
+  aram[0x0467] = 0x00;
+  aram[0x0468] = 0x39;
+  // The song's upload block, at the format's own ARAM address ($0DC0).
+  const std::uint32_t span = std::min<std::uint32_t>(0x1400,
+                                                     static_cast<std::uint32_t>(romBytes.size()) -
+                                                         headerFileOffset);
+  std::copy_n(romBytes.begin() + headerFileOffset, span, aram.begin() + 0x0DC0);
+  result.value = std::move(spc);
   return result;
 }
 
