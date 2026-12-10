@@ -436,17 +436,30 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     rather than the sum of row lengths. Weather Wizard now reads **49K / 64K (77%) NORMAL**, echo 4 KiB
     (was 92K / 64K (143%)). Pins: the test's echo report reads `EDL 2 x 16 ms, EFB 60`.
 
-11. **THE CYMBAL IS THE OVER-RATE PERCUSSION ROWS, ROOT 81 — FIXED.** The linear formula
-    `root = 192 - 12*log2(pitch)` extrapolates the `$1200/$1210` rows to root ~46, so the engine
-    clamped them at `$3FD0` and the cymbal aliased near Nyquist (SPCPlay channel 2 vs the app:
-    2.35 kHz vs 21-24 kHz). A headless Mesen run of the Title song (frames 4414-9376, after the
-    boot/attract screens) reads the cymbal voice (track 6 -> voice 1, program 40, row `$1210`) at
-    **P=$1090** for key 82. `82 - 12*log2($1090/$1000) = 81.4`, not 45.85. The bank now carries
-    root **81** for the `$1200-$121F` rows only (row 42's `$1E00` is melodic and keeps its
-    formula root 37 — moving it to 81 moved voice 5 by -4461c in the live-register pin). After
-    the change the app-vs-SPCPlay resampling correlation is **0.99x (-0.2 semitones)**, the
-    track's large-step count falls **1928 -> 33**, and the spectral centroid is 4.66 kHz against
-    the oracle's 4.28 kHz (was 12.3 kHz). Pin: `cymbal row: landedRoot=81.0`.
+11. **THE CYMBAL IS FIXED-PITCH PERCUSSION, NOT A ROOT CHANGE — CORRECTED 2026-12-10.** The
+    earlier root-81 fix was overfit. It came from the Title snapshot's voice 1 `P=$1090`, but that
+    voice is STOPPED at tick 24 (prog cell 0) and the register is a stale write. A corpus audit
+    against every snapshot's live DSP PITCH shows root 81 is **3-4 octaves flat** at keys 84-90
+    (the owner's "tuning for all songs is bad"), while the live register itself stays near
+    `$1000-$1090` across keys 77-90 — the cymbal is **fixed-pitch percussion**, so no per-row root
+    can track it. The `$1200-$121F` rows now carry `fixedPitch`; the projection plays those notes
+    at the row's unity root and the bank root stays on the formula (45.85). Pins:
+    `cymbal row: landedRoot=46.0` and `cymbalFixed`. The earlier Title key-82 spectrum difference
+    is sample/loop content, not the row root (the effect loop is cleared below).
+
+12. **THE DRIVER'S OWN RELEASE WAS DROPPED — FIXED (2026-12-10).** Title carries **88 `$1D`
+    ReleaseRate events** with operands 19-25, which are GAIN exponential rates. The projection
+    ignored them, so every released note used the S-DSP's fixed 8 ms key-off — the owner's "there's
+    supposed to be more release on the notes when they are released" and SFX 25's staccato. The
+    lanes now take the command's own rate: `gainDecayToSilenceMs(19) = 1.77 s` through
+    `gainDecayToSilenceMs(25) = 0.44 s`. Title's max envelope release is **1.768 s** (was 0.008 s);
+    pin `title-screen max envelope release: 1.768 s`.
+13. **SFX 25 IS A 13-NOTE ARPEGGIO, AND EFFECT SAMPLES ARE ONE-SHOT.** The SFX synth copied only
+    the block's first note byte, so the 1-up was one staccato blip; copying the block's full
+    track-0 stream through its `$17` END gives **13 notes / 144 ticks**. The block samples' END
+    blocks carried the LOOP bit, which sustained a tone under the effect; the synth now clears it
+    (pin `the effect sample is one-shot`). `--snes-sfx 24` (catalogue SFX 25) opens the 13-note
+    arpeggio. The 16-byte header's per-effect volume/pitch parameter words remain open (§237.9).
 
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
@@ -471,12 +484,12 @@ rule resolves to the family itself and the adaptation path never fires. The cata
    reader does not need it (cover-once), but a player-side exact-loop replay of nested slots would.
 3. **`$196C-$3400` and `$3400-$3860`** ARAM regions — extents verified, contents unattributed.
 4. **SFX cluster** — the `$89:$8C34` blocks are `[16-byte header][track 0 byte][tracks 1-7 END]
-   [sample]`, not full sequences. A one-note audition is now synthesized over the block's own sample
-   (DIR slot 43, row 0, program 0, octave 5; the shared slot 43 is the free DIR gap, row 0 is
-   expendable in an SFX image), so the 39 rows are listed under Sound Effects and open/play a short
-   sample. **Still open:** the driver's per-effect volume/pitch trigger (the block's own sample is a
-   very short, quiet click; the 16-byte header's parameter words are not decoded), and selecting the
-   right table entry per effect.
+   [sample]`, not full sequences. The synth now copies the block's **full track-0 stream** through
+   its `$17` END (SFX 25 = 13 notes / 144 ticks) over the block's own sample (DIR slot 43, row 0,
+   program 0, octave 5; slot 43 is the free DIR gap, row 0 is expendable in an SFX image), and it
+   clears the sample's END LOOP bit so the effect is one-shot rather than a sustained tone. The 39
+   rows are listed under Sound Effects and play. **Still open:** the 16-byte header's per-effect
+   volume/pitch parameter words and the quiet row 0 are not decoded.
 5. **Per-song DIR entries and BRR for rows 42-47** — the shared cartridge bank holds rows 0-41 only;
    the six per-song rows are now carried (see §237.10d item 7) but their samples are a per-song upload.
    A sibling `.spc` supplies the complete bank; the ROM-only structural upload stream is the open item.

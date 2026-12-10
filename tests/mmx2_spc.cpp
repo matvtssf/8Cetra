@@ -431,33 +431,50 @@ bool testCorpus() {
         // unity 96) is off by ~1 semitone on a $0400 row and up to 23 on the over-rate cymbal
         // rows - which is the owner's "cymbal an octave too high" / "notes off pitch".
         if (titleBank != nullptr) {
-          // THE CYMBAL ROW IS THE OCTAVE PIN, NOW FROM THE LIVE REGISTER. The Title snapshot's
-          // DSP block and the Mesen live Title run show the cymbal voice (program 40, row $1210)
-          // at P=$1090 for key 82: root = 82 - 12*log2($1090/$1000) = 81.4. The old linear law
-          // (root 45.85) made the engine clamp to $3FD0, about two octaves high. The bank now
-          // carries root 81 for the over-rate rows; the row is still found by its stated driver
-          // offset, and the landed root is the live-register value.
+          // THE CYMBAL ROW IS THE OCTAVE PIN, BACK ON THE FORMULA. The Title voice 1 P=$1090 was
+          // from a STOPPED voice (prog cell 0) and is stale; a corpus audit against every snapshot's
+          // live PITCH registers shows root 81 is 3-4 octaves flat on the other songs' keys, while
+          // the formula root 45.85 clamps to $3FD0 and matches the live clamped registers. The
+          // Title key-82 spectrum difference is sample/loop content, not the root.
           const double cymbalDriverSt = 96.0 - (192.0 - 12.0 * std::log2(0x1210));
           double bestDelta = 1e9;
           double cymbalRoot = 0.0;
+          bool cymbalFixed = false;
           for (const auto& art : titleBank->articulations) {
             const double delta = std::abs(art.driverPitchSemitones - cymbalDriverSt);
             if (delta < bestDelta) {
               bestDelta = delta;
               cymbalRoot = static_cast<double>(art.unityKey) +
                            play::rateTuningShift(static_cast<double>(art.storedRateHz)).semitones;
+              cymbalFixed = art.fixedPitch;
             }
           }
           std::printf("cymbal row: stated driverSt=%.2f (found within %.2f), landedRoot=%.1f\n",
                       cymbalDriverSt, bestDelta, cymbalRoot);
           expect(bestDelta < 0.5, "the $1210 cymbal row is in the bank with the measured driver offset");
-          expect(cymbalRoot > 80.0 && cymbalRoot < 83.0,
-                 "the cymbal row lands on the live DSP register root (81.4; old law 45.85)");
+          expect(cymbalRoot > 44.0 && cymbalRoot < 48.0,
+                 "the cymbal row lands on the measured register law (45.85; root 81 was overfit)");
+          expect(cymbalFixed,
+                 "the cymbal row is fixed-pitch percussion (the live P stays near unity across keys)");
         }
         // THE SLUR GLIDE AS A PIN: Title Screen's continuations must produce pitch slides (the
         // corpus carries 2037 of them); the engine's slide lane consumes them.
         std::size_t glideCount = 0;
         for (const auto& t : planned.plan.tracks) glideCount += t.slides.size();
+        // Diagnostic: what release-rate values does the song carry? (0x1D ReleaseRate)
+        int releaseEvents = 0;
+        for (const auto& t : decoded.value.sequence.tracks) {
+          for (const auto& ev : t.events) {
+            if (std::string(ev.mnemonic) == "ReleaseRate") ++releaseEvents;
+          }
+        }
+        std::printf("title-screen release-rate events: %d\n", releaseEvents);
+        double maxRelease = 0.0;
+        for (const auto& t : planned.plan.tracks) {
+          for (const auto& lane : t.envelopes) maxRelease = std::max(maxRelease, lane.releaseSeconds);
+        }
+        std::printf("title-screen max envelope release: %.3f s\n", maxRelease);
+        expect(maxRelease > 0.2, "the driver's $1D release reaches the envelope lanes");
         std::printf("title-screen plan: %zu glide(s)\n", glideCount);
         expect(glideCount > 0, "Title Screen's slur continuations produce pitch slides");
         // THE AUDIO PIN: the plan + the projected bank must actually SOUND through the engine
@@ -697,10 +714,44 @@ bool testRom() {
     std::printf("rom sfx: %zu block(s), first ARAM $%04X rom 0x%X\n", sfx.value.size(),
                 sfx.value.front().aramBase, sfx.value.front().romOffset);
     expect(sfx.value.size() >= 20, "the one-shot blocks are listed");
+    // SFX 25 (the 1-up, catalogue row 25 -> block index 24) must be a MULTI-NOTE arpeggio, not the
+    // single staccato blip the first implementation produced.
+    if (sfx.value.size() > 24) {
+      const auto upImage = codec::snes::buildMmx2RomSfxSpc(rom, sfx.value[24].aramBase);
+      if (upImage.ok()) {
+        const auto upDecoded = codec::snes::decodeMmx2Spc(upImage.value);
+        if (upDecoded.ok()) {
+          std::size_t upNotes = 0;
+          std::int32_t upLength = 0;
+          for (const auto& tr : upDecoded.value.sequence.tracks) {
+            upLength = std::max(upLength, tr.endTick);
+            for (const auto& ev : tr.events) {
+              if (ev.category == codec::akao::Category::Note) ++upNotes;
+            }
+          }
+          std::printf("sfx 25 (1-up): notes=%zu length=%d\n", upNotes, upLength);
+          expect(upNotes >= 2, "SFX 25 keeps its multi-note arpeggio");
+        }
+      }
+    }
     if (!sfx.value.empty()) {
       const auto sfxImage = codec::snes::buildMmx2RomSfxSpc(rom, sfx.value.front().aramBase);
       expect(sfxImage.ok(), "an SFX block's snapshot is synthesised");
       if (sfxImage.ok()) {
+        // THE EFFECT SAMPLE MUST BE ONE-SHOT: a looped END block is the sustained tone the owner heard
+        // under every effect. The synth clears the END block's LOOP bit; verify it in the built image.
+        {
+          const auto& spcBytes = sfxImage.value;
+          bool effectLoops = false;
+          for (std::uint32_t at = 0x2E7D; at + 9 <= 0x10000; at += 9) {
+            const std::uint8_t hdr = spcBytes[0x100 + at];
+            if ((hdr & 0x01) != 0) {
+              effectLoops = (hdr & 0x02) != 0;
+              break;
+            }
+          }
+          expect(!effectLoops, "the effect sample is one-shot (no sustained tone loop)");
+        }
         const auto sfxDecoded = codec::snes::decodeMmx2Spc(sfxImage.value);
         if (!sfxDecoded.ok()) {
           std::printf("rom sfx refused: %s\n", sfxDecoded.error.detail.c_str());

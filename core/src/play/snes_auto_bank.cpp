@@ -4915,17 +4915,19 @@ std::shared_ptr<const AkaoBank> buildMmx2SpcBankForImport(
     // rows (pitch >= $1000: $1200/$1210) carry root 81. The residual is ~57c, smaller than the
     // ~2 octaves; the exact fractional root can be pinned once a cymbal hit is captured at a
     // known key. The fine tuning is zero because the native engine zeroes the PSX residue.
-    // ONLY THE CYMBAL FAMILY ($1200/$1210), NOT EVERY HIGH PITCH FIELD. Row 42's pitch $1E00
-    // is a melodic row whose live register confirms the formula's root 37; moving it to 81
-    // dropped voice 5 by 4461c in the live-register pin. The $1200/$1210 rows are the ones the
-    // live Title cymbal voice reads $1090 for.
-    if (ins.pitch >= 0x1200 && ins.pitch <= 0x121F) {
-      const play::RateTuningShift overRateShift =
-          play::rateTuningShift(static_cast<double>(transcoded.storedRateHz));
-      art.unityKey = std::clamp(81 - overRateShift.semitones, 0, 127);
-      art.fineTuneCents = 0;
-      art.loopPitchCorrectionCents = 0;
-    }
+    // THE CYMBAL FAMILY IS FIXED-PITCH PERCUSSION. The live DSP PITCH for the $1200/$1210 rows stays near
+    // $1000-$1090 across keys 77-90 while the sequencer's keys span octaves; no per-row root can track that.
+    // Mark the rows so the projection plays them at unity, and leave their root on the formula.
+    art.fixedPitch = ins.pitch >= 0x1200 && ins.pitch <= 0x121F;
+    // THE CYMBAL ROOT-81 OVERRIDE WAS OVERSET AND IS GONE (2026-12-10). It was derived from the
+    // Title snapshot's voice-1 P=$1090, but that voice is STOPPED at tick 24 (prog cell 0) and the
+    // register is a stale write from an earlier note. A corpus audit against every snapshot's live
+    // DSP PITCH shows the $1200/$1210 rows at root 81 are 3-4 octaves FLAT at the other songs' keys
+    // (e.g. key 84 -> P 4860 vs the live clamped $3FFF), which is the owner's "tuning for all songs
+    // is bad". The formula root (192 - 12*log2(pitch) = 45.9 for $1210) clamps to $3FD0 and matches
+    // the live registers at those keys; the Title key-82 spectrum difference is the sample/loop
+    // content, not the row root. Do not re-add a per-song root from a stopped voice.
+
 
     const std::string name = "Instrument " + std::to_string(prog);
     const std::int32_t rowIdx = static_cast<std::int32_t>(bank.articulations.size());

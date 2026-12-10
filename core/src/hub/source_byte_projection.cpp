@@ -14,6 +14,7 @@
 #include "akseq/codec/snes/ninspc_spc.h"
 #include "akseq/codec/snes/mmx2_to_akao.h"  // mmx2VolumeScalarFor: the driver's own volume curve
 #include "akseq/edit/effect_lanes.h"
+#include "akseq/chip/snes_gain.h"
 #include "akseq/hub/articulation_envelope.h"
 #include "akseq/hub/echo_units.h"
 #include "akseq/play/akao_bank.h"
@@ -326,6 +327,25 @@ void upsertEnvelopeLane(std::vector<HubAdsrLane>& envelopes, std::int32_t tick,
   envelopes.push_back(seeded);
 }
 
+// THE DRIVER'S OWN RELEASE RATE (MMX2 $1D). The S-DSP's ADSR key-off is a fixed 8 ms, but the driver writes
+// a GAIN release rate per track: Title carries 88 $1D events with operands 19-25, i.e. 0.44-1.77 s. The old
+// projection dropped the command, so every released note snapped off in 8 ms - the owner's "there's supposed
+// to be more release on the notes when they are released" and the 1-up's staccato. Seed the current row's lane
+// at the command's tick with the GAIN rate's -60 dB time.
+void upsertReleaseLane(std::vector<HubAdsrLane>& envelopes, std::int32_t tick,
+                       const play::AkaoArticulation& articulation, double releaseSeconds) {
+  HubAdsrLane seeded = hub::envelopeLaneForArticulation(articulation);
+  seeded.tick = tick;
+  seeded.releaseSeconds = releaseSeconds;
+  for (HubAdsrLane& lane : envelopes) {
+    if (lane.tick == tick) {
+      lane = seeded;
+      return;
+    }
+  }
+  envelopes.push_back(seeded);
+}
+
 }  // namespace
 
 SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence& sequence,
@@ -610,6 +630,21 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
                           : 0.0;
           note.pitch = static_cast<double>(event.key) + (isPercussionHit ? 0.0 : tuningSemitones) +
                        noteCurve;
+          // A FIXED-PITCH PERCUSSION ROW IGNORES THE NOTE KEY (MMX2's cymbal family, docs/237). The live
+          // DSP PITCH stays at unity across keys 77-90; key-tracking it is what made the same cymbal sound
+          // octaves apart in different songs. Play it at the row's unity root instead.
+          if (bank != nullptr && !isPercussionHit) {
+            std::size_t fixedRow = 0;
+            if (resolveBankRow(bank, trackProgram, &fixedRow) &&
+                fixedRow < bank->articulations.size()) {
+              const play::AkaoArticulation& fixedArt = bank->articulations[fixedRow];
+              if (fixedArt.fixedPitch) {
+                const play::RateTuningShift fixedShift =
+                    play::rateTuningShift(static_cast<double>(fixedArt.storedRateHz));
+                note.pitch = static_cast<double>(fixedArt.unityKey) + fixedShift.semitones;
+              }
+            }
+          }
           note.velocity = driver == SourceDriver::CapcomSnes
                               ? 1.0  // the driver has no velocity events: fixed 127
                               : ninSpcVelocityGain(velocityIndex, isEarlierNinSpc, isRd1NinSpc);
@@ -772,6 +807,19 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           }
           if (driver == SourceDriver::CapcomSnes && mn == "Tuning" && event.operandBytes >= 1) {
             tuningSemitones = static_cast<double>(static_cast<std::int8_t>(event.raw[0])) / 256.0;
+            break;
+          }
+          if (driver == SourceDriver::CapcomSnes && mn == "ReleaseRate" && event.operandBytes >= 1) {
+            const unsigned rate = static_cast<unsigned>(event.raw[0] & 0x1F);
+            const double releaseSeconds = chip::snes::gainDecayToSilenceMs(rate) / 1000.0;
+            if (bank != nullptr && std::isfinite(releaseSeconds)) {
+              std::size_t releaseRow = 0;
+              if (resolveBankRow(bank, trackProgram, &releaseRow) &&
+                  releaseRow < bank->articulations.size()) {
+                upsertReleaseLane(track.envelopes, event.tick, bank->articulations[releaseRow],
+                                  releaseSeconds);
+              }
+            }
             break;
           }
           if (driver == SourceDriver::SuzukiSnes && event.opcode == 0xCF && event.operandBytes >= 1) {

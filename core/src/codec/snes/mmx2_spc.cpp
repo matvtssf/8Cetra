@@ -1475,9 +1475,24 @@ base::Result<std::vector<std::uint8_t>> buildMmx2RomSfxSpc(std::span<const std::
   aram[kSfxTrackBase + 0] = 0x08;  // program change
   aram[kSfxTrackBase + 1] = kSfxProgram;
   aram[kSfxTrackBase + 2] = 0x09;  // octave
-  aram[kSfxTrackBase + 3] = 0x05;  // octave field 5 -> the note below sounds near root
-  aram[kSfxTrackBase + 4] = static_cast<std::uint8_t>(aram[aramBase + 0x10] & 0x1F) | 0x80;
-  aram[kSfxTrackBase + 5] = 0x17;  // end
+  aram[kSfxTrackBase + 3] = 0x05;  // octave field 5 -> the notes sound near the sample root
+  // THE BLOCK'S OWN TRACK-0 STREAM, not just its first byte. A 1-up (SFX 25) is a multi-note
+  // arpeggio; copying only the first note made it one staccato blip. Copy through the first $17
+  // (END), capped so a malformed block cannot run away. An embedded $08 (program change) is
+  // forced back to the SFX row so the effect sample is what sounds.
+  std::uint32_t sfxStreamLen = 0;
+  for (std::uint32_t at = aramBase + 0x10; at < aramBase + 0x50 && at < aram.size(); ++at) {
+    const std::uint8_t b = aram[at];
+    aram[kSfxTrackBase + 4 + sfxStreamLen] = b;
+    ++sfxStreamLen;
+    if (b == 0x17) break;
+  }
+  if (sfxStreamLen == 0) aram[kSfxTrackBase + 4] = 0x17;
+  for (std::uint32_t i = 0; i + 1 < sfxStreamLen; ++i) {
+    if (aram[kSfxTrackBase + 4 + i] == 0x08) {
+      aram[kSfxTrackBase + 4 + i + 1] = kSfxProgram;
+    }
+  }
   // The synthetic song header at $0DD0: BIG-endian (the music convention).
   for (int t = 0; t < 8; ++t) {
     const std::uint32_t track =
@@ -1503,6 +1518,9 @@ base::Result<std::vector<std::uint8_t>> buildMmx2RomSfxSpc(std::span<const std::
     if ((aram[at] & 0x01) != 0) break;
   }
   if (sampleEnd > sampleStart + 9) {
+    // AN EFFECT SAMPLE IS ONE-SHOT. The END block's LOOP bit makes the engine loop the waveform for
+    // the whole note, which is the "tone playing with the effect" the owner heard. Clear it.
+    aram[sampleEnd - 9] = static_cast<std::uint8_t>(aram[sampleEnd - 9] & ~0x02);
     const std::uint32_t dirAt = 0x3900 + 4u * kSfxDirSlot;
     aram[dirAt] = static_cast<std::uint8_t>(sampleStart & 0xFF);
     aram[dirAt + 1] = static_cast<std::uint8_t>(sampleStart >> 8);

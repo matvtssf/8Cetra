@@ -76,6 +76,10 @@ struct AkaoArticulation {
   // bytes"; a non-zero driverAdsr1 is the register byte the projection should start from.
   std::uint8_t driverAdsr1 = 0;
   std::uint8_t driverAdsr2 = 0;
+  // A PERCUSSION ROW WHOSE NOTE KEY SELECTS THE HIT, NOT ITS PITCH (MMX2's $1200/$1210 cymbal rows): the live
+  // S-DSP PITCH stays near $1000 across keys 77-90, so key-tracking the row is wrong by octaves. The projection
+  // plays such a note at the row's unity root. False for every melodic row.
+  bool fixedPitch = false;
   // THE DRIVER'S OWN PITCH FACTS, next to the raw envelope bytes above. `unityKey`/`fineTuneCents` fold the
   // PSX-ADPCM stored rate into the key so the Player's 44100-unity register plays the RESAMPLED bank sample at
   // the hardware pitch. The native S-DSP engine instead sounds the ORIGINAL 32 kHz BRR from the snapshot's
