@@ -659,6 +659,23 @@ bool testRom() {
           expect(tailDecoded.ok(), "Weather Wizard's snapshot decodes");
           if (tailDecoded.ok()) {
             std::printf("rom wizard: instruments=%zu\n", tailDecoded.value.instruments.size());
+            // THE PROGRAM 40 DIR JOIN. The cymbal row is `srcn $28`; if a skipped row shifted the
+            // articulation order, program 40 would sound a different sample (the owner's "some
+            // samples are wrong"). This pin names the slot the bank actually carries.
+            std::string bankDetail;
+            std::vector<std::int32_t> programMap;
+            const auto wizardBank = play::buildMmx2SpcBankForImport(
+                wizardImage.value, tailDecoded.value, &programMap, &bankDetail);
+            if (wizardBank != nullptr && wizardBank->articulations.size() > 40) {
+              const auto& art = wizardBank->articulations[40];
+              std::printf("rom wizard art40: slot map=%d srcn=%u size=%zu\n",
+                          programMap.size() > 40 ? programMap[40] : -2,
+                          static_cast<unsigned>(art.sourceDirSlot),
+                          wizardBank->articulations.size());
+              expect(programMap.size() > 40 && programMap[40] == 40 &&
+                         art.sourceDirSlot == 0x28,
+                     "program 40 resolves to DIR slot $28 (the cymbal row)");
+            }
             // The six per-song ROWS are present, but their DIR entries 42-47 and BRR bytes are a
             // per-song upload the shared cartridge bank does not hold; the reader therefore keeps the
             // 42 shared rows and the sibling-snapshot route supplies the rest (see the shell's ROM
