@@ -1092,6 +1092,11 @@ base::Result<std::vector<std::uint8_t>> buildMmx2RomSongSpc(std::span<const std:
   dsp[0x6C] = 0x00;  // FLG: echo write enabled
   dsp[0x5D] = 0x39;  // DIR
   dsp[0x4D] = 0xFF;  // EON: every voice sends
+  // EVOL: the snapshots carry the sounding voices' echo levels; $E0 is the common left-channel
+  // value (measured in every music snapshot). Without it the echo return level is 0 and an
+  // otherwise-correct echo unit is silent.
+  dsp[0x00] = 0xE0;
+  dsp[0x10] = 0xE0;
   {
     static constexpr std::uint8_t kFir[8] = {0x34, 0x33, 0x00, 0xD9, 0xE5, 0x01, 0xFC, 0xEB};
     for (int i = 0; i < 8; ++i) dsp[0x0F + i * 0x10] = kFir[i];
