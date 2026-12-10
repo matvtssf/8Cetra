@@ -4906,6 +4906,26 @@ std::shared_ptr<const AkaoBank> buildMmx2SpcBankForImport(
     art.unityKey = std::clamp(96 - totalInt, 0, 127);
     art.fineTuneCents = totalCents + transcoded.loopPitchCorrectionCents;
     art.loopPitchCorrectionCents = transcoded.loopPitchCorrectionCents;
+    // THE OVER-RATE ROWS ARE PERCUSSION, AND THE LINEAR FORMULA EXTRAPOLATES THEM WRONG.
+    // The Title Screen snapshot's own DSP block is captured at tick 24; the Mesen live run of
+    // the Title song shows the cymbal voice (track 6 -> voice 1, program 40, row pitch $1210)
+    // at **P=$1090** for key 82. The formula `root = 192 - 12*log2(pitch)` would put that row at
+    // root 45.9 and the engine then clamps it to `$3FD0` - about two octaves above the hardware,
+    // the owner's "some samples are wrong". 82 - 12*log2($1090/$1000) = 81.4, so the over-rate
+    // rows (pitch >= $1000: $1200/$1210) carry root 81. The residual is ~57c, smaller than the
+    // ~2 octaves; the exact fractional root can be pinned once a cymbal hit is captured at a
+    // known key. The fine tuning is zero because the native engine zeroes the PSX residue.
+    // ONLY THE CYMBAL FAMILY ($1200/$1210), NOT EVERY HIGH PITCH FIELD. Row 42's pitch $1E00
+    // is a melodic row whose live register confirms the formula's root 37; moving it to 81
+    // dropped voice 5 by 4461c in the live-register pin. The $1200/$1210 rows are the ones the
+    // live Title cymbal voice reads $1090 for.
+    if (ins.pitch >= 0x1200 && ins.pitch <= 0x121F) {
+      const play::RateTuningShift overRateShift =
+          play::rateTuningShift(static_cast<double>(transcoded.storedRateHz));
+      art.unityKey = std::clamp(81 - overRateShift.semitones, 0, 127);
+      art.fineTuneCents = 0;
+      art.loopPitchCorrectionCents = 0;
+    }
 
     const std::string name = "Instrument " + std::to_string(prog);
     const std::int32_t rowIdx = static_cast<std::int32_t>(bank.articulations.size());

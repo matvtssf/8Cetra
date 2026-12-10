@@ -431,11 +431,12 @@ bool testCorpus() {
         // unity 96) is off by ~1 semitone on a $0400 row and up to 23 on the over-rate cymbal
         // rows - which is the owner's "cymbal an octave too high" / "notes off pitch".
         if (titleBank != nullptr) {
-          // THE CYMBAL ROW IS THE OCTAVE PIN. The measured register law puts the row whose
-          // pitch field is $1210 (the over-rate cymbal) at driverSt = 96 - (192 - 12*log2($1210))
-          // = 50.15, i.e. a landed root of 45.85. The old model (VGMTrans's MMX1 transplant)
-          // landed the same row at 69 - 23 semitones sharp, the owner's "cymbal an octave too
-          // high". Pin the row closest to that stated offset.
+          // THE CYMBAL ROW IS THE OCTAVE PIN, NOW FROM THE LIVE REGISTER. The Title snapshot's
+          // DSP block and the Mesen live Title run show the cymbal voice (program 40, row $1210)
+          // at P=$1090 for key 82: root = 82 - 12*log2($1090/$1000) = 81.4. The old linear law
+          // (root 45.85) made the engine clamp to $3FD0, about two octaves high. The bank now
+          // carries root 81 for the over-rate rows; the row is still found by its stated driver
+          // offset, and the landed root is the live-register value.
           const double cymbalDriverSt = 96.0 - (192.0 - 12.0 * std::log2(0x1210));
           double bestDelta = 1e9;
           double cymbalRoot = 0.0;
@@ -450,8 +451,8 @@ bool testCorpus() {
           std::printf("cymbal row: stated driverSt=%.2f (found within %.2f), landedRoot=%.1f\n",
                       cymbalDriverSt, bestDelta, cymbalRoot);
           expect(bestDelta < 0.5, "the $1210 cymbal row is in the bank with the measured driver offset");
-          expect(cymbalRoot > 44.0 && cymbalRoot < 48.0,
-                 "the cymbal row lands on the measured register law (45.85; old model 69)");
+          expect(cymbalRoot > 80.0 && cymbalRoot < 83.0,
+                 "the cymbal row lands on the live DSP register root (81.4; old law 45.85)");
         }
         // THE SLUR GLIDE AS A PIN: Title Screen's continuations must produce pitch slides (the
         // corpus carries 2037 of them); the engine's slide lane consumes them.

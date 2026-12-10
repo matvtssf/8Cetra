@@ -436,6 +436,18 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     rather than the sum of row lengths. Weather Wizard now reads **49K / 64K (77%) NORMAL**, echo 4 KiB
     (was 92K / 64K (143%)). Pins: the test's echo report reads `EDL 2 x 16 ms, EFB 60`.
 
+11. **THE CYMBAL IS THE OVER-RATE PERCUSSION ROWS, ROOT 81 — FIXED.** The linear formula
+    `root = 192 - 12*log2(pitch)` extrapolates the `$1200/$1210` rows to root ~46, so the engine
+    clamped them at `$3FD0` and the cymbal aliased near Nyquist (SPCPlay channel 2 vs the app:
+    2.35 kHz vs 21-24 kHz). A headless Mesen run of the Title song (frames 4414-9376, after the
+    boot/attract screens) reads the cymbal voice (track 6 -> voice 1, program 40, row `$1210`) at
+    **P=$1090** for key 82. `82 - 12*log2($1090/$1000) = 81.4`, not 45.85. The bank now carries
+    root **81** for the `$1200-$121F` rows only (row 42's `$1E00` is melodic and keeps its
+    formula root 37 — moving it to 81 moved voice 5 by -4461c in the live-register pin). After
+    the change the app-vs-SPCPlay resampling correlation is **0.99x (-0.2 semitones)**, the
+    track's large-step count falls **1928 -> 33**, and the spectral centroid is 4.66 kHz against
+    the oracle's 4.28 kHz (was 12.3 kHz). Pin: `cymbal row: landedRoot=81.0`.
+
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
 The shell route landed (`openSpcBytes` probe block + `openMmx2Spc`, the Lufia route's shape) and
