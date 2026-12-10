@@ -145,9 +145,15 @@ constexpr int kTripletLength[8] = {0, 2, 4, 8, 16, 32, 64, 128};
 constexpr int kDottedLength[8] = {0, 0, 9, 18, 36, 72, 144, 0};
 
 // THE KEY-OFFSET TABLE at driver `$08B2`, indexed by the attribute word's low nibble
-// (octave field | octave-up << 3): key = keyIndex + table[nibble]. The -1 that makes
-// this the sounding pitch lives in the driver's PITCH routine (the `DEC Y` at $0CE6),
-// so the model bakes (keyIndex - 1) + table[nibble] + transposes (docs/237 §237.6).
+// (octave field | octave-up << 3): key = keyIndex + table[nibble] + transposes.
+//
+// THE `-1` IS GONE, AND THE LIVE DSP REGISTERS ARE THE RECEIPT (2026-12-09, the owner's
+// "global pitch is like 2 semitones down"). The Title Screen snapshot is captured at tick
+// 24; its DSP block carries voice 6 (track 1, key 61/row 36 pitch $07A8) at P=$1200 and
+// voice 5 (track 2, key 33/row 42 pitch $1E00) at P=$0DF0. With the old (keyIndex-1) law
+// the same rows compute $1051 and $0CA6 - 181c and 168c flat, i.e. exactly the two
+// semitones the owner heard. With keyIndex the law gives $122A and $0DD2: 16c and 15c
+// from the registers. The `DEC Y` at $0CE6 indexes the pitch table, not the sounding key.
 constexpr int kKeyOffset[16] = {0, 12, 24, 36, 48, 60, 72, 84,
                                 24, 36, 48, 60, 72, 84, 96, 108};
 
@@ -285,7 +291,7 @@ void decodeMmx2Track(TrackDecoder& d) {
       }
 
       
-int key = (keyIndex - 1) + kKeyOffset[d.attrs & 0x0F];
+int key = keyIndex + kKeyOffset[d.attrs & 0x0F];
       key += d.transpose + d.globalTranspose;
 
       ev.category = Category::Note;

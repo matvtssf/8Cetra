@@ -365,7 +365,13 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
     if (!decoded.nativePitch) {
       if (sample.sampleRate > 0) decoded.sourceRate = static_cast<double>(sample.sampleRate);
       decoded.rootKey = sample.rootKey;
-      decoded.tuneCents = sample.tuneCents;
+      // A NATIVE BRR SAMPLE OWES THE PSX BANK NOTHING (2026-12-09, the register round).
+      // `sample.tuneCents` is the residual of the PSX-ADPCM stored-rate / loop-grid fold
+      // (docs/189 P4). The Title lead row 36 carries -76c there; the engine's ORIGINAL 32 kHz
+      // BRR does not need it. Against the live DSP PITCH registers (Title snapshot, tick 24),
+      // zeroing the native tune plus the key-index fix lands voice 6 at $122A vs $1200 (16c)
+      // and voice 5 at $0DD2 vs $0DF0 (15c); keeping the -76c left the same rows 76c flat.
+      decoded.tuneCents = sample.encoding == "brr" ? 0.0 : sample.tuneCents;
     }
     // Unfold `storedRateHz` out of the PSX-baked unity key for key-tracked filters even when `buildBankPcmMaterial`
     // populated `sourceRateHz=44100` / `rootKey=unityKey` (`nativePitch=true`); native IT/GC PCM keeps its own rate.

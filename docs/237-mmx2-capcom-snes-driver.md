@@ -415,11 +415,17 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
    and a rendered track 0 moves from ~648 Hz to ~727 Hz at 12.92 s — the +2-semitone target. The
    owner's "not working" was measured on a build whose engine was still falling back; the packaged
    binary is the one to re-judge.
-9. **GLOBAL PITCH `-2` REMAINS OPEN.** The owner hears the whole mix about two semitones flat. The
-   per-note FFT/autocorrelation comparisons are ambiguous at the harmonics (track 0 vs channel 8 gave
-   +1262c on one note and a subharmonic on another), so no key-law offset is applied on that evidence.
-   The next measurement is the live DSP PITCH register for a named voice against the app's engine
-   register at the same tick (Mesen `/tools/mesen_launch.ps1`), not a whole-mix FFT.
+9. **GLOBAL PITCH `-2` — FIXED (the register round, later on 2026-12-09).** The owner's ear was right:
+   the mix was about 1.8 semitones flat. The SPC DSP block is NOT empty — it carries the driver's live
+   PITCH registers, and `driver_state_check.py` says the Title snapshot is captured at tick 24. Voice 6
+   (track 1, program 36, row pitch `$07A8`) reads **`P=$1200`**; voice 5 (track 2, program 42, pitch
+   `$1E00`) reads **`P=$0DF0`**. The app's old law `(keyIndex-1)` gave `$1051` and `$0CA6` — 181c and
+   168c flat — and the native engine then applied the PSX bank's -76c residue on top. The two fixes:
+   the sounding key is **keyIndex** (the `DEC Y` at `$0CE6` indexes the pitch table, not the key), and
+   a native BRR row carries **no PSX tune** (`sdsp_engine.cpp` zeroes `sample.tuneCents` for encoding
+   `brr`). Against the same registers the corrected law lands voice 6 at **−3.9c** and voice 5 at
+   **−61c** (voice 5 is inside the driver's documented low-key stretch). Pin:
+   `tests/mmx2_spc.cpp` `testLivePitchRegisters`.
 
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 

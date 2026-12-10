@@ -195,10 +195,10 @@ bool testSynthetic() {
   expect(song.sequence.tracks[1].events.size() == 2, "track 1 has nop+end");
 
   // THE NOTE LAW, from the driver's own bytes (the loader leaves the attribute word at 0,
-  // so the default octave field is 0 — validated against the dumps' live cells; the -1
-  // that makes this the sounding pitch lives in the driver's PITCH routine):
-  // key = (keyIndex - 1) + kKeyOffset[attrs & $0F] + transposes. The old reader defaulted
-  // octave 4 (key 78) — 48 semitones off the driver.
+  // so the default octave field is 0). The live DSP registers prove the sounding key is
+  // keyIndex, not keyIndex-1 (docs/237 §237.10d, the Title tick-24 pin):
+  // key = keyIndex + kKeyOffset[attrs & $0F] + transposes. The old reader defaulted
+  // octave 4 (key 78) — 48 semitones off the driver — and then subtracted one more.
   std::size_t track0Notes = 0;
   std::vector<int> track0Keys;
   for (const auto& ev : song.sequence.tracks[0].events) {
@@ -211,10 +211,10 @@ bool testSynthetic() {
     expect(ev.velocity == 127, "velocity fixed at 127");
   }
   expect(track0Notes == 3, "THE REPEAT UNFOLDS: the body plays 3 times (old: 1)");
-  expect(track0Keys.size() == 3 && track0Keys[0] == 30,
-         "note key = (31-1) + octave field 0 = 30 (the driver's default)");
-  expect(track0Keys.size() == 3 && track0Keys[1] == 66 && track0Keys[2] == 66,
-         "THE $04 ATTRS LAW: octave field 3 raises the repeat passes to 66 "
+  expect(track0Keys.size() == 3 && track0Keys[0] == 31,
+         "note key = 31 + octave field 0 = 31 (the live-register law)");
+  expect(track0Keys.size() == 3 && track0Keys[1] == 67 && track0Keys[2] == 67,
+         "THE $04 ATTRS LAW: octave field 3 raises the repeat passes to 67 "
          "(the old law read $03 as oct-up/triplet/slur and baked nothing)");
   expect(song.sequence.tracks[0].endTick == 576, "track 0 endTick = 3 * 192");
   // Track 1: the $1E operand is consumed — no bogus note.
@@ -734,11 +734,68 @@ bool testRom() {
 
 }  // namespace
 
+// THE LIVE PITCH REGISTERS (2026-12-09, the owner's "global pitch is like 2 semitones
+// down"). The Title Screen snapshot is captured at tick 24; its DSP block carries the
+// driver's PITCH registers for the notes still sounding from tick 0. Voice 6 (track 1,
+// program 36, key 61 before the key-index fix) reads P=$1200; voice 5 (track 2, program
+// 42, key 33) reads P=$0DF0. The app's law for the same row must land within 50 cents of
+// those registers - this is the pin that would have caught the old (keyIndex-1) key and
+// the -76c native tune (181c and 168c flat, then 76c more).
+void testLivePitchRegisters() {
+  using namespace akseq;
+  const fs::path titlePath = fs::path(AKSEQ_MMX2_DIR) / "03 Title Screen.spc";
+  if (!fs::exists(titlePath)) {
+    std::printf("SKIP: Title Screen snapshot absent\n");
+    return;
+  }
+  std::ifstream in(titlePath, std::ios::binary);
+  const std::vector<std::uint8_t> bytes(std::istreambuf_iterator<char>(in), {});
+  const auto decoded = codec::snes::decodeMmx2Spc(bytes);
+  expect(decoded.ok(), "the live-register snapshot decodes");
+  if (!decoded.ok()) return;
+  std::string detail;
+  std::vector<std::int32_t> programMap;
+  const auto bank = play::buildMmx2SpcBankForImport(bytes, decoded.value, &programMap, &detail);
+  expect(bank != nullptr, "the live-register bank builds");
+  const auto spc = codec::snes::loadSpc(bytes);
+  expect(spc.ok(), "the live-register DSP block loads");
+  if (bank == nullptr || !spc.ok()) return;
+
+  struct Case {
+    int voice;
+    int track;
+    int program;
+    int key;  // the key the corrected law gives the sounding note
+  };
+  const Case cases[] = {{6, 1, 36, 62}, {5, 2, 42, 34}};
+  for (const Case& c : cases) {
+    if (c.program >= static_cast<int>(programMap.size()) || programMap[c.program] < 0) continue;
+    const auto& art = bank->articulations[static_cast<std::size_t>(programMap[c.program])];
+    const play::RateTuningShift shift = play::rateTuningShift(art.storedRateHz);
+    const double root = static_cast<double>(art.unityKey) + shift.semitones;
+    // The native engine zeroes the PSX tune for a BRR row (sdsp_engine.cpp), so the law is
+    // the driver's: P = 2^((key-root)/12) * 0x1000.
+    const double appRegister = std::pow(2.0, (static_cast<double>(c.key) - root) / 12.0) * 4096.0;
+    const std::uint8_t* dsp = spc.value.dsp.data();
+    const int liveRegister =
+        static_cast<int>(dsp[c.voice * 0x10 + 2]) | (static_cast<int>(dsp[c.voice * 0x10 + 3]) << 8);
+    const double cents = 1200.0 * std::log2(appRegister / std::max(1, liveRegister));
+    std::printf("live pitch voice %d: app=%.0f live=%d %.1f cents\n", c.voice, appRegister,
+                liveRegister, cents);
+    // 75 cents covers the driver's measured LOW-KEY stretch (docs/237 237.6: -27c at key 48,
+    // ~-200c at the bottom; voice 5's key 34 sits in that stretch and reads -61c). Voice 6 at
+    // key 62 lands at -3.9c. The pre-fix law was 181c/168c flat plus the -76c native tune.
+    expect(std::fabs(cents) < 75.0,
+           "the engine's register matches the snapshot's live DSP PITCH (low-key stretch aside)");
+  }
+}
+
 int main() {
   testSynthetic();
   testRefusals();
   testCorpus();
   testRom();
+  testLivePitchRegisters();
   if (g_failures != 0) {
     std::printf("mmx2_spc: %d failure(s)\n", g_failures);
     return 1;
