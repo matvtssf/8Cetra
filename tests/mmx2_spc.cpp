@@ -634,6 +634,38 @@ bool testRom() {
       }
     }
   }
+  // THE SFX CLUSTER: the game's one-shots are the same 8-pointer header with LITTLE-ENDIAN
+  // pointers, track 0 carrying the effect's stream. The owner asked for them to be detected and
+  // played, so the pin asserts the table is found, a block synthesises and it decodes to notes.
+  const auto sfx = codec::snes::locateMmx2RomSfx(rom);
+  expect(sfx.ok(), "the SFX pointer table is located");
+  if (sfx.ok()) {
+    std::printf("rom sfx: %zu block(s), first ARAM $%04X rom 0x%X\n", sfx.value.size(),
+                sfx.value.front().aramBase, sfx.value.front().romOffset);
+    expect(sfx.value.size() >= 20, "the one-shot blocks are listed");
+    if (!sfx.value.empty()) {
+      const auto sfxImage = codec::snes::buildMmx2RomSfxSpc(rom, sfx.value.front().aramBase);
+      expect(sfxImage.ok(), "an SFX block's snapshot is synthesised");
+      if (sfxImage.ok()) {
+        const auto sfxDecoded = codec::snes::decodeMmx2Spc(sfxImage.value);
+        if (!sfxDecoded.ok()) {
+          std::printf("rom sfx refused: %s\n", sfxDecoded.error.detail.c_str());
+        }
+        expect(sfxDecoded.ok(), "the synthesised SFX snapshot decodes");
+        if (sfxDecoded.ok()) {
+          std::size_t sfxNotes = 0;
+          for (const auto& tr : sfxDecoded.value.sequence.tracks) {
+            for (const auto& ev : tr.events) {
+              if (ev.category == codec::akao::Category::Note) ++sfxNotes;
+            }
+          }
+          std::printf("rom sfx block 0: tracks=%zu notes=%zu\n",
+                      sfxDecoded.value.sequence.tracks.size(), sfxNotes);
+          expect(sfxNotes > 0, "the SFX block decodes to notes");
+        }
+      }
+    }
+  }
   return true;
 }
 

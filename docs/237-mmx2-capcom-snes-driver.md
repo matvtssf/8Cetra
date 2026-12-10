@@ -301,11 +301,20 @@ cause, and its receipt. All numbers are from `build-ui/tests/mmx2_spc.exe` (GREE
    block at `$0DC0`, bank at the `.spc` geometry, the measured DSP block) so the ROM route runs
    the SAME `openSpcBytes` path as a snapshot. Pin: `testRom` — bank offsets exact, 30 blocks,
    a music block decoding as 8 tracks / 42 rows / 497 notes. Verified through the binary:
-   `--rom … --snes-song 0` reports 30 songs and imports.
-   **STILL OPEN: the SFX cluster.** `$89:$8C34` is a 96-pointer table whose blocks are NOT in the
-   8-pointer header shape (decoding the pointed-to ARAM at `$1972` gives garbage tracks), so the
-   one-shots need their own layout measurement before they can be listed. They are NOT listed
-   today; the list is the 30 music blocks.
+   `--rom … --snes-song 0` reports the rows and imports.
+   **THE SFX CLUSTER, NOW DECODED.** `$89:$8C34` is the game's one-shot table: 39 increasing
+   pointers (ARAM `$1874` in the snapshot image) into the driver's shared blob. Each block is the
+   same 8-pointer header as a song but with **LITTLE-ENDIAN** pointers — tracks 1-7 are single
+   `$17` (END) bytes, track 0 is the effect's own stream (`$1910`+). `locateMmx2RomSfx` finds the
+   table and the blob's ROM shift from that `$17` signature plus the eight plausible pointers of
+   the first block (the blob is contiguous at one delta; the code region is at another, so the
+   shift is recovered, not hard-coded). `buildMmx2RomSfxSpc` copies the blob to its ARAM
+   addresses and writes a synthetic BIG-endian header at `$0DD0` pointing at the block's own
+   tracks, so the ORDINARY decode reads the effect; the shell lists them as `SFX N` (marked
+   `addressIsAram`, the ARAM base in `romOffset`). Verified: `--rom` reports **69 rows (30 songs
+   + 39 SFX)**, an SFX row imports as 8 tracks, and the gate pins the table, the synthesis and a
+   decoding effect. An SFX that neither ends nor repeats a recorded state is bounded by the event
+   guard and reported, the same contract the spin guard has.
 2. **Cymbal an octave too high / notes off pitch (#1, #4).** The pitch law, measured by EXECUTING
    the driver's own routine `$0CA6` (single-stepped; the register written per key and row), is
    `P(key, pitch) = G(key) * pitch / 1024` with `G(key) = 256 * 2^(key/12)` minus the routine's

@@ -84,6 +84,10 @@ struct TrackDecoder {
   bool reachedEnd = false;
   bool reachedLoop = false;
   bool hitCycle = false;                         // the spin guard fired
+  // THE EVENT GUARD: a stream that neither ends nor repeats a recorded state (an SFX that
+  // jumps around its blob) is bounded here and REPORTED, never unbounded. The caller accepts
+  // it as a terminated track (bounded), the same contract the spin guard has.
+  bool hitGuard = false;
   std::int32_t cycleTick = -1;                   // where the spin was cut
   std::uint16_t cyclePc = 0;                     // the state that repeated (diagnostics)
   std::uint8_t cycleCounters[4] = {0, 0, 0, 0};
@@ -126,6 +130,7 @@ void decodeMmx2Track(TrackDecoder& d) {
   // One event: returns the next PC, or -1 when the stream closed (end / loop / cycle).
   // Emits the event; commands take no grid time.
   while (guard++ < kGuardMax) {
+    if (guard == kGuardMax) d.hitGuard = true;
     if (cur < 0 || cur >= n) {
       d.reachedEnd = true;  // ran off the image: the caller refuses by name
       break;
@@ -579,10 +584,15 @@ base::Result<Mmx2Song> decodeMmx2Aram(std::span<const std::uint8_t> aram) {
     d.aram = aram;
     d.dst = &song.sequence.tracks.back();
     decodeMmx2Track(d);
-    if (!d.reachedEnd && !d.reachedLoop && !d.hitCycle) {
+    if (!d.reachedEnd && !d.reachedLoop && !d.hitCycle && !d.hitGuard) {
       result.error.code = base::Code::TrackOutOfRange;
       result.error.detail = "track " + std::to_string(t) + " never reached end or loop (corrupt?)";
       return result;
+    }
+    if (d.hitGuard) {
+      song.report.push_back("track " + std::to_string(t) +
+                            ": bounded by the event guard (the stream neither ends nor repeats a "
+                            "recorded state; docs/237 §237.8)");
     }
     if (d.hitCycle) {
       song.report.push_back(
@@ -1069,8 +1079,7 @@ base::Result<std::vector<std::uint8_t>> mmx2RomBankAramImage(std::span<const std
 }
 
 base::Result<std::vector<std::uint8_t>> buildMmx2RomSongSpc(std::span<const std::uint8_t> romBytes,
-                                                            std::uint32_t headerFileOffset) {
-  base::Result<std::vector<std::uint8_t>> result;
+                                                            std::uint32_t headerFileOffset) {  base::Result<std::vector<std::uint8_t>> result;
   if (headerFileOffset + 0x1400 > romBytes.size()) {
     result.error.code = base::Code::TrackOutOfRange;
     result.error.detail = "song block past the ROM end";
@@ -1143,6 +1152,196 @@ base::Result<std::vector<std::uint8_t>> buildMmx2RomSongSpc(std::span<const std:
                                                      static_cast<std::uint32_t>(romBytes.size()) -
                                                          headerFileOffset);
   std::copy_n(romBytes.begin() + headerFileOffset, span, aram.begin() + 0x0DC0);
+  result.value = std::move(spc);
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// THE SFX CLUSTER (docs/237 §237.8)
+// ---------------------------------------------------------------------------
+//
+// Measured layout: the one-shot table holds increasing 16-bit pointers (ARAM $1874 in the
+// snapshot image; the cartridge copy sits just before the blocks). Each block is the same
+// 8-pointer header as a song with LITTLE-ENDIAN pointers: tracks 1-7 are a single `$17` (END)
+// byte at block+0x11..+0x17 and track 0 is the effect's own stream. The delta between the
+// table's ROM offset and its ARAM home is recovered from that `$17` signature, so a revised
+// image needs no hard-coded offset.
+base::Result<std::vector<Mmx2RomSfxBlock>> locateMmx2RomSfx(
+    std::span<const std::uint8_t> romBytes) {
+  base::Result<std::vector<Mmx2RomSfxBlock>> result;
+  const std::uint32_t size = static_cast<std::uint32_t>(romBytes.size());
+  if (size < 0x60000) {
+    result.error.code = base::Code::TooSmall;
+    result.error.detail = "ROM image too small for the SFX cluster";
+    return result;
+  }
+  // 1. THE TABLE: the longest run of increasing pointers into the driver's blob ($1900-$2400).
+  std::uint32_t bestAt = 0;
+  std::uint32_t bestLen = 0;
+  for (std::uint32_t t = 0x48000; t + 8 < std::min(size, 0x50000u); t += 2) {
+    std::uint32_t len = 0;
+    std::uint16_t prev = 0;
+    while (t + len * 2 + 2 <= std::min(size, 0x50000u)) {
+      const std::uint16_t p = rd16be(&romBytes[t + len * 2]);
+      if (p < 0x1900 || p > 0x2400) break;
+      if (len != 0 && p <= prev) break;
+      prev = p;
+      ++len;
+    }
+    if (len > bestLen) {
+      bestLen = len;
+      bestAt = t;
+    }
+  }
+  if (bestLen < 20) {
+    result.error.code = base::Code::NoSequence;
+    result.error.detail = "no SFX pointer table found in banks $89-$8A";
+    return result;
+  }
+  std::vector<std::uint16_t> pointers;
+  for (std::uint32_t k = 0; k < bestLen; ++k) {
+    pointers.push_back(rd16be(&romBytes[bestAt + k * 2]));
+  }
+  // 2. THE DELTA: the block's bytes live at its ARAM address plus the chunk's shift, and the
+  //    END-byte run after the header identifies it (most blocks carry 5-7 single `$17` tracks).
+  auto endsAt = [&romBytes, size](std::uint32_t at) {
+    if (at + 0x18 > size) return false;
+    int ends = 0;
+    for (int b = 0x11; b <= 0x17; ++b) {
+      if (romBytes[at + static_cast<std::uint32_t>(b)] == 0x17) ++ends;
+    }
+    return ends >= 5;
+  };
+  std::uint32_t delta = 0;
+  std::uint32_t bestHits = 0;
+  for (std::uint32_t d = 0; d + 0x2400 < size; ++d) {
+    // The first block's own eight little-endian pointers must all land in the blob: that
+    // rejects a shift where the END bytes happen to line up but the header does not.
+    const std::uint32_t first = static_cast<std::uint32_t>(pointers.front()) + d;
+    if (first + 0x18 > size) continue;
+    bool plausible = true;
+    for (int t = 0; t < 8; ++t) {
+      const std::uint16_t track = rd16le(&romBytes[first + static_cast<std::uint32_t>(t) * 2]);
+      if (track < 0x1800 || track > 0x2400) {
+        plausible = false;
+        break;
+      }
+    }
+    if (!plausible) continue;
+    std::uint32_t hits = 0;
+    for (const std::uint16_t p : pointers) {
+      if (!endsAt(static_cast<std::uint32_t>(p) + d)) break;
+      if (++hits >= 4 && hits > bestHits) {
+        bestHits = hits;
+        delta = d;
+      }
+    }
+  }
+  if (bestHits < 4) {
+    result.error.code = base::Code::NoSequence;
+    result.error.detail = "the SFX blocks' ROM copy could not be located from the table";
+    return result;
+  }
+  std::vector<Mmx2RomSfxBlock> out;
+  for (const std::uint16_t p : pointers) {
+    const std::uint32_t at = static_cast<std::uint32_t>(p) + delta;
+    if (!endsAt(at)) continue;  // a variant block; skipped rather than decoded as noise
+    Mmx2RomSfxBlock block;
+    block.aramBase = p;
+    block.romOffset = at;
+    out.push_back(block);
+  }
+  if (out.empty()) {
+    result.error.code = base::Code::NoSequence;
+    result.error.detail = "the SFX table's pointers matched no block";
+    return result;
+  }
+  result.value = std::move(out);
+  return result;
+}
+
+base::Result<std::vector<std::uint8_t>> buildMmx2RomSfxSpc(std::span<const std::uint8_t> romBytes,
+                                                           std::uint32_t aramBase) {
+  base::Result<std::vector<std::uint8_t>> result;
+  const auto blocks = locateMmx2RomSfx(romBytes);
+  if (!blocks.ok()) {
+    result.error = blocks.error;
+    return result;
+  }
+  // The chunk shift this block was located with.
+  std::uint32_t delta = 0;
+  bool located = false;
+  for (const Mmx2RomSfxBlock& b : blocks.value) {
+    if (b.aramBase == aramBase) {
+      delta = b.romOffset - b.aramBase;
+      located = true;
+      break;
+    }
+  }
+  if (!located) {
+    result.error.code = base::Code::NoSequence;
+    result.error.detail = "the requested SFX block is not in the cartridge's table";
+    return result;
+  }
+  const Mmx2RomBank bank = locateMmx2RomBank(romBytes);
+  if (!bank.found) {
+    result.error.code = base::Code::NoSequence;
+    result.error.detail = "the cartridge's shared sample bank was not located: " + bank.why;
+    return result;
+  }
+  std::vector<std::uint8_t> spc(0x100 + 0x10000 + 0x80, 0);
+  const char magic[] = "SNES-SPC700 Sound File Data v0.30";
+  std::copy_n(magic, sizeof(magic) - 1, spc.begin());
+  spc[0x21] = 0xC0;
+  spc[0x22] = 0x02;
+  spc[0x27] = 0xEF;
+  std::uint8_t* dsp = spc.data() + 0x100 + 0x10000;
+  dsp[0x0C] = 0x70;
+  dsp[0x1C] = 0x70;
+  dsp[0x0D] = 0x3C;
+  dsp[0x7D] = 0x02;
+  dsp[0x6D] = 0xF0;
+  dsp[0x6C] = 0x00;
+  dsp[0x5D] = 0x39;
+  dsp[0x4D] = 0xFF;
+  dsp[0x00] = 0xE0;
+  dsp[0x10] = 0xE0;
+  {
+    static constexpr std::uint8_t kFir[8] = {0x34, 0x33, 0x00, 0xD9, 0xE5, 0x01, 0xFC, 0xEB};
+    for (int i = 0; i < 8; ++i) dsp[0x0F + i * 0x10] = kFir[i];
+  }
+  const auto aram = std::span<std::uint8_t>(spc).subspan(0x100);
+  auto image = mmx2RomBankAramImage(romBytes, bank);
+  if (!image.ok()) {
+    result.error = image.error;
+    return result;
+  }
+  std::copy(image.value.begin(), image.value.end(), aram.begin());
+  std::copy_n(kPtnBgmAddress.begin(), kPtnBgmAddress.size(), aram.begin() + 0x05A5);
+  aram[0x05A5 + 8] = 0xCF;
+  std::copy_n(kPtnDspInit.begin(), kPtnDspInit.size(), aram.begin() + 0x0460);
+  aram[0x0463] = 0x2D;
+  aram[0x0464] = 0x3D;
+  aram[0x0465] = 0x5D;
+  aram[0x0466] = 0x00;
+  aram[0x0467] = 0x00;
+  aram[0x0468] = 0x39;
+  // THE SHARED BLOB at its own ARAM addresses ($1800-$2400 covers every measured block and
+  // stream), so the block's little-endian pointers and track 0's stream stay valid.
+  constexpr std::uint32_t kBlobLo = 0x1800;
+  constexpr std::uint32_t kBlobHi = 0x2400;
+  for (std::uint32_t a = kBlobLo; a < kBlobHi; ++a) {
+    const std::uint32_t r = a + delta;
+    if (r < romBytes.size()) aram[a] = romBytes[r];
+  }
+  // The synthetic song header at $0DD0: BIG-endian (the music convention) pointing at the
+  // block's own track addresses, so the ordinary decode reads the effect's tracks.
+  const std::uint8_t* block = &romBytes[aramBase + delta];
+  for (int t = 0; t < 8; ++t) {
+    const std::uint16_t track = rd16le(block + t * 2);
+    aram[0x0DD0 + t * 2] = static_cast<std::uint8_t>(track >> 8);
+    aram[0x0DD0 + t * 2 + 1] = static_cast<std::uint8_t>(track & 0xFF);
+  }
   result.value = std::move(spc);
   return result;
 }

@@ -157,6 +157,27 @@ struct Mmx2RomBank {
 [[nodiscard]] base::Result<std::vector<std::uint8_t>> buildMmx2RomSongSpc(
     std::span<const std::uint8_t> romBytes, std::uint32_t headerFileOffset);
 
+// ---------------------------------------------------------------------------
+// THE SFX CLUSTER (docs/237 §237.8)
+// ---------------------------------------------------------------------------
+//
+// `$89:$8C34` holds the game's one-shot table: N increasing 16-bit pointers into the driver's
+// shared blob, each block being the same 8-pointer header as a song but with LITTLE-ENDIAN
+// pointers — tracks 1-7 are single `$17` (END) bytes and track 0 is the stream that carries the
+// effect's own program/notes. Measured: 27 blocks over $1972-$1FD9, track 0 at $1910-$1F50.
+struct Mmx2RomSfxBlock {
+  std::uint32_t aramBase = 0;   // the block's own ARAM address (its header's location)
+  std::uint32_t romOffset = 0;  // where that byte lives in the cartridge
+};
+[[nodiscard]] base::Result<std::vector<Mmx2RomSfxBlock>> locateMmx2RomSfx(
+    std::span<const std::uint8_t> romBytes);
+
+// A snapshot for one SFX block: the shared blob at its ARAM addresses, a synthetic 8-pointer
+// header at $0DD0 (big-endian, pointing at the block's own track addresses) so the ORDINARY
+// decode reads the effect, plus the anchors, the shared bank and the measured DSP state.
+[[nodiscard]] base::Result<std::vector<std::uint8_t>> buildMmx2RomSfxSpc(
+    std::span<const std::uint8_t> romBytes, std::uint32_t aramBase);
+
 // LAW: BPM = 78.125 * (tempo/256) — T0 ticks at 8000 Hz / (32768/tempo), PPQN 48
 // (docs/237 §237.6, verified against the boot write of T0 target $40 at tempo $0200).
 [[nodiscard]] constexpr double mmx2BpmFor(std::uint16_t tempoField) noexcept {

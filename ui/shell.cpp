@@ -25202,6 +25202,22 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
       snesSongs_.push_back(std::move(entry));
     }
     driverId_ = "mmx2";
+    // THE ONE-SHOT CLUSTER: `$89:$8C34`'s table, listed after the songs. An SFX row carries the
+    // block's ARAM base in `romOffset` and is marked `addressIsAram`, which is how the open path
+    // tells it from a song (docs/237 §237.8: the same header with LITTLE-ENDIAN pointers).
+    if (const auto sfxRows = akseq::codec::snes::locateMmx2RomSfx(romBytes_);
+        sfxRows.ok() && !sfxRows.value.empty()) {
+      int sfx = 0;
+      for (const auto& block : sfxRows.value) {
+        akseq::codec::snes::SnesSongEntry entry;
+        entry.index = static_cast<int>(snesSongs_.size());
+        entry.title = "SFX " + std::to_string(++sfx);
+        entry.romOffset = block.aramBase;
+        entry.length = 0;
+        entry.addressIsAram = true;
+        snesSongs_.push_back(std::move(entry));
+      }
+    }
     romRefusal_.clear();
     statusBar()->showMessage(uiText("status.rom.ff5Loaded",
                                     {{"songs", std::to_string(snesSongs_.size())},
@@ -30185,12 +30201,14 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
     rememberedSnesMapping_.clear();
     rememberedSnesTranspose_.clear();
     rememberedSnesReverb_ = -1;
+    // AN SFX ROW (addressIsAram) holds the block's ARAM base instead of a song header offset.
+    const bool isSfx = snesEntry.addressIsAram;
     auto image = runWithLoadingProgress(
         uiText("progress.loading.song", {{"title", snesEntry.title}}),
         akseq::ui::pathText(romPath_.stem()),
         [&](akseq::ui::LoadingProgressReporter&) {
-          return akseq::codec::snes::buildMmx2RomSongSpc(romBytes_,
-                                                         snesEntry.romOffset);
+          return isSfx ? akseq::codec::snes::buildMmx2RomSfxSpc(romBytes_, snesEntry.romOffset)
+                       : akseq::codec::snes::buildMmx2RomSongSpc(romBytes_, snesEntry.romOffset);
         });
     if (!image.ok()) {
       if (error != nullptr) {
