@@ -160,6 +160,8 @@ std::optional<SdspSampleSource> sdspSampleFromAram(std::span<const std::uint8_t>
   if (!endFlag) return std::nullopt;
   SdspSampleSource source;
   source.brr = aram.subspan(start, endBlock - start + 9);
+  source.aramStart = static_cast<std::uint32_t>(start);
+  source.aramEnd = static_cast<std::uint32_t>(endBlock + 9);
   source.looped = false;
   source.loopBlock = 0;
   if (loopFlag && loop >= start && loop < endBlock + 9 && (loop - start) % 9 == 0) {

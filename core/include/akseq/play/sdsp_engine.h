@@ -60,6 +60,11 @@ struct SdspSampleSource {
   std::span<const std::uint8_t> brr{};  // 9-byte BRR blocks, the end-flagged block last
   std::size_t loopBlock = 0;            // the DIR loop address, in blocks from brr[0] (ignored when !looped)
   bool looped = false;
+  // THE SAMPLE'S OWN ARAM SPAN, when it came from the snapshot's DIR table. Two rows can name the same
+  // sample (stereo pairs, shared rows); the 64 KiB budget is the UNION of these spans, not the sum of
+  // row lengths (the old sum read 143% on Weather Wizard while the engine was inside 64 KiB).
+  std::uint32_t aramStart = 0;
+  std::uint32_t aramEnd = 0;
   // ALTERNATE MATERIAL FOR A SOFTWARE MIXER (docs/189 P5): already-decoded PCM frames. When `pcm` is non-empty the
   // engine sounds these frames and ignores `brr`; `loopStartSamples`/`loopEndSamples` are sample-domain positions
   // (the caller converts its own byte addresses once). This exists so the seconds-based scheduling/envelope/mix code

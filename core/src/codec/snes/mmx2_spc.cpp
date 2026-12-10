@@ -856,16 +856,20 @@ base::Result<Mmx2Song> decodeMmx2Spc(std::span<const std::uint8_t> spcBytes) {
   // old projection reported "preset table not located" and left EDL/EFB/FIR at zero, so the echo
   // was a flat, silent unit — the owner's "no proper snes echo effects / EFIR settings".
   //
-  // Measured (03 Title Screen, and every music snapshot checked): MVOL $70/$70, EDL $3C (12 x 16
-  // = 192 ms), EFB $02, ESA $F0, FLG $00 (echo ON; 01 Capcom Logo carries $20 = write disabled),
+  // Measured (all 32 snapshots): MVOL $70/$70, EDL $02 (2 x 16 = 32 ms), EFB $3C, ESA $F0,
+  // FLG $00 (echo ON; 01 Capcom Logo carries $20 = write disabled),
   // FIR = the canonical set `34 33 00 D9 E5 01 FC EB`, EON per voice.
   const std::span<const std::uint8_t> dsp = parsed.value.dsp();
   if (dsp.size() > 0x7D) {
     akseq::codec::akao::SnesEchoState& echo = song.value.sequence.snesEcho;
     echo.present = true;
     echo.enabled = (dsp[0x6C] & 0x20) == 0;
-    echo.delay = static_cast<std::uint8_t>(dsp[0x0D] & 0x0F);
-    echo.feedback = dsp[0x7D];
+    // THE S-DSP REGISTER MAP IS $0D = EFB AND $7D = EDL (not the other way round). The old read
+    // took EFB $3C as a 12-unit delay (24 KiB, the ARAM pane's "143%") and EDL $02 as a feedback of
+    // 2, so every MMX2 song played with a short, almost dry echo. All 32 snapshots agree:
+    // EDL $02 (32 ms), EFB $3C, ESA $F0, EON $00, FLG $00.
+    echo.delay = static_cast<std::uint8_t>(dsp[0x7D] & 0x0F);
+    echo.feedback = dsp[0x0D];
     echo.mainVolume = static_cast<std::uint8_t>(dsp[0x0C] & 0x7F);
     echo.routingMask = dsp[0x4D];
     for (int i = 0; i < 8; ++i) echo.fir[static_cast<std::size_t>(i)] = dsp[0x0F + i * 0x10];
@@ -1220,8 +1224,8 @@ base::Result<std::vector<std::uint8_t>> buildMmx2RomSongSpc(std::span<const std:
   std::uint8_t* dsp = spc.data() + 0x100 + 0x10000;
   dsp[0x0C] = 0x70;  // MVOL
   dsp[0x1C] = 0x70;  // MVOL R
-  dsp[0x0D] = 0x3C;  // EDL (12 x 16 ms)
-  dsp[0x7D] = 0x02;  // EFB
+  dsp[0x0D] = 0x3C;  // EFB (echo feedback)
+  dsp[0x7D] = 0x02;  // EDL (2 x 16 ms = 32 ms)
   dsp[0x6D] = 0xF0;  // ESA
   dsp[0x6C] = 0x00;  // FLG: echo write enabled
   dsp[0x5D] = 0x39;  // DIR

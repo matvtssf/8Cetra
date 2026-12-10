@@ -146,9 +146,40 @@ SdspSessionBuild buildSdspSession(const SdspSessionRequest& request) {
   // WHAT THE ENGINE TOOK FROM THE SNAPSHOT (docs/189 P3c-3 part 3): the resolved rows' BRR bytes plus the echo delay
   // line the plan's own echo state needs (EDL x 16 ms units x 2048 bytes). The ARAM pane prints these when this
   // engine is the running unit, instead of the PS1 SPU's 512 KiB.
+  // THE BUDGET IS THE UNION OF THE ARAM SPANS, NOT THE SUM OF ROW LENGTHS. Two bank rows can name the
+  // same DIR sample (MMX2's stereo pairs, shared percussion rows), and the old sum counted those bytes
+  // twice: Weather Wizard read 92K/64K "143%" while the engine's own material was inside the 64 KiB.
+  // Rows that do not carry an ARAM span (IT/GC PCM) keep their byte length.
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;
+  std::size_t unspannedBytes = 0;
   for (const SdspSampleSource& sample : material.samples) {
-    if (!sample.brr.empty()) out.brrBytes += sample.brr.size();
+    if (sample.brr.empty()) continue;
+    if (sample.aramEnd > sample.aramStart) {
+      spans.emplace_back(sample.aramStart, sample.aramEnd);
+    } else {
+      unspannedBytes += sample.brr.size();
+    }
   }
+  std::sort(spans.begin(), spans.end());
+  std::size_t unionBytes = 0;
+  std::uint32_t runStart = 0;
+  std::uint32_t runEnd = 0;
+  bool runOpen = false;
+  for (const auto& span : spans) {
+    if (!runOpen) {
+      runStart = span.first;
+      runEnd = span.second;
+      runOpen = true;
+    } else if (span.first <= runEnd) {
+      runEnd = std::max(runEnd, span.second);
+    } else {
+      unionBytes += runEnd - runStart;
+      runStart = span.first;
+      runEnd = span.second;
+    }
+  }
+  if (runOpen) unionBytes += runEnd - runStart;
+  out.brrBytes = unionBytes + unspannedBytes;
   if (out.echoPresent && out.echoEnabled && out.plan.echo.has_value()) {
     const std::size_t units = std::min<std::size_t>(out.plan.echo->delayUnits16Ms, 15);
     out.echoBytes = units * 2048u;

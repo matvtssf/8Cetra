@@ -337,7 +337,7 @@ cause, and its receipt. All numbers are from `build-ui/tests/mmx2_spc.exe` (GREE
    (snaps up, stalls down) and is reported, not invented. Pin: Title's 6 slides.
 4. **No proper SNES echo / EFIR (#3).** MMX2's songs never send `$1B`/`$1C` (measured: 0 in the
    whole corpus), so the echo is the state the game's sound init leaves in the S-DSP — and the
-   snapshot carries it: MVOL `$70/$70`, EDL `$3C` (12 x 16 = 192 ms), EFB `$02`, ESA `$F0`,
+   snapshot carries it: MVOL `$70/$70`, EDL `$02` (2 x 16 = 32 ms), EFB `$3C`, ESA `$F0`,
    FLG `$00` (echo on; the Capcom Logo snapshot has `$20` = disabled), FIR = the canonical set
    `34 33 00 D9 E5 01 FC EB`, EON per voice. `decodeMmx2Spc` now projects that block into
    `sequence.snesEcho` instead of reporting "preset table not located" (the `$1B` record path at
@@ -426,6 +426,15 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
    `brr`). Against the same registers the corrected law lands voice 6 at **−3.9c** and voice 5 at
    **−61c** (voice 5 is inside the driver's documented low-key stretch). Pin:
    `tests/mmx2_spc.cpp` `testLivePitchRegisters`.
+
+10. **THE ECHO REGISTERS WERE SWAPPED, AND THE ARAM BUDGET DOUBLE-COUNTED.** The S-DSP map is
+    `$0D = EFB` and `$7D = EDL`; the snapshot reader took `$0D` (`$3C`) as a 12-unit delay and `$7D`
+    (`$02`) as feedback. All 32 snapshots agree on `EDL $02` (32 ms), `EFB $3C`, `ESA $F0`, `EON $00`,
+    `FLG $00`. The old read allocated a 24 KiB echo (the ARAM pane's red "143%") and played every song
+    with a short, nearly dry echo. Both are fixed: the decoder reads the right registers, and the ARAM
+    samples figure is now the **union of the resolved DIR spans** (two rows can name the same sample)
+    rather than the sum of row lengths. Weather Wizard now reads **49K / 64K (77%) NORMAL**, echo 4 KiB
+    (was 92K / 64K (143%)). Pins: the test's echo report reads `EDL 2 x 16 ms, EFB 60`.
 
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
