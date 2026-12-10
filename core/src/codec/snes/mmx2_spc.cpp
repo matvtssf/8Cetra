@@ -196,7 +196,8 @@ void decodeMmx2Track(TrackDecoder& d) {
         continue;
       }
 
-      int key = (keyIndex - 1) + kKeyOffset[d.attrs & 0x0F];
+      
+int key = (keyIndex - 1) + kKeyOffset[d.attrs & 0x0F];
       key += d.transpose + d.globalTranspose;
 
       ev.category = Category::Note;

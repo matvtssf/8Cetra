@@ -4881,17 +4881,19 @@ std::shared_ptr<const AkaoBank> buildMmx2SpcBankForImport(
       art.driverAdsr2 = 0xE0;
     }
     art.adsr = adsrFromFields(art.adsrFields.data());
-    // THE PITCH LAW, MEASURED BY EXECUTING THE DRIVER'S OWN ROUTINE (docs/237 §237.10b, the
-    // 2026-12-09 calibration): the routine at $0CA6 writes P(key) = G(key) * pitchScale / 1024
-    // with G(key) = 256 * 2^(key/12) minus a small rounding its interpolation leaves (measured
-    // -27 cents at key 48 growing to ~-200 at the bottom of the range; reported, not folded).
-    // The register's unity (4096) therefore sits at rootKey = 192 - 12*log2(pitchScale) -
-    // INDEPENDENT of key - so the row's offset against the reference key 96 is
-    // driverSt = 96 - rootKeyExact, the same slot the Lufia builder fills with its own
-    // register law. The old model (VGMTrans's MMX1 transplant: 12*log2(pitch/256 *
-    // $10B0/4096) against unity 96) sounded every row ~26 semitones sharp - the owner's
-    // "notes are off pitch", and a looped string played that sharp is exactly the "short
-    // tone sample" they also reported.
+    // THE PITCH LAW, PINNED TO THE SNAPSHOT'S OWN LIVE DSP REGISTERS (docs/237 §237.10d).
+    // The driver writes P(key) = 2^(key/12) * pitchScale / 16. The proof is the captured voice
+    // table of "03 Title Screen", where the driver's live key cell ($0130+X) and the row's pitch
+    // field are both readable: voice 5 sounds key 63 on the $07A8 row with PITCH $1200, and
+    //     2^(63/12) * 1960 / 16 = 4606  vs the captured 4608   (0.008 % — the row's own
+    //                                                          interpolation rounding)
+    // voice 6 sounds key 35 on the $1E00 row with $0DF0:
+    //     2^(35/12) * 7680 / 16 = 3624  vs the captured 3568   (1.5 %)
+    // The unity register (4096) therefore sits at rootKey = 192 - 12*log2(pitchScale):
+    //     $0400 -> 72, $07A8 -> 59.7, $1E00 -> 27.4
+    // This REPLACES both earlier statements: the VGMTrans MMX1 transplant (12*log2(pitch/256 *
+    // $10B0/4096) against unity 96) and a mid-round slip of 168 - ... that made every row two
+    // octaves low (the owner's "gibberish, it's not a song").
     constexpr double kMmx2PitchReferenceKey = 96.0;
     const double rootKeyExact = 192.0 - 12.0 * std::log2(static_cast<double>(ins.pitch));
     const double mmx2St = kMmx2PitchReferenceKey - rootKeyExact;
