@@ -382,12 +382,12 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
    32`, `rom song 0: 107 notes`.
 3. **THE CATALOGUE IS TWO LISTS.** `snesCollectionCatalog` put every `snesSongs_` row in `music`, so
    the Song List's Music tab carried the 39 appended "SFX N" rows as well. The MMX2 rows are now split
-   by `addressIsAram`; the Music tab is the 32 songs. **The 39 SFX rows were REMOVED, not fixed**: the
-   `$89:$8C34` cluster's bytes after its 16-byte header are `8A 17 17 17 17 17 17 17 1C ...` — a BRR
-   block, not a note stream. The previous round had decoded the shared `$1910` pointer table as track 0
-   (8,852 "notes", 572k ticks). Listing sample data as playable one-shots is what made the Effects tab
-   silent; the cluster is a sample/upload table and the driver's SFX trigger routines are the open item
-   (§237.9). The ROM now reports `32 song(s)`.
+   by `addressIsAram`: the Music tab is the 32 songs, the Sound Effects tab the 39 SFX rows. The SFX
+   layout is `[16-byte header][track 0 byte][tracks 1-7 END][sample]`; the old synth decoded the
+   header's shared `$1910` table as track 0 (8,852 "notes", 572k ticks). `buildMmx2RomSfxSpc` now
+   builds a real one-note sequence over the block's own sample (DIR 43/row 0/program 0/octave 5), so
+   each row opens and plays a short sample (pin: `rom sfx block 0 -> 1 note, 24 ticks`). The driver's
+   full per-effect volume/pitch trigger is still open (§237.9).
 4. **THE NATIVE ENGINE NEVER BUILT.** `--report`'s new engine line showed `the plan failed validation:
    hub schedule: tempo points are out of tick order`. The head-tempo block in
    `source_byte_projection.cpp` appends its tick-0 point **after** the map's stable sort; MMX2's first
@@ -470,10 +470,13 @@ rule resolves to the family itself and the adaptation path never fires. The cata
    under VGMTrans's slot model — `15 Dust Devil` t5, `21 Base of Operations` t2) — unmeasured; the
    reader does not need it (cover-once), but a player-side exact-loop replay of nested slots would.
 3. **`$196C-$3400` and `$3400-$3860`** ARAM regions — extents verified, contents unattributed.
-4. **SFX cluster** — the `$89:$8C34` table points at **BRR sample/upload blocks**, not sequences (the
-   bytes after the 16-byte header are a BRR block: `8A 17 … 1C`). The playable one-shots need the
-   driver's SFX trigger routines (sample id, pitch, envelope and channel per effect). The tab is empty
-   until then rather than listing dead rows (S-IN-03's reported-reason form).
+4. **SFX cluster** — the `$89:$8C34` blocks are `[16-byte header][track 0 byte][tracks 1-7 END]
+   [sample]`, not full sequences. A one-note audition is now synthesized over the block's own sample
+   (DIR slot 43, row 0, program 0, octave 5; the shared slot 43 is the free DIR gap, row 0 is
+   expendable in an SFX image), so the 39 rows are listed under Sound Effects and open/play a short
+   sample. **Still open:** the driver's per-effect volume/pitch trigger (the block's own sample is a
+   very short, quiet click; the 16-byte header's parameter words are not decoded), and selecting the
+   right table entry per effect.
 5. **Per-song DIR entries and BRR for rows 42-47** — the shared cartridge bank holds rows 0-41 only;
    the six per-song rows are now carried (see §237.10d item 7) but their samples are a per-song upload.
    A sibling `.spc` supplies the complete bank; the ROM-only structural upload stream is the open item.

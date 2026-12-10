@@ -25254,13 +25254,26 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
       snesSongs_.push_back(std::move(entry));
     }
     driverId_ = "mmx2";
-    // THE `$89:$8C34` CLUSTER IS SAMPLE DATA, NOT A SEQUENCE BANK (corrected 2026-12-09). The
-    // previous round listed its 39 entries as "SFX N" playable rows; the bytes after the first
-    // entry's 16-byte header are `8A 17 17 17 17 17 17 17 1C ...`, i.e. a BRR block (0x8A header +
-    // eight nibble bytes), not a note stream. Decoding them as tracks produced either the shared
-    // `$1910` pointer table as 8,852 "notes" or silence, and the owner heard nothing from the rows.
-    // They are omitted from the catalogue until the driver's SFX trigger routines (sample/pitch/
-    // envelope per effect) are decoded; docs/237 §237.9 records the open item and the evidence.
+    // THE `$89:$8C34` CLUSTER IS A SAMPLE BANK, BUT ITS BLOCKS ARE PLAYABLE ONE-SHOTS. The layout
+    // is [16-byte header][track 0 byte][tracks 1-7 END][BRR sample at +$18]; the old synth decoded
+    // the header's shared-table word as track 0 (8,852 "notes" / 572k ticks). `buildMmx2RomSfxSpc`
+    // now builds a real one-note sequence over the block's own BRR and an instrument row for it
+    // (pin: rom sfx block 0 -> 1 note, 24 ticks). The rows are listed under Sound Effects, separate
+    // from the 32 music blocks, and preview as short sample auditions - not the driver's full
+    // per-effect trigger state, which is still the open item in docs/237 §237.9.
+    if (const auto sfxRows = akseq::codec::snes::locateMmx2RomSfx(romBytes_);
+        sfxRows.ok() && !sfxRows.value.empty()) {
+      int sfx = 0;
+      for (const auto& block : sfxRows.value) {
+        akseq::codec::snes::SnesSongEntry entry;
+        entry.index = static_cast<int>(snesSongs_.size());
+        entry.title = "SFX " + std::to_string(++sfx);
+        entry.romOffset = block.aramBase;
+        entry.length = 0;
+        entry.addressIsAram = true;
+        snesSongs_.push_back(std::move(entry));
+      }
+    }
     romRefusal_.clear();
     // THE CARTRIDGE'S OWN NAME, not FF5's status line. The MMX2 branch reused
     // `status.rom.ff5Loaded`, so a Mega Man X2 ROM reported "Loaded 71 Final Fantasy V songs" in

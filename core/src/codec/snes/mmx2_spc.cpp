@@ -1449,28 +1449,72 @@ base::Result<std::vector<std::uint8_t>> buildMmx2RomSfxSpc(std::span<const std::
   // THE SHARED BLOB at its own ARAM addresses ($1800-$2400 covers every measured block and
   // stream), so the block's little-endian pointers and track 0's stream stay valid.
   constexpr std::uint32_t kBlobLo = 0x1800;
-  constexpr std::uint32_t kBlobHi = 0x2400;
+  // THE SFX SAMPLES LIVE ABOVE $2400. Block 0's first header word ($1910) is a table of BE
+  // sample pointers; its first entry is $2E7D, and the samples run through the driver's blob
+  // below $3400. Copying only to $2400 left that region zero, so the synth's own $198A BRR (a
+  // 2-block parameter, ~-55 dB) was the only thing it could sound.
+  constexpr std::uint32_t kBlobHi = 0x3400;
   for (std::uint32_t a = kBlobLo; a < kBlobHi; ++a) {
     const std::uint32_t r = a + delta;
     if (r < romBytes.size()) aram[a] = romBytes[r];
   }
-  // The synthetic song header at $0DD0: BIG-endian (the music convention) pointing at the
-  // block's own track addresses, so the ordinary decode reads the effect's tracks.
-  const std::uint8_t* block = &romBytes[aramBase + delta];
+  // THE BLOCK IS [16-byte header][track 0 byte][tracks 1-7 END bytes][BRR sample]. The header's
+  // first word (`$1910` in block 0) is the driver's shared table, NOT track 0; the old synth
+  // decoded it as track 0 and walked the table as 8,852 "notes" / 572k ticks (the owner's "SFX
+  // don't play"). Track 0 is the byte at block+$10 (a note), tracks 1-7 are the `$17` END bytes at
+  // block+$11..+$17, and the effect's BRR sample starts at block+$18. This synth makes a real
+  // one-note sequence over that sample: an octave-5 byte puts the note near the sample's root,
+  // program 63 names a new instrument row, and a new DIR slot names the block's own BRR.
+  constexpr std::uint32_t kSfxTrackBase = 0x0E00;  // free ARAM below the bank/header
+  // DIR SLOT 43 IS THE FREE ONE: the shared DIR occupies slots 0-42 ($3900-$39AB), the instrument
+  // rows start at $39C8, so a slot past 42 lands INSIDE rows 8+ (the first attempt at slot 63
+  // overwrote row 8's pitch field). The SFX image does not need the music row 0, so the effect's
+  // sample takes DIR 43 and row 0; the remaining 41 music rows stay intact.
+  constexpr std::uint8_t kSfxProgram = 0;
+  constexpr std::uint8_t kSfxDirSlot = 43;
+  aram[kSfxTrackBase + 0] = 0x08;  // program change
+  aram[kSfxTrackBase + 1] = kSfxProgram;
+  aram[kSfxTrackBase + 2] = 0x09;  // octave
+  aram[kSfxTrackBase + 3] = 0x05;  // octave field 5 -> the note below sounds near root
+  aram[kSfxTrackBase + 4] = static_cast<std::uint8_t>(aram[aramBase + 0x10] & 0x1F) | 0x80;
+  aram[kSfxTrackBase + 5] = 0x17;  // end
+  // The synthetic song header at $0DD0: BIG-endian (the music convention).
   for (int t = 0; t < 8; ++t) {
-    const std::uint16_t track = rd16le(block + t * 2);
-    // A POINTER BELOW THE BLOCK IS THE DRIVER'S SHARED TABLE, NOT A TRACK. Block 0's first
-    // little-endian pointer is `$1910`, which is the 16-bit pointer table the driver keeps at
-    // `$1800-$1A00`; decoding it as track 0 walked that table as notes and produced 8,852 "notes" and a
-    // 572k-tick "effect" (the owner's "the SFX don't play"). The real one-shots are tracks 1-7, just
-    // above the block (`$1983`+ in block 0). Anything outside this block's own span is absent.
-    if (track < aramBase || static_cast<std::uint32_t>(track) >= aramBase + 0x800u) {
-      aram[0x0DD0 + t * 2] = 0;
-      aram[0x0DD0 + t * 2 + 1] = 0;
-      continue;
-    }
+    const std::uint32_t track =
+        t == 0 ? kSfxTrackBase : static_cast<std::uint32_t>(aramBase + 0x10 + t);
     aram[0x0DD0 + t * 2] = static_cast<std::uint8_t>(track >> 8);
     aram[0x0DD0 + t * 2 + 1] = static_cast<std::uint8_t>(track & 0xFF);
+  }
+  // THE BRR SAMPLE: the block's first header word points at the driver's BE sample table; use
+  // its first entry when it lands in the copied blob (block 0 -> $2E7D). Fall back to the
+  // block's own $198A bytes.
+  std::uint32_t sampleStart = static_cast<std::uint32_t>(aramBase + 0x18);
+  if (aramBase + delta + 2 <= romBytes.size()) {
+    const std::uint16_t tableAt = rd16le(&romBytes[aramBase + delta]);
+    if (tableAt >= kBlobLo && static_cast<std::uint32_t>(tableAt) + 2 <= kBlobHi) {
+      const std::uint16_t firstSample = static_cast<std::uint16_t>(
+          (aram[tableAt] << 8) | aram[tableAt + 1]);
+      if (firstSample >= kBlobLo && firstSample < kBlobHi) sampleStart = firstSample;
+    }
+  }
+  std::uint32_t sampleEnd = 0;
+  for (std::uint32_t at = sampleStart; at + 9 <= aram.size(); at += 9) {
+    sampleEnd = at + 9;
+    if ((aram[at] & 0x01) != 0) break;
+  }
+  if (sampleEnd > sampleStart + 9) {
+    const std::uint32_t dirAt = 0x3900 + 4u * kSfxDirSlot;
+    aram[dirAt] = static_cast<std::uint8_t>(sampleStart & 0xFF);
+    aram[dirAt + 1] = static_cast<std::uint8_t>(sampleStart >> 8);
+    aram[dirAt + 2] = static_cast<std::uint8_t>(sampleStart & 0xFF);  // one-shot: loop at start
+    aram[dirAt + 3] = static_cast<std::uint8_t>(sampleStart >> 8);
+    const std::uint32_t rowAt = 0x39C8 + 6u * kSfxProgram;
+    aram[rowAt + 0] = kSfxDirSlot;
+    aram[rowAt + 1] = 0xFF;  // ADSR1: instant attack, max decay
+    aram[rowAt + 2] = 0xE0;  // ADSR2: sustain full, hold
+    aram[rowAt + 3] = 0xB8;  // GAIN
+    aram[rowAt + 4] = 0x04;  // pitch $0400 (root 72 -> the octave-5 note lands near natural)
+    aram[rowAt + 5] = 0x00;
   }
   result.value = std::move(spc);
   return result;

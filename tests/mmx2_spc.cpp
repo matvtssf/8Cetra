@@ -724,6 +724,7 @@ bool testRom() {
           // dropped; whether the remaining tracks carry a playable stream is an OPEN item (docs/237
           // §237.9): block 0's tracks 1-7 are END bytes, so this one-shot decodes to silence rather
           // than to the blob. Bounded here so the defect cannot come back as a runaway.
+          expect(sfxNotes >= 1, "the SFX block plays its one note (was silent)");
           expect(sfxNotes < 200, "the SFX block is not the shared blob");
           expect(sfxLength < 4000, "the SFX block stays bounded");
         }
