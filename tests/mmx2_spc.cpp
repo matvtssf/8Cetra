@@ -185,7 +185,11 @@ bool testSynthetic() {
   expect(song.sequence.driver == codec::akao::SourceDriver::CapcomSnes, "driver is CapcomSnes");
   expect(song.probe.isMmx2, "probe recognised the synthetic driver");
   expect(song.probe.dirPage == 0x39, "DIR page $39");
-  expect(song.instruments.size() == 1, "one instrument row");
+  std::size_t validInstruments = 0;
+  for (const auto& ins : song.instruments) {
+    if (ins.valid) ++validInstruments;
+  }
+  expect(validInstruments == 1, "one valid instrument row (the other 47 slots keep their program rows)");
   expect(song.instruments[0].pitch == 0x0400, "instrument pitch $0400");
   expect(song.sequence.tracks.size() == 8, "eight track rows");
   // 4 prologue events + 3 passes of (note, attrs, repeat-command) + end = 14. The body
@@ -289,7 +293,7 @@ bool testSynthetic() {
   expect(bank != nullptr, "bank builder produced a bank");
   if (bank != nullptr) {
     expect(bank->articulations.size() == 1, "bank has the one instrument row");
-    expect(bankMap.size() == 1 && bankMap[0] == 0, "program 0 -> articulation 0");
+    expect(!bankMap.empty() && bankMap[0] == 0, "program 0 -> articulation 0");
     expect(bank->articulations[0].sourceDirSlot == 0, "DIR-slot join names srcn 0");
     expect(bank->articulations[0].driverReferenceKey == 96, "pitch reference key 96");
   }
@@ -399,6 +403,15 @@ bool testCorpus() {
           landedMaxTick = std::max(landedMaxTick, ev.tick);
         }
       }
+      for (int i = 40; i < 47 && static_cast<std::size_t>(i) < decoded.value.instruments.size(); ++i) {
+        const auto& ins = decoded.value.instruments[static_cast<std::size_t>(i)];
+        const std::size_t rawAt = 0x39C8u + static_cast<std::size_t>(i) * 6u;
+        std::printf("title ins %d valid=%d srcn=%u raw=%02X%02X%02X%02X%02X%02X\n", i,
+                    ins.valid ? 1 : 0, static_cast<unsigned>(ins.srcn), loaded.value.aram[rawAt],
+                    loaded.value.aram[rawAt + 1], loaded.value.aram[rawAt + 2],
+                    loaded.value.aram[rawAt + 3], loaded.value.aram[rawAt + 4],
+                    loaded.value.aram[rawAt + 5]);
+      }
       std::printf("title-screen decode: tracks=%zu instruments=%zu notes=%zu maxTick=%d loopTick=%d\n",
                   decoded.value.sequence.tracks.size(), decoded.value.instruments.size(),
                   noteCount, landedMaxTick, decoded.value.loopStartTick);
@@ -444,6 +457,22 @@ bool testCorpus() {
         std::printf("title-screen plan (landed): tracks=%zu notes=%zu lengthTicks=%d loop=%d..%d\n",
                     planned.plan.tracks.size(), planNotes, planned.plan.lengthTicks,
                     planned.plan.loop.startTick, planned.plan.loop.endTick);
+        // THE TITLE PROGRAM -> ROW -> DIR SLOT MAP, for the owner's "tone instead of SC 2E".
+        std::map<int, int> titlePrograms;
+        for (const auto& t : planned.plan.tracks) {
+          for (const auto& n : t.notes) ++titlePrograms[n.program];
+        }
+        for (const auto& [program, count] : titlePrograms) {
+          const int row = program >= 0 && static_cast<std::size_t>(program) < titleBankMap.size()
+                              ? titleBankMap[static_cast<std::size_t>(program)] : -1;
+          const int slot = row >= 0 && static_cast<std::size_t>(row) < titleBank->articulations.size()
+                               ? static_cast<int>(titleBank->articulations[static_cast<std::size_t>(row)].sourceDirSlot)
+                               : -1;
+          std::printf("title program %d: notes=%d row=%d dirSlot=%d\n", program, count, row, slot);
+          if (program == 46) {
+            expect(slot == 0x2E, "Title program 46 resolves to SC 2E (synth strings, not SC 2F)");
+          }
+        }
         // THE OWNER'S DEFECT AS A PIN: the plan must span the song and carry its notes. It once
         // held one measure (192 ticks at 170 BPM = the 1.41 s chord the user heard looping)
         // because the decoder left every event at tick 0.
@@ -497,6 +526,13 @@ bool testCorpus() {
           }
         }
         std::printf("title-screen release-rate events: %d\n", releaseEvents);
+        if (decoded.value.sequence.tracks.size() > 6) {
+          for (const auto& ev : decoded.value.sequence.tracks[6].events) {
+            if (std::string(ev.mnemonic) == "ReleaseRate") {
+              std::printf("track6 release rate: tick=%d operand=%d\n", ev.tick, ev.operand);
+            }
+          }
+        }
         if (planned.plan.tracks.size() > 4) {
           const auto& t4 = planned.plan.tracks[4];
           std::printf("track 4 plan: notes=%zu slides=%zu\n", t4.notes.size(), t4.slides.size());
@@ -553,7 +589,21 @@ bool testCorpus() {
         for (const auto& t : planned.plan.tracks) {
           for (const auto& lane : t.envelopes) maxRelease = std::max(maxRelease, lane.releaseSeconds);
         }
-        std::printf("title-screen max envelope release: %.3f s\n", maxRelease);
+        double minRelease = 1.0e9;
+        int minTrack = -1;
+        std::int32_t minTick = -1;
+        for (const auto& t : planned.plan.tracks) {
+          for (const auto& lane : t.envelopes) {
+            if (lane.releaseSeconds < minRelease) {
+              minRelease = lane.releaseSeconds;
+              minTrack = t.id;
+              minTick = lane.tick;
+            }
+          }
+        }
+        std::printf("min release lane: track=%d tick=%d\n", minTrack, minTick);
+        std::printf("title-screen max envelope release: %.3f s, min %.3f s\n", maxRelease, minRelease);
+        expect(minRelease > 0.02, "every Capcom lane has a GAIN release (no 8 ms ADSR note-off)");
         expect(maxRelease > 0.2, "the driver's $1D release reaches the envelope lanes");
         std::printf("title-screen plan: %zu glide(s)\n", glideCount);
         expect(glideCount > 0, "Title Screen's slur continuations produce pitch slides");

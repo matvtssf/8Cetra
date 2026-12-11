@@ -556,6 +556,18 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     and `$1D` feeds its rate. What is still generic is the **ADSR matrix UI**: it edits the 8-field
     descriptor, not the Capcom A/D/S/SR + GAIN view; that is the next UI change.
 
+25. **PROGRAM ROW ALIGNMENT FIXED — TITLE'S STRINGS ARE SC 2E (2026-12-10).** The instrument
+    decoder skipped blank rows and stopped at the first invalid one, so the vector compacted while
+    the program number still meant the raw table row. Title row 45 is blank, so program 46 read
+    raw row 47 (**SC $2F**, a tone) instead of row 46 (**SC $2E**, synth strings). The decoder now
+    keeps all 48 raw slots with `valid` flags; the bank builder skips invalid rows by flag. Title
+    program 46 -> row 46 / DIR `$2E`, pinned.
+26. **THE KEY-OFF GAIN IS CARRIED ACROSS PROGRAM CHANGES (2026-12-10).** The default Capcom
+    release is the driver's rate 17 (~2.65 s); `$1D` updates a track-level value and the new lane
+    at each program change/drum restore uses it, instead of falling back to the row's 8 ms ADSR
+    release. Track 6's `$1D` operand 31 (0.055 s) is the driver's own fast cymbal release, not a
+    missing default. Pin: `min release > 0.02`, plus the carried rate.
+
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
 The shell route landed (`openSpcBytes` probe block + `openMmx2Spc`, the Lufia route's shape) and

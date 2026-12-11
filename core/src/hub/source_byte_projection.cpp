@@ -327,6 +327,18 @@ void upsertEnvelopeLane(std::vector<HubAdsrLane>& envelopes, std::int32_t tick,
   envelopes.push_back(seeded);
 }
 
+// THE CAPCOM DEFAULT KEY-OFF GAIN. The driver switches the voice to GAIN on key-off even
+// when the track carries no `$1D`; without this the bank row's 8 ms ADSR release stayed and
+// some Title notes had no fade (the owner's "missing gain envelopes on some notes"). Use the
+// driver's documented default rate 17 (~2.65 s); a later `$1D` still replaces it.
+void upsertCapcomEnvelope(std::vector<HubAdsrLane>& envelopes, std::int32_t tick,
+                          const play::AkaoArticulation& articulation, double releaseSeconds) {
+  upsertEnvelopeLane(envelopes, tick, articulation);
+  for (HubAdsrLane& lane : envelopes) {
+    if (lane.tick == tick) lane.releaseSeconds = releaseSeconds;
+  }
+}
+
 // THE DRIVER'S OWN RELEASE RATE (MMX2 $1D). The S-DSP's ADSR key-off is a fixed 8 ms, but the driver writes
 // a GAIN release rate per track: Title carries 88 $1D events with operands 19-25, i.e. 0.44-1.77 s. The old
 // projection dropped the command, so every released note snapped off in 8 ms - the owner's "there's supposed
@@ -537,6 +549,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     double mmx2LfoRateHz = 0.0;
     double mmx2VibratoDepth127 = 0.0;
     double mmx2TremoloDepth127 = 0.0;
+  double mmx2ReleaseSeconds = chip::snes::gainDecayToSilenceMs(17) / 1000.0;
     double tuningSemitones = 0.0;
     int lastGlobalTranspose = 0;
     int lastTrackTranspose = 0;
@@ -682,7 +695,12 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
               hit.instrumentId = instrumentNamespace + ":art:" + std::to_string(drumRow);
               track.programs.push_back(std::move(hit));
               if (drumRow < bank->articulations.size()) {
-                upsertEnvelopeLane(track.envelopes, event.tick, bank->articulations[drumRow]);
+                if (driver == SourceDriver::CapcomSnes) {
+                  upsertCapcomEnvelope(track.envelopes, event.tick, bank->articulations[drumRow],
+                                       mmx2ReleaseSeconds);
+                } else {
+                  upsertEnvelopeLane(track.envelopes, event.tick, bank->articulations[drumRow]);
+                }
               }
               drumProgramInForce = true;
               ++drumHitsRouted;
@@ -719,7 +737,12 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             if (resolveBankRow(bank, trackProgram, &melodicRow)) {
               restore.instrumentId = instrumentNamespace + ":art:" + std::to_string(melodicRow);
               if (bank != nullptr && melodicRow < bank->articulations.size()) {
-                upsertEnvelopeLane(track.envelopes, event.tick, bank->articulations[melodicRow]);
+                if (driver == SourceDriver::CapcomSnes) {
+                  upsertCapcomEnvelope(track.envelopes, event.tick, bank->articulations[melodicRow],
+                                       mmx2ReleaseSeconds);
+                } else {
+                  upsertEnvelopeLane(track.envelopes, event.tick, bank->articulations[melodicRow]);
+                }
               }
               ++drumProgramRestores;
             }
@@ -727,7 +750,11 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             drumProgramInForce = false;
           } else if (!isPercussionHit && trackProgram < 0 && track.envelopes.empty() &&
                      bank != nullptr && !bank->articulations.empty()) {
-            upsertEnvelopeLane(track.envelopes, 0, bank->articulations[0]);
+            if (driver == SourceDriver::CapcomSnes) {
+              upsertCapcomEnvelope(track.envelopes, 0, bank->articulations[0], mmx2ReleaseSeconds);
+            } else {
+              upsertEnvelopeLane(track.envelopes, 0, bank->articulations[0]);
+            }
           }
           track.notes.push_back(note);
           ++notes;
@@ -888,6 +915,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             const unsigned rate = static_cast<unsigned>(event.raw[0] & 0x1F);
             const double releaseSeconds = chip::snes::gainDecayToSilenceMs(rate) / 1000.0;
             if (bank != nullptr && std::isfinite(releaseSeconds)) {
+              mmx2ReleaseSeconds = releaseSeconds;
               std::size_t releaseRow = 0;
               if (resolveBankRow(bank, trackProgram, &releaseRow) &&
                   releaseRow < bank->articulations.size()) {
@@ -1034,7 +1062,11 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             trackProgram = event.raw[0];
             drumProgramInForce = false;
             if (rowResolved && row < bank->articulations.size()) {
-              upsertEnvelopeLane(track.envelopes, event.tick, bank->articulations[row]);
+              if (driver == SourceDriver::CapcomSnes) {
+                upsertCapcomEnvelope(track.envelopes, event.tick, bank->articulations[row], mmx2ReleaseSeconds);
+              } else {
+                upsertEnvelopeLane(track.envelopes, event.tick, bank->articulations[row]);
+              }
               ++envelopePoints;
             }
           }

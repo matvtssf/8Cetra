@@ -635,7 +635,12 @@ base::Result<Mmx2Song> decodeMmx2Aram(std::span<const std::uint8_t> aram) {
 
   // ---- instrument table: 6-byte rows until the validity rule breaks (§237.6) ----
   const std::uint16_t instrTable = probe.isMmx2 ? probe.instrTableAram : 0x39C8;
-  for (int i = 0; i < 0x100; ++i) {
+  // EVERY RAW ROW KEEPS ITS SLOT. The program number IS the table row, so skipping a blank
+  // (row 45 here) or breaking at an invalid row shifted the tail: Title's program 46 then read
+  // raw row 47 (SC $2F, a tone) instead of raw row 46 (SC $2E, synth strings). Push 48 slots
+  // with valid flags; the bank builder skips the invalid ones by their own `valid`.
+  bool anyValidInstrument = false;
+  for (int i = 0; i < 0x30; ++i) {
     const std::uint32_t at = instrTable + static_cast<std::uint32_t>(i) * 6;
     if (at + 6 > aram.size()) break;
     Mmx2Song::Instrument ins;
@@ -647,22 +652,20 @@ base::Result<Mmx2Song> decodeMmx2Aram(std::span<const std::uint8_t> aram) {
     const auto blankByte = [](std::uint8_t v) { return v == 0x00 || v == 0xFF; };
     const bool blank = blankByte(ins.srcn) && blankByte(ins.adsr1) && blankByte(ins.adsr2) &&
                        blankByte(ins.gain) && blankByte(aram[at + 4]) && blankByte(aram[at + 5]);
-    if (blank) continue;  // MMX2 has blank slots (VGMTrans's own note)
-    if (ins.srcn >= 0x80 || (ins.adsr1 == 0 && ins.gain == 0)) break;
-    if (dirBase + ins.srcn * 4 + 4 <= aram.size()) {
+    bool valid = !blank && ins.srcn < 0x80 && !(ins.adsr1 == 0 && ins.gain == 0);
+    if (valid && dirBase + ins.srcn * 4 + 4 <= aram.size()) {
       const std::uint16_t s = static_cast<std::uint16_t>(
           aram[dirBase + ins.srcn * 4] | (aram[dirBase + ins.srcn * 4 + 1] << 8));
       const std::uint16_t l = static_cast<std::uint16_t>(
           aram[dirBase + ins.srcn * 4 + 2] | (aram[dirBase + ins.srcn * 4 + 3] << 8));
       // The DIR join must be a BRR row: start past the driver page, loop a multiple of 9.
-      // A non-blank row pointing at an empty DIR entry ends the scan (the corpus's row 42
-      // breaks here against its own sample bytes).
-      if (s < 0x0100 || s > l || ((l - s) % 9 != 0)) break;
+      if (s < 0x0100 || s > l || ((l - s) % 9 != 0)) valid = false;
     }
-    ins.valid = true;
+    ins.valid = valid;
+    anyValidInstrument = anyValidInstrument || valid;
     song.instruments.push_back(ins);
   }
-  if (song.instruments.empty()) {
+  if (!anyValidInstrument) {
     result.error.code = base::Code::NoSequence;
     result.error.detail = "no instrument rows at $" + std::to_string(instrTable);
     return result;
