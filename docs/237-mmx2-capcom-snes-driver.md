@@ -526,6 +526,15 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     Select advances the opening demo; no retail sound-test route was reached, so those strings
     look like a debug menu. A real SFX 25 capture needs a known trigger or debug code.
 
+21. **THE LIVE SFX DEFAULT ROW IS GAIN $B2, VOL $4F — CAPTURED (2026-12-10).** A Mesen gameplay
+    capture of the buster (B button) shows the SFX voice switching to **ADSR1=0 (GAIN mode),
+    ADSR2=$E0, GAIN=$B2, VOL=$4F** (the music voices carry ADSR1=$FF). `GAIN $B2` is exponential
+    rate 18, a long decay, not the 8 ms ADSR release. `AkaoArticulation::driverGain` and
+    `envelopeLaneFromSdspGain` now model it; the SFX synth writes the captured row and a `$07 $4F`
+    volume. SFX 25's envelope sustain-decay is **1.39 s** (was 0.008 s), peak 0.264, still 13 notes.
+    Pin: `sfx 25 envelope sustain-decay: 1.39 s`. The per-effect sample/pitch selection remains
+    the block's own table entry; this row closes the default SFX envelope.
+
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
 The shell route landed (`openSpcBytes` probe block + `openMmx2Spc`, the Lufia route's shape) and

@@ -802,6 +802,22 @@ bool testRom() {
                       upLength, upRelease, upReleaseOperand);
           expect(upNotes >= 2, "SFX 25 keeps its multi-note arpeggio");
           expect(upRelease >= 1, "SFX 25's own $1D release survives the stream copy");
+          // THE LIVE GAIN-MODE ROW: the SFX bank row must produce a GAIN decay, not ADSR 8 ms.
+          std::vector<std::int32_t> upMap;
+          std::string upDetail;
+          const auto upBank = play::buildMmx2SpcBankForImport(upImage.value, upDecoded.value, &upMap, &upDetail);
+          play::SessionPlanRequest upRequest;
+          upRequest.document = &upDecoded.value.sequence;
+          upRequest.sourceDriverId = "mmx2";
+          upRequest.bank = upBank.get();
+          const play::SessionPlan upPlan = play::buildSessionPlan(upRequest);
+          double upDecay = 0.0;
+          for (const auto& tr : upPlan.plan.tracks) {
+            for (const auto& lane : tr.envelopes) upDecay = std::max(upDecay, lane.sustainDecaySeconds);
+          }
+          std::printf("sfx 25 envelope sustain-decay: %.2f s\n", upDecay);
+          expect(upDecay > 1.0, "the SFX row uses the live GAIN decay (rate 18)");
+
         }
       }
     }

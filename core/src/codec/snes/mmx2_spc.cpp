@@ -1512,10 +1512,12 @@ base::Result<std::vector<std::uint8_t>> buildMmx2RomSfxSpc(std::span<const std::
   // sample takes DIR 43 and row 0; the remaining 41 music rows stay intact.
   constexpr std::uint8_t kSfxProgram = 0;
   constexpr std::uint8_t kSfxDirSlot = 43;
-  aram[kSfxTrackBase + 0] = 0x08;  // program change
-  aram[kSfxTrackBase + 1] = kSfxProgram;
-  aram[kSfxTrackBase + 2] = 0x09;  // octave
-  aram[kSfxTrackBase + 3] = 0x05;  // octave field 5 -> the notes sound near the sample root
+  aram[kSfxTrackBase + 0] = 0x07;  // volume: the live SFX default ($4F/127)
+  aram[kSfxTrackBase + 1] = 0x4F;
+  aram[kSfxTrackBase + 2] = 0x08;  // program change
+  aram[kSfxTrackBase + 3] = kSfxProgram;
+  aram[kSfxTrackBase + 4] = 0x09;  // octave
+  aram[kSfxTrackBase + 5] = 0x05;  // octave field 5 -> the notes sound near the sample root
   // THE BLOCK'S OWN TRACK-0 STREAM, not just its first byte. A 1-up (SFX 25) is a multi-note
   // arpeggio; copying only the first note made it one staccato blip. Copy through the first $17
   // (END), capped so a malformed block cannot run away. An embedded $08 (program change) is
@@ -1523,14 +1525,14 @@ base::Result<std::vector<std::uint8_t>> buildMmx2RomSfxSpc(std::span<const std::
   std::uint32_t sfxStreamLen = 0;
   for (std::uint32_t at = aramBase + 0x10; at < aramBase + 0x50 && at < aram.size(); ++at) {
     const std::uint8_t b = aram[at];
-    aram[kSfxTrackBase + 4 + sfxStreamLen] = b;
+    aram[kSfxTrackBase + 6 + sfxStreamLen] = b;
     ++sfxStreamLen;
     if (b == 0x17) break;
   }
-  if (sfxStreamLen == 0) aram[kSfxTrackBase + 4] = 0x17;
+  if (sfxStreamLen == 0) aram[kSfxTrackBase + 6] = 0x17;
   for (std::uint32_t i = 0; i + 1 < sfxStreamLen; ++i) {
-    if (aram[kSfxTrackBase + 4 + i] == 0x08) {
-      aram[kSfxTrackBase + 4 + i + 1] = kSfxProgram;
+    if (aram[kSfxTrackBase + 6 + i] == 0x08) {
+      aram[kSfxTrackBase + 6 + i + 1] = kSfxProgram;
     }
   }
   // The synthetic song header at $0DD0: BIG-endian (the music convention).
@@ -1572,9 +1574,12 @@ base::Result<std::vector<std::uint8_t>> buildMmx2RomSfxSpc(std::span<const std::
     aram[dirAt + 3] = static_cast<std::uint8_t>(sampleStart >> 8);
     const std::uint32_t rowAt = 0x39C8 + 6u * kSfxProgram;
     aram[rowAt + 0] = kSfxDirSlot;
-    aram[rowAt + 1] = 0xFF;  // ADSR1: instant attack, max decay
-    aram[rowAt + 2] = 0xE0;  // ADSR2: sustain full, hold
-    aram[rowAt + 3] = 0xB8;  // GAIN
+    // THE LIVE SFX DEFAULT ROW (Mesen buster capture 2026-12-10): ADSR1=0 (GAIN mode),
+    // ADSR2=$E0, GAIN=$B2 (exponential rate 18, ~2.65 s), voice VOL=$4F. The old $FF/$E0
+    // row gave an 8 ms ADSR release and sounded staccato against the game.
+    aram[rowAt + 1] = 0x00;  // ADSR1: GAIN mode
+    aram[rowAt + 2] = 0xE0;  // ADSR2: sustain full
+    aram[rowAt + 3] = 0xB2;  // GAIN: exponential decrease rate 18
     aram[rowAt + 4] = 0x04;  // pitch $0400 (root 72 -> the octave-5 note lands near natural)
     aram[rowAt + 5] = 0x00;
   }

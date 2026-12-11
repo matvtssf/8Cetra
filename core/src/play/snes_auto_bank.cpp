@@ -4875,6 +4875,7 @@ std::shared_ptr<const AkaoBank> buildMmx2SpcBankForImport(
       art.adsrFields = akaoSnesEnvelopeFor(ins.adsr1, ins.adsr2);
       art.driverAdsr1 = ins.adsr1;
       art.driverAdsr2 = ins.adsr2;
+      art.driverGain = ins.adsr1 == 0 ? ins.gain : 0;
     } else {
       art.adsrFields = akaoSnesEnvelopeFor(0x8F, 0xE0);
       art.driverAdsr1 = 0x8F;

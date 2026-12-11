@@ -76,6 +76,10 @@ struct AkaoArticulation {
   // bytes"; a non-zero driverAdsr1 is the register byte the projection should start from.
   std::uint8_t driverAdsr1 = 0;
   std::uint8_t driverAdsr2 = 0;
+  // THE DRIVER'S GAIN-MODE ROW (MMX2's SFX default, measured live: GAIN $B2, rate 18). When
+  // nonzero it is the S-DSP GAIN register, and the envelope is a GAIN decay rather than ADSR;
+  // `driverAdsr1 == 0` alone cannot say that (it also means "no raw bytes").
+  std::uint8_t driverGain = 0;
   // A PERCUSSION ROW WHOSE NOTE KEY SELECTS THE HIT, NOT ITS PITCH (MMX2's $1200/$1210 cymbal rows): the live
   // S-DSP PITCH stays near $1000 across keys 77-90, so key-tracking the row is wrong by octaves. The projection
   // plays such a note at the row's unity root. False for every melodic row.

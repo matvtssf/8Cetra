@@ -15,6 +15,7 @@
 // which simulate the measured S-DSP ramp rather than a guessed byte table.
 #pragma once
 
+#include "akseq/chip/snes_gain.h"
 #include "akseq/chip/snes_sdsp_envelope.h"
 #include "akseq/hub/adsr_time_law.h"
 #include "akseq/hub/hub_score.h"
@@ -135,7 +136,30 @@ inline HubAdsrLane envelopeLaneFromSdspRegisters(std::uint8_t adsr1, std::uint8_
 }
 
 // THE ROW'S ENVELOPE, THROUGH WHICHEVER LAW ITS BANK ACTUALLY CARRIES.
+// THE S-DSP GAIN REGISTER AS A LANE. Bit 7 clear is direct gain (a fixed level); bit 7 set is
+// exponential decrease at `rate`, whose -60 dB time is `gainDecayToSilenceMs(rate)`. The live
+// MMX2 SFX row is GAIN $B2 (rate 18, ~2.65 s), which the old ADSR-only path read as an 8 ms
+// release / canned 0xFF row.
+inline HubAdsrLane envelopeLaneFromSdspGain(std::uint8_t gain) noexcept {
+  HubAdsrLane lane = neutralEnvelopeLane();
+  lane.sustainLevel = 1.0;
+  lane.decaySeconds = 0.0;
+  lane.sustainDecaySeconds = 0.0;
+  if ((gain & 0x80u) != 0u) {
+    const unsigned rate = gain & 0x1Fu;
+    const double ms = chip::snes::gainDecayToSilenceMs(rate);
+    if (std::isfinite(ms) && ms > 0.0) {
+      lane.sustainDecaySeconds = ms / 1000.0;
+      lane.releaseSeconds = lane.sustainDecaySeconds;
+    }
+  } else {
+    lane.sustainLevel = std::clamp(static_cast<double>(gain & 0x7Fu) / 127.0, 0.0, 1.0);
+  }
+  return lane;
+}
+
 inline HubAdsrLane envelopeLaneForArticulation(const play::AkaoArticulation& articulation) noexcept {
+  if (articulation.driverGain != 0) return envelopeLaneFromSdspGain(articulation.driverGain);
   if (articulation.driverAdsr1 != 0) {
     return envelopeLaneFromSdspRegisters(articulation.driverAdsr1, articulation.driverAdsr2);
   }
