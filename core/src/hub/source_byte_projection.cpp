@@ -541,15 +541,71 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     bool drumProgramInForce = false;
     bool slurActive = false;
     int suzukiDurationRate = 0;
-    int mmx2PortamentoTime = 0;  // the last `$0D`: the slur/legato glide rate
+    int mmx2PortamentoTime = 0;  // the last `$0D`: portamento rate
     // THE CAPCOM LFO (docs/237 §237.4, VGMTrans CapcomSnesDefinitions.h): $1A type 0/1 set
-    // vibrato/tremolo depth, type 2 sets the shared rate. The rate is a multiple of the fixed
-    // LFO step 1000/16384 Hz (rate 100 = 6.1 Hz), and the full 0..127 depth is 1200 cents
-    // peak-to-peak. The driver's LFO is software-modulated, so it becomes a hub vibrato lane.
+    // vibrato/tremolo depth, type 2 sets the shared rate, type 3 toggles reset-on-note vs free-running.
     double mmx2LfoRateHz = 0.0;
     double mmx2VibratoDepth127 = 0.0;
     double mmx2TremoloDepth127 = 0.0;
-  double mmx2ReleaseSeconds = chip::snes::gainDecayToSilenceMs(17) / 1000.0;
+    bool mmx2LfoFreeRunning = false;  // hardware $0508/$05DE inits $0100+X = $10 (reset-on-note)
+    double mmx2CurrentPitch = 0.0;
+    bool mmx2HasPrevPitch = false;
+    bool mmx2SubStepActive = false;
+    double mmx2HwRemTicks = 0.0;
+    double mmx2HwTick = 0.0;
+    // Hardware BGM ($05E1) and SFX ($050C) both init $0248+X = $B8 (GAIN exp release rate 24, ~553 ms -60 dB).
+    double mmx2ReleaseSeconds = chip::snes::gainDecayToSilenceMs(24) / 1000.0;
+    auto mmx2StretchFor = [](int key) -> double {
+      const int y = key - 1;
+      if (y >= 52) return static_cast<double>(y - 52) / 256.0;
+      if (y < 19) return -static_cast<double>(2 * (19 - y)) / 256.0;
+      return 0.0;
+    };
+    auto mmx2ActiveBpmAt = [&](std::int32_t atTick) -> double {
+      double bpm = 120.0;
+      for (const hub::HubTempoPoint& point : preTempoMap) {
+        if (point.tick <= atTick && point.bpm > 0.0) bpm = point.bpm;
+      }
+      return bpm;
+    };
+    auto mmx2PortamentoDurationTicks = [&](double deltaSemitones, std::int32_t atTick) -> std::int32_t {
+      // Hardware $075F CALL $0B77 runs at 62.5 Hz (16 ms) wall-clock: 2*time/256 = time/128 semitones
+      // per 16 ms while sequencer ticks advance at bpm / 78.125 ticks per 16 ms.
+      const double ticksPerStep = mmx2ActiveBpmAt(atTick) / 78.125;
+      const double semitonesPerStep = static_cast<double>(mmx2PortamentoTime) / 128.0;
+      return std::max<std::int32_t>(
+          1, static_cast<std::int32_t>(std::lround((deltaSemitones / semitonesPerStep) * ticksPerStep)));
+    };
+    auto mmx2AdvanceSubStep = [&](std::int32_t nominalTick, std::int32_t nominalDelta) -> std::int32_t {
+      // Hardware $0786..$07D3 processes at most one note/rest per 16 ms interrupt; sub-step notes
+      // accumulate debt until absorbed by longer notes/rests (e.g. SFX 4/5 fast triplet arpeggios).
+      const double stepTicks = mmx2ActiveBpmAt(nominalTick) / 78.125;
+      const double nominalLen = static_cast<double>(std::max<std::int32_t>(0, nominalDelta));
+      if (!mmx2SubStepActive && nominalLen > 0.0 && stepTicks > 0.0 && nominalLen < stepTicks) {
+        mmx2SubStepActive = true;
+        mmx2HwTick = static_cast<double>(nominalTick);
+        mmx2HwRemTicks = 0.0;
+      }
+      if (!mmx2SubStepActive || nominalLen <= 0.0 || stepTicks <= 0.0) {
+        return std::max<std::int32_t>(0, nominalDelta);
+      }
+      const double prevHwTick = mmx2HwTick;
+      mmx2HwRemTicks += nominalLen;
+      int steps = 0;
+      do {
+        mmx2HwRemTicks -= stepTicks;
+        ++steps;
+      } while (mmx2HwRemTicks > 0.0 && steps < 4096);
+      mmx2HwTick += static_cast<double>(steps) * stepTicks;
+      const std::int32_t hwSpan = std::max<std::int32_t>(
+          1, static_cast<std::int32_t>(std::lround(mmx2HwTick - prevHwTick)));
+      if (mmx2HwTick <= static_cast<double>(nominalTick + nominalDelta) + 0.5 &&
+          mmx2HwRemTicks <= 0.0) {
+        mmx2SubStepActive = false;
+        mmx2HwRemTicks = 0.0;
+      }
+      return hwSpan;
+    };
     double tuningSemitones = 0.0;
     int lastGlobalTranspose = 0;
     int lastTrackTranspose = 0;
@@ -559,7 +615,11 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
 
     for (std::size_t eventIndex = 0; eventIndex < source.events.size(); ++eventIndex) {
       const codec::akao::Event& event = source.events[eventIndex];
-      lengthTicks = std::max(lengthTicks, event.tick + std::max(0, event.duration));
+      const std::int32_t evTick =
+          (driver == SourceDriver::CapcomSnes && mmx2SubStepActive)
+              ? std::max(event.tick, static_cast<std::int32_t>(std::lround(mmx2HwTick)))
+              : event.tick;
+      lengthTicks = std::max(lengthTicks, evTick + std::max(0, event.duration));
       if (event.category == Category::Control && mnemonicOf(event) == "NoteParam" &&
           event.operandBytes >= 1) {
         velocityIndex = static_cast<int>(event.raw[0] & 0x0F);
@@ -568,22 +628,24 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
       switch (event.category) {
         case Category::Note: {
           if (event.key < 0) break;
-          lastNoteOrTieStartTick = event.tick;
-          lastNoteOrTieEndTick = event.tick + std::max<std::int32_t>(0, event.deltaTime);
+          lastNoteOrTieStartTick = evTick;
+          lastNoteOrTieEndTick = evTick + std::max<std::int32_t>(0, event.deltaTime);
           std::int32_t dur = codec::akao::audibleTicksOfNote(source, eventIndex);
           // THE MMX2 GATE LAW (docs/237 §237.4, the driver's own note-off timer):
           // gate = len * durationRate >> 8 with VGMTrans's +$80 rounding; a slurred note
           // or rate 0 never keys off (full length). Without this the editor showed
           // full-length notes while the bridge played gated ones — the WYSIWYG split.
           if (driver == SourceDriver::CapcomSnes) {
+            const std::int32_t hwSpan = mmx2AdvanceSubStep(event.tick, event.deltaTime);
             const std::uint8_t rate = event.raw.size() > 0 ? event.raw[0] : 0;
             const bool slurred = event.raw.size() > 1 && event.raw[1] != 0;
-            const int len = std::max(0, event.duration);
+            const int len = std::max(0, std::max(event.duration, hwSpan));
             int gate = len;
             if (!slurred && rate != 0) {
               gate = std::min(len, std::max(1, (len * rate + 0x80) >> 8));
             }
             dur = std::max(0, gate);
+            lengthTicks = std::max(lengthTicks, evTick + hwSpan);
           }
           if (driver == SourceDriver::SuzukiSnes && suzukiDurationRate > 0) {
             dur = suzukiDurationRate >= 15 ? std::max(1, dur - 1)
@@ -591,39 +653,31 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           }
           // MMX2 SLUR = LEGATO GLIDE (docs/237 §237.10b): a note whose carry byte says the
           // PREVIOUS note was slurred does not re-key. The driver holds the sounding voice and
-          // glides its pitch to the new key at the `$0D` portamento rate (2*time per tick in
-          // 1/256-semitone units = time/128 semitones per tick; the driver tick IS the hub tick,
-          // both 48 PPQN). The hub expresses that as a pitch slide on the SOUNDING note — the
-          // old projection dropped the note entirely, which is the owner's "brass sliding
-          // downward are pitch bent so it's likely they have a slur command that's being ignored".
+          // glides its pitch to the new key at the `$0D` portamento rate.
           if (driver == SourceDriver::CapcomSnes && event.raw.size() > 2 && event.raw[2] != 0 &&
               !track.notes.empty()) {
-            const double targetPitch = static_cast<double>(event.key) + tuningSemitones;
+            const double targetPitch =
+                static_cast<double>(event.key) + mmx2StretchFor(event.key) + tuningSemitones;
             HubNote& sounding = track.notes.back();
             sounding.durationTicks =
                 std::max(sounding.durationTicks,
-                         (event.tick + std::max(0, dur)) - sounding.startTick);
-            const double deltaTicks = std::abs(targetPitch - sounding.pitch);
-            if (deltaTicks > 1e-6) {
+                         (evTick + std::max(0, dur)) - sounding.startTick);
+            const double fromPitch = mmx2HasPrevPitch ? mmx2CurrentPitch : sounding.pitch;
+            const double deltaSemitones = std::abs(targetPitch - fromPitch);
+            mmx2CurrentPitch = targetPitch;
+            mmx2HasPrevPitch = true;
+            if (deltaSemitones > 1e-6) {
+              HubPitchSlide slide;
+              slide.tick = evTick;
               if (mmx2PortamentoTime > 0) {
-                const double perTick = static_cast<double>(mmx2PortamentoTime) / 128.0;
-                HubPitchSlide slide;
-                slide.tick = event.tick;
-                slide.durationTicks = std::max<std::int32_t>(
-                    1, static_cast<std::int32_t>(std::lround(deltaTicks / perTick)));
-                slide.endPitch = targetPitch;
-                track.slides.push_back(slide);
+                slide.durationTicks = mmx2PortamentoDurationTicks(deltaSemitones, event.tick);
               } else {
-                // NO `$0D` IN THIS STREAM. The old projection left the sounding pitch held,
-                // collapsing Title's channel-4 run 82..70 into one note (47 notes, 0 slides).
-                // Glide over the target note's own duration so the slur is audible/continuous.
-                HubPitchSlide slide;
-                slide.tick = event.tick;
-                slide.durationTicks = std::max<std::int32_t>(1, dur);
-                slide.endPitch = targetPitch;
-                track.slides.push_back(slide);
+                // No `$0D` active: hardware $0807 switches immediately without re-keying (duration 0).
+                slide.durationTicks = 0;
                 ++mmx2DefaultGlides;
               }
+              slide.endPitch = targetPitch;
+              track.slides.push_back(slide);
             }
             ++ties;
             break;
@@ -644,7 +698,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             lastEffectiveTranspose = event.key - (24 + (static_cast<int>(event.opcode) - 0x80));
           }
           HubNote note;
-          note.startTick = event.tick;
+          note.startTick = evTick;
           note.durationTicks = dur;
           // THE DRIVER'S PER-NOTE PITCH CURVE (Super Metroid's `playNote`): it bends the driver's
           // note value before the pitch table, and the hub's pitch is the SOUNDING pitch, so it
@@ -673,13 +727,28 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
               }
             }
           }
-          // THE DRIVER'S LOW-KEY STRETCH. The live Title registers measure voice 5 at key 34
-          // -61c flat and voice 6 at key 62 -3.9c; the piano-roll formula is linear in the key
-          // word and has no stretch. Apply 2 cents per semitone below key 62 (0 at/above it),
-          // which puts key 34 at ~+56c and leaves the lead voice essentially unchanged.
-          if (!fixedPitchNote && driver == SourceDriver::CapcomSnes && !isPercussionHit &&
-              event.key < 62) {
-            note.pitch += static_cast<double>(62 - event.key) * 0.02;
+          // THE DRIVER'S HARDWARE STRETCH CURVE ($0CE6..$0CFD in MMX2 ARAM, in 1/256-semitone units):
+          //   y = note_int - 1;
+          //   if y >= 52: w += (y - 52)        (+0.39 cents/semitone above y=52)
+          //   elif y < 19: w -= 2 * (19 - y)   (-0.78 cents/semitone below y=19)
+          //   else: zero stretch.
+          if (driver == SourceDriver::CapcomSnes && !isPercussionHit) {
+            note.pitch += mmx2StretchFor(event.key);
+            // Non-slurred `$0D` portamento ($0807..$0838): when PortamentoTime != 0 and a prior note
+            // sounded on this track at a different pitch, key on at prevTarget and glide to targetPitch.
+            const double targetPitch = note.pitch;
+            if (mmx2PortamentoTime > 0 && mmx2HasPrevPitch &&
+                std::abs(targetPitch - mmx2CurrentPitch) > 1e-6) {
+              const double deltaSemitones = std::abs(targetPitch - mmx2CurrentPitch);
+              note.pitch = mmx2CurrentPitch;
+              HubPitchSlide slide;
+              slide.tick = evTick;
+              slide.durationTicks = mmx2PortamentoDurationTicks(deltaSemitones, event.tick);
+              slide.endPitch = targetPitch;
+              track.slides.push_back(slide);
+            }
+            mmx2CurrentPitch = targetPitch;
+            mmx2HasPrevPitch = true;
           }
           note.velocity = driver == SourceDriver::CapcomSnes
                               ? 1.0  // the driver has no velocity events: fixed 127
@@ -767,7 +836,24 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           ++ties;
           break;
         case Category::Rest:
+          if (driver == SourceDriver::CapcomSnes) {
+            const std::int32_t hwSpan = mmx2AdvanceSubStep(event.tick, event.deltaTime);
+            lengthTicks = std::max(lengthTicks, evTick + hwSpan);
+          }
+          lastNoteOrTieStartTick = -1;
+          lastNoteOrTieEndTick = -1;
+          break;
         case Category::End:
+          if (driver == SourceDriver::CapcomSnes) {
+            // Hardware `$17` calls `$0443` (fast GAIN=$9E cut, ~2 ms) terminating any releasing voice.
+            HubControlPoint muteAtEnd;
+            muteAtEnd.tick = evTick;
+            muteAtEnd.param = HubLevelParam::Volume;
+            muteAtEnd.value = 0.0;
+            track.controls.push_back(muteAtEnd);
+            ++controlPoints;
+            lengthTicks = std::max(lengthTicks, evTick);
+          }
           lastNoteOrTieStartTick = -1;
           lastNoteOrTieEndTick = -1;
           break;
@@ -806,7 +892,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           // tuning folds into the note pitch like the N-SPC law.
           if (driver == SourceDriver::CapcomSnes && mn == "Volume" && event.operandBytes >= 1) {
             HubControlPoint point;
-            point.tick = event.tick;
+            point.tick = evTick;
             point.param = HubLevelParam::Volume;
             point.value = std::clamp(akseq::codec::snes::mmx2VolumeScalarFor(event.raw[0]) / 255.0, 0.0, 1.0);
             track.controls.push_back(point);
@@ -816,7 +902,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           if (driver == SourceDriver::CapcomSnes && mn == "MasterVolume" &&
               event.operandBytes >= 1) {
             HubControlPoint point;
-            point.tick = event.tick;
+            point.tick = evTick;
             point.param = HubLevelParam::Expression;
             point.value = std::clamp(akseq::codec::snes::mmx2VolumeScalarFor(event.raw[0]) / 255.0, 0.0, 1.0);
             track.controls.push_back(point);
@@ -829,7 +915,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             // so the hub pan is operand/127.5 — the old (operand-128)/127 mirrored it, the
             // user's "panning seems to be opposite of what it should be".
             HubControlPoint point;
-            point.tick = event.tick;
+            point.tick = evTick;
             point.param = HubLevelParam::Pan;
             point.value =
                 std::clamp(static_cast<double>(static_cast<std::int8_t>(event.raw[0])) / 127.5,
@@ -841,7 +927,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           if (driver == SourceDriver::CapcomSnes && mn == "EchoOnOff" &&
               event.operandBytes >= 1) {
             HubControlPoint point;
-            point.tick = event.tick;
+            point.tick = evTick;
             point.param = HubLevelParam::ReverbSend;
             point.value = (event.raw[0] & 1) != 0 ? 1.0 : 0.0;
             track.controls.push_back(point);
@@ -863,23 +949,28 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             const int lfoType = event.raw[0];
             const int lfoAmount = event.raw[1];
             if (lfoType == 2) {
+              // Main loop `$030F: ADC $B0, #$80` alternates sequencer/LFO updates every 8 ms Timer-0 tick -> 62.5 Hz (1024 phase units = 16.384s).
               mmx2LfoRateHz = static_cast<double>(lfoAmount) * (1000.0 / 16384.0);
             } else if (lfoType == 0) {
               mmx2VibratoDepth127 = static_cast<double>(std::min(lfoAmount, 127));
             } else if (lfoType == 1) {
               mmx2TremoloDepth127 = static_cast<double>(std::min(lfoAmount, 127));
+            } else if (lfoType == 3) {
+              // Type 3 bit 0 == 0 clears reset-on-note ($0100+X bit 4) -> free-running across notes.
+              mmx2LfoFreeRunning = ((lfoAmount & 1) == 0);
             } else {
-              // Type 3 is reset-on-note; the engine's oscillator already restarts at its lane point.
               break;
             }
             HubVibrato vib;
-            vib.tick = event.tick;
+            vib.tick = evTick;
             vib.rateHz = mmx2LfoRateHz;
-            vib.depthCents = mmx2VibratoDepth127 * (1200.0 / 127.0);
-            vib.shape = 0;  // the driver's LFO is a sine
+            // Hardware `$0CB1..$0CE0` triangle wave: +/- (255/256) * (24 * depth / 256) semitones; engine uses depthCents * 0.5.
+            vib.depthCents = mmx2VibratoDepth127 * (255.0 / 256.0) * (4800.0 / 256.0);
+            vib.shape = 1;  // triangle wave ($0CBC..$0CC0)
+            vib.freeRunning = mmx2LfoFreeRunning;
             track.vibratos.push_back(vib);
             ++projectedVibratoPoints;
-            if (lfoType == 1 || lfoType == 2) {
+            if (lfoType == 1 || lfoType == 2 || lfoType == 3) {
               // TREMOLO DEPTH FROM THE DRIVER'S VOLUME CURVE (VGMTrans calculateTremoloScalarAtTroughV2).
               // Peak is nominal (250/255) and the trough attenuates by depthDb.
               const int depth = static_cast<int>(mmx2TremoloDepth127);
@@ -903,10 +994,11 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
                 }
               }
               HubTremolo trem;
-              trem.tick = event.tick;
+              trem.tick = evTick;
               trem.rateHz = mmx2LfoRateHz * 2.0;  // VGMTrans kTremoloBaseHz = 2 * kLfoStepHz
               trem.depthDb = depthDb;
-              trem.shape = 0;
+              trem.shape = 1;  // hardware $0BC8 triangle starting at 0 dB peak -> trough -> 0 dB
+              trem.freeRunning = mmx2LfoFreeRunning;
               track.tremolos.push_back(trem);
             }
             break;

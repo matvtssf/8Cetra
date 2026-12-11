@@ -4896,7 +4896,12 @@ std::shared_ptr<const AkaoBank> buildMmx2SpcBankForImport(
     // $10B0/4096) against unity 96) and a mid-round slip of 168 - ... that made every row two
     // octaves low (the owner's "gibberish, it's not a song").
     constexpr double kMmx2PitchReferenceKey = 96.0;
-    const double rootKeyExact = 192.0 - 12.0 * std::log2(static_cast<double>(ins.pitch));
+    // Exact unity root constant from $0CE6..$0D85 disassembly:
+    //   $0CE6 DEC Y shifts note_int by -1 (+1 semitone to root), and semTab[0] = $085F (2143) vs
+    //   $0800 (2048) adds -12*log2(2143/2048) = +0.21500638 semitones.
+    static const double kMmx2RootConstant =
+        192.0 + 1.0 - 12.0 * std::log2(2143.0 / 2048.0);
+    const double rootKeyExact = kMmx2RootConstant - 12.0 * std::log2(static_cast<double>(ins.pitch));
     const double mmx2St = kMmx2PitchReferenceKey - rootKeyExact;
     art.driverPitchSemitones = mmx2St;
     art.driverReferenceKey = kMmx2PitchReferenceKey;
@@ -4907,27 +4912,10 @@ std::shared_ptr<const AkaoBank> buildMmx2SpcBankForImport(
     art.unityKey = std::clamp(96 - totalInt, 0, 127);
     art.fineTuneCents = totalCents + transcoded.loopPitchCorrectionCents;
     art.loopPitchCorrectionCents = transcoded.loopPitchCorrectionCents;
-    // THE OVER-RATE ROWS ARE PERCUSSION, AND THE LINEAR FORMULA EXTRAPOLATES THEM WRONG.
-    // The Title Screen snapshot's own DSP block is captured at tick 24; the Mesen live run of
-    // the Title song shows the cymbal voice (track 6 -> voice 1, program 40, row pitch $1210)
-    // at **P=$1090** for key 82. The formula `root = 192 - 12*log2(pitch)` would put that row at
-    // root 45.9 and the engine then clamps it to `$3FD0` - about two octaves above the hardware,
-    // the owner's "some samples are wrong". 82 - 12*log2($1090/$1000) = 81.4, so the over-rate
-    // rows (pitch >= $1000: $1200/$1210) carry root 81. The residual is ~57c, smaller than the
-    // ~2 octaves; the exact fractional root can be pinned once a cymbal hit is captured at a
-    // known key. The fine tuning is zero because the native engine zeroes the PSX residue.
-    // THE CYMBAL FAMILY IS FIXED-PITCH PERCUSSION. The live DSP PITCH for the $1200/$1210 rows stays near
-    // $1000-$1090 across keys 77-90 while the sequencer's keys span octaves; no per-row root can track that.
-    // Mark the rows so the projection plays them at unity, and leave their root on the formula.
-    art.fixedPitch = ins.pitch >= 0x1200 && ins.pitch <= 0x121F;
-    // THE CYMBAL ROOT-81 OVERRIDE WAS OVERSET AND IS GONE (2026-12-10). It was derived from the
-    // Title snapshot's voice-1 P=$1090, but that voice is STOPPED at tick 24 (prog cell 0) and the
-    // register is a stale write from an earlier note. A corpus audit against every snapshot's live
-    // DSP PITCH shows the $1200/$1210 rows at root 81 are 3-4 octaves FLAT at the other songs' keys
-    // (e.g. key 84 -> P 4860 vs the live clamped $3FFF), which is the owner's "tuning for all songs
-    // is bad". The formula root (192 - 12*log2(pitch) = 45.9 for $1210) clamps to $3FD0 and matches
-    // the live registers at those keys; the Title key-82 spectrum difference is the sample/loop
-    // content, not the row root. Do not re-add a per-song root from a stopped voice.
+    // All MMX2 rows follow the linear pitch multiplier + S-DSP 14-bit VxPITCH wraparound
+    // (disassembled from $0CE6..$0D84 and verified 78/78 bit-exact across 32 SPCs, including
+    // cymbal rows $1210 wrapping $8FB0 -> $0FB0 at key 84 and $CB70 -> $0B70 at key 90).
+    art.fixedPitch = false;
 
 
     const std::string name = "Instrument " + std::to_string(prog);

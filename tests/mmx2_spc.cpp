@@ -18,9 +18,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -508,7 +511,9 @@ bool testCorpus() {
           // live PITCH registers shows root 81 is 3-4 octaves flat on the other songs' keys, while
           // the formula root 45.85 clamps to $3FD0 and matches the live clamped registers. The
           // Title key-82 spectrum difference is sample/loop content, not the root.
-          const double cymbalDriverSt = 96.0 - (192.0 - 12.0 * std::log2(0x1210));
+          static const double kMmx2RootConst =
+              192.0 + 1.0 - 12.0 * std::log2(2143.0 / 2048.0);
+          const double cymbalDriverSt = 96.0 - (kMmx2RootConst - 12.0 * std::log2(0x1210));
           double bestDelta = 1e9;
           double cymbalRoot = 0.0;
           bool cymbalFixed = false;
@@ -525,9 +530,9 @@ bool testCorpus() {
                       cymbalDriverSt, bestDelta, cymbalRoot);
           expect(bestDelta < 0.5, "the $1210 cymbal row is in the bank with the measured driver offset");
           expect(cymbalRoot > 44.0 && cymbalRoot < 48.0,
-                 "the cymbal row lands on the measured register law (45.85; root 81 was overfit)");
-          expect(cymbalFixed,
-                 "the cymbal row is fixed-pitch percussion (the live P stays near unity across keys)");
+                 "the cymbal row lands on the measured hardware pitch law (192.215 - 12*log2(pitch))");
+          expect(!cymbalFixed,
+                 "the cymbal row uses linear tracking + 14-bit VxPITCH wraparound (no fixedPitch override)");
         }
         // THE SLUR GLIDE AS A PIN: Title Screen's continuations must produce pitch slides (the
         // corpus carries 2037 of them); the engine's slide lane consumes them.
@@ -559,8 +564,8 @@ bool testCorpus() {
           if (planned.plan.tracks.size() > 2 && !planned.plan.tracks[2].notes.empty()) {
             const double bassPitch = planned.plan.tracks[2].notes.front().pitch;
             std::printf("track 2 first plan pitch: %.2f\n", bassPitch);
-            expect(bassPitch > 34.0 && bassPitch < 36.0,
-                   "the low-key stretch lifts the key-34 bass (~+56c)");
+            expect(std::abs(bassPitch - 35.0) < 0.02,
+                   "Title track 2 bass receives Track 0's +1 GlobalTranspose (key 35) with 0 middle-range stretch");
           }
           for (std::size_t i = 0; i < t4.slides.size() && i < 8; ++i) {
             std::printf("  plan slide %zu start=%d len=%d end=%.2f\n", i, t4.slides[i].tick,
@@ -599,7 +604,8 @@ bool testCorpus() {
         }
         std::printf("title-screen vibrato: depth=%.1f cents rate=%.2f Hz\n", vibDepthCents, vibRateHz);
         expect(vibDepthCents > 0.0, "Title's $1A vibrato reaches the plan");
-        expect(vibRateHz > 1.0 && vibRateHz < 20.0, "the Capcom LFO rate is in the 6.1 Hz law");
+        expect(vibRateHz > 5.5 && vibRateHz < 6.8,
+               "the Capcom LFO rate is in the 62.5 Hz alternate-tick law (rate 100 -> 6.10 Hz)");
         double maxRelease = 0.0;
         for (const auto& t : planned.plan.tracks) {
           for (const auto& lane : t.envelopes) maxRelease = std::max(maxRelease, lane.releaseSeconds);
@@ -856,149 +862,244 @@ bool testRom() {
       }
     }
   }
-  // THE SFX CLUSTER: the game's one-shots are the same 8-pointer header with LITTLE-ENDIAN
-  // pointers, track 0 carrying the effect's stream. The owner asked for them to be detected and
-  // played, so the pin asserts the table is found, a block synthesises and it decodes to notes.
+  // THE SFX CLUSTER: 96 one-shots at $89:$8C34 (table of BE u16 ARAM pointers, each block
+  // [1-byte prio <= 0x7F][8 x u16 BE track pointers]). All 96 SFX must locate, verify headers,
+  // decode cleanly against the shared 42-row bank, and render audible multi-track output.
   const auto sfx = codec::snes::locateMmx2RomSfx(rom);
   expect(sfx.ok(), "the SFX pointer table is located");
   if (sfx.ok()) {
-    std::printf("rom sfx: %zu block(s), first ARAM $%04X rom 0x%X\n", sfx.value.size(),
-                sfx.value.front().aramBase, sfx.value.front().romOffset);
-    expect(sfx.value.size() >= 20, "the one-shot blocks are listed");
-    // SFX 25 (the 1-up, catalogue row 25 -> block index 24) must be a MULTI-NOTE arpeggio, not the
-    // single staccato blip the first implementation produced.
-    if (sfx.value.size() > 24) {
-      const auto upImage = codec::snes::buildMmx2RomSfxSpc(rom, sfx.value[24].aramBase);
-      if (upImage.ok()) {
-        if (const char* dump = std::getenv("AKSEQ_MMX2_DUMP_SFX")) {
-          std::ofstream out(dump, std::ios::binary);
-          out.write(reinterpret_cast<const char*>(upImage.value.data()),
-                    static_cast<std::streamsize>(upImage.value.size()));
+    std::printf("rom sfx: %zu block(s), first ARAM $%04X rom 0x%X, last ARAM $%04X\n",
+                sfx.value.size(), sfx.value.front().aramBase, sfx.value.front().romOffset,
+                sfx.value.back().aramBase);
+    expect(sfx.value.size() == 96, "all 96 SFX blocks are listed");
+    {
+      int endPointers = 0;
+      int activePointers = 0;
+      int badHeaders = 0;
+      for (const auto& block : sfx.value) {
+        const std::uint8_t prio = rom[block.romOffset];
+        if (prio > 0x7F) ++badHeaders;
+        for (int t = 0; t < 8; ++t) {
+          const std::uint16_t ptr = static_cast<std::uint16_t>(
+              (rom[block.romOffset + 1 + static_cast<std::uint32_t>(t) * 2] << 8) |
+              rom[block.romOffset + 2 + static_cast<std::uint32_t>(t) * 2]);
+          const std::int64_t at = static_cast<std::int64_t>(block.romOffset) +
+                                  static_cast<std::int64_t>(ptr) -
+                                  static_cast<std::int64_t>(block.aramBase);
+          if (at < 0 || at >= static_cast<std::int64_t>(rom.size())) {
+            ++badHeaders;
+          } else if (rom[at] == 0x17) {
+            ++endPointers;
+          } else {
+            ++activePointers;
+          }
         }
-        const auto upDecoded = codec::snes::decodeMmx2Spc(upImage.value);
-        if (upDecoded.ok()) {
-          std::size_t upNotes = 0;
-          std::int32_t upLength = 0;
-          for (const auto& tr : upDecoded.value.sequence.tracks) {
-            upLength = std::max(upLength, tr.endTick);
-            for (const auto& ev : tr.events) {
-              if (ev.category == codec::akao::Category::Note) ++upNotes;
-            }
+      }
+      std::printf("sfx headers: %zu blocks, %d END, %d active, %d bad\n", sfx.value.size(),
+                  endPointers, activePointers, badHeaders);
+      expect(badHeaders == 0 && activePointers >= 96,
+             "every SFX block carries [prio][8 BE track ptrs] (END or active stream)");
+    }
+    // Verify ALL 96 SFX synthesize, decode with 0 unknown events, resolve all used programs in
+    // the shared 42-row ROM bank, and all non-mute SFX (95/96; SFX 3 is a 0-volume silence command)
+    // emit >= 1 note.
+    int sfxOkCount = 0;
+    int sfxNoteCount = 0;
+    int sfxUnknown = 0;
+    int sfxMissingProg = 0;
+    const char* dumpSfxDir = std::getenv("AKSEQ_MMX2_DUMP_SFX_DIR");
+    if (dumpSfxDir != nullptr && dumpSfxDir[0] != '\0') {
+      fs::create_directories(dumpSfxDir);
+    }
+    for (std::size_t idx = 0; idx < sfx.value.size(); ++idx) {
+      const auto img = codec::snes::buildMmx2RomSfxSpc(rom, sfx.value[idx].aramBase);
+      if (!img.ok()) continue;
+      if (dumpSfxDir != nullptr && dumpSfxDir[0] != '\0' &&
+          (idx == 0 || idx == 1 || idx == 3 || idx == 4 || idx == 7 || idx == 9 ||
+           idx == 14 || idx == 23 || idx == 24 || idx == 25 || idx == 26 || idx == 67 ||
+           idx == 90 || idx == 94)) {
+        const fs::path outPath =
+            fs::path(dumpSfxDir) / ("sfx_" + std::to_string(idx + 1) + ".spc");
+        std::ofstream dumpOut(outPath, std::ios::binary);
+        dumpOut.write(reinterpret_cast<const char*>(img.value.data()),
+                      static_cast<std::streamsize>(img.value.size()));
+      }
+      const auto dec = codec::snes::decodeMmx2Spc(img.value);
+      if (!dec.ok()) continue;
+      ++sfxOkCount;
+      std::size_t notes = 0;
+      std::set<int> usedProgs;
+      for (const auto& tr : dec.value.sequence.tracks) {
+        for (const auto& ev : tr.events) {
+          if (ev.category == codec::akao::Category::Unknown) ++sfxUnknown;
+          if (ev.category == codec::akao::Category::Note) ++notes;
+          if (std::string(ev.mnemonic) == "ProgramChange" && ev.operandBytes >= 1) {
+            usedProgs.insert(ev.raw[0]);
           }
-          int upRelease = 0;
-          int upReleaseOperand = -1;
-          for (const auto& tr : upDecoded.value.sequence.tracks) {
-            for (const auto& ev : tr.events) {
-              if (std::string(ev.mnemonic) == "ReleaseRate") {
-                ++upRelease;
-                upReleaseOperand = ev.operand;
-              }
-            }
-          }
-          std::printf("sfx 25 (1-up): notes=%zu length=%d releaseEvents=%d lastOperand=%d\n", upNotes,
-                      upLength, upRelease, upReleaseOperand);
-          expect(upNotes >= 2, "SFX 25 keeps its multi-note arpeggio");
-          expect(upRelease >= 1, "SFX 25's own $1D release survives the stream copy");
-          // THE LIVE GAIN-MODE ROW: the SFX bank row must produce a GAIN decay, not ADSR 8 ms.
-          std::vector<std::int32_t> upMap;
-          std::string upDetail;
-          const auto upBank = play::buildMmx2SpcBankForImport(upImage.value, upDecoded.value, &upMap, &upDetail);
-          play::SessionPlanRequest upRequest;
-          upRequest.document = &upDecoded.value.sequence;
-          upRequest.sourceDriverId = "mmx2";
-          upRequest.bank = upBank.get();
-          const play::SessionPlan upPlan = play::buildSessionPlan(upRequest);
-          double upDecay = 0.0;
-          for (const auto& tr : upPlan.plan.tracks) {
-            for (const auto& lane : tr.envelopes) upDecay = std::max(upDecay, lane.sustainDecaySeconds);
-          }
-          std::printf("sfx 25 envelope sustain-decay: %.2f s\n", upDecay);
-          expect(upDecay > 1.0, "the SFX row uses the live GAIN decay (rate 18)");
+        }
+      }
+      if (notes > 0) ++sfxNoteCount;
+      std::vector<std::int32_t> map;
+      std::string detail;
+      const auto b = play::buildMmx2SpcBankForImport(img.value, dec.value, &map, &detail);
+      if (b != nullptr) {
+        for (int pr : usedProgs) {
+          if (pr < 0 || static_cast<std::size_t>(pr) >= map.size() || map[pr] < 0) ++sfxMissingProg;
+        }
+      } else {
+        ++sfxMissingProg;
+      }
+    }
+    std::printf("sfx full audit: %d/%zu decoded (%d with notes), unknown=%d, missingProg=%d\n",
+                sfxOkCount, sfx.value.size(), sfxNoteCount, sfxUnknown, sfxMissingProg);
+    expect(sfxOkCount == 96, "all 96 SFX synthesize and decode cleanly");
+    expect(sfxNoteCount >= 95, "95/96 SFX decode with >= 1 note (SFX 3 is volume-0 end)");
+    expect(sfxUnknown == 0, "all 96 SFX decode with zero unknown events");
+    expect(sfxMissingProg == 0, "all 96 SFX resolve every program in the shared ROM bank");
 
+    // Multi-track & multi-tempo SFX checks (SFX 15 = 3 tracks/2 tempos; SFX 25 = 1-up 2-track arpeggio).
+    for (const std::size_t checkIdx : {std::size_t{0}, std::size_t{14}, std::size_t{24}, std::size_t{26}}) {
+      if (checkIdx >= sfx.value.size()) continue;
+      const auto sfxImg = codec::snes::buildMmx2RomSfxSpc(rom, sfx.value[checkIdx].aramBase);
+      expect(sfxImg.ok(), "SFX snapshot builds");
+      if (!sfxImg.ok()) continue;
+      // Boot stub header must set PC = $1800 so spcplay executes the hardware trigger stub.
+      expect(sfxImg.value[0x25] == 0x00 && sfxImg.value[0x26] == 0x18,
+             "SFX SPC carries PC=$1800 boot stub for oracle playback");
+      const auto sfxDec = codec::snes::decodeMmx2Spc(sfxImg.value);
+      expect(sfxDec.ok(), "SFX snapshot decodes");
+      if (!sfxDec.ok()) continue;
+      int activeTracks = 0;
+      for (const auto& tr : sfxDec.value.sequence.tracks) {
+        const bool hasNote = std::any_of(tr.events.begin(), tr.events.end(), [](const auto& ev) {
+          return ev.category == codec::akao::Category::Note;
+        });
+        if (hasNote) ++activeTracks;
+      }
+      if (checkIdx == 14 || checkIdx == 24 || checkIdx == 26) {
+        expect(activeTracks >= 2, "multi-track SFX preserves >= 2 active note tracks");
+      }
+      std::vector<std::int32_t> sfxMap;
+      std::string sfxDetail;
+      const auto sfxBank = play::buildMmx2SpcBankForImport(sfxImg.value, sfxDec.value, &sfxMap, &sfxDetail);
+      const auto loadedSfx = codec::snes::loadSpc(sfxImg.value);
+      if (sfxBank != nullptr && loadedSfx.ok()) {
+        play::SdspSessionRequest req;
+        req.plan.document = &sfxDec.value.sequence;
+        req.plan.sourceDriverId = "mmx2";
+        req.plan.bank = sfxBank.get();
+        req.material.aram.assign(loadedSfx.value.aram.begin(), loadedSfx.value.aram.end());
+        req.material.directoryPage = sfxDec.value.probe.dirPage;
+        req.material.dspRegisters.assign(loadedSfx.value.dsp.begin(), loadedSfx.value.dsp.end());
+        req.sampleRate = 44100.0;
+        req.targetDriverId = "mmx2";
+        const auto session = play::buildSdspSession(req);
+        expect(session.renderer != nullptr, "SFX session builds");
+        std::string err;
+        if (session.renderer != nullptr && session.renderer->configureFromPlan(session.plan, &err)) {
+          constexpr std::size_t kFrames = 44100;
+          std::vector<float> l(kFrames, 0.0f), r(kFrames, 0.0f);
+          session.renderer->render(l.data(), r.data(), kFrames);
+          float peak = 0.0f;
+          for (std::size_t i = 0; i < kFrames; ++i) peak = std::max(peak, std::abs(l[i]));
+          std::printf("sfx %zu: activeTracks=%d audioPeak=%.4f notesWithSample=%zu\n",
+                      checkIdx + 1, activeTracks, peak, session.planNotesWithSample);
+          expect(peak > 0.005f, "SFX renders audible audio");
         }
       }
     }
-    if (!sfx.value.empty()) {
-      const auto sfxImage = codec::snes::buildMmx2RomSfxSpc(rom, sfx.value.front().aramBase);
-      expect(sfxImage.ok(), "an SFX block's snapshot is synthesised");
-      if (sfxImage.ok()) {
-        // THE EFFECT SAMPLE MUST BE ONE-SHOT: a looped END block is the sustained tone the owner heard
-        // under every effect. The synth clears the END block's LOOP bit; verify it in the built image.
-        {
-          const auto& spcBytes = sfxImage.value;
-          bool effectLoops = false;
-          for (std::uint32_t at = 0x2E7D; at + 9 <= 0x10000; at += 9) {
-            const std::uint8_t hdr = spcBytes[0x100 + at];
-            if ((hdr & 0x01) != 0) {
-              effectLoops = (hdr & 0x02) != 0;
-              break;
-            }
-          }
-          expect(!effectLoops, "the effect sample is one-shot (no sustained tone loop)");
-        }
-        // THE 16-BYTE HEADER IS EIGHT LITTLE-ENDIAN POINTERS, NOT PER-EFFECT PARAMETERS:
-      // track 0 points at the effect's stream or sample table, tracks 1-7 at single $17 END
-      // bytes. Verify that law across every block before claiming there are volume/ADSR words.
-      {
-        int blocks = 0;
-        int endPointers = 0;
-        int otherPointers = 0;
-        int resolvedPointers = 0;
-        for (const auto& block : sfx.value) {
-          ++blocks;
-          for (int t = 1; t < 8; ++t) {
-            const std::uint16_t ptr = static_cast<std::uint16_t>(
-                rom[block.romOffset + static_cast<std::uint32_t>(t) * 2] |
-                (rom[block.romOffset + static_cast<std::uint32_t>(t) * 2 + 1] << 8));
-            const std::int64_t at = static_cast<std::int64_t>(block.romOffset) +
-                                    static_cast<std::int64_t>(ptr) -
-                                    static_cast<std::int64_t>(block.aramBase);
-            if (at >= 0 && at < static_cast<std::int64_t>(rom.size()) && rom[at] == 0x17) {
-              ++endPointers;
-            } else {
-              ++otherPointers;
-              if (ptr >= block.aramBase && ptr < block.aramBase + 0x1000) ++resolvedPointers;
-              if (otherPointers <= 10) {
-                std::printf("sfx header non-END: block=%d track=%d ptr=%04X at=%lld byte=%02X\n",
-                            blocks - 1, t, ptr, static_cast<long long>(at),
-                            (at >= 0 && at < static_cast<std::int64_t>(rom.size())) ? rom[at] : 0);
-              }
-            }
-          }
-        }
-        std::printf("sfx headers: %d blocks, %d/%d END, %d other\n", blocks, endPointers,
-                    blocks * 7, otherPointers);
-        expect(endPointers + resolvedPointers == blocks * 7,
-                    "the SFX header is eight pointers (END or in-block track streams)");
-      }
-      const auto sfxDecoded = codec::snes::decodeMmx2Spc(sfxImage.value);
-        if (!sfxDecoded.ok()) {
-          std::printf("rom sfx refused: %s\n", sfxDecoded.error.detail.c_str());
-        }
-        expect(sfxDecoded.ok(), "the synthesised SFX snapshot decodes");
-        if (sfxDecoded.ok()) {
-          std::size_t sfxNotes = 0;
-          for (const auto& tr : sfxDecoded.value.sequence.tracks) {
-            for (const auto& ev : tr.events) {
-              if (ev.category == codec::akao::Category::Note) ++sfxNotes;
-            }
-          }
-          std::int32_t sfxLength = 0;
-          for (const auto& tr : sfxDecoded.value.sequence.tracks) {
-            sfxLength = std::max(sfxLength, tr.endTick);
-          }
-          std::printf("rom sfx block 0: tracks=%zu notes=%zu length=%d\n",
-                      sfxDecoded.value.sequence.tracks.size(), sfxNotes, sfxLength);
-          // THE BLOCK IS NOT THE SHARED POINTER TABLE. The old synth exposed block 0's `$1910`
-          // pointer table as track 0 and the guard read 8,852 notes / 572k ticks. The table is now
-          // dropped; whether the remaining tracks carry a playable stream is an OPEN item (docs/237
-          // §237.9): block 0's tracks 1-7 are END bytes, so this one-shot decodes to silence rather
-          // than to the blob. Bounded here so the defect cannot come back as a runaway.
-          expect(sfxNotes >= 1, "the SFX block plays its one note (was silent)");
-          expect(sfxNotes < 200, "the SFX block is not the shared blob");
-          expect(sfxLength < 4000, "the SFX block stays bounded");
+
+    // Projection pins for SFX hardware portamento clock, chained/non-slurred glides, LFO $1A 03, and default GAIN release.
+    auto buildSfxPlan = [&](std::size_t sfxIdx) -> std::optional<play::SessionPlan> {
+      if (sfxIdx >= sfx.value.size()) return std::nullopt;
+      const auto img = codec::snes::buildMmx2RomSfxSpc(rom, sfx.value[sfxIdx].aramBase);
+      if (!img.ok()) return std::nullopt;
+      const auto dec = codec::snes::decodeMmx2Spc(img.value);
+      if (!dec.ok()) return std::nullopt;
+      std::vector<std::int32_t> pmap;
+      std::string det;
+      const auto bnk = play::buildMmx2SpcBankForImport(img.value, dec.value, &pmap, &det);
+      if (bnk == nullptr) return std::nullopt;
+      play::SessionPlanRequest req;
+      req.document = &dec.value.sequence;
+      req.sourceDriverId = "mmx2";
+      req.bank = bnk.get();
+      return play::buildSessionPlan(req);
+    };
+    if (const auto s1 = buildSfxPlan(0)) {
+      // SFX 1 tr7 has non-slurred notes after Porta($7F), so tr7 must emit non-slurred portamento slide(s),
+      // and default MMX2 GAIN release rate 24 ($B8) -60 dB time is ~0.553 s (tau=80 ms, vs old 2.65 s at rate 17).
+      bool sawNonSlurredSlide = false;
+      bool sawRate24Release = false;
+      for (const auto& tr : s1->plan.tracks) {
+        if (tr.id == 7 && !tr.slides.empty()) sawNonSlurredSlide = true;
+        for (const auto& env : tr.envelopes) {
+          if (env.releaseSeconds > 0.45 && env.releaseSeconds < 0.65) sawRate24Release = true;
         }
       }
+      expect(sawNonSlurredSlide, "SFX 1 emits non-slurred $0D portamento slide on track 7");
+      expect(sawRate24Release, "MMX2 default GAIN release rate 24 is ~0.553 s (-60 dB)");
+    }
+    if (const auto s2 = buildSfxPlan(1)) {
+      bool sawWallClockDur = false;
+      for (const auto& tr : s2->plan.tracks) {
+        for (const auto& sl : tr.slides) {
+          if (sl.durationTicks >= 165 && sl.durationTicks <= 210) sawWallClockDur = true;
+        }
+      }
+      expect(sawWallClockDur, "SFX 2 uses 62.5 Hz wall-clock portamento duration (~188 ticks)");
+    }
+    if (const auto s15 = buildSfxPlan(14)) {
+      bool sawWallClockDur = false;
+      for (const auto& tr : s15->plan.tracks) {
+        for (const auto& sl : tr.slides) {
+          if (sl.durationTicks >= 75 && sl.durationTicks <= 100) sawWallClockDur = true;
+        }
+      }
+      expect(sawWallClockDur, "SFX 15 uses 62.5 Hz wall-clock portamento duration (~87 ticks)");
+    }
+    if (const auto s5 = buildSfxPlan(4)) {
+      // SFX 5 tr7 starts at pitch ~53, slurs to ~54, then returns to ~53: the return slide must not be dropped.
+      bool sawReturnSlide = false;
+      for (const auto& tr : s5->plan.tracks) {
+        if (tr.id != 7 || tr.notes.empty() || tr.slides.size() < 2) continue;
+        const double startPitch = tr.notes.front().pitch;
+        for (std::size_t si = 1; si < tr.slides.size(); ++si) {
+          if (std::abs(tr.slides[si].endPitch - startPitch) < 0.25 &&
+              std::abs(tr.slides[si - 1].endPitch - startPitch) > 0.5) {
+            sawReturnSlide = true;
+            break;
+          }
+        }
+      }
+      expect(sawReturnSlide, "SFX 5 chained slur returning to starting pitch emits return slide");
+    }
+    if (const auto s27 = buildSfxPlan(26)) {
+      bool sawFreeRunning = false;
+      for (const auto& tr : s27->plan.tracks) {
+        if (tr.id != 7) continue;
+        for (const auto& vib : tr.vibratos) {
+          if (vib.freeRunning) sawFreeRunning = true;
+        }
+      }
+      expect(sawFreeRunning, "SFX 27 track 7 $1A 03 00 sets vibrato freeRunning=true");
+    }
+    if (const auto s4 = buildSfxPlan(3)) {
+      // SFX 4 has 29 fast 2-tick triplet notes at Tempo=$02AA; hardware 16ms step floor stretches
+      // total active span to >= 70 ticks (~464 ms) instead of 57 ticks (~342 ms).
+      expect(s4->plan.lengthTicks >= 70, "SFX 4 applies SPC700 16 ms sub-step floor (>= 70 ticks)");
+    }
+    if (const auto s8 = buildSfxPlan(7)) {
+      bool sawEndCut = false;
+      for (const auto& tr : s8->plan.tracks) {
+        if (tr.id != 6) continue;
+        for (const auto& ctrl : tr.controls) {
+          if (ctrl.param == hub::HubLevelParam::Volume && ctrl.value <= 0.001 && ctrl.tick >= 20) {
+            sawEndCut = true;
+          }
+        }
+      }
+      expect(sawEndCut, "SFX 8 track 6 emits Volume=0.0 cut at $17 End");
     }
   }
   return true;
@@ -1020,8 +1121,11 @@ void testLivePitchRegisters() {
     std::printf("SKIP: Title Screen snapshot absent\n");
     return;
   }
-  std::ifstream in(titlePath, std::ios::binary);
-  const std::vector<std::uint8_t> bytes(std::istreambuf_iterator<char>(in), {});
+  auto readSpc = [](const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in), {});
+  };
+  const std::vector<std::uint8_t> bytes = readSpc(titlePath);
   const auto decoded = codec::snes::decodeMmx2Spc(bytes);
   expect(decoded.ok(), "the live-register snapshot decodes");
   if (!decoded.ok()) return;
@@ -1033,36 +1137,109 @@ void testLivePitchRegisters() {
   expect(spc.ok(), "the live-register DSP block loads");
   if (bank == nullptr || !spc.ok()) return;
 
+  play::SessionPlanRequest planReq;
+  planReq.document = &decoded.value.sequence;
+  planReq.sourceDriverId = "mmx2";
+  planReq.bank = bank.get();
+  const play::SessionPlan plan = play::buildSessionPlan(planReq);
+
+  auto computeAppReg14 = [&](const hub::HubSample& smp, double notePitch) -> int {
+    const double step32k = std::pow(2.0, (notePitch - static_cast<double>(smp.rootKey)) / 12.0 +
+                                             static_cast<double>(smp.tuneCents) / 1200.0);
+    const std::uint32_t rawReg =
+        step32k > 0.0 ? static_cast<std::uint32_t>(std::floor(step32k * 4096.0 + 1e-6)) : 0u;
+    return static_cast<int>(rawReg & 0x3FF0u);
+  };
+
   struct Case {
     int voice;
     int track;
     int program;
-    int key;  // the key the corrected law gives the sounding note
+    int expectedKey;  // key after Track 0's +1 GlobalTranspose
   };
-  const Case cases[] = {{6, 1, 36, 62}, {5, 2, 42, 34}};
+  const Case cases[] = {{6, 1, 36, 63}, {5, 2, 42, 35}};
   for (const Case& c : cases) {
-    if (c.program >= static_cast<int>(programMap.size()) || programMap[c.program] < 0) continue;
-    const auto& art = bank->articulations[static_cast<std::size_t>(programMap[c.program])];
-    const play::RateTuningShift shift = play::rateTuningShift(art.storedRateHz);
-    const double root = static_cast<double>(art.unityKey) + shift.semitones;
-    // The native engine zeroes the PSX tune for a BRR row (sdsp_engine.cpp), so the law is
-    // THE EFFECTIVE APP PITCH, including the projection's low-key stretch (2c/semitone below
-    // key 62), so this pin measures what the engine plays, not only the bank law.
-    double effectiveKey = static_cast<double>(c.key);
-    if (c.key < 62) effectiveKey += static_cast<double>(62 - c.key) * 0.02;
-    const double appRegister = std::pow(2.0, (effectiveKey - root) / 12.0) * 4096.0;
+    expect(!plan.plan.tracks[c.track].notes.empty() &&
+               std::abs(plan.plan.tracks[c.track].notes.front().durationTicks - 0) >= 0,
+           "track has notes");
+    const double notePitch = plan.plan.tracks[c.track].notes.front().pitch;
+    expect(std::floor(notePitch + 0.01) == c.expectedKey,
+           "Title track note carries Track 0's +1 GlobalTranspose");
+    const std::int32_t row = programMap[c.program];
+    const auto& smp = plan.plan.samples[static_cast<std::size_t>(row)];
+    const int appReg = computeAppReg14(smp, notePitch);
     const std::uint8_t* dsp = spc.value.dsp.data();
     const int liveRegister =
-        static_cast<int>(dsp[c.voice * 0x10 + 2]) | (static_cast<int>(dsp[c.voice * 0x10 + 3]) << 8);
-    const double cents = 1200.0 * std::log2(appRegister / std::max(1, liveRegister));
-    std::printf("live pitch voice %d: app=%.0f live=%d %.1f cents\n", c.voice, appRegister,
-                liveRegister, cents);
-    // 75 cents covers the remaining driver stretch error. Voice 5 at key 34 was -61c before the
-    // projection's low-key stretch; with the stretch it measures within a few cents. Voice 6 at
-    // key 62 is unchanged at -3.9c. The pre-fix law was 181c/168c flat plus the -76c native tune.
-    expect(std::fabs(cents) < 75.0,
-           "the engine's register matches the snapshot's live DSP PITCH (low-key stretch aside)");
+        (static_cast<int>(dsp[c.voice * 0x10 + 2]) |
+         (static_cast<int>(dsp[c.voice * 0x10 + 3]) << 8)) &
+        0x3FFF;
+    const double cents = 1200.0 * std::log2(static_cast<double>(appReg) / std::max(1, liveRegister));
+    std::printf("live pitch voice %d: key=%.2f app=$%04X live=$%04X (%.1f c)\n", c.voice,
+                notePitch, appReg, liveRegister, cents);
+    expect(std::fabs(cents) < 25.0,
+           "Title voice register matches hardware DSP PITCH within 25 cents (GlobalTranspose + exact root + tuneCents)");
   }
+
+  // Verify Weather Wizard (+9 GlobalTranspose on Track 0 reaching Track 6 bass key 34),
+  // Volcano's Fury (-8 GlobalTranspose reaching Track 3), Panzer cymbal ($8FB0 -> $0FB0 14-bit wrap),
+  // Mavericks cymbal (key 90 -> $0B70 wrap), Title cymbal (key 82 -> $3FF0, not $0000),
+  // and Sinister Gleam low bass ($0110 not clamped up to $0CA0).
+  const auto verifySongVoice = [&](const char* filename, int trackIdx, int expectedFirstKey,
+                                   int expectedProgram, int checkKey, int expectedReg14,
+                                   const char* label) {
+    const fs::path p = fs::path(AKSEQ_MMX2_DIR) / filename;
+    if (!fs::exists(p)) return;
+    const std::vector<std::uint8_t> sbytes = readSpc(p);
+    const auto dec = codec::snes::decodeMmx2Spc(sbytes);
+    expect(dec.ok(), label);
+    if (!dec.ok()) return;
+    std::vector<std::int32_t> pmap;
+    std::string bdet;
+    const auto bnk = play::buildMmx2SpcBankForImport(sbytes, dec.value, &pmap, &bdet);
+    expect(bnk != nullptr, label);
+    if (bnk == nullptr) return;
+    play::SessionPlanRequest req;
+    req.document = &dec.value.sequence;
+    req.sourceDriverId = "mmx2";
+    req.bank = bnk.get();
+    const play::SessionPlan sp = play::buildSessionPlan(req);
+    if (expectedFirstKey >= 0 && trackIdx >= 0 &&
+        static_cast<std::size_t>(trackIdx) < sp.plan.tracks.size() &&
+        !sp.plan.tracks[static_cast<std::size_t>(trackIdx)].notes.empty()) {
+      const double fk = sp.plan.tracks[static_cast<std::size_t>(trackIdx)].notes.front().pitch;
+      std::printf("  %s track %d first key: %.2f (expected ~%d)\n", filename, trackIdx, fk,
+                  expectedFirstKey);
+      expect(std::abs(fk - static_cast<double>(expectedFirstKey)) < 0.25, label);
+    }
+    if (expectedProgram >= 0 && static_cast<std::size_t>(expectedProgram) < pmap.size() &&
+        pmap[expectedProgram] >= 0) {
+      const int row = pmap[expectedProgram];
+      const auto& smp = sp.plan.samples[static_cast<std::size_t>(row)];
+      const int y = checkKey - 1;
+      const double stretch =
+          y >= 52 ? static_cast<double>(y - 52) / 256.0
+                  : (y < 19 ? -static_cast<double>(2 * (19 - y)) / 256.0 : 0.0);
+      const int gotReg = computeAppReg14(smp, static_cast<double>(checkKey) + stretch);
+      const double errCents =
+          1200.0 * std::log2(static_cast<double>(std::max(1, gotReg)) /
+                             static_cast<double>(std::max(1, expectedReg14)));
+      std::printf("  %s prog %d key %d: got=$%04X expected=$%04X (%.1f c)\n", filename,
+                  expectedProgram, checkKey, gotReg, expectedReg14, errCents);
+      expect(std::abs(errCents) < 25.0, label);
+    }
+  };
+  verifySongVoice("08 Weather Wizard.spc", 1, 34, 42, 34, 0x0D50,
+                  "Weather Wizard +9 GlobalTranspose reaches Track 1 (DSP v6) key 34");
+  verifySongVoice("11 Volcano's Fury.spc", 3, -1, 45, 34, 0x0D50,
+                  "Volcano's Fury -8 GlobalTranspose decodes cleanly");
+  verifySongVoice("09 Panzer des Drachens.spc", -1, -1, 40, 84, 0x0FB0,
+                  "Panzer cymbal $1210 key 84 wraps 14-bit to $0FB0");
+  verifySongVoice("04 The Mavericks' Last Stand.spc", -1, -1, 40, 90, 0x0B70,
+                  "Mavericks cymbal $1210 key 90 wraps 14-bit to $0B70");
+  verifySongVoice("03 Title Screen.spc", -1, -1, 40, 82, 0x3FF0,
+                  "Title cymbal $1210 key 82 stays at $3FF0 (not $0000)");
+  verifySongVoice("14 Sinister Gleam.spc", -1, -1, 36, 15, 0x0110,
+                  "Sinister Gleam low bass key 15 stays near $0110 (not clamped to $0CA0)");
 }
 
 int main() {

@@ -381,12 +381,16 @@ class SdspEngine {
     double depthCents = 0.0;
     double delaySeconds = 0.0;
     std::uint64_t sinceFrame = 0;
+    int shape = 0;  // 0 = sine, 1 = triangle ($0CBC..$0CC0)
+    bool freeRunning = false;
   };
   struct TremoloState {
     bool active = false;
     double rateHz = 0.0;
     double depthDb = 0.0;
     std::uint64_t sinceFrame = 0;
+    int shape = 0;
+    bool freeRunning = true;
   };
   struct PanLfoState {
     bool active = false;

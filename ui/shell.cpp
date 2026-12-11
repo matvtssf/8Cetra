@@ -25254,13 +25254,9 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
       snesSongs_.push_back(std::move(entry));
     }
     driverId_ = "mmx2";
-    // THE `$89:$8C34` CLUSTER IS A SAMPLE BANK, BUT ITS BLOCKS ARE PLAYABLE ONE-SHOTS. The layout
-    // is [16-byte header][track 0 byte][tracks 1-7 END][BRR sample at +$18]; the old synth decoded
-    // the header's shared-table word as track 0 (8,852 "notes" / 572k ticks). `buildMmx2RomSfxSpc`
-    // now builds a real one-note sequence over the block's own BRR and an instrument row for it
-    // (pin: rom sfx block 0 -> 1 note, 24 ticks). The rows are listed under Sound Effects, separate
-    // from the 32 music blocks, and preview as short sample auditions - not the driver's full
-    // per-effect trigger state, which is still the open item in docs/237 §237.9.
+    // THE `$89:$8C34` SFX CLUSTER: 96 big-endian pointers to `[1-byte prio][8 BE track ptrs]`,
+    // matching the driver's `$048D..$051E` SFX trigger. Each entry opens its real 1-3 track
+    // SFX sequence against the shared 42-row ROM bank and includes a bootable SPC trigger stub.
     if (const auto sfxRows = akseq::codec::snes::locateMmx2RomSfx(romBytes_);
         sfxRows.ok() && !sfxRows.value.empty()) {
       int sfx = 0;

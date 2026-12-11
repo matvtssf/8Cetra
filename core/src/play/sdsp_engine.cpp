@@ -377,13 +377,7 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
     if (!decoded.nativePitch) {
       if (sample.sampleRate > 0) decoded.sourceRate = static_cast<double>(sample.sampleRate);
       decoded.rootKey = sample.rootKey;
-      // A NATIVE BRR SAMPLE OWES THE PSX BANK NOTHING (2026-12-09, the register round).
-      // `sample.tuneCents` is the residual of the PSX-ADPCM stored-rate / loop-grid fold
-      // (docs/189 P4). The Title lead row 36 carries -76c there; the engine's ORIGINAL 32 kHz
-      // BRR does not need it. Against the live DSP PITCH registers (Title snapshot, tick 24),
-      // zeroing the native tune plus the key-index fix lands voice 6 at $122A vs $1200 (16c)
-      // and voice 5 at $0DD2 vs $0DF0 (15c); keeping the -76c left the same rows 76c flat.
-      decoded.tuneCents = sample.encoding == "brr" ? 0.0 : sample.tuneCents;
+      decoded.tuneCents = sample.tuneCents;
     }
     // Unfold `storedRateHz` out of the PSX-baked unity key for key-tracked filters even when `buildBankPcmMaterial`
     // populated `sourceRateHz=44100` / `rootKey=unityKey` (`nativePitch=true`); native IT/GC PCM keeps its own rate.
@@ -556,6 +550,7 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   // convert it here to a semitone delta against the active note on the track at that tick, ramping over
   // `slide.durationTicks`, and reset the track's pitch delta to 0 at each new note-on.
   trackPitchDelta_.assign(static_cast<std::size_t>(std::max(maxTrackId, 0)) + 1, 0.0);
+  const bool isMmx2Slides = (schedule_.sourceDriver == "mmx2" || config_.targetDriver == "mmx2");
   for (const ScheduleTrack& track : schedule_.tracks) {
     for (const ScheduleNote& note : track.notes) {
       PitchSlideEvent resetEv;
@@ -566,7 +561,12 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
     }
     double currentDelta = 0.0;
     std::int32_t lastNoteTick = -1;
-    for (const hub::HubPitchSlide& slide : track.slides) {
+    bool activeSlideOnNote = false;
+    std::vector<hub::HubPitchSlide> sortedSlides = track.slides;
+    std::stable_sort(sortedSlides.begin(), sortedSlides.end(),
+                     [](const hub::HubPitchSlide& a, const hub::HubPitchSlide& b) { return a.tick < b.tick; });
+    for (std::size_t slideIdx = 0; slideIdx < sortedSlides.size(); ++slideIdx) {
+      const hub::HubPitchSlide& slide = sortedSlides[slideIdx];
       double fromPitch = 60.0;
       std::int32_t noteTick = -1;
       bool hasNextNote = false;
@@ -583,21 +583,48 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       if (noteTick != lastNoteTick) {
         currentDelta = 0.0;
         lastNoteTick = noteTick;
+        activeSlideOnNote = false;
+      }
+      std::uint64_t nextBoundaryFrame = (std::numeric_limits<std::uint64_t>::max)();
+      if (hasNextNote) nextBoundaryFrame = std::min(nextBoundaryFrame, nextNoteFrame);
+      if (slideIdx + 1 < sortedSlides.size() && sortedSlides[slideIdx + 1].tick > slide.tick) {
+        nextBoundaryFrame = std::min(nextBoundaryFrame, frameAtTick(sortedSlides[slideIdx + 1].tick));
       }
       const double targetDelta = slide.endPitch - fromPitch;
       const std::uint64_t startFrame = frameAtTick(slide.tick);
       if (slide.durationTicks > 0) {
+        // Hardware $0821..$0832 snaps current pitch to the previous note's target when a new
+        // portamento slide interrupts an unfinished glide on the same sounding note.
+        if (isMmx2Slides && activeSlideOnNote) {
+          PitchSlideEvent snapEv;
+          snapEv.frame = startFrame;
+          snapEv.track = track.id;
+          snapEv.semitones = currentDelta;
+          pitchSlideEvents_.push_back(snapEv);
+        }
         const std::uint64_t endFrame = frameAtTick(slide.tick + slide.durationTicks);
-        const int steps = std::clamp<int>(slide.durationTicks, 1, 64);
+        const std::uint64_t spanFrames = endFrame > startFrame ? endFrame - startFrame : 0;
+        const int steps = std::clamp<int>(
+            static_cast<int>(std::ceil(static_cast<double>(std::max<std::uint64_t>(spanFrames, 1)) /
+                                       (static_cast<double>(config_.sampleRate) * 0.008))),
+            1, 256);
         for (int s = 1; s <= steps; ++s) {
           const double frac = static_cast<double>(s) / static_cast<double>(steps);
           PitchSlideEvent stepEv;
-          stepEv.frame = startFrame + static_cast<std::uint64_t>(
-                                          std::llround(static_cast<double>(endFrame > startFrame ? endFrame - startFrame : 0) * frac));
-          if (hasNextNote && stepEv.frame >= nextNoteFrame) break;
+          stepEv.frame = startFrame + static_cast<std::uint64_t>(std::llround(static_cast<double>(spanFrames) * frac));
+          if (stepEv.frame >= nextBoundaryFrame) break;
           stepEv.track = track.id;
           stepEv.semitones = currentDelta + (targetDelta - currentDelta) * frac;
           pitchSlideEvents_.push_back(stepEv);
+        }
+        if (!isMmx2Slides && nextBoundaryFrame < endFrame && spanFrames > 0) {
+          const double clippedFrac = std::clamp(
+              static_cast<double>(nextBoundaryFrame > startFrame ? nextBoundaryFrame - startFrame : 0) /
+                  static_cast<double>(spanFrames),
+              0.0, 1.0);
+          currentDelta = currentDelta + (targetDelta - currentDelta) * clippedFrac;
+        } else {
+          currentDelta = targetDelta;
         }
       } else {
         PitchSlideEvent event;
@@ -605,8 +632,9 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
         event.track = track.id;
         event.semitones = targetDelta;
         pitchSlideEvents_.push_back(event);
+        currentDelta = targetDelta;
       }
-      currentDelta = targetDelta;
+      activeSlideOnNote = true;
     }
   }
   std::stable_sort(pitchSlideEvents_.begin(), pitchSlideEvents_.end(),
@@ -1008,20 +1036,17 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   target->step = (sample.sourceRate / static_cast<double>(config_.sampleRate)) *
                  std::pow(2.0, (note.pitch - static_cast<double>(sample.rootKey)) / 12.0) *
                  std::pow(2.0, static_cast<double>(sample.tuneCents) / 1200.0);
-  // THE 14-BIT PITCH REGISTER IS A HARDWARE CEILING, NOT A MIXER LIMIT (docs/46 §2.4, docs/237 §237.6).
-  // `P(key) = 2^(key/12) * pitchScale / 16` saturates at the driver's top value `$3FD0` (the table's own C),
-  // i.e. a step of ~4.0 at the S-DSP's 32 kHz. MMX2's percussive `$1210` row at key 82 asks for 5.33x; the
-  // unclamped engine therefore ran the cymbal past Nyquist and the FFT found its energy at 21-24 kHz
-  // (measured against SPCPlay channel 2, whose game render peaks at ~2.3 kHz). Clamp in the 32 kHz domain
-  // where the register lives, then convert back to the host step: the pitch law's own ceiling, not a guess.
-  constexpr double kMaxPitchRegister = 0x3FD0 / 4096.0;  // 4.0 - the driver's measured $3FD0 at 0x1000 unity
-  // THE MMX2 LOW-KEY CLAMP. Weather Wizard's row 42 at key 25 reads live P=$0CA1; the driver
-  // stops the linear law there instead of going sub-audio. The old floor of 1/4096 let the app
-  // render that bass 798 cents flat. The floor is measured, not a tuning guess.
+  // For Capcom SNES (MMX2), defer 14-bit wrap & $0D64 quantization until render() after vibrato and slides
+  // modulate the unwrapped pitch, matching hardware $0CE6..$0D7E. Other SNES drivers retain [1/4096, $3FD0/4096].
   const bool mmx2 = config_.targetDriver == "mmx2" || schedule_.sourceDriver == "mmx2";
-  const double kMinPitchRegister = mmx2 ? (0x0CA0 / 4096.0) : (1.0 / 4096.0);
   double baseStep32k = target->step * (config_.sampleRate / 32000.0);
-  baseStep32k = std::clamp(baseStep32k, kMinPitchRegister, kMaxPitchRegister);
+  if (mmx2) {
+    baseStep32k = std::max(1.0 / 4096.0, baseStep32k);
+  } else {
+    constexpr double kMaxPitchRegister = 0x3FD0 / 4096.0;
+    constexpr double kMinPitchRegister = 1.0 / 4096.0;
+    baseStep32k = std::clamp(baseStep32k, kMinPitchRegister, kMaxPitchRegister);
+  }
   target->baseStep32k = baseStep32k;
   target->step = baseStep32k * (32000.0 / config_.sampleRate);
   target->slot = static_cast<int>(target - voices_.data());
@@ -1143,9 +1168,13 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
       const std::size_t pointIdx = applied - 1;
       if (track != nullptr && pointIdx < track->vibratos.size()) {
         const hub::HubVibrato& point = track->vibratos[pointIdx];
+        const bool keepFreePhase = state.active && state.freeRunning && point.freeRunning &&
+                                   std::abs(state.rateHz - point.rateHz) < 1e-6;
         state.active = point.depthCents > 0.0 && point.rateHz > 0.0;
         state.rateHz = point.rateHz;
         state.depthCents = point.depthCents;
+        state.shape = point.shape;
+        state.freeRunning = point.freeRunning;
         const std::uint64_t delayEndFrame =
             frameAtTick(point.tick + std::max(0, point.delayTicks));
         state.delaySeconds =
@@ -1153,7 +1182,7 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
                 ? static_cast<double>(delayEndFrame - frames[pointIdx]) /
                       static_cast<double>(config_.sampleRate)
                 : 0.0;
-        state.sinceFrame = frames[pointIdx];
+        if (!keepFreePhase) state.sinceFrame = frames[pointIdx];
       }
       cursor = applied;
     }
@@ -1172,10 +1201,14 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
       const std::size_t pointIdx = applied - 1;
       if (track != nullptr && pointIdx < track->tremolos.size()) {
         const hub::HubTremolo& point = track->tremolos[pointIdx];
+        const bool keepFreePhase = state.active && state.freeRunning && point.freeRunning &&
+                                   std::abs(state.rateHz - point.rateHz) < 1e-6;
         state.active = point.depthDb > 0.0 && point.rateHz > 0.0;
         state.rateHz = point.rateHz;
         state.depthDb = point.depthDb;
-        state.sinceFrame = frames[pointIdx];
+        state.shape = point.shape;
+        state.freeRunning = point.freeRunning;
+        if (!keepFreePhase) state.sinceFrame = frames[pointIdx];
       }
       cursor = applied;
     }
@@ -1536,6 +1569,7 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       schedule_.sourceDriver == "smas" || schedule_.sourceDriver == "supermetroid";
   const bool isBsGameGlobal =
       schedule_.sourceDriver == "rd" || schedule_.sourceDriver == "ct";
+  const bool isMmx2 = config_.targetDriver == "mmx2" || schedule_.sourceDriver == "mmx2";
   const double bsGameSongGain = isBsGameGlobal ? config_.songMasterGain : 1.0;
   // A LANE STEP IS NOT A GAIN STEP. The IT import bakes its volume envelope into a 0xA3 event on almost
   // every tick; assigning `voice.volume` directly made every one of those a discontinuity in the waveform,
@@ -1586,21 +1620,42 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       // lane point's frame. (The driver's own LFO waveform is a half-sine; shape 0 names that approximation.)
       if (voice.track >= 0 && static_cast<std::size_t>(voice.track) < vibratoStates_.size()) {
         const VibratoState& vibrato = vibratoStates_[static_cast<std::size_t>(voice.track)];
-        const std::uint64_t vibBase = std::max(vibrato.sinceFrame, voice.startFrame);
+        const std::uint64_t vibBase =
+            vibrato.freeRunning ? vibrato.sinceFrame : std::max(vibrato.sinceFrame, voice.startFrame);
         const std::uint64_t vibStart =
             vibBase + static_cast<std::uint64_t>(std::llround(vibrato.delaySeconds * config_.sampleRate));
         if (vibrato.active && renderedFrames_ >= vibStart) {
           const double seconds =
               static_cast<double>(renderedFrames_ - vibStart) / static_cast<double>(config_.sampleRate);
-          const double swing =
-              std::sin(2.0 * 3.14159265358979323846 * vibrato.rateHz * seconds) *
-              (vibrato.depthCents * 0.5);
+          const double cyc = std::fmod(vibrato.rateHz * seconds, 1.0);
+          double wave = 0.0;
+          if (vibrato.shape == 1) {
+            if (cyc < 0.25) {
+              wave = 4.0 * cyc;
+            } else if (cyc < 0.75) {
+              wave = 2.0 - 4.0 * cyc;
+            } else {
+              wave = 4.0 * cyc - 4.0;
+            }
+          } else {
+            wave = std::sin(2.0 * 3.14159265358979323846 * cyc);
+          }
+          const double swing = wave * (vibrato.depthCents * 0.5);
           step *= std::pow(2.0, swing / 1200.0);
         }
       }
       // THE TRACK'S PITCH-SLIDE DELTA (JAS/gc pitch bends; the hub slide lane the engine ignored before).
       if (voice.track >= 0 && static_cast<std::size_t>(voice.track) < trackPitchDelta_.size()) {
         step *= std::pow(2.0, trackPitchDelta_[static_cast<std::size_t>(voice.track)] / 12.0);
+      }
+      // Hardware MMX2 $0D64 (`AND #$F0`) and S-DSP 14-bit VxPITCH wrap (`P & 0x3FFF`) happen AFTER vibrato & slides.
+      if (isMmx2) {
+        const double step32k = step * (static_cast<double>(config_.sampleRate) / 32000.0);
+        const std::uint32_t rawReg =
+            step32k > 0.0 ? static_cast<std::uint32_t>(std::floor(step32k * 4096.0 + 1e-6)) : 0u;
+        const std::uint16_t reg14 = static_cast<std::uint16_t>(rawReg & 0x3FF0u);
+        step = (std::max(1.0, static_cast<double>(reg14)) / 4096.0) *
+               (32000.0 / static_cast<double>(config_.sampleRate));
       }
       float value = 0.0f;
       if (!renderSample(voice, &value)) continue;
@@ -1624,11 +1679,19 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       double tremoloGain = 1.0;
       if (voice.track >= 0 && static_cast<std::size_t>(voice.track) < tremoloStates_.size()) {
         const TremoloState& tremolo = tremoloStates_[static_cast<std::size_t>(voice.track)];
-        if (tremolo.active && renderedFrames_ >= tremolo.sinceFrame) {
-          const double seconds = static_cast<double>(renderedFrames_ - tremolo.sinceFrame) /
+        const std::uint64_t tremBase =
+            tremolo.freeRunning ? tremolo.sinceFrame : std::max(tremolo.sinceFrame, voice.startFrame);
+        if (tremolo.active && renderedFrames_ >= tremBase) {
+          const double seconds = static_cast<double>(renderedFrames_ - tremBase) /
                                  static_cast<double>(config_.sampleRate);
-          const double wave = std::sin(2.0 * 3.14159265358979323846 * tremolo.rateHz * seconds);
-          tremoloGain = std::pow(10.0, -tremolo.depthDb * (1.0 - wave) * 0.5 / 20.0);
+          if (tremolo.shape == 1) {
+            const double cyc = std::fmod(tremolo.rateHz * seconds, 1.0);
+            const double tri = cyc < 0.5 ? (2.0 * cyc) : (2.0 * (1.0 - cyc));
+            tremoloGain = std::pow(10.0, -tremolo.depthDb * tri / 20.0);
+          } else {
+            const double wave = std::sin(2.0 * 3.14159265358979323846 * tremolo.rateHz * seconds);
+            tremoloGain = std::pow(10.0, -tremolo.depthDb * (1.0 - wave) * 0.5 / 20.0);
+          }
         }
       }
       const float level = static_cast<float>(voice.envelope * shapedGain * tremoloGain * bsGameSongGain);

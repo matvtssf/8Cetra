@@ -107,7 +107,8 @@ struct HubVibrato {
   int delayTicks = 0;
   double rateHz = 0.0;     // 0 = no oscillation measured (depth automation only)
   double depthCents = 0.0; // peak-to-peak
-  int shape = 0;           // source form index (0 = sine)
+  int shape = 0;           // source form index (0 = sine, 1 = triangle)
+  bool freeRunning = false;  // true when phase anchors to lane start rather than resetting per note
 };
 
 // THE CAPCOM SNES TREMOLO (LFO $1A type 1). depthDb is the attenuation at the LFO trough (peak is
@@ -118,6 +119,7 @@ struct HubTremolo {
   double rateHz = 0.0;
   double depthDb = 0.0;
   int shape = 0;
+  bool freeRunning = true;
 };
 
 struct HubPanLfo {
