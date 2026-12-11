@@ -485,6 +485,15 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     (Weather Wizard and song 20) where it was 41; ARAM 47K/64K, engine active. Pins: 48 instruments,
     program 40 -> DIR `$28`, program 42 -> DIR `$2A`.
 
+17. **THE ROM ROUTE'S ECHO STATE IS PER-SONG TOO (2026-12-10).** The synth hard-coded `EVOL $E0/$E0`,
+    `EON $FF`, `EFB $3C`, `EDL $02` for every song; the snapshots carry per-song values (Weather
+    Wizard: `EVOL $29/$04`, `EON $00`). The 32-entry table now carries the six DSP echo bytes and
+    `buildMmx2RomSongSpc` writes them. Weather Wizard's no-sibling ROM render: peak **0.477 -> 0.387**
+    and clicks **169 -> 12**, against the snapshot's **0.329 / 5**; RMS 0.052 vs 0.045. The plan is
+    identical (916 notes, 156.25 BPM, 48 rows); waveform correlation is not a clean parity metric
+    (echo phase), but the level/click match improved. The shared bank/sample bytes still need a
+    row-by-row comparison against the snapshot to close the remaining difference.
+
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
 The shell route landed (`openSpcBytes` probe block + `openMmx2Spc`, the Lufia route's shape) and

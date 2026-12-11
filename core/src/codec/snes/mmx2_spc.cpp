@@ -1282,6 +1282,15 @@ base::Result<std::vector<std::uint8_t>> buildMmx2RomSongSpc(std::span<const std:
   const auto romHeader = romBytes.subspan(headerFileOffset, 16);
   for (const auto& perSong : detail::kMmx2PerSongBanks) {
     if (std::memcmp(perSong.header, romHeader.data(), 16) != 0) continue;
+    // THE PER-SONG ECHO STATE. The synth's old constants ($E0/$E0 EVOL, EON $FF) were a
+    // guess; Weather Wizard's snapshot carries EVOL $29/$04 and EON $00, so the ROM route
+    // played a much louder/wider echo than the snapshot route (same plan, corr 0.396).
+    dsp[0x00] = perSong.dsp.evolL;
+    dsp[0x10] = perSong.dsp.evolR;
+    dsp[0x0D] = perSong.dsp.efb;
+    dsp[0x7D] = perSong.dsp.edl;
+    dsp[0x4D] = perSong.dsp.eon;
+    dsp[0x6C] = perSong.dsp.flg;
     for (int i = 0; i < 6; ++i) {
       const detail::Mmx2PerSongSample sample = perSong.slots[i];
       const std::uint32_t slot = 42u + static_cast<std::uint32_t>(i);

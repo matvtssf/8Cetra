@@ -679,6 +679,8 @@ bool testRom() {
                                          return row.fileOffset == 0x51A24u;
                                        });
       if (wizard != songs.value.end()) {
+        std::printf("wizard ROM index=%td\n",
+                    std::distance(songs.value.begin(), wizard));
         const auto wizardImage = codec::snes::buildMmx2RomSongSpc(rom, wizard->fileOffset);
         expect(wizardImage.ok(), "Weather Wizard's snapshot is synthesised");
         if (wizardImage.ok()) {
