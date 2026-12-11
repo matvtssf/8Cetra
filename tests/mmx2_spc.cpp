@@ -713,13 +713,17 @@ bool testRom() {
               expect(programMap.size() > 40 && programMap[40] == 40 &&
                          art.sourceDirSlot == 0x28,
                      "program 40 resolves to DIR slot $28 (the cymbal row)");
+              if (wizardBank->articulations.size() > 42) {
+                expect(wizardBank->articulations[42].sourceDirSlot == 0x2A,
+                       "program 42 resolves to the per-song DIR slot $2A (ROM table)");
+              }
             }
             // The six per-song ROWS are present, but their DIR entries 42-47 and BRR bytes are a
             // per-song upload the shared cartridge bank does not hold; the reader therefore keeps the
             // 42 shared rows and the sibling-snapshot route supplies the rest (see the shell's ROM
             // open path). What is pinned here is the row data itself reaching $3AC4, above.
-            expect(tailDecoded.value.instruments.size() >= 42,
-                   "Weather Wizard's ROM decode keeps the shared rows");
+            expect(tailDecoded.value.instruments.size() == 48,
+                   "Weather Wizard's ROM decode carries all 48 rows (per-song table)");
           }
         }
       }

@@ -475,6 +475,16 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     0.165), still 13 notes. The 16-byte header's per-effect volume/pitch parameter words and the
     per-song rows 42-47 without a sibling `.spc` are the remaining sample gaps.
 
+16. **THE PER-SONG ROWS 42-47 NO LONGER NEED A SIBLING `.spc` — FIXED (2026-12-10).** The shared
+    cartridge bank stops at row 41; rows 42-47 (DIR slots 42-47 + their BRR) are a per-song upload.
+    The 32 snapshots carry those uploads, and every valid BRR was found byte-for-byte in the ROM
+    (Weather Wizard: `$5A654`, `$5C035`, `$5C924`, `$5F3B8`, `$61EC2`; slot 43 appears twice and the
+    full-sample match picks the right one). `mmx2_rom_per_song_banks.h` maps the 16-byte song header
+    to the six rows; `buildMmx2RomSongSpc` writes the DIR slots, rows and BRR at the snapshot's ARAM
+    addresses. A ROM opened from a folder with no `.spc` files now reports **48 rows, 0 skipped**
+    (Weather Wizard and song 20) where it was 41; ARAM 47K/64K, engine active. Pins: 48 instruments,
+    program 40 -> DIR `$28`, program 42 -> DIR `$2A`.
+
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
 The shell route landed (`openSpcBytes` probe block + `openMmx2Spc`, the Lufia route's shape) and

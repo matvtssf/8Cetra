@@ -7,6 +7,8 @@
 
 #include "akseq/codec/snes/mmx2_spc.h"
 
+#include "mmx2_rom_per_song_banks.h"
+
 #include "akseq/codec/snes/snes_spc.h"
 
 #include <algorithm>
@@ -1271,6 +1273,33 @@ base::Result<std::vector<std::uint8_t>> buildMmx2RomSongSpc(std::span<const std:
           mmx2RomRowsForHeader(romBytes.subspan(headerFileOffset, 16));
       tail != nullptr) {
     std::copy(tail->begin(), tail->end(), aram.begin() + 0x3AC4);
+  }
+  // THE PER-SONG ROWS 42-47 ARE UPLOADED BY THE GAME AND ARE NOT IN THE SHARED BANK. The 32
+  // snapshots carry their DIR slots/rows/BRR; every BRR byte was found in this ROM (full-sample
+  // match), so the ROM route writes the six rows, their DIR slots and the sample bytes at the
+  // snapshot's own ARAM addresses. A song with no sibling .spc now still gets its six rows;
+  // before this, any song without a sibling lost them (the owner's "samples missing").
+  const auto romHeader = romBytes.subspan(headerFileOffset, 16);
+  for (const auto& perSong : detail::kMmx2PerSongBanks) {
+    if (std::memcmp(perSong.header, romHeader.data(), 16) != 0) continue;
+    for (int i = 0; i < 6; ++i) {
+      const detail::Mmx2PerSongSample sample = perSong.slots[i];
+      const std::uint32_t slot = 42u + static_cast<std::uint32_t>(i);
+      const std::uint32_t dirAt = 0x3900u + slot * 4u;
+      aram[dirAt] = static_cast<std::uint8_t>(sample.aramStart & 0xFF);
+      aram[dirAt + 1] = static_cast<std::uint8_t>(sample.aramStart >> 8);
+      aram[dirAt + 2] = static_cast<std::uint8_t>(sample.aramLoop & 0xFF);
+      aram[dirAt + 3] = static_cast<std::uint8_t>(sample.aramLoop >> 8);
+      const std::uint32_t rowAt = 0x39C8u + slot * 6u;
+      for (int b = 0; b < 6; ++b) aram[rowAt + static_cast<std::uint32_t>(b)] = sample.row[b];
+      if (sample.romOffset != 0 && sample.length != 0 &&
+          static_cast<std::uint64_t>(sample.romOffset) + sample.length <= romBytes.size() &&
+          static_cast<std::uint64_t>(sample.aramStart) + sample.length <= aram.size()) {
+        std::copy_n(romBytes.begin() + sample.romOffset, sample.length,
+                    aram.begin() + sample.aramStart);
+      }
+    }
+    break;
   }
   result.value = std::move(spc);
   return result;
