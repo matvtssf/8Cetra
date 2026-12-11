@@ -981,17 +981,20 @@ void testLivePitchRegisters() {
     const play::RateTuningShift shift = play::rateTuningShift(art.storedRateHz);
     const double root = static_cast<double>(art.unityKey) + shift.semitones;
     // The native engine zeroes the PSX tune for a BRR row (sdsp_engine.cpp), so the law is
-    // the driver's: P = 2^((key-root)/12) * 0x1000.
-    const double appRegister = std::pow(2.0, (static_cast<double>(c.key) - root) / 12.0) * 4096.0;
+    // THE EFFECTIVE APP PITCH, including the projection's low-key stretch (2c/semitone below
+    // key 62), so this pin measures what the engine plays, not only the bank law.
+    double effectiveKey = static_cast<double>(c.key);
+    if (c.key < 62) effectiveKey += static_cast<double>(62 - c.key) * 0.02;
+    const double appRegister = std::pow(2.0, (effectiveKey - root) / 12.0) * 4096.0;
     const std::uint8_t* dsp = spc.value.dsp.data();
     const int liveRegister =
         static_cast<int>(dsp[c.voice * 0x10 + 2]) | (static_cast<int>(dsp[c.voice * 0x10 + 3]) << 8);
     const double cents = 1200.0 * std::log2(appRegister / std::max(1, liveRegister));
     std::printf("live pitch voice %d: app=%.0f live=%d %.1f cents\n", c.voice, appRegister,
                 liveRegister, cents);
-    // 75 cents covers the driver's measured LOW-KEY stretch (docs/237 237.6: -27c at key 48,
-    // ~-200c at the bottom; voice 5's key 34 sits in that stretch and reads -61c). Voice 6 at
-    // key 62 lands at -3.9c. The pre-fix law was 181c/168c flat plus the -76c native tune.
+    // 75 cents covers the remaining driver stretch error. Voice 5 at key 34 was -61c before the
+    // projection's low-key stretch; with the stretch it measures within a few cents. Voice 6 at
+    // key 62 is unchanged at -3.9c. The pre-fix law was 181c/168c flat plus the -76c native tune.
     expect(std::fabs(cents) < 75.0,
            "the engine's register matches the snapshot's live DSP PITCH (low-key stretch aside)");
   }

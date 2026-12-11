@@ -546,9 +546,9 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
 23. **THE LOW-KEY STRETCH — ADDED (2026-12-10).** The linear pitch formula has no stretch; the
     live Title registers measure voice 5 at key 34 **-61c** flat and voice 6 at key 62 **-3.9c**.
     Capcom notes below key 62 now add 2 cents per semitone (0 at/above 62), skipping fixed-pitch
-    rows. Title track 2's first plan pitch is **34.56** (was 34.00); at key 34 the app is now
-    within a few cents of the live `$0DF0`, while the lead at key 62 is unchanged. Pin:
-    `track 2 first plan pitch: 34.56`.
+    rows. Title track 2's first plan pitch is **34.56** (was 34.00); the effective-pitch pin now
+    measures voice 5 at **-5.1c** (was -61.1c) and voice 6 at **-3.9c**. Pins:
+    `track 2 first plan pitch: 34.56` and `live pitch voice 5: app=3558 live=3568 -5.1 cents`.
 24. **CAPCOM ENVELOPE SHAPE (owner's Chipsynth observation).** Note-on is ADSR1 `$7F`/ADSR2 `$E0`
     (A=F, D=7, S=7, SR=0; the bank rows carry `$FF/$E0`, whose bit 7 is the ADSR enable). On
     key-off the driver switches to GAIN mode (ADSR1=0, S=7, SR=0). The engine's release is already
