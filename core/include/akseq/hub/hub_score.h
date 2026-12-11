@@ -110,6 +110,16 @@ struct HubVibrato {
   int shape = 0;           // source form index (0 = sine)
 };
 
+// THE CAPCOM SNES TREMOLO (LFO $1A type 1). depthDb is the attenuation at the LFO trough (peak is
+// nominal, VGMTrans's TremoloGainMode::NoBoost); rateHz is the tremolo frequency (twice the vibrato
+// step, per CapcomSnesDefinitions.h kTremoloBaseHz = 2 * kLfoStepHz).
+struct HubTremolo {
+  std::int32_t tick = 0;
+  double rateHz = 0.0;
+  double depthDb = 0.0;
+  int shape = 0;
+};
+
 struct HubPanLfo {
   std::int32_t tick = 0;
   double rateHz = 0.0;  // 0 = no oscillation (off / depth only)
@@ -166,6 +176,7 @@ struct HubTrack {
   std::vector<HubProgramChange> programs;
   std::vector<HubControlPoint> controls;
   std::vector<HubVibrato> vibratos;
+  std::vector<HubTremolo> tremolos;
   std::vector<HubPanLfo> panLfos;
   std::vector<HubPitchSlide> slides;
   std::vector<HubAdsrLane> envelopes;

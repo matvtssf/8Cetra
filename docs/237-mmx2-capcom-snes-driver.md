@@ -494,6 +494,14 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     (echo phase), but the level/click match improved. The shared bank/sample bytes still need a
     row-by-row comparison against the snapshot to close the remaining difference.
 
+18. **TREMOLO (LFO `$1A` TYPE 1) — PROJECTED (2026-12-10).** VGMTrans's Capcom spec gives tremolo
+    rate = byte x 2 x 1000/16384 Hz (twice the vibrato step) and depth through the Capcom volume
+    curve (`calculateTremoloScalarAtTroughV2`, peak 250, NoBoost). The projection now emits
+    `HubTremolo`; the schedule carries it and the S-DSP engine applies a sine gain whose trough is
+    `depthDb` down (peak nominal). Songs with type 1: `04` 6 lanes, `13` 16, `15` 5; their operands
+    are small, so the measured max depth is 0.1-0.6 dB. Pins: the three `tremolo plan` lines and
+    `tremLanes > 0`. The audible depth of those operands is subtle by the driver's own values.
+
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
 The shell route landed (`openSpcBytes` probe block + `openMmx2Spc`, the Lufia route's shape) and

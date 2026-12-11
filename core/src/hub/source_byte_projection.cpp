@@ -535,6 +535,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     // peak-to-peak. The driver's LFO is software-modulated, so it becomes a hub vibrato lane.
     double mmx2LfoRateHz = 0.0;
     double mmx2VibratoDepth127 = 0.0;
+    double mmx2TremoloDepth127 = 0.0;
     double tuningSemitones = 0.0;
     int lastGlobalTranspose = 0;
     int lastTrackTranspose = 0;
@@ -822,8 +823,10 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
               mmx2LfoRateHz = static_cast<double>(lfoAmount) * (1000.0 / 16384.0);
             } else if (lfoType == 0) {
               mmx2VibratoDepth127 = static_cast<double>(std::min(lfoAmount, 127));
+            } else if (lfoType == 1) {
+              mmx2TremoloDepth127 = static_cast<double>(std::min(lfoAmount, 127));
             } else {
-              // Type 1 is tremolo and type 3 is reset-on-note; neither is a vibrato lane yet.
+              // Type 3 is reset-on-note; the engine's oscillator already restarts at its lane point.
               break;
             }
             HubVibrato vib;
@@ -833,6 +836,36 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             vib.shape = 0;  // the driver's LFO is a sine
             track.vibratos.push_back(vib);
             ++projectedVibratoPoints;
+            if (lfoType == 1 || lfoType == 2) {
+              // TREMOLO DEPTH FROM THE DRIVER'S VOLUME CURVE (VGMTrans calculateTremoloScalarAtTroughV2).
+              // Peak is nominal (250/255) and the trough attenuates by depthDb.
+              const int depth = static_cast<int>(mmx2TremoloDepth127);
+              double depthDb = 0.0;
+              if (depth >= 127) {
+                depthDb = 48.4;
+              } else if (depth > 0) {
+                static constexpr int kVolTable[17] = {0x00, 0x0C, 0x19, 0x26, 0x33, 0x40, 0x4C, 0x59,
+                                                      0x66, 0x73, 0x80, 0x8C, 0x99, 0xB3, 0xCC, 0xE6, 0xFF};
+                const int inverse = 0x7E81 - depth * 255;
+                const int scaled = inverse >> 3;
+                const int idx = scaled >> 8;
+                const int frac = scaled & 0xFF;
+                const int trough =
+                    idx >= 16 ? 0xFF
+                              : kVolTable[idx] + ((kVolTable[idx + 1] - kVolTable[idx]) * frac >> 8);
+                if (trough > 0) {
+                  depthDb = std::clamp(20.0 * std::log10(250.0 / trough), 0.0, 48.4);
+                } else {
+                  depthDb = 48.4;
+                }
+              }
+              HubTremolo trem;
+              trem.tick = event.tick;
+              trem.rateHz = mmx2LfoRateHz * 2.0;  // VGMTrans kTremoloBaseHz = 2 * kLfoStepHz
+              trem.depthDb = depthDb;
+              trem.shape = 0;
+              track.tremolos.push_back(trem);
+            }
             break;
           }
           if (driver == SourceDriver::CapcomSnes && mn == "ReleaseRate" && event.operandBytes >= 1) {

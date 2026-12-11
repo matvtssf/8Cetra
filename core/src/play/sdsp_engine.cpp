@@ -281,6 +281,9 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   vibratoStates_.clear();
   vibratoFrames_.clear();
   nextVibrato_.clear();
+  tremoloStates_.clear();
+  tremoloFrames_.clear();
+  nextTremolo_.clear();
   panLfoStates_.clear();
   panLfoFrames_.clear();
   nextPanLfo_.clear();
@@ -437,6 +440,9 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   vibratoStates_.assign(static_cast<std::size_t>(std::max(maxTrackId, 0)) + 1, VibratoState{});
   vibratoFrames_.assign(vibratoStates_.size(), {});
   nextVibrato_.assign(vibratoStates_.size(), 0);
+  tremoloStates_.assign(static_cast<std::size_t>(std::max(maxTrackId, 0)) + 1, TremoloState{});
+  tremoloFrames_.assign(tremoloStates_.size(), {});
+  nextTremolo_.assign(tremoloStates_.size(), 0);
   panLfoStates_.assign(vibratoStates_.size(), PanLfoState{});
   panLfoFrames_.assign(vibratoStates_.size(), {});
   nextPanLfo_.assign(vibratoStates_.size(), 0);
@@ -445,6 +451,9 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
     for (const hub::HubVibrato& point : track.vibratos) {
       vibratoFrames_[static_cast<std::size_t>(track.id)].push_back(frameAtTick(point.tick));
     }
+      for (const hub::HubTremolo& point : track.tremolos) {
+        tremoloFrames_[static_cast<std::size_t>(track.id)].push_back(frameAtTick(point.tick));
+      }
     for (const hub::HubPanLfo& point : track.panLfos) {
       panLfoFrames_[static_cast<std::size_t>(track.id)].push_back(frameAtTick(point.tick));
     }
@@ -781,6 +790,8 @@ void SdspEngine::reset() noexcept {
   muteMaskApplied_ = mutedTracks_.load(std::memory_order_relaxed);
   for (VibratoState& state : vibratoStates_) state = VibratoState{};
   for (std::size_t& cursor : nextVibrato_) cursor = 0;
+  for (TremoloState& state : tremoloStates_) state = TremoloState{};
+  for (std::size_t& cursor : nextTremolo_) cursor = 0;
   for (PanLfoState& state : panLfoStates_) state = PanLfoState{};
   for (std::size_t& cursor : nextPanLfo_) cursor = 0;
   renderedFrames_ = 0;
@@ -804,6 +815,11 @@ void SdspEngine::seekToFrame(std::uint64_t targetFrame) noexcept {
   for (std::size_t t = 0; t < vibratoFrames_.size(); ++t) {
     if (!vibratoFrames_[t].empty()) vibratoLanes.push_back(t);
   }
+    std::vector<std::size_t> tremoloLanes;
+    tremoloLanes.reserve(tremoloFrames_.size());
+    for (std::size_t t = 0; t < tremoloFrames_.size(); ++t) {
+      if (!tremoloFrames_[t].empty()) tremoloLanes.push_back(t);
+    }
   std::vector<std::size_t> panLanes;
   panLanes.reserve(panLfoFrames_.size());
   for (std::size_t t = 0; t < panLfoFrames_.size(); ++t) {
@@ -824,6 +840,11 @@ void SdspEngine::seekToFrame(std::uint64_t targetFrame) noexcept {
         nextFrame = std::min(nextFrame, vibratoFrames_[t][nextVibrato_[t]]);
       }
     }
+      for (const std::size_t t : tremoloLanes) {
+        if (nextTremolo_[t] < tremoloFrames_[t].size()) {
+          nextFrame = std::min(nextFrame, tremoloFrames_[t][nextTremolo_[t]]);
+        }
+      }
     for (const std::size_t t : panLanes) {
       if (nextPanLfo_[t] < panLfoFrames_[t].size()) {
         nextFrame = std::min(nextFrame, panLfoFrames_[t][nextPanLfo_[t]]);
@@ -1121,6 +1142,28 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
                 ? static_cast<double>(delayEndFrame - frames[pointIdx]) /
                       static_cast<double>(config_.sampleRate)
                 : 0.0;
+        state.sinceFrame = frames[pointIdx];
+      }
+      cursor = applied;
+    }
+  }
+  for (std::size_t t = 0; t < tremoloStates_.size() && t < tremoloFrames_.size(); ++t) {
+    auto& state = tremoloStates_[t];
+    auto& frames = tremoloFrames_[t];
+    auto& cursor = nextTremolo_[t];
+    std::size_t applied = cursor;
+    while (applied < frames.size() && frames[applied] <= frameLimit) ++applied;
+    if (applied > cursor) {
+      const ScheduleTrack* track = nullptr;
+      for (const ScheduleTrack& candidate : schedule_.tracks) {
+        if (candidate.id >= 0 && static_cast<std::size_t>(candidate.id) == t) track = &candidate;
+      }
+      const std::size_t pointIdx = applied - 1;
+      if (track != nullptr && pointIdx < track->tremolos.size()) {
+        const hub::HubTremolo& point = track->tremolos[pointIdx];
+        state.active = point.depthDb > 0.0 && point.rateHz > 0.0;
+        state.rateHz = point.rateHz;
+        state.depthDb = point.depthDb;
         state.sinceFrame = frames[pointIdx];
       }
       cursor = applied;
@@ -1567,7 +1610,17 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       voice.volume += (voice.targetVolume - voice.volume) * gainRampAlpha;
       voice.expression += (voice.targetExpression - voice.expression) * gainRampAlpha;
       const double chanGain = voice.gain * voice.volume * voice.expression;      const double shapedGain = isNinSpc ? (chanGain * chanGain) : chanGain;
-      const float level = static_cast<float>(voice.envelope * shapedGain * bsGameSongGain);
+      double tremoloGain = 1.0;
+      if (voice.track >= 0 && static_cast<std::size_t>(voice.track) < tremoloStates_.size()) {
+        const TremoloState& tremolo = tremoloStates_[static_cast<std::size_t>(voice.track)];
+        if (tremolo.active && renderedFrames_ >= tremolo.sinceFrame) {
+          const double seconds = static_cast<double>(renderedFrames_ - tremolo.sinceFrame) /
+                                 static_cast<double>(config_.sampleRate);
+          const double wave = std::sin(2.0 * 3.14159265358979323846 * tremolo.rateHz * seconds);
+          tremoloGain = std::pow(10.0, -tremolo.depthDb * (1.0 - wave) * 0.5 / 20.0);
+        }
+      }
+      const float level = static_cast<float>(voice.envelope * shapedGain * tremoloGain * bsGameSongGain);
       if (slot < outx.size()) outx[slot] = level;
       double panLeft = voice.panLeft;
       double panRight = voice.panRight;

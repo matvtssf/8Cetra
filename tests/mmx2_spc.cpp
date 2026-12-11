@@ -357,6 +357,34 @@ bool testCorpus() {
       continue;
     }
     ++decodedOk;
+    {
+      int tremoloEvents = 0;
+      for (const auto& tr : decoded.value.sequence.tracks) {
+        for (const auto& ev : tr.events) {
+          if (std::string(ev.mnemonic) == "Lfo" && ev.raw[0] == 1) ++tremoloEvents;
+        }
+      }
+      if (tremoloEvents > 0) {
+        std::printf("tremolo events: %s = %d\n", p.filename().string().c_str(), tremoloEvents);
+        std::vector<std::int32_t> tremMap;
+        std::string tremDetail;
+        const auto tremBank = play::buildMmx2SpcBankForImport(bytes, decoded.value, &tremMap, &tremDetail);
+        play::SessionPlanRequest tremRequest;
+        tremRequest.document = &decoded.value.sequence;
+        tremRequest.sourceDriverId = "mmx2";
+        tremRequest.bank = tremBank.get();
+        const play::SessionPlan tremPlan = play::buildSessionPlan(tremRequest);
+        std::size_t tremLanes = 0;
+        double tremDepth = 0.0;
+        for (const auto& tr : tremPlan.plan.tracks) {
+          tremLanes += tr.tremolos.size();
+          for (const auto& trem : tr.tremolos) tremDepth = std::max(tremDepth, trem.depthDb);
+        }
+        std::printf("tremolo plan: %s -> %zu lane(s), max depth %.1f dB\n",
+                    p.filename().string().c_str(), tremLanes, tremDepth);
+        expect(tremLanes > 0, "the $1A type 1 tremolo reaches the plan");
+      }
+    }
     // ROUTE GROUND TRUTH: the app's --spc report once showed 24 tracks / 47 bank rows where the
     // format has 8 and 42. Print the decode's own shapes for the file the app opened, so a
     // divergence between the gate and the app is visible instead of inferred. The bridge + plan

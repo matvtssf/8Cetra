@@ -382,6 +382,12 @@ class SdspEngine {
     double delaySeconds = 0.0;
     std::uint64_t sinceFrame = 0;
   };
+  struct TremoloState {
+    bool active = false;
+    double rateHz = 0.0;
+    double depthDb = 0.0;
+    std::uint64_t sinceFrame = 0;
+  };
   struct PanLfoState {
     bool active = false;
     double rateHz = 0.0;
@@ -450,6 +456,9 @@ class SdspEngine {
   // The plan's vibrato lane points, pre-converted to frames per track id (render-thread cursors advance them).
   std::vector<std::vector<std::uint64_t>> vibratoFrames_;
   std::vector<std::size_t> nextVibrato_;
+  std::vector<TremoloState> tremoloStates_;  // indexed by plan track id
+  std::vector<std::vector<std::uint64_t>> tremoloFrames_;
+  std::vector<std::size_t> nextTremolo_;
   std::vector<PanLfoState> panLfoStates_;
   std::vector<std::vector<std::uint64_t>> panLfoFrames_;
   std::vector<std::size_t> nextPanLfo_;
