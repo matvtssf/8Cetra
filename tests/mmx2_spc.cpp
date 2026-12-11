@@ -818,7 +818,42 @@ bool testRom() {
           }
           expect(!effectLoops, "the effect sample is one-shot (no sustained tone loop)");
         }
-        const auto sfxDecoded = codec::snes::decodeMmx2Spc(sfxImage.value);
+        // THE 16-BYTE HEADER IS EIGHT LITTLE-ENDIAN POINTERS, NOT PER-EFFECT PARAMETERS:
+      // track 0 points at the effect's stream or sample table, tracks 1-7 at single $17 END
+      // bytes. Verify that law across every block before claiming there are volume/ADSR words.
+      {
+        int blocks = 0;
+        int endPointers = 0;
+        int otherPointers = 0;
+        int resolvedPointers = 0;
+        for (const auto& block : sfx.value) {
+          ++blocks;
+          for (int t = 1; t < 8; ++t) {
+            const std::uint16_t ptr = static_cast<std::uint16_t>(
+                rom[block.romOffset + static_cast<std::uint32_t>(t) * 2] |
+                (rom[block.romOffset + static_cast<std::uint32_t>(t) * 2 + 1] << 8));
+            const std::int64_t at = static_cast<std::int64_t>(block.romOffset) +
+                                    static_cast<std::int64_t>(ptr) -
+                                    static_cast<std::int64_t>(block.aramBase);
+            if (at >= 0 && at < static_cast<std::int64_t>(rom.size()) && rom[at] == 0x17) {
+              ++endPointers;
+            } else {
+              ++otherPointers;
+              if (ptr >= block.aramBase && ptr < block.aramBase + 0x1000) ++resolvedPointers;
+              if (otherPointers <= 10) {
+                std::printf("sfx header non-END: block=%d track=%d ptr=%04X at=%lld byte=%02X\n",
+                            blocks - 1, t, ptr, static_cast<long long>(at),
+                            (at >= 0 && at < static_cast<std::int64_t>(rom.size())) ? rom[at] : 0);
+              }
+            }
+          }
+        }
+        std::printf("sfx headers: %d blocks, %d/%d END, %d other\n", blocks, endPointers,
+                    blocks * 7, otherPointers);
+        expect(endPointers + resolvedPointers == blocks * 7,
+                    "the SFX header is eight pointers (END or in-block track streams)");
+      }
+      const auto sfxDecoded = codec::snes::decodeMmx2Spc(sfxImage.value);
         if (!sfxDecoded.ok()) {
           std::printf("rom sfx refused: %s\n", sfxDecoded.error.detail.c_str());
         }

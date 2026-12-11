@@ -460,7 +460,7 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     blocks carried the LOOP bit, which sustained a tone under the effect; the synth now clears it
     (pin `the effect sample is one-shot`). `--snes-sfx 24` (catalogue SFX 25) opens the 13-note
     arpeggio; its stream carries one `$1D` release (operand 25 -> 0.44 s), so the notes ring rather
-    than snapping. The 16-byte header's per-effect volume/pitch parameter words remain open (§237.9).
+    than snapping. The header is eight pointers (item 19); the default SFX instrument row remains the open envelope source.
 
 14. **THE `$1A` LFO WAS DECODED BUT NEVER PROJECTED — FIXED (2026-12-10).** The decoder emitted
     `Lfo` events; the projection only handled N-SPC's `VibratoOn`, so MMX2 had no vibrato at all.
@@ -501,6 +501,17 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     `depthDb` down (peak nominal). Songs with type 1: `04` 6 lanes, `13` 16, `15` 5; their operands
     are small, so the measured max depth is 0.1-0.6 dB. Pins: the three `tremolo plan` lines and
     `tremLanes > 0`. The audible depth of those operands is subtle by the driver's own values.
+
+19. **THE SFX 16-BYTE HEADER IS EIGHT POINTERS, NOT PER-EFFECT PARAMETER WORDS (2026-12-10).** The
+    goal assumed the 16 bytes carried sample/pitch/volume/ADSR. Measured across all 39 blocks: each
+    header is eight little-endian pointers; **237/273** tracks 1-7 point at a single `$17` END byte,
+    and the other 36 resolve inside the block to command/note bytes (`$1C`, `$05`, `$01`) — real
+    track streams for multi-track effects. Track 0 points at the effect's sample table (block 0:
+    `$1910`, first entry `$2E7D`) or its stream. The effect's note/key/length is the byte at
+    `block+$10`; the sample is track 0's first table entry (or `block+$18` when track 0 is a
+    stream). There are no volume/ADSR words in the header; the envelope/volume is the default SFX
+    instrument row. Pin: `sfx headers: 39 blocks, 237/273 END, 36 other` and every pointer resolves.
+    The remaining SFX fidelity is the driver's SFX default instrument, not a header decode.
 
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
