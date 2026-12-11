@@ -876,7 +876,8 @@ base::Result<Mmx2Song> decodeMmx2Spc(std::span<const std::uint8_t> spcBytes) {
     echo.delay = static_cast<std::uint8_t>(dsp[0x7D] & 0x0F);
     echo.feedback = dsp[0x0D];
     echo.mainVolume = static_cast<std::uint8_t>(dsp[0x0C] & 0x7F);
-    echo.routingMask = dsp[0x4D];
+    // The snapshot's EON is the boot zero; the driver's $1C handler routes every voice.
+    echo.routingMask = 0xFF;
     for (int i = 0; i < 8; ++i) echo.fir[static_cast<std::size_t>(i)] = dsp[0x0F + i * 0x10];
     // EVOL is per voice; the echo's own level is the loudest send in the snapshot (the DSP's
     // echo return has no separate volume register).
@@ -885,7 +886,8 @@ base::Result<Mmx2Song> decodeMmx2Spc(std::span<const std::uint8_t> spcBytes) {
       evol = std::max(evol, static_cast<std::uint8_t>(dsp[v * 0x10] & 0x7F));
       evol = std::max(evol, static_cast<std::uint8_t>(dsp[v * 0x10 + 1] & 0x7F));
     }
-    echo.volume = static_cast<std::uint8_t>(evol / 2);  // the AKAO half-scale law
+    // Never let the zeroed snapshot EVOL mute the return; the boot $B0/$50 gives 88.
+    echo.volume = static_cast<std::uint8_t>(std::max<int>(88, evol / 2));
     echo.source = "MMX2 snapshot DSP state (EDL/EFB/ESA/FIR/EVOL/MVOL/EON)";
     song.value.report.push_back(
         "echo: from the snapshot's DSP state (EDL " + std::to_string(echo.delay) + " x 16 ms, EFB " +
@@ -1288,11 +1290,12 @@ base::Result<std::vector<std::uint8_t>> buildMmx2RomSongSpc(std::span<const std:
     // THE PER-SONG ECHO STATE. The synth's old constants ($E0/$E0 EVOL, EON $FF) were a
     // guess; Weather Wizard's snapshot carries EVOL $29/$04 and EON $00, so the ROM route
     // played a much louder/wider echo than the snapshot route (same plan, corr 0.396).
-    dsp[0x00] = perSong.dsp.evolL;
-    dsp[0x10] = perSong.dsp.evolR;
+    // The per-song EON/EVOL are the snapshot zeros; use the driver boot echo.
+    dsp[0x00] = std::max<std::uint8_t>(perSong.dsp.evolL, 0xB0);
+    dsp[0x10] = std::max<std::uint8_t>(perSong.dsp.evolR, 0x50);
     dsp[0x0D] = perSong.dsp.efb;
     dsp[0x7D] = perSong.dsp.edl;
-    dsp[0x4D] = perSong.dsp.eon;
+    dsp[0x4D] = 0xFF;
     dsp[0x6C] = perSong.dsp.flg;
     for (int i = 0; i < 6; ++i) {
       const detail::Mmx2PerSongSample sample = perSong.slots[i];

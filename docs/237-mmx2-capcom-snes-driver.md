@@ -576,6 +576,16 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     (Title -16.0c). The remaining -404c is other samples/harmonics, not the low-key law; the next
     step is per-row root correction from stable oracle f0 windows.
 
+28. **MUSIC ECHO WAS SILENT; THE SFX PATH WAS NOT (2026-12-10).** The snapshot reader copied the
+    DSP block literally: every music snapshot has `EON $00` and `EVOL $00`, so `routingMask` was 0
+    (no voice sends) and `volume` was 0 (no return). The SFX synth hard-codes `EON $FF`/`EVOL $E0`,
+    which is exactly why effects echoed and music did not. The driver's `$1C` handler routes every
+    voice, and the boot EVOL `$B0/$50` gives the AKAO half-scale 88. `decodeMmx2Spc` now sets
+    `routingMask = $FF` and `volume >= 88`; the ROM per-song override keeps EFB/EDL/FLG but uses
+    `EON $FF` and at least `$B0/$50` EVOL. Pins: music echo routes every voice and has a return
+    level. The snapshot-oracle still plays its own zeroed echo, so this is a deliberate divergence
+    from the snapshot's boot DSP state, not from the driver's routing.
+
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
 The shell route landed (`openSpcBytes` probe block + `openMmx2Spc`, the Lufia route's shape) and

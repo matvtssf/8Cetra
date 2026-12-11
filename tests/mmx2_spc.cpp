@@ -412,6 +412,10 @@ bool testCorpus() {
                     loaded.value.aram[rawAt + 3], loaded.value.aram[rawAt + 4],
                     loaded.value.aram[rawAt + 5]);
       }
+      expect(decoded.value.sequence.snesEcho.routingMask == 0xFF,
+             "music echo routes every voice (the snapshot EON is the boot zero)");
+      expect(decoded.value.sequence.snesEcho.volume >= 88,
+             "music echo has a return level (the snapshot EVOL is zero)");
       std::printf("title-screen decode: tracks=%zu instruments=%zu notes=%zu maxTick=%d loopTick=%d\n",
                   decoded.value.sequence.tracks.size(), decoded.value.instruments.size(),
                   noteCount, landedMaxTick, decoded.value.loopStartTick);
