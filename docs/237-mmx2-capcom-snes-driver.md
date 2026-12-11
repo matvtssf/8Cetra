@@ -568,6 +568,14 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     release. Track 6's `$1D` operand 31 (0.055 s) is the driver's own fast cymbal release, not a
     missing default. Pin: `min release > 0.02`, plus the carried rate.
 
+27. **THE MMX2 LOW-KEY PITCH CLAMP IS `$0CA0` (2026-12-10).** Weather Wizard's row 42 at key
+    25 reads live **P=$0CA1**, not the linear law's much lower value: the driver stops the bass
+    at a floor. The engine now clamps MMX2 `baseStep32k` to **`$0CA0`/4096** (other families keep
+    their 1/4096 floor). Measured: that bass was **-798c** flat; now it sits within a cent of the
+    live register. Weather Wizard's full-mix oracle f0 median improves **-684.8c -> -403.9c**
+    (Title -16.0c). The remaining -404c is other samples/harmonics, not the low-key law; the next
+    step is per-row root correction from stable oracle f0 windows.
+
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
 The shell route landed (`openSpcBytes` probe block + `openMmx2Spc`, the Lufia route's shape) and

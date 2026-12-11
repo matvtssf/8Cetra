@@ -1008,7 +1008,11 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   // (measured against SPCPlay channel 2, whose game render peaks at ~2.3 kHz). Clamp in the 32 kHz domain
   // where the register lives, then convert back to the host step: the pitch law's own ceiling, not a guess.
   constexpr double kMaxPitchRegister = 0x3FD0 / 4096.0;  // 4.0 - the driver's measured $3FD0 at 0x1000 unity
-  constexpr double kMinPitchRegister = 1.0 / 4096.0;
+  // THE MMX2 LOW-KEY CLAMP. Weather Wizard's row 42 at key 25 reads live P=$0CA1; the driver
+  // stops the linear law there instead of going sub-audio. The old floor of 1/4096 let the app
+  // render that bass 798 cents flat. The floor is measured, not a tuning guess.
+  const bool mmx2 = config_.targetDriver == "mmx2" || schedule_.sourceDriver == "mmx2";
+  const double kMinPitchRegister = mmx2 ? (0x0CA0 / 4096.0) : (1.0 / 4096.0);
   double baseStep32k = target->step * (config_.sampleRate / 32000.0);
   baseStep32k = std::clamp(baseStep32k, kMinPitchRegister, kMaxPitchRegister);
   target->baseStep32k = baseStep32k;
