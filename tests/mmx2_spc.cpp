@@ -773,6 +773,11 @@ bool testRom() {
     if (sfx.value.size() > 24) {
       const auto upImage = codec::snes::buildMmx2RomSfxSpc(rom, sfx.value[24].aramBase);
       if (upImage.ok()) {
+        if (const char* dump = std::getenv("AKSEQ_MMX2_DUMP_SFX")) {
+          std::ofstream out(dump, std::ios::binary);
+          out.write(reinterpret_cast<const char*>(upImage.value.data()),
+                    static_cast<std::streamsize>(upImage.value.size()));
+        }
         const auto upDecoded = codec::snes::decodeMmx2Spc(upImage.value);
         if (upDecoded.ok()) {
           std::size_t upNotes = 0;

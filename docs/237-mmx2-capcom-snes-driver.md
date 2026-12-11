@@ -513,6 +513,15 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     instrument row. Pin: `sfx headers: 39 blocks, 237/273 END, 36 other` and every pointer resolves.
     The remaining SFX fidelity is the driver's SFX default instrument, not a header decode.
 
+20. **THE SYNTHESIZED SFX `.spc` IS A DECODE CONTAINER, NOT A BOOTABLE SNAPSHOT (2026-12-10).**
+    `--snes-effects` refuses MMX2 (FF4/FF5/FF6 only), so SFX 25's image was dumped from the test
+    (`AKSEQ_MMX2_DUMP_SFX`) and rendered through SPCPlay: **1.5 s, peak 0, RMS 0**. The app decodes
+    the same image and renders **13 notes, peak 0.409**. `buildMmx2RomSfxSpc` places the sequence
+    header/tracks/DSP but does not reproduce the driver's post-load zero-page state, so the real
+    driver's boot PC never starts the effect. The oracle is therefore valid for music snapshots
+    (Title: 18 s, peak 18657) but not for this synthetic SFX container. The per-effect envelope must
+    be measured from a real in-game SFX capture; the default SFX row remains open.
+
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
 The shell route landed (`openSpcBytes` probe block + `openMmx2Spc`, the Lufia route's shape) and
