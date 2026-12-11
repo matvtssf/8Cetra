@@ -462,6 +462,13 @@ bool testCorpus() {
         for (const auto& t : planned.plan.tracks) {
           for (const auto& n : t.notes) ++titlePrograms[n.program];
         }
+        for (std::size_t ti = 0; ti < planned.plan.tracks.size(); ++ti) {
+          int p46 = 0;
+          for (const auto& n : planned.plan.tracks[ti].notes) {
+            if (n.program == 46) ++p46;
+          }
+          if (p46 > 0) std::printf("program 46 on plan track %zu: %d notes\n", ti, p46);
+        }
         for (const auto& [program, count] : titlePrograms) {
           const int row = program >= 0 && static_cast<std::size_t>(program) < titleBankMap.size()
                               ? titleBankMap[static_cast<std::size_t>(program)] : -1;
