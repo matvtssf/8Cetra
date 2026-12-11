@@ -646,6 +646,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           // A FIXED-PITCH PERCUSSION ROW IGNORES THE NOTE KEY (MMX2's cymbal family, docs/237). The live
           // DSP PITCH stays at unity across keys 77-90; key-tracking it is what made the same cymbal sound
           // octaves apart in different songs. Play it at the row's unity root instead.
+          bool fixedPitchNote = false;
           if (bank != nullptr && !isPercussionHit) {
             std::size_t fixedRow = 0;
             if (resolveBankRow(bank, trackProgram, &fixedRow) &&
@@ -655,8 +656,17 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
                 const play::RateTuningShift fixedShift =
                     play::rateTuningShift(static_cast<double>(fixedArt.storedRateHz));
                 note.pitch = static_cast<double>(fixedArt.unityKey) + fixedShift.semitones;
+                fixedPitchNote = true;
               }
             }
+          }
+          // THE DRIVER'S LOW-KEY STRETCH. The live Title registers measure voice 5 at key 34
+          // -61c flat and voice 6 at key 62 -3.9c; the piano-roll formula is linear in the key
+          // word and has no stretch. Apply 2 cents per semitone below key 62 (0 at/above it),
+          // which puts key 34 at ~+56c and leaves the lead voice essentially unchanged.
+          if (!fixedPitchNote && driver == SourceDriver::CapcomSnes && !isPercussionHit &&
+              event.key < 62) {
+            note.pitch += static_cast<double>(62 - event.key) * 0.02;
           }
           note.velocity = driver == SourceDriver::CapcomSnes
                               ? 1.0  // the driver has no velocity events: fixed 127

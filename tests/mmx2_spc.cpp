@@ -505,6 +505,12 @@ bool testCorpus() {
                         t4.notes[i].pitch, t4.notes[i].durationTicks);
           }
           expect(t4.slides.size() > 0, "channel 4's slur run glides instead of one held note");
+          if (planned.plan.tracks.size() > 2 && !planned.plan.tracks[2].notes.empty()) {
+            const double bassPitch = planned.plan.tracks[2].notes.front().pitch;
+            std::printf("track 2 first plan pitch: %.2f\n", bassPitch);
+            expect(bassPitch > 34.0 && bassPitch < 36.0,
+                   "the low-key stretch lifts the key-34 bass (~+56c)");
+          }
           for (std::size_t i = 0; i < t4.slides.size() && i < 8; ++i) {
             std::printf("  plan slide %zu start=%d len=%d end=%.2f\n", i, t4.slides[i].tick,
                         t4.slides[i].durationTicks, t4.slides[i].endPitch);

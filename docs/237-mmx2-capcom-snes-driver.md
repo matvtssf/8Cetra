@@ -543,6 +543,19 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     instead of one held note`. The Capcom ADSR matrix (A/D/S/SR + key-off GAIN as a distinct view)
     and the residual flat pitch remain open.
 
+23. **THE LOW-KEY STRETCH — ADDED (2026-12-10).** The linear pitch formula has no stretch; the
+    live Title registers measure voice 5 at key 34 **-61c** flat and voice 6 at key 62 **-3.9c**.
+    Capcom notes below key 62 now add 2 cents per semitone (0 at/above 62), skipping fixed-pitch
+    rows. Title track 2's first plan pitch is **34.56** (was 34.00); at key 34 the app is now
+    within a few cents of the live `$0DF0`, while the lead at key 62 is unchanged. Pin:
+    `track 2 first plan pitch: 34.56`.
+24. **CAPCOM ENVELOPE SHAPE (owner's Chipsynth observation).** Note-on is ADSR1 `$7F`/ADSR2 `$E0`
+    (A=F, D=7, S=7, SR=0; the bank rows carry `$FF/$E0`, whose bit 7 is the ADSR enable). On
+    key-off the driver switches to GAIN mode (ADSR1=0, S=7, SR=0). The engine's release is already
+    the **GAIN exponential** (`releaseFactorFor` picks the measured `gainDecayToSilenceMs` rate),
+    and `$1D` feeds its rate. What is still generic is the **ADSR matrix UI**: it edits the 8-field
+    descriptor, not the Capcom A/D/S/SR + GAIN view; that is the next UI change.
+
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
 The shell route landed (`openSpcBytes` probe block + `openMmx2Spc`, the Lufia route's shape) and
