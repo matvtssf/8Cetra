@@ -586,6 +586,15 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     level. The snapshot-oracle still plays its own zeroed echo, so this is a deliberate divergence
     from the snapshot's boot DSP state, not from the driver's routing.
 
+29. **"INVERTED ECHO" IS SIGNED EVOL L, NOT A SWITCH (2026-12-10).** The S-DSP EVOL L and R
+    (`$00`/`$10`) are signed: MMX2's boot **L=$B0 = -80 (inverted), R=$50 = +80 (normal)**. The
+    decoder read the eight **voice VOL** registers (`$00,$10,...`) and masked bit 7, so `$B0` became
+    `$30`, the sign was lost, and the app played both echo channels in phase. `SnesEchoState` now
+    carries `volumeLeft/volumeRight/volumeSplit`; the hub and `SnesEcho` apply the signed value per
+    channel to the wet return. The boot fallback is `-80/+80`, and the SFX/music synth writes
+    `$B0/$50` instead of `$E0/$E0`. Pins: `music echo keeps EVOL L $B0 inverted and EVOL R $50
+    normal`. This is the Chipsynth "inverted echo" the owner saw.
+
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
 The shell route landed (`openSpcBytes` probe block + `openMmx2Spc`, the Lufia route's shape) and

@@ -416,6 +416,10 @@ bool testCorpus() {
              "music echo routes every voice (the snapshot EON is the boot zero)");
       expect(decoded.value.sequence.snesEcho.volume >= 88,
              "music echo has a return level (the snapshot EVOL is zero)");
+      expect(decoded.value.sequence.snesEcho.volumeSplit &&
+                 decoded.value.sequence.snesEcho.volumeLeft == -80 &&
+                 decoded.value.sequence.snesEcho.volumeRight == 80,
+             "music echo keeps EVOL L $B0 inverted and EVOL R $50 normal");
       std::printf("title-screen decode: tracks=%zu instruments=%zu notes=%zu maxTick=%d loopTick=%d\n",
                   decoded.value.sequence.tracks.size(), decoded.value.instruments.size(),
                   noteCount, landedMaxTick, decoded.value.loopStartTick);

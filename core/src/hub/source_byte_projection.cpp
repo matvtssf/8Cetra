@@ -1298,6 +1298,11 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     // clamped it to full-scale wet. The magnitude is the hub's carrier; a negative register's wet-phase inversion
     // is counted and named below rather than lost silently.
     echo.volume = hubEchoVolumeFromEvol(sequence.snesEcho.volume);
+    if (sequence.snesEcho.volumeSplit) {
+      echo.volumeSplit = true;
+      echo.volumeLeft = std::clamp(static_cast<double>(sequence.snesEcho.volumeLeft) / 127.0, -1.0, 1.0);
+      echo.volumeRight = std::clamp(static_cast<double>(sequence.snesEcho.volumeRight) / 127.0, -1.0, 1.0);
+    }
     if (hubEchoVolumeInverted(sequence.snesEcho.volume)) ++invertedEchoVolumes;
     for (std::size_t i = 0; i < echo.fir.size(); ++i) {
       echo.fir[i] = static_cast<int>(static_cast<std::int8_t>(sequence.snesEcho.fir[i]));

@@ -64,6 +64,13 @@ codec::akao::SnesEchoState echoStateOf(const hub::HubEchoState& hub) noexcept {
   state.volume = static_cast<std::uint8_t>(
       std::clamp<std::int64_t>(static_cast<std::int64_t>(std::llround(std::clamp(hub.volume, 0.0, 1.0) * 127.0)),
                                0, 127));
+  if (hub.volumeSplit) {
+    state.volumeSplit = true;
+    state.volumeLeft = static_cast<std::int8_t>(
+        std::clamp<std::int64_t>(static_cast<std::int64_t>(std::llround(hub.volumeLeft * 127.0)), -128, 127));
+    state.volumeRight = static_cast<std::int8_t>(
+        std::clamp<std::int64_t>(static_cast<std::int64_t>(std::llround(hub.volumeRight * 127.0)), -128, 127));
+  }
   for (std::size_t i = 0; i < state.fir.size() && i < hub.fir.size(); ++i) {
     state.fir[i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(std::clamp(hub.fir[i], -128, 127)));
   }

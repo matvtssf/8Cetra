@@ -319,7 +319,11 @@ struct SnesEchoState {
   bool present = false;
   std::uint8_t delay = 0;       // EDL, 16 ms units (0..15)
   std::uint8_t feedback = 0;    // EFB, raw signed 8-bit register ($A6 = -90)
-  std::uint8_t volume = 0;      // EVOL, 0..127
+  std::uint8_t volume = 0;      // EVOL magnitude, 0..127
+  // SIGNED, INDEPENDENT EVOL L/R: a negative value phase-inverts that channel's wet return.
+  std::int8_t volumeLeft = 0;
+  std::int8_t volumeRight = 0;
+  bool volumeSplit = false;
   std::array<std::uint8_t, 8> fir{};
   std::uint8_t routingMask = 0;  // EON: bit v = voice v sends to the echo
   bool enabled = false;          // FLG bit 5 SET = echo write DISABLED; enabled == bit clear

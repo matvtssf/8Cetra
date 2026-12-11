@@ -271,7 +271,11 @@ struct HubEchoState {
   bool enabled = false;              // FLG echo-write enable (bit 5 CLEAR means enabled)
   int delayUnits16Ms = 0;            // EDL, 0..15
   int feedbackSigned = 0;            // EFB, raw signed 8-bit
-  double volume = 0.0;               // EVOL 0..127 -> 0..1
+  double volume = 0.0;               // EVOL magnitude 0..127 -> 0..1
+  // SIGNED PER-CHANNEL EVOL: negative means that channel's wet return is phase-inverted.
+  double volumeLeft = 0.0;
+  double volumeRight = 0.0;
+  bool volumeSplit = false;
   std::array<int, 8> fir{};
   std::uint8_t routingMask = 0;      // EON: bit v = voice v sends to the echo
   std::string source;                // diagnostic provenance, never invented for a source that has none

@@ -115,7 +115,16 @@ bool SnesEcho::configure(const codec::akao::SnesEchoState& state, double sampleR
   }
   feedback_ = signedRegister(state.feedback);
   volume_ = signedRegister(state.volume);
+  if (state.volumeSplit) {
+    volumeLeft_ = signedRegister(static_cast<std::uint8_t>(state.volumeLeft));
+    volumeRight_ = signedRegister(static_cast<std::uint8_t>(state.volumeRight));
+  } else {
+    volumeLeft_ = volume_;
+    volumeRight_ = volume_;
+  }
   initialVolume_ = volume_;
+  initialVolumeLeft_ = volumeLeft_;
+  initialVolumeRight_ = volumeRight_;
   mainVolume_ = std::clamp(static_cast<std::int32_t>(state.mainVolume), 0, 127);
   enabled_ = state.enabled;
 
@@ -152,6 +161,8 @@ void SnesEcho::setVolumeFromDepth(std::uint16_t depth) noexcept {
   const std::int64_t scaled = (static_cast<std::int64_t>(depth) * 127 + kModelFullWetDepth / 2) /
                               kModelFullWetDepth;
   volume_ = static_cast<std::int32_t>(std::clamp<std::int64_t>(scaled, 0, 127));
+  volumeLeft_ = volume_;
+  volumeRight_ = volume_;
 }
 
 std::size_t SnesEcho::wetDelayHostSamples() const noexcept {
@@ -171,6 +182,8 @@ void SnesEcho::reset() noexcept {
   // Back to the song's opening EVOL: an in-song EchoVolume cue re-applies its own value when the cue
   // stream is replayed, exactly like the PS1 path's setDepth.
   volume_ = initialVolume_;
+  volumeLeft_ = initialVolumeLeft_;
+  volumeRight_ = initialVolumeRight_;
   wetLeft_ = 0;
   wetRight_ = 0;
   // The conversion's clocks and histories restart with the song; the kernels themselves are immutable and
@@ -338,8 +351,8 @@ void SnesEcho::step(std::int32_t voiceLeft, std::int32_t voiceRight) noexcept {
   const std::int32_t echoLeft = firSum(historyLeft_);
   const std::int32_t echoRight = firSum(historyRight_);
 
-  wetLeft_ = static_cast<std::int16_t>(std::clamp((echoLeft * volume_) >> 7, -32768, 32767));
-  wetRight_ = static_cast<std::int16_t>(std::clamp((echoRight * volume_) >> 7, -32768, 32767));
+  wetLeft_ = static_cast<std::int16_t>(std::clamp((echoLeft * volumeLeft_) >> 7, -32768, 32767));
+  wetRight_ = static_cast<std::int16_t>(std::clamp((echoRight * volumeRight_) >> 7, -32768, 32767));
 
   // Keep the wet history the host-rate reconstruction reads. It records the step's value even while the
   // effect is disabled, exactly like the FIR ring keeps advancing, so re-enabling resumes from a coherent

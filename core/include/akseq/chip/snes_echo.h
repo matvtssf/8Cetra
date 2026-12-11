@@ -221,8 +221,12 @@ class SnesEcho {
   // in a hand-made state keeps the hardware's meaning rather than being clamped away).
   std::array<std::int8_t, kSnesEchoFirTaps> fir_{};
   std::int32_t feedback_ = 0;  // EFB, signed 8-bit
-  std::int32_t volume_ = 0;    // EVOL, signed 8-bit
+  std::int32_t volume_ = 0;    // EVOL magnitude, signed 8-bit
+  std::int32_t volumeLeft_ = 0;
+  std::int32_t volumeRight_ = 0;
   std::int32_t initialVolume_ = 0;
+  std::int32_t initialVolumeLeft_ = 0;
+  std::int32_t initialVolumeRight_ = 0;
   // MVOL, 0..127: captured by `configure` and read by the Player to scale the dry path (never applied by
   // this unit - see `mainVolume()`). Kept out of `reset()`: the main volume belongs to the song, not to
   // the position in it.

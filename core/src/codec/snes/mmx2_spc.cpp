@@ -758,7 +758,10 @@ base::Result<Mmx2Song> decodeMmx2Aram(std::span<const std::uint8_t> aram) {
   // ---- echo boot state (docs/237 §237.7): EVOL $B0/$50, MVOL $70; presets [?] ----
   song.sequence.snesEcho.present = true;
   song.sequence.snesEcho.enabled = true;
-  song.sequence.snesEcho.volume = 88;  // max($B0,$50) >> 1 — the AKAO half-scale law
+  song.sequence.snesEcho.volume = 88;  // magnitude of the boot EVOL $B0/$50
+  song.sequence.snesEcho.volumeSplit = true;
+  song.sequence.snesEcho.volumeLeft = -80;   // $B0 signed: left echo inverted
+  song.sequence.snesEcho.volumeRight = 80;   // $50 signed: right echo normal
   song.sequence.snesEcho.mainVolume = 0x70;
   song.sequence.snesEcho.source = "MMX2 driver boot (EVOL $B0/$50, MVOL $70)";
 
@@ -879,15 +882,22 @@ base::Result<Mmx2Song> decodeMmx2Spc(std::span<const std::uint8_t> spcBytes) {
     // The snapshot's EON is the boot zero; the driver's $1C handler routes every voice.
     echo.routingMask = 0xFF;
     for (int i = 0; i < 8; ++i) echo.fir[static_cast<std::size_t>(i)] = dsp[0x0F + i * 0x10];
-    // EVOL is per voice; the echo's own level is the loudest send in the snapshot (the DSP's
-    // echo return has no separate volume register).
-    std::uint8_t evol = 0;
-    for (int v = 0; v < 8; ++v) {
-      evol = std::max(evol, static_cast<std::uint8_t>(dsp[v * 0x10] & 0x7F));
-      evol = std::max(evol, static_cast<std::uint8_t>(dsp[v * 0x10 + 1] & 0x7F));
+    // EVOL IS ONLY $00 (L) AND $10 (R), BOTH SIGNED. The old loop read the eight voice VOL
+    // registers and masked the sign: L=$B0 became 0x30, the inversion was lost, and the echo
+    // played in phase (the owner's Chipsynth "EVOL L inverted, R not"). Use the real registers.
+    const std::int8_t evolLeft = static_cast<std::int8_t>(dsp[0x00]);
+    const std::int8_t evolRight = static_cast<std::int8_t>(dsp[0x10]);
+    echo.volumeSplit = true;
+    if (evolLeft == 0 && evolRight == 0) {
+      echo.volumeLeft = -80;   // boot $B0, inverted left
+      echo.volumeRight = 80;   // boot $50, normal right
+    } else {
+      echo.volumeLeft = evolLeft;
+      echo.volumeRight = evolRight;
     }
-    // Never let the zeroed snapshot EVOL mute the return; the boot $B0/$50 gives 88.
-    echo.volume = static_cast<std::uint8_t>(std::max<int>(88, evol / 2));
+    echo.volume = static_cast<std::uint8_t>(
+        std::max<int>(88, std::max(std::abs(static_cast<int>(echo.volumeLeft)),
+                                   std::abs(static_cast<int>(echo.volumeRight)))));
     echo.source = "MMX2 snapshot DSP state (EDL/EFB/ESA/FIR/EVOL/MVOL/EON)";
     song.value.report.push_back(
         "echo: from the snapshot's DSP state (EDL " + std::to_string(echo.delay) + " x 16 ms, EFB " +
@@ -1240,8 +1250,8 @@ base::Result<std::vector<std::uint8_t>> buildMmx2RomSongSpc(std::span<const std:
   // EVOL: the snapshots carry the sounding voices' echo levels; $E0 is the common left-channel
   // value (measured in every music snapshot). Without it the echo return level is 0 and an
   // otherwise-correct echo unit is silent.
-  dsp[0x00] = 0xE0;
-  dsp[0x10] = 0xE0;
+  dsp[0x00] = 0xB0;  // EVOL L $B0 (signed -80): inverted left, matching the boot echo
+  dsp[0x10] = 0x50;  // EVOL R $50 (+80): normal right
   {
     static constexpr std::uint8_t kFir[8] = {0x34, 0x33, 0x00, 0xD9, 0xE5, 0x01, 0xFC, 0xEB};
     for (int i = 0; i < 8; ++i) dsp[0x0F + i * 0x10] = kFir[i];
@@ -1468,8 +1478,8 @@ base::Result<std::vector<std::uint8_t>> buildMmx2RomSfxSpc(std::span<const std::
   dsp[0x6C] = 0x00;
   dsp[0x5D] = 0x39;
   dsp[0x4D] = 0xFF;
-  dsp[0x00] = 0xE0;
-  dsp[0x10] = 0xE0;
+  dsp[0x00] = 0xB0;  // EVOL L $B0 (signed -80): inverted left, matching the boot echo
+  dsp[0x10] = 0x50;  // EVOL R $50 (+80): normal right
   {
     static constexpr std::uint8_t kFir[8] = {0x34, 0x33, 0x00, 0xD9, 0xE5, 0x01, 0xFC, 0xEB};
     for (int i = 0; i < 8; ++i) dsp[0x0F + i * 0x10] = kFir[i];
