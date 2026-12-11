@@ -497,6 +497,32 @@ bool testCorpus() {
           }
         }
         std::printf("title-screen release-rate events: %d\n", releaseEvents);
+        if (planned.plan.tracks.size() > 4) {
+          const auto& t4 = planned.plan.tracks[4];
+          std::printf("track 4 plan: notes=%zu slides=%zu\n", t4.notes.size(), t4.slides.size());
+          for (std::size_t i = 0; i < t4.notes.size() && i < 12; ++i) {
+            std::printf("  plan note %zu start=%d pitch=%.2f dur=%d\n", i, t4.notes[i].startTick,
+                        t4.notes[i].pitch, t4.notes[i].durationTicks);
+          }
+          expect(t4.slides.size() > 0, "channel 4's slur run glides instead of one held note");
+          for (std::size_t i = 0; i < t4.slides.size() && i < 8; ++i) {
+            std::printf("  plan slide %zu start=%d len=%d end=%.2f\n", i, t4.slides[i].tick,
+                        t4.slides[i].durationTicks, t4.slides[i].endPitch);
+          }
+        }
+        if (decoded.value.sequence.tracks.size() > 4) {
+          std::printf("track 4 events (first 40 note/slur/portamento):\n");
+          int shown = 0;
+          for (const auto& ev : decoded.value.sequence.tracks[4].events) {
+            const std::string mn(ev.mnemonic);
+            if (!(ev.category == codec::akao::Category::Note || mn == "SlurToggle" ||
+                  mn == "PortamentoTime" || mn == "Tie")) continue;
+            std::printf("  tick=%d %s key=%d dur=%d raw=%02X/%02X/%02X op=%02X\n",
+                        ev.tick, ev.mnemonic, ev.key, ev.duration, ev.raw[0], ev.raw[1],
+                        ev.raw[2], ev.opcode);
+            if (++shown >= 40) break;
+          }
+        }
         int lfoEvents = 0;
         for (const auto& t : decoded.value.sequence.tracks) {
           for (const auto& ev : t.events) {

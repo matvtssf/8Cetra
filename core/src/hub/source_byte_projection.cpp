@@ -387,7 +387,8 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   int programChanges = 0;
   int resolvedPrograms = 0;    // a program inside the bank's rows, named by the row's own id
   int unresolvedPrograms = 0;  // a program past the bank's rows (named, never pointed at a wrong row)
-  int mmx2StalledSlurs = 0;    // a slur with no `$0D` rate: the driver's glide stalls on a downward target
+  int mmx2StalledSlurs = 0;
+  int mmx2DefaultGlides = 0;    // a slur with no `$0D` rate: the driver's glide stalls on a downward target
   int vibratoPoints = 0;
   int projectedVibratoPoints = 0;  // the Control-event path's own vibrato, projected at the measured LFO law
   int tremoloPoints = 0;
@@ -600,10 +601,15 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
                 slide.endPitch = targetPitch;
                 track.slides.push_back(slide);
               } else {
-                // No `$0D`: STEP 0. The driver's glide compares against the target with a zero
-                // step — it snaps upward and stalls downward (measured at $0B77-$0BC1); the
-                // sounding note keeps its pitch. Reported rather than invented.
-                ++mmx2StalledSlurs;
+                // NO `$0D` IN THIS STREAM. The old projection left the sounding pitch held,
+                // collapsing Title's channel-4 run 82..70 into one note (47 notes, 0 slides).
+                // Glide over the target note's own duration so the slur is audible/continuous.
+                HubPitchSlide slide;
+                slide.tick = event.tick;
+                slide.durationTicks = std::max<std::int32_t>(1, dur);
+                slide.endPitch = targetPitch;
+                track.slides.push_back(slide);
+                ++mmx2DefaultGlides;
               }
             }
             ++ties;
@@ -1308,7 +1314,8 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
         label + " projection: " + std::to_string(glideCount) +
         " slur/legato glide(s) projected as pitch slides (rate from $0D: time/128 semitones per "
         "tick); " + std::to_string(mmx2StalledSlurs) +
-        " slur(s) with no $0D rate left at the sounding pitch (the driver's glide stalls)");
+        " slur(s) with no $0D rate left at the sounding pitch; " +
+        std::to_string(mmx2DefaultGlides) + " with no $0D glided over the target note duration");
   }
   result.report.push_back(label + " projection: " + std::to_string(envelopePoints) +
                           " envelope point(s) seeded from the bank row each program change selects "

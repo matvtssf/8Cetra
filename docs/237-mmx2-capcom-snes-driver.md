@@ -535,6 +535,14 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     Pin: `sfx 25 envelope sustain-decay: 1.39 s`. The per-effect sample/pitch selection remains
     the block's own table entry; this row closes the default SFX envelope.
 
+22. **CHANNEL 4'S SLURS NOW GLIDE WITHOUT `$0D` (2026-12-10).** Title's track 4 carries a slurred
+    run `82,81,80,...,70` (raw continuation=1) but **no `$0D` PortamentoTime**. The old projection
+    tied the run into one held note (plan: 47 notes, **0 slides**). The driver's slur is a legato
+    glide; with no stated rate, the projection now glides over the target note's own duration.
+    Plan: **10 slides**, first `36 len=2 -> 81`, through the run. Pin: `channel 4's slur run glides
+    instead of one held note`. The Capcom ADSR matrix (A/D/S/SR + key-off GAIN as a distinct view)
+    and the residual flat pitch remain open.
+
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
 The shell route landed (`openSpcBytes` probe block + `openMmx2Spc`, the Lufia route's shape) and
