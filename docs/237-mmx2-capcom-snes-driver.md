@@ -521,6 +521,10 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     driver's boot PC never starts the effect. The oracle is therefore valid for music snapshots
     (Title: 18 s, peak 18657) but not for this synthetic SFX container. The per-effect envelope must
     be measured from a real in-game SFX capture; the default SFX row remains open.
+    The ROM does carry `GAME START / PASS WORD / OPTION MODE` (`$30EAB`+) and `SOUND MODE`
+    (`$31194`) strings, but on the USA ROM Start on the title goes directly into gameplay and
+    Select advances the opening demo; no retail sound-test route was reached, so those strings
+    look like a debug menu. A real SFX 25 capture needs a known trigger or debug code.
 
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
