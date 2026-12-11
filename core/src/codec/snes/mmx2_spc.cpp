@@ -1450,10 +1450,12 @@ base::Result<std::vector<std::uint8_t>> buildMmx2RomSfxSpc(std::span<const std::
   // stream), so the block's little-endian pointers and track 0's stream stay valid.
   constexpr std::uint32_t kBlobLo = 0x1800;
   // THE SFX SAMPLES LIVE ABOVE $2400. Block 0's first header word ($1910) is a table of BE
-  // sample pointers; its first entry is $2E7D, and the samples run through the driver's blob
-  // below $3400. Copying only to $2400 left that region zero, so the synth's own $198A BRR (a
-  // 2-block parameter, ~-55 dB) was the only thing it could sound.
-  constexpr std::uint32_t kBlobHi = 0x3400;
+  // sample pointers; its first entry is $2E7D. Some blocks point at the shared BRR region
+  // ($4160, $451C, $501F), which the bank image already carries at $3AF4+, so the copy runs to
+  // the bank boundary and the sample range below accepts that region. The old $2400/$3400 caps
+  // made 20 of the 39 blocks fall back to their tiny 2-block parameter (~-55 dB) - the owner's
+  // "samples missing".
+  constexpr std::uint32_t kBlobHi = 0x3900;
   for (std::uint32_t a = kBlobLo; a < kBlobHi; ++a) {
     const std::uint32_t r = a + delta;
     if (r < romBytes.size()) aram[a] = romBytes[r];
@@ -1509,7 +1511,11 @@ base::Result<std::vector<std::uint8_t>> buildMmx2RomSfxSpc(std::span<const std::
     if (tableAt >= kBlobLo && static_cast<std::uint32_t>(tableAt) + 2 <= kBlobHi) {
       const std::uint16_t firstSample = static_cast<std::uint16_t>(
           (aram[tableAt] << 8) | aram[tableAt + 1]);
-      if (firstSample >= kBlobLo && firstSample < kBlobHi) sampleStart = firstSample;
+      const bool inSfxBlob = firstSample >= kBlobLo && firstSample < kBlobHi;
+      // $3AF4+ is the shared BRR bank the bank image has already copied; a sample pointer there
+      // is a real shared sample (the SFX block may reuse a music sample).
+      const bool inSharedBrr = firstSample >= 0x3AF4;
+      if (inSfxBlob || inSharedBrr) sampleStart = firstSample;
     }
   }
   std::uint32_t sampleEnd = 0;

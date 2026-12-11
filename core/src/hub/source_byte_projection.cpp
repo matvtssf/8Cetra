@@ -529,6 +529,12 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     bool slurActive = false;
     int suzukiDurationRate = 0;
     int mmx2PortamentoTime = 0;  // the last `$0D`: the slur/legato glide rate
+    // THE CAPCOM LFO (docs/237 §237.4, VGMTrans CapcomSnesDefinitions.h): $1A type 0/1 set
+    // vibrato/tremolo depth, type 2 sets the shared rate. The rate is a multiple of the fixed
+    // LFO step 1000/16384 Hz (rate 100 = 6.1 Hz), and the full 0..127 depth is 1200 cents
+    // peak-to-peak. The driver's LFO is software-modulated, so it becomes a hub vibrato lane.
+    double mmx2LfoRateHz = 0.0;
+    double mmx2VibratoDepth127 = 0.0;
     double tuningSemitones = 0.0;
     int lastGlobalTranspose = 0;
     int lastTrackTranspose = 0;
@@ -807,6 +813,26 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           }
           if (driver == SourceDriver::CapcomSnes && mn == "Tuning" && event.operandBytes >= 1) {
             tuningSemitones = static_cast<double>(static_cast<std::int8_t>(event.raw[0])) / 256.0;
+            break;
+          }
+          if (driver == SourceDriver::CapcomSnes && mn == "Lfo" && event.operandBytes >= 2) {
+            const int lfoType = event.raw[0];
+            const int lfoAmount = event.raw[1];
+            if (lfoType == 2) {
+              mmx2LfoRateHz = static_cast<double>(lfoAmount) * (1000.0 / 16384.0);
+            } else if (lfoType == 0) {
+              mmx2VibratoDepth127 = static_cast<double>(std::min(lfoAmount, 127));
+            } else {
+              // Type 1 is tremolo and type 3 is reset-on-note; neither is a vibrato lane yet.
+              break;
+            }
+            HubVibrato vib;
+            vib.tick = event.tick;
+            vib.rateHz = mmx2LfoRateHz;
+            vib.depthCents = mmx2VibratoDepth127 * (1200.0 / 127.0);
+            vib.shape = 0;  // the driver's LFO is a sine
+            track.vibratos.push_back(vib);
+            ++projectedVibratoPoints;
             break;
           }
           if (driver == SourceDriver::CapcomSnes && mn == "ReleaseRate" && event.operandBytes >= 1) {

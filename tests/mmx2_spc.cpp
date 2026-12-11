@@ -469,6 +469,26 @@ bool testCorpus() {
           }
         }
         std::printf("title-screen release-rate events: %d\n", releaseEvents);
+        int lfoEvents = 0;
+        for (const auto& t : decoded.value.sequence.tracks) {
+          for (const auto& ev : t.events) {
+            if (std::string(ev.mnemonic) == "Lfo") ++lfoEvents;
+          }
+        }
+        std::printf("title-screen lfo events: %d\n", lfoEvents);
+        double vibDepthCents = 0.0;
+        double vibRateHz = 0.0;
+        for (const auto& t : planned.plan.tracks) {
+          for (const auto& vib : t.vibratos) {
+            if (vib.depthCents > vibDepthCents) {
+              vibDepthCents = vib.depthCents;
+              vibRateHz = vib.rateHz;
+            }
+          }
+        }
+        std::printf("title-screen vibrato: depth=%.1f cents rate=%.2f Hz\n", vibDepthCents, vibRateHz);
+        expect(vibDepthCents > 0.0, "Title's $1A vibrato reaches the plan");
+        expect(vibRateHz > 1.0 && vibRateHz < 20.0, "the Capcom LFO rate is in the 6.1 Hz law");
         double maxRelease = 0.0;
         for (const auto& t : planned.plan.tracks) {
           for (const auto& lane : t.envelopes) maxRelease = std::max(maxRelease, lane.releaseSeconds);

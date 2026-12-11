@@ -462,6 +462,19 @@ play in preview. Each was reproduced on `build-ui` before a change, and each rec
     arpeggio; its stream carries one `$1D` release (operand 25 -> 0.44 s), so the notes ring rather
     than snapping. The 16-byte header's per-effect volume/pitch parameter words remain open (§237.9).
 
+14. **THE `$1A` LFO WAS DECODED BUT NEVER PROJECTED — FIXED (2026-12-10).** The decoder emitted
+    `Lfo` events; the projection only handled N-SPC's `VibratoOn`, so MMX2 had no vibrato at all.
+    VGMTrans's `CapcomSnesDefinitions.h` supplies the law: rate = amount × 1000/16384 Hz (rate 100 =
+    6.10 Hz), depth 0-127 maps to 0-1200 cents peak-to-peak. Title's `$1A 00 05` now yields a
+    **47.2-cent / 6.10 Hz** lane (pin `title-screen vibrato`). Type 1 (tremolo) and type 3
+    (reset-on-note) are still not projected.
+15. **THE SFX SAMPLE RANGE WAS TOO SHORT — FIXED (2026-12-10).** 20 of the 39 SFX blocks point at
+    samples in the shared BRR region (`$4160`, `$451C`, `$501F`); the synth copied only to `$3400`
+    and fell back to a 2-block click. The copy now runs to the bank boundary and accepts shared-BRR
+    starts. SFX 25 (the 1-up) changes from the click to a real shared sample: peak 0.409 (was
+    0.165), still 13 notes. The 16-byte header's per-effect volume/pitch parameter words and the
+    per-song rows 42-47 without a sibling `.spc` are the remaining sample gaps.
+
 ## 237.10a The open-path round (2026-12-08, the owner's "I can't open the music yet")
 
 The shell route landed (`openSpcBytes` probe block + `openMmx2Spc`, the Lufia route's shape) and
