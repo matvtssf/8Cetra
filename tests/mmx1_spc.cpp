@@ -284,6 +284,25 @@ void testCartridge() {
         expect(rows, "Spark Mandrill's per-song instrument rows 30-35 are carried");
         expect(dirs, "Spark Mandrill's per-song DIR entries 30-35 are carried");
         expect(samples, "Spark Mandrill's per-song tom samples are carried");
+        // THE SNAPSHOT ROUTE TOO: the rip's own rows/DIR must map program 30 to $C300. The
+        // report could have come from either route, so both are pinned.
+        const auto decodedSpc = snes::decodeMmx1Spc(sparkSpc);
+        expect(decodedSpc.ok(), "Spark Mandrill SPC decodes");
+        if (decodedSpc.ok()) {
+          std::vector<std::int32_t> spcMap;
+          std::string spcDetail;
+          const auto spcBank = akseq::play::buildMmx2SpcBankForImport(sparkSpc, decodedSpc.value,
+                                                                     &spcMap, &spcDetail);
+          expect(spcBank != nullptr && !spcBank->empty(), "Spark Mandrill SPC bank builds");
+          if (spcBank != nullptr && spcMap.size() > 30 && spcMap[30] >= 0) {
+            const auto& row = spcBank->articulations[static_cast<std::size_t>(spcMap[30])];
+            std::printf("spark spc tom: program30 row=%d brrOffset=%X\n", spcMap[30], row.sourceBrrOffset);
+            expect(row.sourceBrrOffset == 0x100u + 0xC300u,
+                   "Spark Mandrill's SPC-route tom program resolves to the $C300 sample");
+          } else {
+            expect(false, "Spark Mandrill's SPC-route tom program 30 maps to a bank row");
+          }
+        }
         // THE TOM IS A SAMPLE, NOT A TONE: the bank builder must map program 30 to a row whose
         // BRR source is the per-song sample at ARAM $C300, not the shared placeholder.
         const auto decoded = snes::decodeMmx1Spc(image.value);
