@@ -119,6 +119,7 @@
 #include "akseq/codec/snes/snes_cart_header.h"  // the cartridge's own internal title, for the GAME row
 #include "akseq/codec/snes/lufia_spc.h"      // Neverland SNES (Lufia 1/2) SPC probe & decoder (docs/179)
 #include "akseq/codec/snes/mmx2_spc.h"       // Mega Man X2 (Capcom SNES V3) SPC probe & decoder (docs/237)
+#include "akseq/codec/snes/mmx1_spc.h"       // Mega Man X (Capcom SNES V3) SPC/ROM reader (docs/238)
 #include "akseq/codec/snes/lufia_rom.h"      // Neverland SNES (Lufia 1/2 / Estpolis Denki 1/2) ROM loader (docs/179)
 #include "akseq/codec/snes/lufia_to_akao.h"  // Neverland SNES -> AKAO playback bridge (docs/179)
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
@@ -18258,12 +18259,13 @@ akseq::collection::SongCatalog MainWindow::snesCollectionCatalog() const {
   } else {
     catalog.sourceName = driverId_;
   }
-  // MEGA MAN X2'S TWO LISTS ARE ONE INTERNAL LIST. `snesSongs_` carries the ROM scan's 32 music
-  // blocks followed by the 39 one-shot blocks, the latter marked `addressIsAram`; before this split
-  // every row went into `catalog.music`, so the Song List's Music tab contained all 71 rows (the
-  // owner's "the music and sound effect list are mixed in the music"). The row's `sourceIndex` stays
-  // its POSITION in `snesSongs_` either way, because that is the handle both open paths take back.
-  const bool mmx2Rows = driverId_ == "mmx2";
+  // MEGA MAN X1/X2'S TWO LISTS ARE ONE INTERNAL LIST. `snesSongs_` carries the ROM scan's music
+  // blocks followed by the one-shot blocks, the latter marked `addressIsAram`; before this split
+  // every row went into `catalog.music`, so the Song List's Music tab contained the effects too
+  // (the owner's "the music and sound effect list are mixed in the music"). The row's
+  // `sourceIndex` stays its POSITION in `snesSongs_` either way, because that is the handle both
+  // open paths take back.
+  const bool mmx2Rows = driverId_ == "mmx2" || driverId_ == "mmx1";
   catalog.music.reserve(snesSongs_.size());
   for (std::size_t i = 0; i < snesSongs_.size(); ++i) {
     const auto& song = snesSongs_[i];
@@ -18693,6 +18695,8 @@ static std::string spcPreviewSourceId(const std::filesystem::path& path) {
   }
   const auto mmx2 = snes::probeMmx2Spc(spc.value.aram, spc.value.dsp);
   if (mmx2.isMmx2) return "mmx2";
+  const auto mmx1 = snes::probeMmx1Spc(spc.value.aram, spc.value.dsp);
+  if (mmx1.isMmx1) return "mmx1";
   const auto v4 = snes::probeFf6SpcAram(spc.value.aram);
   if (v4.isFf6) {
     // THE V4 FAMILY HAS THREE MINORS NOW (docs/94, docs/137), and this id is what the Song List's target
@@ -19260,6 +19264,48 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
       bridge.loopStartTick = song.loopStartTick;
       bridge.loopEndTick = song.loopEndTick;
       bridge.headTempoPeriod = mmx2PreviewModel.headTempoPeriod.value_or(0);
+      snes::Mmx2TargetSong bridged = snes::mmx2ToAkao(song.sequence, bridge);
+      if (bridged.sequence.tracks.empty()) return false;
+      sequence = std::move(bridged.sequence);
+      akseq::play::PlayerOptions options;
+      options.sampleRate = sampleRate;
+      options.bank = bank;
+      options.image = flattened_;
+      options.loop = true;
+      applyPreviewOutputTarget(options, targetDriver);
+      auto player = std::make_unique<akseq::play::Player>(sequence, options);
+      playback_.playSandbox(std::move(player));
+      previewPlaying_ = true;
+      if (transport_ != nullptr) transport_->setHasSong(false);
+      songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+      if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+      return true;
+    }
+  }
+
+  // ---- A MEGA MAN X SNAPSHOT PREVIEWS THROUGH ITS OWN READER AND ENGINE (docs/238) ----------------
+  // THE LANDED MODEL IS THE PREVIEW (the loaded session's engine route): startSdspPreviewEngine
+  // plans from the source bytes the same way buildSdspEngine does; the bridged AKAO copy stays
+  // for the documented Player fallback only.
+  {
+    const snes::Mmx1Probe mmx2 = snes::probeMmx1Spc(spc.value.aram, spc.value.dsp);
+    if (mmx2.isMmx1) {
+      base::Result<snes::Mmx1Song> decoded = snes::decodeMmx1Spc(bytes);
+      if (!decoded.ok()) return false;
+      snes::Mmx1Song song = std::move(decoded.value);
+      std::vector<std::int32_t> mmx1ProgramMap;
+      bank = akseq::play::buildMmx2SpcBankForImport(bytes, song, &mmx1ProgramMap, &bankDetail);
+      akseq::codec::akao::Sequence mmx1PreviewModel = song.sequence;
+      mmx1PreviewModel.headTempoPeriod = snes::mmx2TempoPeriodFor(
+          static_cast<std::uint16_t>((song.headTempoFieldHi << 8) | song.headTempoFieldLo));
+      if (startSdspPreviewEngine(mmx1PreviewModel, bank, "mmx1", bytes, sampleRate)) {
+        return true;
+      }
+      snes::Mmx2TargetOptions bridge;
+      bridge.programMap = std::move(mmx1ProgramMap);
+      bridge.loopStartTick = song.loopStartTick;
+      bridge.loopEndTick = song.loopEndTick;
+      bridge.headTempoPeriod = mmx1PreviewModel.headTempoPeriod.value_or(0);
       snes::Mmx2TargetSong bridged = snes::mmx2ToAkao(song.sequence, bridge);
       if (bridged.sequence.tracks.empty()) return false;
       sequence = std::move(bridged.sequence);
@@ -19900,6 +19946,23 @@ void MainWindow::previewPlaySongImpl(int row) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       return;
     }
+    // MEGA MAN X (docs/238): its rows are the ROM scan's blocks and the resident SFX bank, so
+    // the FF4/FF5 import driver is null for this cartridge. Both rows synthesise the snapshot the
+    // open path builds and audition it through the family's own S-DSP preview.
+    if (driverId_ == "mmx1" && snesIndex >= 0 && snesIndex < static_cast<int>(snesSongs_.size())) {
+      const auto& entry = snesSongs_[static_cast<std::size_t>(snesIndex)];
+      const akseq::codec::snes::Mmx1RomBank bank =
+          akseq::codec::snes::locateMmx1RomBank(romBytes_);
+      auto image = snesEffect ? akseq::codec::snes::buildMmx1RomSfxSpc(romBytes_, entry.romOffset, bank)
+                              : akseq::codec::snes::buildMmx1RomSongSpc(romBytes_, entry.romOffset, bank);
+      if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate, previewTargetDriver,
+                                            snesEffect)) {
+        return;
+      }
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return;
+    }
+
     // MEGA MAN X2 (docs/237 §237.8): its rows are the ROM scan's own blocks, not the FF4/FF5 import
     // driver's song table, so `akaoSnesDriverForRom` below is null for this cartridge and the previous
     // code set the error status without auditioning anything - the owner's "songs and sound effects
@@ -25232,6 +25295,50 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   }
 
 
+  // ---- THE CAPCOM V3 CARTRIDGE (MMX1): its own scanner lists the songs (docs/238) ----------------
+  //
+  // Mega Man X shares MMX2's engine but not its block addresses: the song blocks live in banks
+  // $8A-$8B (33 measured) and the SFX are a RESIDENT bank whose table sits at ARAM $1C02. The
+  // scanner validates each block by decoding it; the 35-snapshot rip beside the cartridge maps
+  // every block header to its title, so the rows are named (not "Song 1..33").
+  if (const auto mmx1Rows = akseq::codec::snes::scanMmx1RomSongs(romBytes_);
+      mmx1Rows.ok() && !mmx1Rows.value.empty()) {
+    snesSongs_.clear();
+    int unnamed = 0;
+    for (const auto& row : mmx1Rows.value) {
+      akseq::codec::snes::SnesSongEntry entry;
+      entry.index = static_cast<int>(snesSongs_.size());
+      const std::span<const std::uint8_t> header(romBytes_.data() + row.fileOffset, 16);
+      const char* name = akseq::codec::snes::mmx1SongNameForHeader(header);
+      entry.title = name != nullptr ? std::string(name) : "Song " + std::to_string(++unnamed);
+      entry.romOffset = row.fileOffset;
+      entry.length = 0;  // the block's length is not stated by the header; the decode bounds it
+      entry.addressIsAram = false;
+      snesSongs_.push_back(std::move(entry));
+    }
+    if (const auto sfxRows = akseq::codec::snes::locateMmx1RomSfx(romBytes_);
+        sfxRows.ok() && !sfxRows.value.empty()) {
+      int sfx = 0;
+      for (const auto& block : sfxRows.value) {
+        akseq::codec::snes::SnesSongEntry entry;
+        entry.index = static_cast<int>(snesSongs_.size());
+        entry.title = "SFX " + std::to_string(++sfx);
+        entry.romOffset = block.aramBase;
+        entry.length = 0;
+        entry.addressIsAram = true;
+        snesSongs_.push_back(std::move(entry));
+      }
+    }
+    driverId_ = "mmx1";
+    romRefusal_.clear();
+    statusBar()->showMessage(uiText("status.rom.cartLoaded",
+                                    {{"game", akseq::loc::tr("driver.title.mmx1")},
+                                     {"songs", std::to_string(snesSongs_.size())}}),
+                             9000);
+    if (!suppressModals_) showSongListDialog(SongListDialog::Mode::Rom);
+    return;
+  }
+
   // ---- THE CAPCOM V3 CARTRIDGE (MMX2): its own scanner lists the songs (docs/237 §237.8) ----------
   //
   // The driver registry does not carry this family yet (its songs are not in a header table the
@@ -27782,6 +27889,16 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     }
   }
 
+  // ---- A MEGA MAN X SNAPSHOT: THE SAME CAPCOM V3 ENGINE, EARLIER (docs/238) ------------------------
+  {
+    const akseq::codec::snes::Mmx1Probe mmx1 =
+        akseq::codec::snes::probeMmx1Spc(spc.aram, spc.dsp);
+    if (mmx1.isMmx1) {
+      return finish(openMmx1Spc(bytes, error,
+                                label.isEmpty() ? QString::fromStdString(spc.title) : label, fromRom));
+    }
+  }
+
   // ---- WHICH GAME? ASK THE DRIVER, NOT THE FILENAME -------------------------------------------------
   //
   // The extension cannot answer this: `.spc` is a CONTAINER, and the same container holds FF4's music and
@@ -28906,6 +29023,109 @@ bool MainWindow::openMmx2Spc(std::vector<std::uint8_t>& bytes, QString* error, c
   sourceSpcDriverId_ = driverId;
   hexSequenceMatchesImage_ = false;
   std::printf("mmx2: route landed seq tracks=%zu bank rows=%s\n", seq_.tracks.size(),
+              bank != nullptr ? std::to_string(bank->articulationCount()).c_str() : "0");
+  std::fflush(stdout);
+  return true;
+}
+
+bool MainWindow::openMmx1Spc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
+                             bool fromRom) {
+  namespace snes = akseq::codec::snes;
+  auto decoded = snes::decodeMmx1Spc(bytes);
+  if (!decoded.ok()) {
+    if (error) {
+      *error = QStringLiteral("Mega Man X decode: %1").arg(QString::fromStdString(decoded.error.detail));
+    }
+    return false;
+  }
+  snes::Mmx1Song song = std::move(decoded.value);
+  std::string title = label.isEmpty() ? std::string() : label.toStdString();
+  if (title.empty()) title = song.songName;  // the name table from the SPC rip (docs/238)
+  const std::string driverId = "mmx1";
+
+  // ---- THE BANK, from the snapshot's shared instrument table and DIR page ---------------------------
+  std::string bankDetail;
+  std::vector<std::int32_t> programMap;
+  std::shared_ptr<const akseq::play::AkaoBank> bank =
+      akseq::play::buildMmx2SpcBankForImport(bytes, song, &programMap, &bankDetail);
+  // The builder is the shared Capcom V3 bank code and names its family MMX2; this route's
+  // user-facing detail must name the game it actually opened.
+  if (bankDetail.rfind("MMX2", 0) == 0) bankDetail.replace(0, 4, "MMX1");
+  snesBankDetail_ = bankDetail;
+  replaceSnesBank_ = bank != nullptr && !bank->empty();
+  snesForceReplaceBank_ = false;
+  rememberedSnesMapping_.clear();
+  rememberedSnesTranspose_.clear();
+  rememberedSnesReverb_ = -1;
+
+  seq_ = std::move(song.sequence);
+
+  driverId_ = driverId;
+  snesMappingDecision_ = "skipped: MMX1 -> its own driver needs no translation (PASS)";
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
+
+  // ---- THE PLAYBACK BRIDGE OPTIONS, from the decode's loop points and head tempo --------------------
+  // The map MOVES INTO THE BRIDGE (by value), so the rows outlive this route: every later
+  // playback_.load (an edit, a seek, a setting change) re-bridges through the controller's
+  // stored options without this route running again.
+  snes::Mmx2TargetOptions bridge;
+  bridge.programMap = std::move(programMap);
+  bridge.loopStartTick = song.loopStartTick;
+  bridge.loopEndTick = song.loopEndTick;
+  bridge.headTempoPeriod = snes::mmx2TempoPeriodFor(
+      static_cast<std::uint16_t>((song.headTempoFieldHi << 8) | song.headTempoFieldLo));
+  playback_.setMmx2Bridge(bridge);
+  // The same header fact for the native engine's plan (the Lufia route's docs/189 189.22 note).
+  seq_.headTempoPeriod = bridge.headTempoPeriod;
+
+  if (flattened_.empty()) {
+    std::filesystem::path defaultPsf = songFolder_.empty()
+                                           ? std::filesystem::path()
+                                           : (songFolder_ / "101 The Prelude.minipsf");
+    if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
+      defaultPsf = fallbackFf7HostPsf();
+    }
+    if (std::filesystem::exists(defaultPsf)) {
+      auto hostChain = akseq::psf::loadChain(defaultPsf);
+      if (hostChain.ok()) {
+        auto hostFlat = akseq::psf::flatten(hostChain.value);
+        if (hostFlat.ok()) flattened_ = hostFlat.value.image;
+      }
+    }
+  }
+
+  std::string playError;
+  std::string bankLabel;
+  if (bank != nullptr && !bank->empty()) {
+    bankLabel = "MMX1 sample bank (" + std::to_string(bank->articulationCount()) +
+                " articulation" + (bank->articulationCount() == 1 ? "" : "s") +
+                ", from this snapshot)";
+    loadedSourceBank_ = bank;
+  } else {
+    loadedSourceBank_.reset();
+  }
+  clearUnarrangedBase();
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
+    statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
+  }
+
+  undo_.reset(seq_);
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  refreshEditActions();
+  resetReverbPlaybackState();
+  songDisplayTitle_ = title;
+  songPath_ = QStringLiteral("[%1] %2")
+                  .arg(songSourceLabel_.isEmpty() ? QString::fromStdString(title) : songSourceLabel_)
+                  .arg(QString::fromStdString(title));
+  setLoadedDocument(bytes, label, "spc");
+  sourceSpcFromRom_ = fromRom;
+  refreshFromModel();
+
+  sourceSpcBytes_ = bytes;
+  sourceSpcDriverId_ = driverId;
+  hexSequenceMatchesImage_ = false;
+  std::printf("mmx1: route landed seq tracks=%zu bank rows=%s\n", seq_.tracks.size(),
               bank != nullptr ? std::to_string(bank->articulationCount()).c_str() : "0");
   std::fflush(stdout);
   return true;
@@ -30244,6 +30464,39 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
                         /*fromRom=*/true);
   }
 
+  // ---- A CAPCOM V3 (MMX1) CARTRIDGE SONG: THE SAME SYNTHESISE-THEN-ONE-PATH SHAPE -----------------
+  //
+  // `buildMmx1RomSongSpc`/`buildMmx1RomSfxSpc` assemble a complete snapshot for the chosen block:
+  // the packed 43-row bank at $4700/$47AC/$48AE, the song at $0DB0 (or an SFX block's synthetic
+  // header), the probe anchors, and the resident SFX bank. `openSpcBytes` then runs the ONE
+  // snapshot path, so a ROM row gets the ordinary MMX1 decode, bank, bridge and playback. The
+  // bank is located ONCE for the row (the 1.5 MiB image is not re-scanned inside the builder).
+  if (driverId_ == "mmx1" && !romBytes_.empty()) {
+    rememberedSnesMapping_.clear();
+    rememberedSnesTranspose_.clear();
+    rememberedSnesReverb_ = -1;
+    const bool isSfx = snesEntry.addressIsAram;
+    const akseq::codec::snes::Mmx1RomBank bank =
+        akseq::codec::snes::locateMmx1RomBank(romBytes_);
+    auto image = runWithLoadingProgress(
+        uiText("progress.loading.song", {{"title", snesEntry.title}}),
+        akseq::ui::pathText(romPath_.stem()),
+        [&](akseq::ui::LoadingProgressReporter&) {
+          return isSfx ? akseq::codec::snes::buildMmx1RomSfxSpc(romBytes_, snesEntry.romOffset, bank)
+                       : akseq::codec::snes::buildMmx1RomSongSpc(romBytes_, snesEntry.romOffset, bank);
+        });
+    if (!image.ok()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("Mega Man X ROM image: %1")
+                     .arg(QString::fromStdString(image.error.detail));
+      }
+      return false;
+    }
+    songSourceLabel_ = akseq::ui::pathText(romPath_.stem());
+    return openSpcBytes(*image, error, QString::fromStdString(snesEntry.title), /*replaceBank=*/false,
+                        /*fromRom=*/true);
+  }
+
   // ---- A CAPCOM V3 (MMX2) CARTRIDGE SONG: THE SAME SYNTHESISE-THEN-ONE-PATH SHAPE ---------------
   //
   // `buildMmx2RomSongSpc` assembles a complete snapshot for the chosen block: the probe anchors the
@@ -31209,17 +31462,17 @@ bool MainWindow::openSnesSoundEffect(int sfxIndex, QString* error) {
 }
 
 bool MainWindow::openSnesSoundEffectImpl(int sfxIndex, QString* error) {
-  // MEGA MAN X2'S ONE-SHOTS (docs/237 §237.8): the ROM scan appends the 39 SFX blocks to `snesSongs_`
-  // with `addressIsAram` set, and the music open path already synthesises an SFX snapshot from the
-  // block's ARAM base and runs the ordinary decode/bank/bridge. The Effects tab's handle is the row's
-  // position in `snesSongs_`, so this branch is one indirection to that same path - without it the
-  // Sound Effects tab asked the FF4/FF5 import-driver registry for an effect handle it does not have
-  // and the row auditioned nothing (the owner's "sound effects listed don't play").
-  if (driverId_ == "mmx2" && !romBytes_.empty()) {
+  // MEGA MAN X1/X2'S ONE-SHOTS (docs/237 §237.8, docs/238 §238.4): the ROM scan appends the SFX
+  // blocks to `snesSongs_` with `addressIsAram` set, and the music open path already synthesises
+  // an SFX snapshot from the block's ARAM base and runs the ordinary decode/bank/bridge. The
+  // Effects tab's handle is the row's position in `snesSongs_`, so this branch is one indirection
+  // to that same path - without it the Sound Effects tab asked the FF4/FF5 import-driver registry
+  // for an effect handle it does not have and the row auditioned nothing.
+  if ((driverId_ == "mmx2" || driverId_ == "mmx1") && !romBytes_.empty()) {
     if (sfxIndex < 0 || sfxIndex >= static_cast<int>(snesSongs_.size()) ||
         !snesSongs_[static_cast<std::size_t>(sfxIndex)].addressIsAram) {
       if (error != nullptr) {
-        *error = QStringLiteral("Mega Man X2 sound effect row %1 is not an SFX block (%2 rows)")
+        *error = QStringLiteral("Mega Man X sound effect row %1 is not an SFX block (%2 rows)")
                      .arg(sfxIndex)
                      .arg(snesSongs_.size());
       }

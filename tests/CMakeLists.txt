@@ -690,6 +690,15 @@ target_compile_definitions(mmx2_spc PRIVATE
 add_test(NAME mmx2_spc COMMAND mmx2_spc)
 set_tests_properties(mmx2_spc PROPERTIES SKIP_RETURN_CODE 3)
 
+# MEGA MAN X1 -- the same Capcom SNES "V3" engine at its earlier addresses (docs/238).
+add_executable(mmx1_spc mmx1_spc.cpp)
+target_link_libraries(mmx1_spc PRIVATE akseq_core)
+target_compile_options(mmx1_spc PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(mmx1_spc PRIVATE
+  "AKSEQ_MMX1_DIR=\"${CMAKE_SOURCE_DIR}/MMX1SNES\"")
+add_test(NAME mmx1_spc COMMAND mmx1_spc)
+set_tests_properties(mmx1_spc PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE NEVERLAND EFFECT-LANE / TAB AUDIT GATE (2026-11-12, the user's "There are FF7 tabs in this driver
 # too, crossfade? Sample Offset? ... some misfiring opcodes"): a Lufia document's `Event::opcode` is the
 # Neverland driver's own byte, so short notes (0x80|note) and the F1/F2/F4/F6/F7 commands collided with

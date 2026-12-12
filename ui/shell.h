@@ -817,6 +817,9 @@ class MainWindow : public QMainWindow {
   // MEGA MAN X2 (docs/237): Capcom SNES "V3" snapshots, the same shape as the Lufia route.
   bool openMmx2Spc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
                    bool fromRom);
+  // MEGA MAN X (docs/238): the same V3 engine at its earlier addresses.
+  bool openMmx1Spc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
+                   bool fromRom);
 
   // WHAT THE LAST FF5 IMPORT ACTUALLY LOADED, as printable lines.
   //

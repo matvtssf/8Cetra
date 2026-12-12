@@ -521,6 +521,7 @@ driver.title.sd2 = 聖剣伝説2 (Secret of Mana)
 driver.title.sd3 = 聖剣伝説3
 driver.title.smrpg = スーパーマリオRPG
 driver.title.mmx2 = ロックマンX2 (カプコンV3)
+driver.title.mmx1 = ロックマンX (カプコンV3)
 driver.title.lufia1 = エストポリス伝記
 driver.title.lufia2 = エストポリス伝記II
 driver.title.smw = スーパーマリオワールド (N-SPC)

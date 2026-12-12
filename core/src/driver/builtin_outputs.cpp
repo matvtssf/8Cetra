@@ -1464,6 +1464,10 @@ const LufiaOutputDriver kLufia2Output{"lufia2", config::AkaoVersion::LufiaSnes};
 // showed 24 single-note tracks where the driver decoded 8). The catalogue row's
 // `writesSpcSnapshot` stays FALSE until a real writer emits bytes.
 const PendingSnesOutputDriver kMmx2Output{"mmx2", "Mega Man X2", config::AkaoVersion::CapcomSnesV3};
+// MEGA MAN X1 (docs/238): the same V3 engine at its earlier addresses. The stub is what
+// keeps an `mmx1` session's target on itself instead of falling to ff7 and replacing the
+// landed document with a chord-adapted hub projection (the exact MMX2 failure above).
+const PendingSnesOutputDriver kMmx1Output{"mmx1", "Mega Man X", config::AkaoVersion::CapcomSnesV3};
 
 }  // namespace
 
@@ -1512,6 +1516,7 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
                                                  &kSmwOutput, &kSd2Output, &kSd3Output,
                                                  &kSmrpgOutput, &kLufia1Output, &kLufia2Output,
                                                  &kMmx2Output,
+                                                 &kMmx1Output,
                                                  builtinItOutputDriver(),
                                                  // NINTENDO 64 (docs/165-170): the sequence writer + anchor
                                                  // passthrough. Appended last, so the lowest-target fallback

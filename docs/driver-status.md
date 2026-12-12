@@ -108,6 +108,10 @@ ja: 動作します。同系ドライバー（ARAM $4400 の S2C）を 63 曲す
 en: working (docs/237). Capcom's "V3" SPC700 driver decodes across all 32 stock snapshots with zero unknown events; the volume/pan curves and the 13-entry semitone pitch table are byte-verbatim in the driver image and the tempo law (T0 = 32768/tempo, 48 PPQN) is verified against the boot write. Playback bridges onto the S-DSP engine; no .spc writer yet. Open: echo preset table, repeat-until runtime semantics, the ROM SFX one-shot cluster.
 ja: 動作します (docs/237)。カプコン「V3」SPC700ドライバーを32本のスナップショットすべてで未知イベントゼロで解析。ボリューム/パン曲線と13エントリーのセミトーン・ピッチテーブルはドライバーイメージにそのまま存在し、テンポ則 (T0 = 32768/tempo、48 PPQN) はブート書き込みで検証済み。再生はS-DSPエンジンへブリッジ。.spc書き出しは未対応。残項目: エコープリセット表、リピート実行時意味論、ROMのSFXクラスター
 
+### Mega Man X SNES — ロックマンX SNES
+en: working (docs/238). The same Capcom "V3" SPC700 engine as MMX2 at Mega Man X's addresses: header `$0DB0`, instrument table `$47AC` (43 rows), DIR page `$47`, BRR `$48AE`. All 35 stock snapshots probe and decode, every one of the 33 ROM song blocks matches a snapshot header (the rip supplies the track names), and each block's synthesised ROM snapshot decodes identically to its SPC (note count, length, loop). The resident SFX bank is listed and playable: 164 big-endian pointers at `$1C02`, 162 shaped `[priority][8 pointers]` blocks. Open: the `$1B` echo preset record layout, SFX event names, and the two filtered table entries.
+ja: 動作します (docs/238)。MMX2 と同じカプコン「V3」SPC700 ドライバーを Mega Man X のアドレス（ヘッダー `$0DB0`、楽器テーブル `$47AC` 43行、DIR ページ `$47`、BRR `$48AE`）で解析。35本のスナップショットすべてがプローブ・デコードに成功し、ROM の33曲ブロックはすべてスナップショットのヘッダーと一致（曲名はリップ由来）。各ブロックのROM合成スナップショットは実スナップショットとノート数・長さ・ループが一致します。常駐SFXバンク（`$1C02` の164ポインタ、162ブロック）も一覧・再生可能。残項目: `$1B` エコープリセットのレコード配置、SFXイベント名、除外された2エントリー。
+
 ## Nintendo 64 (Audioseq / USF)
 
 ### Super Mario 64 — スーパーマリオ64

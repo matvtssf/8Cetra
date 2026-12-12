@@ -839,6 +839,15 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"mmx2", "driver.title.mmx2", AkaoVersion::CapcomSnesV3, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, false},  // released 1994-12-09 (JP)
 
+    // MEGA MAN X — THE SAME CAPCOM V3 ENGINE, EARLIER (2026-12-12, docs/238). The note laws,
+    // the 13-entry semitone table and the volume/pan curves are byte-identical to MMX2's; only
+    // the ARAM addresses and the bank/block layout differ (header $0DB0, table $47AC, DIR $47).
+    // `Current`: the 35-snapshot corpus beside the cartridge decodes 35/35, the 33 ROM blocks
+    // decode identically to their snapshots, and the resident SFX bank lists 162 one-shots.
+    // Source-only like MMX2, so `writesSpcSnapshot` stays false; budget is the SPC700's.
+    {"mmx1", "driver.title.mmx1", AkaoVersion::CapcomSnesV3, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, false},  // released 1993-12-17 (JP)
+
     {"lufia2", "driver.title.lufia2", AkaoVersion::LufiaSnes, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1995-02-24
 

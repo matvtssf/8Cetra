@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -21,6 +22,13 @@ namespace {
 
 constexpr double kSdspRate = 32000.0;
 constexpr int kDefaultRootKey = 60;
+
+// THE CAPCOM V3 ENGINE IS SHARED. Mega Man X2 (`mmx2`) and Mega Man X1 (`mmx1`) are sibling
+// builds of the same SPC700 driver: the pitch quantization ($0D64), the 14-bit VxPITCH wrap,
+// the slur/legato glide and the LFO laws are the same code. Every engine test that used to
+// say `id == "mmx2"` asks this instead, so the X1 session cannot silently lose the laws the
+// X2 session has.
+bool isCapcomSnesDriver(const std::string& id) { return id == "mmx2" || id == "mmx1"; }
 
 std::optional<int> ordinalOfSampleId(const std::string& id) {
   const std::size_t colon = id.rfind(':');
@@ -550,7 +558,8 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   // convert it here to a semitone delta against the active note on the track at that tick, ramping over
   // `slide.durationTicks`, and reset the track's pitch delta to 0 at each new note-on.
   trackPitchDelta_.assign(static_cast<std::size_t>(std::max(maxTrackId, 0)) + 1, 0.0);
-  const bool isMmx2Slides = (schedule_.sourceDriver == "mmx2" || config_.targetDriver == "mmx2");
+  const bool isMmx2Slides = isCapcomSnesDriver(schedule_.sourceDriver) ||
+                            isCapcomSnesDriver(config_.targetDriver);
   for (const ScheduleTrack& track : schedule_.tracks) {
     for (const ScheduleNote& note : track.notes) {
       PitchSlideEvent resetEv;
@@ -1038,7 +1047,8 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
                  std::pow(2.0, static_cast<double>(sample.tuneCents) / 1200.0);
   // For Capcom SNES (MMX2), defer 14-bit wrap & $0D64 quantization until render() after vibrato and slides
   // modulate the unwrapped pitch, matching hardware $0CE6..$0D7E. Other SNES drivers retain [1/4096, $3FD0/4096].
-  const bool mmx2 = config_.targetDriver == "mmx2" || schedule_.sourceDriver == "mmx2";
+  const bool mmx2 = isCapcomSnesDriver(config_.targetDriver) ||
+                    isCapcomSnesDriver(schedule_.sourceDriver);
   double baseStep32k = target->step * (config_.sampleRate / 32000.0);
   if (mmx2) {
     baseStep32k = std::max(1.0 / 4096.0, baseStep32k);
@@ -1569,7 +1579,8 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       schedule_.sourceDriver == "smas" || schedule_.sourceDriver == "supermetroid";
   const bool isBsGameGlobal =
       schedule_.sourceDriver == "rd" || schedule_.sourceDriver == "ct";
-  const bool isMmx2 = config_.targetDriver == "mmx2" || schedule_.sourceDriver == "mmx2";
+  const bool isMmx2 = isCapcomSnesDriver(config_.targetDriver) ||
+                      isCapcomSnesDriver(schedule_.sourceDriver);
   const double bsGameSongGain = isBsGameGlobal ? config_.songMasterGain : 1.0;
   // A LANE STEP IS NOT A GAIN STEP. The IT import bakes its volume envelope into a 0xA3 event on almost
   // every tick; assigning `voice.volume` directly made every one of those a discontinuity in the waveform,
