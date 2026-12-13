@@ -86,23 +86,24 @@ that reproduces it.
 | loop point | yes | hub loop lane | S-IN-07 |
 | measured timing laws | yes | shared MMX2 laws | S-IN-08 |
 | per-note velocity | no | constant 127, reported once | S-IN-12 |
-| effects in use | yes | echo/vibrato/tremolo families | S-IN-11 |
+| effects in use | yes | echo/vibrato/tremolo + the shared LFO rate and `$0D` portamento/pitch tabs | S-IN-11 |
 | hardware identity | yes | S-DSP row | S-IN-10 |
 | companion/library | no | — | S-01 |
 
 ## 6. Output side
 
-Not a writer. Playback = the existing S-DSP engine path; the same-id pending stub keeps an
-`mmx1` session on its own target (never ff7). No `OutputForm`.
+Not a writer. Playback = the existing S-DSP engine path; ONE pending stub, `capcomv3`, is the
+family's target for MMX1/MMX2/MMX3 (never ff7). No `OutputForm`.
 
 ## 7. Target policy
 
 | question | answer |
 |---|---|
-| same-id writer | none (pending stub) |
-| default target | session default (same-id rule) |
+| same-id writer | none (one `capcomv3` pending stub for the family) |
+| default target | `capcomv3` via `kSourceOutputTargets` for `mmx1`/`mmx2` |
 | what is lost re-targeting | SNES echo/pitch laws degrade on non-S-DSP targets |
 | source-native only | echo preset details, SFX event names |
+| per-game targets | none; the X1/X2 stubs were removed 2026-12-12 |
 
 ## 8. Fixtures and tests plan
 

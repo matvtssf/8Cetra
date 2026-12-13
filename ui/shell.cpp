@@ -15454,7 +15454,13 @@ bool MainWindow::outputTargetUsesDynamicAllocation(const std::string& driverId) 
 // differ, so the modal still opens exactly when there is a translation to do.
 bool MainWindow::snesImportNeedsInstrumentMapping(std::string_view sourceDriverId) const {
   const std::string source(sourceDriverId);
-  return outputTargetForLoadedSong(source) != source;
+  const std::string target = outputTargetForLoadedSong(source);
+  // THE CAPCOM FAMILY IS ONE TARGET (2026-12-12): `mmx1`/`mmx2` resolve to the single `capcomv3`
+  // output, which is the same engine they were imported from. Comparing the target id with the
+  // source id would call that a cross-system translation and open the instrument-mapping modal on
+  // every Mega Man X load; the family comparison is the correct predicate.
+  if ((source == "mmx1" || source == "mmx2") && target == "capcomv3") return false;
+  return target != source;
 }
 
 std::string MainWindow::snesMappingDecisionForCheck() const { return snesMappingDecision_; }
@@ -17201,6 +17207,7 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       // the catalogue's words, checked in both languages like every other new surface.
       "effect.kind.volume", "effect.kind.pan", "effect.kind.vibrato", "effect.kind.tremolo",
       "effect.kind.adsr", "effect.kind.velocity", "effect.kind.pitchWheel", "effect.kind.crossfade",
+      "effect.kind.lfoRate", "effect.kind.portamento",
       "effect.kind.other",
   // THE MIDI IMPORT OPTIMIZATION MODAL (docs/153): the whole screen is catalogue-driven, and these are the
   // strings a missing ja entry would otherwise leave in English on one locale only. Listed so
@@ -28903,6 +28910,31 @@ bool MainWindow::openLufiaSpc(std::vector<std::uint8_t>& bytes, QString* error, 
 
   undo_.reset(seq_);
   selectedEditTrack_ = -1;
+  // A ROM SFX puts its notes and its LFO on one active track, not track 1. Prefer that
+  // track when it carries an LFO, otherwise the first track with a note; music normally has
+  // both on track 1, so its default is unchanged.
+  if (fromRom && !seq_.tracks.empty()) {
+    selectedEditTrack_ = -1;
+    std::size_t firstLfoTrack = seq_.tracks.size();
+    std::size_t firstNoteTrack = seq_.tracks.size();
+    for (std::size_t t = 0; t < seq_.tracks.size(); ++t) {
+      for (const auto& e : seq_.tracks[t].events) {
+        if (firstLfoTrack == seq_.tracks.size() && e.mnemonic != nullptr &&
+            std::string_view(e.mnemonic) == "Lfo") {
+          firstLfoTrack = t;
+        }
+        if (firstNoteTrack == seq_.tracks.size() &&
+            e.category == akseq::codec::akao::Category::Note) {
+          firstNoteTrack = t;
+        }
+      }
+    }
+    const std::size_t pick =
+        firstLfoTrack != seq_.tracks.size() ? firstLfoTrack : firstNoteTrack;
+    if (pick != seq_.tracks.size() && pick != 0) {
+      selectedEditTrack_ = static_cast<int>(pick);
+    }
+  }
   selectedEditIndex_ = 0;
   refreshEditActions();
   resetReverbPlaybackState();
@@ -28913,6 +28945,32 @@ bool MainWindow::openLufiaSpc(std::vector<std::uint8_t>& bytes, QString* error, 
   setLoadedDocument(bytes, label, "spc");
   sourceSpcFromRom_ = fromRom;
   refreshFromModel();
+  if (fromRom && !seq_.tracks.empty()) {
+    // A ROM SFX puts its notes and its LFO on the one active track, not track 1. A track that
+    // only carries the stream's END marker has no notes; land the selection on the first track
+    // that DOES have one, so the rack shows that track's tabs (LFO/Portamento/Pitch included)
+    // instead of only Main. Music normally has notes on track 1, so its default is unchanged.
+    std::size_t firstLfoTrack = seq_.tracks.size();
+    std::size_t firstNoteTrack = seq_.tracks.size();
+    for (std::size_t t = 0; t < seq_.tracks.size(); ++t) {
+      for (const auto& e : seq_.tracks[t].events) {
+        if (e.mnemonic != nullptr && std::string_view(e.mnemonic) == "Lfo" &&
+            firstLfoTrack == seq_.tracks.size()) {
+          firstLfoTrack = t;
+        }
+        if (e.category == akseq::codec::akao::Category::Note &&
+            firstNoteTrack == seq_.tracks.size()) {
+          firstNoteTrack = t;
+        }
+      }
+    }
+    const std::size_t pick =
+        firstLfoTrack != seq_.tracks.size() ? firstLfoTrack : firstNoteTrack;
+    if (pick != seq_.tracks.size() && pick != 0) {
+      selectedEditTrack_ = static_cast<int>(pick);
+      onTrackSelected(static_cast<int>(pick));
+    }
+  }
 
   sourceSpcBytes_ = bytes;
   sourceSpcDriverId_ = driverId;
@@ -28958,7 +29016,7 @@ bool MainWindow::openMmx2Spc(std::vector<std::uint8_t>& bytes, QString* error, c
   seq_ = std::move(song.sequence);
 
   driverId_ = driverId;
-  snesMappingDecision_ = "skipped: MMX2 -> its own driver needs no translation (PASS)";
+  snesMappingDecision_ = "skipped: Capcom V3 -> its own driver needs no translation (PASS)";
   applyOutputTarget(outputTargetForLoadedSong(driverId_));
 
   // ---- THE PLAYBACK BRIDGE OPTIONS, from the decode's loop points and head tempo --------------------
@@ -29008,6 +29066,31 @@ bool MainWindow::openMmx2Spc(std::vector<std::uint8_t>& bytes, QString* error, c
 
   undo_.reset(seq_);
   selectedEditTrack_ = -1;
+  // A ROM SFX puts its notes and its LFO on one active track, not track 1. Prefer that
+  // track when it carries an LFO, otherwise the first track with a note; music normally has
+  // both on track 1, so its default is unchanged.
+  if (fromRom && !seq_.tracks.empty()) {
+    selectedEditTrack_ = -1;
+    std::size_t firstLfoTrack = seq_.tracks.size();
+    std::size_t firstNoteTrack = seq_.tracks.size();
+    for (std::size_t t = 0; t < seq_.tracks.size(); ++t) {
+      for (const auto& e : seq_.tracks[t].events) {
+        if (firstLfoTrack == seq_.tracks.size() && e.mnemonic != nullptr &&
+            std::string_view(e.mnemonic) == "Lfo") {
+          firstLfoTrack = t;
+        }
+        if (firstNoteTrack == seq_.tracks.size() &&
+            e.category == akseq::codec::akao::Category::Note) {
+          firstNoteTrack = t;
+        }
+      }
+    }
+    const std::size_t pick =
+        firstLfoTrack != seq_.tracks.size() ? firstLfoTrack : firstNoteTrack;
+    if (pick != seq_.tracks.size() && pick != 0) {
+      selectedEditTrack_ = static_cast<int>(pick);
+    }
+  }
   selectedEditIndex_ = 0;
   refreshEditActions();
   resetReverbPlaybackState();
@@ -29018,6 +29101,11 @@ bool MainWindow::openMmx2Spc(std::vector<std::uint8_t>& bytes, QString* error, c
   setLoadedDocument(bytes, label, "spc");
   sourceSpcFromRom_ = fromRom;
   refreshFromModel();
+  if (fromRom && !seq_.tracks.empty()) {
+    if (selectedEditTrack_ > 0) {
+      onTrackSelected(selectedEditTrack_);
+    }
+  }
 
   sourceSpcBytes_ = bytes;
   sourceSpcDriverId_ = driverId;
@@ -29061,7 +29149,7 @@ bool MainWindow::openMmx1Spc(std::vector<std::uint8_t>& bytes, QString* error, c
   seq_ = std::move(song.sequence);
 
   driverId_ = driverId;
-  snesMappingDecision_ = "skipped: MMX1 -> its own driver needs no translation (PASS)";
+  snesMappingDecision_ = "skipped: Capcom V3 -> its own driver needs no translation (PASS)";
   applyOutputTarget(outputTargetForLoadedSong(driverId_));
 
   // ---- THE PLAYBACK BRIDGE OPTIONS, from the decode's loop points and head tempo --------------------
@@ -29111,6 +29199,31 @@ bool MainWindow::openMmx1Spc(std::vector<std::uint8_t>& bytes, QString* error, c
 
   undo_.reset(seq_);
   selectedEditTrack_ = -1;
+  // A ROM SFX puts its notes and its LFO on one active track, not track 1. Prefer that
+  // track when it carries an LFO, otherwise the first track with a note; music normally has
+  // both on track 1, so its default is unchanged.
+  if (fromRom && !seq_.tracks.empty()) {
+    selectedEditTrack_ = -1;
+    std::size_t firstLfoTrack = seq_.tracks.size();
+    std::size_t firstNoteTrack = seq_.tracks.size();
+    for (std::size_t t = 0; t < seq_.tracks.size(); ++t) {
+      for (const auto& e : seq_.tracks[t].events) {
+        if (firstLfoTrack == seq_.tracks.size() && e.mnemonic != nullptr &&
+            std::string_view(e.mnemonic) == "Lfo") {
+          firstLfoTrack = t;
+        }
+        if (firstNoteTrack == seq_.tracks.size() &&
+            e.category == akseq::codec::akao::Category::Note) {
+          firstNoteTrack = t;
+        }
+      }
+    }
+    const std::size_t pick =
+        firstLfoTrack != seq_.tracks.size() ? firstLfoTrack : firstNoteTrack;
+    if (pick != seq_.tracks.size() && pick != 0) {
+      selectedEditTrack_ = static_cast<int>(pick);
+    }
+  }
   selectedEditIndex_ = 0;
   refreshEditActions();
   resetReverbPlaybackState();
@@ -29121,6 +29234,11 @@ bool MainWindow::openMmx1Spc(std::vector<std::uint8_t>& bytes, QString* error, c
   setLoadedDocument(bytes, label, "spc");
   sourceSpcFromRom_ = fromRom;
   refreshFromModel();
+  if (fromRom && !seq_.tracks.empty()) {
+    if (selectedEditTrack_ > 0) {
+      onTrackSelected(selectedEditTrack_);
+    }
+  }
 
   sourceSpcBytes_ = bytes;
   sourceSpcDriverId_ = driverId;

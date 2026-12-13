@@ -10,6 +10,7 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/mmx1_spc.h"
 #include "akseq/codec/snes/snes_spc.h"
+#include "akseq/edit/effect_lanes.h"
 #include "akseq/play/akao_bank.h"
 
 #include <algorithm>
@@ -23,6 +24,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifndef AKSEQ_MMX1_DIR
@@ -429,12 +431,121 @@ void testSpcCorpus() {
   expect(parity == static_cast<int>(built.size()), "corpus: every distinct block has ROM parity");
 }
 
+// THE CAPCOM EFFECT TABS (2026-12-12, the owner's "LFO without a tab" report): the Capcom V3
+// LFO is one `$1A` command (0/1 depth, 2 rate, 3 reset) and its `$0D` portamento time and
+// `$0A/$0B` pitch commands had no tabs. `effectRack` must now offer LFO/Portamento/Pitch and
+// `effectLanes` must have points for them — not an empty tab.
+void testCapcomEffectTabs() {
+  namespace snes = akseq::codec::snes;
+  std::vector<std::uint8_t> rom;
+  if (!readFile(fs::path(AKSEQ_MMX1_DIR) / "Mega Man X (USA) (Rev 1).sfc", rom)) {
+    std::printf("SKIP: cartridge missing for the effect-tab check\n");
+    return;
+  }
+  const auto sfx = snes::locateMmx1RomSfx(rom);
+  expect(sfx.ok() && sfx.value.size() > 1, "SFX table has the LFO effect block");
+  if (sfx.ok() && sfx.value.size() > 1) {
+    const auto image = snes::buildMmx1RomSfxSpc(rom, sfx.value[1].aramBase);
+    expect(image.ok(), "SFX 2 snapshot for the effect tabs");
+    if (image.ok()) {
+      const auto decoded = snes::decodeMmx1Spc(image.value);
+      expect(decoded.ok(), "SFX 2 decodes for the effect tabs");
+      if (decoded.ok()) {
+        int lfoTrack = -1;
+        for (int t = 0; t < static_cast<int>(decoded.value.sequence.tracks.size()); ++t) {
+          for (const auto& ev : decoded.value.sequence.tracks[static_cast<std::size_t>(t)].events) {
+            if (ev.mnemonic != nullptr && std::string_view(ev.mnemonic) == "Lfo") {
+              lfoTrack = t;
+              break;
+            }
+          }
+          if (lfoTrack >= 0) break;
+        }
+        expect(lfoTrack >= 0, "SFX 2 carries an LFO event");
+        if (lfoTrack >= 0) {
+          const auto rack = akseq::edit::effectRack(
+              decoded.value.sequence, static_cast<std::uint8_t>(lfoTrack), nullptr,
+              akseq::edit::FilterCapability::Unsupported);
+          bool lfoRow = false;
+          bool vibratoRow = false;
+          for (const auto& row : rack) {
+            if (row.kind == akseq::edit::EffectKind::LfoRate) lfoRow = row.inUse;
+            if (row.kind == akseq::edit::EffectKind::VibratoDepth) vibratoRow = row.inUse;
+          }
+          expect(lfoRow, "the LFO Rate tab is offered for the Capcom LFO");
+          expect(vibratoRow, "the Vibrato tab is offered for the Capcom LFO depth");
+          const auto lanes = akseq::edit::effectLanes(
+              decoded.value.sequence, static_cast<std::uint8_t>(lfoTrack), nullptr);
+          bool lfoLane = false;
+          for (const auto& lane : lanes) {
+            if (lane.kind == akseq::edit::EffectKind::LfoRate) lfoLane = !lane.points.empty();
+          }
+          expect(lfoLane, "the LFO Rate lane carries the $1A type-2 point");
+          std::printf("effect tabs: SFX 2 LFO on track %d, LFO row=%d lane=%d\n", lfoTrack + 1,
+                      lfoRow ? 1 : 0, lfoLane ? 1 : 0);
+        }
+      }
+    }
+  }
+
+  // Portamento/Pitch: use the real Title Screen snapshot and find a track that carries the
+  // driver's `$0D` time or a transpose command.
+  std::vector<std::uint8_t> title;
+  const fs::path titlePath = fs::path(AKSEQ_MMX1_DIR) / "01 Title Screen.spc";
+  if (readFile(titlePath, title)) {
+    const auto decoded = snes::decodeMmx1Spc(title);
+    expect(decoded.ok(), "Title Screen decodes for Portamento/Pitch tabs");
+    if (decoded.ok()) {
+      int portTrack = -1;
+      int pitchTrack = -1;
+      for (int t = 0; t < static_cast<int>(decoded.value.sequence.tracks.size()); ++t) {
+        for (const auto& ev : decoded.value.sequence.tracks[static_cast<std::size_t>(t)].events) {
+          if (ev.mnemonic == nullptr) continue;
+          const std::string_view m(ev.mnemonic);
+          if (m == "PortamentoTime" && portTrack < 0) portTrack = t;
+          if ((m == "Transpose" || m == "GlobalTranspose") && pitchTrack < 0) pitchTrack = t;
+        }
+      }
+      std::printf("effect tabs: Title portamento track=%d pitch track=%d\n", portTrack + 1,
+                  pitchTrack + 1);
+      if (portTrack >= 0) {
+        const auto rack = akseq::edit::effectRack(
+            decoded.value.sequence, static_cast<std::uint8_t>(portTrack), nullptr,
+            akseq::edit::FilterCapability::Unsupported);
+        bool portRow = false;
+        for (const auto& row : rack) {
+          if (row.kind == akseq::edit::EffectKind::Portamento) portRow = row.inUse;
+        }
+        expect(portRow, "the Portamento tab is offered for the Capcom $0D command");
+        const auto lanes = akseq::edit::effectLanes(
+            decoded.value.sequence, static_cast<std::uint8_t>(portTrack), nullptr);
+        bool portLane = false;
+        for (const auto& lane : lanes) {
+          if (lane.kind == akseq::edit::EffectKind::Portamento) portLane = !lane.points.empty();
+        }
+        expect(portLane, "the Portamento lane carries a $0D point");
+      }
+      if (pitchTrack >= 0) {
+        const auto rack = akseq::edit::effectRack(
+            decoded.value.sequence, static_cast<std::uint8_t>(pitchTrack), nullptr,
+            akseq::edit::FilterCapability::Unsupported);
+        bool pitchRow = false;
+        for (const auto& row : rack) {
+          if (row.kind == akseq::edit::EffectKind::PitchWheel) pitchRow = row.inUse;
+        }
+        expect(pitchRow, "the Pitch tab is offered for the Capcom transpose commands");
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
   testSynthetic();
   testCartridge();
   testSpcCorpus();
+  testCapcomEffectTabs();
   if (g_failures != 0) {
     std::printf("%d failure(s)\n", g_failures);
     return 1;

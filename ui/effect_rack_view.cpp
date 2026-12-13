@@ -84,9 +84,8 @@ constexpr int kBigLaneHeight = 120;
 // The value strip above a per-effect band.
 constexpr int kHeaderHeight = 34;
 // The values are 0..127 for the AKAO effects; the velocity extension is 1..127 and the reverb is 16-bit.
-// A single scale keeps lanes comparable, and where a lane exceeds it the plot is clamped rather than
-// rescaled per lane — a lane that quietly changes scale is a lane that lies.
-constexpr double kValueMax = 127.0;
+// The Capcom LFO rate and portamento are full bytes (0..255) and use effectValueMax(kind) instead, so
+// a lane's scale follows its own command rather than clamping a real 255 to the top of a 127 plot.
 constexpr int kPlotPad = 6;
 // THE TEMPO MAP, on the Main page. The user: "because it's also a timeline, maybe we can devote some
 // vertical room for the tempo map." A band pinned to the BOTTOM of the page — always visible however
@@ -2002,7 +2001,9 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
       const double norm = std::clamp(static_cast<double>(value) / kPitchWheelMax, -1.0, 1.0);
       return midY - static_cast<int>(std::lround(norm * (plotH / 2.0)));
     }
-    const double f = std::clamp(static_cast<double>(value) / kValueMax, 0.0, 1.0);
+    const double f = std::clamp(static_cast<double>(value) /
+                                      static_cast<double>(akseq::edit::effectValueMax(lane.kind)),
+                                  0.0, 1.0);
     return plotBottom - static_cast<int>(std::lround(f * plotH));
   };
 
@@ -2452,7 +2453,10 @@ int LaneCanvas::yForLevel(int effective, const QRect& band) const {
   const int plotTop = band.top() + kPlotPad;
   const int plotBottom = band.bottom() - kPlotPad;
   const int plotH = std::max(1, plotBottom - plotTop);
-  const double f = std::clamp(static_cast<double>(effective) / kValueMax, 0.0, 1.0);
+  const double f = std::clamp(
+      static_cast<double>(effective) /
+          static_cast<double>(akseq::edit::effectValueMax(kind_)),
+      0.0, 1.0);
   return plotBottom - static_cast<int>(std::lround(f * plotH));
 }
 
@@ -2584,7 +2588,8 @@ int LaneCanvas::yForEffectNode(double value, const QRect& band) const {
     const double norm = std::clamp(value / kPitchWheelMax, -1.0, 1.0);
     return midY - static_cast<int>(std::lround(norm * (plotH / 2.0)));
   }
-  const double f = std::clamp(value / kValueMax, 0.0, 1.0);
+  const double f = std::clamp(
+      value / static_cast<double>(akseq::edit::effectValueMax(kind_)), 0.0, 1.0);
   return plotBottom - static_cast<int>(std::lround(f * plotH));
 }
 
@@ -5273,7 +5278,8 @@ int LaneCanvas::valueForY(int y) const {
     return static_cast<int>(std::lround(norm * 12.0));
   }
   const double f = std::clamp(static_cast<double>(plotBottom - y) / plotH, 0.0, 1.0);
-  return std::clamp(static_cast<int>(std::lround(f * kValueMax)), 0, 127);
+  const int maxValue = akseq::edit::effectValueMax(kind_);
+  return std::clamp(static_cast<int>(std::lround(f * maxValue)), 0, maxValue);
 }
 
 void LaneCanvas::insertNodeAt(int tick, int val) {
@@ -6175,7 +6181,9 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
         const double f = std::clamp((v + 12.0) / 24.0, 0.0, 1.0);
         return plotBottom - static_cast<int>(std::lround(f * plotH));
       }
-      const double f = std::clamp(static_cast<double>(v) / kValueMax, 0.0, 1.0);
+      const double f = std::clamp(
+          static_cast<double>(v) / static_cast<double>(akseq::edit::effectValueMax(kind_)), 0.0,
+          1.0);
       return plotBottom - static_cast<int>(std::lround(f * plotH));
     };
     p.save();

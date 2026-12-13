@@ -151,7 +151,45 @@ shared header is the only change on that side.
 | `core/include/akseq/config/driver.h`, `core/src/config/instrument_standard.cpp` | catalogue row / profile |
 | `core/src/driver/builtin_outputs.cpp` | the same-id pending stub |
 | `core/src/play/sdsp_engine.cpp` | Capcom laws apply to `mmx1` too |
-| `ui/shell.cpp`, `ui/shell.h` | SPC probe/open/preview, ROM listing/open/preview, SFX handle |
+| `ui/shell.cpp`, `ui/shell.h` | SPC probe/open/preview, ROM listing/open/preview, SFX handle, LFO-track default |
+| `core/include/akseq/edit/effect_lanes.h`, `core/src/edit/effect_lanes.cpp` | the Capcom lane walker, `LfoRate`/`Portamento` kinds, value ranges |
+| `ui/effect_names.h`, `ui/effect_rack_view.cpp`, `core/src/view/score_effects.cpp` | tab labels, lane scale, score annotation cases |
 | `tests/mmx1_spc.cpp`, `tests/CMakeLists.txt`, `core/CMakeLists.txt` | the gate |
-| `locales/en.txt`, `locales/ja.txt` | driver title |
+| `locales/en.txt`, `locales/ja.txt` | driver title, LFO/Portamento labels |
 | `docs/238-*.md`, `docs/README.md`, `docs/driver-status.md` | documentation |
+
+## 238.10 The Capcom V3 effect tabs and one output target (2026-12-12)
+
+**The LFO tab.** The Capcom LFO is one command, `$1A type amount`: type 0 vibrato depth, type 1
+tremolo depth, type 2 the SHARED RATE, type 3 reset-on-note. MMX1 and MMX2 (and MMX3) use the same
+command; the previous rack only offered Vibrato/Tremolo for the depth types, so a type-2 rate event
+had no tab, and the Capcom lane walker returned no points at all. The fix:
+
+- `EffectKind::LfoRate` — the shared rate, 0..255, from `$1A 02`.
+- `EffectKind::Portamento` — `$0D PortamentoTime`, 0..255 (the glide rate for slurred notes).
+- `EffectKind::PitchWheel` is now offered for `$0A/$0B/$0C` (global/standing transpose, tuning).
+- `deriveCapcomLanes` reads the Capcom mnemonics (`Volume`, `Pan`, `Lfo`, `PortamentoTime`,
+  `Transpose`, `GlobalTranspose`, `Tuning`, `EchoOnOff/EchoParam`) and fills the lanes; `effectRack`
+  uses the same state for its rows, so a row cannot disagree with a lane.
+- `effectValueMax(kind)` gives `LfoRate`/`Portamento` the full 0..255 scale; the rack view uses it
+  for normalization and write-back instead of the AKAO 0..127 constant.
+
+Measured: 51 of the 162 MMX1 SFX carry an LFO (104 type-0, 27 type-1, 93 type-2, 3 type-3 events).
+The gate pins SFX 2's track 8 (LFO row and lane), and Title's Portamento/Pitch rows and lanes. The
+app now opens a ROM SFX on its LFO track (or its first note track), so the LFO tab is visible
+without hunting through eight tracks: SFX 2 shows Main/Tempo/Markers/Volume/Vibrato/LFO/Pitch
+Wheel/Echo.
+
+**One Capcom V3 output target.** `kCapcomV3Output` (`capcomv3`) replaces the per-game `mmx1`/
+`mmx2` pending stubs. `kSourceOutputTargets` maps both source ids to it, the catalogue has one
+`capcomv3` row (`Current`), and `instrument_standard.cpp` has its `DriverInstrumentProfile`.
+`snesImportNeedsInstrumentMapping` treats `mmx1`/`mmx2` -> `capcomv3` as the same engine, so the
+instrument-mapping modal does not open on a Mega Man X load. Observed: the session target line reads
+`target=capcomv3 source=mmx1` (and `source=mmx2` for an MMX3 SPC), not `ff7` and not the per-game id.
+
+**Mega Man X3.** `MMX3SNES/` (31 `.spc` + the ROM) is already the same engine: its snapshots carry
+the MMX2 anchors (`$0DCF` -> header `$0DD0`), table `$39C8`, DIR `$39`, and a 45-row bank. The
+existing `mmx2` reader opens them ("Introduction" 8 tracks/278 notes, 45 rows) and the consolidated
+target applies. The app shows 10 tabs for the X3 Introduction (Main/Tempo/Markers/Volume/Pan/
+Vibrato/Tremolo/LFO/Pitch Wheel/Echo), confirming the same lane walker. No separate X3 reader or
+output is needed; if a future X3-specific command appears, it goes into the shared Capcom walker.

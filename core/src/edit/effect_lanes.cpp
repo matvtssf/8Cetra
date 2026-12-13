@@ -127,6 +127,10 @@ const char* effectKindName(EffectKind kind, EffectNameFamily family) {
       return "Cutoff";
     case EffectKind::Resonance:
       return "Resonance";
+    case EffectKind::LfoRate:
+      return "LFO Rate";
+    case EffectKind::Portamento:
+      return "Portamento";
     case EffectKind::Count:
       break;
   }
@@ -1059,6 +1063,103 @@ void NoteVelocities::applyShifts(std::span<const Shift> shifts) {
 // The lanes
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// THE CAPCOM SNES V3 FAMILY (Mega Man X 1/2/3; docs/237/238)
+// ---------------------------------------------------------------------------
+//
+// A Capcom document carries the driver's own commands as mnemonics (`Lfo`, `PortamentoTime`,
+// `Transpose`, `EchoOnOff`, ...). This walk is the missing `deriveMmx2Lanes` the old branch's
+// comment named: it reads those mnemonics, not the AKAO opcode vocabulary, and it is shared by
+// MMX1, MMX2 and MMX3 because they run the same engine.
+struct CapcomLanes {
+  std::vector<EffectLane> lanes;
+  bool volumeUsed = false;
+  bool panUsed = false;
+  bool vibratoUsed = false;
+  bool tremoloUsed = false;
+  bool lfoUsed = false;
+  bool portamentoUsed = false;
+  bool pitchUsed = false;
+  bool echoUsed = false;
+  bool echoOn = true;
+};
+
+[[nodiscard]] CapcomLanes deriveCapcomLanes(const Sequence& sequence, std::uint8_t track) {
+  CapcomLanes out;
+  if (track >= sequence.tracks.size()) return out;
+  const auto laneFor = [&out](EffectKind kind) -> EffectLane& {
+    for (EffectLane& lane : out.lanes) {
+      if (lane.kind == kind) return lane;
+    }
+    EffectLane lane;
+    lane.kind = kind;
+    out.lanes.push_back(std::move(lane));
+    return out.lanes.back();
+  };
+  const auto addPoint = [&laneFor](EffectKind kind, std::int32_t tick, int value,
+                                   std::uint32_t offset) {
+    EffectLane& lane = laneFor(kind);
+    EffectPoint point;
+    point.tick = tick;
+    point.value = value;
+    point.rawValue = value;
+    point.offset = offset;
+    lane.points.push_back(point);
+  };
+  for (const Event& e : sequence.tracks[track].events) {
+    if (e.category != akseq::codec::akao::Category::Control) continue;
+    const std::string_view m =
+        e.mnemonic != nullptr ? std::string_view(e.mnemonic) : std::string_view();
+    if (m == "Volume") {
+      out.volumeUsed = true;
+      // The Capcom volume byte is 0..255 and goes through the driver's 17-point curve; the
+      // Volume tab already exists for this driver. Its lane is left to the byte's own tab
+      // conventions rather than inventing a halved value here.
+    } else if (m == "Pan") {
+      out.panUsed = true;
+    } else if (m == "Lfo") {
+      out.lfoUsed = true;
+      if (e.operandBytes < 2) continue;
+      const int type = e.raw[0];
+      const int amount = e.raw[1];
+      if (type == 0) {
+        out.vibratoUsed = true;
+        addPoint(EffectKind::VibratoDepth, e.tick, amount, e.offset);
+      } else if (type == 1) {
+        out.tremoloUsed = true;
+        addPoint(EffectKind::TremoloDepth, e.tick, amount, e.offset);
+      } else if (type == 2) {
+        addPoint(EffectKind::LfoRate, e.tick, amount, e.offset);
+      }
+      // Type 3 is the reset-on-note flag. It is a phase switch, not a rate; the LFO tab still
+      // appears because `lfoUsed` is set, and the flag is visible in the event list.
+    } else if (m == "PortamentoTime") {
+      out.portamentoUsed = true;
+      if (e.operandBytes >= 1) addPoint(EffectKind::Portamento, e.tick, e.raw[0], e.offset);
+    } else if (m == "Transpose" || m == "GlobalTranspose") {
+      out.pitchUsed = true;
+      if (e.operandBytes >= 1) {
+        addPoint(EffectKind::PitchWheel, e.tick, static_cast<int>(static_cast<std::int8_t>(e.raw[0])),
+                 e.offset);
+      }
+    } else if (m == "Tuning") {
+      out.pitchUsed = true;
+    } else if (m == "EchoOnOff") {
+      out.echoUsed = true;
+      if (e.operandBytes >= 1) {
+        out.echoOn = (e.raw[0] & 1) != 0;
+        addPoint(EffectKind::ReverbDepth, e.tick, out.echoOn ? 1 : 0, e.offset);
+      }
+    } else if (m == "EchoParam") {
+      out.echoUsed = true;
+    }
+  }
+  std::sort(out.lanes.begin(), out.lanes.end(), [](const EffectLane& a, const EffectLane& b) {
+    return static_cast<int>(a.kind) < static_cast<int>(b.kind);
+  });
+  return out;
+}
+
 std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track,
                                     const NoteVelocities* velocities) {
   // THE DRIVER-AWARE BRANCH (`Sequence::driver`, the document's own field). Everything below this line is
@@ -1080,7 +1181,7 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   // list is the honest answer — a rack full of invented points is the "misfiring opcodes"
   // failure this branch exists to prevent. Follow-up: deriveMmx2Lanes over the mnemonics.
   if (sequence.driver == akseq::codec::akao::SourceDriver::CapcomSnes) {
-    return {};
+    return deriveCapcomLanes(sequence, track).lanes;
   }
   std::vector<EffectLane> lanes;
   if (track >= sequence.tracks.size()) return lanes;
@@ -1738,31 +1839,12 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
   // dialect can express, never one of the FF7-only rows (a row the source cannot carry is a tab that cannot
   // be true). Every other driver keeps the AKAO table below byte for byte.
   if (sequence.driver == akseq::codec::akao::SourceDriver::CapcomSnes) {
-    // THE MEGA MAN X2 RACK (docs/237): usage flags only, read from the landed model's
-    // canonical mnemonics — no invented values. The driver's echo defaults on; `$1C EchoOnOff`
-    // and `$1B EchoParam` name its use. LFO depth rows use type 0 (vibrato) / 1 (tremolo).
-    bool volumeUsed = false;
-    bool panUsed = false;
-    bool vibratoUsed = false;
-    bool tremoloUsed = false;
-    bool echoUsed = false;
-    bool echoOn = sequence.snesEcho.enabled;
-    if (track < sequence.tracks.size()) {
-      for (const auto& event : sequence.tracks[track].events) {
-        if (event.category != akseq::codec::akao::Category::Control) continue;
-        const std::string_view m =
-            event.mnemonic != nullptr ? std::string_view(event.mnemonic) : std::string_view();
-        if (m == "Volume") volumeUsed = true;
-        else if (m == "Pan") panUsed = true;
-        else if (m == "Lfo") {
-          if (event.operandBytes >= 1 && event.raw[0] == 0) vibratoUsed = true;
-          if (event.operandBytes >= 1 && event.raw[0] == 1) tremoloUsed = true;
-        } else if (m == "EchoOnOff" || m == "EchoParam") {
-          echoUsed = true;
-          if (m == "EchoOnOff") echoOn = (event.raw[0] & 1) != 0;
-        }
-      }
-    }
+    // THE CAPCOM V3 RACK (docs/237/238): the family's own commands. The LFO is one `$1A`
+    // command whose types are depth (0/1), rate (2) and reset (3); the rate and the `$0D`
+    // portamento time had no tab before, and the `$0A/$0B/$0C` pitch commands had no Pitch
+    // tab. The derived walk is the same one `effectLanes` uses, so the row and the lane
+    // cannot disagree about what the track does.
+    const CapcomLanes state = deriveCapcomLanes(sequence, track);
     std::vector<EffectRackEntry> rows;
     const auto addRow = [&rows](EffectKind kind, bool inUse, bool on) {
       EffectRackEntry row;
@@ -1771,11 +1853,14 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
       row.on = on;
       rows.push_back(row);
     };
-    addRow(EffectKind::Volume, volumeUsed, volumeUsed);
-    addRow(EffectKind::Pan, panUsed, panUsed);
-    addRow(EffectKind::VibratoDepth, vibratoUsed, vibratoUsed);
-    addRow(EffectKind::TremoloDepth, tremoloUsed, tremoloUsed);
-    addRow(EffectKind::ReverbDepth, echoUsed || sequence.snesEcho.enabled, echoOn);
+    addRow(EffectKind::Volume, state.volumeUsed, state.volumeUsed);
+    addRow(EffectKind::Pan, state.panUsed, state.panUsed);
+    addRow(EffectKind::VibratoDepth, state.vibratoUsed, state.vibratoUsed);
+    addRow(EffectKind::TremoloDepth, state.tremoloUsed, state.tremoloUsed);
+    addRow(EffectKind::LfoRate, state.lfoUsed, state.lfoUsed);
+    addRow(EffectKind::Portamento, state.portamentoUsed, state.portamentoUsed);
+    addRow(EffectKind::PitchWheel, state.pitchUsed, state.pitchUsed);
+    addRow(EffectKind::ReverbDepth, state.echoUsed || sequence.snesEcho.enabled, state.echoOn);
     return rows;
   }
   if (sequence.driver == akseq::codec::akao::SourceDriver::NinSnes ||
@@ -2140,6 +2225,12 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
         row.inUse = resonanceSeen;
         row.on = resonanceOn;
         break;
+      case EffectKind::LfoRate:
+      case EffectKind::Portamento:
+        // The Capcom V3 rack builds these rows itself; the AKAO path never sees them.
+        row.inUse = false;
+        row.on = false;
+        break;
       case EffectKind::Count:
         break;
     }
@@ -2278,6 +2369,10 @@ std::vector<EffectEvent> effectOnEvents(EffectKind kind, int program) {
       events.push_back(EffectEvent{akseq::codec::akao::kFilterResonanceOpcode, {0, 0, 0}, 1,
                                    "FilterResonance"});
       break;
+    case EffectKind::LfoRate:
+    case EffectKind::Portamento:
+      // Capcom V3 commands; the AKAO add-event path never writes them.
+      break;
     case EffectKind::Count:
       break;
   }
@@ -2344,6 +2439,8 @@ std::vector<EffectEvent> effectOffEvents(EffectKind kind, int program) {
     case EffectKind::Pan:
     case EffectKind::Adsr:
     case EffectKind::Velocity:
+    case EffectKind::LfoRate:
+    case EffectKind::Portamento:
       // An absolute level or envelope parameter has no off event; switching it off would mean deleting the
       // automation, which is a different edit from "stop the effect here". Empty rather than pretending.
       break;
@@ -2458,6 +2555,8 @@ bool effectOpcodeMatches(EffectKind kind, std::uint8_t opcode) noexcept {
     case EffectKind::Resonance:
       return opcode == akseq::codec::akao::kFilterResonanceOpcode;
     case EffectKind::Velocity:
+    case EffectKind::LfoRate:
+    case EffectKind::Portamento:
     case EffectKind::Count:
       return false;
   }

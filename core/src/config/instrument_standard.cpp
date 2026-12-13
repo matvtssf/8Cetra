@@ -543,6 +543,25 @@ constexpr DriverInstrumentProfile kMmx1 = makeProfile(
             baked("0xB2 ReleaseRate from the instrument row's raw S-DSP ADSR2"),
             baked("0xA1 ProgramChange per bank row (no drum kit: the driver has none)")});
 
+constexpr DriverInstrumentProfile kCapcomV3 = makeProfile(
+    "capcomv3", false,
+    Methods{baked("0xA3 Volume through the driver's 17-point curve (byte-verbatim at $0C51)"),
+            baked("0xAA Pan through the biased-byte linear map, centre preserved"),
+            baked("0xC2/0xC1 echo on/off; EDL/EFB/FIR presets [?]: the boot regs ride the model"),
+            baked("0xAD AttackRate from the instrument row's raw S-DSP ADSR1"),
+            baked("0xB1 SustainRate from the instrument row's raw S-DSP ADSR2"),
+            baked("0xBB SustainMode from the instrument row's raw S-DSP ADSR2"),
+            baked("0xB2 ReleaseRate from the instrument row's raw S-DSP ADSR2 (GAIN override [?])"),
+            baked("0xA1 ProgramChange per bank row (program -> row map)")},
+    Methods{baked("0xA3 Volume through the driver's 17-point curve"),
+            baked("0xAA Pan through the biased-byte linear map"),
+            baked("0xC2/0xC1 echo on/off"),
+            baked("0xAD AttackRate from the instrument row's raw S-DSP ADSR1"),
+            baked("0xB1 SustainRate from the instrument row's raw S-DSP ADSR2"),
+            baked("0xBB SustainMode from the instrument row's raw S-DSP ADSR2"),
+            baked("0xB2 ReleaseRate from the instrument row's raw S-DSP ADSR2"),
+            baked("0xA1 ProgramChange per bank row (no drum kit: the driver has none)")});
+
 // ---- IMPULSE TRACKER: THE PC TRACKER (2026-10-24, docs/138) ---------------------------------------
 //
 // IT is the first row in this table that is NOT a console music system: a software mixer on a PC. Its
@@ -629,7 +648,7 @@ constexpr DriverInstrumentProfile kGc = makeProfile(
             baked("0xA1 ProgramChange per IBNK instrument/region")});
 
 constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf1,    kFf2,
-                                                 kFf3,    kFf4,     kFf5,    kFf6,    kMmx2,    kMmx1,
+                                                 kFf3,    kFf4,     kFf5,    kFf6,    kMmx2,    kMmx1,    kCapcomV3,
                                                  kCt,
                                                  kRd,     kFf5Psx,  kFf1Psx, kFf6Psx, kCtPsx,
                                                  kXgPsx,  kFftPsx, kPe,     kFfx,    kCtDs,   kFf3Ds,  kFf4Ds,

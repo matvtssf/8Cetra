@@ -592,6 +592,7 @@ driver.title.sd3 = SEIKEN DENSETSU 3
 driver.title.smrpg = SUPER MARIO RPG
 driver.title.mmx2 = MEGA MAN X2 (CAPCOM V3)
 driver.title.mmx1 = MEGA MAN X (CAPCOM V3)
+driver.title.capcomv3 = CAPCOM SNES V3 (MEGA MAN X SERIES)
 driver.title.lufia1 = LUFIA & THE FORTRESS OF DOOM
 driver.title.lufia2 = LUFIA II: RISE OF THE SINISTRALS
 driver.title.smw = SUPER MARIO WORLD (N-SPC)
@@ -2695,6 +2696,8 @@ effect.kind.vibrato = Vibrato
 effect.kind.volume = Volume
 effect.kind.cutoff = Cutoff
 effect.kind.resonance = Resonance
+effect.kind.lfoRate = LFO
+effect.kind.portamento = Portamento
 
 # --- the Score tab (docs/149) -------------------------------------------------------------
 app.tab.score = SCORE

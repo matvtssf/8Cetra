@@ -69,6 +69,10 @@ const char* effectNameKeyFor(edit::EffectKind kind, bool echoFamily) {
       return "effect.kind.cutoff";
     case edit::EffectKind::Resonance:
       return "effect.kind.resonance";
+    case edit::EffectKind::LfoRate:
+      return "effect.kind.lfoRate";
+    case edit::EffectKind::Portamento:
+      return "effect.kind.portamento";
     case edit::EffectKind::Count:
       break;
   }
@@ -107,6 +111,8 @@ ScoreSymbol glyphForKind(edit::EffectKind kind, bool echoFamily) {
     case edit::EffectKind::Cutoff:
     case edit::EffectKind::Resonance:
     case edit::EffectKind::Velocity:
+    case edit::EffectKind::LfoRate:
+    case edit::EffectKind::Portamento:
     case edit::EffectKind::Count:
       break;
   }
@@ -383,8 +389,11 @@ std::vector<ScoreAnnotation> scoreAnnotations(const Sequence& sequence, std::uin
       case edit::EffectKind::Velocity:
       case edit::EffectKind::Cutoff:
       case edit::EffectKind::Resonance:
+      case edit::EffectKind::LfoRate:
+      case edit::EffectKind::Portamento:
         // The note itself carries the slide and the slur; a per-track chip would duplicate it. The
-        // tracker filter is a continuous parameter with no glyph, so it adds no chip either.
+        // tracker filter and the Capcom rate/portamento are continuous parameters with no glyph, so
+        // they add no chip either.
         break;
       case edit::EffectKind::Count:
         break;

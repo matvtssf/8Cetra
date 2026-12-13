@@ -62,6 +62,12 @@ namespace akseq::ui {
       return QString::fromStdString(akseq::loc::tr("effect.kind.cutoff"));
     case akseq::edit::EffectKind::Resonance:
       return QString::fromStdString(akseq::loc::tr("effect.kind.resonance"));
+    // THE CAPCOM V3 FAMILY (docs/237/238): the shared LFO rate and the $0D glide time, each a
+    // full-byte command with no AKAO equivalent. One LFO tab (the rate), one Portamento tab.
+    case akseq::edit::EffectKind::LfoRate:
+      return QString::fromStdString(akseq::loc::tr("effect.kind.lfoRate"));
+    case akseq::edit::EffectKind::Portamento:
+      return QString::fromStdString(akseq::loc::tr("effect.kind.portamento"));
     case akseq::edit::EffectKind::Count:
       break;
   }

@@ -1463,11 +1463,11 @@ const LufiaOutputDriver kLufia2Output{"lufia2", config::AkaoVersion::LufiaSnes};
 // landed document with an ff7-shaped hub projection (measured 2026-12-08: the --spc report
 // showed 24 single-note tracks where the driver decoded 8). The catalogue row's
 // `writesSpcSnapshot` stays FALSE until a real writer emits bytes.
-const PendingSnesOutputDriver kMmx2Output{"mmx2", "Mega Man X2", config::AkaoVersion::CapcomSnesV3};
-// MEGA MAN X1 (docs/238): the same V3 engine at its earlier addresses. The stub is what
-// keeps an `mmx1` session's target on itself instead of falling to ff7 and replacing the
-// landed document with a chord-adapted hub projection (the exact MMX2 failure above).
-const PendingSnesOutputDriver kMmx1Output{"mmx1", "Mega Man X", config::AkaoVersion::CapcomSnesV3};
+// CAPCOM SNES V3 — ONE OUTPUT FOR MEGA MAN X 1/2/3 (2026-12-12, the owner's consolidation). The three
+// input ids keep their own readers; they all resolve here through `kSourceOutputTargets`. The writer is
+// still pending, so `writesSpcSnapshot` stays false; the row exists so the target list has one Capcom
+// entry instead of one per game and no Capcom session can fall back to ff7.
+const PendingSnesOutputDriver kCapcomV3Output{"capcomv3", "Capcom SNES V3", config::AkaoVersion::CapcomSnesV3};
 
 }  // namespace
 
@@ -1515,8 +1515,7 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
                                                  &kFfxOutput, &kActraiserOutput, &kActraiser2Output,
                                                  &kSmwOutput, &kSd2Output, &kSd3Output,
                                                  &kSmrpgOutput, &kLufia1Output, &kLufia2Output,
-                                                 &kMmx2Output,
-                                                 &kMmx1Output,
+                                                 &kCapcomV3Output,
                                                  builtinItOutputDriver(),
                                                  // NINTENDO 64 (docs/165-170): the sequence writer + anchor
                                                  // passthrough. Appended last, so the lowest-target fallback

@@ -148,6 +148,20 @@ enum class EffectKind : std::uint8_t {
   // shown a filter it does not have.
   Cutoff,
   Resonance,
+  // ==========================================================================================
+  // THE CAPCOM SNES V3 FAMILY (Mega Man X 1/2/3; docs/237/238)
+  // ==========================================================================================
+  //
+  // The Capcom driver's LFO is ONE command, `$1A type amount`: type 0 sets vibrato depth, 1
+  // tremolo depth, 2 the SHARED RATE, 3 the reset-on-note flag. The depth types are the existing
+  // Vibrato/Tremolo tabs; the rate has no AKAO equivalent and had no tab at all, so an SFX whose
+  // LFO was only the rate command showed an event with nowhere to read it. This is that tab.
+  // Its unit is the driver's own rate byte, 0..255 (`amount * 1000/16384` Hz in the projection).
+  LfoRate,
+  // `$0D PortamentoTime`: the driver's glide rate for slurred/legato notes, 0..255. AKAO carries a
+  // pitch slide (`0xA4`) instead, so the Capcom time command had no tab of its own; the existing
+  // PitchWheel tab carries the transpose/tuning commands, not the glide time.
+  Portamento,
   Count
 };
 
@@ -165,6 +179,14 @@ enum class EffectKind : std::uint8_t {
 // connecting curve.
 [[nodiscard]] constexpr bool isDiscreteEffect(EffectKind kind) noexcept {
   return kind == EffectKind::Adsr;
+}
+
+// THE VALUE RANGE OF A LANE. Most effects use the AKAO 0..127 cell; the Capcom V3 rate and
+// portamento commands are full bytes (0..255) and the pitch page has its own signed-semitone
+// layout, which the rack view handles separately. Keeping the range next to the kind means the
+// lane, the editor write-back and the rack cannot disagree about what "full scale" is.
+[[nodiscard]] constexpr int effectValueMax(EffectKind kind) noexcept {
+  return (kind == EffectKind::LfoRate || kind == EffectKind::Portamento) ? 255 : 127;
 }
 
 // WHICH MACHINE'S VOCABULARY THE EFFECT NAMES ARE READ IN.

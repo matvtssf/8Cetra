@@ -522,6 +522,7 @@ driver.title.sd3 = 聖剣伝説3
 driver.title.smrpg = スーパーマリオRPG
 driver.title.mmx2 = ロックマンX2 (カプコンV3)
 driver.title.mmx1 = ロックマンX (カプコンV3)
+driver.title.capcomv3 = カプコンSNES V3 (ロックマンXシリーズ)
 driver.title.lufia1 = エストポリス伝記
 driver.title.lufia2 = エストポリス伝記II
 driver.title.smw = スーパーマリオワールド (N-SPC)
@@ -2459,6 +2460,8 @@ effect.kind.vibrato = ビブラート
 effect.kind.volume = 音量
 effect.kind.cutoff = カットオフ
 effect.kind.resonance = レゾナンス
+effect.kind.lfoRate = LFO
+effect.kind.portamento = ポルタメント
 
 # --- スコアタブ (docs/149) -----------------------------------------------------------------
 app.tab.score = スコア

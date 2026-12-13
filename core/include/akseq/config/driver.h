@@ -848,6 +848,15 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"mmx1", "driver.title.mmx1", AkaoVersion::CapcomSnesV3, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, false},  // released 1993-12-17 (JP)
 
+    // CAPCOM SNES V3, THE ONE OUTPUT TARGET (2026-12-12, the owner's consolidation: "if Mega Man X 1 2
+    // and 3 all use the same Capcom V3 sound engine, then ... only have one Capcom V3 sound engine
+    // output"). The three games' input ids keep their own rows above; every one of them resolves to this
+    // single target through `kSourceOutputTargets`. The writer is still the pending stub — the id exists
+    // so the target picker shows one Capcom row instead of one per game, and no Capcom session can fall
+    // back to ff7.
+    {"capcomv3", "driver.title.capcomv3", AkaoVersion::CapcomSnesV3, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, false},
+
     {"lufia2", "driver.title.lufia2", AkaoVersion::LufiaSnes, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1995-02-24
 
@@ -1421,6 +1430,11 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     // output drivers; this row keeps a table-only reader in agreement, so an N64 session can never fall
     // back to a PSX writer it was not imported for.
     {"n64", "n64"},
+    // CAPCOM SNES V3 (MMX1/MMX2/MMX3): ONE target for the family. The registry's same-id rule cannot
+    // answer for `mmx1`/`mmx2` once the per-game output stubs are gone, so these rows are how a Capcom
+    // session reaches the single `capcomv3` row instead of the ff7 fallback.
+    {"mmx1", "capcomv3"},
+    {"mmx2", "capcomv3"},
 };
 
 [[nodiscard]] constexpr std::string_view preferredOutputTargetForSource(
