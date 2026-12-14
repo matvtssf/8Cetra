@@ -300,6 +300,41 @@ passes `unzip -t`. The macOS build carries pre-existing Clang warnings in unrela
 constants and literal conversions); they are not new in 0.8.13 and were not fixed in this release. Every published
 asset was downloaded again after upload and its SHA-256 matched the local file's.
 
+**Done for 0.8.19 (2026-12-13) — steps 1-2 ran; both packages built; the GitHub release was NOT published.**
+Step 1: `kPatch` 18→19 in `core/include/akseq/version.h` (`kString`/`kDisplayString` 0.8.19, `kStage` empty),
+`docs/releases/0.8.19.md` as the changelog (56 commits since 0.8.18: the Capcom V3 SNES family — MMX2's measured
+laws and SFX, the MMX1 reader, MMX3 through the same reader, one `capcomv3` output with LFO/Portamento/Pitch tabs
+— Parasite Eve's AKAO VERSION_2, the Wii MM9/MM10 Open Group consolidation, the Song Info readouts, the
+driver-change base, the CT bank bake, the TP tempo map and Super Metroid's RD1 N-SPC profile), `README.md`'s
+Download block and Read row, and the bug-report form's version example. `docs/driver-status.md` (the page Help ▸
+Driver Status shows and the package ships beside `8Cetra.exe`) gains Parasite Eve, Final Fantasy Tactics and
+Super Metroid, rewrites the Mega Man X2 entry to the measured laws, and moves its "Updated" line to 0.8.19.
+Step 2: the release-prep commit `4565268b` is on `origin/main`. Step 3 was not run separately and step 4 (the
+GitHub release) was **not** run: there is no `$env:GITHUB_TOKEN` in this session, and the packs were wanted, not
+the publication. `tools/package_dist.ps1 -BuildDir build-ui` ran twice (the second after the last driver-status
+edit) and produced `dist/8Cetra` (74 files, 84.7 MB) and `dist/8Cetra-0.8.19-win64.zip` (45,741,125 B, 43.6 MB,
+sha256 `d85ea7c3fc80b81576f3c7482e9762e8768bb75953188e19153e14b8ed0fd11b`, recorded in the sibling
+`.sha256`); the packaged executable passes the script's five checks (launch + screenshot, `--selftest-edit`,
+`--selftest-ui`, `--ui-strings` 484/484 in en and ja, the instrument catalogue) and its image contains "0.8.19"
+and not "0.8.18". The macOS package was built on the `macOS-Ventura` VM (12.7.6, x86_64, Apple Clang 14,
+Qt 6.7.3, cmake 3.31.6, ninja 1.12.1) from the SMB-mounted tree into a local `~/build-mac`: 294/294 targets,
+`8Cetra.app` reports `8Cetra 0.8.19` and its `Info.plist` 0.8.19, `--ui-strings` 484/484 in both locales, a
+1280x800 screenshot inspected, and `dist/8Cetra-0.8.19-macos-x86_64.zip` (70,160,432 B, 66.9 MB, sha256
+`508455e3cb2e0bac757e2f15a32b60bf8a329e1e9cf63a4f7e7a781aa5ce9f37`) passes `unzip -t`; its hash matched after
+the copy to `dist/`. Gate before packaging: a whole-tree rebuild (1503 targets, exit 0, zero warnings from
+`ui/`) and a full ctest — **282 registered / 255 passed / 11 failed / 16 skipped**, `gate_` tests **14/14** green.
+The eleven reds fail identically serially and are pre-existing in `origin/main`; this release changes only
+documentation and `version.h`, so none of them is caused by it, and they are named rather than fixed because each
+belongs to another round's unfinished work: `driver_registry` (its pinned order and system table lack `mmx1` and
+`capcomv3`), `target_effects` (no capability row for `capcomv3`), `volume_lane` (rack rows after the Capcom lanes),
+`ff6_loop_break` (multi-section decode moved the Ending theme's end to tick 55104), `ff6_lfo_measured_law` (337 of
+340 corpus sites carry a delay), `ff6_tuning`, `target_library`, `driver_fit` (drum-mode hits missing after a bake),
+`target_bake_ff6` (one unnamed unmapped hit), `n64_playback` (key 84/96/108 no longer scale) and `conker_aux_bus`
+(the wet return measures 0.0008). To publish, with a token set:
+`tools/publish_release.ps1 -NotesFile docs/releases/0.8.19.md -MacPackage dist/8Cetra-0.8.19-macos-x86_64.zip`
+(the tree is clean at `4565268b`; the script builds its own package from `build-ui`, so neither zip above needs to
+be kept).
+
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 
 The updater was proved on a real pair of builds, not just unit tests: **0.8.2 updated itself in place to 0.8.3**
@@ -331,4 +366,3 @@ payload** instead of `%TEMP%`, so a profile with an unwritable temporary directo
 `AKSEQ_UPDATE_STATE_DIR` (see `update_state.h`) redirects the updater's state root. It exists because the
 repository's end-to-end test runs under a sandbox that denies child processes writes to `%LOCALAPPDATA%`; it is
 also the honest escape hatch for a locked-down profile. The application never sets it itself.
-
