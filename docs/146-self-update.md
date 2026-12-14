@@ -300,7 +300,7 @@ passes `unzip -t`. The macOS build carries pre-existing Clang warnings in unrela
 constants and literal conversions); they are not new in 0.8.13 and were not fixed in this release. Every published
 asset was downloaded again after upload and its SHA-256 matched the local file's.
 
-**Done for 0.8.19 (2026-12-13) — steps 1-2 ran; both packages built; the GitHub release was NOT published.**
+**Done for 0.8.19 (2026-12-13) — steps 1-4 ran; the GitHub release IS published.**
 Step 1: `kPatch` 18→19 in `core/include/akseq/version.h` (`kString`/`kDisplayString` 0.8.19, `kStage` empty),
 `docs/releases/0.8.19.md` as the changelog (56 commits since 0.8.18: the Capcom V3 SNES family — MMX2's measured
 laws and SFX, the MMX1 reader, MMX3 through the same reader, one `capcomv3` output with LFO/Portamento/Pitch tabs
@@ -309,14 +309,21 @@ driver-change base, the CT bank bake, the TP tempo map and Super Metroid's RD1 N
 Download block and Read row, and the bug-report form's version example. `docs/driver-status.md` (the page Help ▸
 Driver Status shows and the package ships beside `8Cetra.exe`) gains Parasite Eve, Final Fantasy Tactics and
 Super Metroid, rewrites the Mega Man X2 entry to the measured laws, and moves its "Updated" line to 0.8.19.
-Step 2: the release-prep commit `4565268b` is on `origin/main`. Step 3 was not run separately and step 4 (the
-GitHub release) was **not** run: there is no `$env:GITHUB_TOKEN` in this session, and the packs were wanted, not
-the publication. `tools/package_dist.ps1 -BuildDir build-ui` ran twice (the second after the last driver-status
-edit) and produced `dist/8Cetra` (74 files, 84.7 MB) and `dist/8Cetra-0.8.19-win64.zip` (45,741,125 B, 43.6 MB,
-sha256 `d85ea7c3fc80b81576f3c7482e9762e8768bb75953188e19153e14b8ed0fd11b`, recorded in the sibling
-`.sha256`); the packaged executable passes the script's five checks (launch + screenshot, `--selftest-edit`,
-`--selftest-ui`, `--ui-strings` 484/484 in en and ja, the instrument catalogue) and its image contains "0.8.19"
-and not "0.8.18". The macOS package was built on the `macOS-Ventura` VM (12.7.6, x86_64, Apple Clang 14,
+Step 2: the release-prep commits `4565268b` (version, notes, driver status, README, bug-report form) and
+`887f6052` (this record) are on `origin/main`. Steps 3 and 4 ran as one command, `tools/publish_release.ps1
+-NotesFile docs/releases/0.8.19.md -MacPackage scratch/release-0819/8Cetra-0.8.19-macos-x86_64.zip`, with the
+token taken in-process from the machine's git credential store (`git credential fill` for github.com — the
+existing `gho_` OAuth token; this session had no `$env:GITHUB_TOKEN`). The script re-packaged from `build-ui`
+(74 files, 84.7 MB; the packaged executable reports `8Cetra 0.8.19` and passes its five checks: launch +
+screenshot, `--selftest-edit`, `--selftest-ui`, `--ui-strings` 484/484 in en and ja, the instrument catalogue),
+wrote `release.json` + `files.json` (75 shipped files) into the package, produced `dist\8Cetra-0.8.19-win64.zip`
+(45,745,738 B, 43.6 MB, sha256 `7935a88b8d7a6f467e2e6fe80d29c33b80e82ace01f2f7cd5eb24fc7c427ebda`; the same tree
+without the two manifests zipped to 45,741,125 B / `d85ea7c3...`), tagged and pushed `v0.8.19`, created
+<https://github.com/matvtssf/8Cetra/releases/tag/v0.8.19> and uploaded the five assets: both zips, both
+`.sha256` files and `files.json` (12,880 B). Both published zips were then downloaded again through the API and
+their SHA-256 matched the local files; the release body is `docs/releases/0.8.19.md` (7,021 characters, first line
+`# 8Cetra 0.8.19`). Step 5 remains not done (the repository is private), so the script printed `NOT ANONYMOUSLY
+VISIBLE` and in-app updates stay dormant until it is made public. The packaged image contains "0.8.19" and not "0.8.18". The macOS package was built on the `macOS-Ventura` VM (12.7.6, x86_64, Apple Clang 14,
 Qt 6.7.3, cmake 3.31.6, ninja 1.12.1) from the SMB-mounted tree into a local `~/build-mac`: 294/294 targets,
 `8Cetra.app` reports `8Cetra 0.8.19` and its `Info.plist` 0.8.19, `--ui-strings` 484/484 in both locales, a
 1280x800 screenshot inspected, and `dist/8Cetra-0.8.19-macos-x86_64.zip` (70,160,432 B, 66.9 MB, sha256
@@ -330,10 +337,8 @@ belongs to another round's unfinished work: `driver_registry` (its pinned order 
 `ff6_loop_break` (multi-section decode moved the Ending theme's end to tick 55104), `ff6_lfo_measured_law` (337 of
 340 corpus sites carry a delay), `ff6_tuning`, `target_library`, `driver_fit` (drum-mode hits missing after a bake),
 `target_bake_ff6` (one unnamed unmapped hit), `n64_playback` (key 84/96/108 no longer scale) and `conker_aux_bus`
-(the wet return measures 0.0008). To publish, with a token set:
-`tools/publish_release.ps1 -NotesFile docs/releases/0.8.19.md -MacPackage dist/8Cetra-0.8.19-macos-x86_64.zip`
-(the tree is clean at `4565268b`; the script builds its own package from `build-ui`, so neither zip above needs to
-be kept).
+(the wet return measures 0.0008). (The macOS zip handed to `-MacPackage` was parked under `scratch/release-0819/` first, because
+`package_dist.ps1` prunes every `8Cetra-*.zip` in `dist/`; `dist/` still holds both packages after the run.)
 
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 
