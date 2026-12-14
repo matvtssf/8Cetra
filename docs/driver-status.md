@@ -14,7 +14,10 @@ How to edit:
   other language is then used for both.
 * Keep one `en:`/`ja:` line per entry. Long sentences wrap fine in the app.
 
-Updated 2026-11-28 (0.8.15): the Nintendo 64 group gains Banjo-Kazooie and Donkey Kong 64 alongside GoldenEye 007 and Conker's Bad Fur Day, with FIFO note-off and headroom fixes for GoldenEye and structural fallback removing fixed-count SM64/USF title gates for custom N64 ROMs.
+Updated 2026-12-13 (0.8.19): the Capcom V3 SNES family now reads Mega Man X, X2 and X3 through one
+shared reader and targets one `capcomv3` output, with LFO/Portamento/Pitch tabs; Parasite Eve
+(AKAO VERSION_2), Final Fantasy Tactics (SMD/WDS) and Super Metroid (R&D1 N-SPC) join the list; and a
+Mega Man 9/10 channel group opens as one consolidated song.
 
 ## Nintendo GameCube / Wii
 
@@ -27,8 +30,8 @@ en: working. ISO/GCM discs open, and the early JAI sample banks are keyed by the
 ja: 動作します。ISO/GCM ディスクを開け、初期 JAI のサンプルバンクは C-DF ウェーブ ID と AAF ウェーブバンク ID で引きます（リスト位置で誤った波形を読む不具合は修正済み）。残項目: 残るエンベロープとストリームの境界。
 
 ### Wii JAudio2 (Mega Man 9, Wii Shop Channel)
-en: working. RSEQ + RBNK/RWAR/RWSD import, and the source bank bakes into the portable AkaoBank so a converted Wii song plays on the other engines. Open: stereo RWAR waves are refused, and the mod range/type/delay commands are unmeasured.
-ja: 動作します。RSEQ + RBNK/RWAR/RWSD を取り込み、元のバンクを移植可能な AkaoBank に焼き込むため、変換した Wii 曲を他のエンジンでも再生できます。残項目: ステレオ RWAR 波形は拒否、モジュレーションの範囲/種類/遅延は未測定。
+en: working. RSEQ + RBNK/RWAR/RWSD import, and the source bank bakes into the portable AkaoBank so a converted Wii song plays on the other engines. Mega Man 9/10's split music — one song written as `_S1`/`_S2`/`_TR`/`_NO` sequences to imitate the NES's channel limits — now opens as ONE consolidated song through **Open Group** (Stage Select: 662 notes over 8 tracks, samples unioned by id), and a member whose ticks-per-quarter disagrees refuses the group by name. Open: stereo RWAR waves are refused, and the mod range/type/delay commands are unmeasured.
+ja: 動作します。RSEQ + RBNK/RWAR/RWSD を取り込み、元のバンクを移植可能な AkaoBank に焼き込むため、変換した Wii 曲を他のエンジンでも再生できます。Mega Man 9/10 のように NES のチャンネル制限を模して `_S1`/`_S2`/`_TR`/`_NO` に分かれた曲は、**Open Group** で1曲に統合して開けるようになりました（Stage Select: 8トラックに662ノート、サンプルは ID で統合）。ticks-per-quarter が一致しないメンバーは理由付きでグループを拒否します。残項目: ステレオ RWAR 波形は拒否、モジュレーションの範囲/種類/遅延は未測定。
 
 ### Luigi's Mansion (JAS)
 en: working. The JAS wave lookup now keys on the C-DF WaveID (every WSYS entry differs from list position), and the early-walker fixes restore note-on voices, the 0x08 shift / 0x0C sign-extension and the tempo map. Open: a full-set listening audit.
@@ -39,6 +42,10 @@ ja: 動作します。JAS の波形参照は C-DF WaveID で引くようにな�
 ### Final Fantasy 7 — ファイナルファンタジー VII
 en: near completion. Import, playback and export verified end to end, and exports load in the real FF7 player. Open: sequence-side reverb conversion and the deep audit round. Source prefill: some instrument source attributions were AI-prefilled from the VGM Sound Sources workbook and are not verified - treat them as leads; owner-confirmed rows are marked user-confirmed.
 ja: 完成に近づいています。取り込み・再生・書き出しを検証済みで、書き出しは実 FF7 プレイヤーで読み込み確認済み。残項目: シーケンス側リバーブ変換、詳細監査 出典の一部は VGM Sound Sources から AI で仮入力した未検証の情報で、誤りを含みます。手がかりとして扱い、所有者が確認した行は user-confirmed と表示します。
+
+### Parasite Eve — パラサイト・イヴ
+en: working (docs/235). The AKAO VERSION_2 input driver is new in this release: the rip set's 38 documents could not be opened at all before it (VERSION_2 keeps its track-pointer table at `0x20` and has the `0xFC` sub-opcode escape that VERSION_1_0 lacks). The importer reads the `0x20`-byte sequence header, the `0xFC` sub-opcode map (tempo, reverb depth, drum on/off, jumps, loops, time signature, measure, volume fade), key-split instruments as appended bank rows, and the six-byte drum records whose sixth byte is the record's reverb send; all 38 documents import and render through the real Player. Open: the FF7 pan law is not Parasite Eve's (measured L/R 0.0932 at pan 119 where FF7 gives 0.127), a key-split region's own volume byte is not applied, unknown-articulation program changes are skipped and counted, and there is no `pe` writer (imports target FF7).
+ja: 動作します (docs/235)。AKAO VERSION_2 入力ドライバーは本リリースで新規追加です（以前はリップセットの38文書を一切開けませんでした。VERSION_2 はトラックポインタ表が `0x20` にあり、VERSION_1_0 に無い `0xFC` 副オペコードを持ちます）。`0x20` バイトのシーケンスヘッダー、`0xFC` 副オペコード（テンポ、リバーブ深さ、ドラムのオン/オフ、ジャンプ、ループ、拍子、小節、音量フェード）、追加バンク行としてのキースプリット楽器、6バイトのドラムレコード（6バイト目がレコードのリバーブ送り）を読み、38文書すべてを取り込み・再生します。残項目: FF7 のパン法則はパラサイト・イヴのものではない（パン119で実測 L/R 0.0932、FF7 は 0.127）、キースプリット領域自身の音量バイト未適用、存在しないアーティキュレーションを指すプログラムチェンジは件数付きでスキップ、`pe` 書き出しは無く取り込み先は FF7。
 
 ### Final Fantasy 8 — ファイナルファンタジー VIII
 en: near completion. The retail corpus imports and plays with multisample instruments, and the MiniPSF writer round-trips. Open: the deep audit round.
@@ -90,6 +97,10 @@ ja: ベータ版です。ROM だけから全 36 曲を解析し、ループ領�
 en: beta. The same dialect and fixes as Super Mario World, targeting the SMW writer.
 ja: ベータ版です。スーパーマリオワールドと同じ系統・修正で、書き出し先は SMW ライターです
 
+### Super Metroid SNES — スーパーメトロイド SNES
+en: working. Super Metroid runs Nintendo R&D1's N-SPC driver, so the existing reader gains an RD1 profile rather than a new driver: the vcmd table is 31 entries apart (not the canonical 27), the note quantize/volume tables are the driver's own at ARAM `$5800`/`$5808`, `$F4` is a per-track subtranspose in 1/256 semitones, and the tracker is located from the engine's song number because the song table shares its ARAM region. All 36 stock snapshots probe and decode with no unknown opcode and bridge to the S-DSP engine. Open: no .spc writer (an export uses the registry's fallback target) and a listening audit.
+ja: 動作します。スーパーメトロイドは任天堂 R&D1 の N-SPC ドライバーなので、新しいドライバーではなく既存リーダーに RD1 プロファイルを追加しました（vcmd テーブルは標準の27ではなく31エントリー間隔、ノート量子化/音量テーブルはドライバー独自の ARAM `$5800`/`$5808`、`$F4` は 1/256 半音単位のトラック内トランスポーズ、曲テーブルが同じ ARAM 領域を共有するためトラッカーは曲番号から特定）。36本のスナップショットすべてが未知オペコードなしでプローブ・デコードに成功し S-DSP エンジンへブリッジします。残項目: .spc 書き出し（レジストリのフォールバック対象を使用）と聴き比べ監査。
+
 ### ActRaiser 1 and 2 — アクトレイザー 1・2
 en: beta. The loop-region fix applies here too. Open: sequences and tuning still off; no cartridge capture harness for this family.
 ja: ベータ版です。ループ領域の修正を適用済み。残項目: シーケンスとチューニングの乱れ、このファミリーの検証環境なし
@@ -105,8 +116,8 @@ en: working. The same driver family (`S2C` at ARAM $4400) decoded across all 63 
 ja: 動作します。同系ドライバー（ARAM $4400 の S2C）を 63 曲すべてで解析し、サンプルバンク切断・ピッチベンド・ドラム代替・エコーディレイ・SPC タイトル代替を修正済み。113 Battle #2 のソロ比較はオラクル比 0.8〜2.8セント。残項目: ROM LZ 圧縮の解析、Underground Market のロードルーチン変種
 
 ### Mega Man X2 SNES — ロックマンX2 SNES
-en: working (docs/237). Capcom's "V3" SPC700 driver decodes across all 32 stock snapshots with zero unknown events; the volume/pan curves and the 13-entry semitone pitch table are byte-verbatim in the driver image and the tempo law (T0 = 32768/tempo, 48 PPQN) is verified against the boot write. Playback bridges onto the S-DSP engine; no .spc writer yet. Open: echo preset table, repeat-until runtime semantics, the ROM SFX one-shot cluster.
-ja: 動作します (docs/237)。カプコン「V3」SPC700ドライバーを32本のスナップショットすべてで未知イベントゼロで解析。ボリューム/パン曲線と13エントリーのセミトーン・ピッチテーブルはドライバーイメージにそのまま存在し、テンポ則 (T0 = 32768/tempo、48 PPQN) はブート書き込みで検証済み。再生はS-DSPエンジンへブリッジ。.spc書き出しは未対応。残項目: エコープリセット表、リピート実行時意味論、ROMのSFXクラスター
+en: working (docs/237). Capcom's "V3" SPC700 driver decodes across all 32 stock snapshots with zero unknown events, and the playback laws are now the running driver's own instead of an approximation: the pitch law is pinned to the snapshot's live DSP registers (the low-key `$0CA0` floor and the 14-bit wrap included), channel 4's slur run glides, the music echo is the snapshot's own EDL `$02` / EFB `$3C` state (the EON/EVOL it was initialised from were the boot zeros, which is why music had no echo), the SFX rows are the live GAIN-mode one-shots, and the resident 96-sound SFX bank is audited against the cartridge. Playback bridges onto the S-DSP engine; no .spc writer yet. Open: the `$1B` echo preset table, repeat-until runtime semantics, and the retail sound test (not reachable from the rip).
+ja: 動作します (docs/237)。カプコン「V3」SPC700ドライバーを32本のスナップショットすべてで未知イベントゼロで解析し、再生法則も近似ではなく実行中ドライバーの実測値になりました。ピッチ法則はスナップショットの実 DSP レジスタに固定（低音域 `$0CA0` の下限と14ビットの折り返しを含む）、チャンネル4のスラーはグライドし、曲のエコーはスナップショット自身の EDL `$02` / EFB `$3C` 状態を使用します（初期化元の EON/EVOL がブート時のゼロだったため曲にエコーが掛かっていませんでした）。SFX 行は実機の GAIN モードのワンショット、常駐96音の SFX バンクはカートリッジと照合済み。再生は S-DSP エンジンへブリッジ。.spc 書き出しは未対応。残項目: `$1B` エコープリセット表、リピート実行時意味論、製品版のサウンドテスト（リップからは到達不可）。
 
 ### Mega Man X SNES — ロックマンX SNES
 en: working (docs/238). The same Capcom "V3" SPC700 engine as MMX2 at Mega Man X's addresses: header `$0DB0`, instrument table `$47AC` (43 rows), DIR page `$47`, BRR `$48AE`. All 35 stock snapshots probe and decode, every one of the 33 ROM song blocks matches a snapshot header (the rip supplies the track names), and each block's synthesised ROM snapshot decodes identically to its SPC (note count, length, loop). The resident SFX bank is listed and playable: 164 big-endian pointers at `$1C02`, 162 shaped `[priority][8 pointers]` blocks. The Capcom LFO is one `$1A` command (0/1 depth, 2 shared rate, 3 reset); the rack now offers LFO/Portamento/Pitch tabs filled by `deriveCapcomLanes`, and the family targets one `capcomv3` output instead of per-game targets. MMX3's SPC set and ROM open through the same reader. Open: the `$1B` echo preset record layout, SFX event names, and the two filtered table entries.
@@ -173,6 +184,10 @@ ja: 動作します。市販全曲（75/75）を取り込み・再生、FF9 に�
 ### Xenogears PSX — ゼノギアス PS1
 en: working. Imports and plays; the 25-track SMD header survives whole through the FF9 target. Open: the deep audit round.
 ja: 動作します。取り込み・再生対応、25 トラックの SMD ヘッダーは FF9 対象を経由して保持。残項目: 詳細監査
+
+### Final Fantasy Tactics PSX — ファイナルファンタジー タクティクス PS1
+en: working. Final Fantasy Tactics' sequences are the Xenogears SMD grammar unchanged, and its sample banks use the `dwds` variant (byte-offset `ptBody`/`ptLoop`, six-byte envelopes), so the family's reader accepts them and derives the game id structurally. Verified on two songs: Character Making 21 tracks / 578 notes and Decisive Battle 17 tracks / 2,931 notes, with the Xenogears corpus unchanged. Open: no FFT writer; imports target the FF9 driver.
+ja: 動作します。ファイナルファンタジー タクティクスのシーケンスはゼノギアスの SMD 文法そのままで、サンプルバンクは `dwds` 変種（バイトオフセットの `ptBody`/`ptLoop`、6バイトのエンベロープ）なので、同ファミリーのリーダーが受け入れ、ゲーム ID を構造から判定します。2曲で検証済み: Character Making 21トラック/578ノート、Decisive Battle 17トラック/2,931ノート。ゼノギアスのコーパスは不変。残項目: FFT 書き出しは無く、取り込み先は FF9 ドライバー。
 
 ## Square PS2 (SPU2)
 
