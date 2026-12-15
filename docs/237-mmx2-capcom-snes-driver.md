@@ -344,8 +344,11 @@ cause, and its receipt. All numbers are from `build-ui/tests/mmx2_spc.exe` (GREE
    `$0DA0 + 10*preset` is also resolved for any driver that does send it). The ROM route carries
    the same measured constants in its synthesised DSP block.
 5. **Panning mirrored (#5).** The `$18` operand is UNBIASED signed: the driver stores `op + $80`
-   in `$0230+X`, so the hub pan is `int8(op)/127.5` (`$80` = centre). The old `(raw-128)/127`
-   mirrored it. The bridge's `0xAA` byte already carried `op + 128`.
+   in `$0230+X`, so the hub pan is `int8(op)/127.5`. The old `(raw-128)/127` mirrored it in the
+   projection. The playback bridge then still added 128 to the UNSIGNED byte, so every negative
+   operand clamped to 127 and left-of-centre tracks exported hard right in Impulse Tracker
+   (Armored Armadillo header pans 63 for tracks whose hub pan was negative). The bridge now casts
+   the operand to `int8` before `(op + 128) >> 1`.
 6. **Wrong sample mid-song (#6).** The program->row join is correct on both paths (the hub's
    `programMap` build, 125/125 resolved; the material builder joins rows to DIR through the
    bank's explicit `sourceDirSlot`, never ordinally). The reported "short tone instead of a looped

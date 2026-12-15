@@ -290,12 +290,18 @@ Mmx2TargetSong mmx2ToAkao(const akao::Sequence& landed, const Mmx2TargetOptions&
               pushControl(dst, tick, 0xA1, static_cast<std::uint8_t>(row), "program");
               break;
             }
-            case 0x18:  // pan: biased byte -> 0..127, centre preserved (docs/237 §237.7)
+            case 0x18: {  // pan: SIGNED byte -> 0..127, centre 0 -> 64 (docs/237 §237.7)
+              // THE OPERAND IS SIGNED (VGMTrans: `readByte() + 0x80; // signed -> unsigned`).
+              // Treating the uint8 as unsigned put every negative operand above 0x80 and clamped
+              // it to 127: every track the game panned left of centre exported HARD RIGHT in the
+              // IT module ("everything seems to be playing panned in the right speaker").
+              const int sourcePan = static_cast<int>(static_cast<std::int8_t>(ev.raw[0]));
               pushControl(dst, tick, 0xAA,
                           static_cast<std::uint8_t>(
-                              std::clamp((static_cast<int>(ev.raw[0]) + 128) >> 1, 0, 127)),
+                              std::clamp((sourcePan + 128) >> 1, 0, 127)),
                           "pan");
               break;
+            }
             case 0x19:  // master volume: rare; not projected
               out.tally.push_back("master volume ($19) not projected: no AKAO mapping");
               break;

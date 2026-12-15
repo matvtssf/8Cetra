@@ -193,3 +193,30 @@ existing `mmx2` reader opens them ("Introduction" 8 tracks/278 notes, 45 rows) a
 target applies. The app shows 10 tabs for the X3 Introduction (Main/Tempo/Markers/Volume/Pan/
 Vibrato/Tremolo/LFO/Pitch Wheel/Echo), confirming the same lane walker. No separate X3 reader or
 output is needed; if a future X3-specific command appears, it goes into the shared Capcom walker.
+
+## 238.11 Impulse Tracker export fixes (2026-12-14, shared Capcom V3 bridge)
+
+Three listening reports on Mega Man X conversions to Impulse Tracker, all fixed in the shared
+paths and verified on the `build-ui` app and the MMX gates:
+
+1. **Everything panned right.** The `$18` pan operand is signed (VGMTrans: `readByte() + 0x80;
+   // signed -> unsigned`). The bridge's `0xAA` conversion used the unsigned byte, so every
+   negative operand became a value above 127 and clamped to 127. It now casts to `int8` before
+   `(op + 128) >> 1`. Measured on Armored Armadillo: exported IT header pans changed from
+   `[32,63,32,63,33,44,49,63]` to `[32,19,32,30,33,44,49,27]`, matching the hub's
+   `[-0.392, -0.039, +0.039, +0.392, +0.549, -0.157]` values.
+2. **Missing snare tails.** The rows are present in the IT export (MMX1 program 22 and MMX2
+   program 47 are the noise/snare samples, with all notes written), but the writer built their
+   volume envelopes from the PSX-field approximation, whose release is the 7.94 ms FF5 KOFF
+   constant. The driver switches to GAIN on key-off: default rate 24 (boot `$B8`, about 553 ms),
+   overridden by `$1D ReleaseRate`. For Capcom V3 rows the IT writer now reads the hub's envelope
+   lane (S-DSP ADSR simulation plus the GAIN key-off release). Program 47 in `02 Plot of the
+   X-Hunters` now carries a 40-tick release tail instead of `(0,64)->(1,0)`; Armored Armadillo
+   program 22 gets a 28-tick release with a sustain point.
+3. **Self-terminating rows (SR > 0).** A row that fades while the key is held (e.g. Weather
+   Wizard program 47, ADSR2 `$F0`) has no sustain point for `===`; its per-length "short" copy
+   now follows the held fade to the note end and then runs the hub's GAIN release tail
+   (`(0,64),(1,63),(2,63),(43,0)`) instead of cutting to zero at the boundary.
+
+Gate: `tests/mmx2_spc.cpp` `testCapcomItPanAndEnvelopes` pins the signed pan bridge and the
+Plot/Weather Wizard program-47 release envelopes.

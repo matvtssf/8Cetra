@@ -7,9 +7,11 @@
 //     unknown events — SKIPs (exit 3) when the directory is absent.
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/it/it_write.h"
 #include "akseq/codec/snes/mmx2_spc.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/mmx2_to_akao.h"
+#include "akseq/driver/import_hub.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/loop_alignment.h"
 #include "akseq/play/player.h"
@@ -1413,6 +1415,135 @@ bool testSongLoopShown() {
   return true;
 }
 
+// CAPCOM V3 -> IMPULSE TRACKER: the two register-level fixes this round.
+//   * `$18` PAN is a SIGNED operand. The bridge used to add 128 to the unsigned byte, so every
+//     negative operand (left of centre in the driver) clamped to hard right: the IT header pans
+//     of Armored Armadillo were [32,63,32,63,33,44,49,63] instead of [32,19,32,30,33,44,49,27].
+//   * The IT volume envelope must follow the hub's S-DSP/GAIN lane, not the PSX-field
+//     approximation: the driver switches to GAIN on key-off (default rate 24, ~553 ms; `$1D`
+//     overrides), and its self-terminating SR>0 rows release-through-GAIN after the note ends.
+//     The old export wrote program 47 (the noise/snare row) with a 1-tick release node, which
+//     cut snare hits to a click.
+bool testCapcomItPanAndEnvelopes() {
+  using namespace akseq;
+  // A synthetic Capcom document exercises the bridge's pan law directly (no fixture needed).
+  {
+    codec::akao::Sequence landed;
+    landed.driver = codec::akao::SourceDriver::CapcomSnes;
+    landed.ppqn = 48;
+    codec::akao::Track track;
+    codec::akao::Event pan;
+    pan.tick = 0;
+    pan.opcode = 0x18;
+    pan.category = codec::akao::Category::Control;
+    pan.mnemonic = "Pan";
+    pan.operandBytes = 1;
+    pan.raw = {0xCE, 0, 0};  // signed -50: left of centre
+    pan.operand = 0xCE;
+    pan.offset = 0;
+    track.events.push_back(pan);
+    landed.tracks.push_back(std::move(track));
+    const codec::snes::Mmx2TargetSong bridged =
+        codec::snes::mmx2ToAkao(landed, codec::snes::Mmx2TargetOptions{});
+    bool sawPan = false;
+    for (const auto& ev : bridged.sequence.tracks[0].events) {
+      if (ev.opcode != 0xAA) continue;
+      sawPan = true;
+      expect(ev.operand == 39,
+             "bridge signed $18 -50 maps to AKAO pan 39 (NOT the old clamped 127)");
+    }
+    expect(sawPan, "the bridge emitted a 0xAA pan event");
+  }
+
+  const fs::path dir = AKSEQ_MMX2_DIR;
+  if (!fs::exists(dir)) {
+    std::printf("SKIP: MMX2SNES/ fixtures absent\n");
+    return false;
+  }
+  auto checkExport = [&](const char* filename, bool needShortTail) {
+    const fs::path p = dir / filename;
+    if (!fs::exists(p)) {
+      std::printf("SKIP: %s absent\n", filename);
+      return;
+    }
+    std::ifstream in(p, std::ios::binary);
+    const std::vector<std::uint8_t> bytes(std::istreambuf_iterator<char>(in), {});
+    const auto decoded = codec::snes::decodeMmx2Spc(bytes);
+    expect(decoded.ok(), (std::string(filename) + ": decodes").c_str());
+    if (!decoded.ok()) return;
+    const codec::snes::Mmx2Song& song = decoded.value;
+    std::vector<std::int32_t> programMap;
+    std::string bankDetail;
+    const auto bank = play::buildMmx2SpcBankForImport(bytes, song, &programMap, &bankDetail);
+    expect(bank != nullptr, (std::string(filename) + ": bank builds").c_str());
+    if (bank == nullptr) return;
+    codec::snes::Mmx2TargetOptions bridgeOptions;
+    bridgeOptions.programMap = programMap;
+    bridgeOptions.loopStartTick = song.loopStartTick;
+    bridgeOptions.loopEndTick = song.loopEndTick;
+    bridgeOptions.trackLoopStartTicks = song.trackLoopStartTick;
+    bridgeOptions.trackLoopEndTicks = song.trackLoopEndTick;
+    bridgeOptions.headTempoPeriod = codec::snes::mmx2TempoPeriodFor(
+        static_cast<std::uint16_t>((song.headTempoFieldHi << 8) | song.headTempoFieldLo));
+    const codec::snes::Mmx2TargetSong bridged = codec::snes::mmx2ToAkao(song.sequence, bridgeOptions);
+    const std::optional<std::int32_t> loopStart =
+        song.loopStartTick >= 0 ? std::optional<std::int32_t>(song.loopStartTick) : std::nullopt;
+    const std::optional<std::int32_t> loopEnd =
+        song.loopEndTick > song.loopStartTick ? std::optional<std::int32_t>(song.loopEndTick)
+                                              : std::nullopt;
+    const driver::HubCarrierResult hub =
+        driver::projectToHub(song.sequence, bank.get(), "mmx2", filename, nullptr, loopStart, loopEnd);
+    expect(hub.projected, (std::string(filename) + ": hub projection succeeds").c_str());
+    codec::it::ExportReport report;
+    const auto module =
+        codec::it::moduleFromSong(bridged.sequence, *bank, nullptr, nullptr, {}, &report, &hub.score);
+    expect(module.ok(), (std::string(filename) + ": IT module builds").c_str());
+    if (!module.ok()) return;
+
+    bool foundBase = false;
+    bool foundShortTail = false;
+    for (const auto& instrument : module.value.instruments) {
+      const std::string& name = instrument.name;
+      if (name != "Instrument 47" && name != "Instrument 47 short") continue;
+      const codec::it::Envelope& env = instrument.volumeEnvelope;
+      if (name == "Instrument 47") {
+        foundBase = true;
+        const int count = env.pointCount;
+        const int lastTick =
+            count > 0 ? env.points[static_cast<std::size_t>(count - 1)].tick : 0;
+        const int lastValue =
+            count > 0 ? env.points[static_cast<std::size_t>(count - 1)].value : -1;
+        std::printf("%s: Instrument 47 envelope last node tick=%d value=%d\n", filename, lastTick,
+                    lastValue);
+        expect(env.enabled && count >= 2 && lastValue == 0 && lastTick >= 10,
+               (std::string(filename) +
+                ": program 47 envelope carries the GAIN key-off release (not a 1-tick cut)")
+                   .c_str());
+      }
+      if (name == "Instrument 47 short" && needShortTail) {
+        const int count = env.pointCount;
+        const int lastTick =
+            count > 0 ? env.points[static_cast<std::size_t>(count - 1)].tick : 0;
+        const int lastValue =
+            count > 0 ? env.points[static_cast<std::size_t>(count - 1)].value : -1;
+        if (env.enabled && count >= 3 && lastValue == 0 && lastTick >= 10) foundShortTail = true;
+      }
+    }
+    expect(foundBase,
+           (std::string(filename) + ": the program 47 instrument is written").c_str());
+    if (needShortTail) {
+      expect(foundShortTail,
+             (std::string(filename) +
+              ": a self-terminating program 47 short copy keeps its GAIN release tail after the "
+              "note end")
+                 .c_str());
+    }
+  };
+  checkExport("02 Plot of the X-Hunters.spc", false);
+  checkExport("08 Weather Wizard.spc", true);
+  return true;
+}
+
 int main() {
   testSynthetic();
   testRefusals();
@@ -1420,6 +1551,7 @@ int main() {
   testRom();
   testLivePitchRegisters();
   testSongLoopShown();
+  testCapcomItPanAndEnvelopes();
   if (g_failures != 0) {
     std::printf("mmx2_spc: %d failure(s)\n", g_failures);
     return 1;

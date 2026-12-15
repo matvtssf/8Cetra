@@ -1976,8 +1976,27 @@ class SongBuilder {
         push(point.tick, point.value);
       }
     }
-    if (length > 1) push(length - 1, heldEnvelopeValue(base, length - 1));
-    push(length, 0);  // the cut: silent from the note's own end tick
+    const std::size_t baseIndex = static_cast<std::size_t>(baseNumber - 1);
+    const double baseReleaseSeconds =
+        baseIndex < instrumentReleaseSeconds_.size() ? instrumentReleaseSeconds_[baseIndex] : 0.0;
+    const int releaseTicks =
+        (baseReleaseSeconds > 0.0 && baseReleaseSeconds < 30.0)
+            ? envelopeTickFor(baseReleaseSeconds, report_.initialTempo)
+            : 0;
+    const int heldAtEnd =
+        length > 1 ? heldEnvelopeValue(base, length - 1) : heldEnvelopeValue(base, 0);
+    if (length > 1) push(length - 1, heldAtEnd);
+    if (releaseTicks > 0 && heldAtEnd > 0) {
+      // CAPCOM V3's KEY-OFF IS A GAIN RELEASE, NOT A CUT. A self-terminating source row
+      // (sustain rate > 0) only fades to silence while the key stays down; when the note
+      // ends first, the driver switches to GAIN and the sound releases over its own
+      // `$1D`/default rate. The short copy therefore follows the held shape to the note
+      // end and then runs the source release tail instead of dropping to zero at the end.
+      push(length, heldAtEnd);
+      push(length + releaseTicks, 0);
+    } else {
+      push(length, 0);  // the cut: silent from the note's own end tick
+    }
     env.pointCount = node;
     variant.volumeEnvelope = env;
     std::string name = variant.name;
@@ -1985,7 +2004,6 @@ class SongBuilder {
     variant.name = name + " short";
 
     instruments_.push_back(std::move(variant));
-    const std::size_t baseIndex = static_cast<std::size_t>(baseNumber - 1);
     instrumentEffectiveAdsr_.push_back(
         baseIndex < instrumentEffectiveAdsr_.size() ? instrumentEffectiveAdsr_[baseIndex]
                                                     : std::array<std::uint8_t, 8>{});
@@ -2170,6 +2188,7 @@ class SongBuilder {
           if (hubEnvelopes_.count(change.program) == 0) {
             const hub::HubAdsrLane lane = hub::envelopeLaneInForce(track.envelopes, change.tick);
             hubEnvelopes_.emplace(change.program, hub::psxAdsrFromHubEnvelope(lane));
+            hubLanes_.emplace(change.program, lane);
           } else {
             // ONE TRACKER INSTRUMENT CARRIES ONE ENVELOPE. A program played through a DIFFERENT lane later keeps the
             // lane it had at first use; the count says how often a song asks for the impossible, so the limitation is
@@ -2192,6 +2211,7 @@ class SongBuilder {
           if (hubEnvelopes_.count(entry) != 0) continue;
           const hub::HubAdsrLane lane = hub::envelopeLaneInForce(track.envelopes, change.tick);
           hubEnvelopes_.emplace(entry, hub::psxAdsrFromHubEnvelope(lane));
+          hubLanes_.emplace(entry, lane);
         }
       }
     }
@@ -2239,6 +2259,34 @@ class SongBuilder {
                                                             const play::AkaoArticulation* articulation,
                                                             int program) {
     const std::array<std::uint8_t, 8> applied = effectiveAdsrFieldsForArticulation(articulation);
+    // CAPCOM V3 (MEGA MAN X/X2/X3): THE BANK ROW IS ONLY HALF THE ENVELOPE. The row's
+    // ADSR1/ADSR2 bytes drive attack/decay/sustain, but the DRIVER switches the voice to GAIN
+    // when the key lifts (`$1D` release rate, else boot GAIN $B8 = rate 24, ~553 ms), and its
+    // `$1D` commands change that rate mid-song. The hub's envelope lanes already combine the
+    // S-DSP ADSR simulation with that GAIN key-off release (source_byte_projection's
+    // `upsertCapcomEnvelope`/`upsertReleaseLane`). Reading only `adsrFields` here gave every
+    // Capcom instrument the PS1 round-trip's 7.94 ms release: snare/drum hits were cut to a
+    // click and sustained notes lost their tails in the exported module.
+    const bool capcomSdspEnvelope =
+        hub_ != nullptr && articulation != nullptr &&
+        (articulation->driverAdsr1 != 0 || articulation->driverGain != 0) &&
+        (hub_->provenance.sourceDriver == "mmx1" || hub_->provenance.sourceDriver == "mmx2");
+    if (capcomSdspEnvelope) {
+      if (const std::array<std::uint8_t, 8>* hubFields = hubEnvelopeForProgram(program);
+          hubFields != nullptr) {
+        double hubReleaseSeconds = -1.0;
+        if (const auto lane = hubLanes_.find(program); lane != hubLanes_.end()) {
+          hubReleaseSeconds = lane->second.releaseSeconds;
+        }
+        play::AkaoArticulation overridden = *articulation;
+        overridden.adsrFields = *hubFields;
+        overridden.adsr = play::adsrFromFields(overridden.adsrFields.data());
+        applyAdsrEnvelope(instrument, &overridden, hubReleaseSeconds);
+        ++tally_.hubEnvelopes;
+        hubEnvelopePrograms_.insert(program);
+        return *hubFields;
+      }
+    }
     if (articulation != nullptr) {
       const std::array<std::uint8_t, 8>& fields = articulation->adsrFields;
       // The bake's own transparent pair (gc_bake_to_psx.cpp's `kTransparentAdsr`): instant attack, decay that
@@ -2250,10 +2298,14 @@ class SongBuilder {
         ++tally_.transparentBankEnvelopes;
         if (const std::array<std::uint8_t, 8>* hubFields = hubEnvelopeForProgram(program);
             hubFields != nullptr) {
+          double hubReleaseSeconds = -1.0;
+          if (const auto lane = hubLanes_.find(program); lane != hubLanes_.end()) {
+            hubReleaseSeconds = lane->second.releaseSeconds;
+          }
           play::AkaoArticulation overridden = *articulation;
           overridden.adsrFields = *hubFields;
           overridden.adsr = play::adsrFromFields(overridden.adsrFields.data());
-          applyAdsrEnvelope(instrument, &overridden);
+          applyAdsrEnvelope(instrument, &overridden, hubReleaseSeconds);
           ++tally_.hubEnvelopes;
           hubEnvelopePrograms_.insert(program);
           return *hubFields;
@@ -2303,7 +2355,8 @@ class SongBuilder {
     return number;
   }
 
-  void applyAdsrEnvelope(Instrument& instrument, const play::AkaoArticulation* articulation) {
+  void applyAdsrEnvelope(Instrument& instrument, const play::AkaoArticulation* articulation,
+                         double releaseSecondsOverride = -1.0) {
     instrument.fadeOut = 128;
     if (articulation == nullptr) {
       // Keep the release vector aligned with the written instrument numbers; no ADSR known means the
@@ -2329,7 +2382,7 @@ class SongBuilder {
     instrumentReleaseSeconds_.push_back(
         noInformation || shape.attackOrDecayIncomplete
             ? kNoAdsrInformation
-            : shape.releaseSeconds);
+            : (releaseSecondsOverride >= 0.0 ? releaseSecondsOverride : shape.releaseSeconds));
     if (shape.attackOrDecayIncomplete) {
       instrumentSelfEnds_.push_back(0);
       return;  // a frozen register: the fadeout backstop is the answer
@@ -4869,10 +4922,10 @@ class SongBuilder {
           " of them took the session hub's ADSR lane instead");
     }
     if (tally_.hubEnvelopes > 0) {      add(std::to_string(tally_.hubEnvelopes) +
-          " instrument envelope(s) came from the SESSION HUB's ADSR lane, not from the bank: the target bank "
-          "carries only the bake's transparent pair (a GameCube/Wii PS1 fallback bake cannot carry the JAS "
-          "envelope), so the lane the import fitted from the bank's volume oscillator is what shapes these "
-          "instruments");
+          " instrument envelope(s) came from the SESSION HUB's envelope lane instead of the bank's PSX-field "
+          "approximation: Capcom V3 S-DSP ADSR/GAIN rows need the driver's GAIN key-off release (`$1D` or the "
+          "boot rate), and a GameCube/Wii PS1 fallback bake writes only the transparent pair, so the lane's "
+          "measured attack/decay/sustain/release is what shapes these instruments");
     }
     if (tally_.noAttackVariants > 0) {
       add(std::to_string(tally_.noAttackVariants) +
@@ -4961,6 +5014,7 @@ class SongBuilder {
   std::set<int> usedPrograms_;
   // THE HUB'S ADSR LANES, resolved per program on first use (`hubEnvelopeForProgram`).
   std::map<int, std::array<std::uint8_t, 8>> hubEnvelopes_;
+  std::map<int, hub::HubAdsrLane> hubLanes_;  // the source lane behind each resolved program/entry
   std::set<int> hubEnvelopePrograms_;  // programs whose envelope came from the hub
   bool hubEnvelopesReady_ = false;
   bool hubReported_ = false;
@@ -5631,4 +5685,3 @@ Result<std::vector<std::uint8_t>> writeItFile(const Module& module,
 }
 
 }  // namespace akseq::codec::it
-
