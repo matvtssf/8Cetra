@@ -1,4 +1,4 @@
-﻿# package_dist.ps1 - build 8Cetra from the CURRENT tree and produce a self-contained,
+# package_dist.ps1 - build 8Cetra from the CURRENT tree and produce a self-contained,
 # portable Windows folder + zip that a user can run with no Qt, no MSVC and no build tools.
 #
 # WHY THIS EXISTS. The repository ships source. A tester who is handed a checkout cannot run it:
@@ -560,6 +560,9 @@ if (Test-Path -LiteralPath (Join-Path $repo 'LICENSE')) {
 if (Test-Path -LiteralPath (Join-Path $repo 'third_party\zstd\LICENSE')) {
     Copy-Item -LiteralPath (Join-Path $repo 'third_party\zstd\LICENSE') -Destination (Join-Path $tpDir 'zstd-LICENSE')
 }
+if (Test-Path -LiteralPath (Join-Path $repo 'third_party\unrar\LICENSE')) {
+    Copy-Item -LiteralPath (Join-Path $repo 'third_party\unrar\LICENSE') -Destination (Join-Path $tpDir 'unrar-LICENSE.txt')
+}
 # JASPER'S VGMTRANS FORK: the JAS v1 command grammar and the drum-table Pmap field names are adapted (re-implemented,
 # not linked) in the GameCube/Wii decoder, so the zlib notice travels with the binary.
 if (Test-Path -LiteralPath (Join-Path $repo 'third_party\vgmtrans\LICENSE.txt')) {
@@ -596,6 +599,11 @@ Microsoft Visual C++ runtime - Microsoft, redistributable under the Visual Studi
 zlib - linked statically into $ExeName (Jean-loup Gailly and Mark Adler, zlib licence).
 zstd 1.5.7 (Zstandard) - linked statically into $ExeName (Copyright (c) Meta Platforms, Inc. and
 affiliates; BSD 3-Clause licence, full text in zstd-LICENSE). Used only to decompress RVZ disc images.
+UnRAR 7.3.3 - linked statically into $ExeName (Copyright Alexander L. Roshal / RARLAB; UnRAR freeware
+licence, full text in unrar-LICENSE.txt). UnRAR source code may be used in any software to handle RAR
+archives without limitations free of charge, but cannot be used to develop RAR (WinRAR) compatible
+archiver and to re-create RAR compression algorithm, which is proprietary. Used only to read RSN/RAR
+archives.
 
 VGMTrans - Jasper St. Pierre's fork (https://github.com/magcius/vgmtrans, commit 8e34ddc2, zlib/libpng
 licence). The JAS v1 sequence command grammar and the drum-table Pmap field names are ADAPTED and

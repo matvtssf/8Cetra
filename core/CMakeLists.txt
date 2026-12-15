@@ -589,3 +589,9 @@ if(WIN32)
   # a second declaration in each consumer is how one of them ends up without it.
   target_link_libraries(akseq_core PUBLIC winhttp)
 endif()
+
+# =====================================================================================================
+# RSN / RAR / ZIP ARCHIVE READER (user request, 2026-12-14): extracts SPC albums and zipped song sets.
+# =====================================================================================================
+target_sources(akseq_core PRIVATE src/archive/archive_reader.cpp)
+target_link_libraries(akseq_core PRIVATE ${AKSEQ_UNRAR_TARGET})

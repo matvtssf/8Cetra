@@ -6,6 +6,7 @@
 #include "io_dialogs.h"  // pathText: the lossless path->text conversion every folder label uses
 #include "it_preview.h"  // describeItModuleFile: a `.it` row's own name, tracks and tempo (docs/148)
 
+#include "akseq/archive/archive_reader.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/config/driver.h"
 #include "akseq/edit/song_edit.h"
@@ -465,7 +466,8 @@ void SongListPane::retranslate() {
     case Mode::Empty:
       break;
     case Mode::Folder:
-      badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.folder")));
+      badgeLabel_->setText(QString::fromStdString(akseq::loc::tr(
+          folderSourceDisplay_.isEmpty() ? "songlist.badge.folder" : "songlist.badge.archive")));
       countLabel_->setText(
           songListCountText(akseq::collection::SongKind::Music, folderPaths_.size()));
       break;
@@ -512,7 +514,8 @@ void SongListPane::retranslate() {
     const int row = list_ == nullptr ? -1 : list_->currentRow();
     switch (mode_) {
       case Mode::Folder:
-        setFolderSongs(std::vector<std::filesystem::path>(folderPaths_), row, activeSongRow_);
+        setFolderSongs(std::vector<std::filesystem::path>(folderPaths_), row, activeSongRow_,
+                       QString(folderSourceDisplay_), QString(folderAlbumTitle_));
         break;
       case Mode::Rom:
         setRomSongs(std::vector<akseq::codec::snes::SnesSongEntry>(romSongs_), rom_, romDriverId_, row,
@@ -535,6 +538,8 @@ void SongListPane::clearCollection() {
   hasCatalog_ = false;
   catalog_ = {};
   musicSubtitles_.clear();
+  folderSourceDisplay_.clear();
+  folderAlbumTitle_.clear();
   activeKind_ = akseq::collection::SongKind::Music;
   tabRow_.fill(-1);
   tabActiveRow_.fill(-1);
@@ -543,6 +548,8 @@ void SongListPane::clearCollection() {
   if (filter_ != nullptr) filter_->setVisible(true);
   list_->setVisible(true);
   folderPaths_.clear();
+  folderSourceDisplay_.clear();
+  folderAlbumTitle_.clear();
   romSongs_.clear();
   rom_ = {};
   romDriverId_.clear();
@@ -566,6 +573,8 @@ void SongListPane::enterLegacyMode(Mode mode) {
   hasCatalog_ = false;
   catalog_ = {};
   musicSubtitles_.clear();
+  folderSourceDisplay_.clear();
+  folderAlbumTitle_.clear();
   activeKind_ = akseq::collection::SongKind::Music;
   tabRow_.fill(-1);
   tabActiveRow_.fill(-1);
@@ -575,18 +584,36 @@ void SongListPane::enterLegacyMode(Mode mode) {
   list_->setVisible(true);
 }
 
-void SongListPane::setFolderSongs(const std::vector<std::filesystem::path>& paths, int currentRow, int activeRow) {
+void SongListPane::setFolderSongs(const std::vector<std::filesystem::path>& paths, int currentRow,
+                                  int activeRow, const QString& sourceDisplay,
+                                  const QString& albumTitle) {
   enterLegacyMode(Mode::Folder);
   folderPaths_ = paths;
+  folderSourceDisplay_ = sourceDisplay;
+  folderAlbumTitle_ = albumTitle;
   activeSongRow_ = activeRow;
-  badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.folder")));
+  badgeLabel_->setText(QString::fromStdString(akseq::loc::tr(
+      folderSourceDisplay_.isEmpty() ? "songlist.badge.folder" : "songlist.badge.archive")));
   countLabel_->setText(songListCountText(akseq::collection::SongKind::Music, paths.size()));
 
   list_->blockSignals(true);
   list_->clear();
   for (std::size_t i = 0; i < paths.size(); ++i) {
     const auto& p = paths[i];
-    QString label = akseq::ui::pathText(p.stem());
+    const QString stem = akseq::ui::pathText(p.stem());
+    QString label = stem;
+    std::string ext = akseq::ui::pathUtf8(p.extension());
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext == ".spc") {
+      const akseq::archive::SpcTagInfo tag = akseq::archive::readSpcTagInfo(p);
+      if (!tag.songTitle.empty()) {
+        const QString title = QString::fromStdString(tag.songTitle);
+        if (!stem.contains(title, Qt::CaseInsensitive)) {
+          label = QStringLiteral("%1 — %2").arg(stem, title);
+        }
+      }
+    }
     if (static_cast<int>(i) == activeRow) {
       label += activeSongMarker();
     }
@@ -740,6 +767,8 @@ void SongListPane::setCatalogSongs(akseq::collection::SongCatalog catalog, Mode 
   rom_ = rom;
   romDriverId_ = driverId;
   folderPaths_.clear();
+  folderSourceDisplay_.clear();
+  folderAlbumTitle_.clear();
   romSongs_.clear();
   nesTitles_.clear();
   nesDriverId_.clear();
@@ -1105,10 +1134,33 @@ void SongListPane::updateInfoRow(int row) {
   if (row >= static_cast<int>(folderPaths_.size())) return;
   const std::filesystem::path& path = folderPaths_[static_cast<std::size_t>(row)];
   infoRow(Field::File).value->setText(akseq::ui::pathText(path.filename()));
-  infoRow(Field::Folder).value->setText(akseq::ui::pathText(path.parent_path()));
+  infoRow(Field::Folder).value->setText(
+      folderSourceDisplay_.isEmpty() ? akseq::ui::pathText(path.parent_path()) : folderSourceDisplay_);
   infoRow(Field::Title).value->setText(akseq::ui::pathText(path.stem()));
+  setRowVisible(Field::Game, false);
   for (Field f : {Field::Driver, Field::Akao, Field::Tracks, Field::Length, Field::Tempo}) {
     infoRow(f).value->setText(QString());
+  }
+  {
+    std::string ext = akseq::ui::pathUtf8(path.extension());
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext == ".spc") {
+      const akseq::archive::SpcTagInfo tag = akseq::archive::readSpcTagInfo(path);
+      if (!tag.songTitle.empty()) {
+        infoRow(Field::Title).value->setText(QString::fromStdString(tag.songTitle));
+      }
+      const QString gameText = !tag.gameTitle.empty()
+                                   ? QString::fromStdString(tag.gameTitle)
+                                   : folderAlbumTitle_;
+      if (!gameText.isEmpty()) {
+        setRowVisible(Field::Game, true);
+        infoRow(Field::Game).value->setText(gameText);
+      }
+      if (tag.lengthSeconds > 0) {
+        infoRow(Field::Length).value->setText(formatTime(static_cast<double>(tag.lengthSeconds)));
+      }
+    }
   }
   parseTimer_->start();
 }

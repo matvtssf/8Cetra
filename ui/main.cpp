@@ -5,6 +5,7 @@
 // migration: the Win32 version had all of this in a 9,883-line main.cpp.
 
 #include "shell.h"
+#include "akseq/archive/archive_reader.h"
 #include "io_dialogs.h"  // songPath: a CLI path argument is a QString, and path() must not narrow it
 #include "akseq/config/settings.h"
 #include "akseq/config/instrument_catalog.h"
@@ -613,14 +614,19 @@ int main(int argc, char** argv) {
 
   const QStringList args = parser.positionalArguments();
   if (!args.isEmpty()) {
-    QString error;
-    if (!window.openSong(args.first(), &error)) {
-      // THE CATALOG'S OWN SENTENCES, not literals beside them. `status.load.failed` and `status.nosong` both
-      // already existed and were reached by nothing on this path — the shell wrote the same two sentences as
-      // English literals here (docs/21). The locale is already resolved by this point (see `--locale` above),
-      // which is what makes these two readable in Japanese.
-      window.statusBar()->showMessage(QString::fromStdString(
-          akseq::loc::tr("status.load.failed", {{"detail", error.toStdString()}})));
+    const std::filesystem::path argPath = akseq::ui::songPath(args.first());
+    if (akseq::archive::hasArchiveExtension(argPath)) {
+      window.openArchiveFile(argPath, /*showDialog=*/false);
+    } else {
+      QString error;
+      if (!window.openSong(args.first(), &error)) {
+        // THE CATALOG'S OWN SENTENCES, not literals beside them. `status.load.failed` and `status.nosong` both
+        // already existed and were reached by nothing on this path — the shell wrote the same two sentences as
+        // English literals here (docs/21). The locale is already resolved by this point (see `--locale` above),
+        // which is what makes these two readable in Japanese.
+        window.statusBar()->showMessage(QString::fromStdString(
+            akseq::loc::tr("status.load.failed", {{"detail", error.toStdString()}})));
+      }
     }
   } else if (!parser.isSet(opts.nesRomOption) && !parser.isSet(opts.spcOption) &&
              !parser.isSet(opts.romOption) && !parser.isSet(opts.newSongOption) &&

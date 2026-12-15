@@ -2738,3 +2738,8 @@ add_executable(gc_bake_roundtrip gc_bake_roundtrip.cpp)
 target_link_libraries(gc_bake_roundtrip PRIVATE akseq_core)
 target_compile_options(gc_bake_roundtrip PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME gc_bake_roundtrip COMMAND gc_bake_roundtrip)
+
+add_executable(archive_reader archive_reader.cpp)
+target_link_libraries(archive_reader PRIVATE akseq_core)
+target_compile_options(archive_reader PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME archive_reader COMMAND archive_reader)

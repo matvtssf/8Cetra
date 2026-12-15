@@ -44,7 +44,9 @@ class SongListPane : public QWidget {
   void retranslate();
 
   void clearCollection();
-  void setFolderSongs(const std::vector<std::filesystem::path>& paths, int currentRow, int activeRow = -1);
+  void setFolderSongs(const std::vector<std::filesystem::path>& paths, int currentRow, int activeRow = -1,
+                      const QString& sourceDisplay = QString(),
+                      const QString& albumTitle = QString());
   void setRomSongs(const std::vector<akseq::codec::snes::SnesSongEntry>& songs,
                    const akseq::codec::snes::SnesRomInfo& rom, const std::string& driverId,
                    int currentRow, int activeRow = -1);
@@ -175,6 +177,8 @@ class SongListPane : public QWidget {
   std::array<InfoRow, static_cast<std::size_t>(Field::Count)> rows_{};
 
   std::vector<std::filesystem::path> folderPaths_;
+  QString folderSourceDisplay_;
+  QString folderAlbumTitle_;
   std::vector<akseq::codec::snes::SnesSongEntry> romSongs_;
   akseq::codec::snes::SnesRomInfo rom_{};
   std::string romDriverId_;

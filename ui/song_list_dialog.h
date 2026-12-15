@@ -74,7 +74,11 @@ class SongListDialog : public QDialog {
   SongListDialog(const Theme& theme, Mode mode, QWidget* parent = nullptr);
 
   // FOLDER MODE. `currentRow` selects the row matching the loaded song (-1 for none).
-  void setFolderSongs(const std::vector<std::filesystem::path>& paths, int currentRow);
+  // `sourceDisplay` and `albumTitle` are optional overrides for RSN/RAR/ZIP archive collections so the
+  // dialog shows the archive path instead of the temporary staging folder and the album title as Game.
+  void setFolderSongs(const std::vector<std::filesystem::path>& paths, int currentRow,
+                      const QString& sourceDisplay = QString(),
+                      const QString& albumTitle = QString());
   // ROM MODE. The probe's own facts (game title) head the info column. `driverId` is the "ff4"/"ff5"/"ff6"
   // the OPENED ROM identified as, so the column reads its driver, its AKAO generation and its hardware out
   // of the same registry the import uses. It is a parameter rather than a lookup because the dialog cannot
@@ -220,6 +224,8 @@ class SongListDialog : public QDialog {
   std::array<InfoRow, static_cast<std::size_t>(Field::Count)> rows_{};
 
   std::vector<std::filesystem::path> folderPaths_;
+  QString folderSourceDisplay_;
+  QString folderAlbumTitle_;
   std::vector<akseq::codec::snes::SnesSongEntry> romSongs_;
   akseq::codec::snes::SnesRomInfo rom_{};
   // THE DRIVER THE OPENED ROM IS, so the info column cannot report a different game's driver than the one

@@ -4,6 +4,7 @@
 #include "io_dialogs.h"  // pathText/pathUtf8: the lossless path<->text conversion the folder list needs
 #include "it_preview.h"  // describeItModuleFile: a `.it` row's own name, tracks and tempo (docs/148)
 
+#include "akseq/archive/archive_reader.h"
 #include "akseq/chip/spu_reverb.h"
 #include "akseq/codec/akao/akao_ff8_import.h"  // looksLikeFf8Image: the file's own output target
 #include "akseq/codec/akao/akao_pe_import.h"  // Parasite Eve (AKAO VERSION_2), docs/235
@@ -477,6 +478,8 @@ void SongListDialog::enterLegacyMode(Mode mode) {
   hasCatalog_ = false;
   catalog_ = {};
   musicSubtitles_.clear();
+  folderSourceDisplay_.clear();
+  folderAlbumTitle_.clear();
   activeKind_ = akseq::collection::SongKind::Music;
   tabRow_.fill(-1);
   if (tabBar_ != nullptr) tabBar_->setVisible(false);
@@ -486,12 +489,29 @@ void SongListDialog::enterLegacyMode(Mode mode) {
   list_->setVisible(true);
 }
 
-void SongListDialog::setFolderSongs(const std::vector<std::filesystem::path>& paths, int currentRow) {
+void SongListDialog::setFolderSongs(const std::vector<std::filesystem::path>& paths, int currentRow,
+                                    const QString& sourceDisplay, const QString& albumTitle) {
   enterLegacyMode(Mode::Folder);
   folderPaths_ = paths;
+  folderSourceDisplay_ = sourceDisplay;
+  folderAlbumTitle_ = albumTitle;
   list_->clear();
   for (const auto& p : paths) {
-    auto* item = new QListWidgetItem(akseq::ui::pathText(p.stem()), list_);
+    const QString stem = akseq::ui::pathText(p.stem());
+    QString label = stem;
+    std::string ext = akseq::ui::pathUtf8(p.extension());
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext == ".spc") {
+      const akseq::archive::SpcTagInfo tag = akseq::archive::readSpcTagInfo(p);
+      if (!tag.songTitle.empty()) {
+        const QString title = QString::fromStdString(tag.songTitle);
+        if (!stem.contains(title, Qt::CaseInsensitive)) {
+          label = QStringLiteral("%1 — %2").arg(stem, title);
+        }
+      }
+    }
+    auto* item = new QListWidgetItem(label, list_);
     item->setToolTip(akseq::ui::pathText(p.filename()));
   }
   // FOLDER MODE hides what a file on disk has no answer for, and shows what a ROM song has none for.
@@ -620,6 +640,8 @@ void SongListDialog::setCatalogSongs(akseq::collection::SongCatalog catalog, Mod
   rom_ = rom;
   romDriverId_ = driverId;
   folderPaths_.clear();
+  folderSourceDisplay_.clear();
+  folderAlbumTitle_.clear();
   romSongs_.clear();
   nesTitles_.clear();
   nesDriverId_.clear();
@@ -1042,8 +1064,10 @@ void SongListDialog::onRowChanged(int row) {
   if (row >= static_cast<int>(folderPaths_.size())) return;
   const std::filesystem::path& path = folderPaths_[static_cast<std::size_t>(row)];
   infoRow(Field::File).value->setText(akseq::ui::pathText(path.filename()));
-  infoRow(Field::Folder).value->setText(akseq::ui::pathText(path.parent_path()));
+  infoRow(Field::Folder).value->setText(
+      folderSourceDisplay_.isEmpty() ? akseq::ui::pathText(path.parent_path()) : folderSourceDisplay_);
   infoRow(Field::Title).value->setText(akseq::ui::pathText(path.stem()));
+  setRowVisible(Field::Game, false);
   for (Field f : {Field::Driver, Field::Akao, Field::Tracks, Field::Length, Field::Tempo}) {
     infoRow(f).value->setText(QString());
   }
@@ -1068,6 +1092,7 @@ void SongListDialog::onRowChanged(int row) {
           const std::string gameId = akseq::codec::nes::nesGameId(probe.game);
           if (const auto* driver = akseq::config::driverById(gameId); driver != nullptr) {
             const QString title = QString::fromStdString(akseq::loc::tr(driver->title));
+            setRowVisible(Field::Game, true);
             infoRow(Field::Game).value->setText(title);
             infoRow(Field::Driver).value->setText(title);
             infoRow(Field::Akao).value->setText(
@@ -1085,6 +1110,20 @@ void SongListDialog::onRowChanged(int row) {
         }
       }
     } else if (extension == ".spc") {
+      const akseq::archive::SpcTagInfo tag = akseq::archive::readSpcTagInfo(path);
+      if (!tag.songTitle.empty()) {
+        infoRow(Field::Title).value->setText(QString::fromStdString(tag.songTitle));
+      }
+      const QString gameText = !tag.gameTitle.empty()
+                                   ? QString::fromStdString(tag.gameTitle)
+                                   : folderAlbumTitle_;
+      if (!gameText.isEmpty()) {
+        setRowVisible(Field::Game, true);
+        infoRow(Field::Game).value->setText(gameText);
+      }
+      if (tag.lengthSeconds > 0) {
+        infoRow(Field::Length).value->setText(formatTime(static_cast<double>(tag.lengthSeconds)));
+      }
       // A `.spc` ROW NAMES ITS OWN GAME — AND THE COMBO MUST SHOW IT BEFORE THE CLICK.
       // The user, 2026-10-23: "why it's defaulting to FF7's driver ... SD2 and SD3 should be using
       // their own drivers". The debounced PSF parse cannot read a snapshot, so this branch did

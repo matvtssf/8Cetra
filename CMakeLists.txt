@@ -121,6 +121,93 @@ else()
 endif()
 message(STATUS "akseq: zstd target = ${AKSEQ_ZSTD_TARGET}")
 
+# ---------------------------------------------------------------------------
+# UnRAR: RSN (SNES SPC albums) and RAR archives use RAR4/RAR5 solid compression (docs / user request).
+# Licence: UnRAR freeware licence by Alexander L. Roshal / RARLAB; full text is tracked at
+# third_party/unrar/LICENSE and shipped in the package's third-party folder.
+# UnRAR source code may be used in any software to handle RAR archives without limitations free of charge,
+# but cannot be used to develop RAR (WinRAR) compatible archiver and to re-create RAR compression
+# algorithm, which is proprietary.
+# ---------------------------------------------------------------------------
+FetchContent_Declare(unrar
+  URL https://www.rarlab.com/rar/unrarsrc-7.3.3.tar.gz
+  URL_HASH SHA256=D4221A218C58BE33154E0ABA4249B6F5EB022E9F72FA7BA3D61906F63BE8C970
+)
+FetchContent_MakeAvailable(unrar)
+
+set(AKSEQ_UNRAR_SOURCES
+  archive.cpp
+  arcread.cpp
+  blake2s.cpp
+  cmddata.cpp
+  consio.cpp
+  crc.cpp
+  crypt.cpp
+  dll.cpp
+  encname.cpp
+  errhnd.cpp
+  extinfo.cpp
+  extract.cpp
+  filcreat.cpp
+  file.cpp
+  filefn.cpp
+  filestr.cpp
+  find.cpp
+  getbits.cpp
+  global.cpp
+  hash.cpp
+  headers.cpp
+  largepage.cpp
+  list.cpp
+  match.cpp
+  options.cpp
+  pathfn.cpp
+  qopen.cpp
+  rar.cpp
+  rarvm.cpp
+  rawread.cpp
+  rdwrfn.cpp
+  rijndael.cpp
+  rs.cpp
+  rs16.cpp
+  scantree.cpp
+  secpassword.cpp
+  sha1.cpp
+  sha256.cpp
+  smallfn.cpp
+  strfn.cpp
+  strlist.cpp
+  system.cpp
+  threadpool.cpp
+  timefn.cpp
+  ui.cpp
+  unicode.cpp
+  unpack.cpp
+  volume.cpp
+)
+if(WIN32)
+  list(APPEND AKSEQ_UNRAR_SOURCES isnt.cpp motw.cpp)
+endif()
+list(TRANSFORM AKSEQ_UNRAR_SOURCES PREPEND "${unrar_SOURCE_DIR}/")
+
+add_library(libunrar_static STATIC ${AKSEQ_UNRAR_SOURCES})
+target_compile_definitions(libunrar_static PRIVATE RARDLL UNRAR SILENT)
+if(NOT WIN32)
+  find_package(Threads REQUIRED)
+  target_compile_definitions(libunrar_static PRIVATE _FILE_OFFSET_BITS=64 _LARGEFILE_SOURCE RAR_SMP)
+  target_link_libraries(libunrar_static PUBLIC Threads::Threads)
+else()
+  target_link_libraries(libunrar_static PUBLIC shlwapi powrprof psapi bcrypt ole32 oleaut32 wbemuuid)
+endif()
+target_include_directories(libunrar_static SYSTEM PUBLIC "${unrar_SOURCE_DIR}")
+if(MSVC)
+  target_compile_options(libunrar_static PRIVATE /w)
+else()
+  target_compile_options(libunrar_static PRIVATE -w)
+endif()
+set(AKSEQ_UNRAR_TARGET libunrar_static)
+message(STATUS "akseq: unrar target = ${AKSEQ_UNRAR_TARGET}")
+
 # AUDIT 04 B-09: CTEST provides the standard BUILD_TESTING switch. This was a bare `enable_testing()` with
 # an unconditional test subdirectory, so every packaging build also compiled 90+ test executables. With
 # `-DBUILD_TESTING=OFF` the product builds without them; the gate registrations at the bottom are inside the

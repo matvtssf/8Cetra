@@ -386,6 +386,8 @@ class MainWindow : public QMainWindow {
 
   // Opens a .minipsf through the same three core calls the Win32 shell uses.
   bool openSong(const QString& path, QString* error);
+  // Opens an RSN/RAR/ZIP archive into a managed staging folder and opens the Song List picker.
+  bool openArchiveFile(const std::filesystem::path& archivePath, bool showDialog = true);
 
   // THE SONG LIST IS A MODAL. Opened after a song source is loaded — a folder chosen in the Open flow,
   // a ROM read, or a .minipsf passed on the command line — it lists what can be opened beside what the
@@ -2231,6 +2233,11 @@ class MainWindow : public QMainWindow {
   // that row selected instead of silently dropping the marker.
   QString songFolderFilePath_;
   std::filesystem::path songFolder_;
+  std::filesystem::path archiveSourcePath_;
+  std::filesystem::path archiveStagingDir_;
+  std::string archiveAlbumTitle_;
+  [[nodiscard]] bool isInsideArchiveStaging(const std::filesystem::path& path) const;
+  void clearArchiveSourceState();
   int railIndex_ = 5;  // Sequencer tab is default (SongList=0, Info=1 | Instruments=2, Samples=3 |
                        // Score=4, Sequencer=5, Tracker=6, MML=7)
   int snapMode_ = 0;

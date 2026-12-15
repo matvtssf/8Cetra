@@ -1,5 +1,6 @@
 #include <QSettings>
 #include "shell.h"
+#include "akseq/archive/archive_reader.h"
 #include "adaptation_dialog.h"
 
 #include "aram_pane.h"
@@ -10624,6 +10625,7 @@ void MainWindow::onFileOpenRequested() {
         uiText("io.filter.snesRom"),   // *.sfc *.smc
         uiText("io.filter.nesRom"),    // *.nes
         uiText("io.filter.spc"),       // *.spc
+        uiText("io.filter.archive"),   // *.rsn *.rar *.zip
         // THE NINTENDO 64 FAMILY (2026-11-08, docs/165-170): a ROM (.z64/.n64/.v64) and a USF set
         // (.miniusf/.usf/.usflib) are both N64 sources. They are LISTED because the parser/bank/import are
         // verified headless (psfinfo --n64-import) and the standalone USF Player plays USF locally; the
@@ -10914,6 +10916,124 @@ void MainWindow::openFolderByPath(const QString& chosen) {
   showSongListDialog(SongListDialog::Mode::Folder);
 }
 
+void MainWindow::clearArchiveSourceState() {
+  archiveSourcePath_.clear();
+  archiveStagingDir_.clear();
+  archiveAlbumTitle_.clear();
+}
+
+bool MainWindow::isInsideArchiveStaging(const std::filesystem::path& path) const {
+  if (archiveStagingDir_.empty() || path.empty()) return false;
+  std::error_code ec1;
+  std::error_code ec2;
+  const std::filesystem::path base = std::filesystem::weakly_canonical(archiveStagingDir_, ec1);
+  const std::filesystem::path target = std::filesystem::weakly_canonical(path, ec2);
+  const QString baseStr = QDir::cleanPath(akseq::ui::pathText(ec1 ? archiveStagingDir_ : base));
+  const QString targetStr = QDir::cleanPath(akseq::ui::pathText(ec2 ? path : target));
+  if (baseStr.isEmpty() || targetStr.isEmpty()) return false;
+  if (QString::compare(targetStr, baseStr, Qt::CaseInsensitive) == 0) return true;
+  const QString prefix = baseStr.endsWith(QLatin1Char('/')) ? baseStr : (baseStr + QLatin1Char('/'));
+  return targetStr.startsWith(prefix, Qt::CaseInsensitive);
+}
+
+bool MainWindow::openArchiveFile(const std::filesystem::path& archivePath, bool showDialog) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(archivePath, ec)) {
+    statusBar()->showMessage(
+        uiText("status.load.failed", {{"detail", "file not found: " + akseq::ui::pathUtf8(archivePath)}}));
+    return false;
+  }
+
+  std::vector<std::filesystem::path> candidateRoots;
+  std::error_code tempEc;
+  const std::filesystem::path sysTemp = std::filesystem::temp_directory_path(tempEc);
+  if (!tempEc && !sysTemp.empty()) {
+    candidateRoots.push_back(sysTemp / "8Cetra" / "archives");
+  }
+  for (const QString& root : {QStandardPaths::writableLocation(QStandardPaths::CacheLocation),
+                              QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)}) {
+    if (!root.isEmpty()) candidateRoots.push_back(akseq::ui::songPath(root) / "archives");
+  }
+  candidateRoots.push_back(std::filesystem::current_path() / ".8cetra-archive-cache");
+
+  std::filesystem::path cacheRoot = candidateRoots.back();
+  for (const std::filesystem::path& candidate : candidateRoots) {
+    std::error_code probeEc;
+    std::filesystem::create_directories(candidate, probeEc);
+    if (probeEc) continue;
+    const std::filesystem::path probeFile = candidate / ".write-probe";
+    std::ofstream probe(probeFile, std::ios::binary | std::ios::trunc);
+    if (!probe) continue;
+    probe.close();
+    std::filesystem::remove(probeFile, probeEc);
+    cacheRoot = candidate;
+    break;
+  }
+
+  const akseq::archive::ArchiveResult extracted = runWithLoadingProgress(
+      uiText("progress.loading.archive", {{"file", akseq::ui::pathUtf8(archivePath.filename())}}),
+      akseq::ui::pathText(archivePath),
+      [&](akseq::ui::LoadingProgressReporter&) {
+        return akseq::archive::openOrExtractArchive(archivePath, cacheRoot);
+      });
+  if (!extracted.ok) {
+    statusBar()->showMessage(uiText("status.load.failed", {{"detail", extracted.error}}));
+    return false;
+  }
+
+  if (!extracted.archive.songFiles.empty()) {
+    nesRomProbe_ = {};
+    activeNesSongIndex_ = -1;
+    activeNesSfxRow_ = -1;
+    clearIsoSourceState();
+    clearN64SourceState();
+    gcCatalog_ = {};
+    gcActiveSongIndex_ = -1;
+    gcSourcePath_.clear();
+    romPath_.clear();
+    romBytes_.clear();
+    snesSongs_.clear();
+    romInfo_ = {};
+    activeSnesSongIndex_ = -1;
+    activeSnesSfxRow_ = -1;
+
+    archiveSourcePath_ = archivePath;
+    archiveStagingDir_ = extracted.archive.stagingDir;
+    archiveAlbumTitle_ = extracted.archive.albumTitle;
+    songFolder_ = archiveStagingDir_;
+    refreshSongPanel();
+    refreshSongListPane();
+
+    const std::string displayFolder = !archiveAlbumTitle_.empty()
+                                          ? archiveAlbumTitle_
+                                          : akseq::ui::pathUtf8(archivePath.filename());
+    statusBar()->showMessage(
+        uiText("status.songlist",
+               {{"count", std::to_string(extracted.archive.songFiles.size())},
+                {"folder", displayFolder}}),
+        8000);
+    if (showDialog && !suppressModals_) {
+      showSongListDialog(SongListDialog::Mode::Folder);
+    }
+    return true;
+  }
+
+  if (!extracted.archive.romFiles.empty()) {
+    openRom(extracted.archive.romFiles.front());
+    return true;
+  }
+
+  if (!extracted.archive.midiFiles.empty()) {
+    importMidiFromOpen(akseq::ui::pathText(extracted.archive.midiFiles.front()));
+    return true;
+  }
+
+  statusBar()->showMessage(
+      uiText("status.archive.noSongs", {{"file", akseq::ui::pathUtf8(archivePath.filename())}}),
+      8000);
+  return false;
+}
+
 void MainWindow::openFileByPath(const QString& chosen) {
   if (chosen.isEmpty()) return;
   transportStop();
@@ -10935,6 +11055,8 @@ void MainWindow::openFileByPath(const QString& chosen) {
                  [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   if (extension == ".nes") {
     openNesRom(chosenPath);
+  } else if (akseq::archive::hasArchiveExtension(chosenPath)) {
+    openArchiveFile(chosenPath, /*showDialog=*/true);
   } else if (extension == ".sfc" || extension == ".smc") {
     openRom(chosenPath);
   } else if (extension == ".spc") {
@@ -18166,7 +18288,10 @@ void MainWindow::refreshSongListPane() {
   // user's selection.
   if (active >= 0) current = active;
   if (current < 0) current = active;
-  songListPane_->setFolderSongs(paths, current, active);
+  const bool fromArchive = !archiveSourcePath_.empty() && songFolder_ == archiveStagingDir_;
+  songListPane_->setFolderSongs(paths, current, active,
+                                fromArchive ? akseq::ui::pathText(archiveSourcePath_) : QString(),
+                                fromArchive ? QString::fromStdString(archiveAlbumTitle_) : QString());
 }
 
 // =============================================================================================
@@ -24854,6 +24979,9 @@ void MainWindow::setSongFolder(const std::filesystem::path& folder) {
     playback_.pause();
     transport_->setPlaying(false);
   }
+  if (folder != archiveStagingDir_ && !isInsideArchiveStaging(folder)) {
+    clearArchiveSourceState();
+  }
   // The folder alone no longer feeds anything visible: the Songs tab has no list to repopulate, and the
   // modal collects the folder's own files at the moment it opens. So this is a pure setter now.
   songFolder_ = folder;
@@ -27668,7 +27796,12 @@ bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error,
   // route's two lines, in the one place every snapshot route passes through.
   songFolderFilePath_ = akseq::ui::pathText(spcPath);
   songPath_ = akseq::ui::pathText(spcPath);
-  if (spcPath.has_parent_path()) songFolder_ = spcPath.parent_path();
+  if (isInsideArchiveStaging(spcPath)) {
+    songFolder_ = archiveStagingDir_;
+  } else {
+    clearArchiveSourceState();
+    if (spcPath.has_parent_path()) songFolder_ = spcPath.parent_path();
+  }
   // ---- READ THE SNAPSHOT -------------------------------------------------------------------------
   //
   // A `.spc` is not a ROM and does not go through any ROM path. It is the SPC700's own 64 KiB of ARAM
@@ -30157,6 +30290,21 @@ bool MainWindow::openNesSoundEffectImpl(int sfxIndex, QString* error) {
 std::vector<std::filesystem::path> MainWindow::folderSongPaths() const {  std::vector<std::filesystem::path> found;
   if (songFolder_.empty()) return found;
   std::error_code ec;
+  if (!archiveStagingDir_.empty() && songFolder_ == archiveStagingDir_) {
+    for (std::filesystem::recursive_directory_iterator it(songFolder_, ec), end;
+         it != end && !ec; it.increment(ec)) {
+      if (it.depth() > 6) {
+        it.disable_recursion_pending();
+        continue;
+      }
+      if (!it->is_regular_file(ec)) continue;
+      if (akseq::archive::isSupportedSongExtension(it->path())) {
+        found.push_back(it->path());
+      }
+    }
+    std::sort(found.begin(), found.end(), akseq::archive::naturalComparePaths);
+    return found;
+  }
   for (const auto& entry : std::filesystem::directory_iterator(songFolder_, ec)) {
     if (!entry.is_regular_file(ec)) continue;
     // The fixture set is .minipsf; a bare .psf is the same container, so both are listed. `.spc` is listed
@@ -30230,7 +30378,10 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
     for (std::size_t i = 0; i < folderPaths.size(); ++i) {
       if (isFolderRowCurrent(folderPaths[i])) current = static_cast<int>(i);
     }
-    dialog.setFolderSongs(folderPaths, current);
+    const bool fromArchive = !archiveSourcePath_.empty() && songFolder_ == archiveStagingDir_;
+    dialog.setFolderSongs(folderPaths, current,
+                          fromArchive ? akseq::ui::pathText(archiveSourcePath_) : QString(),
+                          fromArchive ? QString::fromStdString(archiveAlbumTitle_) : QString());
   } else if (mode == SongListDialog::Mode::Nes) {
     // THE TABBED COLLECTION (docs/124 D1/D2). The catalogue carries both tabs; the two seeds are the
     // loaded song's row in each (the marker) so opening the picker over a session starts where it is.
@@ -36294,7 +36445,12 @@ bool MainWindow::openItModule(std::vector<std::uint8_t>& bytes, QString* error, 
   songPath_ = path;
   songDisplayTitle_ = imported.value.songName.empty() ? label.toStdString() : imported.value.songName;
   const std::filesystem::path fsPath = akseq::ui::songPath(path);
-  if (fsPath.has_parent_path()) songFolder_ = fsPath.parent_path();
+  if (isInsideArchiveStaging(fsPath)) {
+    songFolder_ = archiveStagingDir_;
+  } else {
+    clearArchiveSourceState();
+    if (fsPath.has_parent_path()) songFolder_ = fsPath.parent_path();
+  }
   songFolderFilePath_ = path;
   // THE REGISTRY'S SAME-ID RULE: an IT session targets the `it` writer. `applyOutputTarget` also sets the
   // Player's allocation policy (LowestPriority — 64 written tracks over the emulated voice pool) and the
@@ -36475,8 +36631,13 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   }
   songDisplayTitle_.clear();
   songPath_ = resolvedPath;
-  if (fsPath.has_parent_path()) {
-    songFolder_ = fsPath.parent_path();
+  if (isInsideArchiveStaging(fsPath)) {
+    songFolder_ = archiveStagingDir_;
+  } else {
+    clearArchiveSourceState();
+    if (fsPath.has_parent_path()) {
+      songFolder_ = fsPath.parent_path();
+    }
   }
   if (psfOut.hasDocumentBytes) {
     setLoadedDocument(std::move(psfOut.documentBytes), QFileInfo(resolvedPath).fileName(), "psf");
