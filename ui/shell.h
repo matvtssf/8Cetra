@@ -782,6 +782,14 @@ class MainWindow : public QMainWindow {
   // A DOCUMENT THAT IS NOT AN IT MODULE HAS NO VELOCITY EXTENSION. Called by every non-.it open path and by
   // New Song, so a velocity table cannot survive into an FF7/SNES/NES document.
   void clearVelocityExtension();
+  // THE PREVIOUS DOCUMENT'S DECODED SOURCE SAMPLES ARE NOT THIS DOCUMENT'S. `nativeSamples_` holds decoded PCM
+  // for GC/Wii documents (and user-imported WAVs), and the Samples tab prefers a native sample over the bank's
+  // when their ids collide. Called by every document load so a TP PCM row cannot shadow an NDS bank sample
+  // (2026-12-14: FF4 DS Town Theme after TP field_link_night showed 126528 TP samples under the DS sample list).
+  void clearNativeSamples();
+  // WHAT THE USER ACTUALLY OPENED (2026-12-14): one append-only line per successful load, in `loads.log` beside
+  // the active settings file, so a bad load order can be read back later.
+  void appendLoadLog(const QString& line);
   [[nodiscard]] const akseq::edit::NoteVelocities* noteVelocities() const { return velocities_.get(); }
   // What the undo stack should snapshot with the sequence: the live table, or the empty extension for the
   // documents that have none (the default argument every existing commit site passes explicitly).

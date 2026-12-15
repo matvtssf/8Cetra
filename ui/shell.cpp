@@ -6990,6 +6990,25 @@ void MainWindow::clearVelocityExtension() {
   applyVelocityExtensionToViews();
 }
 
+void MainWindow::clearNativeSamples() {
+  nativeSamples_.clear();
+  if (instruments_ != nullptr) {
+    instruments_->setNativeSamples(std::vector<SampleViewPane::NativeSample>{});
+  }
+}
+
+void MainWindow::appendLoadLog(const QString& line) {
+  const std::filesystem::path settings = activeSettingsPath();
+  if (settings.empty()) return;
+  const std::filesystem::path logPath = settings.parent_path() / "loads.log";
+  std::error_code ec;
+  std::filesystem::create_directories(logPath.parent_path(), ec);
+  std::ofstream out(logPath, std::ios::app);
+  if (!out) return;
+  out << QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")).toStdString()
+      << " " << line.toStdString() << "\n";
+}
+
 const akseq::edit::NoteVelocities& MainWindow::undoVelocities() const {
   static const akseq::edit::NoteVelocities kNoExtension;
   return velocities_ != nullptr ? *velocities_ : kNoExtension;
@@ -7608,6 +7627,9 @@ void MainWindow::adoptImportedMidi(akseq::edit::NoteVelocities velocities,
                                    std::vector<std::string> report,
                                    std::vector<std::string> applied,
                                    bool keepSessionBank) {
+  // A MIDI IMPORT IS A NEW DOCUMENT: the previous song's decoded source samples must not shadow its bank
+  // (2026-12-14; the Samples tab prefers a native sample over the bank's when their ids collide).
+  clearNativeSamples();
   // The analysis/conversion lines and the per-policy lines are kept together: the modal showed the analysis,
   // the conversion report says what happened, and `applied` says which choices were honoured.
   projectPath_.clear();  // the session is no longer the file an .8ct was opened from
@@ -9435,6 +9457,7 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error, boo
   // Adopt the session the same way the load/import paths do: velocities first (they are keyed by event
   // offsets), then the sequence and its document state, then the bank override and the views.
   clearVelocityExtension();
+  clearNativeSamples();
   if (!project.velocities.empty()) {
     velocities_ = std::make_shared<akseq::edit::NoteVelocities>(std::move(project.velocities));
   }
@@ -10735,6 +10758,15 @@ void MainWindow::recordRecentFolder(const std::filesystem::path& folder) {
 void MainWindow::recordRecentSong(const akseq::config::Settings::RecentSongEntry& entry) {
   if (suppressModals_ || suppressRecentRecording_) return;
   if (entry.sourcePath.empty() && entry.label.empty()) return;
+  appendLoadLog(QStringLiteral("loaded kind=%1 index=%2 source=\"%3\" label=\"%4\" driver=%5 target=%6 tracks=%7 notes=%8")
+                    .arg(QString::fromStdString(entry.kind))
+                    .arg(entry.songIndex)
+                    .arg(QString::fromUtf8(entry.sourcePath.c_str()))
+                    .arg(QString::fromStdString(entry.label))
+                    .arg(QString::fromStdString(driverId_))
+                    .arg(QString::fromStdString(currentDriverId_))
+                    .arg(seq_.tracks.size())
+                    .arg(seq_.noteCount));
   std::erase_if(recentSongs_, [&](const auto& existing) {
     if (existing.kind == entry.kind && existing.songIndex == entry.songIndex &&
         existing.sourcePath == entry.sourcePath) {
@@ -16096,6 +16128,7 @@ void MainWindow::newSong(const QString& driverId, int trackCount) {
   // A NEW SONG HAS NO VELOCITY EXTENSION (docs/138 §4.6): the table is an IT-import extension, so it must not
   // survive into a hand-written FF7/SNES document.
   clearVelocityExtension();
+  clearNativeSamples();
   // The driver is SESSION state, not sequence state: the format has no field for it, and inventing one
   // would mean writing a byte the song does not have. What it changes is which channel-allocation rule the
   // UI reports and which driver the Song tab names.
@@ -24994,6 +25027,7 @@ void MainWindow::setSongFolder(const std::filesystem::path& folder) {
 
 void MainWindow::openRom(const std::filesystem::path& romPath) {
   clearVelocityExtension();  // a ROM import has no per-note velocity extension (docs/138 §4.6)
+  clearNativeSamples();
   if (playback_.isPlaying()) {
     playback_.pause();
     transport_->setPlaying(false);
@@ -25592,6 +25626,7 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
 // the currently loaded song until the user picks and opens a song.
 void MainWindow::openNesRom(const std::filesystem::path& romPath) {
   clearVelocityExtension();  // a NES import has no per-note velocity extension (docs/138 §4.6)
+  clearNativeSamples();
   if (playback_.isPlaying()) {
     playback_.pause();
     transport_->setPlaying(false);
@@ -26767,6 +26802,7 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
   playback_.setHubOverrideForNextLoad(imported.hubScore);
 
   clearVelocityExtension();
+  clearNativeSamples();
   flattened_.clear();
   seq_ = std::move(imported.sequence);
   songPath_ = akseq::ui::pathText(gcSourcePath_);
@@ -26991,6 +27027,7 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   // THE DOCUMENT IS REPLACED, NOT MERGED (the openItModule rule): the model/undo/velocity trio is installed
   // once, so an undo can never restore a sequence from a different document beside this one's velocity table.
   clearVelocityExtension();
+  clearNativeSamples();
   // AND THE PREVIOUS DOCUMENT'S UNARRANGED BASE GOES WITH IT (2026-12-06): `onDriverChange` restores that
   // base, and this path never cleared it, so a driver change on the newly imported N64 song could put the
   // PREVIOUS song's sequence back on screen (gate_song_info [F]).
@@ -27363,6 +27400,7 @@ bool MainWindow::openN64SoundEffectImpl(int sfxIndex, QString* error) {
 // editors, the hex view - sees an ordinary FF7 program image.
 void MainWindow::openIsoDisc(const std::filesystem::path& discPath) {
   clearVelocityExtension();  // a disc image import has no per-note velocity extension (docs/138 §4.6)
+  clearNativeSamples();
   if (playback_.isPlaying()) {
     playback_.pause();
     transport_->setPlaying(false);
@@ -27519,6 +27557,7 @@ bool MainWindow::openIsoSong(akseq::collection::SongKind kind, int sourceIndex, 
 
 bool MainWindow::openIsoSongImpl(akseq::collection::SongKind kind, int sourceIndex, QString* error) {
   clearVelocityExtension();  // an ISO song import has no per-note velocity extension (docs/138 §4.6)
+  clearNativeSamples();
   // THE SECOND DISC FAMILY FIRST: its rows are not FF7 scan entries, so they must not reach the FF7 decode.
   if (sntpIsoScan_.isSntp) return openSntpIsoSong(kind, sourceIndex, error);
   if (!isIsoDiscOpen()) {
@@ -27788,8 +27827,9 @@ bool MainWindow::openSntpIsoSong(akseq::collection::SongKind kind, int sourceInd
 }
 
 bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error,
-                         const QString& label, bool replaceBank) {
+                           const QString& label, bool replaceBank) {
   clearVelocityExtension();  // an SPC import has no per-note velocity extension (docs/138 §4.6)
+  clearNativeSamples();
   // THE FOLDER ROW THIS SONG CAME FROM, for the Song List's selection and the Songs tab. `songPath_` is a
   // display string for every SNES route, so the file itself is remembered separately (see the field).
   //
@@ -27866,6 +27906,7 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
                               const QString& label, bool replaceBank, bool fromRom) {
   // THE ROUTE A `--replace-bank` OR A ROM IMPORT TAKES HAS NO IT VELOCITY EXTENSION (docs/138 §4.6).
   clearVelocityExtension();
+  clearNativeSamples();
   if (!label.isEmpty()) {
     songDisplayTitle_ = label.toStdString();
   } else {
@@ -29896,6 +29937,7 @@ InstrumentMappingDialog* MainWindow::nesMapperDialog() {
 
 bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping) {
   clearVelocityExtension();  // a NES song import has no per-note velocity extension (docs/138 §4.6)
+  clearNativeSamples();
   if (romBytes_.empty() || nesRomProbe_.game == akseq::codec::nes::NesGame::Unknown) {
     if (error != nullptr) *error = QStringLiteral("no NES ROM is open");
     return false;
@@ -30264,6 +30306,7 @@ bool MainWindow::openNesSoundEffectImpl(int sfxIndex, QString* error) {
   activeNesSongIndex_ = -1;
   driverId_ = akseq::codec::nes::nesGameId(sfx.game);
   nesSequence_ = sfx.sequence;
+  clearNativeSamples();
 
   const std::shared_ptr<const akseq::play::AkaoBank> bank = std::move(nesSfxDecoded.bank);
   if (bank != nullptr && !bank->empty()) {
@@ -30677,6 +30720,7 @@ QString MainWindow::recentMenuLabelReportForCheck() {
 
 bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBankForThisImport) {
   clearVelocityExtension();  // a SNES song import has no per-note velocity extension (docs/138 §4.6)
+  clearNativeSamples();
   if (songIndex < 0 || songIndex >= static_cast<int>(snesSongs_.size())) return false;
   activeSnesSongIndex_ = songIndex;
   const auto& snesEntry = snesSongs_[songIndex];
@@ -36445,6 +36489,7 @@ bool MainWindow::openItModule(std::vector<std::uint8_t>& bytes, QString* error, 
   // THE DOCUMENT IS REPLACED, NOT MERGED. The model/undo/velocity trio is installed exactly once, so an undo
   // can never restore a sequence from a previous document beside this one's velocity table.
   clearVelocityExtension();
+  clearNativeSamples();
   flattened_.clear();  // a module has no host program image: nothing may claim to preserve bytes never read
   seq_ = std::move(imported.value.sequence);
   songPath_ = path;
@@ -36513,6 +36558,7 @@ bool MainWindow::openItModule(std::vector<std::uint8_t>& bytes, QString* error, 
 }
 
 bool MainWindow::openSong(const QString& path, QString* error) {
+  appendLoadLog(QStringLiteral("open path=\"%1\"").arg(path));
   const QFileInfo fileInfo(path);
   const QString resolvedPath = (fileInfo.isRelative() && fileInfo.exists())
                                    ? fileInfo.absoluteFilePath()
@@ -36548,6 +36594,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   songFolderFilePath_ = akseq::ui::pathText(fsPath);
   // NOT A MODULE: every other route through this function (PSF family) has no per-note velocity extension.
   clearVelocityExtension();
+  clearNativeSamples();
 
   // ---- THE `_lib` CHAIN, STRICTLY FIRST AND TOLERANTLY SECOND (docs/108) ---------------------------
   //
@@ -46306,7 +46353,3 @@ DebugSeam* makeShellDebugSeam(void* mainWindow) {
 }
 
 }  // namespace akseq::mcp
-
-
-
-

@@ -23,6 +23,8 @@
 // SKIP (exit 3) when the fixture is absent, like every fixture-dependent gate.
 
 #include "shell.h"
+#include "piano_roll_view.h"
+#include "instrument_panel.h"
 
 #include <QApplication>
 #include <QCoreApplication>
@@ -1242,6 +1244,117 @@ int main(int argc, char** argv) {
             "F: a New Song does not keep the previously loaded song's title", afterInfo.toStdString());
     } else {
       std::printf("SKIP gate_song_info [F]: no gc/wiishop set\n");
+    }
+  }
+
+  // ---- [G] LOADING A DS SONG AFTER A GAMECUBE SONG REPLACES THE SEQUENCE (2026-12-14) --------------------
+  // The user's report: "I had twilight princess song loaded, then loaded a DS song and it imported the samples
+  // but the sequence was still twilight princess."
+  //
+  // A GameCube document is hub-first: its load installs a hub carrier and GC native material. The DS `.mini2sf`
+  // open goes through `openSong`'s NDS branch, which replaces `seq_` and the bank. This section measures all
+  // three places a previous song could survive: the editing model, the Player's prepared copy, and the native
+  // engine's plan source.
+  {
+    const std::filesystem::path gcPath =
+        std::filesystem::path("scratch") / "tp-howl" / "Seqs" / "field_link_night.bms";
+    const std::filesystem::path dsPath = std::filesystem::path("DS") / "FF4" / "107 Town Theme.mini2sf";
+    if (std::filesystem::exists(gcPath, ec) && std::filesystem::exists(dsPath, ec)) {
+      akseq::ui::MainWindow window;
+      window.setSuppressModals(true);
+      QString error;
+      const bool openedGc = window.openGcFileForCheck(gcPath, 0, &error);
+      check(openedGc, "G: the GameCube fixture opens", error.toStdString());
+      const QString gcPlaying = window.playingSequenceReportForCheck();
+      const QString gcInfo = window.songInfoForCheck().section(QLatin1Char('\n'), 0);
+      auto* roll = window.findChild<akseq::ui::PianoRollView*>();
+      // `layoutNoteCount()` only rebuilds when the layout is EMPTY, so a previously built layout is
+      // returned without re-reading the new sequence; force a paint first so this measures what the pane
+      // would actually draw after a setSequence.
+      const auto rollNotes = [roll]() {
+        if (roll == nullptr) return std::size_t{0};
+        (void)roll->grab();
+        return roll->layoutNoteCount();
+      };
+      const auto sampleFrames = [](const QString& viewSummary) {
+        const int at = viewSummary.indexOf(QStringLiteral("samples="));
+        if (at < 0) return -1;
+        const int end = viewSummary.indexOf(QLatin1Char(' '), at);
+        return viewSummary.mid(at + 8, end > at ? end - at - 8 : -1).toInt();
+      };
+      const std::size_t gcRollNotes = rollNotes();
+      std::printf("  G GC playing: %s\n", qPrintable(gcPlaying));
+      std::printf("  G GC info: %s\n", qPrintable(gcInfo));
+      std::printf("  G GC roll notes: %zu (roll=%d)\n", gcRollNotes, roll != nullptr ? 1 : 0);
+      auto* panel = window.findChild<akseq::ui::InstrumentPanel*>();
+      const auto panelReport = [panel]() {
+        if (panel == nullptr) return QStringLiteral("(no instrument panel)");
+        const auto& model = panel->model();
+        const QString firstName = model.samples.empty()
+                                      ? QStringLiteral("(none)")
+                                      : QString::fromStdString(model.samples.front().name);
+        return QStringLiteral("instruments=%1 samples=%2 first='%3' view=%4")
+            .arg(panel->instrumentCount())
+            .arg(panel->sampleCount())
+            .arg(firstName, panel->sampleViewSummary());
+      };
+      std::printf("  G GC panel: %s\n", qPrintable(panelReport()));
+      const QString gcSampleView = panel == nullptr ? QString() : panel->sampleViewSummary();
+      const bool openedDs = openedGc && window.openSong(QString::fromStdString(dsPath.string()), &error);
+      check(openedDs, "G: the DS fixture opens after the GameCube song", error.toStdString());
+      const QString dsPlaying = window.playingSequenceReportForCheck();
+      const QString dsInfo = window.songInfoForCheck().section(QLatin1Char('\n'), 0);
+      const std::size_t dsRollNotes = rollNotes();
+      std::printf("  G DS playing: %s\n", qPrintable(dsPlaying));
+      std::printf("  G DS info: %s\n", qPrintable(dsInfo));
+      std::printf("  G DS roll notes: %zu\n", dsRollNotes);
+      std::printf("  G DS panel: %s\n", qPrintable(panelReport()));
+      const QString dsSampleView = panel == nullptr ? QString() : panel->sampleViewSummary();
+      if (panel != nullptr) {
+        panel->selectSampleForCheck(0);
+        std::printf("  G DS panel sample 0: %s\n", qPrintable(panelReport()));
+      }
+      check(sampleFrames(dsSampleView) > 0 && sampleFrames(dsSampleView) != sampleFrames(gcSampleView),
+            "G: the Samples tab draws the DS sample, not the GameCube source PCM",
+            (QStringLiteral("DS ") + dsSampleView + QStringLiteral(" vs GC ") + gcSampleView).toStdString());
+      std::printf("  G DS hub report: %s\n", qPrintable(window.sessionHubReportForCheck().left(500)));
+      std::printf("  G DS engine: %s\n", qPrintable(window.sdspEngineReportForCheck(200).left(500)));
+      const auto counts = [](const QString& report, const QString& which) {
+        const int at = report.indexOf(which);
+        if (at < 0) return QString();
+        const int end = report.indexOf(QStringLiteral(" | "), at);
+        return end > at ? report.mid(at + which.size(), end - at - which.size()) : report.mid(at + which.size());
+      };
+      check(dsInfo.contains(QStringLiteral("driver=ff4ds")) &&
+                !dsInfo.contains(QStringLiteral("driver=gc")),
+            "G: the Song Info provenance moved to the DS source", dsInfo.toStdString());
+      check(counts(dsPlaying, QStringLiteral("model ")) != counts(gcPlaying, QStringLiteral("model ")),
+            "G: the editing model is the DS song, not the GameCube song",
+            (counts(dsPlaying, QStringLiteral("model ")) + QStringLiteral(" vs GC ") +
+             counts(gcPlaying, QStringLiteral("model ")))
+                .toStdString());
+      check(dsRollNotes != gcRollNotes && dsRollNotes > 0,
+            "G: the piano roll shows the DS song's notes, not the GameCube song's",
+            (std::to_string(dsRollNotes) + " vs GC " + std::to_string(gcRollNotes)));
+      // AND WHILE THE GAMECUBE SONG IS PLAYING (the seamless reload path).
+      if (openedDs) {
+        QString error2;
+        const bool reopenedGc = window.openGcFileForCheck(gcPath, 0, &error2);
+        window.startPlaybackForCheck();
+        const std::size_t gcRollNotes2 = rollNotes();
+        const bool openedDsPlaying =
+            reopenedGc && window.openSong(QString::fromStdString(dsPath.string()), &error2);
+        check(openedDsPlaying, "G: the DS fixture opens while the GameCube song is playing", error2.toStdString());
+        const std::size_t dsRollNotes2 = rollNotes();
+        const QString dsInfo2 = window.songInfoForCheck().section(QLatin1Char('\n'), 0);
+        std::printf("  G DS while playing roll notes: %zu (GC %zu)\n", dsRollNotes2, gcRollNotes2);
+        std::printf("  G DS while playing info: %s\n", qPrintable(dsInfo2));
+        check(dsRollNotes2 != gcRollNotes2 && dsRollNotes2 > 0,
+              "G: loading DS while GameCube plays leaves the DS sequence in the views",
+              (std::to_string(dsRollNotes2) + " vs GC " + std::to_string(gcRollNotes2)));
+      }
+    } else {
+      std::printf("SKIP gate_song_info [G]: missing TP field_link_night or DS/FF4 fixture\n");
     }
   }
 
