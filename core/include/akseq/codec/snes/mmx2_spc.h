@@ -80,6 +80,15 @@ struct Mmx2Song {
 
   std::int32_t loopStartTick = -1;  // tick of the backward goto's destination
   std::int32_t loopEndTick = -1;    // tick of the backward goto itself
+  // THE PER-TRACK LOOP FACTS. The Capcom V3 driver keeps one PC per voice, so each track
+  // takes its OWN `$16` back-edge: tracks can loop from different ticks and even have
+  // different intro lengths (measured: "09 Panzer des Drachens" track 3 closes at 4608
+  // while the rest close at 3840). `loopStartTick`/`loopEndTick` above are the first
+  // looping track (the song-level summary the hub shows); these two carry every track so
+  // the playback bridge can put each track's 0xC8/0xC9 at its own ticks. Parallel to
+  // `sequence.tracks`; -1 for a track that never loops (END or a bounded track).
+  std::vector<std::int32_t> trackLoopStartTick;
+  std::vector<std::int32_t> trackLoopEndTick;
   double headBpm = 156.25;          // 78.125 * (tempo/256) of the first $05, else the default
   std::uint8_t headTempoFieldHi = 0x02;  // the raw tempo field, for the report
   std::uint8_t headTempoFieldLo = 0x00;

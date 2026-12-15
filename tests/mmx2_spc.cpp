@@ -12,7 +12,9 @@
 #include "akseq/codec/snes/mmx2_to_akao.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/loop_alignment.h"
+#include "akseq/play/player.h"
 #include "akseq/play/session_build.h"
+#include "akseq/play/timeline_expand.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1242,12 +1244,182 @@ void testLivePitchRegisters() {
                   "Sinister Gleam low bass key 15 stays near $0110 (not clamped to $0CA0)");
 }
 
+// THE LOOP IS SHOWN, NOT UNROLLED (the owner's "29 Zero's Rebirth ... the song sequence is
+// showing that it's repeating multiple times. It should only play once, and show loop
+// points"). The bridge used to emit 0xC9 operand 0, which the timeline unroller reads as
+// 256 passes, and it never set Track::loops/loopPoint/loopEnd — so the view spanned ~394k
+// ticks for a 2,208-tick song and the Markers tab said there were no markers.
+//
+// WHAT A BROKEN BUILD DOES: without the operand-1/loop-field fix, the expanded timeline
+// check fails for every looping song and the Player reports no loop range; without the
+// markers, the Loop Start/End checks fail. Both are read from the decode -> bridge ->
+// ExpandedTimeline/Player chain the app actually runs, not from the decoder alone.
+bool testSongLoopShown() {
+  using namespace akseq;
+  const fs::path dir = AKSEQ_MMX2_DIR;
+  if (!fs::exists(dir)) {
+    std::printf("SKIP: MMX2SNES/ fixtures absent\n");
+    return false;
+  }
+  std::vector<fs::path> spcs;
+  for (const auto& entry : fs::directory_iterator(dir)) {
+    if (entry.path().extension() == ".spc") spcs.push_back(entry.path());
+  }
+  std::sort(spcs.begin(), spcs.end());
+  auto readSpc = [](const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in), {});
+  };
+
+  // ---- ZERO'S REBIRTH: the reported song, field by field ----
+  {
+    const fs::path p = dir / "28 Zero's Rebirth.spc";
+    if (fs::exists(p)) {
+      const std::vector<std::uint8_t> bytes = readSpc(p);
+      const auto decoded = codec::snes::decodeMmx2Spc(bytes);
+      expect(decoded.ok(), "Zero's Rebirth decodes");
+      if (decoded.ok()) {
+        const codec::snes::Mmx2Song& song = decoded.value;
+        expect(song.loopStartTick == 672 && song.loopEndTick == 2208,
+               "Zero's Rebirth: loop is ticks 672..2208");
+        bool sawLoopStart = false;
+        bool sawLoopEnd = false;
+        for (const auto& marker : song.sequence.markers) {
+          if (marker.name == "Loop Start" && marker.tick == song.loopStartTick) sawLoopStart = true;
+          if (marker.name == "Loop End" && marker.tick == song.loopEndTick) sawLoopEnd = true;
+        }
+        expect(sawLoopStart && sawLoopEnd,
+               "Zero's Rebirth: the model carries Loop Start / Loop End markers");
+
+        codec::snes::Mmx2TargetOptions options;
+        options.programMap.assign(song.instruments.size(), -1);
+        options.loopStartTick = song.loopStartTick;
+        options.loopEndTick = song.loopEndTick;
+        options.trackLoopStartTicks = song.trackLoopStartTick;
+        options.trackLoopEndTicks = song.trackLoopEndTick;
+        options.headTempoPeriod = codec::snes::mmx2TempoPeriodFor(
+            static_cast<std::uint16_t>((song.headTempoFieldHi << 8) | song.headTempoFieldLo));
+        const codec::snes::Mmx2TargetSong bridged =
+            codec::snes::mmx2ToAkao(song.sequence, options);
+
+        int loopedTracks = 0;
+        int badOperand = 0;
+        int badPair = 0;
+        for (const auto& tr : bridged.sequence.tracks) {
+          if (!tr.loops) continue;
+          ++loopedTracks;
+          bool sawC8 = false;
+          bool sawC9 = false;
+          for (const auto& ev : tr.events) {
+            if (ev.opcode == 0xC8 && ev.category == codec::akao::Category::Loop) sawC8 = true;
+            if (ev.opcode == 0xC9) {
+              sawC9 = true;
+              if (ev.operand != 1) ++badOperand;
+            }
+          }
+          if (!sawC8 || !sawC9) ++badPair;
+        }
+        expect(loopedTracks == 5,
+               "Zero's Rebirth: the five note tracks loop; the three end-only tracks do not");
+        expect(badOperand == 0,
+               "Zero's Rebirth: every LoopUntil carries ONE pass (0xC9 operand 1, not 256)");
+        expect(badPair == 0,
+               "Zero's Rebirth: every looping track has its LoopStart/LoopUntil pair");
+
+        const play::ExpandedTimeline timeline = play::buildExpandedTimeline(bridged.sequence);
+        std::printf("zero-rebirth timeline: lastTick=%d musicLastTick=%d (single pass 2208)\n",
+                    timeline.lastTick, timeline.musicLastTick);
+        expect(timeline.lastTick <= 2208 + 48,
+               "Zero's Rebirth expands to ONE pass (the old operand 0 made ~394k ticks)");
+        bool anyTruncated = false;
+        for (const auto& track : timeline.tracks) {
+          if (track.truncated) anyTruncated = true;
+        }
+        expect(!anyTruncated, "Zero's Rebirth: no track is truncated by the unroll guard");
+
+        play::PlayerOptions playerOptions;
+        playerOptions.sampleRate = 44100;
+        playerOptions.loop = true;
+        playerOptions.followSongLoops = true;
+        play::Player player(bridged.sequence, playerOptions);
+        expect(player.hasLoop(), "Zero's Rebirth: the Player reports a loop range");
+        expect(player.loopStartTick() == 672,
+               "Zero's Rebirth: the Player's loop starts at the goto destination (672)");
+        expect(player.loopEndTick() >= 2208 && player.loopEndTick() <= 2209,
+               "Zero's Rebirth: the Player's loop ends with the song (2208)");
+        expect(player.looping(), "Zero's Rebirth: following the song's loop actually wraps");
+      }
+    }
+  }
+
+  // ---- CORPUS-WIDE: every MMX2 song bridges to one pass with loop fields ----
+  int songs = 0;
+  int overflowing = 0;
+  int badOperand = 0;
+  int missingMarkers = 0;
+  for (const fs::path& p : spcs) {
+    const std::vector<std::uint8_t> bytes = readSpc(p);
+    const auto decoded = codec::snes::decodeMmx2Spc(bytes);
+    if (!decoded.ok()) continue;
+    ++songs;
+    const codec::snes::Mmx2Song& song = decoded.value;
+    codec::snes::Mmx2TargetOptions options;
+    options.programMap.assign(song.instruments.size(), -1);
+    options.loopStartTick = song.loopStartTick;
+    options.loopEndTick = song.loopEndTick;
+    options.trackLoopStartTicks = song.trackLoopStartTick;
+    options.trackLoopEndTicks = song.trackLoopEndTick;
+    const codec::snes::Mmx2TargetSong bridged =
+        codec::snes::mmx2ToAkao(song.sequence, options);
+    for (const auto& tr : bridged.sequence.tracks) {
+      for (const auto& ev : tr.events) {
+        if (ev.opcode == 0xC9 && ev.operand != 1) ++badOperand;
+      }
+    }
+    std::int64_t singlePassEnd = 0;
+    for (const auto& tr : song.sequence.tracks) {
+      for (const auto& ev : tr.events) {
+        const std::int64_t end = static_cast<std::int64_t>(ev.tick) + std::max(0, ev.duration);
+        singlePassEnd = std::max(singlePassEnd, end);
+      }
+    }
+    const play::ExpandedTimeline timeline = play::buildExpandedTimeline(bridged.sequence);
+    if (static_cast<std::int64_t>(timeline.lastTick) > singlePassEnd * 2 + 48) {
+      ++overflowing;
+      std::printf("FAIL loop-unroll: %s expands to %d ticks (single pass %lld)\n",
+                  p.filename().string().c_str(), timeline.lastTick,
+                  static_cast<long long>(singlePassEnd));
+    }
+    if (song.loopStartTick >= 0 && song.loopEndTick > song.loopStartTick) {
+      bool sawStart = false;
+      bool sawEnd = false;
+      for (const auto& marker : song.sequence.markers) {
+        if (marker.name == "Loop Start" && marker.tick == song.loopStartTick) sawStart = true;
+        if (marker.name == "Loop End" && marker.tick == song.loopEndTick) sawEnd = true;
+      }
+      if (!sawStart || !sawEnd) {
+        ++missingMarkers;
+        std::printf("FAIL loop-markers: %s has no Loop Start/End markers\n",
+                    p.filename().string().c_str());
+      }
+    }
+  }
+  expect(songs >= 32, "the corpus loop test decoded the whole set");
+  expect(overflowing == 0,
+         "no MMX2 song's bridged timeline unrolls its loop (one pass each)");
+  expect(badOperand == 0, "no bridged MMX2 LoopUntil uses operand 0 (256 passes)");
+  expect(missingMarkers == 0, "every looping MMX2 song carries Loop Start/End markers");
+  std::printf("loop corpus: %d songs, one pass each, markers complete\n", songs);
+  return true;
+}
+
 int main() {
   testSynthetic();
   testRefusals();
   testCorpus();
   testRom();
   testLivePitchRegisters();
+  testSongLoopShown();
   if (g_failures != 0) {
     std::printf("mmx2_spc: %d failure(s)\n", g_failures);
     return 1;

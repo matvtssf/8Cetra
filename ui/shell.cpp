@@ -19270,6 +19270,8 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
       bridge.programMap = std::move(mmx2ProgramMap);
       bridge.loopStartTick = song.loopStartTick;
       bridge.loopEndTick = song.loopEndTick;
+      bridge.trackLoopStartTicks = song.trackLoopStartTick;
+      bridge.trackLoopEndTicks = song.trackLoopEndTick;
       bridge.headTempoPeriod = mmx2PreviewModel.headTempoPeriod.value_or(0);
       snes::Mmx2TargetSong bridged = snes::mmx2ToAkao(song.sequence, bridge);
       if (bridged.sequence.tracks.empty()) return false;
@@ -19312,6 +19314,8 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
       bridge.programMap = std::move(mmx1ProgramMap);
       bridge.loopStartTick = song.loopStartTick;
       bridge.loopEndTick = song.loopEndTick;
+      bridge.trackLoopStartTicks = song.trackLoopStartTick;
+      bridge.trackLoopEndTicks = song.trackLoopEndTick;
       bridge.headTempoPeriod = mmx1PreviewModel.headTempoPeriod.value_or(0);
       snes::Mmx2TargetSong bridged = snes::mmx2ToAkao(song.sequence, bridge);
       if (bridged.sequence.tracks.empty()) return false;
@@ -29027,6 +29031,8 @@ bool MainWindow::openMmx2Spc(std::vector<std::uint8_t>& bytes, QString* error, c
   bridge.programMap = std::move(programMap);
   bridge.loopStartTick = song.loopStartTick;
   bridge.loopEndTick = song.loopEndTick;
+  bridge.trackLoopStartTicks = song.trackLoopStartTick;
+  bridge.trackLoopEndTicks = song.trackLoopEndTick;
   bridge.headTempoPeriod = snes::mmx2TempoPeriodFor(
       static_cast<std::uint16_t>((song.headTempoFieldHi << 8) | song.headTempoFieldLo));
   playback_.setMmx2Bridge(bridge);
@@ -29160,6 +29166,8 @@ bool MainWindow::openMmx1Spc(std::vector<std::uint8_t>& bytes, QString* error, c
   bridge.programMap = std::move(programMap);
   bridge.loopStartTick = song.loopStartTick;
   bridge.loopEndTick = song.loopEndTick;
+  bridge.trackLoopStartTicks = song.trackLoopStartTick;
+  bridge.trackLoopEndTicks = song.trackLoopEndTick;
   bridge.headTempoPeriod = snes::mmx2TempoPeriodFor(
       static_cast<std::uint16_t>((song.headTempoFieldHi << 8) | song.headTempoFieldLo));
   playback_.setMmx2Bridge(bridge);
@@ -46094,7 +46102,6 @@ DebugSeam* makeShellDebugSeam(void* mainWindow) {
 }
 
 }  // namespace akseq::mcp
-
 
 
 

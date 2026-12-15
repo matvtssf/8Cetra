@@ -19,6 +19,14 @@ struct Mmx2TargetOptions {
   std::vector<std::int32_t> programMap;
   std::int32_t loopStartTick = -1;
   std::int32_t loopEndTick = -1;
+  // PER-TRACK LOOP TICKS (parallel to the landed sequence's tracks; -1 = a track with no
+  // loop). The V3 driver gives each voice its own `$16` back-edge, so tracks can close at
+  // different ticks (docs/237: Panzer's track 3 closes at 4608 while the others close at
+  // 3840). When a row is present the bridge places that track's 0xC8/0xC9 at ITS ticks;
+  // when the vectors are empty it falls back to loopStartTick/loopEndTick for the tracks
+  // that carry a Capcom `LoopPoint` event (the older callers' shape).
+  std::vector<std::int32_t> trackLoopStartTicks;
+  std::vector<std::int32_t> trackLoopEndTicks;
   // THE AKAO SNES TEMPO PERIOD for the head tempo (mmx2TempoPeriodFor of the song's first `$05`).
   std::uint16_t headTempoPeriod = 0;
 };

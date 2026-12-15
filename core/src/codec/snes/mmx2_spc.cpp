@@ -265,7 +265,11 @@ base::Result<Mmx2Song> decodeMmx2Aram(std::span<const std::uint8_t> aram) {
     Track track;
     track.offset = ptr;
     song.sequence.tracks.push_back(std::move(track));
-    if (ptr == 0) continue;
+    if (ptr == 0) {
+      song.trackLoopStartTick.push_back(-1);
+      song.trackLoopEndTick.push_back(-1);
+      continue;
+    }
     CapcomTrackDecoder d;
     d.aram = aram;
     d.dst = &song.sequence.tracks.back();
@@ -304,10 +308,29 @@ base::Result<Mmx2Song> decodeMmx2Aram(std::span<const std::uint8_t> aram) {
       trackEnd = std::max(trackEnd, ev2.tick + std::max(0, ev2.duration));
     }
     tr2.endTick = trackEnd;
+    song.trackLoopStartTick.push_back(d.loopStartTick);
+    song.trackLoopEndTick.push_back(d.reachedLoop ? d.loopEndTick : -1);
     if (d.loopStartTick >= 0 && song.loopStartTick < 0) {
       song.loopStartTick = d.loopStartTick;
       song.loopEndTick = d.loopEndTick;
     }
+  }
+
+  // ---- THE SONG LOOP AS TIMELINE MARKERS (the N-SPC route's shape, docs/132 §4) ----------------
+  // The landed Capcom model keeps every event opcode as the driver's own source byte, so the
+  // loop is stated as MARKERS (not synthetic 0xC8/0xC9 events); the playback bridge puts the
+  // AKAO pair into the playback copy. Without these the Markers tab said "No timeline markers
+  // in this sequence" and the ruler showed no loop point for any Mega Man X2 song.
+  if (song.loopStartTick >= 0 && song.loopEndTick > song.loopStartTick) {
+    char desc[120];
+    std::snprintf(desc, sizeof(desc), "the driver's $16 goto returns to tick %d",
+                  static_cast<int>(song.loopStartTick));
+    song.sequence.markers.push_back(
+        akseq::codec::akao::SequenceMarker{song.loopStartTick, "Loop Start", desc});
+    std::snprintf(desc, sizeof(desc), "the backward $16 goto at tick %d closes the loop",
+                  static_cast<int>(song.loopEndTick));
+    song.sequence.markers.push_back(
+        akseq::codec::akao::SequenceMarker{song.loopEndTick, "Loop End", desc});
   }
 
   // ---- song-wide $0A GlobalTranspose & key clamp <= 96 ($07DD..$07FA) ----------------

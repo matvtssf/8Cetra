@@ -152,6 +152,29 @@ Mmx2TargetSong mmx2ToAkao(const akao::Sequence& landed, const Mmx2TargetOptions&
     dst.offset = src.offset;
     if (src.events.empty()) continue;
 
+    // THIS TRACK'S OWN LOOP WINDOW. The Capcom V3 driver keeps one PC per voice, so each
+    // track's `$16` back-edge is its own loop point (docs/237; measured: Panzer's track 3
+    // closes at 4608 while the others close at 3840). The per-track ticks are what the
+    // decoder recorded; the older callers that pass only the song-level pair still work
+    // for the tracks that carry a Capcom LoopPoint event.
+    std::int32_t trackLoopStart = -1;
+    std::int32_t trackLoopEnd = -1;
+    if (tr < options.trackLoopStartTicks.size() && tr < options.trackLoopEndTicks.size()) {
+      trackLoopStart = options.trackLoopStartTicks[tr];
+      trackLoopEnd = options.trackLoopEndTicks[tr];
+    } else if (hasLoop) {
+      const bool carriesLoopPoint =
+          std::any_of(src.events.begin(), src.events.end(), [](const Event& e) {
+            return e.category == Category::Loop && e.mnemonic != nullptr &&
+                   std::string(e.mnemonic) == "LoopPoint";
+          });
+      if (carriesLoopPoint) {
+        trackLoopStart = options.loopStartTick;
+        trackLoopEnd = options.loopEndTick;
+      }
+    }
+    const bool trackLoops = trackLoopStart >= 0 && trackLoopEnd > trackLoopStart;
+
     std::int32_t tick = 0;
     bool loopStartEmitted = false;
     bool loopEndEmitted = false;
@@ -167,7 +190,7 @@ Mmx2TargetSong mmx2ToAkao(const akao::Sequence& landed, const Mmx2TargetOptions&
       const Event& ev = src.events[sourceIndex];
       const std::uint32_t sourceBinding = static_cast<std::uint32_t>(sourceIndex) + 1;
 
-      if (hasLoop && !loopStartEmitted && ev.tick >= options.loopStartTick) {
+      if (trackLoops && !loopStartEmitted && ev.tick >= trackLoopStart) {
         Event ls;
         ls.tick = tick;
         ls.opcode = 0xC8;
@@ -176,12 +199,17 @@ Mmx2TargetSong mmx2ToAkao(const akao::Sequence& landed, const Mmx2TargetOptions&
         dst.events.push_back(std::move(ls));
         loopStartEmitted = true;
       }
-      if (hasLoop && !loopEndEmitted && ev.tick >= options.loopEndTick) {
+      if (trackLoops && !loopEndEmitted && ev.tick >= trackLoopEnd) {
         Event le;
         le.tick = tick;
         le.opcode = 0xC9;
         le.operandBytes = 1;
-        le.raw = {0, 0, 0};  // repeat forever: the corpus loops are all unbounded
+        // ONE PASS IN THE EXPANDED TIMELINE. 0xC9 operand 0 is AKAO's "256 passes", NOT
+        // "forever" — this bridge used to write 0 and the Player unrolled every MMX2 loop
+        // body 256 times (Zero's Rebirth showed ~394k ticks against a 2,208-tick song).
+        // The loop REGION repeats it; the model carries one pass.
+        le.raw = {1, 0, 0};
+        le.operand = 1;
         le.category = Category::Loop;
         le.mnemonic = "LoopUntil";
         dst.events.push_back(std::move(le));
@@ -292,6 +320,33 @@ Mmx2TargetSong mmx2ToAkao(const akao::Sequence& landed, const Mmx2TargetOptions&
         default:
           break;
       }
+    }
+
+    // A looping track whose last event sits before its closing tick still gets its closer.
+    if (trackLoops && loopStartEmitted && !loopEndEmitted) {
+      Event le;
+      le.tick = tick;
+      le.opcode = 0xC9;
+      le.operandBytes = 1;
+      le.raw = {1, 0, 0};
+      le.operand = 1;
+      le.category = Category::Loop;
+      le.mnemonic = "LoopUntil";
+      dst.events.push_back(std::move(le));
+      loopEndEmitted = true;
+    }
+    // THE BRIDGED STREAM'S OFFSETS ARE EVENT INDICES (the Player pairs through them), and
+    // the loop fields come from the pair that was actually inserted — the shape the Lufia
+    // and N-SPC bridges use.
+    for (std::size_t i = 0; i < dst.events.size(); ++i) {
+      dst.events[i].offset = static_cast<std::uint32_t>(i);
+    }
+    if (trackLoops && loopStartEmitted && loopEndEmitted) {
+      for (std::size_t i = 0; i < dst.events.size(); ++i) {
+        if (dst.events[i].opcode == 0xC8) dst.loopPoint = static_cast<std::uint32_t>(i + 1);
+        if (dst.events[i].opcode == 0xC9) dst.loopEnd = static_cast<std::uint32_t>(i);
+      }
+      dst.loops = true;
     }
   }
 

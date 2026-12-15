@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <set>
 
@@ -200,7 +201,11 @@ struct DecodeSummary {
     Track track;
     track.offset = ptr;
     song.sequence.tracks.push_back(std::move(track));
-    if (ptr == 0) continue;
+    if (ptr == 0) {
+      song.trackLoopStartTick.push_back(-1);
+      song.trackLoopEndTick.push_back(-1);
+      continue;
+    }
     detail::CapcomTrackDecoder d;
     d.aram = aram;
     d.dst = &song.sequence.tracks.back();
@@ -233,10 +238,27 @@ struct DecodeSummary {
       trackEnd = std::max(trackEnd, ev.tick + std::max(0, ev.duration));
     }
     tr2.endTick = trackEnd;
+    song.trackLoopStartTick.push_back(d.loopStartTick);
+    song.trackLoopEndTick.push_back(d.reachedLoop ? d.loopEndTick : -1);
     if (d.loopStartTick >= 0 && song.loopStartTick < 0) {
       song.loopStartTick = d.loopStartTick;
       song.loopEndTick = d.loopEndTick;
     }
+  }
+
+  // The song loop as timeline markers, the same contract as the MMX2 reader (see
+  // mmx2_spc.cpp): the landed model carries the driver's own bytes, so the loop lives in
+  // `markers`; the playback bridge inserts the 0xC8/0xC9 pair into the playback copy.
+  if (song.loopStartTick >= 0 && song.loopEndTick > song.loopStartTick) {
+    char desc[120];
+    std::snprintf(desc, sizeof(desc), "the driver's $16 goto returns to tick %d",
+                  static_cast<int>(song.loopStartTick));
+    song.sequence.markers.push_back(
+        akseq::codec::akao::SequenceMarker{song.loopStartTick, "Loop Start", desc});
+    std::snprintf(desc, sizeof(desc), "the backward $16 goto at tick %d closes the loop",
+                  static_cast<int>(song.loopEndTick));
+    song.sequence.markers.push_back(
+        akseq::codec::akao::SequenceMarker{song.loopEndTick, "Loop End", desc});
   }
 
   // ---- song-wide $0A GlobalTranspose, key clamp <= 96 (the driver's own $07DD law) ----
