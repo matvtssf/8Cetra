@@ -301,6 +301,7 @@ const char* n64BlobKindName(N64BlobKind kind) noexcept {
     case N64BlobKind::SfxTable: return "SfxTable";
     case N64BlobKind::EngineTable: return "EngineTable";
     case N64BlobKind::ConkerControl: return "ConkerControl";
+    case N64BlobKind::ConkerMp3: return "ConkerMp3";
   }
   return "Unknown";
 }

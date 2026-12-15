@@ -2,10 +2,12 @@
 // See `conker.h` for the measured layouts, the pointer bases and the laws these parses serve.
 
 #include "akseq/codec/n64/conker.h"
+#include "akseq/codec/n64/conker_mp3.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -2099,6 +2101,42 @@ Result<const ConkerAssetBank*> findConkerAudioBank(std::span<const std::uint8_t>
       "no bank of this directory holds the RZIP B1 control graph and an S1 sequence bank");
 }
 
+// THE MP3 STREAM BANK: the outer bank whose records are MPEG Layer III streams. The format has no
+// signature word here, so the predicate is structural: at least 32 non-empty records, and at least 90 %
+// of them begin with a valid MPEG-1/2/2.5 Layer III frame header. The retail directory's bank 0x16 is
+// the only hit (453 of 453 records).
+[[nodiscard]] bool looksLikeMp3FrameStart(std::span<const std::uint8_t> bytes) noexcept {
+  if (bytes.size() < 4) return false;
+  if (bytes[0] != 0xFF || (bytes[1] & 0xE0) != 0xE0) return false;
+  if (((bytes[1] >> 3) & 3) == 1) return false;  // reserved version
+  if (((bytes[1] >> 1) & 3) != 1) return false;   // Layer III only
+  const int bitrateIndex = bytes[2] >> 4;
+  const int rateIndex = (bytes[2] >> 2) & 3;
+  return bitrateIndex != 0 && bitrateIndex != 15 && rateIndex != 3;
+}
+
+[[nodiscard]] const ConkerAssetBank* findConkerMp3Bank(std::span<const std::uint8_t> rom,
+                                                       const ConkerAssetDirectory& directory) {
+  const ConkerAssetBank* best = nullptr;
+  int bestStreams = 0;
+  for (const ConkerAssetBank& bank : directory.banks) {
+    if (bank.flags != 0 || bank.records.size() < 32) continue;
+    int nonEmpty = 0;
+    int mp3 = 0;
+    for (const ConkerAssetRecord& record : bank.records) {
+      if (record.empty || record.size < 4) continue;
+      ++nonEmpty;
+      if (looksLikeMp3FrameStart(rom.subspan(record.offset, record.size))) ++mp3;
+    }
+    if (nonEmpty < 32 || mp3 * 10 < nonEmpty * 9) continue;
+    if (mp3 > bestStreams) {
+      bestStreams = mp3;
+      best = &bank;
+    }
+  }
+  return best;
+}
+
 }  // namespace
 
 Result<N64SetImage> buildConkerSet(std::span<const std::uint8_t> rom, const ConkerAssetDirectory& directory,
@@ -2138,6 +2176,37 @@ Result<N64SetImage> buildConkerSet(std::span<const std::uint8_t> rom, const Conk
     add(N64BlobKind::Sequence, "Sequence " + std::to_string(i),
         s1.subspan(entry.offset, entry.size));
   }
+  // THE STREAMED VOICES: every MP3 a sequence triggers (CC27 major, CC26 minor -> resource
+  // major*100+minor) is carried from asset bank 0x16 as a small self-describing blob: a 4-byte
+  // big-endian resource id followed by the original stream bytes. Only the referenced streams travel
+  // with the set, so the ROM opens without copying the whole 23 MB stream bank.
+  std::vector<std::vector<std::uint8_t>> mp3Payloads;
+  std::vector<int> mp3Ids;
+  const ConkerAssetBank* mp3Bank = findConkerMp3Bank(rom, directory);
+  if (mp3Bank != nullptr) {
+    std::set<int> referenced;
+    for (std::size_t i = 0; i < sequences->size(); ++i) {
+      const ConkerSequenceEntry& entry = (*sequences)[i];
+      auto decoded = decodeConkerSequence(s1.subspan(entry.offset, entry.size));
+      if (!decoded.ok()) continue;
+      for (const ConkerMp3Trigger& trigger : conkerMp3Triggers(*decoded)) {
+        referenced.insert(trigger.resource);
+      }
+    }
+    mp3Payloads.reserve(referenced.size());
+    mp3Ids.reserve(referenced.size());
+    for (const int resource : referenced) {
+      if (resource < 0 || static_cast<std::size_t>(resource) >= mp3Bank->records.size()) continue;
+      const ConkerAssetRecord& record = mp3Bank->records[static_cast<std::size_t>(resource)];
+      if (record.empty || record.size == 0) continue;
+      const auto stream = rom.subspan(record.offset, record.size);
+      mp3Ids.push_back(resource);
+      mp3Payloads.push_back(makeConkerMp3Blob(resource, stream));
+    }
+    for (std::size_t i = 0; i < mp3Ids.size(); ++i) {
+      add(N64BlobKind::ConkerMp3, "MP3 " + std::to_string(mp3Ids[i]), mp3Payloads[i]);
+    }
+  }
   // THE REVERB THE SONGS PLAY THROUGH (see `ConkerFxParameters`): located structurally and named in the
   // set's own note, so the open route can show the real unit instead of only "reverb: CC91 carried".
   std::string fxNote;
@@ -2152,15 +2221,18 @@ Result<N64SetImage> buildConkerSet(std::span<const std::uint8_t> rom, const Conk
                      std::to_string(control.size()) + " byte(s), external " +
                      std::to_string(bank.records[1].size) + ", samples " +
                      std::to_string(bank.records[2].size) + ", " +
-                     std::to_string(sequences->size()) + " sequence(s)" + fxNote;
+                     std::to_string(sequences->size()) + " sequence(s)" + fxNote +
+                     (mp3Bank != nullptr
+                          ? "; streamed MP3: " + std::to_string(mp3Ids.size()) +
+                                " referenced stream(s) carried from bank 0x" + hex(mp3Bank->index)
+                          : "; streamed MP3: no stream bank found");
   if (detail != nullptr) *detail = note;
   auto image = buildSetImage(inputs, MmlAbiId::Conker, sourceName, note);
   if (!image.ok()) return image;
-  // The blob NAMES are out-of-band metadata; `buildSetImage` keeps them on the image so the Song List can
-  // show "Sequence 61" before any byte route is used.
-  for (std::size_t i = 0; i < image->blobs.size() && i < inputs.size(); ++i) {
-    image->blobs[i].name = inputs[i].name;
-  }
+  // The blob NAMES are out-of-band metadata; `buildSetImage` already carries each input's name on the
+  // blob it built. They must NOT be reassigned by input index here: `buildSetImage` sorts blobs by KIND
+  // (all Sequence blobs first), so assigning `inputs[i].name` to `blobs[i]` shifted every Conker title
+  // by three slots and put "B1 control"/"external bank data"/"VADPCM store" on sequences 0..2.
   return image;
 }
 

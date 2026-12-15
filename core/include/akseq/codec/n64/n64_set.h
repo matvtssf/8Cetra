@@ -144,9 +144,14 @@ enum class N64BlobKind : std::uint32_t {
   // own because it is the bank's pointer vocabulary: the external bank data travels in `Soundfont` and the
   // VADPCM store in `SampleBank`, exactly as the other two models carry theirs.
   ConkerControl = 6,
+  // CONKER'S STREAMED MP3 VOICES (2026-12-14): one blob per stream a sequence's CC26/27 pair names,
+  // payload = 4-byte big-endian resource id + the original bank-0x16 stream bytes. `conker_mp3.h` owns
+  // the payload; the import decodes each triggered stream to PCM once. Kept as its own kind so a set
+  // built from the cartridge is portable without the 23 MB stream bank.
+  ConkerMp3 = 7,
 };
 
-inline constexpr std::uint32_t kN64BlobKindCount = 7u;
+inline constexpr std::uint32_t kN64BlobKindCount = 8u;
 
 // The kind's wire name ("AudioTables", "Sequence", ...), or "Unknown".
 [[nodiscard]] const char* n64BlobKindName(N64BlobKind kind) noexcept;

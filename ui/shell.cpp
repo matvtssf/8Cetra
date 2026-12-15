@@ -25756,9 +25756,13 @@ namespace {
     const akseq::play::AkaoArticulation& articulation = bank.articulations[a];
     Sample sample;
     sample.id = static_cast<int>(a);
-    sample.name = articulation.percussionIndex >= 0
-                      ? "N64 drum " + std::to_string(articulation.percussionIndex)
-                      : "N64 articulation " + std::to_string(a);
+    const std::string rowName =
+        a < bank.articulationNames.size() ? bank.articulationNames[a] : std::string();
+    sample.name = !rowName.empty()
+                      ? rowName
+                      : (articulation.percussionIndex >= 0
+                             ? "N64 drum " + std::to_string(articulation.percussionIndex)
+                             : "N64 articulation " + std::to_string(a));
     sample.spuStart = articulation.spuStart;
     sample.spuLoop = articulation.spuLoop;
     sample.unityKey = articulation.unityKey;
@@ -25773,7 +25777,11 @@ namespace {
     }
     const akseq::play::AkaoArticulation& articulation =
         bank.articulations[static_cast<std::size_t>(articulationIndex)];
-    const bool drum = program >= static_cast<int>(akseq::play::AkaoBank::kPercussionProgramBase);
+    // A PROGRAM NUMBER ALONE DOES NOT MAKE A DRUM. Conker's builder skips the 64..127 percussion band for
+    // melodic rows once the first 64 are used and continues at 128 (programs 128..255 are melodic), so
+    // "program >= 64" labelled every later melodic row "Drum program N" - including the five MP3 vocal
+    // rows 133..137. The bank says which rows are percussion on the articulation itself.
+    const bool drum = articulation.percussionIndex >= 0;
     Instrument instrument;
     instrument.program = program;
     instrument.kind = drum ? InstrumentKind::Drum : InstrumentKind::Melodic;

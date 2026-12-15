@@ -49,6 +49,7 @@
 #include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/n64/conker.h"
+#include "akseq/codec/n64/conker_mp3.h"
 #include "akseq/codec/n64/n64_bank.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/play/akao_bank.h"
@@ -154,6 +155,29 @@ struct ConkerFxUsage {
   int cutoffMax = 64;
 };
 
+// ONE STREAMED VOICE the sequence asked for (`conker_mp3.h`). The trigger is a CC26/27 pair in the
+// sequence; the audio is a bank-0x16 MP3 the import decoded once and carried as a bank row + a note at
+// `triggerTick`. `carried` is false when the caller supplied no stream for this resource, and `why`
+// names the reason.
+struct ConkerStreamedVoice {
+  int resource = -1;
+  int major = 0;                // the CC27 value in force when CC26 fired
+  int minor = 0;                // the CC26 value (resource = major * 100 + minor)
+  int triggerSourceTick = 0;
+  int triggerTick = 0;          // model ticks (48 ppqn)
+  double triggerSeconds = 0.0;  // the game's own song time at the trigger
+  double durationSeconds = 0.0; // decoded stream length
+  double gateSeconds = 0.0;     // what the note actually holds (clip end or next trigger)
+  int modelTrack = -1;          // the model track the vocal note lives on
+  int program = -1;             // the 0xA1 program whose bank row is the vocal sample
+  int articulation = -1;        // the bank row index
+  int pcmSamples = 0;
+  int sampleRate = 0;
+  bool carried = false;
+  bool cutByNextTrigger = false;
+  std::string why;
+};
+
 struct ConkerImportStats {
   // ---- the source side ----
   int sourceTracks = 0;
@@ -190,6 +214,20 @@ struct ConkerImportStats {
   int loopEndTick = -1;
   int loops = 0;               // tracks carrying the 0xC8/0xCA pair
   double sequenceSeconds = 0.0;
+  // ---- the streamed MP3 voices ----
+  int mp3Triggers = 0;         // CC26 triggers in the sequence
+  int mp3StreamsResolved = 0;  // triggers whose resource had a supplied stream
+  int mp3StreamsMissing = 0;   // triggers naming a resource the caller did not supply
+  int mp3StreamsFailed = 0;    // streams supplied but not decodable
+  int mp3ClipsCarried = 0;     // notes emitted on the vocal track
+  int mp3BankRows = 0;         // synthetic bank rows appended for vocal samples
+  int mp3Notes = 0;            // notes the vocal track carries
+  int mp3Tracks = 0;           // 1 when at least one vocal note was emitted
+  long long mp3PcmSamples = 0; // decoded mono frames carried
+  // True when the sequence's first loop section ended before a later vocal trigger, so the single
+  // loop the model can carry would hide the rest of the phase-based song. The import then omits the
+  // song loop and plays the linear timeline so every vocal trigger is reachable; named in diagnostics.
+  bool mp3PhaseLoopBypassed = false;
   // ---- the bank ----
   bool bankBuildAttempted = false;
   bool bankBuilt = false;
@@ -264,6 +302,10 @@ struct ConkerImportOptions {
   bool expandLoops = false;
   // Compact sequence header layout (`Standard16` vs Banjo-Tooie's `BanjoTooie32` up to 32 tracks).
   ConkerSequenceLayout sequenceLayout = ConkerSequenceLayout::Standard16;
+  // THE STREAMED MP3 VOICES (bank 0x16) the generation step carried into the set image. Empty when the
+  // caller has no stream bank: the CC26/27 trigger pair is then still counted and named as not carried.
+  std::span<const ConkerMp3Blob> mp3Streams{};
+  bool importStreamedAudio = true;
 };
 
 struct ConkerImport {
@@ -279,6 +321,7 @@ struct ConkerImport {
   std::vector<N64TranscodedSample> samples;
   std::vector<codec::akao::SourceInstrument> instrumentRows;
   std::vector<int> programArtIds;
+  std::vector<ConkerStreamedVoice> streamedVoices;
   akseq::edit::NoteVelocities velocities;
   std::string bankLabel;
   std::string versionText;  // "Conker BFD (N64 compact MIDI)"

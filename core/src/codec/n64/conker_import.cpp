@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <queue>
+#include <set>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -108,6 +109,88 @@ GatePlan planGate(int gateTicks) {
   }
   plan.shortFall = residual != 0;
   return plan;
+}
+
+// THE SOURCE TEMPO MAP, in source ticks. Every track's Tempo events are global to the sequence; the
+// player starts on its 488 us/tick default until the first event. `uspt` is microseconds per tick
+// (tempo / division), exactly `seqp->uspt`.
+struct ConkerTempoSegment {
+  int tick = 0;
+  double uspt = 488.0;
+};
+
+[[nodiscard]] std::vector<ConkerTempoSegment> conkerTempoMap(const ConkerSequence& sequence) {
+  struct RawTempo {
+    int tick = 0;
+    int track = 0;
+    int order = 0;
+    int tempo = 0;
+  };
+  std::vector<RawTempo> raw;
+  for (const ConkerTrack& track : sequence.tracks) {
+    for (std::size_t i = 0; i < track.events.size(); ++i) {
+      const ConkerEvent& event = track.events[i];
+      if (event.kind != ConkerEventKind::Tempo) continue;
+      RawTempo tempo;
+      tempo.tick = event.tick;
+      tempo.track = track.index;
+      tempo.order = static_cast<int>(i);
+      tempo.tempo = event.tempoMicrosPerQuarter > 0 ? event.tempoMicrosPerQuarter : 500000;
+      raw.push_back(tempo);
+    }
+  }
+  std::stable_sort(raw.begin(), raw.end(), [](const RawTempo& a, const RawTempo& b) {
+    if (a.tick != b.tick) return a.tick < b.tick;
+    if (a.track != b.track) return a.track < b.track;
+    return a.order < b.order;
+  });
+  const double division = sequence.division > 0 ? static_cast<double>(sequence.division) : 480.0;
+  std::vector<ConkerTempoSegment> map;
+  map.push_back(ConkerTempoSegment{0, 488.0});
+  for (const RawTempo& tempo : raw) {
+    if (tempo.tick < 0) continue;
+    const double uspt = static_cast<double>(tempo.tempo) / division;
+    if (tempo.tick == map.back().tick) {
+      map.back().uspt = uspt;
+    } else if (tempo.tick > map.back().tick) {
+      map.push_back(ConkerTempoSegment{tempo.tick, uspt});
+    }
+  }
+  return map;
+}
+
+[[nodiscard]] double conkerSecondsAtTick(const std::vector<ConkerTempoSegment>& map, int tick) {
+  if (tick <= 0 || map.empty()) return 0.0;
+  double seconds = 0.0;
+  for (std::size_t i = 0; i < map.size(); ++i) {
+    const int start = map[i].tick;
+    const int end = i + 1 < map.size() ? map[i + 1].tick : tick;
+    if (tick <= start) break;
+    const int span = std::min(tick, end) - start;
+    if (span > 0) seconds += static_cast<double>(span) * map[i].uspt / 1e6;
+    if (tick <= end) break;
+  }
+  return seconds;
+}
+
+// The inverse: the source tick whose song time is `seconds`. Used to turn a stream's duration into the
+// note's gate on the model's tick grid.
+[[nodiscard]] double conkerTickAtSeconds(const std::vector<ConkerTempoSegment>& map, double seconds) {
+  if (seconds <= 0.0 || map.empty()) return 0.0;
+  double remaining = seconds;
+  for (std::size_t i = 0; i < map.size(); ++i) {
+    const int start = map[i].tick;
+    const bool last = i + 1 >= map.size();
+    const double uspt = map[i].uspt > 0.0 ? map[i].uspt : 488.0;
+    if (last) return static_cast<double>(start) + remaining * 1e6 / uspt;
+    const int span = map[i + 1].tick - start;
+    const double segmentSeconds = static_cast<double>(span) * uspt / 1e6;
+    if (remaining < segmentSeconds) {
+      return static_cast<double>(start) + remaining * 1e6 / uspt;
+    }
+    remaining -= segmentSeconds;
+  }
+  return map.back().tick + remaining * 1e6 / (map.back().uspt > 0.0 ? map.back().uspt : 488.0);
 }
 
 // The engine's voice gain is LINEAR in velocity (`n_seqplayer.c`: `(tremelo * velocity * envGain) >> 6`),
@@ -260,6 +343,137 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
   }
   out.stats.bankUses = static_cast<int>(out.uses.size());
 
+  // ---- 1b. THE STREAMED MP3 VOICES (bank 0x16) --------------------------------------------------------
+  // The trigger pair lives in the sequence; the audio does not. Every triggered resource the caller
+  // supplied is decoded once to PCM and appended to a WORKING COPY of the B1 bank as a raw16 wave, so
+  // the ordinary bank builder transcodes it and the ordinary model carries a note at the trigger tick.
+  ConkerBank streamBank;
+  std::vector<std::uint8_t> streamSamples;
+  const ConkerBank* activeBank = &bank;
+  std::span<const std::uint8_t> activeSamples = samples;
+  std::vector<ConkerMp3Trigger> mp3Triggers;
+  if (options.importStreamedAudio) mp3Triggers = conkerMp3Triggers(sequence);
+  out.stats.mp3Triggers = static_cast<int>(mp3Triggers.size());
+  std::map<int, int> voiceUseByResource;
+  bool streamBankReady = false;
+  if (!mp3Triggers.empty()) {
+    std::map<int, const ConkerMp3Blob*> supplied;
+    for (const ConkerMp3Blob& blob : options.mp3Streams) {
+      if (supplied.find(blob.resource) == supplied.end()) supplied.emplace(blob.resource, &blob);
+    }
+    std::map<int, ConkerMp3Pcm> decoded;
+    std::set<int> attempted;
+    for (const ConkerMp3Trigger& trigger : mp3Triggers) {
+      ConkerStreamedVoice voice;
+      voice.resource = trigger.resource;
+      voice.major = trigger.major;
+      voice.minor = trigger.minor;
+      voice.triggerSourceTick = trigger.sourceTick;
+      voice.triggerTick = toTicks(trigger.sourceTick);
+      const auto found = supplied.find(trigger.resource);
+      if (found == supplied.end()) {
+        ++out.stats.mp3StreamsMissing;
+        voice.why = "no stream blob for resource " + std::to_string(trigger.resource);
+        out.streamedVoices.push_back(std::move(voice));
+        continue;
+      }
+      if (attempted.find(trigger.resource) == attempted.end()) {
+        attempted.insert(trigger.resource);
+        auto decodedStream = decodeConkerMp3Stream(found->second->bytes);
+        if (decodedStream.ok()) {
+          decoded.emplace(trigger.resource, std::move(decodedStream.value));
+        } else {
+          out.stats.note("streamed audio: resource " + std::to_string(trigger.resource) + ": " +
+                         base::codeName(decodedStream.error.code) + ": " + decodedStream.error.detail);
+        }
+      }
+      const auto decodedIt = decoded.find(trigger.resource);
+      if (decodedIt == decoded.end()) {
+        ++out.stats.mp3StreamsFailed;
+        voice.why = "resource " + std::to_string(trigger.resource) + " could not be decoded";
+        out.streamedVoices.push_back(std::move(voice));
+        continue;
+      }
+      ++out.stats.mp3StreamsResolved;
+      if (voiceUseByResource.find(trigger.resource) == voiceUseByResource.end()) {
+        if (!streamBankReady) {
+          streamBank = bank;
+          streamSamples.assign(samples.begin(), samples.end());
+          activeBank = &streamBank;
+          streamBankReady = true;
+        }
+        ConkerMp3Pcm& pcm = decodedIt->second;
+        const double sourceRate = pcm.sampleRate > 0 ? static_cast<double>(pcm.sampleRate) : 22050.0;
+        const double bankRate =
+            streamBank.sampleRate > 0 ? static_cast<double>(streamBank.sampleRate) : 22050.0;
+        std::vector<std::int16_t> samplePcm = pcm.pcm;
+        if (std::fabs(sourceRate - bankRate) > 0.5) {
+          samplePcm = play::resamplePcm(pcm.pcm, sourceRate, bankRate, -1, false);
+        }
+        const int envIndex = static_cast<int>(streamBank.envelopes.size());
+        ConkerEnvelope envelope;
+        envelope.attackTime = 0;
+        envelope.decayTime = -1;      // hold sentinel: the sample plays at its recorded level
+        envelope.releaseTime = 1000;  // 1 ms: a retrigger cuts the previous vocal cleanly
+        envelope.attackVolume = 127;
+        envelope.decayVolume = 127;
+        streamBank.envelopes.push_back(envelope);
+        const int keyIndex = static_cast<int>(streamBank.keyMaps.size());
+        ConkerKeyMap keyMap;
+        keyMap.velocityMin = 0;
+        keyMap.velocityMax = 127;
+        keyMap.keyMin = 0;
+        keyMap.keyMax = 127;
+        keyMap.keyBase = 60;
+        keyMap.detune = 0;
+        streamBank.keyMaps.push_back(keyMap);
+        if ((streamSamples.size() & 1u) != 0) streamSamples.push_back(0);
+        const int waveIndex = static_cast<int>(streamBank.waves.size());
+        ConkerWaveTable wave;
+        wave.sampleOffset = static_cast<std::uint32_t>(streamSamples.size());
+        wave.sampleBytes = static_cast<std::int32_t>(samplePcm.size() * 2u);
+        wave.type = 1;  // AL_RAW16_WAVE: big-endian signed 16-bit PCM, no predictor book
+        wave.payloadOffset = wave.sampleOffset;
+        wave.payloadBytes = wave.sampleBytes;
+        streamBank.waves.push_back(wave);
+        for (const std::int16_t value : samplePcm) {
+          const std::uint16_t bits = static_cast<std::uint16_t>(value);
+          streamSamples.push_back(static_cast<std::uint8_t>((bits >> 8) & 0xFF));
+          streamSamples.push_back(static_cast<std::uint8_t>(bits & 0xFF));
+        }
+        const int soundIndex = static_cast<int>(streamBank.sounds.size());
+        ConkerSound sound;
+        sound.index = soundIndex;
+        sound.instrument = -1;
+        sound.envelope = envIndex;
+        sound.keyMap = keyIndex;
+        sound.wave = waveIndex;
+        sound.samplePan = 64;
+        sound.sampleVolume = 127;
+        streamBank.sounds.push_back(sound);
+        ConkerImportUse use;
+        use.instrument = -1;
+        use.key = 60;
+        use.velocity = 127;
+        use.sound = soundIndex;
+        voiceUseByResource.emplace(trigger.resource, static_cast<int>(out.uses.size()));
+        out.uses.push_back(use);
+        pcm.sampleRate = static_cast<int>(std::lround(bankRate));
+        pcm.frames = static_cast<int>(samplePcm.size());
+        pcm.pcm = std::move(samplePcm);
+        out.stats.mp3PcmSamples += pcm.frames;
+      }
+      const ConkerMp3Pcm& pcm = decodedIt->second;
+      voice.pcmSamples = pcm.frames;
+      voice.sampleRate = pcm.sampleRate;
+      voice.durationSeconds = pcm.sampleRate > 0 ? static_cast<double>(pcm.frames) / pcm.sampleRate : 0.0;
+      out.streamedVoices.push_back(std::move(voice));
+    }
+  }
+  if (streamBankReady) activeSamples = streamSamples;
+  out.stats.bankUses = static_cast<int>(out.uses.size());
+  out.stats.mp3BankRows = static_cast<int>(voiceUseByResource.size());
+
   // ---- 2. the bank -----------------------------------------------------------------------------------
   N64BankBuild bankBuild;
   std::vector<ConkerUse> bankUses;
@@ -279,7 +493,7 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
   }
   bool bankBuilt = false;
   if (options.buildBank && !bankUses.empty()) {
-    auto built = buildConkerBank(bank, samples, bankUses, bankOptions);
+    auto built = buildConkerBank(*activeBank, activeSamples, bankUses, bankOptions);
     if (built.ok() && built->usesResolved > 0) {
       bankBuilt = true;
       for (const std::string& line : built->diagnostics) out.stats.note("bank: " + line);
@@ -368,6 +582,27 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
       }
     }
     if (loopStartTick >= 0) break;
+  }
+  // THE PHASE LOOPS: a sequence's loop markers are track-local phase points (the boss battle selects
+  // which one plays). The model can carry ONE song loop, so emitting the first section as a global loop
+  // would make every later section - including the streamed vocal triggers - unreachable. When a vocal
+  // trigger lands after that first section, play the linear timeline instead and name why.
+  if (out.stats.mp3StreamsResolved > 0 && loopStartTick >= 0 && loopEndTick > 0) {
+    bool vocalAfterLoop = false;
+    for (const ConkerStreamedVoice& voice : out.streamedVoices) {
+      if (voice.triggerTick >= loopEndTick) {
+        vocalAfterLoop = true;
+        break;
+      }
+    }
+    if (vocalAfterLoop) {
+      out.stats.note("streamed audio: the source's phase loop " + std::to_string(loopStartTick) + ".." +
+                     std::to_string(loopEndTick) + " is not emitted as a single song loop because vocal "
+                     "trigger(s) land after it; the linear timeline plays so the vocals are reachable");
+      out.stats.mp3PhaseLoopBypassed = true;
+      loopStartTick = -1;
+      loopEndTick = -1;
+    }
   }
 
   // One note to place: its model tick, its audible end (the gate), and what it plays.
@@ -467,9 +702,9 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
         case ConkerEventKind::ProgramChange: {
           state.programByte = clampInt(event.data1, 0, 127);
           const int instrument = (state.instrumentMajor << 7) + state.programByte;
-          if (instrument >= 0 && static_cast<std::size_t>(instrument) < bank.instruments.size() &&
-              bank.instruments[static_cast<std::size_t>(instrument)].present) {
-            const ConkerInstrument& record = bank.instruments[static_cast<std::size_t>(instrument)];
+          if (instrument >= 0 && static_cast<std::size_t>(instrument) < activeBank->instruments.size() &&
+              activeBank->instruments[static_cast<std::size_t>(instrument)].present) {
+            const ConkerInstrument& record = activeBank->instruments[static_cast<std::size_t>(instrument)];
             state.instrument = instrument;
             state.bendRange = record.bendRange;
             fxTracks[static_cast<std::size_t>(source.index)].instrument = instrument;
@@ -659,7 +894,7 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
           site.noteOrdinal = static_cast<int>(notes.size());
           site.useIndex = useIndex;
           out.noteSites.push_back(site);
-          if (!bank.instruments.empty() &&
+          if (!activeBank->instruments.empty() &&
               (useIndex < 0 || out.uses[static_cast<std::size_t>(useIndex)].sound < 0)) {
             ++out.stats.unresolvedNotes;
             break;
@@ -856,9 +1091,10 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
         int voicePan = note.channelPan;
         if (note.useIndex >= 0 && static_cast<std::size_t>(note.useIndex) < out.uses.size()) {
           const int soundIndex = out.uses[static_cast<std::size_t>(note.useIndex)].sound;
-          if (soundIndex >= 0 && static_cast<std::size_t>(soundIndex) < bank.sounds.size()) {
+          if (soundIndex >= 0 && static_cast<std::size_t>(soundIndex) < activeBank->sounds.size()) {
             voicePan = clampInt(
-                (note.channelPan - 64) + bank.sounds[static_cast<std::size_t>(soundIndex)].samplePan, 0, 127);
+                (note.channelPan - 64) + activeBank->sounds[static_cast<std::size_t>(soundIndex)].samplePan, 0,
+                127);
           }
         }
         if (voicePan != lastVoicePan) {
@@ -942,6 +1178,170 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
       }
       model.tracks.push_back(std::move(track));
       out.fx.modelTrackChannel.push_back(source.index);
+    }
+  }
+  // ---- 3b. THE STREAMED VOCAL TRACK --------------------------------------------------------------
+  // One monophonic track: a note at every carried trigger, playing the stream's PCM at key 60 (the
+  // sample's own recorded rate). A later trigger cuts the previous clip, exactly as the game's
+  // `mp3_play_file` replaces the running stream.
+  if (bankBuilt && !out.streamedVoices.empty()) {
+    for (ConkerStreamedVoice& voice : out.streamedVoices) {
+      const auto useIt = voiceUseByResource.find(voice.resource);
+      if (useIt == voiceUseByResource.end()) {
+        if (voice.why.empty()) voice.why = "no bank row was built for this stream";
+        continue;
+      }
+      const int useIndex = useIt->second;
+      if (useIndex < 0 || static_cast<std::size_t>(useIndex) >= bankBuild.modelProgram.size() ||
+          useIndex >= static_cast<int>(out.samples.size())) {
+        voice.why = "the bank builder returned no program for this stream";
+        continue;
+      }
+      voice.program = bankBuild.modelProgram[static_cast<std::size_t>(useIndex)];
+      voice.articulation = out.samples[static_cast<std::size_t>(useIndex)].modelProgram;
+      if (voice.program < 0) {
+        voice.why = "the stream's bank row resolved to no program";
+        continue;
+      }
+      voice.why.clear();
+      const std::string label = "MP3 " + std::to_string(voice.resource) + " CC27=" +
+                                std::to_string(voice.major) + " CC26=" + std::to_string(voice.minor);
+      if (voice.articulation >= 0 &&
+          static_cast<std::size_t>(voice.articulation) < out.bank.articulationNames.size()) {
+        out.bank.articulationNames[static_cast<std::size_t>(voice.articulation)] = label;
+      }
+      if (voice.articulation >= 0 &&
+          static_cast<std::size_t>(voice.articulation) < out.instrumentRows.size()) {
+        out.instrumentRows[static_cast<std::size_t>(voice.articulation)].label = label;
+      }
+      if (useIndex < static_cast<int>(out.samples.size())) {
+        out.samples[static_cast<std::size_t>(useIndex)].label = label;
+      }
+    }
+    const std::vector<ConkerTempoSegment> tempoMap = conkerTempoMap(sequence);
+    std::vector<std::size_t> carried;
+    for (std::size_t i = 0; i < out.streamedVoices.size(); ++i) {
+      ConkerStreamedVoice& voice = out.streamedVoices[i];
+      if (voice.program < 0) continue;
+      voice.triggerSeconds = conkerSecondsAtTick(tempoMap, voice.triggerSourceTick);
+      carried.push_back(i);
+    }
+    // The next carried trigger cuts this clip; if it shares this tick, the later request wins.
+    std::vector<int> gateTicksByVoice(out.streamedVoices.size(), 0);
+    for (std::size_t order = 0; order < carried.size(); ++order) {
+      ConkerStreamedVoice& voice = out.streamedVoices[carried[order]];
+      double nextSeconds = -1.0;
+      int nextTick = -1;
+      if (order + 1 < carried.size()) {
+        const ConkerStreamedVoice& next = out.streamedVoices[carried[order + 1]];
+        nextSeconds = next.triggerSeconds;
+        nextTick = next.triggerTick;
+      }
+      if (nextTick >= 0 && nextTick <= voice.triggerTick) {
+        voice.why = "superseded by a trigger at the same tick";
+        continue;
+      }
+      voice.gateSeconds = voice.durationSeconds;
+      double gateEndSeconds = voice.triggerSeconds + voice.durationSeconds;
+      if (nextSeconds >= 0.0 && nextSeconds < gateEndSeconds) {
+        gateEndSeconds = nextSeconds;
+        voice.cutByNextTrigger = true;
+        voice.gateSeconds = std::max(0.0, nextSeconds - voice.triggerSeconds);
+      }
+      int gateEndTick = toTicks(static_cast<int>(
+          std::llround(conkerTickAtSeconds(tempoMap, gateEndSeconds))));
+      if (nextTick > voice.triggerTick) gateEndTick = std::min(gateEndTick, nextTick);
+      gateTicksByVoice[carried[order]] = std::max(1, gateEndTick - voice.triggerTick);
+    }
+    // ONE MODEL TRACK PER STREAMED STREAM (the user's ask): each MP3 resource becomes its own named
+    // track - its program selects its own bank row/sample - so the Track, Sample and Instrument lists
+    // show it and IT/MIDI/SF2 exports carry it as an ordinary instrument and notes.
+    std::vector<int> resourceOrder;
+    std::map<int, std::vector<std::size_t>> notesByResource;
+    for (const std::size_t index : carried) {
+      if (gateTicksByVoice[index] <= 0) continue;
+      const int resource = out.streamedVoices[index].resource;
+      if (notesByResource.find(resource) == notesByResource.end()) resourceOrder.push_back(resource);
+      notesByResource[resource].push_back(index);
+    }
+    const int neededTracks = static_cast<int>(resourceOrder.size());
+    if (neededTracks > 0 && static_cast<int>(model.tracks.size()) + neededTracks <= maxTracks) {
+      for (const int resource : resourceOrder) {
+        const int trackIndex = static_cast<int>(model.tracks.size());
+        Track vocal;
+        vocal.offset = 0;
+        std::vector<Event> items;
+        int lastProgram = -1;
+        int nextNoteOffset = 0;
+        int endTick = 0;
+        for (const std::size_t voiceIndex : notesByResource[resource]) {
+          ConkerStreamedVoice& voice = out.streamedVoices[voiceIndex];
+          const int gateTicks = gateTicksByVoice[voiceIndex];
+          const GatePlan plan = planGate(gateTicks);
+          if (voice.program != lastProgram) {
+            items.push_back(makeControl(voice.triggerTick, 0xA1, Category::Control, "ProgramChange",
+                                        {voice.program}));
+            lastProgram = voice.program;
+            ++out.stats.programChanges;
+          }
+          Event note;
+          note.opcode = static_cast<std::uint8_t>(plan.noteIndex);  // key 60's pitch class is 0
+          note.category = Category::Note;
+          note.mnemonic = "Note";
+          note.tick = voice.triggerTick;
+          note.key = 60;
+          note.duration = std::max(1, plan.noteTicks);
+          note.deltaTime = note.duration;
+          note.velocity = 127;
+          note.offset = nextNoteOffset++;
+          items.push_back(note);
+          ++out.stats.notes;
+          ++out.stats.mp3Notes;
+          ++out.stats.mp3ClipsCarried;
+          int tieTick = voice.triggerTick + note.duration;
+          for (const int tieIndex : plan.tieIndexes) {
+            Event tie;
+            tie.opcode = static_cast<std::uint8_t>(0x84 + clampInt(tieIndex, 0, 10));
+            tie.category = Category::Tie;
+            tie.mnemonic = "Tie";
+            tie.tick = tieTick;
+            tie.key = 60;
+            tie.duration = ladderValue(tieIndex);
+            tie.deltaTime = tie.duration;
+            items.push_back(tie);
+            ++out.stats.ties;
+            tieTick += tie.duration;
+          }
+          endTick = std::max(endTick, tieTick);
+          voice.modelTrack = trackIndex;
+          voice.carried = true;
+        }
+        if (!items.empty()) {
+          std::stable_sort(items.begin(), items.end(),
+                           [](const Event& a, const Event& b) { return a.tick < b.tick; });
+          vocal.events = std::move(items);
+          vocal.events.push_back(makeControl(endTick, 0xA0, Category::End, "End", {}));
+          vocal.endTick = endTick;
+          vocal.reachedEnd = true;
+          out.stats.emittedEvents += static_cast<int>(vocal.events.size());
+          if (endTick > 0 && model.tracks.size() < 64) trackBits |= 1ull << model.tracks.size();
+          model.tracks.push_back(std::move(vocal));
+          out.fx.modelTrackChannel.push_back(-1);
+          ++out.stats.mp3Tracks;
+        }
+      }
+    } else if (neededTracks > 0) {
+      out.stats.note("streamed audio: " + std::to_string(neededTracks) +
+                     " vocal stream track(s) could not be carried: the model's track ceiling (" +
+                     std::to_string(maxTracks) + ") is reached");
+      for (const std::size_t index : carried) {
+        if (out.streamedVoices[index].why.empty()) {
+          out.streamedVoices[index].why = "model track ceiling reached";
+        }
+      }
+    } else if (!carried.empty()) {
+      out.stats.note("streamed audio: " + std::to_string(carried.size()) +
+                     " trigger(s) superseded by a same-tick trigger");
     }
   }
   if (model.tracks.empty()) {
@@ -1042,19 +1442,31 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
                    std::to_string(out.fx.filterSmoothingSites) + ")");
   }
   if (out.fx.surroundSites + out.fx.sustainSites + out.fx.prioritySites + out.fx.fxBusSites +
-          out.fx.mp3Sites + out.fx.notifySites + out.fx.fadeSites + out.fx.unmappedSites >
+          out.fx.notifySites + out.fx.fadeSites + out.fx.unmappedSites >
       0) {
     out.stats.note("not carried: surround " + std::to_string(out.fx.surroundSites) + ", sustain " +
                    std::to_string(out.fx.sustainSites) + ", priority " + std::to_string(out.fx.prioritySites) +
-                   ", aux-bus " + std::to_string(out.fx.fxBusSites) + ", MP3 trigger " +
-                   std::to_string(out.fx.mp3Sites) + ", engine notify " + std::to_string(out.fx.notifySites) +
+                   ", aux-bus " + std::to_string(out.fx.fxBusSites) + ", engine notify " +
+                   std::to_string(out.fx.notifySites) +
                    ", fades " + std::to_string(out.fx.fadeSites) + ", unmapped CC " +
                    std::to_string(out.fx.unmappedSites) + " site(s)");
+  }
+  if (out.stats.mp3Triggers > 0) {
+    out.stats.note("streamed audio: " + std::to_string(out.stats.mp3Triggers) + " trigger(s), " +
+                   std::to_string(out.stats.mp3StreamsResolved) + " resolved stream(s), " +
+                   std::to_string(out.stats.mp3ClipsCarried) + " clip(s) carried on " +
+                   std::to_string(out.stats.mp3Tracks) + " vocal track(s), " +
+                   std::to_string(out.stats.mp3PcmSamples) + " PCM frame(s); " +
+                   std::to_string(out.stats.mp3StreamsMissing) + " missing, " +
+                   std::to_string(out.stats.mp3StreamsFailed) + " failed");
   }
   if (out.stats.loopStartTick >= 0) {
     out.stats.note("loop: ticks " + std::to_string(out.stats.loopStartTick) + ".." +
                    std::to_string(out.stats.loopEndTick) + " on " + std::to_string(out.stats.loops) +
                    " track(s) (" + std::to_string(out.stats.sourceLoopPairs) + " source marker(s))");
+  } else if (out.stats.mp3PhaseLoopBypassed) {
+    out.stats.note("loop: phase loop markers are not emitted as one song loop; the linear timeline plays so "
+                   "the streamed vocal triggers stay reachable");
   } else {
     out.stats.note("loop: the sequence states no loop pair");
   }
@@ -1141,8 +1553,28 @@ Result<ConkerImport> importConkerSequenceSet(const N64SetImage& set, const Conke
     }
     parsedBank = std::move(*bank);
   }
+  // THE STREAMED VOICES the generation step carried in `ConkerMp3` blobs: each payload is a 4-byte
+  // resource id plus the original bank-0x16 stream. Spans point into the set image, which outlives
+  // this call.
+  std::vector<ConkerMp3Blob> mp3Blobs;
+  {
+    int mp3Index = 0;
+    for (const N64SetBlob& blob : set.blobs) {
+      if (blob.kind != N64BlobKind::ConkerMp3) continue;
+      const auto payload = set.blob(N64BlobKind::ConkerMp3, mp3Index++);
+      auto parsedBlob = parseConkerMp3Blob(payload);
+      if (!parsedBlob.ok()) {
+        return failSet(Code::CorruptHeader, "the set's ConkerMp3 blob " + std::to_string(mp3Index - 1) +
+                                                " is malformed: " + parsedBlob.error.detail);
+      }
+      mp3Blobs.push_back(parsedBlob.value);
+    }
+  }
   ConkerImportOptions importOptions = options;
   if (!hasBankBlobs) importOptions.buildBank = false;
+  if (importOptions.mp3Streams.empty()) {
+    importOptions.mp3Streams = std::span<const ConkerMp3Blob>(mp3Blobs);
+  }
   auto imported = importConkerSequence(
       *sequence, hasBankBlobs ? *parsedBank : emptyBank,
       hasBankBlobs ? samples : std::span<const std::uint8_t>{}, importOptions);

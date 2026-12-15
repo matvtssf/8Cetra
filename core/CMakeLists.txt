@@ -595,3 +595,10 @@ endif()
 # =====================================================================================================
 target_sources(akseq_core PRIVATE src/archive/archive_reader.cpp)
 target_link_libraries(akseq_core PRIVATE ${AKSEQ_UNRAR_TARGET})
+
+# =====================================================================================================
+# CONKER'S STREAMED MP3 VOICES (2026-12-14): bank 0x16's streams are MPEG-2 Layer III with embedded
+# cue records; dr_mp3 is vendored (public domain / MIT-0) and the Conker walker strips the records.
+# =====================================================================================================
+target_sources(akseq_core PRIVATE src/codec/n64/conker_mp3.cpp)
+target_include_directories(akseq_core PRIVATE "${CMAKE_SOURCE_DIR}/third_party/dr_mp3")

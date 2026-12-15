@@ -48,6 +48,7 @@
 
 #include "akseq/codec/n64/conker.h"
 #include "akseq/codec/n64/conker_import.h"
+#include "akseq/codec/n64/conker_mp3.h"
 #include "akseq/codec/n64/n64_sfx.h"
 #include "akseq/codec/it/it_import.h"
 #include "akseq/codec/it/it_module.h"  // the written module's cells: the cutoff calibration reads them back
@@ -677,6 +678,55 @@ void runSyntheticBankSection() {
 }
 
 // =================================================================================================
+// [3b] Synthetic streamed-voice facts (fixture-free): the CC26/27 trigger pair and the blob payload
+// =================================================================================================
+
+void runSyntheticMp3Section() {
+  std::printf("== [3b] synthetic MP3 triggers/blob payload ==\n");
+  n64::ConkerSequence sequence;
+  sequence.division = 480;
+  sequence.tracks.resize(2);
+  sequence.tracks[0].index = 0;
+  sequence.tracks[1].index = 1;
+  const auto cc = [](int tick, int controller, int value) {
+    n64::ConkerEvent event;
+    event.kind = n64::ConkerEventKind::ControlChange;
+    event.tick = tick;
+    event.status = 0xB0;
+    event.data1 = controller;
+    event.data2 = value;
+    return event;
+  };
+  sequence.tracks[0].events.push_back(cc(100, 27, 2));  // major 2 at tick 100
+  sequence.tracks[0].events.push_back(cc(200, 26, 39)); // resource 239
+  sequence.tracks[0].events.push_back(cc(400, 26, 40)); // resource 240
+  sequence.tracks[1].events.push_back(cc(50, 27, 1));   // major 1 before the sequence's first trigger
+  sequence.tracks[1].events.push_back(cc(300, 26, 5));  // resource 2*100+5 = 205 (major still 2)
+  const std::vector<n64::ConkerMp3Trigger> triggers = n64::conkerMp3Triggers(sequence);
+  checkEq(static_cast<long long>(triggers.size()), 3, "mp3: three CC26 triggers");
+  if (triggers.size() == 3) {
+    checkEq(triggers[0].sourceTick, 200, "mp3: first trigger tick");
+    checkEq(triggers[0].resource, 239, "mp3: first trigger resource (major 2 * 100 + 39)");
+    checkEq(triggers[1].sourceTick, 300, "mp3: second trigger tick");
+    checkEq(triggers[1].resource, 205, "mp3: second trigger resource");
+    checkEq(triggers[2].sourceTick, 400, "mp3: third trigger tick");
+    checkEq(triggers[2].resource, 240, "mp3: third trigger resource");
+  }
+  const std::uint8_t streamBytes[4] = {0xDE, 0xAD, 0xBE, 0xEF};
+  const std::vector<std::uint8_t> blob = n64::makeConkerMp3Blob(239, streamBytes);
+  checkEq(static_cast<long long>(blob.size()), 8, "mp3: blob is the 4-byte id plus the stream");
+  auto parsed = n64::parseConkerMp3Blob(blob);
+  check(parsed.ok() && parsed.value.resource == 239 && parsed.value.bytes.size() == 4 &&
+            parsed.value.bytes[0] == 0xDE,
+        "mp3: the blob round-trips its resource id and bytes");
+  auto shortBlob = n64::parseConkerMp3Blob(std::span<const std::uint8_t>(blob.data(), 3));
+  check(shortBlob.error.code == akseq::base::Code::TooSmall, "mp3: a 3-byte blob is TooSmall");
+  auto notMp3 = n64::decodeConkerMp3Stream(streamBytes);
+  check(notMp3.error.code == akseq::base::Code::CorruptHeader,
+        "mp3: bytes with no MPEG Layer III frame are refused by name");
+}
+
+// =================================================================================================
 // [4] the real ROM
 // =================================================================================================
 
@@ -1108,7 +1158,7 @@ void runRealRomSection(const std::filesystem::path& romPath) {
     unresolvedNotes += model->stats.unresolvedNotes;
     suppressedNotes += model->stats.suppressedNotes;
     if (i == 61) {
-      std::printf("  member 61 = Sequence 58 (the round note's 'Rock Solid'): %d track(s), %d note(s), %d tie(s), "
+      std::printf("  member 61 = Sequence 61 (the round note's 'Rock Solid'; it was mislabelled 'Sequence 58'): %d track(s), %d note(s), %d tie(s), "
                   "%d tempo point(s), %.1f s\n",
                   model->stats.tracks, model->stats.notes, model->stats.ties, model->stats.tempoEvents,
                   model->stats.sequenceSeconds);
@@ -1134,10 +1184,10 @@ void runRealRomSection(const std::filesystem::path& romPath) {
     options.buildBank = false;
     const n64::ConkerSequenceEntry& entry = (*sequences)[61];
     auto sequence = n64::decodeConkerSequence(s1.subspan(entry.offset, entry.size));
-    check(sequence.ok(), "fx text: member 61 (Sequence 58) decodes");
+    check(sequence.ok(), "fx text: member 61 (Sequence 61, Rock Solid) decodes");
     if (sequence.ok()) {
       auto model = n64::importConkerSequence(*sequence, *bank, samplesBlob, options);
-      check(model.ok(), "fx text: member 61 (Sequence 58) imports");
+      check(model.ok(), "fx text: member 61 (Sequence 61, Rock Solid) imports");
       if (model.ok()) {
         auto reverb = n64::locateConkerFxParameters(rom);
         const std::string text = n64::conkerFxReport(model->fx, reverb.ok() ? &*reverb : nullptr);
@@ -2374,6 +2424,357 @@ void runRealRomSection(const std::filesystem::path& romPath) {
       }
     }
   }
+
+  // ---- [7] THE STREAMED VOCAL TRACK: the Great Mighty Poo's five MP3 streams ----------------
+  //
+  // THE USER'S REPORT (2026-12-14): "sequence 63 ... sounds like it's missing the vocal music, but the
+  // vocal may be streamed from the game during that sequence". The ROM sequence is 66 (the set's titles
+  // were shifted by three until this round); its CC27/CC26 pairs name bank-0x16 streams 239, 240, 241,
+  // 242, 238 at 29.25 / 95.89 / 105.86 / 167.19 / 220.39 s. The audio is NOT in the sequence: it is
+  // MPEG-2 Layer III streamed from bank 0x16 and decoded by the game's CPU. This section pins that the
+  // set carries the five referenced streams, the decode lengths/cue records, the import's vocal track
+  // and bank rows, the phase-loop bypass, that the sample actually sounds through the N64 renderer, and
+  // that the vocal survives the IT export.
+  std::printf("== [7] the streamed vocal track (ROM sequence 66, the Great Mighty Poo) ==\n");
+  {
+    auto set = n64::buildConkerSet(rom, n64::MmlAbiId::Conker);
+    check(set.ok(), "vocal: the ROM's set image builds");
+    if (set.ok()) {
+      // Titles now match their ROM indices: buildSetImage sorts blobs by kind, and the old
+      // post-assignment by input index shifted every sequence title by three slots.
+      int sequenceOrdinal = 0;
+      bool title0 = false, title1 = false, title2 = false, title66 = false;
+      for (const n64::N64SetBlob& blob : set->blobs) {
+        if (blob.kind != n64::N64BlobKind::Sequence) continue;
+        if (sequenceOrdinal == 0) title0 = blob.name == "Sequence 0";
+        if (sequenceOrdinal == 1) title1 = blob.name == "Sequence 1";
+        if (sequenceOrdinal == 2) title2 = blob.name == "Sequence 2";
+        if (sequenceOrdinal == 66) title66 = blob.name == "Sequence 66";
+        ++sequenceOrdinal;
+      }
+      checkEq(sequenceOrdinal, 149, "vocal: the set still carries 149 Sequence blobs");
+      check(title0 && title1 && title2,
+            "vocal: sequences 0..2 keep their own titles (no 'B1 control'/'external'/'VADPCM' shift)");
+      check(title66, "vocal: sequence 66 is titled 'Sequence 66'");
+      checkEq(static_cast<long long>(set->blobCount(n64::N64BlobKind::ConkerMp3)), 5,
+              "vocal: the set carries the five referenced MP3 streams");
+
+      std::vector<n64::ConkerMp3Blob> streams;
+      std::vector<n64::ConkerMp3Pcm> decodedStreams;
+      std::map<int, std::size_t> streamByResource;
+      int mp3Index = 0;
+      for (const n64::N64SetBlob& blob : set->blobs) {
+        if (blob.kind != n64::N64BlobKind::ConkerMp3) continue;
+        const auto payload = set->blob(n64::N64BlobKind::ConkerMp3, mp3Index++);
+        auto parsed = n64::parseConkerMp3Blob(payload);
+        check(parsed.ok(), "vocal: ConkerMp3 blob " + std::to_string(mp3Index - 1) + " parses");
+        if (!parsed.ok()) continue;
+        check(parsed.value.resource == 238 + static_cast<int>(streams.size()),
+              "vocal: set stream " + std::to_string(streams.size()) + " is resource " +
+                  std::to_string(parsed.value.resource) + " (ascending 238..242)");
+        streams.push_back(parsed.value);
+        auto pcm = n64::decodeConkerMp3Stream(parsed.value.bytes);
+        check(pcm.ok(), "vocal: stream " + std::to_string(parsed.value.resource) + " decodes");
+        if (pcm.ok()) {
+          streamByResource.emplace(parsed.value.resource, decodedStreams.size());
+          decodedStreams.push_back(std::move(pcm.value));
+        }
+      }
+      // The measured expectations: frames, walked MPEG frames, embedded cue records, duration.
+      struct ExpectedStream {
+        int resource;
+        int frames;
+        int walked;
+        int cues;
+        double seconds;
+      };
+      const ExpectedStream expected[5] = {
+          {238, 270144, 469, 0, 12.251428571428571},
+          {239, 418752, 727, 0, 18.991020408163266},
+          {240, 209664, 364, 0, 9.508571428571429},
+          {241, 210816, 366, 0, 9.560816326530611},
+          {242, 450432, 782, 19, 20.427755102040816},
+      };
+      checkEq(static_cast<long long>(decodedStreams.size()), 5, "vocal: all five streams decode");
+      for (const ExpectedStream& want : expected) {
+        const auto found = streamByResource.find(want.resource);
+        if (found == streamByResource.end()) {
+          check(false, "vocal: stream " + std::to_string(want.resource) + " is missing");
+          continue;
+        }
+        const n64::ConkerMp3Pcm& pcm = decodedStreams[found->second];
+        const double seconds =
+            pcm.sampleRate > 0 ? static_cast<double>(pcm.frames) / pcm.sampleRate : 0.0;
+        std::printf("  stream %d: %d frame(s), %d walked, %d cue(s), %.3f s at %d Hz / %d ch\n",
+                    want.resource, pcm.frames, pcm.framesWalked, pcm.cueRecords, seconds, pcm.sampleRate,
+                    pcm.sourceChannels);
+        checkEq(pcm.frames, want.frames, "vocal: stream " + std::to_string(want.resource) + " PCM frames");
+        checkEq(pcm.framesWalked, want.walked,
+                "vocal: stream " + std::to_string(want.resource) + " MPEG frames");
+        checkEq(pcm.cueRecords, want.cues,
+                "vocal: stream " + std::to_string(want.resource) + " embedded cue records skipped");
+        check(pcm.sampleRate == 22050 && pcm.sourceChannels == 1,
+              "vocal: stream " + std::to_string(want.resource) + " is 22,050 Hz mono");
+        check(std::fabs(seconds - want.seconds) < 0.005,
+              "vocal: stream " + std::to_string(want.resource) + " duration " +
+                  std::to_string(seconds) + " s");
+      }
+      const n64::ConkerSequenceEntry& pooEntry = (*sequences)[66];
+      auto pooSequence = n64::decodeConkerSequence(s1.subspan(pooEntry.offset, pooEntry.size));
+      check(pooSequence.ok(), "vocal: sequence 66 decodes");
+      if (pooSequence.ok()) {
+        const auto triggers = n64::conkerMp3Triggers(*pooSequence);
+        const int wantResources[5] = {239, 240, 241, 242, 238};
+        const int wantTicks[5] = {23400, 76710, 84690, 136050, 197760};
+        checkEq(static_cast<long long>(triggers.size()), 5, "vocal: five CC26 triggers");
+        for (std::size_t i = 0; i < triggers.size() && i < 5; ++i) {
+          checkEq(triggers[i].resource, wantResources[i],
+                  "vocal: trigger " + std::to_string(i) + " names the right resource");
+          checkEq(triggers[i].sourceTick, wantTicks[i],
+                  "vocal: trigger " + std::to_string(i) + " is at the measured tick");
+        }
+      }
+
+      // The import through the set (the shipping route's data): five clips, one vocal track.
+      n64::ConkerImportOptions options;
+      options.sequenceIndex = 66;
+      auto model = n64::importConkerSequenceSet(*set, options);
+      check(model.ok() && model->hasBank, "vocal: sequence 66 imports with its bank");
+      if (model.ok() && model->hasBank) {
+        n64::ConkerImportOptions noStreams;
+        noStreams.buildBank = true;
+        auto baseline = pooSequence.ok()
+                            ? n64::importConkerSequence(*pooSequence, *bank, samplesBlob, noStreams)
+                            : akseq::base::Result<n64::ConkerImport>{};
+        check(baseline.ok(), "vocal: the instrumental baseline imports");
+        std::printf("  vocal import: %d track(s), %d note(s), %d row(s), %d MP3 trigger(s), %d carried, "
+                    "%d PCM frame(s), phase loop bypassed %d\n",
+                    model->stats.tracks, model->stats.notes, model->stats.bankArticulations,
+                    model->stats.mp3Triggers, model->stats.mp3ClipsCarried,
+                    static_cast<int>(model->stats.mp3PcmSamples), model->stats.mp3PhaseLoopBypassed ? 1 : 0);
+        checkEq(model->stats.mp3Triggers, 5, "vocal: import sees five triggers");
+        checkEq(model->stats.mp3StreamsResolved, 5, "vocal: all five streams resolved");
+        checkEq(model->stats.mp3StreamsMissing, 0, "vocal: no stream is missing");
+        checkEq(model->stats.mp3StreamsFailed, 0, "vocal: no stream failed to decode");
+        checkEq(model->stats.mp3ClipsCarried, 5, "vocal: five vocal clips carried");
+        checkEq(model->stats.mp3Notes, 5, "vocal: the vocal tracks carry five notes");
+        checkEq(model->stats.mp3Tracks, 5, "vocal: one track per streamed MP3");
+        checkEq(model->stats.mp3BankRows, 5, "vocal: five vocal bank rows");
+        checkEq(static_cast<long long>(model->streamedVoices.size()), 5,
+                "vocal: five streamed-voice records");
+        check(model->stats.mp3PhaseLoopBypassed,
+              "vocal: the phase loop is bypassed so the later vocal triggers stay reachable");
+        checkEq(model->stats.loopStartTick, -1, "vocal: no single song loop is emitted");
+        if (baseline.ok()) {
+          checkEq(model->stats.tracks, baseline->stats.tracks + 5,
+                  "vocal: the import adds one model track per streamed MP3");
+          checkEq(model->stats.notes, baseline->stats.notes + 5,
+                  "vocal: the import adds exactly five notes");
+          checkEq(model->stats.bankArticulations, baseline->stats.bankArticulations + 5,
+                  "vocal: the import adds exactly five bank rows");
+          checkEq(baseline->stats.loopStartTick >= 0 ? 1 : 0, 1,
+                  "vocal: the instrumental baseline did state the phase loop");
+        }
+        const int wantTicks[5] = {2340, 7671, 8469, 13605, 19776};
+        const double wantSeconds[5] = {29.25, 95.8875, 105.8625, 167.1879294375, 220.386192};
+        const int wantFrames[5] = {418752, 209664, 210816, 450432, 270144};
+        const int wantResources[5] = {239, 240, 241, 242, 238};
+        for (std::size_t i = 0; i < model->streamedVoices.size() && i < 5; ++i) {
+          const n64::ConkerStreamedVoice& voice = model->streamedVoices[i];
+          std::printf("  voice %zu: resource %d, program %d, row %d, why '%s'\n", i, voice.resource,
+                      voice.program, voice.articulation, voice.why.c_str());
+          checkEq(voice.resource, wantResources[i],
+                  "vocal: voice " + std::to_string(i) + " resource");
+          checkEq(voice.triggerTick, wantTicks[i],
+                  "vocal: voice " + std::to_string(i) + " model trigger tick");
+          check(std::fabs(voice.triggerSeconds - wantSeconds[i]) < 0.002,
+                "vocal: voice " + std::to_string(i) + " trigger time " +
+                    std::to_string(voice.triggerSeconds) + " s");
+          check(voice.carried, "vocal: voice " + std::to_string(i) + " carried");
+          check(voice.program >= 0 && voice.articulation >= 0 && voice.modelTrack >= 0,
+                "vocal: voice " + std::to_string(i) + " has a program, row and track");
+          check(voice.pcmSamples == wantFrames[i],
+                "vocal: voice " + std::to_string(i) + " carries " + std::to_string(voice.pcmSamples) +
+                    " PCM frame(s)");
+          check(voice.sampleRate == 22050, "vocal: voice " + std::to_string(i) + " is 22,050 Hz");
+          check(!voice.cutByNextTrigger && std::fabs(voice.gateSeconds - voice.durationSeconds) < 0.003,
+                "vocal: voice " + std::to_string(i) + " holds its whole clip");
+          if (voice.articulation >= 0 &&
+              static_cast<std::size_t>(voice.articulation) < model->bank.articulationNames.size()) {
+            const std::string expectedLabel = "MP3 " + std::to_string(voice.resource) + " CC27=" +
+                                              std::to_string(voice.major) + " CC26=" +
+                                              std::to_string(voice.minor);
+            check(model->bank.articulationNames[static_cast<std::size_t>(voice.articulation)] ==
+                      expectedLabel,
+                  "vocal: row " + std::to_string(voice.articulation) + " carries its CC27/CC26 value");
+            check(model->bank.articulationForProgram(voice.program, model->sequence.id) ==
+                      voice.articulation,
+                  "vocal: voice " + std::to_string(i) + " program resolves to its vocal row");
+          }
+        }
+        // Each stream is its own model track: one program-selected note at its trigger tick.
+        {
+          std::set<int> vocalTracks;
+          for (std::size_t i = 0; i < model->streamedVoices.size(); ++i) {
+            const n64::ConkerStreamedVoice& voice = model->streamedVoices[i];
+            if (!voice.carried) continue;
+            check(voice.modelTrack >= 0 &&
+                      static_cast<std::size_t>(voice.modelTrack) < model->sequence.tracks.size(),
+                  "vocal: voice " + std::to_string(i) + " names a model track");
+            vocalTracks.insert(voice.modelTrack);
+            if (voice.modelTrack < 0 ||
+                static_cast<std::size_t>(voice.modelTrack) >= model->sequence.tracks.size()) {
+              continue;
+            }
+            const akseq::codec::akao::Track& vocal = model->sequence.tracks[voice.modelTrack];
+            std::vector<int> noteTicks;
+            int noteKey = -1;
+            int noteVelocity = 0;
+            bool programMatches = false;
+            for (const akseq::codec::akao::Event& event : vocal.events) {
+              if (event.category == akseq::codec::akao::Category::Control &&
+                  event.opcode == 0xA1 && event.operand == voice.program) {
+                programMatches = true;
+              }
+              if (event.category != akseq::codec::akao::Category::Note) continue;
+              noteTicks.push_back(event.tick);
+              noteKey = event.key;
+              noteVelocity = event.velocity;
+            }
+            check(programMatches, "vocal: vocal track " + std::to_string(voice.modelTrack) +
+                                      " carries its program change");
+            checkEq(static_cast<long long>(noteTicks.size()), 1,
+                    "vocal: vocal track " + std::to_string(voice.modelTrack) + " has one note");
+            check(noteKey == 60 && noteVelocity == 127,
+                  "vocal: the vocal notes are key 60 / velocity 127");
+            if (!noteTicks.empty()) {
+              checkEq(noteTicks.front(), voice.triggerTick,
+                      "vocal: vocal track " + std::to_string(voice.modelTrack) + " note tick");
+            }
+          }
+          checkEq(static_cast<long long>(vocalTracks.size()), 5,
+                  "vocal: the five streamed resource tracks are distinct");
+        }
+        std::string reportText;
+        for (const std::string& line : model->stats.diagnostics) reportText += line + "\n";
+        check(reportText.find("streamed audio: 5 trigger(s), 5 resolved stream(s), 5 clip(s)") !=
+                  std::string::npos,
+              "vocal: the report says five clips were carried");
+        check(reportText.find("phase loop") != std::string::npos,
+              "vocal: the report names the bypassed phase loop");
+
+        // THE SOUND: isolate the first vocal clip at tick 0 and render it through the N64 engine with
+        // the same native material the app uses. Non-silent output proves the bank row + sample reached
+        // the shipped renderer, not just the model.
+        if (!model->sequence.tracks.empty()) {
+          const n64::ConkerStreamedVoice* firstVoice = nullptr;
+          for (const n64::ConkerStreamedVoice& voice : model->streamedVoices) {
+            if (voice.carried) {
+              firstVoice = &voice;
+              break;
+            }
+          }
+          check(firstVoice != nullptr, "vocal: a carried voice exists for the render");
+          if (firstVoice != nullptr) {
+            akseq::codec::akao::Sequence tiny;
+            tiny.ppqn = model->sequence.ppqn;
+            tiny.driver = model->sequence.driver;
+            akseq::codec::akao::Track vocalOnly =
+                model->sequence.tracks[static_cast<std::size_t>(firstVoice->modelTrack)];
+            int shift = 0;
+            for (const akseq::codec::akao::Event& event : vocalOnly.events) {
+              if (event.category == akseq::codec::akao::Category::Note) {
+                shift = event.tick;
+                break;
+              }
+            }
+            for (akseq::codec::akao::Event& event : vocalOnly.events) {
+              event.tick = std::max(0, event.tick - shift);
+            }
+            vocalOnly.endTick = std::max(0, vocalOnly.endTick - shift);
+            tiny.tracks.push_back(std::move(vocalOnly));
+            tiny.trackBits = 1;
+            akseq::hub::PsxProjectionOptions projOpts;
+            projOpts.sourceDriver = "n64";
+            const auto proj = akseq::hub::projectPsxSequence(tiny, &model->bank, projOpts);
+            const auto plan = akseq::play::scheduleFromHub(proj.score);
+            akseq::play::N64RendererConfig config;
+            config.sampleRate = 44100;
+            config.maxVoices = 8;
+            config.targetDriver = "n64";
+            auto nativeBank = std::make_shared<n64::N64NativeBank>(model->nativeBank);
+            config.material = nativeBank;
+            akseq::play::N64Renderer renderer(config);
+            std::string renderError;
+            const bool configured = renderer.configureFromPlan(plan, &renderError);
+            check(configured, "vocal: the N64 renderer configures the isolated vocal clip" +
+                                  (configured ? std::string() : " (" + renderError + ")"));
+            if (configured) {
+              const std::size_t frames = 44100;
+              std::vector<float> left(frames, 0.0f), right(frames, 0.0f);
+              renderer.render(left.data(), right.data(), frames);
+              double sum = 0.0;
+              double peak = 0.0;
+              for (std::size_t i = 0; i < frames; ++i) {
+                sum += static_cast<double>(left[i]) * left[i] + static_cast<double>(right[i]) * right[i];
+                peak = std::max(peak, std::max(std::fabs(static_cast<double>(left[i])),
+                                               std::fabs(static_cast<double>(right[i]))));
+              }
+              const double rms = std::sqrt(sum / (2.0 * static_cast<double>(frames)));
+              std::printf("  vocal render: sample %d -> RMS %.5f, peak %.5f (%.1f dBFS)\n",
+                          firstVoice->resource, rms, peak,
+                          peak > 0.0 ? 20.0 * std::log10(peak) : -999.0);
+              check(rms > 0.005 && peak > 0.02,
+                    "vocal: the decoded vocal sample sounds through the N64 renderer");
+            }
+          }
+        }
+
+        // THE EXPORT: the vocal's five notes and samples survive the central hub->IT writer.
+        {
+          akseq::codec::akao::Sequence vocalExport = model->sequence;
+          vocalExport.tracks.clear();
+          vocalExport.trackBits = 0;
+          std::set<int> exported;
+          for (const n64::ConkerStreamedVoice& voice : model->streamedVoices) {
+            if (!voice.carried || voice.modelTrack < 0) continue;
+            if (!exported.insert(voice.modelTrack).second) continue;
+            vocalExport.tracks.push_back(model->sequence.tracks[static_cast<std::size_t>(voice.modelTrack)]);
+            if (vocalExport.tracks.size() <= 64) {
+              vocalExport.trackBits |= 1ull << (vocalExport.tracks.size() - 1);
+            }
+          }
+          akseq::codec::it::WriteOptions writeOptions;
+          writeOptions.songName = "Great Mighty Poo vocals";
+          akseq::codec::it::ExportReport exportReport;
+          auto bytes = akseq::codec::it::exportItFile(vocalExport, model->bank, nullptr, nullptr,
+                                                      writeOptions, &exportReport, nullptr);
+          check(bytes.ok(), "vocal: the vocal track exports to IT");
+          if (bytes.ok()) {
+            auto parsedModule = akseq::codec::it::readItFile(bytes.value);
+            check(parsedModule.ok(), "vocal: the exported vocal module re-parses");
+            if (parsedModule.ok()) {
+              const akseq::codec::it::Module& module = parsedModule.value;
+              std::printf("  vocal IT: %zu instrument(s), %zu sample(s), %zu pattern(s)\n",
+                          module.instruments.size(), module.samples.size(), module.patterns.size());
+              checkEq(static_cast<long long>(module.samples.size()), 5,
+                      "vocal: the export carries the five vocal samples");
+              long long noteCells = 0;
+              for (const akseq::codec::it::Pattern& pattern : module.patterns) {
+                if (!pattern.present) continue;
+                for (const akseq::codec::it::Row& row : pattern.rowsData) {
+                  for (const akseq::codec::it::Cell& cell : row.cells) {
+                    if (cell.note >= 0) ++noteCells;
+                  }
+                }
+              }
+              checkEq(noteCells, 5, "vocal: the export carries the five vocal notes");
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 
@@ -2384,6 +2785,7 @@ int main() {
   runSyntheticContainerSection();
   runSyntheticSequenceSection();
   runSyntheticBankSection();
+  runSyntheticMp3Section();
 
   const std::string root = fixtureRoot();
   const std::filesystem::path romPath =
