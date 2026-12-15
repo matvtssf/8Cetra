@@ -330,7 +330,8 @@ void Playback::beginTail() {
 }
 
 void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
-  if (sandboxPlaying_.load(std::memory_order_relaxed)) {
+  if (sandboxPlaying_.load(std::memory_order_relaxed) &&
+      !sandboxIsAudition_.load(std::memory_order_relaxed)) {
     std::unique_lock<std::mutex> lock(sandboxMutex_, std::try_to_lock);
     if (lock.owns_lock() && sandboxPlayer_ != nullptr) {
       sandboxPlayer_->render(interleaved, frames);
@@ -489,6 +490,8 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
     if (renderTarget_.player != nullptr) {
       scheduleMetronome(renderTarget_.player->positionFrames(), frames);
       renderTarget_.player->render(interleaved, frames);
+    } else {
+      std::fill_n(interleaved, frames * 2, std::int16_t{0});
     }
 
     // A CLICK IS AUDIBLE OVER THE SONG, which is what auditioning a key while a track plays means. Mixed
@@ -1132,6 +1135,14 @@ long long Playback::auditionTailEnergy() {
 }
 
 void Playback::stopAudition() {
+  if (sandboxIsAudition_.load(std::memory_order_relaxed) &&
+      sandboxPlaying_.load(std::memory_order_relaxed)) {
+    std::lock_guard<std::mutex> sLock(sandboxMutex_);
+    if (sandboxRenderer_ != nullptr) {
+      sandboxRenderer_->releaseAll();
+      sandboxOneShotReleased_.store(true, std::memory_order_relaxed);
+    }
+  }
   // UNIQUE_LOCK, not lock_guard: the key-off re-render below is the expensive part (a full 8 s Player
   // render), and AUDIT UI-04 is that it ran while holding the audio mutex -- stalling the device thread for
   // the whole render, which is audible exactly when the user asked for a smooth ring-out. The render now
@@ -1358,6 +1369,8 @@ void Playback::playSandbox(std::unique_ptr<akseq::play::Player> player) {
   {
     std::lock_guard<std::mutex> lock(sandboxMutex_);
     sandboxPlayer_ = std::move(player);
+    sandboxIsAudition_.store(false, std::memory_order_relaxed);
+    sandboxOneShotReleased_.store(false, std::memory_order_relaxed);
     sandboxPlaying_.store(true, std::memory_order_relaxed);
     ++sandboxPlayCount_;
   }
@@ -1366,6 +1379,8 @@ void Playback::playSandbox(std::unique_ptr<akseq::play::Player> player) {
 void Playback::stopSandbox() {
   std::lock_guard<std::mutex> lock(sandboxMutex_);
   sandboxPlaying_.store(false, std::memory_order_relaxed);
+  sandboxIsAudition_.store(false, std::memory_order_relaxed);
+  sandboxOneShotReleased_.store(false, std::memory_order_relaxed);
   sandboxPlayer_.reset();
   sandboxRenderer_.reset();
   sandboxRendererLabel_.clear();
@@ -1385,11 +1400,12 @@ void Playback::playSandboxRenderer(std::unique_ptr<akseq::play::Renderer> render
     return;
   }
   if (output_ == nullptr || !output_->isRunning()) startAudio();
-  // THE CALLBACK'S SCRATCH IS SIZED BEFORE THE RENDERER IS PUBLISHED (the audio path never allocates).
-  sandboxRendererLeft_.assign(8192, 0.0f);
-  sandboxRendererRight_.assign(8192, 0.0f);
+  const bool isSampleAudition = (loopEndTick < 0 && label == "GC/Wii source sample");
   {
     std::lock_guard<std::mutex> lock(sandboxMutex_);
+    // THE CALLBACK'S SCRATCH IS SIZED UNDER THE LOCK BEFORE THE RENDERER IS PUBLISHED (the audio path never allocates).
+    if (sandboxRendererLeft_.size() < 8192) sandboxRendererLeft_.assign(8192, 0.0f);
+    if (sandboxRendererRight_.size() < 8192) sandboxRendererRight_.assign(8192, 0.0f);
     sandboxPlayer_.reset();
     sandboxRenderer_ = std::move(renderer);
     // THE PREVIEW ANSWERS THE TRANSPORT'S REVERB BUTTONS EXACTLY LIKE THE LOADED SONG (2026-11-15 parity):
@@ -1404,6 +1420,8 @@ void Playback::playSandboxRenderer(std::unique_ptr<akseq::play::Renderer> render
     sandboxRendererLoopEndTick_ = loopEndTick;
     sandboxRendererFrames_.store(0, std::memory_order_relaxed);
     sandboxRendererWraps_.store(0, std::memory_order_relaxed);
+    sandboxOneShotReleased_.store(false, std::memory_order_relaxed);
+    sandboxIsAudition_.store(isSampleAudition, std::memory_order_relaxed);
     sandboxPlaying_.store(true, std::memory_order_relaxed);
     ++sandboxPlayCount_;
   }
@@ -1427,7 +1445,12 @@ std::string Playback::sandboxRendererReportForCheck() const {
 }
 
 bool Playback::isSandboxPlaying() const {
-  return sandboxPlaying_.load(std::memory_order_relaxed);
+  if (!sandboxPlaying_.load(std::memory_order_relaxed)) return false;
+  if (sandboxIsAudition_.load(std::memory_order_relaxed) &&
+      playing_.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  return true;
 }
 
 // THE SANDBOX PREVIEW'S VU STATE (the user, 2026-11-03: "Is there a way to make the VU meters play when a
@@ -1956,6 +1979,57 @@ int Playback::debugRenderMetronomePeak(int frames) {
 }
 
 void Playback::mixAudition(std::int16_t* interleaved, std::size_t frames) noexcept {
+  mixAuditionPcm(interleaved, frames);
+  mixSandboxAudition(interleaved, frames);
+}
+
+void Playback::mixSandboxAudition(std::int16_t* interleaved, std::size_t frames) noexcept {
+  if (!sandboxIsAudition_.load(std::memory_order_relaxed) ||
+      !sandboxPlaying_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  std::unique_lock<std::mutex> lock(sandboxMutex_, std::try_to_lock);
+  if (!lock.owns_lock() || sandboxRenderer_ == nullptr) return;
+  const std::size_t capacity =
+      std::min(frames, std::min(sandboxRendererLeft_.size(), sandboxRendererRight_.size()));
+  if (capacity == 0) return;
+
+  const std::int32_t endTick = sandboxRenderer_->lengthTicks();
+  const std::uint64_t endFrame = endTick > 0 ? sandboxRenderer_->frameAtTick(endTick) : 0;
+  if (endFrame > 0 && sandboxRendererFrames_.load(std::memory_order_relaxed) >= endFrame &&
+      !sandboxOneShotReleased_.exchange(true, std::memory_order_relaxed)) {
+    sandboxRenderer_->releaseAll();
+  }
+
+  std::fill_n(sandboxRendererLeft_.begin(), capacity, 0.0f);
+  std::fill_n(sandboxRendererRight_.begin(), capacity, 0.0f);
+  sandboxRenderer_->render(sandboxRendererLeft_.data(), sandboxRendererRight_.data(), capacity);
+
+  int peak = 0;
+  for (std::size_t frame = 0; frame < capacity; ++frame) {
+    const auto quantize = [](float value) {
+      return static_cast<int>(std::lround(std::clamp(value, -1.0f, 1.0f) * 32767.0f));
+    };
+    const int addL = quantize(sandboxRendererLeft_[frame]);
+    const int addR = quantize(sandboxRendererRight_[frame]);
+    peak = std::max(peak, std::max(std::abs(addL), std::abs(addR)));
+    const int left = static_cast<int>(interleaved[frame * 2]) + addL;
+    const int right = static_cast<int>(interleaved[frame * 2 + 1]) + addR;
+    interleaved[frame * 2] = static_cast<std::int16_t>(std::clamp(left, -32768, 32767));
+    interleaved[frame * 2 + 1] = static_cast<std::int16_t>(std::clamp(right, -32768, 32767));
+  }
+  sandboxPeak_.store(std::max(sandboxPeak_.load(std::memory_order_relaxed), peak),
+                     std::memory_order_relaxed);
+  sandboxRendererFrames_.fetch_add(capacity, std::memory_order_relaxed);
+
+  if (sandboxOneShotReleased_.load(std::memory_order_relaxed) &&
+      sandboxRenderer_->soundingVoiceCount() == 0) {
+    sandboxPlaying_.store(false, std::memory_order_relaxed);
+    sandboxIsAudition_.store(false, std::memory_order_relaxed);
+  }
+}
+
+void Playback::mixAuditionPcm(std::int16_t* interleaved, std::size_t frames) noexcept {
   if (!auditionActive_.load(std::memory_order_relaxed)) return;
   // TRY-LOCK, NOT LOCK: this is the device thread (see `audio_output.h`). Losing the race to the UI thread
   // costs one buffer of attack, which is inaudible, and blocking here would be a priority inversion on the

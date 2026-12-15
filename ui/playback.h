@@ -1042,6 +1042,8 @@ void triggerMetronomeClick(int sound);
   // `renderForDevice`, so a click is heard whether the transport is playing, ringing out after a pause, or
   // stopped. Non-blocking: see the try-lock note on `playAudition`.
   void mixAudition(std::int16_t* interleaved, std::size_t frames) noexcept;
+  void mixAuditionPcm(std::int16_t* interleaved, std::size_t frames) noexcept;
+  void mixSandboxAudition(std::int16_t* interleaved, std::size_t frames) noexcept;
   // Start the ring-out: key everything off and let the voices and the reverb decay INTO THE OUTPUT for
   // `kTailSeconds`. The tail is heard, not computed and discarded — the first version made that mistake
   // and it was audibly identical to a hard cut.
@@ -1333,6 +1335,9 @@ void triggerMetronomeClick(int sound);
   std::int32_t sandboxRendererLoopStartTick_ = 0;
   std::int32_t sandboxRendererLoopEndTick_ = 0;
   std::atomic<bool> sandboxPlaying_{false};
+  // True when `sandboxRenderer_` holds a sample/instrument audition rather than a Song List song preview:
+  // sample auditions mix over playing music inside `mixAudition()` instead of preempting `playing_`.
+  std::atomic<bool> sandboxIsAudition_{false};
   int sandboxPlayCount_ = 0;
   std::atomic<int> sandboxPeak_{0};
   std::atomic<std::uint32_t> sandboxRendererWraps_{0};
