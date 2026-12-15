@@ -504,8 +504,16 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
     emit statusMessage(QString::fromStdString(
         akseq::loc::tr("keyboard.pressed",
                        {{"key", std::to_string(key)}, {"velocity", std::to_string(velocity)}})));
-    const int sampleId =
-        (keyboard_->sampleForKey(key) >= 0) ? keyboard_->sampleForKey(key) : panelSample_;
+    int sampleId = -1;
+    if (tab_ == 1) {
+      if (sampleView_ != nullptr && sampleView_->selectedSample() >= 0) {
+        sampleId = sampleView_->selectedSample();
+      } else {
+        sampleId = currentSampleId_ >= 0 ? currentSampleId_ : panelSample_;
+      }
+    } else {
+      sampleId = (keyboard_->sampleForKey(key) >= 0) ? keyboard_->sampleForKey(key) : panelSample_;
+    }
     if (sampleId >= 0) {
       // THE AUDITION'S ENVELOPE IS THE ARTICULATION'S OWN, which is what the old envelope pane showed:
       // the region/record envelope only applies while a strip is selected, and an audition is a raw press.
@@ -631,16 +639,18 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   // now the strips' editable knobs, and its curve is the preview above).
   sampleView_ = new SampleViewPane(theme_, details);
   sampleView_->setVisible(false);
+  sampleView_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
   connect(sampleView_, &SampleViewPane::sampleSelected, this, [this](int id) {
     // The user clicked a sample in the list. The pane has already shown its waveform; what follows from the
     // click is the sample the KEYBOARD numbers its keys with, and the preview when no map row is highlighted.
+    currentSampleId_ = id;
     panelSample_ = id;
     pushKeyboardAssignments();
     updateEnvelopePreview();
     if (tab_ == 1) showSample(id);
     updateSummary();
   });
-  detailColumn->addWidget(sampleView_);
+  detailColumn->addWidget(sampleView_, 1);
   // THE LOOP-START EDIT, PASSED UP RATHER THAN APPLIED. This panel holds a const view of the bank and the
   // shell owns it, so the panel reports the intent and the shell does the edit -- the same split the pane
   // documents, kept in one direction so there is exactly one writer to the bank.
@@ -654,10 +664,12 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
             emit pwmPulseSettingsEdited(minDuty, maxDuty, lfoHz, updateHz);
           });
 
-  // THE PANE'S SLACK BELONGS AT THE BOTTOM. Every section above is sized to its content (the keyboard and
-  // the strips by geometry, the key map by its row count); without this stretch the vertical space was
-  // shared out among them, and a pane with little content stretched the keyboard into a tall box.
-  detailColumn->addStretch(1);
+  // THE PANE'S SLACK BELONGS AT THE BOTTOM on the Instruments tab; on the Samples tab `detailBottomSpacer_`
+  // is hidden so `sampleView_` (and its right-hand sample list) stretches to the bottom of the pane.
+  detailBottomSpacer_ = new QWidget(details);
+  detailBottomSpacer_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
+  detailBottomSpacer_->setAttribute(Qt::WA_TransparentForMouseEvents);
+  detailColumn->addWidget(detailBottomSpacer_, 1);
 
   detailScroll->setWidget(details);
 
@@ -1086,14 +1098,25 @@ void InstrumentPanel::pushSampleList() {
     entries.push_back({sample.id, label, tip});
   }
   sampleView_->setSampleList(entries);
-  // The highlighted row is the sample the pane has RESOLVED to show, which is the instrument's own sample
-  // while an instrument is selected (docs/19 item 4).
-  sampleView_->setSelectedSample(panelSample_);
+  // The highlighted row is the sample the pane has RESOLVED to show: on tab 1 that is `currentSampleId_`
+  // when valid, and on tab 0 it is the instrument's resolved sample `panelSample_`.
+  sampleView_->setSelectedSample(tab_ == 1 && currentSampleId_ >= 0 ? currentSampleId_ : panelSample_);
 }
 
 void InstrumentPanel::pushKeyboardAssignments() {
   if (keyboard_ == nullptr) return;
   std::vector<KeyboardPane::KeyAssignment> ranges;
+  if (tab_ == 1) {
+    const int activeSample = (sampleView_ != nullptr && sampleView_->selectedSample() >= 0)
+                                 ? sampleView_->selectedSample()
+                                 : (currentSampleId_ >= 0 ? currentSampleId_ : panelSample_);
+    if (activeSample >= 0) {
+      ranges.push_back({KeyboardPane::kFirstKey, KeyboardPane::kFirstKey + KeyboardPane::kKeyCount - 1,
+                        activeSample});
+    }
+    keyboard_->setKeyAssignments(ranges);
+    return;
+  }
   const akseq::config::Instrument* instrument = selectedInstrument();
   if (instrument != nullptr && instrument->kind == akseq::config::InstrumentKind::Drum &&
       !instrument->drumRecords.empty()) {
@@ -1170,14 +1193,18 @@ void InstrumentPanel::selectPwmSampleForCheck() {
     if (bank_->articulations[i].spuStart != pwmStart) continue;
     const int index = static_cast<int>(i);
     setTab(1);
+    currentSampleId_ = index;
+    panelSample_ = index;
     sampleView_->setArticulation(index);
     sampleView_->setSelectedSample(index);
+    pushKeyboardAssignments();
     return;
   }
 }
 
 void InstrumentPanel::setTab(int tab) {
   if (tab_ == tab) return;
+  const int prevInstrumentRow = instrumentRow_;
   tab_ = tab;
   // THE SAMPLE LIST IS NOT IN THIS PANEL'S LEFT COLUMN ANY MORE (docs/19 item 4). On the Samples tab the
   // list column would be a second copy of the list the sample view already shows in its own left column, so
@@ -1187,18 +1214,47 @@ void InstrumentPanel::setTab(int tab) {
   applyColumnVisibility();
   if (typeBlock_ != nullptr) typeBlock_->setVisible(tab_ == 0);
   if (sampleView_ != nullptr) sampleView_->setVisible(tab_ == 1);
+  if (detailBottomSpacer_ != nullptr) detailBottomSpacer_->setVisible(tab_ == 0);
   // THE FF8/FF9 STANDARD'S TWO SECTIONS LIVE ON THE INSTRUMENTS TAB, exactly as the Type switch does.
   // They describe one instrument's map and one driver's capability table, which are instrument-tab facts;
   // on the Samples tab they would be describing a sample selection they do not follow.
   if (keyMapSection_ != nullptr) keyMapSection_->setVisible(tab_ == 0);
   if (destinationsButton_ != nullptr) destinationsButton_->setVisible(tab_ == 0);
   rebuildList();
-  // The Samples tab opens on a sample rather than on nothing, for the reason recorded in `setBank`: this
-  // tab's list belongs to the sample view, so it has no `setCurrentRow(0)` of its own to run.
-  if (tab_ == 1 && currentSampleId_ < 0 && !model_.samples.empty()) {
-    showSample(model_.samples.front().id);
+  if (tab_ == 1) {
+    const bool validModelSample =
+        currentSampleId_ >= 0 && model_.sampleById(currentSampleId_) != nullptr;
+    const bool validBankSample =
+        currentSampleId_ >= 0 && bank_ != nullptr &&
+        currentSampleId_ < static_cast<int>(bank_->articulationCount());
+    const int targetId = (validModelSample || validBankSample)
+                             ? currentSampleId_
+                             : (!model_.samples.empty() ? model_.samples.front().id : -1);
+    if (targetId >= 0 && model_.sampleById(targetId) != nullptr) {
+      showSample(targetId);
+    } else if (targetId >= 0) {
+      currentSampleId_ = targetId;
+      showResolvedSample(targetId);
+      if (sampleView_ != nullptr) sampleView_->setSelectedSample(targetId);
+    } else {
+      pushKeyboardAssignments();
+    }
+  } else {
+    const int keepRow = (prevInstrumentRow >= 0 && prevInstrumentRow < list_->count())
+                            ? prevInstrumentRow
+                            : (list_->count() > 0 ? 0 : -1);
+    if (keepRow >= 0) {
+      if (list_->currentRow() != keepRow) {
+        list_->setCurrentRow(keepRow);
+      } else {
+        showInstrument(keepRow);
+      }
+    } else {
+      pushKeyboardAssignments();
+    }
   }
   updateMapButtons();
+  updateInstrumentTuningWidgets();
   // THE GAIN READOUT IS AN INSTRUMENTS-TAB FACT, so a tab change shows or hides it with the rest of that
   // tab's block (the Samples tab has no instrument GAIN to state).
   updateGainReadout();
@@ -1469,9 +1525,9 @@ void InstrumentPanel::showInstrument(int row) {
   // selection would be read as this instrument's.
   const int firstSample = instrument.samples.empty() ? -1 : instrument.samples.front();
   showResolvedSample(firstSample);
-  // THE HIGHLIGHTED SAMPLE IS THE ONE THE INSTRUMENT USES (docs/19 item 4), so the sample list follows the
-  // instrument rather than keeping whatever the previous instrument had selected.
-  if (sampleView_ != nullptr) sampleView_->setSelectedSample(firstSample);
+  // Preserve tab 1's own selected sample once the user has chosen one; otherwise seed it with the
+  // instrument's first sample.
+  if (sampleView_ != nullptr && currentSampleId_ < 0) sampleView_->setSelectedSample(firstSample);
   // THE FF8/FF9 STANDARD FOLLOWS THE SELECTION, and this is the one place it is rebuilt from: the key map
   // is this instrument's own regions/records, and the destination table's column depends on its kind.
   // The rebuild happens now, after `loading_` is back false and the model is settled — never from inside a
@@ -1495,18 +1551,10 @@ void InstrumentPanel::showResolvedSample(int sampleId) {
   updateEnvelopePreview();
   if (sampleView_ != nullptr) {
     // The MODEL's half of the metadata under the waveform: the GM patch and bank, which are documentation
-    // rather than hardware. The pane composes the hardware lines itself.
+    // rather than hardware. The pane composes the hardware cells itself.
     const akseq::config::Sample* sample = model_.sampleById(sampleId);
-    sampleView_->setMetadataExtra(
-        sample == nullptr
-            ? QString()
-            : QStringLiteral("%1 %2   %3 %4")
-                  .arg(QString::fromStdString(akseq::loc::tr("instrument.gmpatch")))
-                  .arg(sample->generalMidiPatch < 0
-                           ? QString::fromStdString(akseq::loc::tr("instrument.gm.unset"))
-                           : QString::number(sample->generalMidiPatch))
-                  .arg(QString::fromStdString(akseq::loc::tr("instrument.gmbank")))
-                  .arg(sample->generalMidiBank));
+    sampleView_->setModelMetadata(sample == nullptr ? -1 : sample->generalMidiPatch,
+                                  sample == nullptr ? -1 : sample->generalMidiBank);
     sampleView_->setArticulation(sampleId);
   }
   // The keys carry this sample's number, over the whole keyboard (docs/19 items 3 and 4).

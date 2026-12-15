@@ -3714,7 +3714,12 @@ void MainWindow::buildUi() {
           [this](const QString& text) { statusBar()->showMessage(text, 5000); });
   connect(instruments_, &InstrumentPanel::auditionRequested, this,
           [this](int sampleId, int key, int velocity, const std::array<std::uint8_t, 8>& adsr) {
-            if (!nativeSamples_.empty() && driverId_ == "gc") {
+            const bool isNative = std::any_of(
+                nativeSamples_.begin(), nativeSamples_.end(),
+                [sampleId](const SampleViewPane::NativeSample& s) { return s.id == sampleId; });
+            if (isNative &&
+                (driverId_ == "gc" || playback_.sharedBank() == nullptr || sampleId < 0 ||
+                 static_cast<std::size_t>(sampleId) >= playback_.sharedBank()->articulationCount())) {
               auditionNativeSample(sampleId, key, velocity);
               return;
             }
@@ -40910,6 +40915,7 @@ bool MainWindow::auditionNativeSampleForCheck(int index, int key, std::string* r
 void MainWindow::syncInstrumentPanelBank() {
   if (instruments_ == nullptr) return;
   applyInstrumentPaneModel();
+  applyInstrumentPanelContext();
 }
 
 void MainWindow::refreshModelViewsForEdit() {
@@ -44079,20 +44085,57 @@ std::vector<std::string> MainWindow::auditionSelfTest() {
     instruments_->auditionKeyPressForCheck(key, 100);
     const int instAfter = playback_.auditionCount();
     const int instPeak = playback_.auditionPeak();
+    const int instProgram = playback_.lastAuditionProgram();
     instruments_->auditionKeyReleaseForCheck(key);
     const bool instSounded = (instAfter > instBefore) && (instPeak > 0);
     out.push_back(std::string("instrument tab audition: ") + (instSounded ? "PASS" : "FAIL") +
-                  ": instrument tab keyboard started note (peak=" + std::to_string(instPeak) + ")");
+                  ": instrument tab keyboard started note (sample=" + std::to_string(instProgram) +
+                  " peak=" + std::to_string(instPeak) + ")");
 
     instruments_->setTab(1);
+    instruments_->selectSampleForCheck(0);
     const int sampBefore = playback_.auditionCount();
     instruments_->auditionKeyPressForCheck(key, 100);
     const int sampAfter = playback_.auditionCount();
     const int sampPeak = playback_.auditionPeak();
+    const int samp0Program = playback_.lastAuditionProgram();
     instruments_->auditionKeyReleaseForCheck(key);
-    const bool sampSounded = (sampAfter > sampBefore) && (sampPeak > 0);
+    const bool sampSounded = (sampAfter > sampBefore) && (sampPeak > 0) && (samp0Program == 0);
     out.push_back(std::string("sample tab audition: ") + (sampSounded ? "PASS" : "FAIL") +
-                  ": sample tab keyboard started note (peak=" + std::to_string(sampPeak) + ")");
+                  ": sample tab keyboard started sample 0 (actual=" + std::to_string(samp0Program) +
+                  " peak=" + std::to_string(sampPeak) + ")");
+
+    if (playback_.sharedBank() != nullptr && playback_.sharedBank()->articulationCount() >= 4) {
+      instruments_->selectSampleForCheck(3);
+      const int s3Before = playback_.auditionCount();
+      instruments_->auditionKeyPressForCheck(key, 100);
+      const int s3After = playback_.auditionCount();
+      const int s3Peak = playback_.auditionPeak();
+      const int s3Program = playback_.lastAuditionProgram();
+      instruments_->auditionKeyReleaseForCheck(key);
+      const bool s3Ok = (s3After > s3Before) && (s3Peak > 0) && (s3Program == 3);
+      out.push_back(std::string("sample tab selection audition: ") + (s3Ok ? "PASS" : "FAIL") +
+                    ": sample 3 highlighted -> played sample " + std::to_string(s3Program) +
+                    " (peak=" + std::to_string(s3Peak) + ")");
+
+      instruments_->setTab(0);
+      instruments_->auditionKeyPressForCheck(key, 100);
+      const int backInstProgram = playback_.lastAuditionProgram();
+      instruments_->auditionKeyReleaseForCheck(key);
+      const bool backInstOk = (backInstProgram == instProgram);
+      out.push_back(std::string("instrument tab isolation: ") + (backInstOk ? "PASS" : "FAIL") +
+                    ": returning to tab 0 restored sample " + std::to_string(backInstProgram) +
+                    " (expected " + std::to_string(instProgram) + ")");
+
+      instruments_->setTab(1);
+      instruments_->auditionKeyPressForCheck(key, 100);
+      const int backSampProgram = playback_.lastAuditionProgram();
+      instruments_->auditionKeyReleaseForCheck(key);
+      const bool backSampOk = (backSampProgram == 3);
+      out.push_back(std::string("sample tab isolation: ") + (backSampOk ? "PASS" : "FAIL") +
+                    ": returning to tab 1 preserved sample " + std::to_string(backSampProgram) +
+                    " (expected 3)");
+    }
   }
   // AUDIT UI-04 REGRESSION: THE KEY-OFF RENDER IS OFF-THREAD NOW, AND THIS DRIVES IT. A reverb audition is
   // started through the same entry point the mapping modal uses, stopped immediately, and then the mixer is

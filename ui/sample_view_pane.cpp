@@ -6,6 +6,8 @@
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
+#include <QFontMetrics>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QListWidget>
@@ -30,13 +32,33 @@ namespace {
 // "maximized to its column"), the sample list is the narrow RIGHT-hand column, and the metadata sits UNDER
 // the waveform where the numbers belong to the picture above them.
 constexpr int kWaveMinWidth = 320;
-constexpr int kWaveMinHeight = 132;
-// The waveform's own ceiling. It is the pane's main column, so it takes the WIDTH it is given; its height is
-// capped because the envelope and the keyboard share the same window, and a pane that grows without limit is a
-// pane that hides the two below it.
-constexpr int kWaveMaxHeight = 200;
+constexpr int kWaveMinHeight = 148;
+constexpr int kWaveMaxHeight = 188;
 constexpr int kListWidth = 260;
 constexpr int kListMinHeight = 120;
+
+QString formatMidiKey(int key) {
+  if (key < 0 || key > 127) return QStringLiteral("—");
+  static constexpr const char* kNoteNames[12] = {"C",  "C#", "D",  "D#", "E",  "F",
+                                                 "F#", "G",  "G#", "A",  "A#", "B"};
+  const int octave = (key / 12) - 1;
+  return QStringLiteral("%1 (%2%3)")
+      .arg(key)
+      .arg(QLatin1String(kNoteNames[key % 12]))
+      .arg(octave);
+}
+
+QString formatSampleRateKhz(int hz) {
+  if (hz <= 0) return QStringLiteral("—");
+  if (hz % 1000 == 0) return QStringLiteral("%1 kHz").arg(hz / 1000);
+  const int decimals = (hz % 100 == 0) ? 1 : 2;
+  return QStringLiteral("%1 kHz").arg(static_cast<double>(hz) / 1000.0, 0, 'f', decimals);
+}
+
+QString formatFineTuneCents(int cents) {
+  return cents > 0 ? QStringLiteral("+%1 cents").arg(cents)
+                   : QStringLiteral("%1 cents").arg(cents);
+}
 }  // namespace
 
 // The waveform, as its own widget so the LAYOUT places it. See the `wave_` member's comment for why it is
@@ -51,7 +73,7 @@ class SampleWave : public QWidget {
     // the keyboard below the fold, which is the same defect as a pane nobody can see.
     setMinimumSize(kWaveMinWidth, kWaveMinHeight);
     setMaximumHeight(kWaveMaxHeight);
-    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
   }
 
   void setTheme(const Theme& theme) {
@@ -60,11 +82,12 @@ class SampleWave : public QWidget {
   }
 
   void setData(const std::vector<std::int16_t>* samples, int loopStart, int loopEnd,
-               std::uint32_t startAddress, std::uint32_t loopStartAddress,
+               bool loopRepeats, std::uint32_t startAddress, std::uint32_t loopStartAddress,
                std::uint32_t loopEndAddress) {
     samples_ = samples;
     loopStart_ = loopStart;
     loopEnd_ = loopEnd;
+    loopRepeats_ = loopRepeats;
     startAddress_ = startAddress;
     loopStartAddress_ = loopStartAddress;
     loopEndAddress_ = loopEndAddress;
@@ -79,6 +102,7 @@ class SampleWave : public QWidget {
   const std::vector<std::int16_t>* samples_ = nullptr;
   int loopStart_ = -1;
   int loopEnd_ = -1;
+  bool loopRepeats_ = false;
   std::uint32_t startAddress_ = 0;
   std::uint32_t loopStartAddress_ = 0;
   std::uint32_t loopEndAddress_ = 0;
@@ -86,6 +110,7 @@ class SampleWave : public QWidget {
 
 SampleViewPane::SampleViewPane(const Theme& theme, QWidget* parent) : QWidget(parent) {
   theme_ = theme;
+  setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 
   auto* column = new QVBoxLayout(this);
   column->setContentsMargins(0, 0, 0, 0);
@@ -100,61 +125,87 @@ SampleViewPane::SampleViewPane(const Theme& theme, QWidget* parent) : QWidget(pa
   column->addWidget(heading_);
 
   // THE TWO COLUMNS. The waveform takes the width it is given (left), the list is the narrow right-hand
-  // column, and the metadata sits under the waveform.
+  // column extending to the bottom of the pane, and the structured metadata card sits under the waveform,
+  // leaving clean open workspace below for future sample-editing / platform-downgrade tools.
   auto* row = new QHBoxLayout();
-  row->setContentsMargins(metrics::kPad, 0, metrics::kPad, 0);
+  row->setContentsMargins(metrics::kPad, 0, metrics::kPad, metrics::kPad);
   row->setSpacing(metrics::kPad);
 
   auto* waveColumn = new QVBoxLayout();
   waveColumn->setContentsMargins(0, 0, 0, 0);
-  waveColumn->setSpacing(2);
+  waveColumn->setSpacing(metrics::kPadSmall);
   auto* wave = new SampleWave(theme_, this);
   wave_ = wave;
-  waveColumn->addWidget(wave_, 1);
-  // The line that names what is on screen, then the hardware numbers — both UNDER the waveform, where the
-  // user asked for the metadata.
-  title_ = new QLabel(this);
+  wave_->setFixedHeight(184);
+  waveColumn->addWidget(wave_, 0);
+
+  // Structured metadata card under the waveform: title + loop-start control on the header row,
+  // separated by a hairline from an aligned 2x4 key/value grid.
+  metaCard_ = new QWidget(this);
+  metaCard_->setObjectName(QStringLiteral("sampleMetaCard"));
+  auto* cardLayout = new QVBoxLayout(metaCard_);
+  cardLayout->setContentsMargins(metrics::kPad, metrics::kPadSmall + 2, metrics::kPad, metrics::kPadSmall + 2);
+  cardLayout->setSpacing(metrics::kPadSmall);
+
+  auto* cardHeader = new QHBoxLayout();
+  cardHeader->setContentsMargins(0, 0, 0, 0);
+  cardHeader->setSpacing(metrics::kPad);
+  title_ = new QLabel(metaCard_);
   title_->setObjectName(QStringLiteral("sampleTitle"));
   title_->setWordWrap(true);
   title_->setText(QString::fromStdString(akseq::loc::tr("instrument.sample")));
-  waveColumn->addWidget(title_);
-  metadata_ = new QLabel(this);
-  metadata_->setObjectName(QStringLiteral("sampleMeta"));
-  metadata_->setWordWrap(true);
-  metadata_->setFont(theme_.uiFont(-1));
-  waveColumn->addWidget(metadata_);
+  cardHeader->addWidget(title_, 1);
 
-  // ---- THE LOOP-START CONTROL, UNDER THE METADATA IT BELONGS WITH ------------------------------
-  //
-  // The user: *"you need to give me looping controls in the sample menu so I can fiddle with the sample
-  // looping"*, then narrowed to **"all I need is loop start."** One row: a label and a spin box holding the
-  // repeat address in SPU 16-byte blocks, which is the only granularity the hardware's register has. The
-  // waveform above it already marks the loop, so the control and the picture move together.
-  {
-    auto* loopRow = new QHBoxLayout();
-    loopRow->setContentsMargins(0, 0, 0, 0);
-    loopRow->setSpacing(metrics::kPad);
-    loopStartLabel_ = new QLabel(this);
-    loopStartLabel_->setObjectName(QStringLiteral("sampleLoopStartLabel"));
-    loopStartLabel_->setText(QString::fromStdString(akseq::loc::tr("sample.loopStart")));
-    loopStartLabel_->setFont(theme_.uiFont(-1));
-    loopRow->addWidget(loopStartLabel_);
-    loopStartSpin_ = new QSpinBox(this);
-    loopStartSpin_->setObjectName(QStringLiteral("sampleLoopStart"));
-    loopStartSpin_->setRange(0, 65535);
-    loopStartSpin_->setKeyboardTracking(false);
-    loopStartSpin_->setToolTip(QString::fromStdString(akseq::loc::tr("sample.loopStart.hint")));
-    loopRow->addWidget(loopStartSpin_);
-    // WRITTEN FROM INSIDE `setArticulation`, so the pane must not treat its own update as the user's edit --
-    // without the guard, selecting a sample would emit an edit for the value it had just read.
-    QObject::connect(loopStartSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this,
-                     [this](int block) {
-                       if (loopStartSyncing_) return;
-                       emit loopStartEdited(articulationId_, block);
-                     });
-    loopRow->addStretch(1);
-    waveColumn->addLayout(loopRow);
-  }
+  loopStartLabel_ = new QLabel(metaCard_);
+  loopStartLabel_->setObjectName(QStringLiteral("sampleMetaKey"));
+  loopStartLabel_->setText(QString::fromStdString(akseq::loc::tr("sample.loopStart")));
+  cardHeader->addWidget(loopStartLabel_, 0, Qt::AlignVCenter);
+  loopStartSpin_ = new ValueSpin(theme_, metaCard_);
+  loopStartSpin_->setObjectName(QStringLiteral("valueSpin"));
+  loopStartSpin_->configure(0, 65535, 0, -1);
+  loopStartSpin_->setFixedWidth(92);
+  loopStartSpin_->setToolTip(QString::fromStdString(akseq::loc::tr("sample.loopStart.hint")));
+  loopStartSpin_->setChanged([this](int block) {
+    if (loopStartSyncing_) return;
+    emit loopStartEdited(articulationId_, block);
+  });
+  cardHeader->addWidget(loopStartSpin_, 0, Qt::AlignVCenter);
+  cardLayout->addLayout(cardHeader);
+
+  metaDivider_ = new QWidget(metaCard_);
+  metaDivider_->setObjectName(QStringLiteral("sampleMetaDivider"));
+  metaDivider_->setFixedHeight(1);
+  cardLayout->addWidget(metaDivider_);
+
+  auto* metaGrid = new QGridLayout();
+  metaGrid->setContentsMargins(0, 2, 0, 0);
+  metaGrid->setHorizontalSpacing(metrics::kPad * 2);
+  metaGrid->setVerticalSpacing(metrics::kPadSmall);
+  const auto addMetaCell = [&](int r, int c, const char* keyName, QLabel*& keyLabel, QLabel*& valLabel) {
+    auto* cell = new QVBoxLayout();
+    cell->setContentsMargins(0, 0, 0, 0);
+    cell->setSpacing(1);
+    keyLabel = new QLabel(QString::fromStdString(akseq::loc::tr(keyName)), metaCard_);
+    keyLabel->setObjectName(QStringLiteral("sampleMetaKey"));
+    valLabel = new QLabel(QStringLiteral("—"), metaCard_);
+    valLabel->setObjectName(QStringLiteral("sampleMetaVal"));
+    valLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    cell->addWidget(keyLabel);
+    cell->addWidget(valLabel);
+    metaGrid->addLayout(cell, r, c);
+  };
+  addMetaCell(0, 0, "instrument.marker.start", metaKeyStart_, metaValStart_);
+  addMetaCell(0, 1, "instrument.marker.loopstart", metaKeyLoopStart_, metaValLoopStart_);
+  addMetaCell(0, 2, "instrument.marker.loopend", metaKeyLoopEnd_, metaValLoopEnd_);
+  addMetaCell(0, 3, "instrument.samples.count", metaKeyCount_, metaValCount_);
+  addMetaCell(1, 0, "instrument.unity", metaKeyUnity_, metaValUnity_);
+  addMetaCell(1, 1, "instrument.finetune", metaKeyFine_, metaValFine_);
+  addMetaCell(1, 2, "instrument.gmpatch", metaKeyGmPatch_, metaValGmPatch_);
+  addMetaCell(1, 3, "instrument.gmbank", metaKeyGmBank_, metaValGmBank_);
+  for (int c = 0; c < 4; ++c) metaGrid->setColumnStretch(c, 1);
+  cardLayout->addLayout(metaGrid);
+
+  waveColumn->addWidget(metaCard_, 0);
 
   // --- Chrono Trigger PWM Pulse settings (WP-I) ---
   {
@@ -234,11 +285,13 @@ SampleViewPane::SampleViewPane(const Theme& theme, QWidget* parent) : QWidget(pa
     pwmBox_->setVisible(false);
     waveColumn->addWidget(pwmBox_);
   }
+  // Open workspace below the metadata card reserved for future sample-editing / platform-downgrade tools.
+  waveColumn->addStretch(1);
   row->addLayout(waveColumn, 1);
 
   auto* listColumn = new QVBoxLayout();
   listColumn->setContentsMargins(0, 0, 0, 0);
-  listColumn->setSpacing(2);
+  listColumn->setSpacing(metrics::kPadSmall);
   listHeading_ = new QLabel(this);
   listHeading_->setObjectName(QStringLiteral("sectionHeader"));
   listHeading_->setText(QString::fromStdString(akseq::loc::tr("pane.samples")));
@@ -296,7 +349,6 @@ SampleViewPane::SampleViewPane(const Theme& theme, QWidget* parent) : QWidget(pa
   // "maximized to its column" is the layout's rule rather than the waveform's own fixed size. Anything left
   // over would have been a third column of nothing.
   column->addLayout(row, 1);
-  column->addStretch(0);
 
   // The left column's own selection IS the selection: clicking a row shows that sample and tells the caller,
   // which is what puts the sample's number on the keyboard.
@@ -338,6 +390,20 @@ void SampleViewPane::retranslate() {
   if (pwmUpdateLabel_ != nullptr) {
     pwmUpdateLabel_->setText(QString::fromStdString(akseq::loc::tr("sample.pwm.updateHz")));
   }
+  if (loopStartLabel_ != nullptr) {
+    loopStartLabel_->setText(QString::fromStdString(akseq::loc::tr("sample.loopStart")));
+  }
+  if (loopStartSpin_ != nullptr) {
+    loopStartSpin_->setToolTip(QString::fromStdString(akseq::loc::tr("sample.loopStart.hint")));
+  }
+  if (metaKeyStart_ != nullptr) metaKeyStart_->setText(QString::fromStdString(akseq::loc::tr("instrument.marker.start")));
+  if (metaKeyLoopStart_ != nullptr) metaKeyLoopStart_->setText(QString::fromStdString(akseq::loc::tr("instrument.marker.loopstart")));
+  if (metaKeyLoopEnd_ != nullptr) metaKeyLoopEnd_->setText(QString::fromStdString(akseq::loc::tr("instrument.marker.loopend")));
+  if (metaKeyCount_ != nullptr) metaKeyCount_->setText(QString::fromStdString(akseq::loc::tr("instrument.samples.count")));
+  if (metaKeyUnity_ != nullptr) metaKeyUnity_->setText(QString::fromStdString(akseq::loc::tr("instrument.unity")));
+  if (metaKeyFine_ != nullptr) metaKeyFine_->setText(QString::fromStdString(akseq::loc::tr("instrument.finetune")));
+  if (metaKeyGmPatch_ != nullptr) metaKeyGmPatch_->setText(QString::fromStdString(akseq::loc::tr("instrument.gmpatch")));
+  if (metaKeyGmBank_ != nullptr) metaKeyGmBank_->setText(QString::fromStdString(akseq::loc::tr("instrument.gmbank")));
   if (saveSampleBtn_ != nullptr) {
     saveSampleBtn_->setText(QString::fromStdString(akseq::loc::tr("sample.save")));
     saveSampleBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("sample.save.hint")));
@@ -353,21 +419,24 @@ void SampleViewPane::retranslate() {
     pushWave();
   } else {
     title_->setText(QString::fromStdString(akseq::loc::tr("instrument.sample")));
-    metadataHardware_.clear();
-    updateMetadata();
+    clear();
   }
   update();
 }
 
-void SampleViewPane::setMetadataExtra(const QString& text) {
-  metadataExtra_ = text;
-  updateMetadata();
+void SampleViewPane::setModelMetadata(int gmPatch, int gmBank) {
+  gmPatch_ = gmPatch;
+  gmBank_ = gmBank;
+  updateModelMetadataCells();
 }
 
-void SampleViewPane::updateMetadata() {
-  if (metadata_ == nullptr) return;
-  metadata_->setText(metadataExtra_.isEmpty() ? metadataHardware_
-                                              : metadataHardware_ + QStringLiteral("\n") + metadataExtra_);
+void SampleViewPane::updateModelMetadataCells() {
+  if (metaValGmPatch_ != nullptr) {
+    metaValGmPatch_->setText(gmPatch_ >= 0 ? QString::number(gmPatch_) : QStringLiteral("—"));
+  }
+  if (metaValGmBank_ != nullptr) {
+    metaValGmBank_->setText(gmBank_ >= 0 ? QString::number(gmBank_) : QStringLiteral("—"));
+  }
 }
 
 void SampleViewPane::setSampleList(const std::vector<Entry>& entries) {
@@ -415,25 +484,44 @@ int SampleViewPane::listCount() const { return list_ == nullptr ? 0 : list_->cou
 
 void SampleViewPane::setTheme(const Theme& theme) {
   theme_ = theme;
-  setStyleSheet(QStringLiteral(
-                    "QLabel { background: transparent; color: %1; }"
-                    "QLabel#panelHeader { color: %2; font-weight: bold; font-size: " AKSEQ_QSS_PX_13 "; text-transform: uppercase; }"
-                    "QLabel#sectionHeader { color: %1; font-weight: bold; font-size: " AKSEQ_QSS_PX_11 "; text-transform: uppercase; }"
-                    "QLabel#sampleTitle { color: %2; font-weight: bold; font-size: " AKSEQ_QSS_PX_13 "; }"
-                    "QLabel#sampleMeta { color: %1; font-size: " AKSEQ_QSS_PX_11 "; font-family: monospace; }"
-                    "QListWidget { background: %3; color: %2; border: 1px solid %5; border-radius: 5px; font-size: " AKSEQ_QSS_PX_12 "; selection-background-color: %6; selection-color: %7; outline: none; }"
-                    "QListWidget::item { padding: 5px 10px; border-bottom: 1px solid %8; color: %2; }"
-                    "QListWidget::item:hover { background: %4; color: %7; }"
-                    "QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active { background: %6; color: %7; font-weight: bold; }")
-                    .arg(theme_.textDim.name(),         // %1
-                         theme_.textPrimary.name(),     // %2
-                         theme_.paneBg.name(),          // %3
-                         theme_.panelAltBg.name(),      // %4
-                         theme_.border.name(),          // %5
-                         theme_.controlBgHover.name(),  // %6
-                         theme_.textOnAccent.name(),    // %7
-                         theme_.itemHairline.name(QColor::HexArgb)));  // %8
+  const QString baseSheet =
+      QStringLiteral(
+          "QLabel { background: transparent; color: %1; }"
+          "QLabel#panelHeader { color: %2; font-weight: bold; font-size: " AKSEQ_QSS_PX_13 "; text-transform: uppercase; }"
+          "QLabel#sectionHeader { color: %1; font-weight: bold; font-size: " AKSEQ_QSS_PX_11 "; text-transform: uppercase; }"
+          "QLabel#sampleTitle { color: %2; font-weight: bold; font-size: " AKSEQ_QSS_PX_13 "; }"
+          "QLabel#sampleMetaKey { color: %1; font-weight: 600; font-size: " AKSEQ_QSS_PX_10 "; text-transform: uppercase; }"
+          "QLabel#sampleMetaVal { color: %2; font-size: " AKSEQ_QSS_PX_12 "; font-family: monospace; }"
+          "QWidget#sampleMetaCard { background: %4; border: 1px solid %5; border-radius: 5px; }"
+          "QWidget#sampleMetaDivider { background: %8; }"
+          "QLineEdit#valueSpin { padding: 1px 2px; }"
+          "QListWidget { background: %3; color: %2; border: 1px solid %5; border-radius: 5px; font-size: " AKSEQ_QSS_PX_12 "; selection-background-color: %6; selection-color: %7; outline: none; }"
+          "QListWidget::item { padding: 5px 10px; border-bottom: 1px solid %8; color: %2; }"
+          "QListWidget::item:hover { background: %4; color: %7; }"
+          "QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active { background: %6; color: %7; font-weight: bold; }")
+          .arg(theme_.textDim.name(),                   // %1
+               theme_.textPrimary.name(),               // %2
+               theme_.paneBg.name(),                    // %3
+               theme_.panelAltBg.name(),                // %4
+               theme_.border.name(),                    // %5
+               theme_.controlBgHover.name(),            // %6
+               theme_.textOnAccent.name(),              // %7
+               theme_.itemHairline.name(QColor::HexArgb));  // %8
+  const QString buttonSheet =
+      QStringLiteral(
+          "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 4px; padding: 5px 10px; font-weight: 600; font-size: " AKSEQ_QSS_PX_11 "; }"
+          "QPushButton:hover { background: %4; color: %5; border-color: %6; }"
+          "QPushButton:disabled { color: %7; }")
+          .arg(theme_.controlBg.name(),       // %1
+               theme_.textPrimary.name(),     // %2
+               theme_.border.name(),          // %3
+               theme_.controlBgHover.name(),  // %4
+               theme_.textOnAccent.name(),    // %5
+               theme_.accent.name(),          // %6
+               theme_.textDim.name());        // %7
+  setStyleSheet(baseSheet + buttonSheet);
   if (listHeading_ != nullptr) listHeading_->setFont(theme_.uiFont(-1, true));
+  if (loopStartSpin_ != nullptr) loopStartSpin_->setTheme(theme);
   if (auto* wave = static_cast<SampleWave*>(wave_)) wave->setTheme(theme);
   update();
 }
@@ -548,17 +636,27 @@ void SampleViewPane::clear() {
   loopRepeats_ = false;
   loopAddress_ = 0;
   articulationId_ = -1;
+  gmPatch_ = -1;
+  gmBank_ = -1;
   title_->setText(QString::fromStdString(akseq::loc::tr("instrument.sample")));
-  metadataHardware_.clear();
-  updateMetadata();
+  const QString dash = QStringLiteral("—");
+  if (metaValStart_ != nullptr) metaValStart_->setText(dash);
+  if (metaValLoopStart_ != nullptr) metaValLoopStart_->setText(dash);
+  if (metaValLoopEnd_ != nullptr) metaValLoopEnd_->setText(dash);
+  if (metaValCount_ != nullptr) metaValCount_->setText(dash);
+  if (metaValUnity_ != nullptr) metaValUnity_->setText(dash);
+  if (metaValFine_ != nullptr) metaValFine_->setText(dash);
+  updateModelMetadataCells();
+  setLoopStartBlock(0, false);
+  if (pwmBox_ != nullptr) pwmBox_->setVisible(false);
   pushWave();
   update();
 }
 
 void SampleViewPane::pushWave() {
   if (auto* wave = static_cast<SampleWave*>(wave_)) {
-    wave->setData(&samples_, loopStart_, loopEnd_, addressOfIndex(0), addressOfIndex(loopStart_),
-                  addressOfIndex(loopEnd_));
+    wave->setData(&samples_, loopStart_, loopEnd_, loopRepeats_, addressOfIndex(0),
+                  addressOfIndex(loopStart_), addressOfIndex(loopEnd_));
   }
 }
 
@@ -606,24 +704,59 @@ void SampleViewPane::rebuild() {
     currentSampleRate_ = native.sampleRate > 0 ? native.sampleRate : 44100;
     sampleStartAddr_ = 0;
     sampleEndAddr_ = static_cast<std::uint32_t>(samples_.size() * 2);
-    title_->setText(QStringLiteral("  %1  %2 Hz  root %3")
-                        .arg(QString::fromStdString(akseq::loc::tr("instrument.sample")))
-                        .arg(native.sampleRate)
-                        .arg(native.rootKey));
-    metadataHardware_ = QStringLiteral("%1 Hz · root key %2 · %3 sample(s) · %4")
-                            .arg(native.sampleRate)
-                            .arg(native.rootKey)
-                            .arg(samples_.size())
-                            .arg(loopRepeats_ ? QStringLiteral("looped") : QStringLiteral("one-shot"));
-    updateMetadata();
+    if (loopRepeats_) {
+      const QString repeatSuffix = QStringLiteral(" (%1)").arg(
+          QString::fromStdString(akseq::loc::tr("sample.repeat")));
+      title_->setText(QString::fromStdString(akseq::loc::tr(
+          "sample.title.info",
+          {{"id", std::to_string(articulationId_)},
+           {"count", std::to_string(samples_.size())},
+           {"start", std::to_string(loopStart_)},
+           {"end", std::to_string(loopEnd_)},
+           {"repeat", repeatSuffix.toStdString()}})));
+    } else {
+      title_->setText(QStringLiteral("%1 %2 — %3 %4 · %5")
+                          .arg(QString::fromStdString(akseq::loc::tr("instrument.sample")))
+                          .arg(articulationId_)
+                          .arg(samples_.size())
+                          .arg(QString::fromStdString(akseq::loc::tr("instrument.samples.count")))
+                          .arg(QString::fromStdString(akseq::loc::tr("instrument.loop.none"))));
+    }
+    if (metaValStart_ != nullptr) metaValStart_->setText(QStringLiteral("PCM (0)"));
+    if (metaValLoopStart_ != nullptr) {
+      metaValLoopStart_->setText(loopRepeats_ ? QStringLiteral("#%1").arg(loopStart_) : QStringLiteral("—"));
+    }
+    if (metaValLoopEnd_ != nullptr) {
+      metaValLoopEnd_->setText(loopRepeats_ ? QStringLiteral("#%1").arg(loopEnd_) : QStringLiteral("—"));
+    }
+    if (metaValCount_ != nullptr) {
+      metaValCount_->setText(QStringLiteral("%1 · %2").arg(samples_.size()).arg(formatSampleRateKhz(currentSampleRate_)));
+    }
+    if (metaValUnity_ != nullptr) metaValUnity_->setText(formatMidiKey(native.rootKey));
+    if (metaValFine_ != nullptr) metaValFine_->setText(formatFineTuneCents(0));
+    updateModelMetadataCells();
     setLoopStartBlock(loopStart_ >= 0 ? loopStart_ : 0, loopRepeats_);
+    if (pwmBox_ != nullptr) pwmBox_->setVisible(false);
     return;
   }
 
+  const auto clearHardwareCells = [this]() {
+    const QString dash = QStringLiteral("—");
+    if (metaValStart_ != nullptr) metaValStart_->setText(dash);
+    if (metaValLoopStart_ != nullptr) metaValLoopStart_->setText(dash);
+    if (metaValLoopEnd_ != nullptr) metaValLoopEnd_->setText(dash);
+    if (metaValCount_ != nullptr) metaValCount_->setText(dash);
+    if (metaValUnity_ != nullptr) metaValUnity_->setText(dash);
+    if (metaValFine_ != nullptr) metaValFine_->setText(dash);
+    updateModelMetadataCells();
+    setLoopStartBlock(0, false);
+    if (pwmBox_ != nullptr) pwmBox_->setVisible(false);
+  };
+
   if (bank_ == nullptr || bank_->empty()) {
     emptyReason_ = QStringLiteral("no bank parsed");
-    title_->setText(QStringLiteral("  %1").arg(
-        QString::fromStdString(akseq::loc::tr("sample.title.nobank"))));
+    title_->setText(QString::fromStdString(akseq::loc::tr("sample.title.nobank")));
+    clearHardwareCells();
     return;
   }
   const int count = static_cast<int>(bank_->articulationCount());
@@ -631,7 +764,8 @@ void SampleViewPane::rebuild() {
     emptyReason_ = QStringLiteral("art %1 out of range (0..%2)")
                        .arg(articulationId_)
                        .arg(count - 1);
-    title_->setText(QStringLiteral("  %1").arg(QString::fromStdString(akseq::loc::tr("instrument.sample"))));
+    title_->setText(QString::fromStdString(akseq::loc::tr("instrument.sample")));
+    clearHardwareCells();
     return;
   }
 
@@ -650,16 +784,18 @@ void SampleViewPane::rebuild() {
   if (sampleBytes == nullptr || size == 0) {
     emptyReason_ = QStringLiteral("the %1 section has no sample bytes")
                        .arg(coll ? QStringLiteral("collection") : QStringLiteral("primary"));
-    title_->setText(QStringLiteral("  %1").arg(QString::fromStdString(
-        akseq::loc::tr("sample.title.nodata", {{"id", std::to_string(articulationId_)}}))));
+    title_->setText(QString::fromStdString(
+        akseq::loc::tr("sample.title.nodata", {{"id", std::to_string(articulationId_)}})));
+    clearHardwareCells();
     return;
   }
   if (art.spuStart < spuDest) {
     emptyReason_ = QStringLiteral("spuStart 0x%1 is below the section base 0x%2")
                        .arg(art.spuStart, 0, 16)
                        .arg(spuDest, 0, 16);
-    title_->setText(QStringLiteral("  %1").arg(QString::fromStdString(
-        akseq::loc::tr("sample.title.nodata", {{"id", std::to_string(articulationId_)}}))));
+    title_->setText(QString::fromStdString(
+        akseq::loc::tr("sample.title.nodata", {{"id", std::to_string(articulationId_)}})));
+    clearHardwareCells();
     return;
   }
   const std::size_t offset = art.spuStart - spuDest;
@@ -667,8 +803,9 @@ void SampleViewPane::rebuild() {
     emptyReason_ = QStringLiteral("spuStart offset 0x%1 is past the section size 0x%2")
                        .arg(offset, 0, 16)
                        .arg(size, 0, 16);
-    title_->setText(QStringLiteral("  %1").arg(QString::fromStdString(
-        akseq::loc::tr("sample.title.outside", {{"id", std::to_string(articulationId_)}}))));
+    title_->setText(QString::fromStdString(
+        akseq::loc::tr("sample.title.outside", {{"id", std::to_string(articulationId_)}})));
+    clearHardwareCells();
     return;
   }
 
@@ -763,41 +900,46 @@ void SampleViewPane::rebuild() {
   //
   // The repeat suffix is the `repeat` key wrapped in its own punctuation, so the WORD is translatable
   // while the fact that it is parenthesised stays a layout decision rather than a translation one.
-  const std::string repeatSuffix =
-      loopRepeats_ ? QStringLiteral(" (%1)")
-                         .arg(QString::fromStdString(akseq::loc::tr("sample.repeat")))
-                         .toStdString()
-                   : std::string();
-  title_->setText(QString::fromStdString(akseq::loc::tr(
-      "sample.title.info",
-      {{"id", std::to_string(articulationId_)},
-       {"count", std::to_string(samples_.size())},
-       {"start", std::to_string(loopStart_)},
-       {"end", std::to_string(loopEnd_)},
-       {"repeat", repeatSuffix}})));
+  if (loopRepeats_) {
+    const std::string repeatSuffix = QStringLiteral(" (%1)")
+                                         .arg(QString::fromStdString(akseq::loc::tr("sample.repeat")))
+                                         .toStdString();
+    title_->setText(QString::fromStdString(akseq::loc::tr(
+        "sample.title.info",
+        {{"id", std::to_string(articulationId_)},
+         {"count", std::to_string(samples_.size())},
+         {"start", std::to_string(loopStart_)},
+         {"end", std::to_string(loopEnd_)},
+         {"repeat", repeatSuffix}})));
+  } else {
+    title_->setText(QStringLiteral("%1 %2 — %3 %4 · %5")
+                        .arg(QString::fromStdString(akseq::loc::tr("instrument.sample")))
+                        .arg(articulationId_)
+                        .arg(samples_.size())
+                        .arg(QString::fromStdString(akseq::loc::tr("instrument.samples.count")))
+                        .arg(QString::fromStdString(akseq::loc::tr("instrument.loop.none"))));
+  }
 
-  // THE METADATA, UNDER THE WAVEFORM (the user's own request: "Please also put the sample meta data under
-  // it"). It used to be a "Sample Details" block in the INSTRUMENT pane, which docs/19 item 5 removed for
-  // duplicating this tab — this IS the tab it duplicated, so this is where it belongs: the numbers sit
-  // directly under the picture they describe.
-  //
-  // The three MARKER keys (`instrument.marker.start` / `.loopstart` / `.loopend`) label the three vertical
-  // markers the waveform draws, so the legend under the picture and the lines on it are the same three words.
-  // Every address comes from `addressOfIndex`, the same derivation the markers use, so the line under the
-  // picture and the label on it cannot point at two different bytes.
-  metadataHardware_ =
-      QStringLiteral("%1 0x%2   %3 0x%4   %5 0x%6\n%7 %8   %9 %10 cents")
-          .arg(QString::fromStdString(akseq::loc::tr("instrument.marker.start")))
-          .arg(addressOfIndex(0), 0, 16)
-          .arg(QString::fromStdString(akseq::loc::tr("instrument.marker.loopstart")))
-          .arg(addressOfIndex(loopStart_), 0, 16)
-          .arg(QString::fromStdString(akseq::loc::tr("instrument.marker.loopend")))
-          .arg(addressOfIndex(loopEnd_), 0, 16)
-          .arg(QString::fromStdString(akseq::loc::tr("instrument.unity")))
-          .arg(art.unityKey)
-          .arg(QString::fromStdString(akseq::loc::tr("instrument.finetune")))
-          .arg(art.fineTuneCents);
-  updateMetadata();
+  // Structured metadata cells directly under the waveform card header.
+  if (metaValStart_ != nullptr) {
+    metaValStart_->setText(QStringLiteral("0x%1").arg(addressOfIndex(0), 0, 16));
+  }
+  if (metaValLoopStart_ != nullptr) {
+    metaValLoopStart_->setText(loopRepeats_ ? QStringLiteral("0x%1").arg(addressOfIndex(loopStart_), 0, 16)
+                                            : QStringLiteral("—"));
+  }
+  if (metaValLoopEnd_ != nullptr) {
+    metaValLoopEnd_->setText(loopRepeats_ ? QStringLiteral("0x%1").arg(addressOfIndex(loopEnd_), 0, 16)
+                                          : QStringLiteral("—"));
+  }
+  if (metaValCount_ != nullptr) {
+    metaValCount_->setText(QStringLiteral("%1 · %2")
+                               .arg(samples_.size())
+                               .arg(formatSampleRateKhz(currentSampleRate_)));
+  }
+  if (metaValUnity_ != nullptr) metaValUnity_->setText(formatMidiKey(art.unityKey));
+  if (metaValFine_ != nullptr) metaValFine_->setText(formatFineTuneCents(art.fineTuneCents));
+  updateModelMetadataCells();
 
   // PWM Pulse UI visibility & sync: show when this bank has pwmPulse and selected sample is the PWM row
   if (pwmBox_ != nullptr) {
@@ -900,6 +1042,7 @@ void SampleWave::paintEvent(QPaintEvent* event) {
   // first version paired the decoded loop START index with the record's loop ADDRESS, so the marker read
   // "0x1030 #0" — an address 0x20 bytes past the point it was labelling. A marker's two numbers must describe
   // the same place.
+  std::vector<QRect> placedLabels;
   const auto marker = [&](const char* key, int sampleIndex, std::uint32_t address, const QColor& ink) {
     if (sampleIndex < 0 || n <= 0) return;
     const int x = plot.left() + sampleIndex * plot.width() / n;
@@ -909,14 +1052,30 @@ void SampleWave::paintEvent(QPaintEvent* event) {
                              .arg(QString::fromStdString(akseq::loc::tr(key)))
                              .arg(address, 0, 16)
                              .arg(sampleIndex);
-    const QRect box(x + 3, plot.top() + 2, 150, 11);
-    const QRect clamped = box.right() <= plot.right() ? box : QRect(x - 153, plot.top() + 2, 150, 11);
-    p.drawText(clamped, Qt::AlignLeft | Qt::AlignVCenter, text);
+    const QFontMetrics fm = p.fontMetrics();
+    const int textW = fm.horizontalAdvance(text) + 6;
+    const int textH = std::max(12, fm.height());
+    int textX = x + 4;
+    if (textX + textW > plot.right() - 2) {
+      textX = x - textW - 2;
+    }
+    textX = std::clamp(textX, plot.left() + 2, std::max(plot.left() + 2, plot.right() - textW - 1));
+    QRect labelRect(textX, plot.top() + 2, textW, textH);
+    for (int rowOffset = 0; rowOffset < 3; ++rowOffset) {
+      labelRect.moveTop(plot.top() + 2 + rowOffset * (textH + 1));
+      const bool overlaps = std::any_of(placedLabels.begin(), placedLabels.end(),
+                                        [&labelRect](const QRect& r) { return r.intersects(labelRect); });
+      if (!overlaps) break;
+    }
+    placedLabels.push_back(labelRect);
+    p.drawText(labelRect, Qt::AlignLeft | Qt::AlignVCenter, text);
   };
   marker("instrument.marker.start", 0, startAddress_, theme_.textFaint);
-  marker("instrument.marker.loopstart", loopStart_, loopStartAddress_, theme_.accentHover);
-  if (loopEnd_ > loopStart_) {
-    marker("instrument.marker.loopend", loopEnd_, loopEndAddress_, theme_.textFaint);
+  if (loopRepeats_) {
+    marker("instrument.marker.loopstart", loopStart_, loopStartAddress_, theme_.accentHover);
+    if (loopEnd_ > loopStart_) {
+      marker("instrument.marker.loopend", loopEnd_, loopEndAddress_, theme_.textFaint);
+    }
   }
 
   p.setPen(theme_.border);

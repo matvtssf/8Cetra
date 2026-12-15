@@ -22,6 +22,7 @@
 #pragma once
 
 #include "theme.h"
+#include "value_spin.h"
 
 #include "akseq/play/akao_bank.h"
 
@@ -97,11 +98,10 @@ class SampleViewPane : public QWidget {
   [[nodiscard]] int listCount() const;
 
   // THE METADATA UNDER THE WAVEFORM (the user: "The waveform view should be showing any sample loop start
-  // values. Please also put the sample meta data under it"). The pane composes the HARDWARE lines itself —
-  // the three addresses, the unity key and the fine tune are all the BANK's — and the caller adds the MODEL's
-  // line (the GM patch and bank, which are documentation rather than hardware) through this call. Two
-  // writers, one label, and the pane never has to hold the model to print a number the model owns.
-  void setMetadataExtra(const QString& text);
+  // values. Please also put the sample meta data under it"). The pane composes the hardware cells itself
+  // (addresses, sample count/rate, unity key, fine tune) and the caller supplies the model's GM patch/bank
+  // documentation through this call, so the pane never has to hold the model to print a number the model owns.
+  void setModelMetadata(int gmPatch, int gmBank);
   // The address a decoded sample INDEX sits at. One derivation, used by the metadata line under the waveform
   // and by the markers drawn on it, so a marker's address and its index cannot describe two different points.
   [[nodiscard]] std::uint32_t addressOfIndex(int sampleIndex) const;
@@ -159,8 +159,8 @@ class SampleViewPane : public QWidget {
   // Hand the decoded samples to the waveform widget. Pushed rather than pulled so this pane stays the single
   // owner of the data and the widget cannot read a half-rebuilt vector.
   void pushWave();
-  // Re-compose the label under the waveform from the two writers' fields.
-  void updateMetadata();
+  // Re-populate the model metadata cells (GM Patch / GM Bank) inside the card.
+  void updateModelMetadataCells();
   // Mark the row for `id` without emitting, for the reason `setSelectedSample` records.
   void selectRowSilently(int id);
 
@@ -176,7 +176,7 @@ class SampleViewPane : public QWidget {
   bool loopRepeats_ = false;
   // The loop-start control. `loopStartSpin_` is null until the pane is built, and it is guarded rather than
   // assumed because `setLoopStartBlock` is called from `setArticulation` during construction.
-  QSpinBox* loopStartSpin_ = nullptr;
+  ValueSpin* loopStartSpin_ = nullptr;
   QLabel* loopStartLabel_ = nullptr;
   bool loopStartSyncing_ = false;  // true while the pane writes INTO the control, so it does not echo back
   std::uint32_t sampleStartAddr_ = 0;
@@ -185,11 +185,28 @@ class SampleViewPane : public QWidget {
   // and the metadata can name both: a disagreement between them is a fact about the file, not a bug to hide.
   std::uint32_t loopAddress_ = 0;
   QString emptyReason_;
-  QString metadataHardware_;
-  QString metadataExtra_;
+  int gmPatch_ = -1;
+  int gmBank_ = -1;
   QLabel* heading_ = nullptr;
   QLabel* title_ = nullptr;
-  QLabel* metadata_ = nullptr;
+  QWidget* metaCard_ = nullptr;
+  QWidget* metaDivider_ = nullptr;
+  QLabel* metaKeyStart_ = nullptr;
+  QLabel* metaValStart_ = nullptr;
+  QLabel* metaKeyLoopStart_ = nullptr;
+  QLabel* metaValLoopStart_ = nullptr;
+  QLabel* metaKeyLoopEnd_ = nullptr;
+  QLabel* metaValLoopEnd_ = nullptr;
+  QLabel* metaKeyCount_ = nullptr;
+  QLabel* metaValCount_ = nullptr;
+  QLabel* metaKeyUnity_ = nullptr;
+  QLabel* metaValUnity_ = nullptr;
+  QLabel* metaKeyFine_ = nullptr;
+  QLabel* metaValFine_ = nullptr;
+  QLabel* metaKeyGmPatch_ = nullptr;
+  QLabel* metaValGmPatch_ = nullptr;
+  QLabel* metaKeyGmBank_ = nullptr;
+  QLabel* metaValGmBank_ = nullptr;
 
   // Chrono Trigger PWM Pulse controls (WP-I)
   QWidget* pwmBox_ = nullptr;

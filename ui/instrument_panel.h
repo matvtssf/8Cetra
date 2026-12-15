@@ -401,6 +401,7 @@ class InstrumentPanel : public QWidget {
   EnvelopePreview* envelopePreview_ = nullptr;
   KeyboardPane* keyboard_ = nullptr;
   SampleViewPane* sampleView_ = nullptr;
+  QWidget* detailBottomSpacer_ = nullptr;
 
   // ---- THE TRACKER INSTRUMENT SECTION (docs/221) ------------------------------------------------
   QWidget* envelopeSection_ = nullptr;
