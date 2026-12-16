@@ -1051,6 +1051,163 @@ void runN64LoopKernelSection() {
             ", median " + std::to_string(median) + ")");
 }
 
+void runN64PriorityAndPoolSection() {
+  std::printf("== [11] fixture-free: Conker CC16 priority stealing & 44-voice pool ==\n");
+  auto bank = buildReleaseMaterial();
+  // Part A: 2-voice pool with 3 tracks testing priority drop and priority steal.
+  {
+    play::HubSchedule schedule;
+    schedule.ticksPerQuarter = 48;
+    schedule.lengthTicks = 192;
+    schedule.tempoMap.push_back(hub::HubTempoPoint{0, 120.0});
+    const auto addTrack = [&](int id, int startTick, int durTicks) {
+      play::ScheduleTrack track;
+      track.id = id;
+      track.endTick = 192;
+      play::ScheduleNote note;
+      note.track = id;
+      note.startTick = startTick;
+      note.durationTicks = durTicks;
+      note.pitch = 60.0;
+      note.velocity = 1.0;
+      note.program = 0;
+      note.instrumentId = "psx:smp:0";
+      track.notes.push_back(note);
+      hub::HubAdsrLane lane;
+      lane.tick = 0;
+      lane.attackSeconds = 0.0001;
+      lane.decaySeconds = 0.0;
+      lane.sustainLevel = 1.0;
+      lane.releaseSeconds = 0.5;
+      track.envelopes.push_back(lane);
+      schedule.tracks.push_back(std::move(track));
+    };
+    addTrack(0, 0, 144);
+    addTrack(1, 0, 144);
+    addTrack(2, 24, 24);
+    {
+      play::ScheduleNote note;
+      note.track = 2;
+      note.startTick = 72;
+      note.durationTicks = 48;
+      note.pitch = 60.0;
+      note.velocity = 1.0;
+      note.program = 0;
+      note.instrumentId = "psx:smp:0";
+      schedule.tracks.back().notes.push_back(note);
+    }
+    hub::HubInstrument inst;
+    inst.id = "psx:smp:0";
+    inst.regions.push_back(hub::HubRegion{0, 127, "psx:smp:0"});
+    schedule.instruments.push_back(std::move(inst));
+    hub::HubSample sample;
+    sample.id = "psx:smp:0";
+    sample.encoding = "pcm_s16";
+    schedule.samples.push_back(std::move(sample));
+
+    play::N64RendererConfig config;
+    config.sampleRate = 44100;
+    config.maxVoices = 2;
+    config.material = bank;
+    config.reverbSendGain = 0.0f;
+    config.priorityMoves = {
+        {0, 0, 20},
+        {0, 1, 10},
+        {0, 2, 5},
+        {60, 2, 30},
+    };
+    play::N64Renderer renderer(config);
+    std::string error;
+    check(renderer.configureFromPlan(schedule, &error),
+          "11: priority stealing fixture plan configures: " + error);
+
+    constexpr std::size_t kBlock = 16;
+    std::vector<float> left(kBlock, 0.0f);
+    std::vector<float> right(kBlock, 0.0f);
+    const std::uint64_t tick48 = renderer.frameAtTick(48);
+    std::uint64_t rendered = 0;
+    while (rendered < tick48) {
+      renderer.render(left.data(), right.data(), kBlock);
+      rendered += kBlock;
+    }
+    const int t0 = renderer.voiceView(0).track;
+    const int t1 = renderer.voiceView(1).track;
+    check((t0 == 0 && t1 == 1) || (t0 == 1 && t1 == 0),
+          "11: lower-priority track 2 (prio 5) is dropped rather than stealing tracks 0/1 (prio 20/10)");
+    checkEq(static_cast<long long>(renderer.status().notesStolen), 1,
+            "11: dropped low-priority note increments notesStolen once");
+
+    const std::uint64_t tick96 = renderer.frameAtTick(96);
+    while (rendered < tick96) {
+      renderer.render(left.data(), right.data(), kBlock);
+      rendered += kBlock;
+    }
+    const int a0 = renderer.voiceView(0).track;
+    const int a1 = renderer.voiceView(1).track;
+    check((a0 == 0 && a1 == 2) || (a0 == 2 && a1 == 0),
+          "11: raised-priority track 2 (prio 30) steals lowest-priority track 1 (prio 10) and keeps track 0 (prio 20)");
+  }
+
+  // Part B: 44-voice Conker pool sounds 25 simultaneous tracks (>16) with zero steals.
+  {
+    play::HubSchedule schedule;
+    schedule.ticksPerQuarter = 48;
+    schedule.lengthTicks = 96;
+    schedule.tempoMap.push_back(hub::HubTempoPoint{0, 120.0});
+    for (int id = 0; id < 25; ++id) {
+      play::ScheduleTrack track;
+      track.id = id;
+      track.endTick = 96;
+      play::ScheduleNote note;
+      note.track = id;
+      note.startTick = 0;
+      note.durationTicks = 48;
+      note.pitch = 60.0;
+      note.velocity = 1.0;
+      note.program = 0;
+      note.instrumentId = "psx:smp:0";
+      track.notes.push_back(note);
+      hub::HubAdsrLane lane;
+      lane.tick = 0;
+      lane.attackSeconds = 0.0001;
+      lane.sustainLevel = 1.0;
+      lane.releaseSeconds = 0.5;
+      track.envelopes.push_back(lane);
+      schedule.tracks.push_back(std::move(track));
+    }
+    hub::HubInstrument inst;
+    inst.id = "psx:smp:0";
+    inst.regions.push_back(hub::HubRegion{0, 127, "psx:smp:0"});
+    schedule.instruments.push_back(std::move(inst));
+    hub::HubSample sample;
+    sample.id = "psx:smp:0";
+    sample.encoding = "pcm_s16";
+    schedule.samples.push_back(std::move(sample));
+
+    play::N64RendererConfig config;
+    config.sampleRate = 44100;
+    config.maxVoices = 44;
+    config.material = bank;
+    config.reverbSendGain = 0.0f;
+    play::N64Renderer renderer(config);
+    std::string error;
+    check(renderer.configureFromPlan(schedule, &error),
+          "11: 44-voice Conker pool plan configures: " + error);
+    std::vector<float> left(256, 0.0f);
+    std::vector<float> right(256, 0.0f);
+    renderer.render(left.data(), right.data(), 256);
+    checkEq(static_cast<long long>(renderer.voiceCapacity()), 44, "11: voiceCapacity reports 44");
+    checkEq(static_cast<long long>(renderer.soundingVoiceCount()), 25,
+            "11: 25 simultaneous tracks sound simultaneously without stealing");
+    checkEq(static_cast<long long>(renderer.status().notesStolen), 0, "11: 0 notes stolen in 44-voice pool");
+    bool slotsPast16Active = true;
+    for (std::size_t v = 16; v < 25; ++v) {
+      if (!renderer.voiceView(v).active) slotsPast16Active = false;
+    }
+    check(slotsPast16Active, "11: voiceView slots 16..24 are active beyond the old 16-voice meter ceiling");
+  }
+}
+
 void runN64PitchAndReverbSection() {
   std::printf("== [9] fixture-free: N64 pitch accuracy, high-key headroom, and reverb sends ==\n");
   constexpr double kPi = 3.14159265358979323846;
@@ -1885,6 +2042,7 @@ int main() {
   runN64ReleaseSection();
   runN64PitchAndReverbSection();
   runN64LoopKernelSection();
+  runN64PriorityAndPoolSection();
   if (gFailures != 0) {
     std::printf("n64_playback: FAIL - %d check(s), %d failure(s) (fixture-free sections)\n", gChecks,
                 gFailures);

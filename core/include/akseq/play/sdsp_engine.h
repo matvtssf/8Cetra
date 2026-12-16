@@ -196,6 +196,11 @@ class SdspEngine {
     int amount = 0;
     bool enabled = false;
   };
+  struct PriorityEvent {
+    std::uint64_t frame = 0;
+    int track = -1;
+    int priority = 5;
+  };
   // The track's CURRENT filter state, as last stated by the source (applied to notes that start later).
   struct TrackFilterState {
     bool valid = false;
@@ -221,6 +226,13 @@ class SdspEngine {
                      [](const FilterEvent& a, const FilterEvent& b) { return a.frame < b.frame; });
     nextFilter_ = 0;
     for (TrackFilterState& state : trackFilters_) state = TrackFilterState{};
+  }
+  void setPriorityEvents(std::vector<PriorityEvent> events) noexcept {
+    priorityEvents_ = std::move(events);
+    std::stable_sort(priorityEvents_.begin(), priorityEvents_.end(),
+                     [](const PriorityEvent& a, const PriorityEvent& b) { return a.frame < b.frame; });
+    nextPriority_ = 0;
+    trackPriorities_.fill(5);
   }
   [[nodiscard]] std::size_t filterEventCount() const noexcept { return filterEvents_.size(); }
   // THE FILTER STATE A SEEK LANDS IN, for the seek regression: -1 when the track has never been filtered,
@@ -310,6 +322,7 @@ class SdspEngine {
     std::uint64_t noteId = 0;
     int sampleIndex = -1;
     int track = -1;  // the plan track this voice is sounding (for the VU strip)
+    int priority = 5;
     double position = 0.0;  // in decoded samples
     // WHETHER THE VOICE HAS WRAPPED AT THE LOOP END AT LEAST ONCE. Before the first wrap the resampler's
     // look-behind taps at the loop start are the ATTACK PREFIX's last samples (correct: the hardware plays them);
@@ -454,6 +467,9 @@ class SdspEngine {
   std::vector<FilterEvent> filterEvents_;
   std::size_t nextFilter_ = 0;
   std::array<TrackFilterState, 64> trackFilters_{};
+  std::vector<PriorityEvent> priorityEvents_;
+  std::size_t nextPriority_ = 0;
+  std::array<int, 64> trackPriorities_{};
   std::vector<PitchSlideEvent> pitchSlideEvents_;
   std::vector<double> trackPitchDelta_;  // semitones currently in force per plan track
   std::vector<VibratoState> vibratoStates_;  // indexed by plan track id

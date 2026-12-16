@@ -70,6 +70,12 @@ struct N64RendererConfig {
     bool enabled = false;
   };
   std::vector<FilterMove> filterMoves;
+  struct PriorityMove {
+    std::int32_t tick = 0;
+    int track = 0;
+    int priority = 5;
+  };
+  std::vector<PriorityMove> priorityMoves;
   // CONKER'S OWN AUX BUS (2026-11-28): the two delay networks `n_alFxNew` builds from the ROM's 66-int blocks.
   // When this is set the renderer runs THEM instead of this build's EAL session presets, because a Conker song's
   // reverb is the game's own unit - the preset catalogue describes a machine this music never plays on.
@@ -104,6 +110,7 @@ class N64Renderer final : public Renderer {
   [[nodiscard]] double bpmAtTick(std::int32_t tick) const noexcept override;
   [[nodiscard]] std::int32_t lengthTicks() const noexcept override;
   [[nodiscard]] std::size_t soundingVoiceCount() const noexcept override;
+  [[nodiscard]] std::size_t voiceCapacity() const noexcept override { return engine_.voiceCount(); }
   [[nodiscard]] SdspVoiceView voiceView(std::size_t slot) const noexcept override;
   [[nodiscard]] RendererStatus status() const noexcept override;
 

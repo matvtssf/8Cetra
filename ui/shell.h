@@ -1552,6 +1552,9 @@ class MainWindow : public QMainWindow {
   // song-list preview (2026-11-28): the preview must audition the same effects the session plays.
   [[nodiscard]] std::vector<akseq::play::N64RendererConfig::FilterMove> conkerFilterMovesFor(
       const akseq::codec::akao::Sequence& sequence) const;
+  [[nodiscard]] std::vector<akseq::play::N64RendererConfig::PriorityMove> conkerPriorityMovesFor(
+      const std::shared_ptr<const akseq::codec::n64::ConkerFxUsage>& fx) const;
+  [[nodiscard]] int effectiveN64Voices() const;
   [[nodiscard]] std::shared_ptr<const akseq::codec::n64::ConkerFxParameters> conkerAuxBusParameters();
   // The PS2 SPU2 target's own engine: declared vs running, built/active, plan source, bank material and the measured
   // SPU2 reverb preset. Gate-asserted on a real FFX fixture (docs/189 P5, docs/122).
@@ -2422,6 +2425,7 @@ class MainWindow : public QMainWindow {
   // view — including when the Open modal is cancelled, because closing it stops the preview. Empty means the
   // strip is showing the session's own view.
   std::string previewMeterDriverId_;
+  int previewMeterVoices_ = 0;
   // HEADLESS CHECK SEAM: the Song List dialog's output-driver combo cannot be clicked from a script, and a
   // check that set the target by a path the shipped lambda does not take would prove nothing (AGENTS §5).
   // The SHIPPED read is the `activeSongListDialog_` branch of `previewOutputDriverFor`; this member only

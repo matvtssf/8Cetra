@@ -97,6 +97,7 @@ class Renderer {
   }
   [[nodiscard]] virtual std::int32_t lengthTicks() const noexcept = 0;
   [[nodiscard]] virtual std::size_t soundingVoiceCount() const noexcept = 0;
+  [[nodiscard]] virtual std::size_t voiceCapacity() const noexcept { return 0; }
   [[nodiscard]] virtual SdspVoiceView voiceView(std::size_t slot) const noexcept = 0;
   [[nodiscard]] virtual RendererStatus status() const noexcept = 0;
 };

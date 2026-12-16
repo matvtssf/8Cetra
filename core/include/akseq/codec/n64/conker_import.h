@@ -100,6 +100,12 @@ struct ConkerFilterMove {
   int cc35 = 0;      // the smoothing (time constant), counted for now
 };
 
+struct ConkerPriorityMove {
+  std::int32_t tick = 0;
+  int channel = 0;   // source channel (0..15)
+  int priority = 5;  // CC 16 priority (0..255; higher protects voice during stealing)
+};
+
 struct ConkerFxTrack {
   int track = 0;
   int volume = 127;
@@ -129,6 +135,8 @@ struct ConkerFxUsage {
   std::vector<int> modelTrackChannel;
   // THE FILTER AUTOMATION, in tick order, per channel: what makes the filter AUDIBLE.
   std::vector<ConkerFilterMove> filterTimeline;
+  // CC 16 priority changes in tick order per source channel, wired into dynamic voice stealing.
+  std::vector<ConkerPriorityMove> priorityTimeline;
   int volumeSites = 0;
   int panSites = 0;
   int bendSites = 0;

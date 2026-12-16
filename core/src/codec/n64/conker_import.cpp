@@ -830,6 +830,8 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
             case kCcPriority:
               fx.priority = clampInt(event.data2, 0, 255);
               ++out.fx.prioritySites;
+              out.fx.priorityTimeline.push_back(
+                  ConkerPriorityMove{static_cast<std::int32_t>(tick), source.index, fx.priority});
               break;
             case kCcFxBus:
               ++out.fx.fxBusSites;

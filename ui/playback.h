@@ -539,6 +539,12 @@ class Playback {
   [[nodiscard]] const std::vector<akseq::play::N64RendererConfig::FilterMove>& n64FilterMoves() const noexcept {
     return n64FilterMoves_;
   }
+  void setN64PriorityMoves(std::vector<akseq::play::N64RendererConfig::PriorityMove> moves) {
+    n64PriorityMoves_ = std::move(moves);
+  }
+  [[nodiscard]] const std::vector<akseq::play::N64RendererConfig::PriorityMove>& n64PriorityMoves() const noexcept {
+    return n64PriorityMoves_;
+  }
   // CONKER'S OWN AUX BUS (2026-11-28): the two delay networks the cartridge's 66-int blocks describe, handed to
   // whichever N64 renderer a load builds. Null for every other family, so their preset unit is unchanged.
   void setConkerAuxBus(std::shared_ptr<const akseq::codec::n64::ConkerFxParameters> bus) {
@@ -883,6 +889,7 @@ void triggerMetronomeClick(int sound);
   // verifies previews has to read the rate the preview actually renders at, not the rate it was supposed to.
   // Non-const because it takes the sandbox lock; a check calls it on the GUI thread.
   [[nodiscard]] unsigned sandboxSampleRate();
+  [[nodiscard]] int sandboxVoiceCapacity() const;
   // A CHECK HOOK: render `frames` from the sandbox preview on the calling thread and return the peak
   // sample (0 when nothing is playing). It advances the preview, so the caller must be done with it.
   //
@@ -1147,6 +1154,7 @@ void triggerMetronomeClick(int sound);
   int n64ReverbPreset_ = -1;
   std::optional<akseq::play::N64ReverbParameters> n64ReverbParams_;
   std::vector<akseq::play::N64RendererConfig::FilterMove> n64FilterMoves_;
+  std::vector<akseq::play::N64RendererConfig::PriorityMove> n64PriorityMoves_;
   std::shared_ptr<const akseq::codec::n64::ConkerFxParameters> conkerAuxBus_;
   // Set by `load`: true when the bank was handed in rather than found, so `bankWasOverridden()` can answer
   // without a caller having to remember which call site it used.

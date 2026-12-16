@@ -1524,6 +1524,7 @@ Playback::SandboxMeterSnapshot Playback::sandboxMeterSnapshot() const {
   // levels carry the engine's envelope, which is the only per-voice gain it publishes.
   if (sandboxRenderer_ != nullptr) {
     const akseq::play::RendererStatus status = sandboxRenderer_->status();
+    snapshot.dynamicAllocation = sandboxRenderer_->voiceCapacity() > 8;
     for (std::size_t voice = 0; voice < snapshot.track.size(); ++voice) {
       const akseq::play::SdspVoiceView view = sandboxRenderer_->voiceView(voice);
       if (!view.active) continue;
@@ -1561,6 +1562,11 @@ unsigned Playback::sandboxSampleRate() {
   std::lock_guard<std::mutex> lock(sandboxMutex_);
   if (sandboxPlayer_ != nullptr) return sandboxPlayer_->sampleRate();
   return sandboxRenderer_ != nullptr ? sandboxRendererSampleRate_ : 0u;
+}
+
+int Playback::sandboxVoiceCapacity() const {
+  std::lock_guard<std::mutex> lock(sandboxMutex_);
+  return sandboxRenderer_ != nullptr ? static_cast<int>(sandboxRenderer_->voiceCapacity()) : 0;
 }
 
 int Playback::debugRenderSandboxPeak(int frames) {
@@ -3805,6 +3811,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     n64Config.material = effectiveN64Bank;
     n64Config.targetDriver = playbackTargetDriverId_;
     n64Config.filterMoves = n64FilterMoves_;
+    n64Config.priorityMoves = n64PriorityMoves_;
     n64Config.conkerAuxBus = conkerAuxBus_;
   // THE SOURCE'S POOL, not the renderer's default (docs/200 §200.9): OoT/MM say 24 notes in their audio spec, and
   // a 16-voice engine steals/mutes the difference (measured: 16 of 20 notes on a synthetic chord vs 20 of 20).
@@ -3831,9 +3838,13 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
                               std::to_string(engine->plannedNotes()) + " planned note(s) resolve";
     for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
     sdspEngine_ = std::move(engine);
+    sdspVirtualVoiceCapacity_.store(
+        static_cast<std::uint16_t>(std::clamp(n64Config.maxVoices, 0, 65535)),
+        std::memory_order_relaxed);
     pushTransientStateToEngine();
     sdspAramUsage_ = SdspAramUsage{};
     sdspSoundingMask_.store(0, std::memory_order_relaxed);
+    sdspActiveVirtualVoices_.store(0, std::memory_order_relaxed);
     for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
       sdspVoiceLevels_[slot].store(0, std::memory_order_relaxed);
       sdspVoiceTracks_[slot].store(0xFF, std::memory_order_relaxed);
@@ -4467,6 +4478,3 @@ void applySourcePitchPolicy(akseq::play::PlayerOptions& options, const std::stri
 }
 
 }  // namespace akseq::ui
-
-
-

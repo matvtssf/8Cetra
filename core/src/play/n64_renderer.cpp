@@ -138,6 +138,18 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
                       " move(s) of the source's per-voice low-pass (key-tracked cutoff, resonance from the "
                       "source's own amount)");
   }
+  if (!config_.priorityMoves.empty()) {
+    std::vector<SdspEngine::PriorityEvent> priorityEvents;
+    priorityEvents.reserve(config_.priorityMoves.size());
+    for (const N64RendererConfig::PriorityMove& move : config_.priorityMoves) {
+      SdspEngine::PriorityEvent event;
+      event.frame = engine_.frameAtTick(move.tick);
+      event.track = move.track;
+      event.priority = move.priority;
+      priorityEvents.push_back(event);
+    }
+    engine_.setPriorityEvents(std::move(priorityEvents));
+  }
   // THE N64 AL AUX BUS (docs/167 §167.5.9, docs/171): the measured unit for the set's own system/preset. A refusal
   // leaves the dry voice mix (the report says so) rather than pretending a bus exists.
   reverb_.reset();

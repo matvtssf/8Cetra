@@ -1460,17 +1460,19 @@ class SpuChannelStrip : public QWidget {
 
   [[nodiscard]] static constexpr int singleRowWidth() { return 24 * kCellW + 23 * kCellGap + 2; }
 
-  // HOW MANY CELLS THE STRIP DRAWS (the user, 2026-10-22): 8 (SFC), 16 (N64), 24 (PSX, the default),
-  // 48 (PS2 — the two cores as two rows of 24), or 64 (PC/IT — two rows of 32 tracker channels).
+  // HOW MANY CELLS THE STRIP DRAWS (the user, 2026-10-22): 8 (SFC), 16..44 (N64 per-game pool),
+  // 24 (PSX, the default), 48 (PS2 — the two cores as two rows of 24), or 64 (PC/IT — two rows of 32).
   void setCellCount(int count) {
     const int wanted =
-        (count >= 64) ? 64 : (count >= 48) ? 48 : (count <= 8 ? 8 : (count <= 16 ? 16 : 24));
+        (count >= 64) ? 64
+                      : (count > 24 ? std::min(count, 48)
+                                    : (count <= 8 ? 8 : (count <= 16 ? 16 : 24)));
     if (wanted == cellCount_) return;
     cellCount_ = wanted;
-    if (wanted == 64) {
+    if (wanted > 48) {
       setColumns(32);
-    } else if (wanted == 48) {
-      setColumns(24);
+    } else if (wanted > 24) {
+      setColumns((wanted + 1) / 2);
     } else if (wanted == 16) {
       setColumns(16);
     } else if (wanted == 8) {
@@ -1491,10 +1493,11 @@ class SpuChannelStrip : public QWidget {
   [[nodiscard]] VuMode mode() const { return mode_; }
 
   void setColumns(int columns) {
-    // THE CELL COUNT FORCES THE ARRANGEMENT when it is 8, 16, 48 or 64: PC/IT draws two rows of 32,
-    // PS2 draws two FULL-height rows of 24, N64 draws sixteen cells, and SFC draws eight cells.
-    const int wanted = (cellCount_ == 64) ? 32
-                     : (cellCount_ == 48) ? 24
+    // THE CELL COUNT FORCES THE ARRANGEMENT when it is 8, 16, >24 (two rows), or 64: PC/IT draws two
+    // rows of 32, PS2 draws two FULL-height rows of 24, Conker N64 (44) draws two rows of 22, N64 (16/24)
+    // draws one row of 16/24, and SFC draws eight cells.
+    const int wanted = (cellCount_ > 48)  ? 32
+                     : (cellCount_ > 24)  ? ((cellCount_ + 1) / 2)
                      : (cellCount_ == 16) ? 16
                      : (cellCount_ == 8)  ? 8
                      : (columns >= 24 ? 24 : 12);
@@ -1634,6 +1637,9 @@ class SpuChannelStrip : public QWidget {
     if (virtualCapacity_ > 64) {
       tip += QLatin1Char('\n') +
              uiText("transport.channels.vv").arg(QString::number(virtualActive_), QString::number(virtualCapacity_));
+    } else if (dynamic_ && virtualCapacity_ > 0) {
+      tip += QLatin1Char('\n') +
+             QStringLiteral("voices: %1 / %2").arg(virtualActive_).arg(virtualCapacity_);
     }
     int engaged = 0;
     QStringList mapping;
@@ -1673,9 +1679,9 @@ class SpuChannelStrip : public QWidget {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
     const auto& levels = activeLevels();
-    const int rows = (cellCount_ >= 48) ? 2 : ((cellCount_ == 8 || cellCount_ == 16 || columns_ >= 24) ? 1 : 2);
+    const int rows = (cellCount_ > 24) ? 2 : ((cellCount_ == 8 || cellCount_ == 16 || columns_ >= 24) ? 1 : 2);
     const int cellW = (columns_ >= 32) ? kCellW64 : kCellW;
-    const int cellH = (cellCount_ >= 48 || rows == 1) ? kCellH1 : kCellH2;
+    const int cellH = (cellCount_ > 24 || rows == 1) ? kCellH1 : kCellH2;
     const int numH = (rows == 1) ? kNumberH1 : kNumberH2;
     const int rowStride = cellH + numH + 1 + kCellGap;
     const int rowWidth =
@@ -1774,8 +1780,8 @@ class SpuChannelStrip : public QWidget {
   // ONE full-height row too (the user, 2026-10-22: the SFC meters were taking the two-row kCellH2 path
   // and came out a third of the PSX height); only the 12-column PSX arrangement stays short.
   void applyRowHeight() {
-    const int rows = (cellCount_ >= 48) ? 2 : ((cellCount_ == 8 || cellCount_ == 16 || columns_ >= 24) ? 1 : 2);
-    const int cellH = (cellCount_ >= 48 || rows == 1) ? kCellH1 : kCellH2;
+    const int rows = (cellCount_ > 24) ? 2 : ((cellCount_ == 8 || cellCount_ == 16 || columns_ >= 24) ? 1 : 2);
+    const int cellH = (cellCount_ > 24 || rows == 1) ? kCellH1 : kCellH2;
     const int numH = (rows == 1) ? kNumberH1 : kNumberH2;
     setFixedHeight(rows * (cellH + numH + 1) + (rows - 1) * kCellGap + 2);
   }
@@ -5235,10 +5241,12 @@ std::vector<std::string> MainWindow::geometryReport() const {
         // transport's count with the Player's mask printed `lit=0/24 mask=0x000400` on one line, two numbers
         // describing different moments. A readout must not do that.
         const std::uint64_t live = playback_.soundingVoices();
+        const int cap = std::clamp(transport_->channelStripCellCount(), 1, 64);
         int lit = 0;
-        for (std::size_t b = 0; b < 24; ++b) {
+        for (int b = 0; b < cap; ++b) {
           if ((live & (std::uint64_t{1} << b)) != 0) ++lit;
         }
+        const std::uint64_t capMask = (cap >= 64) ? live : (live & ((std::uint64_t{1} << cap) - 1u));
         char cbuf[220];
         // EVERY PANE'S GEOMETRY, so an overflow is a number rather than something only a picture shows.
         for (const char* paneName : {"transportPane", "dataPane", "channelPane"}) {
@@ -5251,8 +5259,8 @@ std::vector<std::string> MainWindow::geometryReport() const {
         const QPoint stripAt = transport_->channelStripTopLeft();
 
         std::snprintf(cbuf, sizeof(cbuf),
-                      "spuChannels      lit=%d/24 mask=0x%06X  strip x=%d y=%d w=%d h=%d right=%d",
-                      lit, static_cast<unsigned>(live & 0xFFFFFFu), stripAt.x(), stripAt.y(),
+                      "spuChannels      lit=%d/%d mask=0x%06llX  strip x=%d y=%d w=%d h=%d right=%d",
+                      lit, cap, static_cast<unsigned long long>(capMask), stripAt.x(), stripAt.y(),
                       transport_->channelStripWidth(),
                       transport_->channelStripHeight(), stripAt.x() + transport_->channelStripWidth());
         out.push_back(cbuf);
@@ -7784,6 +7792,31 @@ std::vector<akseq::play::N64RendererConfig::FilterMove> MainWindow::conkerFilter
     }
   }
   return moves;
+}
+
+std::vector<akseq::play::N64RendererConfig::PriorityMove> MainWindow::conkerPriorityMovesFor(
+    const std::shared_ptr<const akseq::codec::n64::ConkerFxUsage>& fx) const {
+  std::vector<akseq::play::N64RendererConfig::PriorityMove> moves;
+  if (fx == nullptr || fx->priorityTimeline.empty()) return moves;
+  for (const akseq::codec::n64::ConkerPriorityMove& move : fx->priorityTimeline) {
+    bool mapped = false;
+    for (std::size_t track = 0; track < fx->modelTrackChannel.size(); ++track) {
+      if (fx->modelTrackChannel[track] != move.channel) continue;
+      mapped = true;
+      moves.push_back(akseq::play::N64RendererConfig::PriorityMove{
+          move.tick, static_cast<int>(track), move.priority});
+    }
+    if (!mapped && fx->modelTrackChannel.empty()) {
+      moves.push_back(akseq::play::N64RendererConfig::PriorityMove{
+          move.tick, move.channel, move.priority});
+    }
+  }
+  return moves;
+}
+
+int MainWindow::effectiveN64Voices() const {
+  const int pool = playback_.n64NotePoolSize();
+  return pool > 0 ? std::clamp(pool, 16, 64) : static_cast<int>(akseq::config::kN64Profile.voices);
 }
 
 // THE CARTRIDGE'S OWN AUX-BUS PARAMETERS, located once and cached (`conkerFxParams_`): the session load already
@@ -15247,16 +15280,22 @@ void MainWindow::updateChannelMeters() {
   // re-dresses the strip even though the sandbox never visibly stopped. This sits above the silent
   // early-return below because a preview stopping is exactly when no Player is sounding.
   if (previewing) {
-    if (previewMeterDriverId_ != previewTargetDriverId_) {
-      const VuStripProfile profile =
-          vuStripProfileForDriver(akseq::config::driverById(previewTargetDriverId_));
-      transport_->setSystemProfile(profile.mode, profile.voices);
-      transport_->setChannelBudget(profile.voices);
+    const VuStripProfile profile =
+        vuStripProfileForDriver(akseq::config::driverById(previewTargetDriverId_));
+    int previewVoices = profile.voices;
+    if (previewTargetDriverId_ == "n64" && playback_.sandboxVoiceCapacity() > 0) {
+      previewVoices = std::clamp(playback_.sandboxVoiceCapacity(), 16, 64);
+    }
+    if (previewMeterDriverId_ != previewTargetDriverId_ || previewMeterVoices_ != previewVoices) {
+      transport_->setSystemProfile(profile.mode, previewVoices);
+      transport_->setChannelBudget(previewVoices);
       previewMeterDriverId_ = previewTargetDriverId_;
+      previewMeterVoices_ = previewVoices;
     }
   } else if (!previewMeterDriverId_.empty()) {
     pushOutputTargetToDisplays();
     previewMeterDriverId_.clear();
+    previewMeterVoices_ = 0;
   }
 
 
@@ -15278,6 +15317,12 @@ void MainWindow::updateChannelMeters() {
   int hwVoices = sessionProfile_ ? static_cast<int>(sessionProfile_->voices) : 24;
   if (previewing) {
     hwVoices = vuStripProfileForDriver(akseq::config::driverById(previewTargetDriverId_)).voices;
+    if (previewTargetDriverId_ == "n64" && playback_.sandboxVoiceCapacity() > 0) {
+      hwVoices = std::clamp(playback_.sandboxVoiceCapacity(), 16, 64);
+    }
+  } else if ((sessionProfile_ && sessionProfile_->id == "n64") ||
+             (!sessionProfile_ && akseq::config::driverChipLabel(runningDriver()) == "N64")) {
+    hwVoices = effectiveN64Voices();
   }
   hwVoices = std::clamp(hwVoices, 1, 64);
   std::uint16_t adsr[64] = {};
@@ -15666,8 +15711,13 @@ void MainWindow::pushOutputTargetToDisplays() {
     rack_->setSupportsSlur(supportsSlur);
   }
   if (transport_ == nullptr) return;
+  const int n64Voices = effectiveN64Voices();
+  const bool isN64Display =
+      (sessionProfile_ && sessionProfile_->id == "n64") ||
+      (!sessionProfile_ && akseq::config::driverChipLabel(driver) == "N64");
   transport_->setChannelBudget(
-      sessionProfile_ ? static_cast<int>(sessionProfile_->voices) : driver.budget.channels);
+      isN64Display ? n64Voices
+                   : (sessionProfile_ ? static_cast<int>(sessionProfile_->voices) : driver.budget.channels));
   // THE SYSTEM-MODE BUTTONS FOLLOW THE SESSION'S HARDWARE (the user, 2026-10-22: the highlight
   // is "whichever one's mode it's in based on the hardware of the current output driver used").
   // A session profile wins when one is in force (an FFX song is PS2; a manual button press is
@@ -15692,10 +15742,12 @@ void MainWindow::pushOutputTargetToDisplays() {
       mode = 5;
     }
     const int voices =
-        sessionProfile_ ? static_cast<int>(sessionProfile_->voices)
-                        : (mode == 0 || mode == 4 || mode == 5
-                               ? static_cast<int>(driver.budget.channels)
-                               : (mode == 3 ? 16 : (mode == 2 ? 48 : 24)));
+        (mode == 3)
+            ? n64Voices
+            : (sessionProfile_ ? static_cast<int>(sessionProfile_->voices)
+                               : (mode == 0 || mode == 4 || mode == 5
+                                      ? static_cast<int>(driver.budget.channels)
+                                      : (mode == 2 ? 48 : 24)));
     transport_->setSystemProfile(mode, voices);
   }
   // The ARAM pane's limit IS this driver's maximum, so the figures are recomputed rather than adjusted: the
@@ -19092,6 +19144,7 @@ bool MainWindow::startN64PreviewEngine(const akseq::driver::ImportedSong& import
         // the engine's equal-power wet fraction), and the corpus states no CC33/34/35 at all.
         if (n64AbiName_ == "conker") {
           config.filterMoves = conkerFilterMovesFor(imported.sequence);
+          config.priorityMoves = conkerPriorityMovesFor(imported.conkerFx);
           config.conkerAuxBus = conkerAuxBusParameters();
         } else if (n64AbiName_ == "goldeneye" || n64AbiName_ == "banjo-kazooie" ||
                    n64AbiName_ == "dk64" || n64AbiName_ == "banjo-tooie") {
@@ -25836,6 +25889,7 @@ void MainWindow::clearN64SourceState() {
   activeN64SongIndex_ = -1;
   activeN64SfxRow_ = -1;
   n64ImportReport_.clear();
+  playback_.setN64PriorityMoves({});
   n64CacheReport_.clear();
   // THE DOCUMENT'S INSTRUMENT LIST GOES WITH THE SOURCE (user report 2026-11-12, item 1): a later non-N64 open
   // must not have an N64 bank's rows left where its catalogue belongs. Gated on `driverId_` too, but clearing
@@ -27084,6 +27138,8 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
        n64AbiName_ == "banjo-tooie")
           ? std::vector<akseq::play::N64RendererConfig::FilterMove>{}
           : conkerFilterMovesFor(seq_));
+  playback_.setN64PriorityMoves(n64AbiName_ == "conker" ? conkerPriorityMovesFor(conkerFx_)
+                                                        : std::vector<akseq::play::N64RendererConfig::PriorityMove>{});
   conkerFxParams_.reset();
   // GOLDENEYE 007 / BANJO-KAZOOIE / BANJO-TOOIE / DK64: documented constant AL_FX_CUSTOM blocks.
   if (n64AbiName_ == "goldeneye") {
@@ -38254,6 +38310,7 @@ void MainWindow::refreshFromModel() {
     // ownership rule is stated once rather than only in `clearN64SourceState` (a non-N64 open does not call
     // that function, and a stale N64 model would then be one driver-id typo away from naming the wrong list).
     n64InstrumentModel_.reset();
+    playback_.setN64PriorityMoves({});
   }
   // AND THE PANE'S OWN CONTEXT: the running output driver's destination table, and - for an FF8/FF9
   // import - the song's real instruments rather than the conversion's internal programs. AFTER the
@@ -38360,10 +38417,9 @@ void MainWindow::refreshFromModel() {
   // what found it: a loaded song in the status bar beside a panel insisting there was none.
   refreshSongPanel();
   refreshSongListPane();
-  // THE ARAM PANE, from the same place the metre field is set: the end of the one function every load path
-  // ends in. `refreshAramPane` computes the budget itself rather than reading the Song panel's `SongFacts`,
-  // which is built in a different function — one computation, so the two cannot disagree.
-  refreshAramPane();
+  // THE TARGET DISPLAYS (VU strip cell count, channel budget, chip mode, and ARAM pane) AFTER the Player has
+  // loaded the new document (e.g. N64 per-game voice pool 16/24/44 only arrives inside `playback_.load`).
+  pushOutputTargetToDisplays();
 
   // THE LOADED-SONG SUMMARY IS A CATALOG SENTENCE. It used to be an English literal with "no song" inside it,
   // so the line under an otherwise Japanese window read "… | 13 tracks | 2767 notes |". Both the sentence and

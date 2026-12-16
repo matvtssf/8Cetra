@@ -807,6 +807,9 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   std::stable_sort(noteOffs_.begin(), noteOffs_.end(),
                    [](const NoteOff& a, const NoteOff& b) { return a.frame < b.frame; });
   voices_.assign(static_cast<std::size_t>(config_.maxVoices), Voice{});
+  priorityEvents_.clear();
+  nextPriority_ = 0;
+  trackPriorities_.fill(5);
   if (error != nullptr) error->clear();
   return true;
 }
@@ -831,6 +834,8 @@ void SdspEngine::reset() noexcept {
   // the start would.
   nextFilter_ = 0;
   for (TrackFilterState& state : trackFilters_) state = TrackFilterState{};
+  nextPriority_ = 0;
+  trackPriorities_.fill(5);
   muteMaskApplied_ = mutedTracks_.load(std::memory_order_relaxed);
   for (VibratoState& state : vibratoStates_) state = VibratoState{};
   for (std::size_t& cursor : nextVibrato_) cursor = 0;
@@ -876,6 +881,7 @@ void SdspEngine::seekToFrame(std::uint64_t targetFrame) noexcept {
     if (nextNoteOff_ < noteOffs_.size()) nextFrame = std::min(nextFrame, noteOffs_[nextNoteOff_].frame);
     if (nextControl_ < controlEvents_.size()) nextFrame = std::min(nextFrame, controlEvents_[nextControl_].frame);
     if (nextFilter_ < filterEvents_.size()) nextFrame = std::min(nextFrame, filterEvents_[nextFilter_].frame);
+    if (nextPriority_ < priorityEvents_.size()) nextFrame = std::min(nextFrame, priorityEvents_[nextPriority_].frame);
     if (nextPitchSlide_ < pitchSlideEvents_.size()) {
       nextFrame = std::min(nextFrame, pitchSlideEvents_[nextPitchSlide_].frame);
     }
@@ -950,6 +956,9 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
       }
     }
   }
+  const int notePriority = (note.track >= 0 && note.track < 64)
+                               ? trackPriorities_[static_cast<std::size_t>(note.track)]
+                               : 5;
   if (target == nullptr) {
     if (!config_.weightedAuxSend && config_.maxVoices <= 8 && note.track >= 0 &&
         static_cast<std::size_t>(note.track) < voices_.size() &&
@@ -958,11 +967,18 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
       // rather than spilling into or stealing another track's sounding voice.
       target = &voices_[static_cast<std::size_t>(note.track)];
     } else {
-      // THE S-DSP'S STEAL RULE: take the voice with the lowest live envelope (the hardware steals the lowest
-      // priority, which IS ENVX; docs/78/82 measured it for the PS1 allocator, and the S-DSP's 8-slot pool is the
-      // same idea). A steal is COUNTED, never silent.
+      // Dynamic stealing: pick the lowest-priority voice first (Conker CC16), breaking ties by lowest
+      // live envelope (S-DSP ENVX / PS1 rule). If priority events are active and every sounding voice
+      // outranks the incoming note, drop the incoming note instead of stealing a higher-priority voice.
       for (Voice& voice : voices_) {
-        if (target == nullptr || voice.envelope < target->envelope) target = &voice;
+        if (target == nullptr || voice.priority < target->priority ||
+            (voice.priority == target->priority && voice.envelope < target->envelope)) {
+          target = &voice;
+        }
+      }
+      if (!priorityEvents_.empty() && target != nullptr && target->priority > notePriority) {
+        ++status_.notesStolen;
+        return;
       }
     }
     ++status_.notesStolen;
@@ -977,6 +993,7 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   target->noteId = note.noteId;
   target->sampleIndex = note.sampleIndex;
   target->track = note.track;
+  target->priority = notePriority;
   target->gain = note.gain;
   target->volume = note.volume;
   target->targetVolume = note.volume;
@@ -1098,6 +1115,16 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
   while (nextNoteOff_ < noteOffs_.size() && noteOffs_[nextNoteOff_].frame <= frameLimit) {
     releaseNote(noteOffs_[nextNoteOff_].noteId);
     ++nextNoteOff_;
+  }
+  while (nextPriority_ < priorityEvents_.size() && priorityEvents_[nextPriority_].frame <= frameLimit) {
+    const PriorityEvent& event = priorityEvents_[nextPriority_];
+    if (event.track >= 0 && event.track < 64) {
+      trackPriorities_[static_cast<std::size_t>(event.track)] = event.priority;
+    }
+    for (Voice& voice : voices_) {
+      if (voice.active && voice.track == event.track) voice.priority = event.priority;
+    }
+    ++nextPriority_;
   }
   while (nextNoteOn_ < noteOns_.size() && noteOns_[nextNoteOn_].frame <= frameLimit) {
     if (isTrackMuted(noteOns_[nextNoteOn_].track)) {
