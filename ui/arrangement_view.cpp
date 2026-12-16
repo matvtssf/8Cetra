@@ -121,12 +121,20 @@ void ArrangementView::setTheme(const Theme& theme) {
 
 void ArrangementView::setScale(const TimelineScale* scale) {
   scale_ = scale;
-  if (scale_ != nullptr && horizontalScrollBar() != nullptr) {
-    // Scrolling this pane moves the SHARED axis, and the shell re-reads it into the others.
+  if (scale_ != nullptr && horizontalScrollBar() != nullptr && !scaleScrollConnected_) {
+    // Scrolling this pane moves the SHARED axis once; never stack duplicate connections across refreshes.
+    scaleScrollConnected_ = true;
     connect(horizontalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
       auto* mutableScale = const_cast<TimelineScale*>(scale_);
-      if (mutableScale == nullptr || mutableScale->scrollX() == value) return;
+      if (mutableScale == nullptr) return;
+      const std::int32_t before = mutableScale->scrollX();
       mutableScale->setScrollX(value);
+      const std::int32_t after = mutableScale->scrollX();
+      if (after != value && horizontalScrollBar() != nullptr) {
+        const QSignalBlocker block(horizontalScrollBar());
+        horizontalScrollBar()->setValue(after);
+      }
+      if (after == before) return;
       emit scaleChanged();
     });
   }
@@ -134,15 +142,7 @@ void ArrangementView::setScale(const TimelineScale* scale) {
 }
 
 void ArrangementView::applyScale() {
-  // The shared axis drives this view's own scrollbar, so the two are one number rather than two that
-  // agree at the moment they are pushed.
-  if (scale_ != nullptr) {
-    QScrollBar* bar = horizontalScrollBar();
-    if (bar->value() != scale_->scrollX()) {
-      const QSignalBlocker block(bar);
-      bar->setValue(scale_->scrollX());
-    }
-  }
+  updateScrollBars();
   viewport()->update();
 }
 
@@ -356,20 +356,18 @@ void ArrangementView::rebuildRegions() {
 void ArrangementView::updateScrollBars() {
   if (scale_ == nullptr) return;
 
-  const int availW = std::max(60, viewport()->width());
-  // The body's width is the origin plus the timeline at the shared scale, so the scroll range is derived
-  // from the one axis rather than from a width this view chose for itself.
-  //
-  // `fit` — which decides what "fit to the pane" RESOLVES to — is the SHELL's call and not this view's:
-  // the scale is handed over CONST precisely so a pane cannot change the axis its siblings are drawing.
-  // The shell re-fits from its own sizing, where it knows how wide the work area actually is.
-  const int contentW =
-      labelWidth_ + static_cast<int>(std::lround(scale_->span() * scale_->pixelsPerTick()));
-
-  horizontalScrollBar()->setRange(0, std::max(0, contentW - availW));
-  horizontalScrollBar()->setPageStep(availW);
-  horizontalScrollBar()->setSingleStep(std::max(1, availW / 12));
-  horizontalScrollBar()->setEnabled(!scale_->isFit());
+  const int availW = std::max(60, scale_->fitSpan());
+  const int maxScroll = scale_->maxScrollX();
+  {
+    const QSignalBlocker block(horizontalScrollBar());
+    horizontalScrollBar()->setRange(0, maxScroll);
+    horizontalScrollBar()->setPageStep(availW);
+    horizontalScrollBar()->setSingleStep(std::max(1, availW / 12));
+    horizontalScrollBar()->setEnabled(maxScroll > 0);
+    if (horizontalScrollBar()->value() != scale_->scrollX()) {
+      horizontalScrollBar()->setValue(scale_->scrollX());
+    }
+  }
 
   const int contentH = std::max(1, layout_.height);
   const int availH = std::max(1, viewport()->height());

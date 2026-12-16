@@ -2743,3 +2743,36 @@ add_executable(archive_reader archive_reader.cpp)
 target_link_libraries(archive_reader PRIVATE akseq_core)
 target_compile_options(archive_reader PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME archive_reader COMMAND archive_reader)
+
+find_package(Qt6 QUIET COMPONENTS Core Gui Widgets Svg)
+if(Qt6_FOUND AND TARGET akseq-qt)
+  add_executable(gate_ui_hscroll
+    gate_ui_hscroll.cpp
+    ${CMAKE_SOURCE_DIR}/ui/piano_roll_view.h
+    ${CMAKE_SOURCE_DIR}/ui/piano_roll_view.cpp
+    ${CMAKE_SOURCE_DIR}/ui/arrangement_view.h
+    ${CMAKE_SOURCE_DIR}/ui/arrangement_view.cpp
+    ${CMAKE_SOURCE_DIR}/ui/effect_rack_view.h
+    ${CMAKE_SOURCE_DIR}/ui/effect_rack_view.cpp
+    ${CMAKE_SOURCE_DIR}/ui/cakewalk_zoom_widget.h
+    ${CMAKE_SOURCE_DIR}/ui/cakewalk_zoom_widget.cpp
+    ${CMAKE_SOURCE_DIR}/ui/knob.h
+    ${CMAKE_SOURCE_DIR}/ui/knob.cpp
+    ${CMAKE_SOURCE_DIR}/ui/lfo_picker.h
+    ${CMAKE_SOURCE_DIR}/ui/lfo_picker.cpp
+    ${CMAKE_SOURCE_DIR}/ui/svg_icons.h
+    ${CMAKE_SOURCE_DIR}/ui/svg_icons.cpp
+    ${CMAKE_SOURCE_DIR}/ui/theme.h
+    ${CMAKE_SOURCE_DIR}/ui/theme.cpp)
+  set_target_properties(gate_ui_hscroll PROPERTIES AUTOMOC ON)
+  target_include_directories(gate_ui_hscroll PRIVATE ${CMAKE_SOURCE_DIR}/ui)
+  target_link_libraries(gate_ui_hscroll PRIVATE akseq_core Qt6::Core Qt6::Gui Qt6::Widgets)
+  if(TARGET Qt6::Svg)
+    target_link_libraries(gate_ui_hscroll PRIVATE Qt6::Svg)
+    target_compile_definitions(gate_ui_hscroll PRIVATE AKSEQ_HAS_QT_SVG=1)
+  endif()
+  target_compile_options(gate_ui_hscroll PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive- /utf-8 /bigobj,-Wall -Wextra -Wpedantic>)
+  add_test(NAME gate_ui_hscroll COMMAND gate_ui_hscroll)
+  set_tests_properties(gate_ui_hscroll PROPERTIES TIMEOUT 30)
+  akseq_deploy_qt_runtime(gate_ui_hscroll)
+endif()

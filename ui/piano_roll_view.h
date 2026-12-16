@@ -465,6 +465,8 @@ class PianoRollView : public QAbstractScrollArea {
   CakewalkZoomWidget* hZoomWidget_ = nullptr;
   QWidget* rulerCornerCap_ = nullptr;
   bool hasLayout_ = false;
+  double layoutBuiltPpt_ = 0.0;
+  bool scaleScrollConnected_ = false;
   // The body width last announced to the shell, so a resize that changes nothing stays silent.
   int reportedBodyWidth_ = -1;
 

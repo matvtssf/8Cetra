@@ -151,8 +151,9 @@ class TimelineScale {
   // The maximum useful scroll, in pixels: everything past this shows nothing. Never negative.
   [[nodiscard]] std::int32_t maxScrollX() const noexcept {
     const double content = static_cast<double>(span_) * pixelsPerTick();
-    const double room = static_cast<double>(fitSpan_);
-    return static_cast<std::int32_t>(std::max(0.0, std::round(content - room)));
+    const double room = static_cast<double>(std::max(1, fitSpan_ - (originX_ - kTimelineOrigin)));
+    const double tailPad = isFit() ? 0.0 : 24.0;
+    return static_cast<std::int32_t>(std::max(0.0, std::round(content + tailPad - room)));
   }
 
   // Re-fit the axis: `fitSpan` is the body width and `span` the last tick. Called from `resizeEvent`

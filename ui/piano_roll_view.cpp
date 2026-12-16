@@ -830,13 +830,15 @@ void PianoRollView::wheelEvent(QWheelEvent* event) {
     return;
   }
 
-  // Shift + wheel scrolls horizontally
-  if (event->modifiers() & Qt::ShiftModifier) {
-    const int deltaY = event->angleDelta().y();
-    if (deltaY != 0) {
-      const int numSteps = deltaY / 120;
+  // Shift + vertical wheel or native horizontal wheel scrolls horizontally.
+  if (event->angleDelta().x() != 0 || ((event->modifiers() & Qt::ShiftModifier) && event->angleDelta().y() != 0)) {
+    const int rawDelta =
+        event->angleDelta().x() != 0 ? event->angleDelta().x() : event->angleDelta().y();
+    if (rawDelta != 0) {
       const int step = std::max(20, horizontalScrollBar()->pageStep() / 8);
-      horizontalScrollBar()->setValue(horizontalScrollBar()->value() - numSteps * step);
+      int deltaPx = static_cast<int>(std::lround(static_cast<double>(rawDelta) * static_cast<double>(step) / 120.0));
+      if (deltaPx == 0) deltaPx = rawDelta > 0 ? 1 : -1;
+      horizontalScrollBar()->setValue(horizontalScrollBar()->value() - deltaPx);
       event->accept();
       return;
     }
@@ -972,13 +974,20 @@ void PianoRollView::setScalePixelsPerTick(double newPpt) {
 
 void PianoRollView::setScale(const TimelineScale* scale) {
   scale_ = scale;
-  if (scale_ != nullptr && horizontalScrollBar() != nullptr) {
-    // Scrolling this pane moves the SHARED axis, and the shell re-reads it into the others. Connected
-    // once, here, because this is the only place the scale pointer is taken.
+  if (scale_ != nullptr && horizontalScrollBar() != nullptr && !scaleScrollConnected_) {
+    // Scrolling this pane moves the SHARED axis once; never stack duplicate connections across applyScale refreshes.
+    scaleScrollConnected_ = true;
     connect(horizontalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
       auto* mutableScale = const_cast<TimelineScale*>(scale_);
-      if (mutableScale == nullptr || mutableScale->scrollX() == value) return;
+      if (mutableScale == nullptr) return;
+      const std::int32_t before = mutableScale->scrollX();
       mutableScale->setScrollX(value);
+      const std::int32_t after = mutableScale->scrollX();
+      if (after != value && horizontalScrollBar() != nullptr) {
+        const QSignalBlocker block(horizontalScrollBar());
+        horizontalScrollBar()->setValue(after);
+      }
+      if (after == before) return;
       emit scaleChanged();
     });
   }
@@ -986,18 +995,15 @@ void PianoRollView::setScale(const TimelineScale* scale) {
 }
 
 void PianoRollView::applyScale() {
-  if (scale_ != nullptr) {
-    QScrollBar* bar = horizontalScrollBar();
-    if (bar != nullptr && bar->value() != scale_->scrollX()) {
-      const QSignalBlocker block(bar);
-      bar->setValue(scale_->scrollX());
-    }
-  }
-  // The static cache is keyed on the scale and `hasLayout_` on the row height, so both are reset HERE
-  // rather than at the next paint: a stale frame at the previous zoom is the bug this avoids.
+  // The static cache is keyed on scroll and scale, whereas buildPianoRollLayout() only depends on
+  // pixelsPerTick() — skip rebuilding the note/measure layout on pure horizontal scroll.
   pixelsPerTick_ = 0.0;
+  const double pptNow = pixelsPerTick();
+  if (!hasLayout_ || std::abs(pptNow - layoutBuiltPpt_) > 1e-12) {
+    hasLayout_ = false;
+    layoutBuiltPpt_ = 0.0;
+  }
   invalidateStaticCache();
-  hasLayout_ = false;
   updateScrollBars();
   if (hZoomWidget_ != nullptr) hZoomWidget_->update();
   viewport()->update();
@@ -1176,6 +1182,7 @@ void PianoRollView::rebuildLayout() {
     }
   }
   hasLayout_ = true;
+  layoutBuiltPpt_ = pixelsPerTick();
 
   // The meter, for the snap ladder. Read from the sequence's own 0xFD events, which is where the
   // arrangement layout reads it too — one derivation, so the ruler and the snap cannot disagree.
@@ -1337,13 +1344,25 @@ void PianoRollView::paintKeyColumn(QPainter& p, int bodyY, int rowH) {
 void PianoRollView::updateScrollBars() {
   if (seq_ == nullptr) return;
 
-  const int availW = std::max(80, viewport()->width() - originX());
-  const double ppt = pixelsPerTick();
-
-  const int contentW = static_cast<int>(sequenceLastTick() * ppt) + metrics::kPad * 2;
-  horizontalScrollBar()->setRange(0, std::max(0, contentW - availW));
-  horizontalScrollBar()->setPageStep(availW);
-  horizontalScrollBar()->setSingleStep(std::max(1, availW / 12));
+  if (scale_ != nullptr) {
+    const int maxScroll = scale_->maxScrollX();
+    const int availW = std::max(80, scale_->fitSpan());
+    const QSignalBlocker block(horizontalScrollBar());
+    horizontalScrollBar()->setRange(0, maxScroll);
+    horizontalScrollBar()->setPageStep(availW);
+    horizontalScrollBar()->setSingleStep(std::max(1, availW / 12));
+    if (horizontalScrollBar()->value() != scale_->scrollX()) {
+      horizontalScrollBar()->setValue(scale_->scrollX());
+    }
+  } else {
+    const int availW = std::max(80, viewport()->width() - originX());
+    const double ppt = pixelsPerTick();
+    const int contentW = static_cast<int>(sequenceLastTick() * ppt) + metrics::kPad * 2;
+    const QSignalBlocker block(horizontalScrollBar());
+    horizontalScrollBar()->setRange(0, std::max(0, contentW - availW));
+    horizontalScrollBar()->setPageStep(availW);
+    horizontalScrollBar()->setSingleStep(std::max(1, availW / 12));
+  }
 
   // WHAT IS ACTUALLY DRAWN, NOT `layout_.height`.
   //

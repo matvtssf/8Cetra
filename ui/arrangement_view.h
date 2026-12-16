@@ -359,6 +359,7 @@ class ArrangementView : public QAbstractScrollArea {
   int hoverTrack_ = -1;
   // The playhead, in MUSIC ticks — the same axis the Player schedules on and the notation draws.
   std::int32_t playheadTick_ = 0;
+  bool scaleScrollConnected_ = false;
 };
 
 }  // namespace akseq::ui

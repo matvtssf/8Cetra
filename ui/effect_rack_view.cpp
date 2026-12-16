@@ -7030,10 +7030,12 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
   hScrollRowLayout->setSpacing(0);
 
   hScrollBar_ = new QScrollBar(Qt::Horizontal, hScrollRow_);
+  hScrollBar_->setObjectName(QStringLiteral("effectRackHScrollBar"));
   hScrollBar_->setFixedHeight(metrics::kScrollBarThickness);
   hScrollRowLayout->addWidget(hScrollBar_, 1);
 
   hZoomWidget_ = new CakewalkZoomWidget(Qt::Horizontal, hScrollRow_);
+  hZoomWidget_->setObjectName(QStringLiteral("effectRackHZoom"));
   hZoomWidget_->setTheme(theme_);
   hZoomWidget_->setZoomRange(0.0001, 10.0);
   hZoomWidget_->setZoomQuery([this]() {
