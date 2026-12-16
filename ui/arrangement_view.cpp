@@ -197,6 +197,7 @@ void ArrangementView::setSelectedTrack(int track) {
 }
 
 void ArrangementView::setMuteSolo(std::uint64_t mutedMask, std::uint64_t soloMask) {
+  if (mutedMask_ == mutedMask && soloMask_ == soloMask) return;
   mutedMask_ = mutedMask;
   soloMask_ = soloMask;
   viewport()->update();
@@ -614,10 +615,17 @@ std::int32_t ArrangementView::tickForX(int x) const {
 
 void ArrangementView::setSnapGrid(const akseq::ui::SnapGrid& grid, int ticksPerBeat, int beatsPerMeasure,
                                   double bpm) {
+  const int nextTpb = std::max(1, ticksPerBeat);
+  const int nextBeats = std::max(1, beatsPerMeasure);
+  const double nextBpm = bpm > 0.0 ? bpm : 120.0;
+  if (snapGrid_ == grid && snapTicksPerBeat_ == nextTpb &&
+      snapBeatsPerMeasure_ == nextBeats && std::abs(snapBpm_ - nextBpm) < 1e-6) {
+    return;
+  }
   snapGrid_ = grid;
-  snapTicksPerBeat_ = std::max(1, ticksPerBeat);
-  snapBeatsPerMeasure_ = std::max(1, beatsPerMeasure);
-  snapBpm_ = bpm > 0.0 ? bpm : 120.0;
+  snapTicksPerBeat_ = nextTpb;
+  snapBeatsPerMeasure_ = nextBeats;
+  snapBpm_ = nextBpm;
   if (!grid.enabled) snapGuideTick_ = -1;
   viewport()->update();
 }

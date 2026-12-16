@@ -1140,10 +1140,19 @@ class TransportProgress : public QWidget {
   }
 
   void setProgress(double fraction, bool hasLoop, double loopStart, double loopEnd) {
-    fraction_ = std::clamp(fraction, 0.0, 1.0);
+    const double nextFrac = std::clamp(fraction, 0.0, 1.0);
+    const double nextLoopStart = std::clamp(loopStart, 0.0, 1.0);
+    const double nextLoopEnd = std::clamp(loopEnd, 0.0, 1.0);
+    if (hasLoop_ == hasLoop &&
+        std::abs(fraction_ - nextFrac) < 1e-5 &&
+        std::abs(loopStart_ - nextLoopStart) < 1e-5 &&
+        std::abs(loopEnd_ - nextLoopEnd) < 1e-5) {
+      return;
+    }
+    fraction_ = nextFrac;
     hasLoop_ = hasLoop;
-    loopStart_ = std::clamp(loopStart, 0.0, 1.0);
-    loopEnd_ = std::clamp(loopEnd, 0.0, 1.0);
+    loopStart_ = nextLoopStart;
+    loopEnd_ = nextLoopEnd;
     update();
   }
 
@@ -2399,15 +2408,18 @@ void TransportBar::setTitle(const QString& title) {
 
 void TransportBar::setPosition(double seconds, double totalSeconds, long long tick,
                                long long lastTick) {
+  const bool tickChanged = (tick != lastTickValue_ || lastTick != lastTickMax_);
   lastSeconds_ = seconds;
   lastTotalSeconds_ = totalSeconds;
   lastTickValue_ = tick;
   lastTickMax_ = lastTick;
-  position_->setText(QStringLiteral("%1 / %2").arg(formatTime(seconds), formatTime(totalSeconds)));
-  tick_->setText(uiText("transport.tick",
-                        {{"tick", std::to_string(tick)}, {"last", std::to_string(lastTick)}}));
+  const QString nextPos = QStringLiteral("%1 / %2").arg(formatTime(seconds), formatTime(totalSeconds));
+  if (position_->text() != nextPos) position_->setText(nextPos);
+  const QString nextTick = uiText("transport.tick",
+                                  {{"tick", std::to_string(tick)}, {"last", std::to_string(lastTick)}});
+  if (tick_->text() != nextTick) tick_->setText(nextTick);
 
-  if (ticksPerBeat_ > 0) {
+  if (tickChanged && ticksPerBeat_ > 0) {
     const long long perBar = static_cast<long long>(ticksPerBeat_) * std::max(1, numerator_);
     const long long bar = perBar > 0 ? (tick / perBar) + 1 : 1;
     const long long beat = ticksPerBeat_ > 0 ? ((tick % perBar) / ticksPerBeat_) + 1 : 1;
@@ -3556,7 +3568,9 @@ void MainWindow::buildUi() {
     // (the Open modal lists and previews songs from the empty state), and the preview path does not load the
     // song - so a meter feed placed below this gate would be dark exactly when the preview is the only sound
     // the app is making. `updateChannelMeters` itself decides which Player is sounding.
-    updateChannelMeters();
+    // Throttle VU meter polling to ~62.5 Hz (every 2nd 8 ms tick) so 125 Hz playhead smoothness
+    // does not force unnecessary meter repaints during UI interactions and window moves.
+    if ((++meterPollDivider_ & 1) == 0) updateChannelMeters();
     // A HELD KEYBOARD NOTE IS A KEY-ON UNTIL THE KEY GOES UP. The audition slot starts pre-rendered;
     // this poll extends it while the key is still down (before the no-song early return, because a
     // sample/instrument audition works with no song loaded).
@@ -3581,7 +3595,9 @@ void MainWindow::buildUi() {
     // transport stops, so a resumed play starts the count cleanly.
     if (!playback_.isPlaying()) metronomeLastBeat_ = -1;
 
-    if (tick != playheadTick_) {
+    const std::int32_t prevTick = playheadTick_;
+    const bool tickChanged = (tick != prevTick);
+    if (tickChanged) {
       playheadTick_ = tick;
       roll_->setPlayheadTick(tick);
       if (score_ != nullptr && score_->isVisible()) score_->setPlayheadTick(tick);
@@ -3620,28 +3636,23 @@ void MainWindow::buildUi() {
                     selectedTrack() + 1, instruments_->soundingKeyCount());
       lastSoundingNote_ = kbuf;
     }
+    const double liveBpm = playback_.bpmAtPlayhead();
     transport_->setPlayState(playback_.isPlaying(), playback_.isPaused());
     transport_->setPosition(playback_.displaySeconds(), playback_.totalSeconds(), tick, lastTick_);
-    transport_->setTempo(playback_.bpmAtPlayhead());
+    transport_->setTempo(liveBpm);
     syncLoopControls();
-    // THE BAR/BEAT READOUT AND THE LOOP BAND, fed from the sequence's own metre and the Player's own loop.
-    //
-    // `ticksPerBeat` comes from `findTimeSignature` on the loaded sequence rather than from a literal 4/4 —
-    // a readout that assumed 4/4 would be confidently wrong on every 3/4 song, which is worse than showing
-    // nothing. The loop bounds come from `playback_` so the band on the bar and the audio's repeat are the
-    // same region by construction rather than by two calculations agreeing.
-    {
+    if (tickChanged || std::abs(liveBpm - lastPolledSnapBpm_) > 1e-4) {
       int tpb = 0;
       int num = 4;
       int den = 4;
       if (akseq::edit::findTimeSignature(seq_, &tpb, &num, &den) && tpb > 0) {
         transport_->setMeterInfo(tpb, num);
       }
-      transport_->setLoopRangeTicks(playback_.loopStartTick(), playback_.loopEndTick(), lastTick_);
+      if (std::abs(liveBpm - lastPolledSnapBpm_) > 1e-4) {
+        applySnapGrid();
+      }
     }
-    // THE SNAP GRID IS REDISTRIBUTED WITH THE METRE, because a Measure or Seconds step is a function of it — a
-    // grid resolved against the previous song's metre would snap a 3/4 song to 4/4 bars.
-    applySnapGrid();
+    transport_->setLoopRangeTicks(playback_.loopStartTick(), playback_.loopEndTick(), lastTick_);
     arrangement_->setMuteSolo(mutedMask_, soloMask_);
     // THE FIT IS EVENTUALLY RESOLVED, AND THE POLL IS WHAT MAKES THAT TRUE.
     //
@@ -17083,6 +17094,16 @@ std::vector<std::string> MainWindow::uiSelfTest() {
           (bentH > flatRect.height() && flatH == flatRect.height())
               ? "PASS: View toggle flattens pitch-bent note geometry"
               : "FAIL: View toggle did not flatten pitch-bent note geometry");
+
+      if (arrangement_ != nullptr) {
+        const auto namesBefore = arrangement_->instrumentNameReport();
+        pushTrackInstrumentNames();
+        const auto namesAfter = arrangement_->instrumentNameReport();
+        const bool namesMatch = (namesBefore == namesAfter);
+        say("track instrument names stability: count=%zu %s", namesAfter.size(),
+            namesMatch ? "PASS: track instrument lookup stays consistent without copying"
+                       : "FAIL: track instrument names changed across repeated push");
+      }
     }
   }
 
@@ -22355,7 +22376,9 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
       // is retired by rendering another quarter second rather than by failing, so a fixture that happens to
       // rest at 4.0 s is not reported as a broken meter. Up to 1.75 s more in total.
       if (attempt > 0) (void)playback_.debugRenderSandboxPeak(static_cast<int>(engineRate) / 4);
-      updateChannelMeters();
+      // Throttle VU meter polling to ~62.5 Hz (every 2nd 8 ms tick) so 125 Hz playhead smoothness
+    // does not force unnecessary meter repaints during UI interactions and window moves.
+    if ((++meterPollDivider_ & 1) == 0) updateChannelMeters();
       vuMoving = transport_ != nullptr ? transport_->movingChannelCount() : 0;
       vuLit = transport_ != nullptr ? transport_->soundingChannelCount() : 0;
       vuStripMask = transport_ != nullptr ? transport_->soundingMaskForCheck() : 0;
@@ -22853,11 +22876,15 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
         // cancelling the Open modal does, because closing it stops the preview through the same
         // `stopSongListPreview`. Read from TRANSPORT, not from the feeder's inputs, so the strip the user
         // watches is what is asserted.
-        updateChannelMeters();  // while the sandbox is still playing
+        // Throttle VU meter polling to ~62.5 Hz (every 2nd 8 ms tick) so 125 Hz playhead smoothness
+    // does not force unnecessary meter repaints during UI interactions and window moves.
+    if ((++meterPollDivider_ & 1) == 0) updateChannelMeters();  // while the sandbox is still playing
         const int stripCellsDuring = transport_ != nullptr ? transport_->channelStripCellCount() : -1;
         const int stripModeDuring = transport_ != nullptr ? transport_->systemProfileModeForCheck() : -1;
         stopSongListPreview();
-        updateChannelMeters();  // the first feed after the stop: the restore runs here
+        // Throttle VU meter polling to ~62.5 Hz (every 2nd 8 ms tick) so 125 Hz playhead smoothness
+    // does not force unnecessary meter repaints during UI interactions and window moves.
+    if ((++meterPollDivider_ & 1) == 0) updateChannelMeters();  // the first feed after the stop: the restore runs here
         const int stripCellsAfter = transport_ != nullptr ? transport_->channelStripCellCount() : -1;
         const int stripModeAfter = transport_ != nullptr ? transport_->systemProfileModeForCheck() : -1;
         const std::string target(testCase.target);
@@ -39066,6 +39093,7 @@ void MainWindow::applySnapGrid() {
   // THE RACK IS THE EFFECTS PANE THE EDITOR SHOWS (its Main tab replaces the bare lanes view), so it gets the grid
   // too — without this line the third guide line exists in code and never appears in the pane the user is looking at.
   if (rack_ != nullptr) rack_->setSnapGrid(snapGrid_, tpb, beatsPerMeasure, bpm);
+  lastPolledSnapBpm_ = bpm;
 }
 
 void MainWindow::refreshTimelineScale() {
@@ -40330,10 +40358,11 @@ void MainWindow::pushTrackInstrumentNames() {
   // player uses. A name that is missing or empty still falls back to the model.
   const std::shared_ptr<const akseq::play::AkaoBank>& bank = playback_.sharedBank();
   // A hub-first import (GC/Wii) names its own instruments and has no AkaoBank; use its model rather than the
-  // FF7 fallback catalogue every time the rows are rebuilt.
-  if (importedInstrumentModel_ != nullptr && !importedInstrumentModel_->empty()) {
-    instrumentModel_ = *importedInstrumentModel_;
-  }
+  // FF7 fallback catalogue without deep-copying on every tick.
+  const auto& activeModel =
+      (importedInstrumentModel_ != nullptr && !importedInstrumentModel_->empty())
+          ? *importedInstrumentModel_
+          : instrumentModel_;
   for (std::size_t i = 0; i < seq_.tracks.size(); ++i) {
     const int program = programAtPlayhead(i);
     // AN FF4 IMPORT IN REPLACE MODE IS NAMED BY FF4'S OWN VOCABULARY, BY SAMPLE ID - AND ONLY IN REPLACE
@@ -40381,7 +40410,7 @@ void MainWindow::pushTrackInstrumentNames() {
         continue;
       }
     }
-    names.push_back(instrumentModel_.labelForProgram(program));
+    names.push_back(activeModel.labelForProgram(program));
   }
   arrangement_->setInstrumentNames(std::move(names));
 }

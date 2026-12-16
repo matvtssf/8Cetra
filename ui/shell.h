@@ -2375,6 +2375,8 @@ class MainWindow : public QMainWindow {
   std::int32_t playbackStartTick_ = 0;
   bool markerSet_ = false;
   QTimer* playTickTimer_ = nullptr;
+  int meterPollDivider_ = 0;
+  double lastPolledSnapBpm_ = -1.0;
   // THE ZOOM PUMP. A wheel click sets a target scale on the shared axis (TimelineScale::zoomToward);
   // this timer advances the glide while it runs and repaints through refreshTimelineScale, then stops
   // itself when the scale settles. Idle except during a zoom gesture.

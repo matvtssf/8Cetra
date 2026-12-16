@@ -69,6 +69,7 @@ struct SnapGrid {
   bool triplet = false;  // x 2/3
   bool dotted = false;   // x 3/2
   SnapWhen when = SnapWhen::To;
+  bool operator==(const SnapGrid&) const = default;
 
   // THE MODIFIER. Both together cancel out to 1 (2/3 * 3/2), which is the only honest reading of a grid that is
   // asked to be dotted AND triplet at once; the pane lets the user press both, so the arithmetic has to say
