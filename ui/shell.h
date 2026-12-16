@@ -140,6 +140,9 @@ class TransportBar : public QWidget {
   void setTempo(double bpm);
   void setMeter(const QString& meter);
   void setLoopState(bool hasLoop, bool looping);
+  [[nodiscard]] bool loopButtonEnabledForCheck() const;
+  [[nodiscard]] bool loopButtonActiveForCheck() const;
+  void clickLoopButtonForCheck();
   // The loop region, in TICKS from the same loop the Player repeats, so the band on the progress bar and the
   // audio cannot describe different regions.
   void setLoopRangeTicks(long long startTick, long long endTick, long long lastTick);
@@ -358,6 +361,7 @@ class TransportBar : public QWidget {
   double loopStartSeconds_ = 0.0;
   double loopEndSeconds_ = 0.0;
   bool hasLoop_ = false;
+  bool looping_ = false;
   // THE LAST POSITION AND PLAY STATE, kept ONLY so `retranslate` can re-word the readouts that carry a word
   // rather than a number — the tick sentence is `tick {tick} / {last}`, so a language switch has to re-send the
   // same numbers through the same sentence to change the word (docs/21). `playing_` decides which of the two
@@ -1254,6 +1258,8 @@ class MainWindow : public QMainWindow {
   // to travel with the undo state or a later export reads preserved source bytes from the wrong address.
   void applyModelChange(const char* label, std::vector<akseq::edit::Shift> shifts);
   void refreshEditActions();
+  void syncLoopControls();
+  void setLoopEnabled(bool on);
   // The import/export operations behind the HUD buttons. Each is one call into `io_dialogs`, which owns
   // the file dialog and the core invocation; these only decide what to pass and what to report.
   //
@@ -2306,6 +2312,7 @@ class MainWindow : public QMainWindow {
   QAction* redoAction_ = nullptr;
   QAction* selectAllAction_ = nullptr;
   QAction* selectNoneAction_ = nullptr;
+  QAction* loopAction_ = nullptr;
   QAction* reverbAction_ = nullptr;
   QMenu* recentMenu_ = nullptr;
   QMenu* recentFileMenu_ = nullptr;

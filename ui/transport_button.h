@@ -94,10 +94,10 @@ class TransportButton : public QToolButton {
     QColor bg = Qt::transparent;
     QColor border = Qt::transparent;
 
-    if (state_ == VisualState::Active) {
+    if (enabled && state_ == VisualState::Active) {
       bg = (hovered || pressed) ? activeHoverColor_ : activeColor_;
       border = activeHoverColor_;
-    } else if (state_ == VisualState::ActiveAlt) {
+    } else if (enabled && state_ == VisualState::ActiveAlt) {
       bg = (hovered || pressed) ? altHoverColor_ : altColor_;
       border = altHoverColor_;
     } else {

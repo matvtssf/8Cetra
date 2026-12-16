@@ -421,6 +421,10 @@ class Playback {
   [[nodiscard]] bool hasPwmPulse() const;
   [[nodiscard]] std::optional<akseq::play::AkaoBank::PwmPulse> pwmPulse() const;
   [[nodiscard]] bool hasLoop() const;
+  [[nodiscard]] bool canLoop() const;
+  [[nodiscard]] bool loopRequested() const noexcept {
+    return sdspLoopRequested_.load(std::memory_order_relaxed);
+  }
   // THE UNROLLED MUSIC TIMELINE the Player actually schedules on: every counted 0xC8..0xC9 loop expanded
   // into the passes that play. Copied out of the Player at load, because the transport, the playhead and
   // `secondsAtTick` all live on THIS axis while the decoded sequence's ticks are a different, shorter one

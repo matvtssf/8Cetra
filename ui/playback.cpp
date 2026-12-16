@@ -524,6 +524,12 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
     if (renderTarget_.player != nullptr) {
       scheduleMetronome(renderTarget_.player->positionFrames(), frames);
       renderTarget_.player->render(interleaved, frames);
+      if (!renderTarget_.player->hasLoop() &&
+          sdspLoopRequested_.load(std::memory_order_relaxed) &&
+          renderTarget_.player->totalFrames() > 0 &&
+          renderTarget_.player->finished()) {
+        renderTarget_.player->rewind();
+      }
     } else {
       std::fill_n(interleaved, frames * 2, std::int16_t{0});
     }
@@ -2364,8 +2370,12 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
                     std::shared_ptr<const akseq::play::GcNativeMaterial> gcNativeMaterial,
                     int n64NotePoolSize) {
   // A NEW LOAD IS NOT AN EFFECT until the shell's policy says so (docs/213): a music song loaded after an
-  // effect must not inherit the one-shot key-off at its end.
+  // effect must not inherit the one-shot key-off at its end or its forced loop-off.
+  const bool wasOneShot = sdspOneShot_.load(std::memory_order_relaxed);
   setSoundEffectOneShot(false);
+  if (wasOneShot) {
+    sdspLoopRequested_.store(true, std::memory_order_relaxed);
+  }
   // later in this call: the native N64 renderer is handed the import's VADPCM-decoded PCM and the AL aux bus system/preset.
   n64NativeBank_ = std::move(n64NativeBank);
   gcNativeMaterial_ = std::move(gcNativeMaterial);
@@ -2631,6 +2641,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // ticked/unticked "follow the imported song's own loop jumps", a reload keeps that request instead of
   // silently going back to the import default.
   if (followSongLoopsRequested_.has_value()) options.followSongLoops = *followSongLoopsRequested_;
+  options.loop = sdspLoopRequested_.load(std::memory_order_relaxed);
   sdspFollowSongLoops_.store(options.followSongLoops, std::memory_order_relaxed);
 
   // ---- THE SELECTED OUTPUT DRIVER'S PLAYBACK COPY (the user's 2026-10-18 driver-fidelity report) ------
@@ -3506,7 +3517,12 @@ bool Playback::finished() const {
   if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspEngine_ != nullptr) {
     return sdspFinished_.load(std::memory_order_relaxed);
   }
-  return player_ != nullptr && player_->finished();
+  if (player_ == nullptr) return false;
+  if (!player_->hasLoop() && sdspLoopRequested_.load(std::memory_order_relaxed) &&
+      player_->totalFrames() > 0) {
+    return false;
+  }
+  return player_->finished();
 }
 
 void Playback::setSdspMaterial(std::vector<std::uint8_t> aram, int directoryPage,
@@ -4310,6 +4326,13 @@ bool Playback::hasLoop() const {
   return player_ != nullptr && player_->hasLoop();
 }
 
+bool Playback::canLoop() const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspEngine_ != nullptr) {
+    return sdspEngine_->lengthTicks() > 0 || sdspLoopEndTick_ > sdspLoopStartTick_;
+  }
+  return player_ != nullptr && player_->totalFrames() > 0;
+}
+
 bool Playback::looping() const {
   if (sdspRendererActive_.load(std::memory_order_relaxed)) {
     const bool marked = sdspLoopEndTick_ > sdspLoopStartTick_;
@@ -4317,7 +4340,9 @@ bool Playback::looping() const {
     return sdspLoopRequested_.load(std::memory_order_relaxed) && (!marked || sdspFollowSongLoops_.load(std::memory_order_relaxed)) &&
            hasRange;
   }
-  return player_ != nullptr && player_->looping();
+  if (player_ == nullptr) return false;
+  if (player_->hasLoop()) return player_->looping();
+  return sdspLoopRequested_.load(std::memory_order_relaxed) && player_->totalFrames() > 0;
 }
 
 void Playback::setMutedMask(std::uint64_t mask) {

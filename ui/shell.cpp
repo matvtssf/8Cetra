@@ -2002,6 +2002,7 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
   buttonRow->addSpacing(metrics::kPad);
 
   loopButton_ = new TransportButton(TransportIcon::Loop, theme_, this);
+  loopButton_->setObjectName(QStringLiteral("transportLoopButton"));
   loopButton_->setCheckable(true);
   loopButton_->setBaseColor(theme_.transportLoop, theme_.transportLoopHover);
   loopButton_->setActiveColor(theme_.transportLoop, theme_.transportLoopHover);
@@ -2280,9 +2281,9 @@ void TransportBar::updateStopStyle() {
 
 void TransportBar::updateLoopStyle() {
   if (loopButton_ == nullptr) return;
-  const bool on = hasLoop_ && loopButton_->isChecked();
+  const bool on = hasSong_ && looping_;
   loopButton_->setVisualState(on ? TransportButton::VisualState::Active : TransportButton::VisualState::Normal);
-  loopButton_->setToolTip(hasLoop_ ? uiText("transport.loop.hint") : uiText("transport.loop.none"));
+  loopButton_->setToolTip(uiText("transport.loop.hint"));
 }
 
 void TransportBar::updateReverbStyle() {
@@ -2336,7 +2337,6 @@ void TransportBar::retranslate() {
   updateStopStyle();
   updateLoopStyle();
   updateReverbStyle();
-  setLoopState(hasLoop_, loopButton_ != nullptr && loopButton_->isChecked());
   // THE SNAP PANE RE-WORDS ITSELF (its eleven level names, its three tooltips), rather than the bar reaching into
   // it: the pane owns its words the same way the MML and tracker panes do.
   if (snapPane_ != nullptr) snapPane_->retranslate();
@@ -2376,6 +2376,12 @@ void TransportBar::setHasSong(bool loaded) {
   // there is no beat to click. Hidden rather than greyed, like the rail's own tabs.
   if (metronomeButton_ != nullptr) metronomeButton_->setVisible(loaded);
   if (!loaded) {
+    hasLoop_ = false;
+    looping_ = false;
+    if (loopButton_ != nullptr) {
+      const QSignalBlocker block(loopButton_);
+      loopButton_->setChecked(false);
+    }
     if (bars_ != nullptr) bars_->setValues(1, 1, 0, false);
     if (position_ != nullptr) position_->setText(QStringLiteral("— / —"));
     if (tick_ != nullptr) {
@@ -2383,6 +2389,7 @@ void TransportBar::setHasSong(bool loaded) {
     }
     if (progress_ != nullptr) progress_->setProgress(0.0, false, 0.0, 0.0);
   }
+  updateLoopStyle();
   updatePlayStyle();
 }
 
@@ -2416,15 +2423,36 @@ void TransportBar::setPosition(double seconds, double totalSeconds, long long ti
 void TransportBar::setMeter(const QString& meter) { meter_->setText(meter); }
 
 void TransportBar::setLoopState(bool hasLoop, bool looping) {
-  const bool checked = hasLoop && looping;
-  if (hasLoop_ == hasLoop && loopButton_ != nullptr && loopButton_->isChecked() == checked) return;
+  const bool canLoop = hasSong_;
+  const bool on = canLoop && looping;
+  const auto targetVisual =
+      on ? TransportButton::VisualState::Active : TransportButton::VisualState::Normal;
+  const bool synced = loopButton_ != nullptr &&
+                      loopButton_->isEnabled() == canLoop &&
+                      loopButton_->isChecked() == on &&
+                      loopButton_->visualState() == targetVisual;
+  if (hasLoop_ == hasLoop && looping_ == on && synced) return;
   hasLoop_ = hasLoop;
+  looping_ = on;
   if (loopButton_ != nullptr) {
-    loopButton_->setEnabled(hasLoop);
-    loopButton_->setChecked(checked);
+    const QSignalBlocker block(loopButton_);
+    loopButton_->setEnabled(canLoop);
+    loopButton_->setChecked(on);
     updateLoopStyle();
   }
   if (progress_ != nullptr) progress_->update();
+}
+
+bool TransportBar::loopButtonEnabledForCheck() const {
+  return loopButton_ != nullptr && loopButton_->isEnabled();
+}
+
+bool TransportBar::loopButtonActiveForCheck() const {
+  return loopButton_ != nullptr && loopButton_->visualState() == TransportButton::VisualState::Active;
+}
+
+void TransportBar::clickLoopButtonForCheck() {
+  if (loopButton_ != nullptr) loopButton_->click();
 }
 
 void TransportBar::setLoopRangeTicks(long long startTick, long long endTick, long long lastTick) {
@@ -2588,11 +2616,11 @@ void MainWindow::buildUi() {
   connect(transport_, &TransportBar::fileSaveRequested, this, &MainWindow::onFileSaveRequested);
   connect(transport_, &TransportBar::fileExportRequested, this, &MainWindow::onExportDialog);
   connect(transport_, &TransportBar::loopRequested, this, [this]() {
-    // The loop lives in the Player; this only flips it, and the readout follows `setLoopState` on the next
-    // tick — the same rule as the play button, so a toggle cannot report a mode the audio is not in.
-    if (!hasSong() || !playback_.hasPlayer()) return;
-    playback_.setLooping(!playback_.looping());
-    transport_->setLoopState(playback_.hasLoop(), playback_.looping());
+    if (!hasSong() || !playback_.canLoop()) {
+      syncLoopControls();
+      return;
+    }
+    setLoopEnabled(!playback_.looping());
   });
   connect(transport_, &TransportBar::reverbToggled, this, [this]() {
     if (reverbSoloed_) {
@@ -3593,7 +3621,7 @@ void MainWindow::buildUi() {
     transport_->setPlayState(playback_.isPlaying(), playback_.isPaused());
     transport_->setPosition(playback_.displaySeconds(), playback_.totalSeconds(), tick, lastTick_);
     transport_->setTempo(playback_.bpmAtPlayhead());
-    transport_->setLoopState(playback_.hasLoop(), playback_.looping());
+    syncLoopControls();
     // THE BAR/BEAT READOUT AND THE LOOP BAND, fed from the sequence's own metre and the Player's own loop.
     //
     // `ticksPerBeat` comes from `findTimeSignature` on the loaded sequence rather than from a literal 4/4 —
@@ -4547,6 +4575,13 @@ void MainWindow::buildUi() {
 
   // The Options menu.
   auto* optionsMenu = submenuText(menuBarForStrip_, "menu.options");
+  loopAction_ = menuText(optionsMenu, "menu.options.loop");
+  loopAction_->setObjectName(QStringLiteral("optionsLoopAction"));
+  loopAction_->setToolTip(uiText("transport.loop.hint"));
+  loopAction_->setCheckable(true);
+  loopAction_->setEnabled(hasSong());
+  loopAction_->setChecked(hasSong() && playback_.looping());
+  connect(loopAction_, &QAction::triggered, this, [this](bool on) { setLoopEnabled(on); });
   reverbAction_ = menuText(optionsMenu, "transport.reverb");
   reverbAction_->setToolTip(uiText("transport.reverb.hint"));
   reverbAction_->setCheckable(true);
@@ -5762,13 +5797,8 @@ void MainWindow::keyPressEvent(QKeyEvent* event) {
     }
     // Loop is a per-song property and a user choice, exactly as the Win32 shell had it ('L').
     case Qt::Key_L:
-      if (hasSong() && playback_.hasLoop()) {
-        playback_.setLooping(!playback_.looping());
-        transport_->setLoopState(playback_.hasLoop(), playback_.looping());
-        // `uiText`, not `tr`: see the note on the mute key above — the bare `tr` here showed the raw key
-        // `transport.loop.on` / `transport.loop.off` instead of the sentence (docs/21).
-        statusBar()->showMessage(
-            playback_.looping() ? uiText("transport.loop.on") : uiText("transport.loop.off"), 4000);
+      if (hasSong() && playback_.canLoop()) {
+        setLoopEnabled(!playback_.looping());
       } else {
         statusBar()->showMessage(uiText("status.looping.none"), 5000);
       }
@@ -7492,6 +7522,35 @@ void MainWindow::refreshEditActions() {
   for (auto& [action, enabled] : fileActions_) {
     if (action != nullptr && enabled) action->setEnabled(enabled());
   }
+  syncLoopControls();
+}
+
+void MainWindow::syncLoopControls() {
+  const bool loaded = hasSong();
+  const bool active = loaded && playback_.looping();
+  if (transport_ != nullptr) {
+    transport_->setLoopState(playback_.hasLoop(), active);
+  }
+  if (loopAction_ != nullptr) {
+    const QSignalBlocker block(loopAction_);
+    loopAction_->setEnabled(loaded);
+    loopAction_->setChecked(active);
+  }
+}
+
+void MainWindow::setLoopEnabled(bool on) {
+  if (!hasSong() || !playback_.canLoop()) {
+    syncLoopControls();
+    return;
+  }
+  if (on && playback_.hasLoop() && !playback_.followSongLoops()) {
+    playback_.setFollowSongLoops(true);
+    if (rack_ != nullptr) rack_->setFollowSongLoops(true);
+  }
+  playback_.setLooping(on);
+  syncLoopControls();
+  statusBar()->showMessage(
+      playback_.looping() ? uiText("transport.loop.on") : uiText("transport.loop.off"), 4000);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -17304,6 +17363,46 @@ std::vector<std::string> MainWindow::uiSelfTest() {
   }
 
   onRailChanged(railIndex_);
+  {
+    const bool hadSong = hasSong();
+    const bool prevMenuChecked = loopAction_ != nullptr && loopAction_->isChecked();
+    const bool menuExists = loopAction_ != nullptr && loopAction_->isCheckable();
+    bool oneshotEnabled = false;
+    bool oneshotActive = false;
+    bool clickOffVisual = false;
+    bool clickOnVisual = false;
+    if (transport_ != nullptr) {
+      transport_->setHasSong(true);
+      transport_->setLoopState(false, true);
+      oneshotEnabled = transport_->loopButtonEnabledForCheck();
+      oneshotActive = transport_->loopButtonActiveForCheck();
+      bool clickedState = true;
+      const QMetaObject::Connection conn =
+          connect(transport_, &TransportBar::loopRequested, this, [&]() {
+            clickedState = !clickedState;
+            transport_->setLoopState(false, clickedState);
+          });
+      transport_->clickLoopButtonForCheck();
+      clickOffVisual = !transport_->loopButtonActiveForCheck() && !clickedState;
+      transport_->clickLoopButtonForCheck();
+      clickOnVisual = transport_->loopButtonActiveForCheck() && clickedState;
+      disconnect(conn);
+      if (!hadSong) {
+        transport_->setHasSong(false);
+      } else {
+        syncLoopControls();
+      }
+    }
+    if (loopAction_ != nullptr) {
+      const QSignalBlocker block(loopAction_);
+      loopAction_->setEnabled(hadSong);
+      loopAction_->setChecked(prevMenuChecked);
+    }
+    const bool loopAllOk = menuExists && oneshotEnabled && oneshotActive && clickOffVisual && clickOnVisual;
+    say("loop toggle: menuAction=%d oneshotEnabled=%d oneshotActive=%d clickOffVisual=%d clickOnVisual=%d (%s)",
+        menuExists ? 1 : 0, oneshotEnabled ? 1 : 0, oneshotActive ? 1 : 0,
+        clickOffVisual ? 1 : 0, clickOnVisual ? 1 : 0, loopAllOk ? "PASS" : "FAIL");
+  }
   return out;
 }
 
@@ -17349,7 +17448,7 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       "instrument.map.tip.coarse", "instrument.map.tip.fine",
       "menu.edit.selectAll", "menu.edit.selectNone", "status.selectAll.track", "status.selectAll.song",
       "status.selectAll.none", "status.selectNone.done", "status.selectNone.empty",
-      "menu.options",        "menu.options.preferences", "menu.help",   "menu.help.help",     "menu.help.about",
+      "menu.options",        "menu.options.loop", "menu.options.preferences", "menu.help",   "menu.help.help",     "menu.help.about",
       // THE FEEDBACK ROUTES (2026-12-01): the two Help entries and the two status lines their handler
       // shows. Listed so a missing ja entry is a FAIL line here rather than an English word under the
       // status bar in one locale only.
@@ -27503,6 +27602,7 @@ void MainWindow::applySoundEffectPlaybackPolicy() {
   // without this the sequence ends at its last tick and the sample sustains for ever - the user's "when I
   // play lufia sound effects it loops" (measured: the transport stayed playing at tick 14/14).
   playback_.setSoundEffectOneShot(true);
+  syncLoopControls();
 }
 
 bool MainWindow::openN64SoundEffect(int sfxIndex, QString* error) {
@@ -45125,11 +45225,11 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
       *error = "no song is loaded";
       return false;
     }
-    if (on && !w_->playback_.hasLoop()) {
-      *error = "this song has no counted loop, so looping cannot be switched on";
+    if (on && !w_->playback_.canLoop()) {
+      *error = "this song has no playable length, so looping cannot be switched on";
       return false;
     }
-    w_->playback_.setLooping(on);
+    w_->setLoopEnabled(on);
     return true;
   }
 
