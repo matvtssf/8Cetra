@@ -42,6 +42,7 @@
 #include <string>
 #include <atomic>
 #include <cstddef>
+#include <functional>
 #include <mutex>
 #include <vector>
 
@@ -63,6 +64,12 @@ struct GcNativeMaterial;
 }
 
 namespace akseq::ui {
+
+// Render one audition buffer (a one-note sequence) for the current target. Shared by the initial
+// key-on render, the hold extension and the key-off render so all three use the same engine and
+// options; the lambda is pure (copies only), so a worker thread can call it safely.
+using AuditionRenderFn =
+    std::function<std::vector<std::int16_t>(const akseq::codec::akao::Sequence&, std::size_t)>;
 
 // APPLY THE SOURCE-SONG PITCH POLICY TO A PLAYER OPTIONS BLOCK.
 //
@@ -653,6 +660,9 @@ void triggerMetronomeClick(int sound);
                                   const std::vector<std::uint8_t>& image, int sampleId, int key,
                                   int velocity, const std::array<std::uint8_t, 8>& adsr,
                                   int reverbType = -1, int volume = 127, int pan = 64);
+  // Called from the UI timer while a key is held: if the pre-rendered audition is about to run out,
+  // render an extension of the same note on a worker so the note sustains until key-up.
+  void maintainAuditionHold();
   void stopAudition();
   [[nodiscard]] bool isReverbBypassed() const noexcept { return reverbBypassed_; }
   [[nodiscard]] const std::vector<std::uint8_t>& image() const noexcept { return image_; }
@@ -1213,6 +1223,12 @@ void triggerMetronomeClick(int sound);
   // lambda captures only copies (sequence, options, cursor), so it never touches Playback state.
   std::future<std::vector<std::int16_t>> auditionKeyOffPending_;
   std::size_t auditionKeyOffRewind_ = 0;  // frames to rewind from the live cursor when the buffer is adopted
+  // THE HELD-NOTE EXTENSION: the source/renderer are kept for every audition (not only a reverb one),
+  // and the device thread adopts a longer buffer when the worker finishes. `auditionReleaseStarted_`
+  // stops an in-flight extension from overwriting the key-off buffer.
+  std::shared_ptr<const AuditionRenderFn> auditionRenderer_;
+  std::future<std::vector<std::int16_t>> auditionExtendPending_;
+  bool auditionReleaseStarted_ = false;
   // THE AUDITION'S OWN SOURCE, kept so that a stop can be a real KEY OFF rather than a buffer swap: the same
   // sequence is re-rendered with its note released exactly at the cursor, which reproduces the voice's release
   // and the reverb's decay from the true state. The user: *"leave the channel active, and treat the play and stop

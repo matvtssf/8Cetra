@@ -3511,6 +3511,10 @@ void MainWindow::buildUi() {
     // song - so a meter feed placed below this gate would be dark exactly when the preview is the only sound
     // the app is making. `updateChannelMeters` itself decides which Player is sounding.
     updateChannelMeters();
+    // A HELD KEYBOARD NOTE IS A KEY-ON UNTIL THE KEY GOES UP. The audition slot starts pre-rendered;
+    // this poll extends it while the key is still down (before the no-song early return, because a
+    // sample/instrument audition works with no song loaded).
+    playback_.maintainAuditionHold();
     if (!hasSong() || !playback_.hasPlayer()) return;
     if (draggingPlayhead_) return;
 
@@ -44213,6 +44217,66 @@ std::vector<std::string> MainWindow::auditionSelfTest() {
                   std::to_string(playback_.auditionRingOuts() - ringBefore) + ")");
     out.push_back(std::string("audition key-off: ") + (sounding ? "PASS" : "FAIL") +
                   ": the released tail was adopted and is still sounding");
+    if (!hadFlag) qunsetenv("AKSEQ_AUDITION_FLAG_CHECK");
+  }
+  // A HELD KEY MUST SUSTAIN (user report 2026-12-15). The old slot was 1.5 s, so holding a key ended the
+  // note on its own; key-up then replayed a release from an already-ended slot. Hold past the old slot and
+  // past the new 3 s initial slot, let the UI's extension call run, and require the slot still active with
+  // audio beyond 4 s.
+  if (playback_.sharedBank() != nullptr && playback_.sharedBank()->articulationCount() > 0) {
+    const bool hadFlag = qEnvironmentVariableIsSet("AKSEQ_AUDITION_FLAG_CHECK");
+    if (!hadFlag) qputenv("AKSEQ_AUDITION_FLAG_CHECK", "1");
+    const unsigned rate = playback_.audioSampleRate();
+    // Pick a LOOPED articulation with a sustain level for the audible half of the check; a one-shot
+    // sample is allowed to finish on its own, so it cannot prove the slot kept sounding.
+    const akseq::play::AkaoBank& bank = *playback_.sharedBank();
+    int holdSample = 0;
+    bool sustainable = false;
+    for (std::size_t i = 0; i < bank.articulationCount(); ++i) {
+      const akseq::play::AkaoArticulation& art = bank.articulations[i];
+      if (art.spuLoop != art.spuStart && art.adsrFields[2] >= 8) {
+        holdSample = static_cast<int>(i);
+        sustainable = true;
+        break;
+      }
+    }
+    playback_.playAuditionForSample(holdSample, key, 100, bank.articulations[holdSample].adsrFields,
+                                   /*reverbType=*/-1);
+    playback_.debugAdvanceAudition(static_cast<int>(rate * 12u / 10u));
+    playback_.maintainAuditionHold();
+    // The extension is an off-thread render; pump until it is adopted (the production margin is 2 s).
+    QElapsedTimer extensionClock;
+    extensionClock.start();
+    for (int i = 0; i < 60; ++i) {
+      QThread::msleep(50);
+      playback_.debugAdvanceAudition(512);
+      if (playback_.debugAuditionPcmForCheck().size() / 2 > static_cast<std::size_t>(rate) * 4u) break;
+    }
+    const qint64 extensionMs = extensionClock.elapsed();
+    const std::vector<std::int16_t> pcm = playback_.debugAuditionPcmForCheck();
+    out.push_back("audition hold: extension render adopted in " + std::to_string(extensionMs) + " ms");
+    const bool extended = pcm.size() / 2 > static_cast<std::size_t>(rate) * 4u;
+    for (int i = 0; i < 40; ++i) playback_.debugAdvanceAudition(static_cast<int>(rate / 10u));
+    const bool stillActive = playback_.auditionActive();
+    long long lateEnergy = 0;
+    const std::size_t lateStart = static_cast<std::size_t>(rate) * 4u;
+    const std::size_t lateEnd = static_cast<std::size_t>(rate) * 5u;
+    for (std::size_t i = lateStart; i < lateEnd && i * 2 + 1 < pcm.size(); ++i) {
+      lateEnergy += std::abs(static_cast<int>(pcm[i * 2])) + std::abs(static_cast<int>(pcm[i * 2 + 1]));
+    }
+    out.push_back(std::string("audition hold: ") + (extended ? "PASS" : "FAIL") +
+                  ": the held note extends past the initial slot (" +
+                  std::to_string(pcm.size() / 2) + " frames at " + std::to_string(rate) + " Hz)");
+    out.push_back(std::string("audition hold: ") + (stillActive ? "PASS" : "FAIL") +
+                  ": the note is still active after 6 s of key-down");
+    if (sustainable) {
+      out.push_back(std::string("audition hold: ") + (lateEnergy > 0 ? "PASS" : "FAIL") +
+                    ": the extended buffer carries audio at 4-5 s (sample " +
+                    std::to_string(holdSample) + ", energy " + std::to_string(lateEnergy) + ")");
+    } else {
+      out.push_back("audition hold: SKIP: no looped sustained articulation in this bank");
+    }
+    playback_.stopAudition();
     if (!hadFlag) qunsetenv("AKSEQ_AUDITION_FLAG_CHECK");
   }
   return out;
