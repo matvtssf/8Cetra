@@ -2013,6 +2013,8 @@ class MainWindow : public QMainWindow {
   QSplitter* detachedSplit_ = nullptr;
   PlayheadOverlay* detachedPlayhead_ = nullptr;
   QAction* popOutEditorAction_ = nullptr;
+  QAction* noteVolumeGradientAction_ = nullptr;
+  QAction* notePitchBendAction_ = nullptr;
   QRect detachedGeometry_;
   int detachedRackPercent_ = 28;
   // The envelope pane emits on every field change; the bank write it asks for costs a Player rebuild, so it

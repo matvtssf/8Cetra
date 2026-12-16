@@ -1013,6 +1013,8 @@ menu.view.lanes = Effect lanes
 #. from `menu.view.lanes` because the rack replaced the bare lanes pane as the visible surface.
 menu.view.rack = Effect rack
 menu.view.popOutEditor = Pop out Piano Roll & Effects
+menu.view.noteVolumeGradient = Note volume gradient
+menu.view.notePitchBend = Note pitch bends
 #. THE LANGUAGE MENU. The user: "The shortcuts are all gone, F2 doesn't change language. Why isn't Language
 #. listed under the view menu?" The language names are NOT translated - a reader who cannot read the current
 #. language has to be able to find their own, and autonyms ("English", "日本語") are how every application

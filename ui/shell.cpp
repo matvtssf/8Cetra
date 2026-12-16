@@ -4565,6 +4565,29 @@ void MainWindow::buildUi() {
   });
 
   viewMenu->addSeparator();
+  {
+    const bool initVolGrad = QSettings().value(QStringLiteral("view/noteVolumeGradient"), false).toBool();
+    noteVolumeGradientAction_ = menuText(viewMenu, "menu.view.noteVolumeGradient");
+    noteVolumeGradientAction_->setCheckable(true);
+    noteVolumeGradientAction_->setChecked(initVolGrad);
+    if (roll_ != nullptr) roll_->setShowNoteVolumeGradient(initVolGrad);
+    connect(noteVolumeGradientAction_, &QAction::toggled, this, [this](bool on) {
+      QSettings().setValue(QStringLiteral("view/noteVolumeGradient"), on);
+      if (roll_ != nullptr) roll_->setShowNoteVolumeGradient(on);
+    });
+
+    const bool initPitchBend = QSettings().value(QStringLiteral("view/notePitchBend"), true).toBool();
+    notePitchBendAction_ = menuText(viewMenu, "menu.view.notePitchBend");
+    notePitchBendAction_->setCheckable(true);
+    notePitchBendAction_->setChecked(initPitchBend);
+    if (roll_ != nullptr) roll_->setShowNotePitchBends(initPitchBend);
+    connect(notePitchBendAction_, &QAction::toggled, this, [this](bool on) {
+      QSettings().setValue(QStringLiteral("view/notePitchBend"), on);
+      if (roll_ != nullptr) roll_->setShowNotePitchBends(on);
+    });
+  }
+
+  viewMenu->addSeparator();
   auto* reloadThemeAction = new QAction(QStringLiteral("Reload UI Style (F5)"), viewMenu);
   reloadThemeAction->setShortcut(QKeySequence(Qt::Key_F5));
   connect(reloadThemeAction, &QAction::triggered, this, &MainWindow::reloadUiTheme);
@@ -17027,6 +17050,40 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     snapGrid_ = akseq::ui::SnapGrid{};
     pane->setGrid(snapGrid_);
     applySnapGrid();
+
+    if (roll_ != nullptr && noteVolumeGradientAction_ != nullptr && notePitchBendAction_ != nullptr) {
+      const bool savedVolGrad = roll_->showNoteVolumeGradient();
+      const bool savedPitchBend = roll_->showNotePitchBends();
+
+      noteVolumeGradientAction_->setChecked(true);
+      const bool volGradOn = roll_->showNoteVolumeGradient();
+      noteVolumeGradientAction_->setChecked(false);
+      const bool volGradOff = !roll_->showNoteVolumeGradient();
+      noteVolumeGradientAction_->setChecked(savedVolGrad);
+      say("note volume gradient toggle: on=%d off=%d %s", volGradOn ? 1 : 0, volGradOff ? 1 : 0,
+          (volGradOn && volGradOff) ? "PASS: View toggle flips note volume gradient"
+                                    : "FAIL: View toggle did not change note volume gradient");
+
+      akseq::view::NoteRect bentNote{};
+      bentNote.tick = 0;
+      bentNote.ticks = 96;
+      akseq::view::NoteRect::PitchSlidePoint slide{};
+      slide.tick = 24;
+      slide.length = 48;
+      slide.semitones = 4;
+      bentNote.pitchSlides.push_back(slide);
+      const QRect flatRect(0, 100, 100, 12);
+
+      notePitchBendAction_->setChecked(true);
+      const int bentH = roll_->noteDrawnBoundsForCheck(flatRect, bentNote).height();
+      notePitchBendAction_->setChecked(false);
+      const int flatH = roll_->noteDrawnBoundsForCheck(flatRect, bentNote).height();
+      notePitchBendAction_->setChecked(savedPitchBend);
+      say("note pitch bend toggle: bentH=%d flatH=%d %s", bentH, flatH,
+          (bentH > flatRect.height() && flatH == flatRect.height())
+              ? "PASS: View toggle flattens pitch-bent note geometry"
+              : "FAIL: View toggle did not flatten pitch-bent note geometry");
+    }
   }
 
   // The panes must be at BODY width, not the navigation column. The keyboard is the sharpest instrument

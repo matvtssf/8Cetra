@@ -27,6 +27,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <tuple>
 
@@ -45,6 +46,31 @@ namespace {
 // time to say something about how it is drawn.
 constexpr int kSlurOverlapPx = 4;  // how far a slurred note runs back into the note it bends from
 constexpr int kSlurArcLift = 7;    // how far the arc rises above the higher of the two note heads
+
+int sampleVolumeAt(const std::vector<akseq::edit::EffectPoint>& pts, std::int32_t tick) {
+  if (pts.empty() || tick < pts.front().tick) return 127;
+  auto it = std::upper_bound(pts.begin(), pts.end(), tick,
+                             [](std::int32_t t, const akseq::edit::EffectPoint& pt) { return t < pt.tick; });
+  const std::size_t idx = static_cast<std::size_t>(it - pts.begin()) - 1;
+  const auto& pt = pts[idx];
+  if (pt.fadeStart && idx + 1 < pts.size()) {
+    const auto& next = pts[idx + 1];
+    if ((next.fadeEnd || next.cut) && next.tick > pt.tick && tick < next.tick) {
+      const double frac = static_cast<double>(tick - pt.tick) / static_cast<double>(next.tick - pt.tick);
+      return static_cast<int>(std::lround(pt.value + (next.value - pt.value) * frac));
+    }
+  }
+  return pt.value;
+}
+
+QColor volumeShadeColor(const QColor& base, int level0to127) {
+  const double t = std::clamp(static_cast<double>(level0to127) / 127.0, 0.0, 1.0);
+  const double scale = 0.35 + 0.72 * t;
+  return QColor(std::clamp(static_cast<int>(std::lround(base.red() * scale)), 0, 255),
+                std::clamp(static_cast<int>(std::lround(base.green() * scale)), 0, 255),
+                std::clamp(static_cast<int>(std::lround(base.blue() * scale)), 0, 255),
+                base.alpha());
+}
 
 // ---- THE PAINTED TOOL CURSORS ----------------------------------------------------------------
 //
@@ -528,10 +554,50 @@ void PianoRollView::setSequence(const akseq::codec::akao::Sequence* seq, const Q
   title_ = title;
   hasLayout_ = false;
   pixelsPerTick_ = 0.0;
+  trackVolumePoints_.clear();
+  trackVolumeLoaded_.clear();
   invalidateStaticCache();
   playheadTick_ = 0;
   seqPpqn_ = (seq != nullptr && seq->ppqn > 0) ? seq->ppqn : 48;
   viewport()->update();
+}
+
+void PianoRollView::setShowNoteVolumeGradient(bool enabled) {
+  if (showNoteVolumeGradient_ == enabled) return;
+  showNoteVolumeGradient_ = enabled;
+  invalidateStaticCache();
+  viewport()->update();
+}
+
+void PianoRollView::setShowNotePitchBends(bool enabled) {
+  if (showNotePitchBends_ == enabled) return;
+  showNotePitchBends_ = enabled;
+  invalidateStaticCache();
+  viewport()->update();
+}
+
+const std::vector<akseq::edit::EffectPoint>& PianoRollView::volumePointsForTrack(int track) const {
+  static const std::vector<akseq::edit::EffectPoint> kEmpty;
+  if (seq_ == nullptr || track < 0 || track >= static_cast<int>(seq_->tracks.size())) {
+    return kEmpty;
+  }
+  const std::size_t n = seq_->tracks.size();
+  if (trackVolumePoints_.size() != n) {
+    trackVolumePoints_.assign(n, {});
+    trackVolumeLoaded_.assign(n, false);
+  }
+  const std::size_t idx = static_cast<std::size_t>(track);
+  if (!trackVolumeLoaded_[idx]) {
+    auto lanes = akseq::edit::effectLanes(*seq_, static_cast<std::uint8_t>(track));
+    for (auto& lane : lanes) {
+      if (lane.kind == akseq::edit::EffectKind::Volume) {
+        trackVolumePoints_[idx] = std::move(lane.points);
+        break;
+      }
+    }
+    trackVolumeLoaded_[idx] = true;
+  }
+  return trackVolumePoints_[idx];
 }
 
 void PianoRollView::setPlayheadTick(std::int32_t tick) {
@@ -1063,6 +1129,8 @@ int PianoRollView::originX() const {
 }
 
 void PianoRollView::rebuildLayout() {
+  trackVolumePoints_.clear();
+  trackVolumeLoaded_.clear();
   if (seq_ == nullptr) {
     hasLayout_ = false;
     return;
@@ -1586,7 +1654,7 @@ QPolygonF PianoRollView::noteTopEdge(const QRect& r, const akseq::view::NoteRect
 
 QRect PianoRollView::noteDrawnBounds(const QRect& r, const akseq::view::NoteRect& note) const {
   // AN ORDINARY NOTE IS ITS RECTANGLE. Nothing about a note without slides changes.
-  if (note.pitchSlides.empty()) return r;
+  if (!noteIsBent(note)) return r;
   // The body is the top edge with the note's own thickness below it. The edge is a polyline, so its
   // extremes are its own vertices — no sampling — and the body's lowest pixel is the lowest vertex plus
   // one note height. `toAlignedRect` rounds OUTWARD, which is the safe direction for a cull test.
@@ -1598,13 +1666,13 @@ QRect PianoRollView::noteDrawnBounds(const QRect& r, const akseq::view::NoteRect
 bool PianoRollView::noteShapeContains(const QRect& r, const akseq::view::NoteRect& note,
                                       const QPoint& pos) const {
   // A STRAIGHT NOTE KEEPS ITS RECTANGLE TEST, so nothing about an ordinary note's click changes.
-  if (note.pitchSlides.empty()) return r.contains(pos);
+  if (!noteIsBent(note)) return r.contains(pos);
   return noteShapePath(r, note).contains(QPointF(pos));
 }
 
 bool PianoRollView::noteShapeIntersectsRect(const QRect& r, const akseq::view::NoteRect& note,
                                             const QRect& test) const {
-  if (note.pitchSlides.empty()) return test.intersects(r);
+  if (!noteIsBent(note)) return test.intersects(r);
   return noteShapePath(r, note).intersects(QRectF(test));
 }
 
@@ -1612,7 +1680,7 @@ QPoint PianoRollView::noteInteriorPoint(const QRect& r, const akseq::view::NoteR
   // A straight note's centre is on the note; a bent note's centre is on the ROW the note started in,
   // which the bend may have left long ago. So the bent case answers from the drawn edge itself: the
   // edge's y at the centre x, plus half a note height, is inside the band by construction.
-  if (note.pitchSlides.empty()) return r.center();
+  if (!noteIsBent(note)) return r.center();
   const QPolygonF edge = noteTopEdge(r, note);
   const int x = std::clamp(r.center().x(), r.left(), std::max(r.left(), r.right() - 1));
   qreal topY = edge.front().y();
@@ -1636,7 +1704,7 @@ QPainterPath PianoRollView::noteShapePath(const QRect& r,
                                           const akseq::view::NoteRect& note) const {
   QPainterPath path;
   // AN ORDINARY NOTE IS ITS RECTANGLE. Nothing about a note without slides changes.
-  if (note.pitchSlides.empty()) {
+  if (!noteIsBent(note)) {
     path.addRect(r);
     return path;
   }
@@ -1940,7 +2008,36 @@ void PianoRollView::ensureStaticCache() {
     // The shading is kept only when the block is tall enough for it to be visible AT ALL, and the corners
     // are square so adjacent notes in a run do not show a scalloped edge.
     p.setPen(Qt::NoPen);
-    if (r.height() >= 9 && r.width() >= 4) {
+    if (showNoteVolumeGradient_ && r.width() >= 2) {
+      const std::int32_t noteStart = static_cast<std::int32_t>(note.tick);
+      const std::int32_t noteEnd = noteStart + std::max<std::int32_t>(1, note.ticks);
+      const auto& pts = volumePointsForTrack(static_cast<int>(note.track));
+      auto it = std::upper_bound(pts.begin(), pts.end(), noteStart,
+                                 [](std::int32_t t, const akseq::edit::EffectPoint& pt) {
+                                   return t < pt.tick;
+                                 });
+      const int idx0 = (it == pts.begin()) ? -1 : static_cast<int>(it - pts.begin()) - 1;
+      bool prevFading = (idx0 >= 0 && pts[static_cast<std::size_t>(idx0)].fadeStart);
+      int prevLevel = sampleVolumeAt(pts, noteStart);
+
+      QLinearGradient grad(QPointF(r.left(), 0.0), QPointF(r.right(), 0.0));
+      grad.setColorAt(0.0, volumeShadeColor(baseColor, prevLevel));
+      for (int k = idx0 + 1; k < static_cast<int>(pts.size()); ++k) {
+        const auto& pt = pts[static_cast<std::size_t>(k)];
+        if (pt.tick >= noteEnd) break;
+        const double pos = std::clamp(
+            static_cast<double>(pt.tick - noteStart) / static_cast<double>(noteEnd - noteStart),
+            0.0, 1.0);
+        if (!prevFading && pt.value != prevLevel) {
+          grad.setColorAt(std::max(0.0, pos - 0.0005), volumeShadeColor(baseColor, prevLevel));
+        }
+        grad.setColorAt(pos, volumeShadeColor(baseColor, pt.value));
+        prevLevel = pt.value;
+        prevFading = pt.fadeStart;
+      }
+      grad.setColorAt(1.0, volumeShadeColor(baseColor, sampleVolumeAt(pts, noteEnd)));
+      p.setBrush(grad);
+    } else if (r.height() >= 9 && r.width() >= 4) {
       QLinearGradient grad(r.topLeft(), r.bottomLeft());
       if (isSelected) {
         grad.setColorAt(0.0, baseColor.lighter(135));
@@ -1955,65 +2052,12 @@ void PianoRollView::ensureStaticCache() {
       p.setBrush(baseColor);
     }
 
-    // ---- THE PITCH SLIDE BEND: the note's body follows the pitch it is bent to ---------------------
-    //
-    // The contour itself lives in `noteShapePath` (see it for the arithmetic and why one row is one
-    // semitone); this asks for it and fills it. A note with no slides gets its rectangle from the same
-    // helper, so an ordinary note is unchanged.
-    //
-    // THE BENT BODY IS NOT THE END OF IT, and this is the mistake that made the first version look wrong on
-    // screen: the tie-continuation fill and the slur rim were still drawn from the note's own RECTANGLE — a
-    // straight bar and a straight outline at the note's original row, laid right across the bend, so the
-    // note read as "a bent bit with the original note still running through it". Those two overlays are
-    // about the same voice the bend describes, so they follow the same shape: the fill is CLIPPED to the
-    // bent body, and the outlines are drawn AS the bent body — and the live drag preview does the same,
-    // which was the third rectangle to be fixed for this reason.
-    const bool bent = !note.pitchSlides.empty();
+    const bool bent = noteIsBent(note);
     const QPainterPath shape = noteShapePath(r, note);
     if (bent) {
       p.drawPath(shape);
     } else {
       p.drawRect(r);
-    }
-
-    // Visual 2-tick release cut when Legato and Slur are both off on a delta-cut monophonic driver.
-    if (!polyphonicTrackMode_ && driverSupportsLegato_ && !note.inSlur && note.ticks > 2 &&
-        !isLegatoActiveAt(static_cast<int>(note.track), static_cast<std::int32_t>(note.tick))) {
-      const int gapPx = static_cast<int>(std::lround(2.0 * ppt));
-      if (r.width() >= 6 && gapPx >= 2 && gapPx < r.width() - 2) {
-        QColor cut = theme_.windowBg;
-        cut.setAlpha(175);
-        p.save();
-        if (bent) p.setClipPath(shape, Qt::IntersectClip);
-        p.setPen(Qt::NoPen);
-        p.setBrush(cut);
-        p.drawRect(QRect(r.right() - gapPx + 1, r.top() + 1, gapPx, std::max(1, r.height() - 2)));
-        p.restore();
-      }
-    }
-
-    // ---- THE TIE CONTINUATION, drawn over the note's own span ------------------------------------
-    //
-    // FF5 has NO slur opcode: its slur form is the tie, which holds the voice with no new onset, and the
-    // converter emits an FF7 TIE for it. `writtenTicksOfNote` already folds those ties into the block, so
-    // the note is one long bar and the hold itself was invisible — this marks the part of it that came
-    // from ties. Drawn INSIDE the block, so it reads as "this voice is held here" rather than as a second
-    // note, which a separate bar would claim.
-    //
-    // ON A BENT NOTE IT IS CLIPPED TO THE BENT BODY. The hold is a statement about the same voice whose
-    // pitch is moving, so a straight bar at the original row would contradict the bend it sits on.
-    if (note.heldInto && note.heldToTick > note.heldFromTick) {
-      const int hx = xForTick(note.heldFromTick);
-      const int hxEnd = xForTick(note.heldToTick);
-      const int hw = hxEnd - hx;
-      if (hw > 0) {
-        p.save();
-        if (bent) p.setClipPath(shape, Qt::IntersectClip);
-        p.setPen(Qt::NoPen);
-        p.setBrush(theme_.slurHeldInstrumentColour(note.program));
-        p.drawRect(QRect(hx, r.top() + 1, hw, std::max(1, r.height() - 2)));
-        p.restore();
-      }
     }
 
     // The 1px instrument rim, so the colour change does not hide which instrument the note is on — BUT ONLY WHERE
@@ -4125,17 +4169,6 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
           }
         }
         if (hasNextNote && (preview.tick + static_cast<std::uint32_t>(previewTicks) > nextNoteRect.tick)) {
-          const int hxStart = xForTick(nextNoteRect.tick);
-          const int hxEnd = xForTick(preview.tick + previewTicks);
-          const int hw = hxEnd - hxStart;
-          if (hw > 0) {
-            p.save();
-            p.setPen(Qt::NoPen);
-            p.setBrush(theme_.slurHeldInstrumentColour(note.program));
-            p.drawRect(QRect(hxStart, r.top() + 1, hw, std::max(1, r.height() - 2)));
-            p.restore();
-          }
-
           const NoteBox toBox = noteBoxFor(nextNoteRect);
           if (toBox.visible) {
             const int fromX = std::min(r.right() - kSlurOverlapPx, toBox.rect.left());
@@ -4162,7 +4195,7 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
         p.setBrush(Qt::NoBrush);
       }
       p.setPen(QPen(theme_.playhead, 1.5, Qt::DashLine));
-      if (!preview.pitchSlides.empty()) {
+      if (noteIsBent(preview)) {
         p.drawPath(noteShapePath(r, preview));
       } else {
         p.drawRoundedRect(r.adjusted(0, 0, -1, -1), metrics::kRadiusSmall, metrics::kRadiusSmall);

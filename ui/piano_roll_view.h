@@ -16,6 +16,7 @@
 #include "snap_grid.h"
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/edit/effect_lanes.h"
 #include "akseq/view/piano_roll.h"
 #include "akseq/view/song_layout.h"
 
@@ -75,6 +76,10 @@ class PianoRollView : public QAbstractScrollArea {
   [[nodiscard]] int rulerHeight() const noexcept { return showRuler_ ? 24 : 0; }
   void setDetached(bool detached);
   [[nodiscard]] bool isDetached() const noexcept { return detached_; }
+  void setShowNoteVolumeGradient(bool enabled);
+  [[nodiscard]] bool showNoteVolumeGradient() const noexcept { return showNoteVolumeGradient_; }
+  void setShowNotePitchBends(bool enabled);
+  [[nodiscard]] bool showNotePitchBends() const noexcept { return showNotePitchBends_; }
 
   void setSequence(const akseq::codec::akao::Sequence* seq, const QString& title);
   void setTheme(const Theme& theme);
@@ -287,6 +292,10 @@ class PianoRollView : public QAbstractScrollArea {
   // user reported as "notes stopping short before the next note starts". 0 passes; -1 means it could not be
   // measured.
   [[nodiscard]] int notesDrawnShortOfTheirFileSpanForCheck() const;
+
+  [[nodiscard]] QRect noteDrawnBoundsForCheck(const QRect& r, const akseq::view::NoteRect& note) const {
+    return noteDrawnBounds(r, note);
+  }
 
   // Measured, not guessed: the view records its own last paint duration so the frame-time target in
   // docs/17 §17.5 is checkable from the running app rather than argued about.
@@ -558,12 +567,21 @@ class PianoRollView : public QAbstractScrollArea {
                                     bool slurAllowed) const;
   void showInstrumentPopup(const QPoint& globalPos, int currentProgram);
   QStringList programLabels_;
+  [[nodiscard]] bool noteIsBent(const akseq::view::NoteRect& note) const noexcept {
+    return showNotePitchBends_ && !note.pitchSlides.empty();
+  }
+  [[nodiscard]] const std::vector<akseq::edit::EffectPoint>& volumePointsForTrack(int track) const;
+
   bool polyphonicTrackMode_ = false;
   bool driverSupportsSlur_ = true;
   bool driverSupportsLegato_ = false;
   bool autoSlurEnabled_ = false;
   bool showRuler_ = false;
   bool detached_ = false;
+  bool showNoteVolumeGradient_ = false;
+  bool showNotePitchBends_ = true;
+  mutable std::vector<std::vector<akseq::edit::EffectPoint>> trackVolumePoints_;
+  mutable std::vector<bool> trackVolumeLoaded_;
   mutable QRect freeBadgeRect_;
   mutable QRect slurBadgeRect_;
   mutable QRect autoSlurBadgeRect_;
