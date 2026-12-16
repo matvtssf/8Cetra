@@ -829,6 +829,7 @@ menu.view.transport = トランスポートバー
 menu.view.status = ステータスバー
 menu.view.lanes = エフェクトレーン
 menu.view.rack = エフェクトラック
+menu.view.popOutEditor = ピアノロールとエフェクトを別ウィンドウで表示
 menu.view.language = 言語
 menu.view.language.hint = このシェルが表示に使う言語
 menu.view.language.en = English
@@ -2620,6 +2621,12 @@ roll.mode.free.hint = 和音対応ドライバー: ノートを自由に重ね�
 roll.mode.slur.hint = 選択中または再生位置でのスラー(0xCC)状態です。
 roll.mode.autoSlur.hint = ON の場合、次のノートに少し重ねると自動的にスラー(0xCC/0xCD)を設定します。
 roll.mode.legato.hint = 選択中または再生位置でのレガート(0xD0)状態です（OFF時は単音ノート末尾に2ティックのギャップが入ります）。
+roll.popOut = 別ウィンドウ
+roll.popOut.hint = ピアノロールとエフェクトラックを別ウィンドウで開きます。
+roll.dock = 戻す
+roll.dock.hint = ピアノロールとエフェクトラックをメインウィンドウに戻します。
+window.detachedEditor.title = 8Cetra — ピアノロール・エフェクト
+window.detachedEditor.titleSong = 8Cetra — ピアノロール・エフェクト ({song})
 
 # --- 環境設定の自動保存とクラッシュリカバリ --------------------------------------------------
 preferences.autosave.enable = プロジェクトの自動保存を有効にする

@@ -32,10 +32,9 @@
 
 namespace akseq::ui {
 
-// The seek ruler at the top of the notation pane. Set to 0 because the sequencing header is removed;
-// the arrangement pane's single header ruler at the top serves both aligned panes.
+// The seek ruler at the top of the notation pane is shown when popped out into an external window
+// (otherwise the arrangement pane's single header ruler serves both aligned panes).
 namespace {
-constexpr int kRulerHeight = 0;
 
 // ---- THE SLUR FIGURE'S TWO DRAWING CONSTANTS, in device-independent pixels ----------------------
 //
@@ -476,7 +475,7 @@ PianoRollView::PianoRollView(QWidget* parent) : QAbstractScrollArea(parent) {
 
   // Ruler cap widget at the top of the vertical scrollbar track:
   rulerCornerCap_ = new QWidget(this);
-  rulerCornerCap_->setFixedHeight(kRulerHeight);
+  rulerCornerCap_->setFixedHeight(rulerHeight());
   rulerCornerCap_->setFixedWidth(metrics::kScrollBarThickness);
   rulerCornerCap_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
   rulerCornerCap_->setStyleSheet(QStringLiteral("background: %1; border-bottom: 1px solid %2;")
@@ -1217,8 +1216,9 @@ void PianoRollView::paintKeyColumn(QPainter& p, int bodyY, int rowH) {
   const int w = dividerX();
   const int h = viewport()->height();
 
+  const int rh = rulerHeight();
   p.save();
-  p.setClipRect(0, kRulerHeight, w, h - kRulerHeight);
+  p.setClipRect(0, rh, w, h - rh);
   // THREE SEPARATE THINGS, AND KEEPING THEM SEPARATE IS THE WHOLE POINT:
   //
   //   1. THE KEYBOARD is `kPitchKeyWidth` (56px) at the far left, as the user wants it — "I would like the
@@ -1230,9 +1230,9 @@ void PianoRollView::paintKeyColumn(QPainter& p, int bodyY, int rowH) {
   //   3. THE ORIGIN stays on the SHARED timeline origin (236), so the NOTES and the BAR LINES keep the x the
   //      arrangement above uses: "we just can't have the notation shift over just because we moved the
   //      divider". The grid pattern starts at the divider; the music does not.
-  p.fillRect(QRect(0, kRulerHeight, w, h - kRulerHeight), theme_.paneBg);
+  p.fillRect(QRect(0, rh, w, h - rh), theme_.paneBg);
   // The keys sit in their own strip, on a slightly raised surface so the keyboard reads as a keyboard.
-  p.fillRect(QRect(0, kRulerHeight, kPitchKeyWidth, h - kRulerHeight), theme_.panelBg);
+  p.fillRect(QRect(0, rh, kPitchKeyWidth, h - rh), theme_.panelBg);
 
   // A PIANO KEYBOARD, NOT A LIST OF LABELS.
   //
@@ -1250,7 +1250,7 @@ void PianoRollView::paintKeyColumn(QPainter& p, int bodyY, int rowH) {
   const int blackWidth = (keySpanW * 5) / 8;   // a black key is shorter than a white one
   for (const auto& row : layout_.rows) {
     const int y = bodyY + row.y;
-    if (y + rowH < kRulerHeight || y > h) continue;
+    if (y + rowH < rh || y > h) continue;
     const int key = row.key;
     const bool isBlack = (key % 12) == 1 || (key % 12) == 3 || (key % 12) == 6 ||
                          (key % 12) == 8 || (key % 12) == 10;
@@ -1348,7 +1348,7 @@ void PianoRollView::updateScrollBars() {
   // so the pane could be scrolled into empty space with the bottom of the keyboard pushed off the top — part
   // of the user's "part of the keyboard disappear". The range is now exactly the ruler plus the rows.
   const int drawnRows = static_cast<int>(layout_.rows.size());
-  const int contentH = kRulerHeight + std::max(1, drawnRows * rowHeight_);
+  const int contentH = rulerHeight() + std::max(1, drawnRows * rowHeight_);
   const int availH = std::max(1, viewport()->height());
   verticalScrollBar()->setRange(0, std::max(0, contentH - availH));
   verticalScrollBar()->setPageStep(availH);
@@ -1458,7 +1458,7 @@ PianoRollView::NoteBox PianoRollView::noteBoxFor(const akseq::view::NoteRect& no
   if (!hasLayout_ || cacheRect_.isEmpty()) return box;
 
   const int bodyX = originX() - cacheScrollX_;
-  const int bodyY = kRulerHeight - cacheScrollY_;
+  const int bodyY = rulerHeight() - cacheScrollY_;
 
   // THE LAYOUT'S OWN X, re-based on the widget body.
   //
@@ -1491,7 +1491,7 @@ PianoRollView::NoteBox PianoRollView::noteBoxFor(const akseq::view::NoteRect& no
   if (note.slurredInto) drawn.setLeft(drawn.left() - kSlurOverlapPx);  // the filled overlap is painted
   box.bounds = noteDrawnBounds(drawn, note);
   box.visible = box.bounds.right() >= dividerX() && box.bounds.left() <= cacheRect_.width() &&
-                box.bounds.bottom() >= kRulerHeight && box.bounds.top() <= cacheRect_.height();
+                box.bounds.bottom() >= rulerHeight() && box.bounds.top() <= cacheRect_.height();
   return box;
 }
 
@@ -1682,7 +1682,7 @@ std::string PianoRollView::bendFigureReport() const {
     // THE CULL AS IT WAS BEFORE THIS FIX: the row rectangle only. Used to prove the measurement below is
     // a measurement of the defect rather than a scenario that was never culled.
     return box.rect.right() >= dividerX() && box.rect.left() <= cacheRect_.width() &&
-           box.rect.bottom() >= kRulerHeight && box.rect.top() <= cacheRect_.height();
+           box.rect.bottom() >= rulerHeight() && box.rect.top() <= cacheRect_.height();
   };
 
   // ---- 1. THE CULL ---------------------------------------------------------------------------------
@@ -1698,8 +1698,8 @@ std::string PianoRollView::bendFigureReport() const {
     }
     const NoteBox moved = noteBoxFor(note);
     const bool wasCulledByTheOldRule = !oldRuleVisible(moved);
-    const bool crossesPane = moved.bounds.top() < paneH - 4 && moved.bounds.bottom() > kRulerHeight + 4;
-    const int outside = bendUp >= bendDown ? moved.rect.top() - paneH : kRulerHeight - moved.rect.bottom();
+    const bool crossesPane = moved.bounds.top() < paneH - 4 && moved.bounds.bottom() > rulerHeight() + 4;
+    const int outside = bendUp >= bendDown ? moved.rect.top() - paneH : rulerHeight() - moved.rect.bottom();
     extent = std::to_string(moved.bounds.height()) + "px tall, row " + std::to_string(outside) +
              "px outside";
     cull = (moved.visible && wasCulledByTheOldRule && crossesPane)
@@ -1794,7 +1794,8 @@ void PianoRollView::ensureStaticCache() {
   p.fillRect(QRect(0, 0, w, h), theme_.paneBg);
   p.setFont(theme_.uiFont(-1));
 
-  const int bodyY = kRulerHeight - sy;
+  const int rh = rulerHeight();
+  const int bodyY = rh - sy;
   const int rowH = rowHeight_;
   // THE PITCH GRID STARTS AT THE DIVIDER, NOT AT THE TIMELINE ORIGIN.
   //
@@ -1818,11 +1819,11 @@ void PianoRollView::ensureStaticCache() {
   // The clip starts at the divider, so the rows cover the strip left of bar 1 as well; the keyboard is drawn
   // over the left of it afterwards.
   p.save();
-  p.setClipRect(gridLeft, kRulerHeight, bodyW, h - kRulerHeight);
+  p.setClipRect(gridLeft, rh, bodyW, h - rh);
 
   for (const auto& row : layout_.rows) {
     const int y = bodyY + row.y;
-    if (y + rowH < kRulerHeight || y > h) continue;
+    if (y + rowH < rh || y > h) continue;
 
     const int key = row.key;
     const bool isBlack = (key % 12) == 1 || (key % 12) == 3 || (key % 12) == 6 ||
@@ -1847,7 +1848,7 @@ void PianoRollView::ensureStaticCache() {
     const int x = xForTick(line.tick);
     if (x < gridLeft - 1 || x > w) continue;
     p.setPen(line.tick == 0 ? theme_.gridLineStrong : theme_.gridLine);
-    p.drawLine(x, kRulerHeight, x, h);
+    p.drawLine(x, rh, x, h);
   }
 
   // NOTE: the default background watermark (ui/maestro.svg) is deliberately NOT painted here. The user wants
@@ -2058,7 +2059,7 @@ void PianoRollView::ensureStaticCache() {
     const auto& trk = seq_->tracks[static_cast<std::size_t>(activeTrack)];
     const int endTick = std::max<int>(trk.endTick, static_cast<int>(sequenceLastTick()));
     p.save();
-    p.setClipRect(gridLeft, 0, bodyW, h);
+    p.setClipRect(gridLeft, rh, bodyW, h - rh);
     if (driverSupportsSlur_ && seq_->driver != akseq::codec::akao::SourceDriver::LufiaSnes) {
       bool slurOn = false;
       std::int32_t spanStart = 0;
@@ -2072,14 +2073,14 @@ void PianoRollView::ensureStaticCache() {
         } else if (ev.opcode == 0xCD && slurOn) {
           const int sx0 = std::max(gridLeft, xForTick(spanStart));
           const int sx1 = std::min(w, xForTick(ev.tick));
-          if (sx1 > sx0) p.fillRect(QRect(sx0, 0, sx1 - sx0, 2), slurCol);
+          if (sx1 > sx0) p.fillRect(QRect(sx0, rh, sx1 - sx0, 2), slurCol);
           slurOn = false;
         }
       }
       if (slurOn) {
         const int sx0 = std::max(gridLeft, xForTick(spanStart));
         const int sx1 = std::min(w, xForTick(endTick));
-        if (sx1 > sx0) p.fillRect(QRect(sx0, 0, sx1 - sx0, 2), slurCol);
+        if (sx1 > sx0) p.fillRect(QRect(sx0, rh, sx1 - sx0, 2), slurCol);
       }
     }
     if (driverSupportsLegato_) {
@@ -2095,30 +2096,30 @@ void PianoRollView::ensureStaticCache() {
         } else if (ev.opcode == 0xD1 && legOn) {
           const int lx0 = std::max(gridLeft, xForTick(spanStart));
           const int lx1 = std::min(w, xForTick(ev.tick));
-          if (lx1 > lx0) p.fillRect(QRect(lx0, 3, lx1 - lx0, 2), legCol);
+          if (lx1 > lx0) p.fillRect(QRect(lx0, rh + 3, lx1 - lx0, 2), legCol);
           legOn = false;
         }
       }
       if (legOn) {
         const int lx0 = std::max(gridLeft, xForTick(spanStart));
         const int lx1 = std::min(w, xForTick(endTick));
-        if (lx1 > lx0) p.fillRect(QRect(lx0, 3, lx1 - lx0, 2), legCol);
+        if (lx1 > lx0) p.fillRect(QRect(lx0, rh + 3, lx1 - lx0, 2), legCol);
       }
     }
     p.restore();
   }
 
-  // ---- the sequencing header is removed: the arrangement ruler above serves both panes ----
-  if (kRulerHeight > 0) {
-    p.fillRect(QRect(0, 0, w, kRulerHeight), theme_.headerBg);
+  // ---- seek/measure ruler (when popped out into an external window) ----
+  if (rh > 0) {
+    p.fillRect(QRect(0, 0, w, rh), theme_.headerBg);
     p.setPen(theme_.border);
-    p.drawLine(0, kRulerHeight - 1, w, kRulerHeight - 1);
+    p.drawLine(0, rh - 1, w, rh - 1);
     for (const auto& mark : layout_.grid) {
       const int x = xForTick(mark.tick);
       if (x < axisW - 1 || x > w) continue;
       const bool strong = mark.tick == 0;
       p.setPen(strong ? theme_.gridLineStrong : theme_.gridLine);
-      p.drawLine(x, strong ? 0 : kRulerHeight - 6, x, kRulerHeight - 1);
+      p.drawLine(x, strong ? 0 : rh - 6, x, rh - 1);
     }
 
     // ---- THE MEASURE NUMBERS ----
@@ -2150,7 +2151,7 @@ void PianoRollView::ensureStaticCache() {
       const int labelWidth = p.fontMetrics().horizontalAdvance(label);
       if (x + 3 <= lastLabelRight + 2) continue;
       p.setPen(strong ? theme_.textDim : theme_.textFaint);
-      p.drawText(QRect(x + 3, 0, std::max(kLabelRoom, labelWidth + 2), kRulerHeight),
+      p.drawText(QRect(x + 3, 0, std::max(kLabelRoom, labelWidth + 2), rh),
                  Qt::AlignLeft | Qt::AlignVCenter, label);
       lastLabelRight = x + 3 + labelWidth;
     }
@@ -2164,11 +2165,11 @@ void PianoRollView::ensureStaticCache() {
         const int x = xForTick(marker.tick);
         if (x < axisW - 1 || x > w) continue;
         p.setPen(QPen(theme_.accent, 1.5, Qt::DashLine));
-        p.drawLine(x, 0, x, kRulerHeight - 1);
+        p.drawLine(x, 0, x, rh - 1);
 
         const QString name = QString::fromStdString(marker.name);
         const int textW = p.fontMetrics().horizontalAdvance(name);
-        const QRect badgeRect(x + 2, 2, textW + 8, kRulerHeight - 4);
+        const QRect badgeRect(x + 2, 2, textW + 8, rh - 4);
         p.fillRect(badgeRect, theme_.accent.darker(150));
         p.setPen(theme_.accent);
         p.drawRect(badgeRect);
@@ -2271,7 +2272,7 @@ void PianoRollView::auditionKey(int key) {
 // strip of the column — as tall as the ruler — hit no row at all and was silent.
 int PianoRollView::keyAt(const QPoint& pos) const {
   if (pos.x() >= dividerX()) return -1;
-  const int bodyY = kRulerHeight - verticalScrollBar()->value();
+  const int bodyY = rulerHeight() - verticalScrollBar()->value();
   for (const auto& row : layout_.rows) {
     const int y = bodyY + row.y;
     if (pos.y() >= y && pos.y() < y + rowHeight_) return row.key;
@@ -2282,12 +2283,27 @@ int PianoRollView::keyAt(const QPoint& pos) const {
 int PianoRollView::pitchKeyAtY(int y) const {
   if (layout_.rows.empty()) const_cast<PianoRollView*>(this)->rebuildLayout();
   if (layout_.rows.empty() || rowHeight_ <= 0) return -1;
-  const int bodyY = kRulerHeight - verticalScrollBar()->value();
+  const int bodyY = rulerHeight() - verticalScrollBar()->value();
   for (const auto& row : layout_.rows) {
     const int rowY = bodyY + row.y;
     if (y >= rowY && y < rowY + rowHeight_) return row.key;
   }
   return -1;
+}
+
+void PianoRollView::setShowRuler(bool show) {
+  if (showRuler_ == show) return;
+  showRuler_ = show;
+  if (rulerCornerCap_ != nullptr) rulerCornerCap_->setFixedHeight(rulerHeight());
+  invalidateStaticCache();
+  updateScrollBars();
+  viewport()->update();
+}
+
+void PianoRollView::setDetached(bool detached) {
+  if (detached_ == detached) return;
+  detached_ = detached;
+  viewport()->update();
 }
 
 void PianoRollView::setTool(PianoRollTool tool) {
@@ -2502,7 +2518,7 @@ bool PianoRollView::gridStripIsNotKeyboardForCheck() const {  // THE USER'S SECO
   // The layout is built on demand, because this can be asked before the pane has ever painted.
   if (layout_.rows.empty()) const_cast<PianoRollView*>(this)->rebuildLayout();
   if (layout_.rows.empty()) return false;
-  const int bodyY = kRulerHeight - verticalScrollBar()->value();
+  const int bodyY = rulerHeight() - verticalScrollBar()->value();
   const int y = bodyY + layout_.rows.front().y + std::max(1, rowHeight_ / 2);
   const int midStrip = (dividerX() + originX()) / 2;
   return keyAt(QPoint(dividerX() + 1, y)) < 0 && keyAt(QPoint(midStrip, y)) < 0 &&
@@ -2584,7 +2600,7 @@ int PianoRollView::paneResizeCheck(int deltaPixels) {
   resize(savedW, std::max(140, savedH + deltaPixels));
   if (!hasLayout_) rebuildLayout();
 
-  const int drawable = std::max(1, viewport()->height() - kRulerHeight);
+  const int drawable = std::max(1, viewport()->height() - rulerHeight());
   const int rowH = std::max(1, rowHeight_);
   const int rows = static_cast<int>(layout_.rows.size());
   const int total = rows * rowH;
@@ -2668,7 +2684,7 @@ void PianoRollView::auditionKeyAtForCheck(int key) {
   // DIFFERENT row — which is exactly the defect above. This computes where the key is actually painted and
   // asks the hit test what is there, so a check on the key that comes back measures the mapping a user's
   // click goes through rather than the emit on its own.
-  const int bodyY = kRulerHeight - verticalScrollBar()->value();
+  const int bodyY = rulerHeight() - verticalScrollBar()->value();
   for (const auto& row : layout_.rows) {
     if (row.key != key) continue;
     const int y = bodyY + row.y + std::max(1, rowHeight_ / 2);
@@ -2687,18 +2703,30 @@ int PianoRollView::pianoKeyReceiverCount() const {
 void PianoRollView::updateHoverCursor(const QPoint& pos, Qt::KeyboardModifiers modifiers) {
   if (noteDrag_ != DragKind::None || dragging_) return;
 
+  if (popOutBadgeRect_.isValid() && popOutBadgeRect_.contains(pos)) {
+    viewport()->setCursor(Qt::PointingHandCursor);
+    QToolTip::showText(viewport()->mapToGlobal(pos),
+                       QString::fromStdString(akseq::loc::tr(detached_ ? "roll.dock.hint" : "roll.popOut.hint")),
+                       viewport(), popOutBadgeRect_);
+    return;
+  }
   if (pos.x() < dividerX()) {
     viewport()->setCursor(Qt::PointingHandCursor);
     return;
   }
-  if (kRulerHeight > 0 && pos.y() < kRulerHeight) {
+  const int rh = rulerHeight();
+  if (rh > 0 && pos.y() < rh) {
     viewport()->setCursor(Qt::ArrowCursor);
     return;
   }
 
   if (seq_ != nullptr) {
     const QPoint gp = viewport()->mapToGlobal(pos);
-    if (!polyphonicTrackMode_ && driverSupportsSlur_ && autoSlurBadgeRect_.isValid() &&
+    if (popOutBadgeRect_.isValid() && popOutBadgeRect_.contains(pos)) {
+    emit popOutRequested();
+    return;
+  }
+  if (!polyphonicTrackMode_ && driverSupportsSlur_ && autoSlurBadgeRect_.isValid() &&
         autoSlurBadgeRect_.contains(pos)) {
       viewport()->setCursor(Qt::PointingHandCursor);
       QToolTip::showText(gp, QString::fromStdString(akseq::loc::tr("roll.mode.autoSlur.hint")),
@@ -2886,6 +2914,10 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
     return;
   }
 
+  if (popOutBadgeRect_.isValid() && popOutBadgeRect_.contains(pos)) {
+    emit popOutRequested();
+    return;
+  }
   if (!polyphonicTrackMode_ && driverSupportsSlur_ && autoSlurBadgeRect_.isValid() &&
       autoSlurBadgeRect_.contains(pos)) {
     setAutoSlurEnabled(!autoSlurEnabled_);
@@ -2906,7 +2938,8 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
     return;
   }
 
-  if (kRulerHeight > 0 && pos.y() < kRulerHeight) {
+  const int rh = rulerHeight();
+  if (rh > 0 && pos.y() < rh) {
     dragging_ = true;
     seekFromX(pos.x());
     return;
@@ -4108,7 +4141,7 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
     int y = -1;
     for (const auto& row : layout_.rows) {
       if (row.key == dragPendingKey_) {
-        y = kRulerHeight - scrollY + row.y;
+        y = rulerHeight() - scrollY + row.y;
         break;
       }
     }
@@ -4154,14 +4187,15 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
     if (x >= 0 && x < viewport()->width()) {
       QColor guide = theme_.accent;
       guide.setAlpha(150);
+      const int rh = rulerHeight();
       p.setPen(QPen(guide, 1.0));
-      p.drawLine(x, 0, x, viewport()->height());
+      p.drawLine(x, rh, x, viewport()->height());
       // A tick label at the top of the line: the line says WHERE, the number says which tick, and a moved line
       // with no number is a guess the user has to make twice.
       const QFontMetrics fm(theme_.uiFont(-1));
       const QString label = QString::number(snapGuideTick_);
       const int w = fm.horizontalAdvance(label) + 6;
-      QRect tag(x + 1, 0, w, fm.height());
+      QRect tag(x + 1, rh, w, fm.height());
       if (tag.right() > viewport()->width()) tag.moveLeft(x - w - 1);
       p.fillRect(tag, theme_.accent);
       p.setPen(theme_.windowBg);
@@ -4174,6 +4208,7 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
   slurBadgeRect_ = QRect();
   autoSlurBadgeRect_ = QRect();
   legatoBadgeRect_ = QRect();
+  popOutBadgeRect_ = QRect();
   if (seq_ != nullptr && !seq_->tracks.empty() && viewport()->width() - dividerX() >= 180) {
     const int probeTrack =
         (selectedEventTrack_ >= 0 && selectedEventTrack_ < static_cast<int>(seq_->tracks.size()))
@@ -4194,7 +4229,7 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
     constexpr int badgeH = 18;
     constexpr int gap = 6;
     int rightEdge = viewport()->width() - 8;
-    const int topY = 6;
+    const int topY = rulerHeight() + 6;
 
     const auto drawPill = [&](const QString& text, const QColor& borderCol, const QColor& fillCol,
                               const QColor& textCol, QRect* outRect) {
@@ -4212,6 +4247,14 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
       if (outRect != nullptr) *outRect = rect;
       rightEdge = bx - gap;
     };
+
+    {
+      QColor fill = detached_ ? theme_.accent : theme_.panelBg;
+      fill.setAlpha(detached_ ? 200 : 215);
+      drawPill(QString::fromStdString(akseq::loc::tr(detached_ ? "roll.dock" : "roll.popOut")),
+               detached_ ? theme_.accentHover : theme_.borderStrong, fill,
+               detached_ ? theme_.textOnAccent : theme_.textPrimary, &popOutBadgeRect_);
+    }
 
     if (driverSupportsLegato_) {
       const bool legOn = isLegatoActiveAt(probeTrack, probeTick);

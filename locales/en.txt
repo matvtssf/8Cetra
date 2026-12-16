@@ -1012,6 +1012,7 @@ menu.view.lanes = Effect lanes
 #. The View toggle that shows the effect RACK: the lanes with a tab strip along the bottom. Distinct
 #. from `menu.view.lanes` because the rack replaced the bare lanes pane as the visible surface.
 menu.view.rack = Effect rack
+menu.view.popOutEditor = Pop out Piano Roll & Effects
 #. THE LANGUAGE MENU. The user: "The shortcuts are all gone, F2 doesn't change language. Why isn't Language
 #. listed under the view menu?" The language names are NOT translated - a reader who cannot read the current
 #. language has to be able to find their own, and autonyms ("English", "日本語") are how every application
@@ -2857,6 +2858,12 @@ roll.mode.free.hint = Chord-capable driver: notes can freely overlap anywhere.
 roll.mode.slur.hint = 0xCC Slur state at cursor or selection on the active track.
 roll.mode.autoSlur.hint = When ON, dragging a note slightly past the next note wraps the pair in SlurOn/SlurOff.
 roll.mode.legato.hint = 0xD0 Legato state at cursor or selection (when OFF, monophonic notes cut 2 ticks early).
+roll.popOut = POP OUT
+roll.popOut.hint = Open the Piano Roll and Effect Rack in a separate window.
+roll.dock = DOCK
+roll.dock.hint = Dock the Piano Roll and Effect Rack back into the main window.
+window.detachedEditor.title = 8Cetra — Piano Roll & Effects
+window.detachedEditor.titleSong = 8Cetra — Piano Roll & Effects ({song})
 
 # --- Preferences autosave & crash recovery --------------------------------------------------
 preferences.autosave.enable = Enable automatic project autosaving

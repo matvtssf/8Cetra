@@ -71,6 +71,10 @@ class PianoRollView : public QAbstractScrollArea {
   void setAutoSlurEnabled(bool enabled);
   [[nodiscard]] bool autoSlurEnabled() const { return autoSlurEnabled_; }
   [[nodiscard]] bool driverSupportsChords() const { return polyphonicTrackMode_; }
+  void setShowRuler(bool show);
+  [[nodiscard]] int rulerHeight() const noexcept { return showRuler_ ? 24 : 0; }
+  void setDetached(bool detached);
+  [[nodiscard]] bool isDetached() const noexcept { return detached_; }
 
   void setSequence(const akseq::codec::akao::Sequence* seq, const QString& title);
   void setTheme(const Theme& theme);
@@ -338,6 +342,7 @@ class PianoRollView : public QAbstractScrollArea {
   void noteLengthExtendedOverNext(int track, std::size_t eventIndex, int newDuration,
                                   std::size_t nextEventIndex);
   void autoSlurChanged(bool enabled);
+  void popOutRequested();
   // The shared axis moved here (a zoom or a scroll); the shell re-reads it into every pane.
   void scaleChanged();
   // (The old `bodyWidthChanged(int)` signal was emitted from resizeEvent and connected nowhere; the
@@ -549,10 +554,13 @@ class PianoRollView : public QAbstractScrollArea {
   bool driverSupportsSlur_ = true;
   bool driverSupportsLegato_ = false;
   bool autoSlurEnabled_ = false;
+  bool showRuler_ = false;
+  bool detached_ = false;
   mutable QRect freeBadgeRect_;
   mutable QRect slurBadgeRect_;
   mutable QRect autoSlurBadgeRect_;
   mutable QRect legatoBadgeRect_;
+  mutable QRect popOutBadgeRect_;
   // The sequence's own meter and ppqn, so a snap step falls back to something real when the sequence
   // declares no meter at all.
   int meterTicksPerBeat_ = 0;

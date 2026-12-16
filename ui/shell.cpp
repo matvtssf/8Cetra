@@ -998,6 +998,9 @@ void MainWindow::updateLoadedState() {
   // EVERY LOAD AND EVERY UNLOAD funnels through here, so it is also where a running count-in dies: a
   // song swapped mid-count must not carry the old song's clicks into the new one (see stopCountIn).
   stopCountIn();
+  if (!loaded && editorDetached_) {
+    setEditorDetached(false);
+  }
   if (rail_ != nullptr) rail_->setVisible(loaded);
   for (QToolButton* b : rail_->findChildren<QToolButton*>()) {
     const int i = b->property("railIndex").toInt();
@@ -2683,6 +2686,7 @@ void MainWindow::buildUi() {
     roll_->setPlayheadTick(target);
     if (score_ != nullptr) score_->setPlayheadTick(target);
     if (arrangement_ != nullptr) arrangement_->setPlayheadTick(target);
+    setPlayheadsTick(target);
     pushTrackInstrumentNames();
     updateInstrumentReadout();
     pushLiveMix();
@@ -2784,6 +2788,9 @@ void MainWindow::buildUi() {
 
   roll_ = new PianoRollView(verticalSplit_);
   roll_->setTheme(theme_);
+  connect(roll_, &PianoRollView::popOutRequested, this, [this]() {
+    setEditorDetached(!editorDetached_);
+  });
 
   // The effect lanes, below the notation and sharing its tick scale. A lane drawn at its own scale
   // would be a second opinion about where a tick is.
@@ -3447,6 +3454,7 @@ void MainWindow::buildUi() {
     roll_->setPlayheadTick(tick);
     if (score_ != nullptr) score_->setPlayheadTick(tick);
     if (arrangement_ != nullptr) arrangement_->setPlayheadTick(tick);
+    setPlayheadsTick(tick);
     pushTrackInstrumentNames();
     updateInstrumentReadout();
     transport_->setPosition(playback_.displaySeconds(), playback_.totalSeconds(), tick, lastTick_);
@@ -3459,6 +3467,7 @@ void MainWindow::buildUi() {
     roll_->setPlayheadTick(tick);
     if (score_ != nullptr) score_->setPlayheadTick(tick);
     if (arrangement_ != nullptr) arrangement_->setPlayheadTick(tick);
+    setPlayheadsTick(tick);
     pushTrackInstrumentNames();
     updateInstrumentReadout();
     pushLiveMix();
@@ -3533,7 +3542,7 @@ void MainWindow::buildUi() {
     const std::int32_t tick = static_cast<std::int32_t>(tickF);
     // THE BAR GETS EVERY POLL. It early-outs on sub-pixel movement internally, so a paused transport
     // costs one double compare here; the heavy work below stays gated on the whole tick.
-    if (playhead_ != nullptr) playhead_->setPlayheadTickF(tickF);
+    setPlayheadsTickF(tickF);
     // THE METRONOME'S BEAT CLOCK IS NO LONGER HERE. It used to be driven from this 8 ms poll off the smoothed tick and
     // mixed at the start of the next device buffer, which is what made it drag: the user's report, "it sounds like it's
     // dragging sometimes.. the metronome is the one sound that needs to be exact". `Playback::scheduleMetronome` now places
@@ -4517,6 +4526,13 @@ void MainWindow::buildUi() {
     if (rack_ != nullptr) rack_->setVisible(on);
   });
 
+  popOutEditorAction_ = menuText(viewMenu, "menu.view.popOutEditor");
+  popOutEditorAction_->setCheckable(true);
+  popOutEditorAction_->setChecked(false);
+  connect(popOutEditorAction_, &QAction::toggled, this, [this](bool on) {
+    setEditorDetached(on);
+  });
+
   viewMenu->addSeparator();
   auto* reloadThemeAction = new QAction(QStringLiteral("Reload UI Style (F5)"), viewMenu);
   reloadThemeAction->setShortcut(QKeySequence(Qt::Key_F5));
@@ -4821,6 +4837,8 @@ void MainWindow::retranslateUi() {
   // which file a song came from; an FF5 ROM song instead carries its bare table title, because there is
   // no file to name -- before this, all 67 ROM songs showed the ROM's filename and a user could not tell
   // which one was loaded. Both panes read the same call, so they cannot disagree.
+  if (roll_ != nullptr) roll_->viewport()->update();
+  updateDetachedWindowTitle();
   const QString label = QString::fromStdString(currentSongLabel());
   applyWindowTitle(label.isEmpty() ? QStringLiteral("8Cetra") : QStringLiteral("8Cetra — %1").arg(label));
 }
@@ -5016,6 +5034,8 @@ void MainWindow::applyTheme() {
   if (songListPane_ != nullptr) songListPane_->setTheme(theme_);
   if (trackerView_ != nullptr) trackerView_->setTheme(theme_);
   if (score_ != nullptr) score_->setTheme(theme_);
+  if (detachedEditorWindow_ != nullptr) detachedEditorWindow_->setStyleSheet(sheet);
+  if (detachedPlayhead_ != nullptr) detachedPlayhead_->setTheme(theme_);
 }
 
 void MainWindow::reloadUiTheme() {
@@ -5045,6 +5065,8 @@ void MainWindow::reloadUiTheme() {
   if (songPanel_ != nullptr) songPanel_->setTheme(theme_);
   if (songListPane_ != nullptr) songListPane_->setTheme(theme_);
   if (trackerView_ != nullptr) trackerView_->setTheme(theme_);
+  if (detachedEditorWindow_ != nullptr) detachedEditorWindow_->setStyleSheet(styleSheet());
+  if (detachedPlayhead_ != nullptr) detachedPlayhead_->setTheme(theme_);
 
   statusBar()->showMessage(QStringLiteral("UI theme refreshed (F5)"), 4000);
 }
@@ -5847,7 +5869,7 @@ void MainWindow::seekTo(std::int32_t tick) {
   roll_->setPlayheadTick(tick);
   if (score_ != nullptr) score_->setPlayheadTick(tick);
   if (arrangement_ != nullptr) arrangement_->setPlayheadTick(tick);
-  if (playhead_ != nullptr) playhead_->setPlayheadTick(tick);
+  setPlayheadsTick(tick);
   transport_->setPosition(playback_.displaySeconds(), playback_.totalSeconds(), tick, lastTick_);
 }
 
@@ -17226,10 +17248,59 @@ std::vector<std::string> MainWindow::uiSelfTest() {
         (it24Ok && it65Warns && memOnlyHidesChannels && chanShowsChannelsAndBox) ? "PASS" : "FAIL");
   }
 
-  // THE EDITING CHECKS RUN LAST: each one changes the model (a group drag, then a tab delete/re-add), so they must
-  // not run before the read-only checks that describe the loaded song.
+  // THE EDITING CHECKS RUN BEFORE THE DETACHED CHECK: each one changes the model (a group drag, then a tab
+  // delete/re-add) under the original docked layout.
   for (const std::string& line : realGroupDragSelfTest()) out.push_back(line);
   for (const std::string& line : effectTabSelfTest()) out.push_back(line);
+
+  {
+    const bool wasDetached = isEditorDetached();
+    const int savedRail = railIndex_;
+    if (hasSong()) {
+      onRailChanged(5);  // Sequencer tab
+      QApplication::processEvents();
+    }
+    setEditorDetached(true);
+    QApplication::processEvents();
+    const bool detachedStateOk = isEditorDetached() && detachedEditorWindow_ != nullptr &&
+                                 detachedEditorWindow_->isVisible() && verticalSplit_ != nullptr &&
+                                 verticalSplit_->count() == 1 && detachedSplit_ != nullptr &&
+                                 detachedSplit_->count() == 2 && roll_ != nullptr &&
+                                 roll_->rulerHeight() == 24 && roll_->isDetached() &&
+                                 rack_ != nullptr && !rack_->isHidden();
+    const bool savedDragging = draggingPlayhead_;
+    draggingPlayhead_ = true;
+    setPlayheadsTick(48);
+    QApplication::processEvents();
+    const bool playheadsSynced =
+        playhead_ != nullptr && detachedPlayhead_ != nullptr &&
+        playhead_->playheadTick() == 48 && detachedPlayhead_->playheadTick() == 48 &&
+        playhead_->barX() == detachedPlayhead_->barX();
+    draggingPlayhead_ = savedDragging;
+
+    const QString detachedShot = qEnvironmentVariable("AKSEQ_DETACHED_SHOT");
+    if (!detachedShot.isEmpty() && detachedEditorWindow_ != nullptr) {
+      detachedEditorWindow_->grab().save(detachedShot);
+    }
+    const QString mainDetachedShot = qEnvironmentVariable("AKSEQ_MAIN_DETACHED_SHOT");
+    if (!mainDetachedShot.isEmpty()) {
+      grab().save(mainDetachedShot);
+    }
+
+    if (detachedEditorWindow_ != nullptr) detachedEditorWindow_->close();
+    QApplication::processEvents();
+    const bool redockedOk = !isEditorDetached() &&
+                            (detachedEditorWindow_ == nullptr || !detachedEditorWindow_->isVisible()) &&
+                            verticalSplit_ != nullptr && verticalSplit_->count() == 3 &&
+                            roll_ != nullptr && roll_->rulerHeight() == 0 && !roll_->isDetached() &&
+                            dividerHandle0_ != nullptr;
+    if (wasDetached) setEditorDetached(true);
+    onRailChanged(savedRail);
+    const bool detachedAllOk = detachedStateOk && playheadsSynced && redockedOk;
+    say("detached editor: detached=%d playheadsSynced=%d redockedOnClose=%d (%s)",
+        detachedStateOk ? 1 : 0, playheadsSynced ? 1 : 0, redockedOk ? 1 : 0,
+        detachedAllOk ? "PASS" : "FAIL");
+  }
 
   onRailChanged(railIndex_);
   return out;
@@ -37766,7 +37837,7 @@ void MainWindow::transportStop() {
   roll_->setPlayheadTick(target);
   if (score_ != nullptr) score_->setPlayheadTick(target);
   if (arrangement_ != nullptr) arrangement_->setPlayheadTick(target);
-  if (playhead_ != nullptr) playhead_->setPlayheadTick(target);
+  setPlayheadsTick(target);
   if (trackerView_ != nullptr && trackerView_->isVisible()) trackerView_->setPlayheadTick(target);
   transport_->setPlaying(false);
   // The readout is fed the LANDING position, read back from the transport rather than from the local
@@ -37788,7 +37859,7 @@ void MainWindow::transportRewind() {
   roll_->setPlayheadTick(0);
   if (score_ != nullptr) score_->setPlayheadTick(0);
   if (arrangement_ != nullptr) arrangement_->setPlayheadTick(0);
-  if (playhead_ != nullptr) playhead_->setPlayheadTick(0);
+  setPlayheadsTick(0);
   if (trackerView_ != nullptr && trackerView_->isVisible()) trackerView_->setPlayheadTick(0);
   transport_->setPosition(0.0, playback_.totalSeconds(), 0, lastTick_);
 }
@@ -37800,9 +37871,55 @@ void MainWindow::applyWindowTitle(const QString& title) {
   // the previous song.
   setWindowTitle(title);
   if (dragBarSetTitle_) dragBarSetTitle_(title);
+  updateDetachedWindowTitle();
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+  if (watched == detachedEditorWindow_) {
+    if (event->type() == QEvent::Close) {
+      event->ignore();
+      setEditorDetached(false);
+      return true;
+    }
+    if (event->type() == QEvent::KeyPress) {
+      QWidget* fw = QApplication::focusWidget();
+      const bool textFocused =
+          fw != nullptr &&
+          (fw->inherits("QLineEdit") || fw->inherits("QAbstractSpinBox") ||
+           fw->inherits("QTextEdit") || fw->inherits("QPlainTextEdit"));
+      if (!textFocused) {
+        auto* ke = static_cast<QKeyEvent*>(event);
+        if (ke->matches(QKeySequence::Undo)) {
+          undoEdit();
+          return true;
+        }
+        if (ke->matches(QKeySequence::Redo)) {
+          redoEdit();
+          return true;
+        }
+        if (ke->modifiers() == Qt::NoModifier || ke->modifiers() == Qt::ShiftModifier) {
+          switch (ke->key()) {
+            case Qt::Key_Space:
+            case Qt::Key_W:
+            case Qt::Key_Escape:
+            case Qt::Key_N:
+            case Qt::Key_M:
+            case Qt::Key_S:
+              keyPressEvent(ke);
+              return true;
+            default:
+              break;
+          }
+        }
+      }
+    }
+  }
+  if (watched == detachedHost_ && event->type() == QEvent::Resize) {
+    resolveTimelineScale();
+    refreshTimelineScale();
+    layoutDetachedPlayheadOverlay();
+    return false;
+  }
   // Never allow sidebar/rail buttons to consume Space: Space is reserved for play/stop.
   if (event->type() == QEvent::KeyPress) {
     auto* ke = static_cast<QKeyEvent*>(event);
@@ -37829,7 +37946,7 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
   // arrangement at or above its floor, and release records the result with `rememberDividers()` so a dragged
   // position persists exactly like the other handle's. The events are consumed so Qt's no-op path cannot
   // fight it.
-  if (watched == dividerHandle0_ && verticalSplit_ != nullptr) {
+  if (watched == dividerHandle0_ && verticalSplit_ != nullptr && verticalSplit_->count() >= 3) {
     if (event->type() == QEvent::MouseButtonPress) {
       auto* mouse = static_cast<QMouseEvent*>(event);
       if (mouse->button() == Qt::LeftButton) {
@@ -38376,7 +38493,7 @@ void MainWindow::refreshFromModel() {
   playheadTick_ = 0;
   roll_->setPlayheadTick(0);
   if (arrangement_ != nullptr) arrangement_->setPlayheadTick(0);
-  if (playhead_ != nullptr) playhead_->setPlayheadTick(0);
+  setPlayheadsTick(0);
   roll_->setSnapMode(0);
   // THE AXIS, AND EVERYTHING IT FEEDS. The unrolled timeline exists by now (the Player was loaded before
   // this function ran), so the span is the MUSIC timeline's length and the fit is measured against the pane
@@ -38682,6 +38799,9 @@ void MainWindow::refreshTimelineScale() {
   }
   if (playhead_ != nullptr) {
     playhead_->setScale(timeline_);
+  }
+  if (detachedPlayhead_ != nullptr) {
+    detachedPlayhead_->setScale(timeline_);
   }
 }
 
@@ -39218,7 +39338,8 @@ std::vector<std::string> MainWindow::dividerSelfTest() {
   return out;
 }
 
-void MainWindow::applyStoredDivider() {  if (verticalSplit_ == nullptr || verticalSplit_->height() <= 50) return;
+void MainWindow::applyStoredDivider() {
+  if (verticalSplit_ == nullptr || verticalSplit_->count() < 3 || verticalSplit_->height() <= 50) return;
   const int total = verticalSplit_->height();
   // THE FLOOR IS PIXELS, NOT A SHARE: a stored 5% is a legal percentage and an invisible track list. This is
   // the belt to `setMinimumHeight`'s braces — the widget's own minimum can be overruled by an explicit
@@ -39509,6 +39630,16 @@ std::string MainWindow::settingsPathReport() const {
 // leave no settings file while an identical run without it did — so the check flags call `close()` first and
 // this is the function that writes the view and the window down.
 void MainWindow::closeEvent(QCloseEvent* event) {
+  if (editorDetached_) {
+    setEditorDetached(false);
+  }
+  if (detachedEditorWindow_ != nullptr) {
+    delete detachedEditorWindow_;
+    detachedEditorWindow_ = nullptr;
+    detachedHost_ = nullptr;
+    detachedSplit_ = nullptr;
+    detachedPlayhead_ = nullptr;
+  }
   if (autosaveTimer_ != nullptr) autosaveTimer_->stop();
   if (recoveryDebounceTimer_ != nullptr) recoveryDebounceTimer_->stop();
   akseq::project::markCleanExitAndRemove(akseq::project::resolveRecoveryRootDir());
@@ -40069,6 +40200,162 @@ void MainWindow::layoutPlayheadOverlay() {
   overlayGeomCalls_ = QRect(0, 0, timelineHost_->width(), timelineHost_->height());
   playhead_->setGeometry(overlayGeomCalls_);
   playhead_->raise();
+}
+
+void MainWindow::layoutDetachedPlayheadOverlay() {
+  if (detachedPlayhead_ == nullptr || detachedHost_ == nullptr) return;
+  detachedPlayhead_->setGeometry(QRect(0, 0, detachedHost_->width(), detachedHost_->height()));
+  detachedPlayhead_->raise();
+}
+
+void MainWindow::updateDetachedWindowTitle() {
+  if (detachedEditorWindow_ == nullptr) return;
+  const QString song = QString::fromStdString(currentSongLabel());
+  if (song.isEmpty()) {
+    detachedEditorWindow_->setWindowTitle(uiText("window.detachedEditor.title"));
+  } else {
+    detachedEditorWindow_->setWindowTitle(
+        uiText("window.detachedEditor.titleSong", {{"song", song.toStdString()}}));
+  }
+}
+
+void MainWindow::setPlayheadsTick(std::int32_t tick) {
+  if (playhead_ != nullptr) playhead_->setPlayheadTick(tick);
+  if (detachedPlayhead_ != nullptr) detachedPlayhead_->setPlayheadTick(tick);
+}
+
+void MainWindow::setPlayheadsTickF(double tickF) {
+  if (playhead_ != nullptr) playhead_->setPlayheadTickF(tickF);
+  if (detachedPlayhead_ != nullptr) detachedPlayhead_->setPlayheadTickF(tickF);
+}
+
+void MainWindow::setEditorDetached(bool detached) {
+  if (roll_ == nullptr || rack_ == nullptr || verticalSplit_ == nullptr) return;
+  if (popOutEditorAction_ != nullptr) {
+    const QSignalBlocker block(popOutEditorAction_);
+    popOutEditorAction_->setChecked(detached);
+  }
+  if (detached == editorDetached_) {
+    if (detached && detachedEditorWindow_ != nullptr) {
+      detachedEditorWindow_->show();
+      detachedEditorWindow_->raise();
+      detachedEditorWindow_->activateWindow();
+    }
+    return;
+  }
+
+  if (detached) {
+    if (verticalSplit_->count() >= 3 && storedDividerApplied_) {
+      rememberDividers();
+    }
+    const bool rackVisible = !rack_->isHidden();
+    if (detachedEditorWindow_ == nullptr) {
+      detachedEditorWindow_ = new QWidget(nullptr, Qt::Window);
+      detachedEditorWindow_->setObjectName(QStringLiteral("detachedEditorWindow"));
+      detachedEditorWindow_->setStyleSheet(styleSheet());
+      detachedEditorWindow_->resize(1100, 720);
+      detachedEditorWindow_->installEventFilter(this);
+
+      auto* rootLayout = new QVBoxLayout(detachedEditorWindow_);
+      rootLayout->setContentsMargins(0, 0, 0, 0);
+      rootLayout->setSpacing(0);
+
+      detachedHost_ = new QWidget(detachedEditorWindow_);
+      detachedHost_->installEventFilter(this);
+      rootLayout->addWidget(detachedHost_, 1);
+
+      auto* hostLayout = new QVBoxLayout(detachedHost_);
+      hostLayout->setContentsMargins(0, 0, 0, 0);
+      hostLayout->setSpacing(0);
+
+      detachedSplit_ = new QSplitter(Qt::Vertical, detachedHost_);
+      detachedSplit_->setChildrenCollapsible(false);
+      detachedSplit_->setHandleWidth(metrics::kDividerThickness);
+      hostLayout->addWidget(detachedSplit_, 1);
+
+      detachedPlayhead_ = new PlayheadOverlay(detachedHost_);
+      detachedPlayhead_->setTheme(theme_);
+      detachedPlayhead_->setScale(timeline_);
+      detachedPlayhead_->setSplitter(detachedSplit_, rack_);
+    } else if (detachedGeometry_.isValid()) {
+      detachedEditorWindow_->setGeometry(detachedGeometry_);
+    }
+
+    detachedSplit_->addWidget(roll_);
+    detachedSplit_->addWidget(rack_);
+    roll_->setVisible(true);
+    rack_->setVisible(rackVisible);
+
+    const int total = std::max(300, detachedEditorWindow_->height());
+    const int rackH = std::clamp(total * detachedRackPercent_ / 100, 74, std::max(74, total - 120));
+    detachedSplit_->setSizes({std::max(120, total - rackH), rackH});
+
+    editorDetached_ = true;
+    roll_->setShowRuler(true);
+    roll_->setDetached(true);
+    if (playhead_ != nullptr) playhead_->setSplitter(verticalSplit_, nullptr);
+    if (detachedPlayhead_ != nullptr) {
+      detachedPlayhead_->setSplitter(detachedSplit_, rack_);
+      detachedPlayhead_->setScale(timeline_);
+      detachedPlayhead_->setPlayheadTickF(
+          playback_.hasPlayer() ? playback_.displayTickSmoothF() : static_cast<double>(playheadTick_));
+    }
+    updateDetachedWindowTitle();
+    detachedEditorWindow_->show();
+    detachedEditorWindow_->raise();
+    detachedEditorWindow_->activateWindow();
+    layoutPlayheadOverlay();
+    layoutDetachedPlayheadOverlay();
+    resolveTimelineScale();
+    refreshTimelineScale();
+    QTimer::singleShot(0, this, [this]() {
+      if (!editorDetached_) return;
+      layoutDetachedPlayheadOverlay();
+      layoutPlayheadOverlay();
+      resolveTimelineScale();
+      refreshTimelineScale();
+    });
+    return;
+  }
+
+  if (detachedEditorWindow_ != nullptr) {
+    detachedGeometry_ = detachedEditorWindow_->geometry();
+    if (detachedSplit_ != nullptr && detachedSplit_->height() > 50) {
+      const QList<int> dsizes = detachedSplit_->sizes();
+      if (dsizes.size() >= 2) {
+        detachedRackPercent_ = std::clamp(dsizes[1] * 100 / detachedSplit_->height(), 10, 75);
+      }
+    }
+    detachedEditorWindow_->hide();
+  }
+  const bool rackVisible = !rack_->isHidden();
+  if (dividerHandle0_ != nullptr) {
+    dividerHandle0_->removeEventFilter(this);
+  }
+  verticalSplit_->addWidget(roll_);
+  verticalSplit_->addWidget(rack_);
+  roll_->setVisible(true);
+  rack_->setVisible(rackVisible);
+  verticalSplit_->setCollapsible(0, false);
+  dividerHandle0_ = verticalSplit_->handle(0);
+  if (dividerHandle0_ != nullptr) dividerHandle0_->installEventFilter(this);
+
+  editorDetached_ = false;
+  roll_->setShowRuler(false);
+  roll_->setDetached(false);
+  if (playhead_ != nullptr) playhead_->setSplitter(verticalSplit_, rack_);
+  if (verticalSplit_->height() <= 50) storedDividerApplied_ = false;
+  applyStoredDivider();
+  layoutPlayheadOverlay();
+  resolveTimelineScale();
+  refreshTimelineScale();
+  QTimer::singleShot(0, this, [this]() {
+    if (editorDetached_) return;
+    applyStoredDivider();
+    layoutPlayheadOverlay();
+    resolveTimelineScale();
+    refreshTimelineScale();
+  });
 }
 
 // ---------------------------------------------------------------------------------------------

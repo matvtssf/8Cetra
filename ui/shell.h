@@ -515,6 +515,12 @@ class MainWindow : public QMainWindow {
   // fitted again — and worse, `saveViewSettings` would keep writing a scale the user never chose. That second
   // half is the defect docs/30 records: a scale that came from the FILE was recorded as this session's choice.
   bool storedScaleApplied_ = false;
+  void setEditorDetached(bool detached);
+  [[nodiscard]] bool isEditorDetached() const noexcept { return editorDetached_; }
+  void layoutDetachedPlayheadOverlay();
+  void updateDetachedWindowTitle();
+  void setPlayheadsTick(std::int32_t tick);
+  void setPlayheadsTickF(double tickF);
   void applyStoredDivider();
   // THE USER'S LABEL-COLUMN WIDTH, the one number the arrangement's divider moves and the shared timeline
   // axis, the lanes and the piano roll all start at. Loaded from the settings file, applied to the views, and
@@ -1988,6 +1994,15 @@ class MainWindow : public QMainWindow {
   // every pane at once. A splitter child clips to its own rectangle and could never draw a bar across the
   // seams between panes.
   QWidget* timelineHost_ = nullptr;
+  // Detached Piano Roll + Effect Rack window and its synchronized second playhead overlay.
+  bool editorDetached_ = false;
+  QWidget* detachedEditorWindow_ = nullptr;
+  QWidget* detachedHost_ = nullptr;
+  QSplitter* detachedSplit_ = nullptr;
+  PlayheadOverlay* detachedPlayhead_ = nullptr;
+  QAction* popOutEditorAction_ = nullptr;
+  QRect detachedGeometry_;
+  int detachedRackPercent_ = 28;
   // The envelope pane emits on every field change; the bank write it asks for costs a Player rebuild, so it
   // is COALESCED behind this timer. One write when the user stops turning, not one per pixel.
   class QTimer* envelopeWriteTimer_ = nullptr;
