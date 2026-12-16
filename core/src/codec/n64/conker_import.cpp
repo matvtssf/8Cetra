@@ -3,9 +3,11 @@
 
 #include "akseq/codec/n64/conker_import.h"
 #include "akseq/codec/n64/n64_import.h"
+#include "akseq/base/debug_env.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -22,6 +24,15 @@
 
 namespace akseq::codec::n64 {
 namespace {
+
+[[nodiscard]] bool conkerTimingEnabled() {
+  static const bool enabled = akseq::base::debugEnvSet("AKSEQ_N64_TIMING");
+  return enabled;
+}
+
+[[nodiscard]] double conkerMsSince(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
 
 using codec::akao::Category;
 using codec::akao::Event;
@@ -493,7 +504,15 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
   }
   bool bankBuilt = false;
   if (options.buildBank && !bankUses.empty()) {
+    const auto bankStart = std::chrono::steady_clock::now();
     auto built = buildConkerBank(*activeBank, activeSamples, bankUses, bankOptions);
+    if (conkerTimingEnabled()) {
+      std::fprintf(stderr,
+                   "conker timing: buildConkerBank %.1f ms for %zu use(s), %zu articulation(s), %d sample(s)\n",
+                   conkerMsSince(bankStart), bankUses.size(),
+                   built.ok() ? built->bank.articulations.size() : std::size_t{0},
+                   built.ok() ? built->samplesTranscoded : 0);
+    }
     if (built.ok() && built->usesResolved > 0) {
       bankBuilt = true;
       for (const std::string& line : built->diagnostics) out.stats.note("bank: " + line);
@@ -1212,6 +1231,14 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
           static_cast<std::size_t>(voice.articulation) < out.bank.articulationNames.size()) {
         out.bank.articulationNames[static_cast<std::size_t>(voice.articulation)] = label;
       }
+      // The grouping entry for a streamed voice is a single-region extra instrument; give it the
+      // same name the row carries so the Instruments tab says which MP3 row it is, not "Instrument -1".
+      for (akseq::config::BankInstrumentLayout& layout : out.bank.instrumentLayout) {
+        if (layout.regions.size() == 1 &&
+            layout.regions.front().articulation == voice.articulation) {
+          layout.name = label;
+        }
+      }
       if (voice.articulation >= 0 &&
           static_cast<std::size_t>(voice.articulation) < out.instrumentRows.size()) {
         out.instrumentRows[static_cast<std::size_t>(voice.articulation)].label = label;
@@ -1499,6 +1526,7 @@ Result<ConkerImport> importConkerSequence(std::span<const std::uint8_t> sequence
 }
 
 Result<ConkerImport> importConkerSequenceSet(const N64SetImage& set, const ConkerImportOptions& options) {
+  const auto importStart = std::chrono::steady_clock::now();
   const auto failSet = [](Code code, std::string message) {
     Result<ConkerImport> result;
     result.error = Error{code, std::move(message), 0};
@@ -1542,9 +1570,13 @@ Result<ConkerImport> importConkerSequenceSet(const N64SetImage& set, const Conke
         sequence.error.offset};
     return refused;
   }
+  if (conkerTimingEnabled()) {
+    std::fprintf(stderr, "conker timing: sequence decode/expand %.1f ms\n", conkerMsSince(importStart));
+  }
   ConkerBank emptyBank;
   std::optional<ConkerBank> parsedBank;
   if (hasBankBlobs) {
+    const auto bankStart = std::chrono::steady_clock::now();
     auto bank = parseConkerBank(control, external, samples, options.bankPointers);
     if (!bank.ok()) {
       Result<ConkerImport> refused;
@@ -1552,6 +1584,9 @@ Result<ConkerImport> importConkerSequenceSet(const N64SetImage& set, const Conke
                             "the set's B1 bank could not be parsed: " + bank.error.detail,
                             bank.error.offset};
       return refused;
+    }
+    if (conkerTimingEnabled()) {
+      std::fprintf(stderr, "conker timing: parseConkerBank %.1f ms\n", conkerMsSince(bankStart));
     }
     parsedBank = std::move(*bank);
   }
@@ -1581,6 +1616,10 @@ Result<ConkerImport> importConkerSequenceSet(const N64SetImage& set, const Conke
       *sequence, hasBankBlobs ? *parsedBank : emptyBank,
       hasBankBlobs ? samples : std::span<const std::uint8_t>{}, importOptions);
   if (!imported.ok()) return imported;
+  if (conkerTimingEnabled()) {
+    std::fprintf(stderr, "conker timing: importConkerSequenceSet total %.1f ms\n",
+                 conkerMsSince(importStart));
+  }
   if (!hasBankBlobs) {
     imported->stats.note("bank: not built (standalone USF/set carries no ConkerControl/SampleBank payload)");
     imported->bankLabel = std::string(familyOf(options).bankName) + " bank (absent in standalone USF)";

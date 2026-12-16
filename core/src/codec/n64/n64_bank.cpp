@@ -29,7 +29,9 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -4762,6 +4764,7 @@ struct ConkerSlot {
   std::uint32_t sourceBytes = 0;
   bool loopClamped = false;  // the record's loop end ran past the payload's whole frames (sound 928)
   EncodedRow encoded;
+  bool fromCache = false;    // `encoded` is already the scale-1.0 encode (the cache key includes the options)
 };
 
 [[nodiscard]] ConkerSlot buildConkerSlot(const ConkerBank& bank, std::span<const std::uint8_t> samples,
@@ -4904,6 +4907,179 @@ struct ConkerSlot {
 
 }  // namespace
 
+namespace {
+
+using ConkerSlotCacheKey = std::pair<std::uint64_t, std::uint64_t>;
+
+[[nodiscard]] std::uint64_t conkerMix(std::uint64_t hash, std::uint64_t value) {
+  hash ^= value + 0x9E3779B97F4A7C15ull + (hash << 6) + (hash >> 2);
+  return hash;
+}
+
+[[nodiscard]] std::uint64_t conkerHashBytes(std::span<const std::uint8_t> bytes, std::uint64_t hash) {
+  for (const std::uint8_t value : bytes) {
+    hash ^= value;
+    hash *= 1099511628211ull;
+  }
+  return hash;
+}
+
+[[nodiscard]] std::optional<ConkerSlotCacheKey> conkerSlotCacheKey(
+    const ConkerBank& bank, const N64BankOptions& options, std::span<const std::uint8_t> samples,
+    int soundIndex, std::uint64_t sampleHash) {
+  if (soundIndex < 0 || static_cast<std::size_t>(soundIndex) >= bank.sounds.size()) return std::nullopt;
+  const ConkerSound& sound = bank.sounds[static_cast<std::size_t>(soundIndex)];
+  if (sound.wave < 0 || static_cast<std::size_t>(sound.wave) >= bank.waves.size()) return std::nullopt;
+  const ConkerWaveTable& wave = bank.waves[static_cast<std::size_t>(sound.wave)];
+  std::uint64_t meta = 0xC0FFEE123456789ull;
+  const auto mix = [&meta](std::uint64_t value) { meta = conkerMix(meta, value); };
+  mix(static_cast<std::uint64_t>(bank.revision));
+  mix(static_cast<std::uint64_t>(bank.sampleRate));
+  mix(static_cast<std::uint64_t>(soundIndex));
+  mix(static_cast<std::uint64_t>(sound.instrument));
+  mix(static_cast<std::uint64_t>(sound.soundInInstrument));
+  mix(static_cast<std::uint64_t>(sound.tag));
+  mix(static_cast<std::uint64_t>(sound.envelope));
+  mix(static_cast<std::uint64_t>(sound.keyMap));
+  mix(static_cast<std::uint64_t>(sound.wave));
+  mix(static_cast<std::uint64_t>(sound.samplePan));
+  mix(static_cast<std::uint64_t>(sound.sampleVolume));
+  mix(static_cast<std::uint64_t>(sound.flags));
+  mix(static_cast<std::uint64_t>(sound.soundOffset));
+  const ConkerKeyMap* keyMap =
+      sound.keyMap >= 0 && static_cast<std::size_t>(sound.keyMap) < bank.keyMaps.size()
+          ? &bank.keyMaps[static_cast<std::size_t>(sound.keyMap)]
+          : nullptr;
+  if (keyMap != nullptr) {
+    mix(static_cast<std::uint64_t>(keyMap->velocityMin));
+    mix(static_cast<std::uint64_t>(keyMap->velocityMax));
+    mix(static_cast<std::uint64_t>(keyMap->keyMin));
+    mix(static_cast<std::uint64_t>(keyMap->keyMax));
+    mix(static_cast<std::uint64_t>(keyMap->keyBase));
+    mix(static_cast<std::uint64_t>(keyMap->detune));
+  }
+  mix(wave.sampleOffset);
+  mix(static_cast<std::uint64_t>(wave.sampleBytes));
+  mix(static_cast<std::uint64_t>(wave.type));
+  mix(static_cast<std::uint64_t>(wave.flags));
+  mix(static_cast<std::uint64_t>(wave.useFlag));
+  mix(static_cast<std::uint64_t>(wave.field14));
+  mix(static_cast<std::uint64_t>(wave.hasLoop ? 1 : 0));
+  mix(static_cast<std::uint64_t>(wave.loop.start));
+  mix(static_cast<std::uint64_t>(wave.loop.end));
+  mix(static_cast<std::uint64_t>(wave.loop.count));
+  for (const std::int16_t value : wave.loop.state) {
+    mix(static_cast<std::uint64_t>(static_cast<std::uint16_t>(value)));
+  }
+  mix(static_cast<std::uint64_t>(wave.hasBook ? 1 : 0));
+  mix(static_cast<std::uint64_t>(wave.book.order));
+  mix(static_cast<std::uint64_t>(wave.book.npredictors));
+  for (const std::int16_t value : wave.book.coefficients) {
+    mix(static_cast<std::uint64_t>(static_cast<std::uint16_t>(value)));
+  }
+  mix(static_cast<std::uint64_t>(wave.payloadOffset));
+  mix(static_cast<std::uint64_t>(wave.payloadBytes));
+  mix(static_cast<std::uint64_t>(wave.plainOffsets ? 1 : 0));
+  mix(static_cast<std::uint64_t>(wave.seedLoopState ? 1 : 0));
+  mix(static_cast<std::uint64_t>(wave.clampPredictor ? 1 : 0));
+  mix(static_cast<std::uint64_t>(wave.vadpcmFrames));
+  mix(static_cast<std::uint64_t>(wave.vadpcmSamples));
+  mix(static_cast<std::uint64_t>(options.resampleTo44100 ? 1 : 0));
+  mix(static_cast<std::uint64_t>(options.useLoopStates ? 1 : 0));
+  mix(static_cast<std::uint64_t>(options.maxSampleBytes));
+  mix(static_cast<std::uint64_t>(options.maxLoopCopies));
+  mix(static_cast<std::uint64_t>(options.aramBudget));
+  mix(static_cast<std::uint64_t>(options.fitAram ? 1 : 0));
+  // The same sample bytes at a different offset are different records; the pair's first half hashes
+  // the whole blob so two sources cannot share a cached row by a coincidental index.
+  (void)sampleHash;
+  (void)samples;
+  return ConkerSlotCacheKey{sampleHash, meta};
+}
+
+[[nodiscard]] std::size_t conkerSlotBytes(const ConkerSlot& slot) {
+  return slot.pcm.size() * sizeof(std::int16_t) + slot.encoded.blocks.size();
+}
+
+constexpr std::size_t kConkerSampleCacheCapBytes = 256ull * 1024ull * 1024ull;
+
+}  // namespace
+
+struct ConkerSampleCache::Impl {
+  mutable std::mutex mutex;
+  std::map<ConkerSlotCacheKey, ConkerSlot> slots;
+  std::size_t bytes = 0;
+  std::uint64_t hits = 0;
+  std::uint64_t misses = 0;
+};
+
+struct ConkerSampleCacheAccess {
+  static ConkerSampleCache::Impl& get(ConkerSampleCache& cache) { return *cache.impl_; }
+};
+
+ConkerSampleCache::ConkerSampleCache() : impl_(std::make_unique<Impl>()) {}
+ConkerSampleCache::~ConkerSampleCache() = default;
+
+std::size_t ConkerSampleCache::entryCount() const {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  return impl_->slots.size();
+}
+
+std::uint64_t ConkerSampleCache::hitCount() const {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  return impl_->hits;
+}
+
+std::uint64_t ConkerSampleCache::missCount() const {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  return impl_->misses;
+}
+
+std::size_t ConkerSampleCache::cachedBytes() const {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  return impl_->bytes;
+}
+
+namespace {
+
+[[nodiscard]] bool conkerCacheLookup(ConkerSampleCache* cache, const ConkerSlotCacheKey& key,
+                                     ConkerSlot* out) {
+  if (cache == nullptr) return false;
+  auto& impl = ConkerSampleCacheAccess::get(*cache);
+  std::lock_guard<std::mutex> lock(impl.mutex);
+  const auto found = impl.slots.find(key);
+  if (found == impl.slots.end()) {
+    ++impl.misses;
+    return false;
+  }
+  ++impl.hits;
+  *out = found->second;
+  out->fromCache = true;
+  return true;
+}
+
+void conkerCacheStore(ConkerSampleCache* cache, const ConkerSlotCacheKey& key, const ConkerSlot& slot) {
+  if (cache == nullptr || !slot.ok || !slot.encoded.ok) return;
+  auto& impl = ConkerSampleCacheAccess::get(*cache);
+  std::lock_guard<std::mutex> lock(impl.mutex);
+  const auto existing = impl.slots.find(key);
+  if (existing != impl.slots.end()) {
+    impl.bytes -= conkerSlotBytes(existing->second);
+    impl.slots.erase(existing);
+  }
+  const std::size_t add = conkerSlotBytes(slot);
+  if (impl.bytes + add > kConkerSampleCacheCapBytes) {
+    impl.slots.clear();
+    impl.bytes = 0;
+  }
+  ConkerSlot stored = slot;
+  stored.fromCache = false;
+  impl.slots.emplace(key, std::move(stored));
+  impl.bytes += add;
+}
+
+}  // namespace
+
 Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std::uint8_t> samples,
                                      std::span<const ConkerUse> uses,
                                      const N64BankOptions& options) {
@@ -4928,6 +5104,11 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
   std::vector<int> useSound(uses.size(), -1);
   std::map<int, ConkerSlot> slots;
   std::map<std::string, int> unresolvedReasons;
+  const bool useCache = options.conkerSampleCache != nullptr;
+  const std::uint64_t sampleHash =
+      useCache ? conkerHashBytes(samples, 1469598103934665603ull) : 0;
+  int cacheHits = 0;
+  int cacheMisses = 0;
   int usesResolved = 0;
   for (std::size_t i = 0; i < uses.size(); ++i) {
     const ConkerUse& use = uses[i];
@@ -4942,7 +5123,15 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
     }
     useSound[i] = sound;
     if (slots.find(sound) == slots.end()) {
-      slots.emplace(sound, buildConkerSlot(bank, samples, sound, options));
+      ConkerSlot slot;
+      const auto key = conkerSlotCacheKey(bank, options, samples, sound, sampleHash);
+      if (key.has_value() && conkerCacheLookup(options.conkerSampleCache.get(), *key, &slot)) {
+        ++cacheHits;
+      } else {
+        if (key.has_value()) ++cacheMisses;
+        slot = buildConkerSlot(bank, samples, sound, options);
+      }
+      slots.emplace(sound, std::move(slot));
     }
     const ConkerSlot& slot = slots.find(sound)->second;
     if (!slot.ok) {
@@ -4971,6 +5160,10 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
     for (auto& entry : slots) {
       ConkerSlot& slot = entry.second;
       if (!slot.ok) continue;
+      if (slot.fromCache && std::fabs(scale - 1.0) < 1e-9) {
+        total += slot.encoded.blocks.size();
+        continue;
+      }
       const double target = options.resampleTo44100 ? 44100.0 : slot.sourceRateHz * scale;
       slot.encoded = encodeRow(slot.pcm, slot.loopStart, slot.sourceRateHz, target, slot.referenceKey,
                                options);
@@ -4981,6 +5174,14 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
   const bool aramLimited = aramWindowIsLimited(options);
   const std::uint64_t usableAram = usableAramBytes(options);
   std::size_t encodedTotal = encodeAll(1.0);
+  if (useCache) {
+    for (const auto& entry : slots) {
+      const auto key = conkerSlotCacheKey(bank, options, samples, entry.first, sampleHash);
+      if (key.has_value()) conkerCacheStore(options.conkerSampleCache.get(), *key, entry.second);
+    }
+    build.diagnostics.push_back("sample cache: " + std::to_string(cacheHits) + " hit(s), " +
+                                std::to_string(cacheMisses) + " miss(es)");
+  }
   bool fitted = !aramLimited || encodedTotal <= usableAram;
   bool policyExhausted = false;
   double aramScale = 1.0;
@@ -5018,6 +5219,12 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
     int slotIndex = 0;
     int program = 0;
     int drumKey = -1;
+    int sourceInstrument = -1;
+    int keyLow = 0;
+    int keyHigh = 127;
+    int pan = 64;
+    int rawPan = -1;
+    bool kitSlot = false;
     EnvelopeChoice envelope;
   };
   std::map<int, int> slotIndex;
@@ -5143,6 +5350,12 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
       row.slotIndex = slotIndex.find(soundIndex)->second;
       row.program = program;
       row.drumKey = kitKey;
+      row.sourceInstrument = uses[i].instrument;
+      row.keyLow = keyMap != nullptr ? std::clamp(keyMap->keyMin, 0, 127) : 0;
+      row.keyHigh = keyMap != nullptr ? std::clamp(keyMap->keyMax, 0, 127) : 127;
+      row.pan = std::clamp(sound.samplePan, 0, 127);
+      row.rawPan = sound.samplePan;
+      row.kitSlot = kitSlot;
       row.envelope = choice;
       articulationRows.push_back(row);
     }
@@ -5213,6 +5426,62 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
       if (slot.encoded.seamStepRatio > 3.0) ++build.loopSeamRowsAbove3x;
     }
   }
+
+  // ---- 3b. group the rows by SOURCE INSTRUMENT (the multi-sample bank the source actually has) ------
+  //
+  // Each Conker note selects a (instrument, key, velocity) sound; the builder had to bake one Akao
+  // program per articulation because the PS1 Player has no per-key routing, and the Instruments tab
+  // then honestly listed one row per program. The source instrument owns those sounds, so declare
+  // that grouping in `AkaoBank::instrumentLayout`: the model builder, the IT writer and the hub's
+  // stereo/region readers already consume it. A streamed voice (instrument -1) is not part of a
+  // source instrument and gets its own single-region entry.
+  if (!articulationRows.empty()) {
+    struct LayoutBuild {
+      config::BankInstrumentLayout layout;
+      bool allKit = true;
+    };
+    std::map<int, LayoutBuild> byInstrument;
+    std::vector<config::BankInstrumentLayout> loose;
+    for (std::size_t art = 0; art < articulationRows.size(); ++art) {
+      const ArtRow& row = articulationRows[art];
+      config::BankRegionLayout region;
+      region.articulation = static_cast<int>(art);
+      region.keyLow = row.keyLow;
+      region.keyHigh = std::max(row.keyLow, row.keyHigh);
+      region.pan = row.pan;
+      region.rawPan = row.rawPan;
+      if (row.sourceInstrument >= 0) {
+        LayoutBuild& buildLayout = byInstrument[row.sourceInstrument];
+        if (buildLayout.layout.name.empty()) {
+          buildLayout.layout.name = "Instrument " + std::to_string(row.sourceInstrument);
+        }
+        buildLayout.layout.regions.push_back(region);
+        buildLayout.allKit = buildLayout.allKit && row.kitSlot;
+      } else {
+        config::BankInstrumentLayout layout;
+        layout.name = art < build.bank.articulationNames.size() && !build.bank.articulationNames[art].empty()
+                          ? build.bank.articulationNames[art]
+                          : ("Streamed voice " + std::to_string(art));
+        layout.drum = row.kitSlot;
+        layout.regions.push_back(region);
+        loose.push_back(std::move(layout));
+      }
+    }
+    for (auto& entry : byInstrument) {
+      LayoutBuild& buildLayout = entry.second;
+      buildLayout.layout.drum = buildLayout.allKit;
+      std::stable_sort(buildLayout.layout.regions.begin(), buildLayout.layout.regions.end(),
+                       [](const config::BankRegionLayout& a, const config::BankRegionLayout& b) {
+                         return std::tie(a.keyLow, a.keyHigh, a.articulation) <
+                                std::tie(b.keyLow, b.keyHigh, b.articulation);
+                       });
+      build.bank.instrumentLayout.push_back(std::move(buildLayout.layout));
+    }
+    for (config::BankInstrumentLayout& layout : loose) {
+      build.bank.instrumentLayout.push_back(std::move(layout));
+    }
+  }
+
   // ---- 4. lay out the sample section + absolute SPU addresses ------------------------------------
   std::uint32_t offset = 0;
   std::map<int, std::pair<std::uint32_t, std::uint32_t>> slotLayout;
@@ -5320,13 +5589,6 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
 }
 
 }  // namespace akseq::codec::n64
-
-
-
-
-
-
-
 
 
 

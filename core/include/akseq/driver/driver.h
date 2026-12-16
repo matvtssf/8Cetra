@@ -95,6 +95,9 @@ struct ImportOptions {
   // maps it to `N64ImportOptions::sequenceIndex`; an out-of-range value is the importer's NAMED refusal,
   // never a silent fallback to member 0 (docs/124 D3's "a row must decode to a real document" rule).
   int sourceSlot = 0;
+  // OPTIONAL SAMPLE CACHE for the N64 B1 bank builders (Conker and the SDK bank families):
+  // the shell owns one per open N64 source so switching songs reuses the decoded/encoded rows.
+  std::shared_ptr<codec::n64::ConkerSampleCache> n64ConkerCache;
   // WHICH KIND OF CATALOGUE ROW `sourceSlot` NAMES, when the driver has a browsable catalogue
   // (`InputDriver::hasCatalogue()`, docs/185 §185.7 G-1). A multi-song container's catalogue has TWO
   // lists — music rows and sound-effect rows — and their index spaces are separate, so an index alone

@@ -1529,13 +1529,26 @@ class SongBuilder {
             std::to_string(distinctSamples.size()) + " distinct sample(s): " + regionText);
       }
       articulationToWritten_ = articulationToInstrument;
-      // THE PROGRAM -> INSTRUMENT MAP FOLLOWS THE GROUPING, not the articulation the program resolves to:
-      // the entry IS the instrument a program selects (the whole point of the layout).
+      // A program selects a layout instrument only when the articulation it resolves to is one of
+      // that layout's regions. Conker's layout indexes are the SOURCE instrument number while its
+      // per-note programs are the builder's baked programs; treating an entry index as a program
+      // routed programs 0..14 to the wrong groups (and wrote a fallback instrument per sample).
       for (const auto& [entry, number] : instrumentLayoutToWritten_) {
-        if (entry <= 255) programToInstrument_.emplace(static_cast<int>(entry), number);
+        if (entry > 255 || entry >= bank_.instrumentLayout.size()) continue;
+        const std::size_t articulation = resolveArticulation(static_cast<int>(entry));
+        if (articulation >= bank_.articulations.size()) continue;
+        for (const config::BankRegionLayout& region : bank_.instrumentLayout[entry].regions) {
+          if (region.articulation == static_cast<int>(articulation)) {
+            programToInstrument_.emplace(static_cast<int>(entry), number);
+            break;
+          }
+        }
       }
       // ... and a program the layout does NOT group keeps the articulation route below.
-      for (int program = 0; program < 128; ++program) {
+      // The AKAO program operand is a byte (0..255): Conker's builder uses 128..255 for melodic rows
+      // once the 64..127 percussion band is taken, so mapping only 0..127 sent those notes to the
+      // position-based fallback and wrote a duplicate instrument per sample.
+      for (int program = 0; program < 256; ++program) {
         if (programToInstrument_.count(program) != 0) continue;
         const std::size_t articulation = resolveArticulation(program);
         const int number = articulation < bank_.articulations.size() &&
@@ -1613,7 +1626,7 @@ class SongBuilder {
       // EVERY AKAO PROGRAM maps to its articulation's instrument (0 for an unused one), so
       // instrumentForProgram never falls into the position-based guess below — that guess assumed
       // instrument i IS program i, which the dedupe broke by design.
-      for (int program = 0; program < 128; ++program) {
+      for (int program = 0; program < 256; ++program) {
         const std::size_t articulation = resolveArticulation(program);
         const int number = articulation < bank_.articulations.size() &&
                                    articulationToInstrument.count(articulation) != 0

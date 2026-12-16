@@ -47,6 +47,7 @@
 // nothing is written.
 
 #include "akseq/codec/n64/conker.h"
+#include "akseq/codec/n64/conker_cache.h"
 #include "akseq/codec/n64/conker_import.h"
 #include "akseq/codec/n64/conker_mp3.h"
 #include "akseq/codec/n64/n64_sfx.h"
@@ -91,6 +92,7 @@ void check(bool condition, const std::string& what) {
     ++gFailures;
     std::printf("  FAIL: %s\n", what.c_str());
   }
+
 }
 
 void checkEq(long long got, long long want, const std::string& what) {
@@ -1101,6 +1103,29 @@ void runRealRomSection(const std::filesystem::path& romPath) {
           const n64::N64SfxRow& sfxRow = catalogue->rows.front();
           check(sfxRow.kind == n64::N64SfxKind::BankSfxRecord, "SFX: the row kind is a B1 sound-bank record");
           check(!sfxRow.note.empty(), "SFX: the row names its key/velocity map");
+          // THE EFFECT-ENGINE PITCH LAW (`n_sndplayer.c`): keyBase*100 + detune - 6000, not the
+          // sequence player's relative keyBase. The row must carry the note that reproduces it
+          // (2*keyBase - 60), and the FX mix must come from keyMax's low nibble. Row 0 alone is enough
+          // for the note assertion; the whole catalogue is checked for the mapping.
+          int badPitch = 0;
+          int badSend = 0;
+          int withSend = 0;
+          for (const n64::N64SfxRow& row : catalogue->rows) {
+            if (row.sfxListIndex < 0 ||
+                static_cast<std::size_t>(row.sfxListIndex) >= bank->sounds.size()) {
+              ++badPitch;
+              continue;
+            }
+            const n64::ConkerSound& s = bank->sounds[static_cast<std::size_t>(row.sfxListIndex)];
+            if (s.keyMap < 0 || static_cast<std::size_t>(s.keyMap) >= bank->keyMaps.size()) continue;
+            const n64::ConkerKeyMap& km = bank->keyMaps[static_cast<std::size_t>(s.keyMap)];
+            if (row.pitchKey != std::clamp(2 * km.keyBase - 60, 0, 127)) ++badPitch;
+            if (row.reverbSend != (km.keyMax & 0x0F) * 8) ++badSend;
+            if (row.reverbSend > 0) ++withSend;
+          }
+          checkEq(badPitch, 0, "SFX: every row's pitchKey is the effect-engine law (2*keyBase-60)");
+          checkEq(badSend, 0, "SFX: every row's reverbSend is keyMax's low nibble * 8");
+          check(withSend > 0, "SFX: the catalogue carries the engine's FX-mix rows");
           // THE DECODE: one row becomes a one-note document through the SAME import a song uses.
           n64::N64SfxDecodeOptions decodeOptions;
           auto sfxDocument = n64::decodeN64SoundEffect(*set, sfxRow, decodeOptions);
@@ -1112,6 +1137,14 @@ void runRealRomSection(const std::filesystem::path& romPath) {
                         sfxDocument->hasBank ? 1 : 0, sfxDocument->stats.bankArticulations);
             check(sfxDocument->stats.notes > 0, "SFX: the decoded document carries its note");
             check(sfxDocument->hasBank, "SFX: the decoded document carries its bank row");
+            int noteKey = -1;
+            for (const akseq::codec::akao::Track& track : sfxDocument->sequence.tracks) {
+              for (const akseq::codec::akao::Event& event : track.events) {
+                if (event.category == akseq::codec::akao::Category::Note) noteKey = event.key;
+              }
+            }
+            checkEq(noteKey, sfxRow.pitchKey,
+                    "SFX: the decoded note plays at the effect-engine pitch key");
           }
         }
         // The catalogue conversion the tab consumes.
@@ -2773,6 +2806,104 @@ void runRealRomSection(const std::filesystem::path& romPath) {
           }
         }
       }
+    }
+  }
+
+  // ---- [5z] THE SESSION SAMPLE CACHE: building a second song reuses the first song's decoded/encoded rows ----
+  // MEASURED (2026-12-15, user report "the music takes a very long time to load"): buildConkerBank was 0.6-2.7 s
+  // per song, almost all of the import, and Conker's 149 sequences share one B1 bank. The cache is optional and
+  // keyed by the sample bytes + the wave/book/keymap + the options; this gate proves reuse and identical output.
+  {
+    auto set = n64::buildConkerSet(rom, n64::MmlAbiId::Conker);
+    check(set.ok(), "cache: the ROM's set image builds");
+    if (set.ok()) {
+      auto cache = std::make_shared<n64::ConkerSampleCache>();
+      n64::ConkerImportOptions options;
+      options.sequenceIndex = 1;
+      options.bank.conkerSampleCache = cache;
+      auto cacheFirst = n64::importConkerSequenceSet(*set, options);
+      check(cacheFirst.ok() && cacheFirst->hasBank, "cache: the first banked import succeeds");
+      if (cacheFirst.ok() && cacheFirst->hasBank) {
+        const akseq::play::AkaoBank& cachedBank = cacheFirst->bank;
+        const std::size_t rows = cachedBank.articulations.size();
+        std::size_t regions = 0;
+        std::size_t multi = 0;
+        for (const akseq::config::BankInstrumentLayout& layout : cachedBank.instrumentLayout) {
+          regions += layout.regions.size();
+          if (layout.regions.size() > 1) ++multi;
+        }
+        check(!cachedBank.instrumentLayout.empty(),
+              "grouping: the Conker bank declares its source instruments");
+        check(regions == rows,
+              "grouping: every articulation belongs to exactly one region (" +
+                  std::to_string(regions) + " of " + std::to_string(rows) + ")");
+        check(multi > 0,
+              "grouping: at least one instrument owns several samples (multi=" + std::to_string(multi) + ")");
+        check(cachedBank.instrumentLayout.size() < rows,
+              "grouping: the Instruments list is shorter than the old one-row-per-program list (" +
+                  std::to_string(cachedBank.instrumentLayout.size()) + " instruments for " +
+                  std::to_string(rows) + " rows)");
+        std::printf("  grouping: %zu instrument(s) for %zu articulation(s), %zu multi-sample\n",
+                    cachedBank.instrumentLayout.size(), rows, multi);
+        akseq::codec::it::WriteOptions writeOptions;
+        writeOptions.songName = "Conker instrument grouping";
+        akseq::codec::it::ExportReport itReport;
+        auto itBytes = akseq::codec::it::exportItFile(cacheFirst->sequence, cachedBank, nullptr, nullptr,
+                                                      writeOptions, &itReport, nullptr);
+        check(itBytes.ok(), "grouping: the grouped bank exports to IT");
+        bool itFallback = false;
+        for (const std::string& line : itReport.diagnostics) {
+          if (line.find("instrument(s) written") != std::string::npos ||
+              line.find("1:1 instrument(s) appended") != std::string::npos ||
+              line.find("keyboard-map") != std::string::npos) {
+            std::printf("  IT report: %s\n", line.c_str());
+          }
+          if (line.find("1:1 instrument(s) appended") != std::string::npos) itFallback = true;
+        }
+        if (itBytes.ok()) {
+          auto itModule = akseq::codec::it::readItFile(itBytes.value);
+          check(itModule.ok(), "grouping: the grouped IT module re-parses");
+          if (itModule.ok()) {
+            check(!itFallback, "grouping: IT writes no 1:1 fallback instruments for the grouped bank");
+            std::printf("  grouping IT: %zu instrument(s), %zu sample(s)\n",
+                        itModule.value.instruments.size(), itModule.value.samples.size());
+          }
+        }
+      }
+      const std::uint64_t missesAfterFirst = cache->missCount();
+      const std::uint64_t hitsAfterFirst = cache->hitCount();
+      check(missesAfterFirst > 0 && hitsAfterFirst == 0,
+            "cache: the first import fills it (misses=" + std::to_string(missesAfterFirst) +
+                ", hits=" + std::to_string(hitsAfterFirst) + ")");
+      auto cacheSecond = n64::importConkerSequenceSet(*set, options);
+      check(cacheSecond.ok() && cacheSecond->hasBank, "cache: the repeat import succeeds");
+      check(cache->hitCount() > hitsAfterFirst, "cache: the repeat import reuses rows (hits=" +
+                                                    std::to_string(cache->hitCount()) + ")");
+      check(cache->missCount() == missesAfterFirst,
+            "cache: the repeat import has no new misses (misses=" +
+                std::to_string(cache->missCount()) + ")");
+      if (cacheFirst.ok() && cacheSecond.ok()) {
+        check(cacheFirst->bank.samples == cacheSecond->bank.samples,
+              "cache: the cached row produces byte-identical PS1-ADPCM samples");
+        bool pcmEqual =
+            cacheFirst->nativeBank.samples.size() == cacheSecond->nativeBank.samples.size();
+        for (std::size_t i = 0; pcmEqual && i < cacheFirst->nativeBank.samples.size(); ++i) {
+          pcmEqual = cacheFirst->nativeBank.samples[i].pcm == cacheSecond->nativeBank.samples[i].pcm;
+        }
+        check(pcmEqual, "cache: the cached row produces byte-identical native PCM");
+      }
+      const std::size_t entriesBeforeThird = cache->entryCount();
+      const std::uint64_t missesBeforeThird = cache->missCount();
+      options.sequenceIndex = 66;
+      auto cacheThird = n64::importConkerSequenceSet(*set, options);
+      check(cacheThird.ok() && cacheThird->hasBank, "cache: a different song imports with the same cache");
+      check(cache->entryCount() > entriesBeforeThird && cache->missCount() > missesBeforeThird,
+            "cache: a different song fills new rows (entries=" +
+                std::to_string(cache->entryCount()) + ")");
+      std::printf("  sample cache: %zu row(s), %zu byte(s), %llu hit(s), %llu miss(es)\n",
+                  cache->entryCount(), cache->cachedBytes(),
+                  static_cast<unsigned long long>(cache->hitCount()),
+                  static_cast<unsigned long long>(cache->missCount()));
     }
   }
 }

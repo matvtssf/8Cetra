@@ -16,6 +16,7 @@
 #include "instrument_destinations_dialog.h"
 #include "knob.h"
 #include "akseq/config/instrument_standard.h"
+#include "akseq/config/instrument_names.h"
 #include "library_cache_prompt.h"  // the save-local-cache question every load's store asks
 #include "lfo_picker.h"  // kLfoFormCount: the form picker's entry count, asserted by --selftest-ui
 #include "new_song_dialog.h"
@@ -20149,7 +20150,8 @@ void MainWindow::previewPlaySongImpl(int row) {
       // unrelated sequence of the same set (row 6 landed on a Hyrule Field segment).
       const int sequenceIndex = n64Songs_[static_cast<std::size_t>(n64Index)].sequenceIndex;
       auto result = akseq::ui::importN64SetSong(n64Set_, sequenceIndex,
-                                                akseq::ui::pathUtf8(n64SourcePath_));
+                                                akseq::ui::pathUtf8(n64SourcePath_),
+                                                n64ConkerCache_);
       if (!result.ok()) {
         songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
         return;
@@ -25897,6 +25899,34 @@ namespace {
     sample.fineTuneCents = articulation.fineTuneCents;
     model.samples.push_back(std::move(sample));
   }
+  // THE SOURCE'S OWN INSTRUMENT GROUPING, when the bank declares it. Conker's B1 bank (and the SDK
+  // B1 families built by the same code) owns several key regions per instrument; the Player bakes
+  // one program per articulation, so the old one-row-per-program list showed each sample as its own
+  // instrument. modelFromBank already consumes the declared layout and builds one row per source
+  // instrument with its key regions. The sample records above carry the N64 hardware fields;
+  // modelFromBank does not know them, so its empty sample list is replaced with ours.
+  if (!bank.instrumentLayout.empty()) {
+    InstrumentModel grouped = akseq::config::modelFromBank(
+        bank.articulationCount(), akseq::config::InstrumentNames{}, 128, bank.instrumentLayout,
+        bank.articulationSources.empty() ? nullptr : &bank.articulationSources);
+    grouped.samples = std::move(model.samples);
+    for (Instrument& instrument : grouped.instruments) {
+      if (!instrument.samples.empty() && instrument.samples.front() >= 0 &&
+          static_cast<std::size_t>(instrument.samples.front()) < bank.articulations.size()) {
+        const std::size_t art = static_cast<std::size_t>(instrument.samples.front());
+        instrument.source = "N64 bank articulation " + std::to_string(art) + " (SPU 0x" +
+                            [](std::uint32_t value) {
+                              char text[16];
+                              std::snprintf(text, sizeof(text), "%X", value);
+                              return std::string(text);
+                            }(bank.articulations[art].spuStart) +
+                            (instrument.regions.size() > 1
+                                 ? ", first of " + std::to_string(instrument.regions.size()) + " region(s))"
+                                 : ")");
+      }
+    }
+    return grouped;
+  }
   for (int program = 0; program < static_cast<int>(bank.programMap.size()); ++program) {
     const std::int32_t articulationIndex = bank.programMap[static_cast<std::size_t>(program)];
     if (articulationIndex < 0 ||
@@ -25966,6 +25996,10 @@ void MainWindow::clearN64SourceState() {
   // must not have an N64 bank's rows left where its catalogue belongs. Gated on `driverId_` too, but clearing
   // here is the honest ownership rule - the model describes a set that is no longer open.
   n64InstrumentModel_.reset();
+  conkerFxParams_.reset();
+  // ONE SAMPLE CACHE PER SOURCE: a new source starts empty, so a long session cannot grow one
+  // ROM's cached PCM without bound and no row from a previous source can be reused by mistake.
+  n64ConkerCache_ = std::make_shared<akseq::codec::n64::ConkerSampleCache>();
 }
 
 bool MainWindow::adoptN64Source(akseq::ui::N64LoadedSet&& loaded, const std::filesystem::path& path,
@@ -27211,7 +27245,6 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
           : conkerFilterMovesFor(seq_));
   playback_.setN64PriorityMoves(n64AbiName_ == "conker" ? conkerPriorityMovesFor(conkerFx_)
                                                         : std::vector<akseq::play::N64RendererConfig::PriorityMove>{});
-  conkerFxParams_.reset();
   // GOLDENEYE 007 / BANJO-KAZOOIE / BANJO-TOOIE / DK64: documented constant AL_FX_CUSTOM blocks.
   if (n64AbiName_ == "goldeneye") {
     conkerFxParams_ = akseq::codec::n64::goldenEyeFxParameters();
@@ -27221,7 +27254,7 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
     conkerFxParams_ = akseq::codec::n64::banjoTooieFxParameters();
   } else if (n64AbiName_ == "dk64") {
     conkerFxParams_ = akseq::codec::n64::dk64FxParameters();
-  } else if (conkerFx_ != nullptr && !n64SourcePath_.empty()) {
+  } else if (conkerFx_ != nullptr && !n64SourcePath_.empty() && !conkerFxParams_.has_value()) {
     std::vector<std::uint8_t> romBytes;
     if (akseq::play::readFileBytes(n64SourcePath_, romBytes) && !romBytes.empty()) {
       auto located = akseq::codec::n64::locateConkerFxParameters(romBytes);
@@ -27348,7 +27381,8 @@ bool MainWindow::openN64Song(int songIndex, QString* error) {
       uiText("progress.loading.song", {{"title", member.title}}),
       QString::fromStdString(n64SourceName_),
       [&](akseq::ui::LoadingProgressReporter&) {
-        return akseq::ui::importN64SetSong(n64Set_, member.sequenceIndex, sourcePathUtf8);
+        return akseq::ui::importN64SetSong(n64Set_, member.sequenceIndex, sourcePathUtf8,
+                                          n64ConkerCache_);
       });
   if (!imported.ok()) {
     if (error != nullptr) {
@@ -33404,7 +33438,7 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
     if (!loaded.value.songs.empty()) {
       const auto imported = akseq::ui::importN64SetSong(loaded.value.set,
                                                         loaded.value.songs.front().sequenceIndex,
-                                                        folder.path.string());
+                                                        folder.path.string(), n64ConkerCache_);
       if (!imported.ok() || imported.value.sequence.tracks.empty()) {
         out.push_back(std::string("FAIL: Folder first song ") + folder.name + " does not import");
       }

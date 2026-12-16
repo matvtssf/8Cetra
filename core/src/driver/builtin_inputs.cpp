@@ -619,6 +619,7 @@ class N64InputDriver final : public InputDriver {
     }
     codec::n64::N64ImportOptions importOptions;
     importOptions.mergeEmptyTracks = options.mergeEmptyTracks;
+    importOptions.bank.conkerSampleCache = options.n64ConkerCache;
     // WHICH SONG OF THE SET (2026-11-09): a set image carries the game's whole sequence list, so the
     // caller names the member it asked for; the importer refuses an out-of-range index by name. Zero is
     // the default and every other input kind ignores the field (driver.h's comment).

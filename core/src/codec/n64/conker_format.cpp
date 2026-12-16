@@ -3,8 +3,11 @@
 
 #include "akseq/codec/n64/conker.h"
 #include "akseq/codec/n64/conker_mp3.h"
+#include "akseq/base/debug_env.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <limits>
 #include <set>
@@ -16,6 +19,15 @@
 
 namespace akseq::codec::n64 {
 namespace {
+
+[[nodiscard]] bool conkerTimingEnabled() {
+  static const bool enabled = akseq::base::debugEnvSet("AKSEQ_N64_TIMING");
+  return enabled;
+}
+
+[[nodiscard]] double conkerMsSince(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
 
 template <class T>
 Result<T> fail(Code code, std::string detail, std::uint64_t offset = 0) {
@@ -299,6 +311,7 @@ Result<ConkerAssetDirectory> parseConkerDirectory(std::span<const std::uint8_t> 
 
 Result<ConkerAssetDirectory> locateConkerDirectory(std::span<const std::uint8_t> rom,
                                                    std::uint32_t scanFrom, int maxBanks) {
+  const auto locateStart = std::chrono::steady_clock::now();
   if (rom.size() < 0x200) {
     return fail<ConkerAssetDirectory>(Code::TooSmall, "the image is too small to hold an N64 asset table");
   }
@@ -348,6 +361,10 @@ Result<ConkerAssetDirectory> locateConkerDirectory(std::span<const std::uint8_t>
         "no Conker asset table in this image: " + std::to_string(candidates) + " length candidate(s), " +
             std::to_string(parsed) + " parsed as a directory, none carrying the S1 sequence bank and the "
             "RZIP B1 control bank");
+  }
+  if (conkerTimingEnabled()) {
+    std::fprintf(stderr, "conker timing: locateConkerDirectory %.1f ms over %zu byte(s), %d candidate(s)\n",
+                 conkerMsSince(locateStart), rom.size(), candidates);
   }
   auto directory = parseConkerDirectory(rom, audioHits.front());
   if (!directory.ok()) return directory;
@@ -546,6 +563,9 @@ constexpr int kMetaTempo = 0x51;
 constexpr int kMetaEndOfTrack = 0x2F;
 constexpr int kMetaLoopStart = 0x2E;
 constexpr int kMetaLoopEnd = 0x2D;
+// No time-signature meta exists in this driver: `n_csq.c`'s meta branch handles ONLY these four types
+// (0x58 would be an unknown meta to the game itself). All 149 compact sequences decode through this
+// switch with no other meta type (`n64_conker` pins 149/149), so Conker's meter is implicit 4/4.
 
 struct SequenceHeader {
   std::uint32_t division = 0;
@@ -2036,6 +2056,7 @@ Result<ConkerFxParameters> parseConkerFxParameters(std::span<const std::uint8_t>
 
 Result<ConkerFxParameters> locateConkerFxParameters(std::span<const std::uint8_t> rom,
                                                     std::uint32_t scanFrom, std::uint32_t scanTo) {
+  const auto scanStart = std::chrono::steady_clock::now();
   if (rom.size() < 0x200) {
     return fail<ConkerFxParameters>(Code::TooSmall, "the image is too small to hold an N64 data segment");
   }
@@ -2065,7 +2086,12 @@ Result<ConkerFxParameters> locateConkerFxParameters(std::span<const std::uint8_t
         "more than one aux-bus parameter block parses (" + std::to_string(hits.size()) +
             "); refusing to pick one");
   }
-  return parseConkerFxParameters(rom, hits.front());
+  auto parsed = parseConkerFxParameters(rom, hits.front());
+  if (conkerTimingEnabled()) {
+    std::fprintf(stderr, "conker timing: fx scan %.1f ms over %zu byte(s), %d candidate(s)\n",
+                 conkerMsSince(scanStart), rom.size(), candidates);
+  }
+  return parsed;
 }
 
 // =================================================================================================
@@ -2141,6 +2167,7 @@ Result<const ConkerAssetBank*> findConkerAudioBank(std::span<const std::uint8_t>
 
 Result<N64SetImage> buildConkerSet(std::span<const std::uint8_t> rom, const ConkerAssetDirectory& directory,
                                    std::string* detail) {
+  const auto buildStart = std::chrono::steady_clock::now();
   std::vector<std::uint8_t> control;
   auto audioBank = findConkerAudioBank(rom, directory, &control);
   if (!audioBank.ok()) {
@@ -2149,12 +2176,21 @@ Result<N64SetImage> buildConkerSet(std::span<const std::uint8_t> rom, const Conk
     return refused;
   }
   const ConkerAssetBank& bank = **audioBank;
+  if (conkerTimingEnabled()) {
+    std::fprintf(stderr, "conker timing: audio bank/RZIP inflation %.1f ms, control %zu byte(s)\n",
+                 conkerMsSince(buildStart), control.size());
+  }
+  const auto sequenceStart = std::chrono::steady_clock::now();
   auto sequences =
       parseConkerSequenceBank(rom.subspan(bank.records[3].offset, bank.records[3].size));
   if (!sequences.ok()) {
     Result<N64SetImage> refused;
     refused.error = sequences.error;
     return refused;
+  }
+  if (conkerTimingEnabled()) {
+    std::fprintf(stderr, "conker timing: sequence-bank parse %.1f ms, %zu sequence(s)\n",
+                 conkerMsSince(sequenceStart), sequences->size());
   }
   std::vector<N64SetInput> inputs;
   inputs.reserve(3 + sequences->size());
@@ -2183,6 +2219,7 @@ Result<N64SetImage> buildConkerSet(std::span<const std::uint8_t> rom, const Conk
   std::vector<std::vector<std::uint8_t>> mp3Payloads;
   std::vector<int> mp3Ids;
   const ConkerAssetBank* mp3Bank = findConkerMp3Bank(rom, directory);
+  const auto mp3Start = std::chrono::steady_clock::now();
   if (mp3Bank != nullptr) {
     std::set<int> referenced;
     for (std::size_t i = 0; i < sequences->size(); ++i) {
@@ -2207,6 +2244,10 @@ Result<N64SetImage> buildConkerSet(std::span<const std::uint8_t> rom, const Conk
       add(N64BlobKind::ConkerMp3, "MP3 " + std::to_string(mp3Ids[i]), mp3Payloads[i]);
     }
   }
+  if (conkerTimingEnabled()) {
+    std::fprintf(stderr, "conker timing: MP3-trigger scan over %zu sequence(s) and stream copy %.1f ms\n",
+                 sequences->size(), conkerMsSince(mp3Start));
+  }
   // THE REVERB THE SONGS PLAY THROUGH (see `ConkerFxParameters`): located structurally and named in the
   // set's own note, so the open route can show the real unit instead of only "reverb: CC91 carried".
   std::string fxNote;
@@ -2227,8 +2268,13 @@ Result<N64SetImage> buildConkerSet(std::span<const std::uint8_t> rom, const Conk
                                 " referenced stream(s) carried from bank 0x" + hex(mp3Bank->index)
                           : "; streamed MP3: no stream bank found");
   if (detail != nullptr) *detail = note;
+  const auto imageStart = std::chrono::steady_clock::now();
   auto image = buildSetImage(inputs, MmlAbiId::Conker, sourceName, note);
   if (!image.ok()) return image;
+  if (conkerTimingEnabled()) {
+    std::fprintf(stderr, "conker timing: set image build %.1f ms, total buildConkerSet %.1f ms\n",
+                 conkerMsSince(imageStart), conkerMsSince(buildStart));
+  }
   // The blob NAMES are out-of-band metadata; `buildSetImage` already carries each input's name on the
   // blob it built. They must NOT be reassigned by input index here: `buildSetImage` sorts blobs by KIND
   // (all Sequence blobs first), so assigning `inputs[i].name` to `blobs[i]` shifted every Conker title

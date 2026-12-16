@@ -896,6 +896,37 @@ namespace detail {
   return signature;
 }
 
+// A title scan is only worth its cost when at least one `.miniusf` actually names a song. The Conker
+// fixture's 173 minis carry artist/game tags but no title/track, so the full scan (which reads the
+// 7.4 MB library for every song) took 6-10 s and attached nothing. A self-contained `.usf` may carry
+// its own title, so its presence keeps the scan.
+[[nodiscard]] inline bool usfMinisCarrySongTitles(const std::filesystem::path& folder) {
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(folder, ec), end; it != end; it.increment(ec)) {
+    if (ec) return true;  // cannot answer cheaply: keep the old scan
+    if (!it->is_regular_file(ec)) continue;
+    const std::string extension = n64LowerExtension(it->path());
+    if (extension == ".usf") return true;
+    if (extension != ".miniusf") continue;
+    std::vector<std::uint8_t> bytes;
+    if (!akseq::play::readFileBytes(it->path(), bytes) || bytes.empty()) return true;
+    std::string text(bytes.begin(), bytes.end());
+    const std::size_t tagAt = text.find("[TAG]");
+    if (tagAt == std::string::npos) continue;
+    // The PSF tag block is lines of key=value; a title is the `title` key, a track label is `track`.
+    for (std::size_t pos = tagAt + 5; pos < text.size();) {
+      std::size_t lineEnd = pos;
+      while (lineEnd < text.size() && text[lineEnd] != '\r' && text[lineEnd] != '\n') ++lineEnd;
+      const std::string_view line(text.data() + pos, lineEnd - pos);
+      if (line.rfind("title=", 0) == 0 && line.size() > 6) return true;
+      if (line.rfind("track=", 0) == 0 && line.size() > 6) return true;
+      pos = lineEnd;
+      while (pos < text.size() && (text[pos] == '\r' || text[pos] == '\n')) ++pos;
+    }
+  }
+  return false;
+}
+
 // Scan once per (folder, signature). A cache hit is a hash lookup; a miss is the one real scan.
 [[nodiscard]] inline akseq::base::Result<UsfTitleScan> scanUsfTitlesCached(
     const std::filesystem::path& folder) {
@@ -947,10 +978,14 @@ inline void attachCompanionUsfTitles(N64LoadedSet& loaded, const std::filesystem
   const std::filesystem::path folder =
       std::filesystem::is_directory(sourcePath, ec) ? sourcePath : sourcePath.parent_path();
   if (!looksLikeUsfSource(folder)) return;  // no rip beside this source: the seq names stand
-  if (progress) progress(-1, "Scanning companion USF titles...");
   const auto appendNote = [&loaded](const std::string& line) {
     loaded.locatorNote += (loaded.locatorNote.empty() ? "" : "\n") + line;
   };
+  if (!detail::usfMinisCarrySongTitles(folder)) {
+    appendNote("companion USF rip not scanned for titles: its .miniusf files carry no title/track tag");
+    return;
+  }
+  if (progress) progress(-1, "Scanning companion USF titles...");
   auto catalogue = detail::scanUsfTitlesCached(folder);
   if (!catalogue.ok()) {
     appendNote("companion USF rip not used for titles: " + catalogue.error.detail);
@@ -1203,7 +1238,8 @@ inline void attachCompanionUsfTitles(N64LoadedSet& loaded, const std::filesystem
 // `sourceSlot` is the set's Sequence-blob position (`N64SongEntry::sequenceIndex`); the driver maps it to
 // the importer's `sequenceIndex`, and an out-of-range value comes back as the importer's named refusal.
 [[nodiscard]] inline akseq::base::Result<akseq::driver::ImportedSong> importN64SetSong(
-    const akseq::codec::n64::N64SetImage& set, int sourceSlot, const std::string& path) {
+    const akseq::codec::n64::N64SetImage& set, int sourceSlot, const std::string& path,
+    std::shared_ptr<akseq::codec::n64::ConkerSampleCache> conkerCache = {}) {
   const akseq::driver::InputDriver* driver = akseq::driver::inputDriverById("n64");
   if (driver == nullptr || driver->kind() != akseq::driver::InputKind::SetImage) {
     akseq::base::Result<akseq::driver::ImportedSong> answer;
@@ -1217,6 +1253,7 @@ inline void attachCompanionUsfTitles(N64LoadedSet& loaded, const std::filesystem
   input.path = path;
   akseq::driver::ImportOptions options;
   options.sourceSlot = sourceSlot;
+  options.n64ConkerCache = std::move(conkerCache);
   return driver->read(input, options);
 }
 

@@ -615,12 +615,13 @@ struct BankSfxSource {
   const char* game = "";       // "Conker" / "GoldenEye 007" (the report's first word)
   const char* idPrefix = "";   // the row ids' prefix
   const char* bankName = "";   // how the report names the bank
-  // THE FAMILY'S EFFECT ENGINE READS THE RECORD ITS OWN WAY. False (Conker): the key map is musical, the import's
-  // sequence-player law applies, and the rows state keys/velocities. True (GoldenEye's `snd.c`, measured
-  // 2026-11-28): `keyMin & 0x3F` is a slot group, `keyMax & 0x0F` an FX MIX, `keyMax & 0x20` a pitch flag, and
-  // the voice rate is `alCents2Ratio(keyBase*100 + (flag ? 0 : detune) - 6000)` - so the row states those
-  // parameters and carries the note key that reproduces the rate (`N64SfxRow::pitchKey`) plus the wet fraction
-  // (`reverbSend`). Reading these bytes as keys is what played 259 of 261 effects at the wrong speed.
+  // THE FAMILY'S EFFECT ENGINE READS THE RECORD ITS OWN WAY. Conker's `n_sndplayer.c` and GoldenEye's
+  // `snd.c` are the same effect-player law: `keyMin & 0x3F` is a slot group, `keyMax & 0x0F` an FX MIX,
+  // `keyMax & 0x20` a pitch flag, and the voice rate is
+  // `alCents2Ratio(keyBase*100 + (flag ? 0 : detune) - 6000)`. Both rows state those parameters and carry
+  // the note key that reproduces the rate (`N64SfxRow::pitchKey`) plus the wet fraction (`reverbSend`).
+  // Reading these bytes as sequence keys is what played the effects at the wrong speed: Conker's
+  // instrument-0 maps are degenerate (many are key 0..0), so a keyBase of 54 must become note 48, not 54.
   bool engineSfxParameters = false;
   // THE PITCH SHIFT THE ENGINE'S SOUND PLAYER CARRIES (Banjo-Kazooie, 2026-11-28): its effect engine is the
   // SDK sound player, whose setup starts every voice at `alCents2Ratio(keyBase*100 + detune - 6000)` - the
@@ -737,7 +738,8 @@ Result<N64SfxCatalogue> enumerateBankSoundList(const N64SetImage& set, int bankI
 Result<N64SfxCatalogue> enumerateConker(const N64SetImage& set, const N64SfxOptions& options) {
   (void)options;
   return enumerateBankSoundList(set, 0, ConkerBankPointers::RareEncoded,
-                                BankSfxSource{"Conker", "CONKER_SFX_", "the game's B1 bank"});
+                                BankSfxSource{"Conker", "CONKER_SFX_", "the game's B1 bank",
+                                              /*engineSfxParameters=*/true});
 }
 
 // GOLDENEYE 007: the ROM's SECOND bank - the effect engine's own 261-record list, `snd.c`'s - as blob pair 1.
@@ -2363,9 +2365,10 @@ Result<N64Import> decodeBankSfxRow(const N64SetImage& set, const N64SfxRow& row,
     velocity = 127;
   } else if (sound.keyMap >= 0 && static_cast<std::size_t>(sound.keyMap) < bank->keyMaps.size()) {
     const ConkerKeyMap& keyMap = bank->keyMaps[static_cast<std::size_t>(sound.keyMap)];
-    key = std::clamp(keyMap.keyBase, keyMap.keyMin, keyMap.keyMax);
-    velocity = std::clamp(options.defaultVelocity, keyMap.velocityMin, keyMap.velocityMax);
-    if (velocity <= 0) velocity = std::max(1, keyMap.velocityMin);
+    // A family with no effect-pitch law selects its sound by index; instrument 0's key ranges are
+    // degenerate (often 0..0), so clamping keyBase into them would play at key 0. Its pitch is keyBase.
+    key = std::clamp(keyMap.keyBase, 0, 127);
+    velocity = 127;
   }
   // THE GATE: the sound's own decoded length at the bank's rate, in model ticks (48 per quarter at the
   // document's tempo), plus the caller's margin, clamped the way the font-SFX path clamps its own.
@@ -2379,8 +2382,9 @@ Result<N64Import> decodeBankSfxRow(const N64SetImage& set, const N64SfxRow& row,
     gateTicks = std::clamp(gateTicks, options.defaultGateTicks, options.maxGateTicks);
   }
   // THE DOCUMENT comes from `importConkerSound`: instrument 0's records carry DEGENERATE key maps (measured:
-  // velocityMin 0, velocityMax 0, keyMin 1, keyMax 0 - no key can match), so the engine selects an effect by
-  // INDEX and the note is the sound's own keyBase. Building a compact sequence here and feeding it to the
+  // many are 0..0 and some 1..0, so no key can match for the sequence player). The effect engine selects by
+  // INDEX and pitches at keyBase; the row's pitchKey already carries that absolute law, so the note is
+  // pitchKey (2*keyBase-60) rather than a clamped keyBase. Building a compact sequence here and feeding it to the
   // ordinary importer would be the wrong shape: the importer's key search can never find these sounds.
   ConkerSoundImportOptions soundOptions;
   soundOptions.sound = soundIndex;

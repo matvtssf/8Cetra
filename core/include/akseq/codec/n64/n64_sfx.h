@@ -120,7 +120,8 @@ struct N64SfxRow {
   std::uint32_t scriptTableOffset = 0;
 
   // Shape (d) EXTRA FIELDS, when the family's EFFECT ENGINE states its own pitch/mix law rather than reading the
-  // record as a sequence player would. GoldenEye 007's `snd.c` is that case (measured 2026-11-28): its instrument
+  // record as a sequence player would. GoldenEye 007's `snd.c` is that case (measured 2026-11-28), and
+  // Conker's `n_sndplayer.c` uses the same law (`KEYMAP_PITCHCENTS_EXACT` / `KEYMAP_FXMIX`): its instrument
   // 0 reuses the `ALKeyMap` bytes as SOUND PARAMETERS - `keyMin & 0x3F` is a slot GROUP, `keyMax & 0x0F` an FX
   // MIX and `keyMax & 0x20` a pitch flag - and it starts every voice at
   // `alCents2Ratio(keyBase*100 + detune - 6000)` (`DEFAULT_SETUP_PITCH_SHIFT`), i.e. **keyBase 60 is the recorded

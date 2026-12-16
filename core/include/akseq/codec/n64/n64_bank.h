@@ -64,6 +64,7 @@
 #include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_source_instruments.h"
 #include "akseq/codec/n64/conker.h"
+#include "akseq/codec/n64/conker_cache.h"
 #include "akseq/codec/n64/mml_abi.h"
 #include "akseq/codec/n64/mml_seq.h"
 #include "akseq/codec/n64/n64_soundfont.h"
@@ -72,6 +73,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -505,6 +507,10 @@ struct N64BankOptions {
   // which is a click on every pass, so the SDK family decodes without it and its loop is the payload's own
   // smooth continuation (the seam is measured against the sample's median step in tests/n64_goldeneye.cpp).
   bool useLoopStates = true;
+  // OPTIONAL SESSION CACHE for the B1 builder (see conker_cache.h). Null keeps the builder a pure
+  // bytes-in function; the shell supplies one so a song's decoded/encoded samples are reused by the
+  // next song of the same Conker source.
+  std::shared_ptr<ConkerSampleCache> conkerSampleCache;
 };
 
 // ===================================================================================================
