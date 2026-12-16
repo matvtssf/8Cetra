@@ -41,6 +41,7 @@
 #include "akseq/edit/level_nodes.h"
 #include "akseq/play/n64_reverb.h"
 
+#include <QPointer>
 #include <QString>
 #include <QStringList>
 #include <QWidget>
@@ -62,6 +63,7 @@ class QScrollBar;
 namespace akseq::ui {
 
 class CakewalkZoomWidget;
+class PianoRollView;
 
 // ONE EDIT THE EFFECT RACK IS ASKING THE SHELL TO MAKE (2026-10-20).
 //
@@ -356,6 +358,9 @@ class EffectRackView : public QWidget {
 
  protected:
   void resizeEvent(QResizeEvent* event) override;
+  void showEvent(QShowEvent* event) override;
+  void hideEvent(QHideEvent* event) override;
+  void changeEvent(QEvent* event) override;
 
  signals:
   void tabChanged(int index);
@@ -372,8 +377,14 @@ class EffectRackView : public QWidget {
                            std::int32_t modelEndTick, std::int32_t newStartTick);
 
  private:
+  void ensureLinkedRoll();
+  void syncHorizontalScrollFromRoll();
   void updateScrollBars();
   QScrollBar* vScrollBar_ = nullptr;
+  QPointer<PianoRollView> linkedRoll_;
+  QWidget* hScrollRow_ = nullptr;
+  QScrollBar* hScrollBar_ = nullptr;
+  CakewalkZoomWidget* hZoomWidget_ = nullptr;
   // Rebuild the tab bar and the stack from `kinds_`. Called only from the constructor and `setTabs`, so the
   // tab list and the pages can never disagree about which effects are inserted.
   void rebuildTabs();

@@ -41,8 +41,10 @@
 #include <QPolygonF>
 #include <QRegularExpression>
 #include <QResizeEvent>
+#include <QHideEvent>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QShowEvent>
 #include <QWheelEvent>
 #include <QSignalBlocker>
 #include <QStringList>
@@ -7020,6 +7022,41 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
 
   layout->addWidget(bottomRow, 0);
 
+  // Horizontal timeline scrollbar + zoom widget at the very bottom (serving Piano Roll + Effect Rack).
+  hScrollRow_ = new QWidget(this);
+  hScrollRow_->setFixedHeight(metrics::kScrollBarThickness);
+  auto* hScrollRowLayout = new QHBoxLayout(hScrollRow_);
+  hScrollRowLayout->setContentsMargins(0, 0, 0, 0);
+  hScrollRowLayout->setSpacing(0);
+
+  hScrollBar_ = new QScrollBar(Qt::Horizontal, hScrollRow_);
+  hScrollBar_->setFixedHeight(metrics::kScrollBarThickness);
+  hScrollRowLayout->addWidget(hScrollBar_, 1);
+
+  hZoomWidget_ = new CakewalkZoomWidget(Qt::Horizontal, hScrollRow_);
+  hZoomWidget_->setTheme(theme_);
+  hZoomWidget_->setZoomRange(0.0001, 10.0);
+  hZoomWidget_->setZoomQuery([this]() {
+    if (linkedRoll_ == nullptr) return 0.1;
+    const double ppt = linkedRoll_->axisPixelsPerTick();
+    return ppt > 0.0 ? ppt : linkedRoll_->effectivePixelsPerTick();
+  });
+  hZoomWidget_->setZoomStep([this](bool zoomIn) {
+    if (linkedRoll_ != nullptr) linkedRoll_->zoomBy(zoomIn ? 1.25 : 1.0 / 1.25);
+  });
+  hZoomWidget_->setZoomContinuous([this](double newPpt) {
+    if (linkedRoll_ != nullptr) linkedRoll_->setScalePixelsPerTick(newPpt);
+  });
+  hScrollRowLayout->addWidget(hZoomWidget_, 0);
+  layout->addWidget(hScrollRow_, 0);
+
+  connect(hScrollBar_, &QScrollBar::valueChanged, this, [this](int val) {
+    if (linkedRoll_ == nullptr || linkedRoll_->horizontalScrollBar() == nullptr) return;
+    if (linkedRoll_->horizontalScrollBar()->value() != val) {
+      linkedRoll_->horizontalScrollBar()->setValue(val);
+    }
+  });
+
   connect(tabs_, &QTabBar::currentChanged, this, [this](int index) {
     if (stack_ != nullptr) stack_->setCurrentIndex(index);
     // The loop-policy box belongs to the Markers page alone (docs/175 WP-H); the strip is shared.
@@ -7028,6 +7065,7 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
   });
 
   rebuildTabs();
+  ensureLinkedRoll();
 }
 
 void EffectRackView::retranslate() {
@@ -7082,6 +7120,9 @@ void EffectRackView::setTheme(const Theme& theme) {
   }
   if (vZoomWidget_ != nullptr) {
     vZoomWidget_->setTheme(theme_);
+  }
+  if (hZoomWidget_ != nullptr) {
+    hZoomWidget_->setTheme(theme_);
   }
   if (headerBar_ != nullptr) {
     // The bar is blank, so its only job is to read as the pane's own chrome: the theme's window tone with a
@@ -7182,6 +7223,66 @@ void EffectRackView::resizeEvent(QResizeEvent* event) {
   updateScrollBars();
 }
 
+void EffectRackView::ensureLinkedRoll() {
+  PianoRollView* sibling =
+      parentWidget() != nullptr
+          ? parentWidget()->findChild<PianoRollView*>(QString(), Qt::FindDirectChildrenOnly)
+          : nullptr;
+  if (sibling == nullptr) return;
+  if (linkedRoll_ != sibling) {
+    linkedRoll_ = sibling;
+    if (QScrollBar* src = linkedRoll_->horizontalScrollBar()) {
+      connect(src, &QScrollBar::valueChanged, this, [this](int) { syncHorizontalScrollFromRoll(); });
+      connect(src, &QScrollBar::rangeChanged, this, [this](int, int) { syncHorizontalScrollFromRoll(); });
+    }
+    connect(linkedRoll_, &PianoRollView::horizontalScrollMetricsChanged, this,
+            [this]() { syncHorizontalScrollFromRoll(); });
+    connect(linkedRoll_, &PianoRollView::scaleChanged, this, [this]() { syncHorizontalScrollFromRoll(); });
+  }
+  if (!isHidden()) {
+    linkedRoll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  }
+  syncHorizontalScrollFromRoll();
+}
+
+void EffectRackView::syncHorizontalScrollFromRoll() {
+  if (linkedRoll_ == nullptr || hScrollBar_ == nullptr) return;
+  if (QScrollBar* src = linkedRoll_->horizontalScrollBar()) {
+    const QSignalBlocker block(hScrollBar_);
+    hScrollBar_->setRange(src->minimum(), src->maximum());
+    hScrollBar_->setPageStep(src->pageStep());
+    hScrollBar_->setSingleStep(src->singleStep());
+    hScrollBar_->setValue(src->value());
+    hScrollBar_->setEnabled(src->maximum() > src->minimum());
+  }
+  if (hZoomWidget_ != nullptr) hZoomWidget_->update();
+}
+
+void EffectRackView::showEvent(QShowEvent* event) {
+  QWidget::showEvent(event);
+  ensureLinkedRoll();
+  if (linkedRoll_ != nullptr) {
+    linkedRoll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    syncHorizontalScrollFromRoll();
+  }
+}
+
+void EffectRackView::hideEvent(QHideEvent* event) {
+  QWidget::hideEvent(event);
+  // Restore the Piano Roll's own horizontal scrollbar only when the rack itself is explicitly hidden
+  // (e.g. View > Effect lanes toggle), not when a parent page switch hides both together.
+  if (isHidden() && linkedRoll_ != nullptr) {
+    linkedRoll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+  }
+}
+
+void EffectRackView::changeEvent(QEvent* event) {
+  QWidget::changeEvent(event);
+  if (event != nullptr && event->type() == QEvent::ParentChange) {
+    ensureLinkedRoll();
+  }
+}
+
 void EffectRackView::updateScrollBars() {
   if (vScrollBar_ == nullptr || stack_ == nullptr) return;
   int maxContentH = 0;
@@ -7264,6 +7365,7 @@ void EffectRackView::setTimeline(int originX, double pixelsPerTick, int scrollX)
   pixelsPerTick_ = pixelsPerTick;
   scrollX_ = scrollX;
   applyTimeline();
+  if (hZoomWidget_ != nullptr) hZoomWidget_->update();
 }
 
 void EffectRackView::applyTimeline() {

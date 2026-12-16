@@ -90,6 +90,7 @@ class PianoRollView : public QAbstractScrollArea {
   // Re-read the shared axis and repaint. Called by the shell whenever any pane moves it.
   void applyScale();
   void setZoom(double pixelsPerTick);
+  void setScalePixelsPerTick(double newPpt);
   void refitToPane();
   // Step the zoom, starting from the RESOLVED scale. `pixelsPerTick_ == 0` means "fit", and multiplying
   // that by anything leaves the view at fit forever — which is exactly how a zoom control ends up
@@ -343,6 +344,7 @@ class PianoRollView : public QAbstractScrollArea {
                                   std::size_t nextEventIndex);
   void autoSlurChanged(bool enabled);
   void popOutRequested();
+  void horizontalScrollMetricsChanged();
   // The shared axis moved here (a zoom or a scroll); the shell re-reads it into every pane.
   void scaleChanged();
   // (The old `bodyWidthChanged(int)` signal was emitted from resizeEvent and connected nowhere; the

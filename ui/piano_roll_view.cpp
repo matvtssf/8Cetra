@@ -506,16 +506,7 @@ PianoRollView::PianoRollView(QWidget* parent) : QAbstractScrollArea(parent) {
     zoomBy(zoomIn ? 1.25 : 1.0 / 1.25);
   });
   hZoomWidget_->setZoomContinuous([this](double newPpt) {
-    if (scale_ != nullptr) {
-      auto* mutableScale = const_cast<TimelineScale*>(scale_);
-      if (mutableScale != nullptr) {
-        mutableScale->setPixelsPerTick(newPpt);
-        applyScale();
-        emit scaleChanged();
-      }
-    } else {
-      setZoom(newPpt);
-    }
+    setScalePixelsPerTick(newPpt);
   });
   addScrollBarWidget(hZoomWidget_, Qt::AlignRight);
 }
@@ -966,6 +957,19 @@ double PianoRollView::pixelsPerTick() const {
   return static_cast<double>(availW) / sequenceLastTick();
 }
 
+void PianoRollView::setScalePixelsPerTick(double newPpt) {
+  if (scale_ != nullptr) {
+    auto* mutableScale = const_cast<TimelineScale*>(scale_);
+    if (mutableScale != nullptr) {
+      mutableScale->setPixelsPerTick(newPpt);
+      applyScale();
+      emit scaleChanged();
+      return;
+    }
+  }
+  setZoom(newPpt);
+}
+
 void PianoRollView::setScale(const TimelineScale* scale) {
   scale_ = scale;
   if (scale_ != nullptr && horizontalScrollBar() != nullptr) {
@@ -997,6 +1001,7 @@ void PianoRollView::applyScale() {
   updateScrollBars();
   if (hZoomWidget_ != nullptr) hZoomWidget_->update();
   viewport()->update();
+  emit horizontalScrollMetricsChanged();
 }
 
 int PianoRollView::axisWidth() const {
@@ -1353,6 +1358,7 @@ void PianoRollView::updateScrollBars() {
   verticalScrollBar()->setRange(0, std::max(0, contentH - availH));
   verticalScrollBar()->setPageStep(availH);
   verticalScrollBar()->setSingleStep(std::max(1, rowHeight_));
+  emit horizontalScrollMetricsChanged();
 }
 
 void PianoRollView::invalidateStaticCache() {
