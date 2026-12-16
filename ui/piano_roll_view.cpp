@@ -661,7 +661,10 @@ void PianoRollView::setSnapGrid(const akseq::ui::SnapGrid& grid, int ticksPerBea
   snapBeatsPerMeasure_ = std::max(1, beatsPerMeasure);
   snapBpm_ = bpm > 0.0 ? bpm : 120.0;
   snapMode_ = grid.enabled ? 1 : 0;  // the legacy readout, kept in step rather than left saying "off"
-  if (!grid.enabled) snapGuideTick_ = -1;
+  if (!grid.enabled && snapGuideTick_ != -1) {
+    snapGuideTick_ = -1;
+    emit snapGuideChanged(-1);
+  }
   viewport()->update();
 }
 
@@ -683,20 +686,29 @@ std::int32_t PianoRollView::applySnapToDrag(std::int32_t raw, std::int32_t ancho
   return (raw / step) * step;
 }
 
-void PianoRollView::updateSnapGuide(int x) {
-  if (!snapGrid_.enabled) {
+void PianoRollView::updateSnapGuide(int x, int y) {
+  auto clearGuide = [this]() {
     if (snapGuideTick_ != -1) {
       snapGuideTick_ = -1;
       viewport()->update();
+      emit snapGuideChanged(-1);
     }
+  };
+  if (!snapGrid_.enabled) {
+    clearGuide();
     return;
   }
-  const std::int32_t raw = tickForX(x);
-  std::int32_t snapped = snapGrid_.snapTick(raw, snapTicksPerBeat_, snapBeatsPerMeasure_, snapBpm_,
-                                            pixelsPerTick());
+  const int drawLeft = std::max(dividerX(), xForTick(0));
+  if (x < drawLeft ||
+      (y >= 0 && (x >= viewport()->width() || y < rulerHeight() || y >= viewport()->height()))) {
+    clearGuide();
+    return;
+  }
+  const std::int32_t raw = std::max<std::int32_t>(0, tickForX(x));
+  std::int32_t snapped = raw;
   // SNAP BY IS RELATIVE, so while a drag is in flight the line belongs at the position the drag has already resolved —
-  // that is the tick the note will actually move to. Without a drag there is no offset to keep, and the nearest line is
-  // the honest reference.
+  // that is the tick the note will actually move to. Without a drag there is no offset to keep, and the note-start
+  // cell boundary is where a new note starts.
   if (snapGrid_.when == akseq::ui::SnapWhen::By && noteDrag_ != DragKind::None) {
     if (noteDrag_ == DragKind::Move) {
       snapped = dragPendingTick_;
@@ -705,11 +717,24 @@ void PianoRollView::updateSnapGuide(int x) {
     } else if (dragPendingTicks_ > 0) {
       snapped = dragOriginalStartTick_ + dragPendingTicks_;
     }
+  } else {
+    const int step = snapGrid_.stepTicks(snapTicksPerBeat_, snapBeatsPerMeasure_, snapBpm_, pixelsPerTick());
+    if (step > 1) {
+      snapped = (raw / step) * step;
+    }
   }
   if (snapped == snapGuideTick_) return;
   snapGuideTick_ = snapped;
   // A REPAINT OF THE LIVE LAYER ONLY. The line is not part of the cached static layer, so following the pointer
   // costs the same as moving the selection rather than a full cache rebuild.
+  viewport()->update();
+  emit snapGuideChanged(snapGuideTick_);
+}
+
+void PianoRollView::setSyncedSnapGuide(std::int32_t tick) {
+  const std::int32_t next = (snapGrid_.enabled && tick >= 0) ? tick : -1;
+  if (next == snapGuideTick_) return;
+  snapGuideTick_ = next;
   viewport()->update();
 }
 
@@ -722,6 +747,7 @@ void PianoRollView::leaveEvent(QEvent* event) {
   if (snapGuideTick_ != -1) {
     snapGuideTick_ = -1;
     viewport()->update();
+    emit snapGuideChanged(-1);
   }
   QAbstractScrollArea::leaveEvent(event);
 }
@@ -3178,8 +3204,8 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
   const QPoint pos = event->position().toPoint();
 
   // THE SNAP GUIDE FOLLOWS THE POINTER WHETHER OR NOT A DRAG IS IN PROGRESS: that is when the user most needs to
-  // see where the edge will land.
-  updateSnapGuide(pos.x());
+  // see where the note start will land.
+  updateSnapGuide(pos.x(), pos.y());
 
   if (dragging_) {
     seekFromX(pos.x());
@@ -4211,9 +4237,9 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
     const int x = xForTick(snapGuideTick_);
     if (x >= 0 && x < viewport()->width()) {
       QColor guide = theme_.accent;
-      guide.setAlpha(150);
+      guide.setAlpha(185);
       const int rh = rulerHeight();
-      p.setPen(QPen(guide, 1.0));
+      p.setPen(QPen(guide, 1.5));
       p.drawLine(x, rh, x, viewport()->height());
       // A tick label at the top of the line: the line says WHERE, the number says which tick, and a moved line
       // with no number is a guess the user has to make twice.

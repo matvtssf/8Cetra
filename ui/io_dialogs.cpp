@@ -30,6 +30,7 @@
 #include "akseq/sf2/sf2_export.h"
 
 #include <chrono>
+#include <cstdio>
 #include <thread>
 #include <QByteArray>
 #include <QCheckBox>  // the mapper's "noise" checkbox on the source's noise row
@@ -693,9 +694,16 @@ struct DriverStatusGroup {
 // mask, which is precisely how the Win32 shell's export came to be the full mix — solo a track, export,
 // and get every track back. The state is pushed onto the Player exactly as `Playback::load` does it, so
 // what lands in the file is what the user was listening to.
-[[nodiscard]] std::vector<std::int16_t> renderForExportImpl(const akseq::codec::akao::Sequence& seq,
-                                                           const akseq::play::PlayerOptions& options,
-                                                           const ExportRenderState& state) {
+[[nodiscard]] std::string formatMinSec(double seconds) {
+  const int total = std::max(0, static_cast<int>(std::llround(seconds)));
+  char buf[24];
+  std::snprintf(buf, sizeof(buf), "%d:%02d", total / 60, total % 60);
+  return std::string(buf);
+}
+
+[[nodiscard]] std::vector<std::int16_t> renderForExportImpl(
+    const akseq::codec::akao::Sequence& seq, const akseq::play::PlayerOptions& options,
+    const ExportRenderState& state, akseq::ui::LoadingProgressReporter* reporter = nullptr) {
   akseq::play::Player player(seq, options);
   player.setMutedTracks(state.muteMask);
   for (int track = 0; track < akseq::play::Player::kMixerTracks; ++track) {
@@ -711,7 +719,34 @@ struct DriverStatusGroup {
   const std::size_t frames = static_cast<std::size_t>(seconds * options.sampleRate) +
                              static_cast<std::size_t>(options.sampleRate) / 10;
   std::vector<std::int16_t> pcm(frames * 2, 0);
-  if (frames > 0) player.render(pcm.data(), frames);
+  if (frames == 0) return pcm;
+
+  constexpr std::size_t kChunkFrames = 4096;
+  const std::string totalText = formatMinSec(static_cast<double>(frames) / options.sampleRate);
+  int lastPct = -1;
+  if (reporter != nullptr) {
+    lastPct = 0;
+    reporter->setProgress(
+        0, akseq::loc::tr("progress.export.wav.rendering",
+                          {{"current", formatMinSec(0.0)}, {"total", totalText}}));
+  }
+
+  std::size_t done = 0;
+  while (done < frames) {
+    const std::size_t chunk = std::min(kChunkFrames, frames - done);
+    player.render(pcm.data() + done * 2, chunk);
+    done += chunk;
+    if (reporter != nullptr) {
+      const int pct = std::min(95, static_cast<int>((done * 95) / frames));
+      if (pct != lastPct || done == frames) {
+        lastPct = pct;
+        reporter->setProgress(
+            pct, akseq::loc::tr("progress.export.wav.rendering",
+                                {{"current", formatMinSec(static_cast<double>(done) / options.sampleRate)},
+                                 {"total", totalText}}));
+      }
+    }
+  }
   return pcm;
 }
 
@@ -947,22 +982,23 @@ bool exportSf2(QWidget* parent, const akseq::play::AkaoBank& bank,
   return true;
 }
 
-bool exportWav(QWidget* parent, const akseq::codec::akao::Sequence& seq,
-               const std::vector<std::uint8_t>& image,
-               const std::shared_ptr<const akseq::play::AkaoBank>& bank, double playbackSeconds,
-               double fadeSeconds, const ExportRenderState& state, const QString& suggestedName,
-               QString* error) {
-  if (error != nullptr) error->clear();
-
+bool chooseWavSavePath(QWidget* parent, const QString& suggestedName, QString& path) {
   QString name = suggestedName.trimmed();
   if (name.isEmpty()) name = QStringLiteral("song.wav");
-
-  QString path;
   const QString filter = fileFilter(locText("io.filter.wav"), QStringLiteral("*.wav"));
   if (!chooseSaveFile(parent, locText("io.title.exportWav"), filter, QStringLiteral("wav"), name, path)) {
     return false;
   }
   path = withExtension(path, QStringLiteral("wav"));
+  return true;
+}
+
+bool exportWavToPath(const QString& path, const akseq::codec::akao::Sequence& seq,
+                     const std::vector<std::uint8_t>& image,
+                     const std::shared_ptr<const akseq::play::AkaoBank>& bank, double playbackSeconds,
+                     double fadeSeconds, const ExportRenderState& state, QString* error,
+                     LoadingProgressReporter* reporter) {
+  if (error != nullptr) error->clear();
 
   akseq::play::PlayerOptions options;
   options.sampleRate = kSampleRate;
@@ -980,13 +1016,47 @@ bool exportWav(QWidget* parent, const akseq::codec::akao::Sequence& seq,
   options.quality = state.quality;
   // THE FILE MUST MATCH THE MONITOR'S PITCH BEHAVIOUR: same shared policy function `Playback::load` uses.
   akseq::ui::applySourcePitchPolicy(options, state.targetDriverId, state.sourceDriverId);
+  // EVERY TRACK IN THE PROJECT IS EXPORTED. The default OneToOne policy clamps the Player to 24 tracks
+  // (one per PS1 voice); a project with more tracks would silently lose them in the file. Use the
+  // dynamic allocator and the chip's full voice pool so tracks past 24 are rendered.
+  if (seq.tracks.size() > 24) {
+    options.allocation = akseq::config::ChannelAllocation::LowestPriority;
+    options.hardwareVoices = 48;
+    options.polyphonicTracks = true;
+  }
 
-  const std::vector<std::int16_t> pcm = renderForExportImpl(seq, options, state);
-  if (pcm.empty() || !akseq::play::writeWav(songPathString(path), pcm, kSampleRate)) {
-    setError(error, "WAV export failed: " + path.toStdString());
+  const std::vector<std::int16_t> pcm = renderForExportImpl(seq, options, state, reporter);
+  if (reporter != nullptr) {
+    reporter->setProgress(
+        96, akseq::loc::tr("progress.export.wav.writing",
+                           {{"file", QFileInfo(path).fileName().toStdString()}}));
+  }
+  if (pcm.empty()) {
+    setError(error, "WAV export rendered 0 samples: " + path.toStdString());
     return false;
   }
+  if (!akseq::play::writeWav(songPathString(path), pcm, kSampleRate)) {
+    setError(error, "WAV export write failed: " + path.toStdString());
+    return false;
+  }
+  if (reporter != nullptr) {
+    reporter->setProgress(100, akseq::loc::tr("progress.export.wav.done"));
+  }
   return true;
+}
+
+bool exportWav(QWidget* parent, const akseq::codec::akao::Sequence& seq,
+               const std::vector<std::uint8_t>& image,
+               const std::shared_ptr<const akseq::play::AkaoBank>& bank, double playbackSeconds,
+               double fadeSeconds, const ExportRenderState& state, const QString& suggestedName,
+               QString* error) {
+  if (error != nullptr) error->clear();
+
+  QString path;
+  if (!chooseWavSavePath(parent, suggestedName, path)) {
+    return false;
+  }
+  return exportWavToPath(path, seq, image, bank, playbackSeconds, fadeSeconds, state, error, nullptr);
 }
 
 bool exportPsf(QWidget* parent, const QString& sourcePath, const akseq::codec::akao::Sequence& edited,

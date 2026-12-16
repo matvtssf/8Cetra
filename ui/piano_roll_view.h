@@ -202,6 +202,8 @@ class PianoRollView : public QAbstractScrollArea {
   // Drive the guide the way a mouse move does, and report the tick it resolved. A check that only read
   // `snapGuideTick()` could not tell a working guide from one that never updates.
   [[nodiscard]] std::int32_t snapGuideForCheck(int x);
+  // Mirror a snap guide tick pushed from a sibling pane (e.g. EffectRackView) without re-emitting.
+  void setSyncedSnapGuide(std::int32_t tick);
   // Note selection, by EVENT IDENTITY rather than screen position, so it survives scrolling, zooming
   // and editing — the property docs/09 §9.5 asks for.
   void setSelectedEvent(int track, std::size_t eventIndex);
@@ -347,6 +349,8 @@ class PianoRollView : public QAbstractScrollArea {
   void horizontalScrollMetricsChanged();
   // The shared axis moved here (a zoom or a scroll); the shell re-reads it into every pane.
   void scaleChanged();
+  // Hover snap guide tick changed (or -1 when hidden), synced across PianoRollView and EffectRackView.
+  void snapGuideChanged(std::int32_t tick);
   // (The old `bodyWidthChanged(int)` signal was emitted from resizeEvent and connected nowhere; the
   // caller that needs the width asks the pane. Removed so signal_audit can stay at zero -- audit UI-06.)
 
@@ -497,7 +501,7 @@ class PianoRollView : public QAbstractScrollArea {
   int snapTicksPerBeat_ = 48;
   int snapBeatsPerMeasure_ = 4;
   double snapBpm_ = 120.0;
-  void updateSnapGuide(int x);
+  void updateSnapGuide(int x, int y = -1);
   // Snap To rounds `raw` onto the grid; Snap By rounds the distance from `anchor`. One helper, so a move, a resize and
   // the arrow-key nudge cannot apply the two modes differently.
   [[nodiscard]] std::int32_t applySnapToDrag(std::int32_t raw, std::int32_t anchor) const;

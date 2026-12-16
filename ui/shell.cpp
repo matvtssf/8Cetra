@@ -2947,6 +2947,8 @@ void MainWindow::buildUi() {
   connect(arrangement_, &ArrangementView::scaleChanged, this, [this]() { refreshTimelineScale(); startZoomPump(); });
   connect(roll_, &PianoRollView::toolChanged, rack_, &EffectRackView::setTool);
   connect(rack_, &EffectRackView::toolChanged, roll_, &PianoRollView::setTool);
+  connect(roll_, &PianoRollView::snapGuideChanged, rack_, &EffectRackView::setSyncedSnapGuide);
+  connect(rack_, &EffectRackView::snapGuideChanged, roll_, &PianoRollView::setSyncedSnapGuide);
   connect(roll_, &PianoRollView::noteSelected, this, [this](int track, std::size_t eventIndex) {
     selectedEditTrack_ = track;
     selectedEditIndex_ = eventIndex;
@@ -10677,11 +10679,19 @@ void MainWindow::onExportWav(double lengthSeconds, double fadeSeconds) {
   state.sourceDriverId = playback_.playbackSourceDriver();
   state.targetDriverId = playback_.playbackTargetDriver();
 
+  QString outPath;
+  if (!akseq::ui::chooseWavSavePath(this, stem + QStringLiteral(".wav"), outPath)) {
+    return;
+  }
+
   QString error;
-  reportIoResult(this, statusBar(),
-                 akseq::ui::exportWav(this, seq_, flattened_, playback_.sharedBank(), lengthSeconds, fadeSeconds, state,
-                                      stem + QStringLiteral(".wav"), &error),
-                 error, uiText("io.wav.export"));
+  const bool exported = runWithLoadingProgress(
+      uiText("progress.export.wav.title"), QFileInfo(outPath).fileName(),
+      [&](akseq::ui::LoadingProgressReporter& reporter) {
+        return akseq::ui::exportWavToPath(outPath, seq_, flattened_, playback_.sharedBank(),
+                                          lengthSeconds, fadeSeconds, state, &error, &reporter);
+      });
+  reportIoResult(this, statusBar(), exported, error, uiText("io.wav.export"));
 }
 
 void MainWindow::onFileOpenRequested() {
@@ -16996,6 +17006,15 @@ std::vector<std::string> MainWindow::uiSelfTest() {
           onGrid ? "PASS: the rack's guide sits on a grid line"
                  : "FAIL: the rack's guide is off the grid or never moved");
     }
+    if (roll_ != nullptr && rack_ != nullptr) {
+      const std::int32_t rollGuide = roll_->snapGuideForCheck(800);
+      const bool syncedSet = rollGuide >= 0 && rack_->snapGuideTick() == rollGuide;
+      const std::int32_t gutterGuide = roll_->snapGuideForCheck(10);
+      const bool syncedClear = gutterGuide == -1 && rack_->snapGuideTick() == -1;
+      say("snap guide cross-pane sync: set=%d clear=%d %s", syncedSet ? 1 : 0, syncedClear ? 1 : 0,
+          (syncedSet && syncedClear) ? "PASS: piano roll and effect rack sync across drawable grid"
+                                     : "FAIL: piano roll and effect rack snap guide did not sync");
+    }
     // AND THE LINE GOES AWAY WHEN SNAP IS SWITCHED OFF, rather than staying where it was last drawn.
     snapGrid_.enabled = false;
     pane->setGrid(snapGrid_);
@@ -17467,6 +17486,8 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       // the application now provides itself ("why aren't we supplying it for them?").
       "export.meta.driverBase", "export.driverBase.browse", "export.driverBase.required",
       "export.driverBase.supplied",
+      "progress.export.wav.title", "progress.export.wav.rendering",
+      "progress.export.wav.writing", "progress.export.wav.done",
       "app.tab.instruments", "instrument.name",
       // The RAIL, added because it was the one piece of navigation the user always sees and it was the
       // one piece that did not translate — its labels were English literals in the entry table. These
@@ -33074,6 +33095,88 @@ std::vector<std::string> MainWindow::loadingProgressSelfTest(const QString& scre
     }
 
     suppressModals_ = prevSuppress;
+  }
+
+  // 4. Determinate WAV export progress on worker thread + 30-track (>24 ch) RIFF/WAVE output.
+  {
+    akseq::codec::akao::Sequence wavSeq;
+    wavSeq.ppqn = akseq::codec::akao::kPpqn;
+    wavSeq.trackBits = (1ULL << 28);
+    wavSeq.tracks.resize(30);
+    for (int t = 0; t < 30; ++t) {
+      akseq::codec::akao::Track tr;
+      if (t == 28) {
+        for (int i = 0; i < 4; ++i) {
+          akseq::codec::akao::Event ev;
+          ev.offset = static_cast<std::uint32_t>(i);
+          ev.opcode = 0x00;
+          ev.category = akseq::codec::akao::Category::Note;
+          ev.mnemonic = "Note";
+          ev.tick = i * 48;
+          ev.duration = 40;
+          ev.key = 60 + i * 2;
+          ev.velocity = 100;
+          tr.events.push_back(ev);
+        }
+      }
+      akseq::codec::akao::Event endEv;
+      endEv.offset = static_cast<std::uint32_t>(tr.events.size());
+      endEv.opcode = 0xC0;
+      endEv.category = akseq::codec::akao::Category::End;
+      endEv.mnemonic = "End";
+      endEv.tick = 192;
+      tr.events.push_back(endEv);
+      tr.endTick = 192;
+      tr.reachedEnd = true;
+      wavSeq.tracks[static_cast<std::size_t>(t)] = std::move(tr);
+    }
+    wavSeq.noteCount = 4;
+
+    const std::filesystem::path tmpWav =
+        std::filesystem::current_path() / "akseq_selftest_export.wav";
+    std::error_code ec;
+    std::filesystem::remove(tmpWav, ec);
+
+    const std::thread::id guiId = std::this_thread::get_id();
+    std::thread::id wavWorkerId{};
+    QString wavError;
+    akseq::ui::ExportRenderState renderState;
+    renderState.gain.fill(-1);
+    renderState.pan.fill(-1);
+    const bool exported = akseq::ui::runWithLoadingProgress(
+        this, theme_, /*suppressModals=*/false, uiText("progress.export.wav.title"),
+        akseq::ui::pathText(tmpWav.filename()),
+        [&](akseq::ui::LoadingProgressReporter& reporter) {
+          wavWorkerId = std::this_thread::get_id();
+          return akseq::ui::exportWavToPath(akseq::ui::pathText(tmpWav), wavSeq, {}, nullptr,
+                                            /*playbackSeconds=*/2.0, /*fadeSeconds=*/0.0,
+                                            renderState, &wavError, &reporter);
+        });
+    const auto sz = std::filesystem::file_size(tmpWav, ec);
+    int peak = 0;
+    {
+      QFile f(akseq::ui::pathText(tmpWav));
+      if (f.open(QIODevice::ReadOnly) && sz > 44) {
+        const QByteArray bytes = f.readAll();
+        const char* rawWav = bytes.constData();
+        const int samples = static_cast<int>((bytes.size() - 44) / 2);
+        for (int i = 0; i < samples; ++i) {
+          const std::int16_t s = static_cast<std::int16_t>(
+              static_cast<unsigned char>(rawWav[44 + i * 2]) |
+              (static_cast<unsigned char>(rawWav[44 + i * 2 + 1]) << 8));
+          peak = std::max(peak, std::abs(static_cast<int>(s)));
+        }
+      }
+    }
+    const bool offGui = wavWorkerId != std::thread::id{} && wavWorkerId != guiId;
+    const bool fileOk = exported && wavError.isEmpty() && !ec && sz > 44 && peak > 0;
+    check(offGui && fileOk,
+          "WAV export runs on worker thread (" + std::string(offGui ? "offGui" : "sameThread") +
+              ", exported=" + std::to_string(exported ? 1 : 0) +
+              ", err='" + wavError.toStdString() +
+              "', size=" + std::to_string(static_cast<unsigned long long>(sz)) +
+              ", ch28Peak=" + std::to_string(peak) + ")");
+    std::filesystem::remove(tmpWav, ec);
   }
 
   return out;

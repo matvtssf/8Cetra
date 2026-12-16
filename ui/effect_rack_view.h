@@ -184,6 +184,7 @@ class EffectRackView : public QWidget {
   // other two panes use.
   void setSnapGrid(const akseq::ui::SnapGrid& grid, int ticksPerBeat, int beatsPerMeasure, double bpm);
   [[nodiscard]] std::int32_t snapGuideTick() const { return snapGuideTick_; }
+  void setSyncedSnapGuide(std::int32_t tick);
  protected:
   // The pages get the pointer events first; the rack listens to them to place the guide (see eventFilter in the
   // .cpp) and then passes the event on unchanged.
@@ -364,6 +365,7 @@ class EffectRackView : public QWidget {
 
  signals:
   void tabChanged(int index);
+  void snapGuideChanged(std::int32_t tick);
   void followSongLoopsChanged(bool on);
   void effectAddRequested(akseq::edit::EffectKind kind);
   void effectDeleteRequested(akseq::edit::EffectKind kind);

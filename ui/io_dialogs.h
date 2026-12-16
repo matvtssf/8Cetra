@@ -66,6 +66,7 @@ struct Shift;
 
 namespace akseq::ui {
 
+class LoadingProgressReporter;
 struct Theme;
 
 // ---------------------------------------------------------------------------
@@ -233,6 +234,20 @@ struct ExportRenderState {
 //
 // The frame count is the one `renderForExport` used: the Player's declared length plus a tenth of a
 // second of tail for the release, so the file ends where the song says it ends.
+[[nodiscard]] bool chooseWavSavePath(QWidget* parent, const QString& suggestedName, QString& path);
+
+// Worker-thread-safe WAV render + write to an already-chosen `path`, reporting chunked progress
+// (0..95% rendering audio, 96% writing WAV, 100% complete) when `reporter` is non-null.
+[[nodiscard]] bool exportWavToPath(const QString& path,
+                                   const akseq::codec::akao::Sequence& seq,
+                                   const std::vector<std::uint8_t>& image,
+                                   const std::shared_ptr<const akseq::play::AkaoBank>& bank,
+                                   double playbackSeconds,
+                                   double fadeSeconds,
+                                   const ExportRenderState& state,
+                                   QString* error,
+                                   LoadingProgressReporter* reporter = nullptr);
+
 [[nodiscard]] bool exportWav(QWidget* parent,
                              const akseq::codec::akao::Sequence& seq,
                              const std::vector<std::uint8_t>& image,

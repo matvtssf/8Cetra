@@ -1569,8 +1569,8 @@ void LaneCanvas::paintSnapGuide(QPainter& p) const {
   const int gx = xForTick(snapGuideTick_);
   if (gx < originX_ - 1 || gx >= width()) return;
   QColor guide = theme_.accent;
-  guide.setAlpha(150);
-  p.setPen(QPen(guide, 1.0));
+  guide.setAlpha(185);
+  p.setPen(QPen(guide, 1.5));
   p.drawLine(gx, 0, gx, height());
   const QFontMetrics fm(theme_.uiFont(-1));
   const QString label = QString::number(snapGuideTick_);
@@ -7303,7 +7303,10 @@ void EffectRackView::setSnapGrid(const akseq::ui::SnapGrid& grid, int ticksPerBe
   snapTicksPerBeat_ = std::max(1, ticksPerBeat);
   snapBeatsPerMeasure_ = std::max(1, beatsPerMeasure);
   snapBpm_ = bpm > 0.0 ? bpm : 120.0;
-  if (!grid.enabled) snapGuideTick_ = -1;
+  if (!grid.enabled && snapGuideTick_ != -1) {
+    snapGuideTick_ = -1;
+    emit snapGuideChanged(-1);
+  }
   // EVERY PAGE IS TOLD, so switching tabs never leaves a stale line on the page that is drawn next.
   for (LaneCanvas* page : pages_) {
     if (page != nullptr) page->setSnapGuide(snapGrid_.enabled, snapGuideTick_);
@@ -7313,25 +7316,41 @@ void EffectRackView::setSnapGrid(const akseq::ui::SnapGrid& grid, int ticksPerBe
 std::int32_t EffectRackView::tickForX(int x) const {
   const double ppt = pixelsPerTick_ > 0.0 ? pixelsPerTick_ : 1.0;
   const double tick = static_cast<double>(x + scrollX_ - originX_) / ppt;
-  return static_cast<std::int32_t>(std::max(0.0, tick + 0.5));
+  return static_cast<std::int32_t>(std::max(0.0, tick));
 }
 
 void EffectRackView::updateSnapGuide(int x) {
-  if (!snapGrid_.enabled) {
+  auto clearGuide = [this]() {
     if (snapGuideTick_ != -1) {
       snapGuideTick_ = -1;
       for (LaneCanvas* page : pages_) {
         if (page != nullptr) page->setSnapGuide(false, -1);
       }
+      emit snapGuideChanged(-1);
     }
+  };
+  const int drawLeft = std::max(originX_, originX_ - scrollX_);
+  if (!snapGrid_.enabled || x < drawLeft) {
+    clearGuide();
     return;
   }
-  const std::int32_t snapped =
-      snapGrid_.snapTick(tickForX(x), snapTicksPerBeat_, snapBeatsPerMeasure_, snapBpm_, pixelsPerTick_);
+  const std::int32_t raw = tickForX(x);
+  const int step = snapGrid_.stepTicks(snapTicksPerBeat_, snapBeatsPerMeasure_, snapBpm_, pixelsPerTick_);
+  const std::int32_t snapped = step > 1 ? (raw / step) * step : raw;
   if (snapped == snapGuideTick_) return;
   snapGuideTick_ = snapped;
   for (LaneCanvas* page : pages_) {
     if (page != nullptr) page->setSnapGuide(true, snapGuideTick_);
+  }
+  emit snapGuideChanged(snapGuideTick_);
+}
+
+void EffectRackView::setSyncedSnapGuide(std::int32_t tick) {
+  const std::int32_t next = (snapGrid_.enabled && tick >= 0) ? tick : -1;
+  if (next == snapGuideTick_) return;
+  snapGuideTick_ = next;
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setSnapGuide(next >= 0, next);
   }
 }
 
@@ -7357,6 +7376,7 @@ bool EffectRackView::eventFilter(QObject* watched, QEvent* event) {
       for (LaneCanvas* page : pages_) {
         if (page != nullptr) page->setSnapGuide(false, -1);
       }
+      emit snapGuideChanged(-1);
     }
   }
   return QWidget::eventFilter(watched, event);
