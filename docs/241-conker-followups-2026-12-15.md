@@ -85,7 +85,7 @@ note uses the effect-engine pitch key.
 * Song List Sound Effects tab: **1,762 sound effects**.
 * Instruments pane on Conker Sequence 1: **15 instruments for 49 rows**, 12 multi-sample.
 * IT export report for Sequence 1: 15 grouped instruments with key maps, no 1:1 fallback.
-* Packaged `dist/8Cetra/8Cetra.exe` (`8Cetra-4c61470c-win64.zip`): Conker ROM `load` **99.4 ms**;
-  Song 1 bank **1,136.5 ms**; preview Song 3 bank **53.9 ms** (`previewSong 3: playing`). The packaged
+* Packaged `dist/8Cetra/8Cetra.exe` (`8Cetra-9f15df5c-win64.zip`): Conker ROM `load` **92.8 ms**;
+  Song 1 bank **1,127.5 ms**; preview Song 3 bank **56.8 ms** (`previewSong 3: playing`). The packaged
   Instruments screenshot shows **INSTRUMENTS (15) - N64 SOURCE BANK**; the packaged Sound Effects tab
   shows **1,762 sound effects in collection**.
