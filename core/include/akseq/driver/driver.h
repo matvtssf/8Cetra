@@ -26,6 +26,7 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/n64/conker_import.h"
 #include "akseq/codec/n64/n64_bank.h"
+#include "akseq/codec/n64/n64_import.h"
 #include "akseq/play/gc_material.h"
 #include "akseq/collection/song_catalog.h"
 #include "akseq/config/driver.h"
@@ -132,6 +133,11 @@ struct ImportedSong {
   // renderer's 16. `Playback::load` sizes the N64 renderer from it instead of from the renderer's own default,
   // because a 16-voice engine steals the notes the game would have released into a free one (measured: 16 of 20).
   int n64NotePoolSize = 16;
+  // THE SOURCE'S NOTE-ALLOCATION PRIORITIES (2026-12-18, docs/200 §200.17): the N64 import's channel
+  // notePriority/releasePriority timeline and the model-track -> source-channel map the hub projection uses
+  // to fill each track's priority lane. Empty for every other family.
+  std::vector<codec::n64::N64Import::PriorityPoint> n64Priorities;
+  std::vector<int> n64ModelTrackChannel;
   // CONKER'S EFFECT USAGE (2026-11-28): the per-track volume/pan/reverb-send/surround/filter state the Effects
   // tab's Conker page shows (`conkerFxReport` renders the same data as text). Null for every other family,
   // whose effect state rides INSIDE the model as AKAO events.

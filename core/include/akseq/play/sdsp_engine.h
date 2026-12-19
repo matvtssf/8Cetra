@@ -151,6 +151,15 @@ struct SdspEngineConfig {
   // Optional target driver id for cross-driver envelope simulation through the cross-system ADSR matrix.
   // Empty keeps the schedule's source envelope unquantized.
   std::string targetDriver;
+  // THE N64 SOURCE-PRIORITY ALLOCATION LAW (2026-12-18, docs/200 §200.17): the source channel's
+  // notePriority (default 3 in the OoT driver) is carried by a sounding note and its releasePriority (the
+  // OoT `someOtherPriority`, default 1) by a released one. When `sourcePriorityStealing` is on, the pool
+  // recycles a released voice first (the hardware's decaying pool), and steals an active voice only when
+  // its priority is strictly lower than the incoming note's; with no such voice the new note is dropped.
+  // Off by default so every other engine keeps its existing steal rule bit-for-bit.
+  bool sourcePriorityStealing = false;
+  int defaultNotePriority = 5;
+  int defaultReleasePriority = 5;
 };
 
 struct SdspEngineStatus {
@@ -200,6 +209,8 @@ class SdspEngine {
     std::uint64_t frame = 0;
     int track = -1;
     int priority = 5;
+    // <0: the release priority follows this event's priority (the pre-existing single-priority form).
+    int releasePriority = -1;
   };
   // The track's CURRENT filter state, as last stated by the source (applied to notes that start later).
   struct TrackFilterState {
@@ -232,7 +243,8 @@ class SdspEngine {
     std::stable_sort(priorityEvents_.begin(), priorityEvents_.end(),
                      [](const PriorityEvent& a, const PriorityEvent& b) { return a.frame < b.frame; });
     nextPriority_ = 0;
-    trackPriorities_.fill(5);
+    trackPriorities_.fill(config_.defaultNotePriority);
+    trackReleasePriorities_.fill(config_.defaultReleasePriority);
   }
   [[nodiscard]] std::size_t filterEventCount() const noexcept { return filterEvents_.size(); }
   // THE FILTER STATE A SEEK LANDS IN, for the seek regression: -1 when the track has never been filtered,
@@ -470,6 +482,7 @@ class SdspEngine {
   std::vector<PriorityEvent> priorityEvents_;
   std::size_t nextPriority_ = 0;
   std::array<int, 64> trackPriorities_{};
+  std::array<int, 64> trackReleasePriorities_{};
   std::vector<PitchSlideEvent> pitchSlideEvents_;
   std::vector<double> trackPitchDelta_;  // semitones currently in force per plan track
   std::vector<VibratoState> vibratoStates_;  // indexed by plan track id
@@ -512,4 +525,3 @@ class SdspEngine {
 }  // namespace akseq::play
 
 #endif  // AKSEQ_PLAY_SDSP_ENGINE_H
-

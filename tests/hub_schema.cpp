@@ -53,6 +53,7 @@ HubScore makeScore() {
   track.vibratos = {{96, 24, 6.25, 39.5, 6}};
   track.slides = {{48, 96, 72.5}};
   track.envelopes = {{0, 2.6, 0.3, 0.25, 0.5, true}};
+  track.priorities = {{0, 10, 1}, {480, 2, 1}};
   score.tracks.push_back(track);
 
   HubInstrument instrument;
@@ -124,6 +125,11 @@ void testRoundTrip() {
   check(decoded->tracks[0].envelopes.size() == 1 &&
             decoded->tracks[0].envelopes[0].attackSeconds == 2.6,
         "round-trip: the ADSR seconds lane survives");
+  check(decoded->tracks[0].priorities.size() == 2 &&
+            decoded->tracks[0].priorities[0].priority == 10 &&
+            decoded->tracks[0].priorities[0].releasePriority == 1 &&
+            decoded->tracks[0].priorities[1].tick == 480,
+        "round-trip: the N64 note-allocation priority lane survives");
   check(decoded->instruments.size() == 2 &&
             decoded->instruments[0].regions[0].pan == std::nullopt &&
             decoded->instruments[0].regions[1].pan == -0.5,

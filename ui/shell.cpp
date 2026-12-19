@@ -1961,7 +1961,9 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
   auto* outer = new QHBoxLayout(this);
   // EQUAL MARGINS ON BOTH SIDES, because the row is CENTRED (the user, 2026-10-24) and a right-only pad would bias it
   // left by that many pixels. Measured from the pixels: the content gap was 18px left and 26px right before this.
-  outer->setContentsMargins(metrics::kPad, 0, metrics::kPad, 0);
+  // Top and bottom padding plus 1px for the bottom divider line keep the header panes clear of the work area below.
+  outer->setContentsMargins(metrics::kPad, metrics::kHeaderTopPad, metrics::kPad,
+                            metrics::kHeaderBottomPad + metrics::kHeaderDividerHeight);
   outer->setSpacing(metrics::kPad);
 
   // NO RESERVATION FOR THE RAIL ANY MORE (the user, 2026-10-24: "If you can somehow move the sidebar so that the
@@ -2252,6 +2254,13 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
 
 void TransportBar::mousePressEvent(QMouseEvent* event) {
   QWidget::mousePressEvent(event);
+}
+
+void TransportBar::paintEvent(QPaintEvent* event) {
+  QWidget::paintEvent(event);
+  QPainter p(this);
+  p.setPen(theme_.border);
+  p.drawLine(0, height() - 1, width() - 1, height() - 1);
 }
 
 // THE METRE AS THE RIBBON IS SHOWING IT. Defined here rather than inline in shell.h because `meter_` is a
@@ -19337,7 +19346,7 @@ bool MainWindow::startPreviewPlanRenderer(
     const std::shared_ptr<const akseq::play::AkaoBank>& bank, const std::string& sourceDriverId,
     const std::string& label,
     const std::function<std::unique_ptr<akseq::play::Renderer>(std::string*)>& makeRenderer,
-    unsigned sampleRate) {
+    unsigned sampleRate, const akseq::hub::HubScore* hubCarrier) {
   const auto refuse = [this](std::string reason) {
     previewRendererRefusal_ = std::move(reason);
     return false;
@@ -19348,6 +19357,7 @@ bool MainWindow::startPreviewPlanRenderer(
   // renders is the plan the session renders for every engine, not only the S-DSP one.
   akseq::play::SessionPlanRequest planRequest;
   planRequest.document = &sequence;
+  planRequest.hubCarrier = hubCarrier;
   planRequest.bank = bank.get();
   planRequest.sourceDriverId = sourceDriverId;
   akseq::play::SessionPlan planned = akseq::play::buildSessionPlan(planRequest);
@@ -20359,6 +20369,11 @@ void MainWindow::previewPlaySongImpl(int row) {
     if (imported.sequence.tracks.empty()) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       return;
+    }
+    // THE PREVIEW AUDITIONS THE SAME HUB CARRIER THE OPEN PATH PLAYS (docs/200 §200.17): the N64 priority
+    // lane lives on the projected hub, so the preview must project before asking the engine for a plan.
+    if (imported.hubScore.tracks.empty()) {
+      (void)akseq::driver::attachHubProjection(imported, akseq::ui::pathUtf8(n64SourcePath_));
     }
     // THE SAME N64 RSP ENGINE THE SEQUENCER RUNS (docs/189 P5, user 2026-11-16).
     if (startN64PreviewEngine(imported, previewSampleRate)) return;
@@ -27381,6 +27396,11 @@ bool MainWindow::openGcFileForCheck(const std::filesystem::path& path, int songI
   return openGcSource(path, songIndex, error);
 }
 
+void MainWindow::applyStoredN64PriorityLane(akseq::hub::HubScore& score) const {
+  if (driverId_ != "n64") return;
+  (void)akseq::driver::applyN64PriorityLane(score, n64PriorityTimeline_, n64ModelTrackChannel_);
+}
+
 // THE ONE ADOPTION BODY (docs/167 §167.7 rule 2: a sound effect and a song are the SAME document type). The
 // caller has already imported — a song through the `n64` driver, an effect through `decodeN64SoundEffect`;
 // this installs the model, the bank (or, for a NAMED degraded bank, the preview-bank caveat), the report and
@@ -27396,9 +27416,20 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   // adoption funnel by the one helper. The outcome lines go into the import report below (Song Info /
   // --selftest-n64 print them), so a refusal is a named fact rather than an empty carrier.
   (void)akseq::driver::attachHubProjection(imported, provenance);
+  n64PriorityTimeline_ = imported.n64Priorities;
+  n64ModelTrackChannel_ = imported.n64ModelTrackChannel;
   n64HubCarrierAttempted_ = imported.hubProjectionAttempted;
   n64HubCarrierSummary_ = imported.hubReport.empty() ? std::string("hub: EMPTY (no projection outcome)")
-                                                     : imported.hubReport.front();
+                                                    : imported.hubReport.front();
+  // THE SESSION PLAYS THE HUB CARRIER (docs/189 item E; docs/200 §200.17): the N64 priority lane exists only
+  // on the projected hub (the canonical model has no priority operand), so the load must hand the carrier to
+  // Playback rather than letting it re-project the document and lose the lane.
+  sessionHubScore_ = imported.hubScore;
+  sessionHubAttempted_ = imported.hubProjectionAttempted;
+  sessionHubReport_ = imported.hubReport;
+  if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
+    playback_.setHubOverrideForNextLoad(sessionHubScore_);
+  }
   // THE DOCUMENT IS REPLACED, NOT MERGED (the openItModule rule): the model/undo/velocity trio is installed
   // once, so an undo can never restore a sequence from a different document beside this one's velocity table.
   clearVelocityExtension();
@@ -34633,6 +34664,7 @@ void MainWindow::maybeOfferTargetAdaptation(const char* reason) {
                                     velocities_.get());
     if (projected.projected && !projected.score.tracks.empty()) {
       sessionHubScore_ = projected.score;
+      applyStoredN64PriorityLane(sessionHubScore_);
       sessionHubReport_ = projected.report;
       sessionHubAttempted_ = true;
     }
@@ -34696,6 +34728,7 @@ void MainWindow::openAdaptationDialog() {
                                     velocities_.get());
     if (projected.projected && !projected.score.tracks.empty()) {
       sessionHubScore_ = projected.score;
+      applyStoredN64PriorityLane(sessionHubScore_);
       sessionHubReport_ = projected.report;
       sessionHubAttempted_ = true;
     }
@@ -35749,6 +35782,7 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
                                     velocities_.get());
     if (projected.projected && !projected.score.tracks.empty()) {
       sessionHubScore_ = projected.score;
+      applyStoredN64PriorityLane(sessionHubScore_);
       sessionHubAttempted_ = true;
     }
   }
@@ -38625,6 +38659,7 @@ void MainWindow::refreshSessionHubProjection() {
                                       ? std::optional<std::int32_t>(playback_.mmx2Bridge()->loopEndTick)
                                       : std::nullopt);
   sessionHubScore_ = std::move(result.score);
+  applyStoredN64PriorityLane(sessionHubScore_);
   sessionHubReport_ = std::move(result.report);
   sessionHubAttempted_ = result.attempted;
 }

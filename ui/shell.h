@@ -23,6 +23,7 @@
 #include "target_library.h"  // one target sound library per registered output driver (the 2026-11-12 rule)
 #include "akseq/codec/n64/conker_import.h"  // Conker's per-track effect usage + the game's aux-bus parameters
 #include "akseq/codec/n64/conker_cache.h"
+#include "akseq/codec/n64/n64_import.h"
 #include "akseq/codec/n64/n64_sfx.h"  // the N64 Sound Effects tab's enumeration/decode (docs/167 §167.7)
 #include "akseq/codec/gc/gc_set.h"  // the GameCube set catalogue + open-route state (docs/194)
 #include "akseq/play/gc_engine.h"  // the GC DSP preview engine (docs/195)
@@ -295,6 +296,7 @@ class TransportBar : public QWidget {
   // The snap readout is a control, not a label: the Win32 ribbon cycled it on `N`, and a readout
   // that reports a mode the user cannot change from where it is shown is a half-built control.
   void mousePressEvent(QMouseEvent* event) override;
+  void paintEvent(QPaintEvent* event) override;
 
  private:
   void updatePlayStyle();
@@ -2150,7 +2152,7 @@ class MainWindow : public QMainWindow {
       const std::shared_ptr<const akseq::play::AkaoBank>& bank, const std::string& sourceDriverId,
       const std::string& label,
       const std::function<std::unique_ptr<akseq::play::Renderer>(std::string*)>& makeRenderer,
-      unsigned sampleRate);
+      unsigned sampleRate, const akseq::hub::HubScore* hubCarrier = nullptr);
   [[nodiscard]] bool startN64PreviewEngine(const akseq::driver::ImportedSong& imported, unsigned sampleRate);
   // Push the loaded import's own instrument/sample model into the pane when it has one (GC/Wii, N64, IT);
   // otherwise build the bank-derived model. Centralised so a later refresh cannot put the FF7 catalogue back.
@@ -2595,6 +2597,12 @@ class MainWindow : public QMainWindow {
   // the carrier was not filled, so the contract point cannot silently regress.
   bool n64HubCarrierAttempted_ = false;
   std::string n64HubCarrierSummary_;
+  // THE N64 SOURCE PRIORITY SIDE TABLES (docs/200 §200.17): kept on the shell so a hub re-projection from the
+  // edited document can re-apply the source channel notePriority/releasePriority lane (the canonical model has
+  // no priority operand, so the lane cannot come from the document projection itself).
+  std::vector<akseq::codec::n64::N64Import::PriorityPoint> n64PriorityTimeline_;
+  std::vector<int> n64ModelTrackChannel_;
+  void applyStoredN64PriorityLane(akseq::hub::HubScore& score) const;
   // THE ONE ADOPTION BODY for an N64 import (a song or a sound effect — the codec returns the SAME
   // `N64Import` for both, docs/167 §167.7 rule 2): install the model, the bank (or the named degraded
   // preview-bank state), the report and the session's source identity. `songIndex`/`sfxRow` are the active

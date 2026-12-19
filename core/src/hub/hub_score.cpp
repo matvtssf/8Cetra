@@ -241,13 +241,25 @@ Json writeTrack(const HubTrack& track) {
                                          {"depth", number(lfo.depth)},
                                          {"shape", integer(lfo.shape)}}));
   }
-  Json effects = Json::objectValue({
+  std::vector<Json> priorities;
+  for (const HubPriorityPoint& point : track.priorities) {
+    priorities.push_back(Json::objectValue({{"tick", integer(point.tick)},
+                                            {"priority", integer(point.priority)},
+                                            {"release_priority", integer(point.releasePriority)}}));
+  }
+  std::vector<std::pair<std::string, Json>> effectFields{
       {"vibrato", Json::arrayValue(std::move(vibratos))},
       {"pitch_slide", Json::arrayValue(std::move(slides))},
       {"adsr", Json::arrayValue(std::move(envelopes))},
       {"pan_lfo", Json::arrayValue(std::move(panLfos))},
       {"filter", Json::arrayValue(std::move(filters))},
-  });
+  };
+  // THE PRIORITY LANE is written only when the source stated one, so a hub without it stays byte-identical
+  // to the documents written before the lane existed.
+  if (!priorities.empty()) {
+    effectFields.emplace_back("priorities", Json::arrayValue(std::move(priorities)));
+  }
+  Json effects = Json::objectValue(std::move(effectFields));
   return Json::objectValue({
       {"id", integer(track.id)},
       {"name", text(track.name)},
@@ -724,6 +736,31 @@ bool readTrack(const Json& object, const std::string& path, HubTrack* out, std::
         filter.fadeTicks = static_cast<int>(integerValue);
       }
       out->filters.push_back(filter);
+    }
+  }
+  // `priorities` IS OPTIONAL ON READ (it reached the schema after the first written hubs): absence means the
+  // source stated no note-allocation priority, never a parse failure.
+  if (const Json* priorities = effects->find("priorities"); priorities != nullptr) {
+    if (!readArray(priorities, effectsPath + ".priorities", error)) return false;
+    for (std::size_t i = 0; i < priorities->array.size(); ++i) {
+      const std::string itemPath = effectsPath + ".priorities[" + std::to_string(i) + "]";
+      HubPriorityPoint point;
+      if (!readInt(member(priorities->array[i], "tick", itemPath, error), itemPath + ".tick",
+                   &integerValue, error, 0, (1ll << 40))) {
+        return false;
+      }
+      point.tick = static_cast<std::int32_t>(integerValue);
+      if (!readInt(member(priorities->array[i], "priority", itemPath, error), itemPath + ".priority",
+                   &integerValue, error, 0, 15)) {
+        return false;
+      }
+      point.priority = static_cast<int>(integerValue);
+      if (!readInt(member(priorities->array[i], "release_priority", itemPath, error),
+                   itemPath + ".release_priority", &integerValue, error, 0, 15)) {
+        return false;
+      }
+      point.releasePriority = static_cast<int>(integerValue);
+      out->priorities.push_back(point);
     }
   }
   return true;

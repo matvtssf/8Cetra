@@ -810,7 +810,24 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   voices_.assign(static_cast<std::size_t>(config_.maxVoices), Voice{});
   priorityEvents_.clear();
   nextPriority_ = 0;
-  trackPriorities_.fill(5);
+  trackPriorities_.fill(config_.defaultNotePriority);
+  trackReleasePriorities_.fill(config_.defaultReleasePriority);
+  // THE PLAN'S PRIORITY LANE (docs/200 §200.17): each point states the source channel's sounding and
+  // released priorities from its tick on. Converted to the engine's frame-domain priority events here; the
+  // renderer's optional `setPriorityEvents` (Conker's CC16 side channel) still replaces them when it is used.
+  for (const ScheduleTrack& track : schedule_.tracks) {
+    if (track.id < 0 || track.id >= 64) continue;
+    for (const hub::HubPriorityPoint& point : track.priorities) {
+      PriorityEvent event;
+      event.frame = frameAtTick(point.tick);
+      event.track = track.id;
+      event.priority = point.priority;
+      event.releasePriority = point.releasePriority;
+      priorityEvents_.push_back(event);
+    }
+  }
+  std::stable_sort(priorityEvents_.begin(), priorityEvents_.end(),
+                   [](const PriorityEvent& a, const PriorityEvent& b) { return a.frame < b.frame; });
   if (error != nullptr) error->clear();
   return true;
 }
@@ -836,7 +853,8 @@ void SdspEngine::reset() noexcept {
   nextFilter_ = 0;
   for (TrackFilterState& state : trackFilters_) state = TrackFilterState{};
   nextPriority_ = 0;
-  trackPriorities_.fill(5);
+  trackPriorities_.fill(config_.defaultNotePriority);
+  trackReleasePriorities_.fill(config_.defaultReleasePriority);
   muteMaskApplied_ = mutedTracks_.load(std::memory_order_relaxed);
   for (VibratoState& state : vibratoStates_) state = VibratoState{};
   for (std::size_t& cursor : nextVibrato_) cursor = 0;
@@ -967,7 +985,7 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   }
   const int notePriority = (note.track >= 0 && note.track < 64)
                                ? trackPriorities_[static_cast<std::size_t>(note.track)]
-                               : 5;
+                               : config_.defaultNotePriority;
   if (target == nullptr) {
     if (!config_.weightedAuxSend && config_.maxVoices <= 8 && note.track >= 0 &&
         static_cast<std::size_t>(note.track) < voices_.size() &&
@@ -975,6 +993,40 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
       // On 8-voice S-DSP hardware, each sequence track owns its DSP voice slot; replace its own active note
       // rather than spilling into or stealing another track's sounding voice.
       target = &voices_[static_cast<std::size_t>(note.track)];
+    } else if (config_.sourcePriorityStealing) {
+      // THE N64 NOTE-POOL ALLOCATION LAW (docs/200 §200.17; decomp playback.c Audio_AllocNote):
+      //   1. a released/decaying voice is the recycling pool and is reused regardless of priority;
+      //   2. otherwise an active voice is stolen ONLY if its priority is strictly lower than the incoming
+      //      note's; among eligible voices the lowest priority wins (tie: quietest envelope, then oldest);
+      //   3. if every active voice is at least as important, the incoming note is dropped (as on hardware).
+      // The tie-break is the quietest / oldest tail, so the audible step of a reuse is as small as the pool
+      // allows; the priority ordering is the SOURCE's own, not an invented channel rule.
+      const auto better = [](const Voice& a, const Voice& b) {
+        if (a.priority != b.priority) return a.priority < b.priority;
+        if (a.envelope != b.envelope) return a.envelope < b.envelope;
+        return a.startFrame < b.startFrame;
+      };
+      Voice* released = nullptr;
+      for (Voice& voice : voices_) {
+        if (!voice.active || voice.stage != Voice::Stage::Release) continue;
+        if (released == nullptr || better(voice, *released)) released = &voice;
+      }
+      if (released != nullptr) {
+        target = released;
+      } else {
+        Voice* active = nullptr;
+        for (Voice& voice : voices_) {
+          if (!voice.active || voice.stage == Voice::Stage::Release) continue;
+          if (voice.priority >= notePriority) continue;
+          if (active == nullptr || better(voice, *active)) active = &voice;
+        }
+        if (active == nullptr) {
+          ++status_.notesStolen;
+          ++status_.notesDropped;
+          return;
+        }
+        target = active;
+      }
     } else {
       // Dynamic stealing: pick the lowest-priority voice first (Conker CC16), breaking ties by lowest
       // live envelope (S-DSP ENVX / PS1 rule). If priority events are active and every sounding voice
@@ -1111,6 +1163,13 @@ void SdspEngine::releaseNote(std::uint64_t noteId) noexcept {
     if (voice.stage == Voice::Stage::Release) return;
     voice.stage = Voice::Stage::Release;
     voice.stageSeconds = 0.0;
+    // THE RELEASED NOTE'S OWN PRIORITY (docs/200 §200.17): the OoT driver swaps the channel's
+    // `notePriority` for `someOtherPriority` when a note is keyed off (decomp playback.c:532), making the
+    // release tail the pool's recycling candidate. For every other engine the release priority defaults to
+    // the same value as the active one, so this is bit-identical to leaving the priority alone.
+    if (voice.track >= 0 && voice.track < 64) {
+      voice.priority = trackReleasePriorities_[static_cast<std::size_t>(voice.track)];
+    }
     // IT'S KEY-OFF LOOP SWITCH: a released voice uses the normal loop (or the sample's tail when there is none).
     voice.loopReleased = true;
     // The loop REGION may change here (sustain -> normal). The resampler's wrap history belongs to the region it
@@ -1144,9 +1203,13 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
     const PriorityEvent& event = priorityEvents_[nextPriority_];
     if (event.track >= 0 && event.track < 64) {
       trackPriorities_[static_cast<std::size_t>(event.track)] = event.priority;
+      trackReleasePriorities_[static_cast<std::size_t>(event.track)] =
+          event.releasePriority >= 0 ? event.releasePriority : event.priority;
     }
-    for (Voice& voice : voices_) {
-      if (voice.active && voice.track == event.track) voice.priority = event.priority;
+    if (!config_.sourcePriorityStealing) {
+      for (Voice& voice : voices_) {
+        if (voice.active && voice.track == event.track) voice.priority = event.priority;
+      }
     }
     ++nextPriority_;
   }

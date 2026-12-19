@@ -40,4 +40,12 @@ struct HubCarrierResult {
 // Returns true only when the projection succeeded; `song.hubReport` always names what happened.
 [[nodiscard]] bool attachHubProjection(ImportedSong& song, std::string_view sourceContainer);
 
+// THE N64 PRIORITY LANE (docs/200 §200.17): fill each hub track's `priorities` lane from the N64 import's
+// source-channel timeline and model-track -> channel map. One owner, called by `attachHubProjection` and by the
+// shell after it re-projects the document on an edit (so the lane survives an edit that rebuilds the hub).
+// No-op when either table is empty or the track count does not match; returns true when it applied a lane.
+[[nodiscard]] bool applyN64PriorityLane(hub::HubScore& score,
+                                        const std::vector<codec::n64::N64Import::PriorityPoint>& timeline,
+                                        const std::vector<int>& modelTrackChannel);
+
 }  // namespace akseq::driver

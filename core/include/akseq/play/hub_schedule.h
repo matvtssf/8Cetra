@@ -65,6 +65,9 @@ struct ScheduleTrack {
   // THE RESONANT LOW-PASS LANE (2026-11-28): carried straight from the hub, so a source that states a filter
   // sounds without any per-format code in the engine.
   std::vector<hub::HubFilterPoint> filters;
+  // THE NOTE-ALLOCATION PRIORITY LANE (2026-12-18, docs/200 §200.17): source channel notePriority (sounding)
+  // and release priority (released/decaying), carried straight from the hub into the engine's pool allocator.
+  std::vector<hub::HubPriorityPoint> priorities;
 };
 
 struct HubSchedule {

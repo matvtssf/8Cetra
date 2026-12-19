@@ -692,6 +692,7 @@ int foldedVolume(const LevelState& state) {
 // ---- one track's build ---------------------------------------------------------------------------
 struct PendingTrack {
   std::vector<Event> events;  // channel controls + layer events, unsorted until finalisation
+  int sourceChannel = -1;     // the source channel this model track came from (docs/200 §200.17)
   std::vector<BendPoint> layerBends;  // this layer's own bendfine/bend/freqscale timeline (the carry)
   std::vector<GlideSpan> glides;  // this layer's portamento glide-ins (the layer walk records them)
   std::vector<LayerPanPoint> layerPan;  // this layer's own pan register timeline (blended at finalisation)
@@ -907,6 +908,12 @@ std::vector<Event> mapChannelControls(const MmlChannel& channel,
           channelBends->push_back(BendPoint{command.tick, bendTargetSemitones(command.kind, command)});
         }
         break;
+      case MmlCommandKind::NotePriority:
+      case MmlCommandKind::Priority:
+        // The source channel's note-allocation priority: carried into the hub priority lane (docs/200 §200.17)
+        // rather than into a canonical-model operand; the channel timeline is built in mapDecodedSequence.
+        ++stats.priorityEvents;
+        break;
       default:
         if (countNonCarried(command.kind, stats, unmapped)) break;
         if (countFlow(command.kind, stats)) break;
@@ -947,6 +954,7 @@ PendingTrack mapLayerTrack(const std::vector<Event>& channelControls, const MmlL
                            N64ImportStats& stats, std::map<std::string, int>& unmapped) {
   PendingTrack track;
   track.events = channelControls;
+  track.sourceChannel = channelIndex;
   int expression = 127;
   int layerPan = -1;
   // THE LAYER PORTAMENTO STATE (the decomp's `layer->portamento`, seqplayer.c:951-1014): armed by a
@@ -1352,8 +1360,8 @@ void appendMappingReport(const N64ImportOptions& options, ProgramLineMode progra
 
   if (stats.priorityEvents > 0) {
     stats.note("priority: " + std::to_string(stats.priorityEvents) +
-               " channel(s) state a note priority; the canonical model has no priority operand and the "
-               "allocation profile has no source-priority rule, so it is counted and not modelled (G2/P2)");
+               " channel(s) state a note priority; carried into the hub priority lane "
+               "(notePriority/releasePriority) for the N64 engine's note-pool allocation law (docs/200 §200.17)");
   }
   if (stats.pitchBendEvents > 0) {
     std::string line = "pitch offset: " + std::to_string(stats.pitchBendEvents) +
@@ -2450,6 +2458,33 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
     }
     if (channelTracks.empty()) continue;
 
+    // THE SOURCE'S NOTE-ALLOCATION PRIORITIES (docs/200 §200.17): default notePriority 3 and released
+    // someOtherPriority 1 (decomp seqplayer.c:294-295), then every notepri/setnotepriority command in tick
+    // order. A zero nibble leaves that field unchanged (AudioSeq_SetChannelPriorities).
+    {
+      int notePriority = 3;
+      int releasePriority = 1;
+      out.priorityTimeline.push_back(
+          N64Import::PriorityPoint{0, channel.index, notePriority, releasePriority});
+      for (const MmlCommand& command : channelCommands) {
+        if (command.kind != MmlCommandKind::NotePriority) continue;
+        const int raw = command.argCount > 0 ? argAt(command, 0) : (command.opcode & 0x0F);
+        const int low = raw & 0x0F;
+        const int high = (raw >> 4) & 0x0F;
+        if (low == 0 && high == 0) continue;
+        if (low != 0) notePriority = low;
+        if (high != 0) releasePriority = high;
+        if (!out.priorityTimeline.empty() && out.priorityTimeline.back().channel == channel.index &&
+            out.priorityTimeline.back().tick == command.tick) {
+          out.priorityTimeline.back().priority = notePriority;
+          out.priorityTimeline.back().releasePriority = releasePriority;
+        } else {
+          out.priorityTimeline.push_back(
+              N64Import::PriorityPoint{command.tick, channel.index, notePriority, releasePriority});
+        }
+      }
+    }
+
     std::vector<BendPoint> channelBends;
     std::vector<PanLawPoint> channelPan;
     const std::vector<Event> channelControls =
@@ -2576,6 +2611,7 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
     }
     modelTrack.events = std::move(pendingTrack.events);
     out.sequence.tracks.push_back(std::move(modelTrack));
+    out.modelTrackChannel.push_back(pendingTrack.sourceChannel);
   }
 
   // ---- 7. sequence identity --------------------------------------------------------------------
@@ -2607,7 +2643,7 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
   // ---- 9. the dropped-event total --------------------------------------------------------------
   // The bend sites are NOT part of this total any more: the pitch-bend carry (2026-11-10 audit) carries them
   // as 0xC0/0xD8, and their accounting lives in pitchBendEvents/bendCarryEvents/bendClampEvents.
-  stats.droppedEvents = stats.priorityEvents + stats.perNotePanEvents + stats.randomEvents +
+  stats.droppedEvents = stats.perNotePanEvents + stats.randomEvents +
                         stats.engineEvents + stats.filterEvents + stats.selfModifyingEvents +
                         stats.unmappedEvents;
 }
@@ -2977,9 +3013,6 @@ Result<N64Import> importN64Set(std::span<const std::uint8_t> setImageBytes,
 }
 
 }  // namespace akseq::codec::n64
-
-
-
 
 
 

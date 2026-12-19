@@ -73,7 +73,33 @@ bool attachHubProjection(ImportedSong& song, std::string_view sourceContainer) {
   song.hubProjectionAttempted = result.attempted;
   song.hubScore = std::move(result.score);
   song.hubReport = std::move(result.report);
+  // THE N64 PRIORITY LANE (docs/200 §200.17): the canonical model has no priority operand, so the import
+  // keeps the source channel's notePriority/releasePriority timeline and its model-track -> channel map as
+  // side tables; the hub is where the plan reads it, so fill each projected track's lane here.
+  (void)applyN64PriorityLane(song.hubScore, song.n64Priorities, song.n64ModelTrackChannel);
   return result.projected;
+}
+
+bool applyN64PriorityLane(hub::HubScore& score,
+                          const std::vector<codec::n64::N64Import::PriorityPoint>& timeline,
+                          const std::vector<int>& modelTrackChannel) {
+  if (timeline.empty() || modelTrackChannel.size() != score.tracks.size()) return false;
+  for (const codec::n64::N64Import::PriorityPoint& point : timeline) {
+    for (std::size_t track = 0; track < modelTrackChannel.size(); ++track) {
+      if (modelTrackChannel[track] != point.channel) continue;
+      std::vector<hub::HubPriorityPoint>& lane = score.tracks[track].priorities;
+      hub::HubPriorityPoint hp;
+      hp.tick = point.tick;
+      hp.priority = point.priority;
+      hp.releasePriority = point.releasePriority;
+      if (!lane.empty() && lane.back().tick == hp.tick) {
+        lane.back() = hp;
+      } else {
+        lane.push_back(hp);
+      }
+    }
+  }
+  return true;
 }
 
 }  // namespace akseq::driver

@@ -407,6 +407,19 @@ struct N64Import {
   // cut off instead of using virtual channels". This carries the source's number so the renderer can be sized by it;
   // 16 stays for a source whose spec is not cited here (SM64).
   int notePoolSize = 16;
+  // THE SOURCE'S NOTE-ALLOCATION PRIORITIES (2026-12-18, docs/200 §200.17). Each point is a channel's
+  // `notePriority` (sounding) and `someOtherPriority` (released/decaying, the OoT driver's default 1) from
+  // its tick on: `notepri`/`notepri` low nibble + `setnotepriority` for the first, the high nibble for the
+  // second (decomp seqplayer.c AudioSeq_SetChannelPriorities). `modelTrackChannel` maps every model track
+  // back to its source channel so the hub priority lane can be filled per track.
+  struct PriorityPoint {
+    std::int32_t tick = 0;
+    int channel = 0;
+    int priority = 3;
+    int releasePriority = 1;
+  };
+  std::vector<PriorityPoint> priorityTimeline;
+  std::vector<int> modelTrackChannel;  // parallel to sequence.tracks; -1 = no source channel
   // CONKER'S EFFECT USAGE (2026-11-28): the per-track volume/pan/reverb-send/surround/filter state the Effects
   // tab's Conker page shows, and the site counts the report prints. Null for every other family (the EAL
   // imports carry their effect state INSIDE the model as AKAO events). Shared because the shell hands it on

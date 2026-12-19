@@ -857,3 +857,71 @@ clamp `target->step` to `maxPitchStep` (default 64) as before `181b23aa`. After:
   hardware side of the pitch-clamp split).
 - `n64_oot_bugs` skipped (exit 3): its extracted OoT census fixture is not on this machine, so the shippable
   path was verified by the fixture-free synthetic gate and `n64_playback`'s real SM64 section.
+
+## 200.17 The N64 note-pool priority law and 82b End Credits B's measure 10 (2026-12-18)
+
+**The user's report.** After §200.16 made the same-channel next note keep the previous release tail:
+*"This sounds amazing except Measure 10 in Zelda Ocarina of Time's ending 2B (82b End Credits B) is playing an
+instrument that has all release on its chords and is spamming all the channels, so our priority system needs
+to override some notes, I guess the quietest? Or how do you want to do it? time based? I'm open to
+suggestions."*
+
+### The source already states the priorities; no invented heuristic is needed
+
+Measured on the OoT ROM (`seq_104.aseq`, 82b End Credits B, dense ordinal 103). The 82b sequence sets its
+channel priorities at tick 0: channel 1 = 10, channel 2 = 9, channel 3 = 7, channel 12 = 8, channel 9 = 6,
+the rest = 2. Channel 5 (two layers -> model tracks 14 and 15) is the release-hold instrument: its bank
+envelope has decay index 0, which the OoT driver turns into `fadeOutVel = adsrDecayTable[0] = 0` (the note never
+decays on key-off; our bank states the 60 s `releaseSeconds` hold). Measure 10 starts at tick 1728 (140 BPM,
+4/4, 192 ticks/bar); from there it plays 21 notes per measure on channel 5, so the 24-note pool fills with
+their tails.
+
+The exact OoT driver law (`seqplayer.c` `AudioSeq_SetChannelPriorities`, `playback.c:Audio_AllocNote`):
+
+* `notepri` packs two 4-bit priorities: low nibble = `notePriority` (default 3, set by
+  `setnotepriority`/`notepri`; the masked `0x60+bits` form sets it too), high nibble =
+  `someOtherPriority` (default 1). A zero nibble leaves that field unchanged.
+* A sounding note carries the channel's `notePriority`. When it is keyed off / decays, its priority becomes
+  the channel's `someOtherPriority` (`playback.c:532` sets `priority = someOtherPriority`; a note with no
+  parent layer gets 1).
+* Allocation: free/disabled voice first; then a released (decaying) voice **regardless of priority**
+  (`Audio_AllocNoteFromDecaying`); only when the pool has no released voice does it search active voices and
+  accept a victim only if its priority is **strictly lower** than the incoming note's
+  (`Audio_FindNodeWithPrioLessThan`: `if (limit <= best->priority) return NULL`). If nothing is lower, the
+  incoming note is dropped. When a released/active voice is reused the hardware starts the old tail on a short
+  `ticksPerUpdateInv` release before the new note is initialised on it, which is why a steal is not a click.
+
+So for 82b the low-priority channel-5 spammer's own new notes recycle its own released tails (priority 1) and
+the higher-priority channels (1/2/3/9/12) can steal its priority-2 voices; the melody is never chosen merely
+because it is quiet. This is the answer to "quietest or time based": **the source's own priority first**, then
+the quietest/oldest released tail as the tie-break inside one priority (which is also the least audible step).
+
+### What was implemented
+
+| where | what |
+|---|---|
+| `core/include/akseq/hub/hub_score.h` | `HubPriorityPoint { tick, priority, releasePriority }` and `HubTrack::priorities` — the central lane both the plan and the JSON (`.8CT` / HUB0) carry. Written only when non-empty, so old hubs stay byte-identical. |
+| `core/src/hub/hub_score.cpp` | optional `effects.priorities` write/read (the reader accepts its absence as "no source priority"). |
+| `core/include/akseq/play/hub_schedule.h`, `core/src/play/hub_schedule.cpp` | `ScheduleTrack::priorities` carried straight from the hub to the engine. |
+| `core/include/akseq/codec/n64/n64_import.h`, `core/src/codec/n64/n64_import.cpp` | `N64Import::priorityTimeline` (defaults 3/1 then every `notepri`/`setnotepriority` with both nibbles) and `modelTrackChannel` (model track index -> source channel). The priority report line now says CARRIED, and `priorityEvents` is no longer counted in `droppedEvents` (the G2/P2 gap is closed). |
+| `core/include/akseq/driver/driver.h`, `core/src/driver/builtin_inputs.cpp`, `core/src/driver/import_hub.cpp` | the side tables ride `ImportedSong`; `attachHubProjection` fills each hub track's priority lane from them (the canonical model still has no priority operand). |
+| `core/include/akseq/play/sdsp_engine.h`, `core/src/play/sdsp_engine.cpp` | engine config `sourcePriorityStealing` + defaults (5/5 off; N64 sets 3/1 and on). Per-track active/release priorities from the lane; `releaseNote` switches a voice to its release priority; allocation recycles a released voice first, then steals only a strictly lower-priority active voice (tie: lowest priority, quietest envelope, oldest start), else drops the new note and counts it. Off for every other engine, so their steal rule is bit-identical. |
+| `core/src/play/n64_renderer.cpp` | enables the law with OoT defaults 3/1 and reports how many tracks carry the lane. |
+| `ui/shell.cpp`, `ui/shell.h` | N64 load hands the imported hub carrier to Playback (so the plan keeps the lane) and the song-list preview passes the same hub carrier to `startPreviewPlanRenderer`. |
+
+### Gates [M]
+
+- `tests/n64_playback.cpp` section [13] (fixture-free, synthetic hub schedules through the real hub -> plan ->
+  N64Renderer): (a) a released tail is recycled before a much quieter active high-priority voice; (b) when
+  both held voices are at or above the incoming priority the new note is DROPPED (started 2, stolen 1); (c) when
+  an active voice must be stolen the lowest-priority LOUD voice is the victim, not the quietest voice. The
+  pre-§200.17 envelope-only rule fails (a) and (c) and starts the dropped note in (b).
+- `tests/n64_playback.cpp` section [14] (real OoT ROM): 82b imports 41 model tracks, channel 5 is 2/1 and
+  channels 1/2 are 10/9, model tracks 14/15 map to channel 5; `attachHubProjection` puts the lane on the hub,
+  the plan, and the renderer report (`41 track(s)`); rendering into measure 10 reports
+  `sounding voices 23 of 24, started 330, stolen/recycled 36` at tick 1904 — the pool stays inside its 24
+  notes and the spammer recycles through the released pool.
+- `tests/n64_import.cpp` 609 passed (the priority report expectations and droppedEvents total updated: priority
+  is carried, not dropped); `tests/hub_schema.cpp` 41 passed including the new priority-lane round-trip;
+  `tests/hub_planner.cpp` 256 passed; `tests/n64_conker.cpp` with the fixture env 463 passed (the old Conker
+  CC16 side channel still uses the off-by-default legacy path); `tests/mmx2_spc.cpp` all passed.

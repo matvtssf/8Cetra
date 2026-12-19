@@ -165,6 +165,19 @@ struct HubFilterPoint {
   int fadeTicks = 0;
 };
 
+// THE TRACK'S NOTE-ALLOCATION PRIORITY (2026-12-18, docs/200 §200.17). The N64 (EAD AudioSeq) driver
+// gives every channel two priorities: `notePriority` (set by `notepri` low nibble / `setnotepriority`;
+// default 3) carried by a sounding note, and `someOtherPriority` (high nibble; default 1) the note takes
+// when it is released/decaying. The note pool's allocator steals a voice only when its priority is strictly
+// lower than the incoming note's, so a low-priority instrument's release tails are the recycling pool and a
+// higher-priority melody is protected. A lane point states both values from its tick on; an empty lane
+// means the source stated no priority and the engine keeps its own default.
+struct HubPriorityPoint {
+  std::int32_t tick = 0;
+  int priority = 3;         // the channel's notePriority while a note is sounding
+  int releasePriority = 1;  // the priority a released (decaying) note carries
+};
+
 struct HubTrack {
   int id = 0;
   std::string name;  // empty when the source has none; never invented
@@ -184,6 +197,8 @@ struct HubTrack {
   std::vector<HubAdsrLane> envelopes;
   // THE RESONANT LOW-PASS lane (HubFilterPoint below).
   std::vector<HubFilterPoint> filters;
+  // THE NOTE-ALLOCATION PRIORITY lane (HubPriorityPoint above).
+  std::vector<HubPriorityPoint> priorities;
   std::int32_t endTick = 0;
 };
 

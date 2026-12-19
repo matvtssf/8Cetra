@@ -31,6 +31,12 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   // plays them at `config_.releaseScale` (0.5 by default - the user's measured-by-ear "2x too long" report). The
   // engine applies the product when it schedules each note, so the measured GAIN rate follows it.
   engineConfig.releaseScale = config_.releaseScale;
+  // THE SOURCE'S NOTE-ALLOCATION PRIORITIES (docs/200 §200.17): the OoT/MM driver defaults are
+  // notePriority 3 and someOtherPriority 1 (decomp seqplayer.c:294-295), and a released note carries the
+  // second priority. The plan's priority lane overrides these per channel and tick.
+  engineConfig.sourcePriorityStealing = true;
+  engineConfig.defaultNotePriority = 3;
+  engineConfig.defaultReleasePriority = 1;
   engineConfig.weightedAuxSend = true;
   engineConfig.auxStandInSend = 0.0;
   // CONKER'S AUX SEND IS A CROSSFADE (xmix = the wet fraction): its dry is attenuated as the send rises, so the
@@ -204,6 +210,14 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
                         std::to_string(skippedRows) + " row(s) LEFT ON THE PSX DECLARATION (no material)");
   report_.push_back("native material: " + std::to_string(nativeSamples_) +
                     " VADPCM-decoded sample(s), parallel to the bank rows (no PSX re-encode in this audio path)");
+  std::size_t priorityTracks = 0;
+  for (const ScheduleTrack& track : nativePlan.tracks) {
+    if (!track.priorities.empty()) ++priorityTracks;
+  }
+  report_.push_back("priority: " + std::to_string(priorityTracks) +
+                    " track(s) carry the source's notePriority/releasePriority lane; the pool recycles "
+                    "released voices first and steals an active voice only when its priority is lower "
+                    "(OoT Audio_AllocNote law)");
   if (reverbConfigured) {
     const std::string presetName = config_.customReverbParameters.has_value()
                                        ? std::string("custom AL aux parameters")

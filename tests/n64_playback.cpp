@@ -64,6 +64,10 @@
 #include "akseq/codec/n64/n64_rom.h"
 #include "akseq/codec/n64/n64_set.h"
 #include "akseq/codec/n64/n64_usf.h"
+#include "akseq/codec/n64/mml_seq.h"
+#include "akseq/driver/driver.h"
+#include "akseq/driver/import_hub.h"
+#include "akseq/hub/document.h"
 #include "akseq/hub/hub_score.h"
 #include "akseq/hub/planner.h"
 #include "akseq/hub/project_hub.h"
@@ -2119,6 +2123,296 @@ int runSmashUsfSection(const std::string& root) {
 
 }  // namespace
 
+// ---- [13] THE N64 PRIORITY LAW (fixture-free, docs/200 §200.17) ---------------------------------------
+//
+// The N64 (EAD AudioSeq) note pool gives each channel a notePriority for a sounding note and a second
+// priority (OoT `someOtherPriority`, default 1) for a released/decaying one (`notepri` sets the low and high
+// nibbles; decomp seqplayer.c AudioSeq_SetChannelPriorities / playback.c Audio_AllocNote). The allocator
+// recycles released voices first, then steals an active voice ONLY when its priority is strictly lower than
+// the incoming note's; otherwise it drops the new note. The user's 2026-12-18 report is End Credits B
+// measure 10: a release-hold instrument on channel 5 (priority 2) fills the 24-note pool with tails, and
+// the old engine - with every voice at priority 5 and the steal rule picking the lowest ENVELOPE - cut the
+// quieter high-priority melody instead. These checks pin each branch of the law on synthetic hubs.
+void runN64PriorityLawSection() {
+  std::printf("== [13] fixture-free: N64 source priority lane and pool allocation law ==\n");
+  const auto makeHub = []() {
+    hub::HubScore score;
+    score.timing.ticksPerQuarter = 48;
+    score.timing.lengthTicks = 96;
+    score.timing.tempoMap.push_back(hub::HubTempoPoint{0, 120.0});
+    hub::HubInstrument instrument;
+    instrument.id = "psx:smp:0";
+    hub::HubRegion region;
+    region.lowKey = 0;
+    region.highKey = 127;
+    region.sample = "psx:smp:0";
+    instrument.regions.push_back(region);
+    score.instruments.push_back(std::move(instrument));
+    hub::HubSample sample;
+    sample.id = "psx:smp:0";
+    sample.encoding = "pcm_s16";
+    sample.sampleRate = 44100;
+    score.samples.push_back(std::move(sample));
+    return score;
+  };
+  const auto makeEnvelope = [](double decay, double sustain, double release) {
+    hub::HubAdsrLane lane;
+    lane.tick = 0;
+    lane.attackSeconds = 0.001;
+    lane.decaySeconds = decay;
+    lane.sustainLevel = sustain;
+    lane.releaseSeconds = release;
+    lane.linearRelease = true;
+    return lane;
+  };
+  const auto addTrack = [](hub::HubScore& score, int id, std::vector<hub::HubNote> notes,
+                           const hub::HubAdsrLane& envelope,
+                           std::vector<hub::HubPriorityPoint> priorities) {
+    hub::HubTrack track;
+    track.id = id;
+    track.endTick = score.timing.lengthTicks;
+    track.notes = std::move(notes);
+    track.programs = {{0, 0, "psx:smp:0"}};
+    track.envelopes = {envelope};
+    track.priorities = std::move(priorities);
+    score.tracks.push_back(std::move(track));
+  };
+  const auto runTo = [](play::N64Renderer& renderer, std::uint64_t frame) {
+    constexpr std::size_t kBlock = 128;
+    std::vector<float> left(kBlock, 0.0f), right(kBlock, 0.0f);
+    std::uint64_t done = 0;
+    while (done < frame) {
+      const std::size_t count = static_cast<std::size_t>(std::min<std::uint64_t>(kBlock, frame - done));
+      std::fill(left.begin(), left.begin() + static_cast<std::ptrdiff_t>(count), 0.0f);
+      std::fill(right.begin(), right.begin() + static_cast<std::ptrdiff_t>(count), 0.0f);
+      renderer.render(left.data(), right.data(), count);
+      done += count;
+    }
+  };
+  const auto activeTrackMask = [](const play::N64Renderer& renderer) {
+    unsigned mask = 0;
+    for (std::size_t slot = 0; slot < renderer.voiceCapacity(); ++slot) {
+      const play::SdspVoiceView view = renderer.voiceView(slot);
+      if (view.active && view.track >= 0 && view.track < 32) mask |= 1u << view.track;
+    }
+    return mask;
+  };
+
+  // (a) A RELEASED tail is recycled before any active voice, even when that active voice is much quieter
+  // and carries a higher priority. Old envelope-only steal would cut track 0 (envelope 0.5 < tail 0.94).
+  {
+    hub::HubScore score = makeHub();
+    addTrack(score, 0, {{0, 96, 60.0, 1.0}}, makeEnvelope(0.05, 0.5, 0.1), {{0, 10, 1}});
+    addTrack(score, 1, {{0, 12, 60.0, 1.0}, {24, 12, 64.0, 1.0}}, makeEnvelope(0.0, 1.0, 2.0),
+             {{0, 2, 1}});
+    const play::HubSchedule plan = play::scheduleFromHub(score);
+    play::N64RendererConfig config;
+    config.sampleRate = 44100;
+    config.maxVoices = 2;
+    config.material = buildReleaseMaterial();
+    config.reverbSendGain = 0.0f;
+    play::N64Renderer renderer(config);
+    std::string error;
+    check(renderer.configureFromPlan(plan, &error), "13a: the priority fixture configures: " + error);
+    runTo(renderer, renderer.frameAtTick(24) + 882);
+    const unsigned mask = activeTrackMask(renderer);
+    std::printf("  priority a: active tracks 0x%X, voices %zu, started %zu, stolen %zu\n", mask,
+                renderer.soundingVoiceCount(), renderer.status().notesStarted,
+                renderer.status().notesStolen);
+    checkEq(static_cast<long long>(renderer.soundingVoiceCount()), 2,
+            "13a: both the high-priority held note and the new low-priority note sound");
+    check((mask & (1u << 0)) != 0, "13a: the high-priority held track is NOT stolen (quietest is not the rule)");
+    check((mask & (1u << 1)) != 0, "13a: the low-priority channel recycles its released tail for its next note");
+  }
+
+  // (b) No released voice, both active voices at or above the incoming note's priority: the new note is
+  // DROPPED, not stolen (the OoT Audio_FindNodeWithPrioLessThan `limit <= best` refusal).
+  {
+    hub::HubScore score = makeHub();
+    addTrack(score, 0, {{0, 96, 60.0, 1.0}, {24, 12, 64.0, 1.0}}, makeEnvelope(0.0, 1.0, 0.1),
+             {{0, 2, 1}});
+    addTrack(score, 1, {{0, 96, 60.0, 1.0}}, makeEnvelope(0.0, 1.0, 0.1), {{0, 10, 1}});
+    const play::HubSchedule plan = play::scheduleFromHub(score);
+    play::N64RendererConfig config;
+    config.sampleRate = 44100;
+    config.maxVoices = 2;
+    config.material = buildReleaseMaterial();
+    config.reverbSendGain = 0.0f;
+    play::N64Renderer renderer(config);
+    std::string error;
+    check(renderer.configureFromPlan(plan, &error), "13b: the refusal fixture configures: " + error);
+    runTo(renderer, renderer.frameAtTick(24) + 882);
+    std::printf("  priority b: voices %zu, started %zu, stolen %zu\n", renderer.soundingVoiceCount(),
+                renderer.status().notesStarted, renderer.status().notesStolen);
+    checkEq(static_cast<long long>(renderer.status().notesStarted), 2,
+            "13b: the equal-priority new note is dropped (the two held notes started; the third did not)");
+    checkEq(static_cast<long long>(renderer.soundingVoiceCount()), 2,
+            "13b: the two held notes keep sounding");
+    checkEq(static_cast<long long>(renderer.status().notesStolen), 1,
+            "13b: the refused note is counted once");
+  }
+
+  // (c) When an active voice must be stolen, the LOWEST PRIORITY wins even if it is louder than a quiet
+  // higher-priority voice. Old envelope-only steal cut track 0 (envelope 0.3); the law cuts track 1 (prio 2).
+  {
+    hub::HubScore score = makeHub();
+    addTrack(score, 0, {{0, 96, 60.0, 1.0}}, makeEnvelope(0.05, 0.3, 0.1), {{0, 10, 1}});
+    addTrack(score, 1, {{0, 96, 60.0, 1.0}}, makeEnvelope(0.0, 1.0, 0.1), {{0, 2, 1}});
+    addTrack(score, 2, {{24, 12, 64.0, 1.0}}, makeEnvelope(0.0, 1.0, 0.1), {{0, 3, 1}});
+    const play::HubSchedule plan = play::scheduleFromHub(score);
+    play::N64RendererConfig config;
+    config.sampleRate = 44100;
+    config.maxVoices = 2;
+    config.material = buildReleaseMaterial();
+    config.reverbSendGain = 0.0f;
+    play::N64Renderer renderer(config);
+    std::string error;
+    check(renderer.configureFromPlan(plan, &error), "13c: the priority-steal fixture configures: " + error);
+    runTo(renderer, renderer.frameAtTick(24) + 882);
+    const unsigned mask = activeTrackMask(renderer);
+    std::printf("  priority c: active tracks 0x%X, voices %zu, started %zu, stolen %zu\n", mask,
+                renderer.soundingVoiceCount(), renderer.status().notesStarted,
+                renderer.status().notesStolen);
+    check((mask & (1u << 0)) != 0, "13c: the high-priority loud track survives the steal");
+    check((mask & (1u << 2)) != 0, "13c: the incoming priority-3 note takes the priority-2 voice");
+    check((mask & (1u << 1)) == 0, "13c: the priority-2 active voice is the victim (not the quietest voice)");
+  }
+}
+
+// ---- [14] 82b End Credits B's priority lane, from the real OoT ROM (fixture-gated) ---------------------
+//
+// THE USER'S 2026-12-18 REPORT: measure 10 of 82b End Credits B plays a release-hold instrument (decay
+// index 0, releaseSeconds 60 s in the bank) whose notes fill the 24-note pool. The source states the
+// channel priorities itself: channel 5 (the spammer's two layers = tracks 14/15) is notePriority 2 and
+// channel 1 is 10 (channel 2=9, 3=7, 12=8, 9=6). This gate reads them off the ROM through the real import,
+// the driver adoption funnel (attachHubProjection), the hub priority lane and the plan the engine reads.
+int runN64Priority82bSection(const std::string& root) {
+  std::printf("== [14] fixture-gated: 82b End Credits B carries the source channel priorities into the hub ==\n");
+  const std::filesystem::path folder = std::filesystem::path(root) / "Zelda64N64";
+  std::filesystem::path romPath;
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(folder, ec), end; it != end; it.increment(ec)) {
+    if (ec) break;
+    if (!it->is_regular_file(ec)) continue;
+    std::string extension = it->path().extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (extension == ".z64" || extension == ".n64" || extension == ".v64") {
+      romPath = it->path();
+      break;
+    }
+  }
+  if (romPath.empty()) {
+    std::printf("SKIP [14]: no Zelda64 ROM under %s\n", folder.string().c_str());
+    return 3;
+  }
+  const std::vector<std::uint8_t> romBytes = readWholeFile(romPath);
+  const n64::N64RomProbe probe = n64::probeN64Rom(romBytes);
+  if (probe.order == n64::N64RomOrder::Unknown) return 1;
+  const std::vector<std::uint8_t> normalised = n64::normaliseN64Rom(romBytes, probe.order);
+  std::string locateDetail;
+  const akseq::base::Result<n64::N64SetImage> located = n64::locateOotSet(normalised, {}, &locateDetail);
+  check(located.ok(), "14: locateOotSet builds the OoT set");
+  if (!located.ok()) return 1;
+  const n64::N64SetImage& set = located.value;
+  int ordinalFor82b = -1;
+  int ordinal = 0;
+  for (const n64::N64SetBlob& blob : set.blobs) {
+    if (blob.kind != n64::N64BlobKind::Sequence) continue;
+    if (blob.name == "seq_104.aseq") {
+      ordinalFor82b = ordinal;
+      break;
+    }
+    ++ordinal;
+  }
+  if (ordinalFor82b < 0) {
+    std::printf("SKIP [14]: this Zelda64 fixture carries no sequence table id 104\n");
+    return 3;
+  }
+  n64::N64ImportOptions options;
+  options.sequenceIndex = ordinalFor82b;
+  const akseq::base::Result<n64::N64Import> imported = n64::importN64Set(set, options);
+  check(imported.ok(), "14: 82b End Credits B imports from the ROM");
+  if (!imported.ok()) return 1;
+  const n64::N64Import& result = imported.value;
+  checkEq(static_cast<long long>(result.sequence.tracks.size()), 41,
+          "14: 82b imports its 41 model tracks");
+  checkEq(static_cast<long long>(result.modelTrackChannel.size()),
+          static_cast<long long>(result.sequence.tracks.size()),
+          "14: every model track has a source-channel mapping");
+  const auto priorityAtZero = [&result](int channel) -> const n64::N64Import::PriorityPoint* {
+    for (const n64::N64Import::PriorityPoint& point : result.priorityTimeline) {
+      if (point.channel == channel && point.tick == 0) return &point;
+    }
+    return nullptr;
+  };
+  const n64::N64Import::PriorityPoint* ch5 = priorityAtZero(5);
+  const n64::N64Import::PriorityPoint* ch1 = priorityAtZero(1);
+  const n64::N64Import::PriorityPoint* ch2 = priorityAtZero(2);
+  check(ch5 != nullptr && ch5->priority == 2 && ch5->releasePriority == 1,
+        "14: channel 5 (the release-hold instrument) has notePriority 2 / releasePriority 1");
+  check(ch1 != nullptr && ch1->priority == 10, "14: channel 1 has notePriority 10");
+  check(ch2 != nullptr && ch2->priority == 9, "14: channel 2 has notePriority 9");
+  check(result.modelTrackChannel.size() > 15 && result.modelTrackChannel[14] == 5 &&
+            result.modelTrackChannel[15] == 5,
+        "14: model tracks 14/15 map back to source channel 5");
+
+  // THE DRIVER ADOPTION FUNNEL fills the hub lane; the plan the engine reads carries it.
+  akseq::driver::ImportedSong song;
+  song.sequence = std::move(imported.value.sequence);
+  song.bank = std::move(imported.value.bank);
+  song.n64NativeBank = std::make_shared<const n64::N64NativeBank>(std::move(imported.value.nativeBank));
+  song.n64NotePoolSize = imported.value.notePoolSize;
+  song.n64Priorities = std::move(imported.value.priorityTimeline);
+  song.n64ModelTrackChannel = std::move(imported.value.modelTrackChannel);
+  song.sourceDriverId = "n64";
+  const bool projected = akseq::driver::attachHubProjection(song, "test");
+  check(projected, "14: the driver adoption funnel projects 82b to the hub");
+  checkEq(static_cast<long long>(song.hubScore.tracks.size()), 41, "14: the hub has 41 tracks");
+  check(song.hubScore.tracks.size() > 15 && !song.hubScore.tracks[14].priorities.empty() &&
+            song.hubScore.tracks[14].priorities.front().priority == 2 &&
+            song.hubScore.tracks[14].priorities.front().releasePriority == 1,
+        "14: the hub priority lane carries track 14's channel-5 priority 2 / release 1");
+  check(song.hubScore.tracks.size() > 3 && !song.hubScore.tracks[3].priorities.empty() &&
+            song.hubScore.tracks[3].priorities.front().priority == 10,
+        "14: the hub priority lane carries channel 1's priority 10 on its track");
+  const play::HubSchedule plan = play::scheduleFromHub(song.hubScore);
+  check(plan.tracks.size() > 14 && !plan.tracks[14].priorities.empty() &&
+            plan.tracks[14].priorities.front().priority == 2,
+        "14: the plan the engine receives carries the priority lane on track 14");
+  play::N64RendererConfig config;
+  config.sampleRate = 44100;
+  config.maxVoices = result.notePoolSize;
+  config.material = song.n64NativeBank;
+  config.reverbSendGain = 0.0f;
+  play::N64Renderer renderer(config);
+  std::string error;
+  check(renderer.configureFromPlan(plan, &error), "14: the N64 renderer accepts 82b: " + error);
+  bool priorityReport = false;
+  for (const std::string& line : renderer.report()) {
+    if (line.rfind("priority: 41 track(s)", 0) == 0) priorityReport = true;
+  }
+  check(priorityReport, "14: the renderer reports 41 tracks carrying the source priority lane");
+  // Render into measure 10 (tick 1728 is its downbeat at 140 BPM) and print the live pool state.
+  const std::uint64_t probeFrame = renderer.frameAtTick(1904);
+  constexpr std::size_t kBlock = 1024;
+  std::vector<float> left(kBlock, 0.0f), right(kBlock, 0.0f);
+  std::uint64_t rendered = 0;
+  while (rendered < probeFrame) {
+    const std::size_t count = static_cast<std::size_t>(std::min<std::uint64_t>(kBlock, probeFrame - rendered));
+    std::fill(left.begin(), left.begin() + static_cast<std::ptrdiff_t>(count), 0.0f);
+    std::fill(right.begin(), right.begin() + static_cast<std::ptrdiff_t>(count), 0.0f);
+    renderer.render(left.data(), right.data(), count);
+    rendered += count;
+  }
+  std::printf("  82b at tick 1904 (measure 10): sounding voices %zu of %zu, started %zu, stolen/recycled %zu\n",
+              renderer.soundingVoiceCount(), renderer.voiceCapacity(), renderer.status().notesStarted,
+              renderer.status().notesStolen);
+  check(renderer.soundingVoiceCount() > 0 && renderer.soundingVoiceCount() <= 24,
+        "14: measure 10 sounds inside the 24-note pool");
+  return 0;
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);  // an unbuffered run shows where a crash happened
   std::printf("n64_playback: N3 - the canonical N64 model projects through the hub and plays (docs/168 "
@@ -2134,6 +2428,7 @@ int main() {
   runN64LoopKernelSection();
   runN64PriorityAndPoolSection();
   runN64ReleaseTailSection();
+  runN64PriorityLawSection();
   if (gFailures != 0) {
     std::printf("n64_playback: FAIL - %d check(s), %d failure(s) (fixture-free sections)\n", gChecks,
                 gFailures);
@@ -2182,6 +2477,16 @@ int main() {
     std::printf("n64_playback: note - the optional OoT bytes-route section was skipped\n");
   }
 
+  const int priority82bResult = runN64Priority82bSection(root);
+  if (priority82bResult == 1) {
+    std::printf("n64_playback: FAIL - %d check(s), %d failure(s) (82b priority section)\n", gChecks,
+                gFailures);
+    return 1;
+  }
+  if (priority82bResult == 3) {
+    std::printf("n64_playback: note - the 82b priority section was skipped\n");
+  }
+
   const int smashResult = runSmashUsfSection(root);
   if (smashResult == 1) {
     std::printf("n64_playback: FAIL - %d check(s), %d failure(s) (Smash USF section)\n", gChecks,
@@ -2198,8 +2503,5 @@ int main() {
               gChecks);
   return 0;
 }
-
-
-
 
 

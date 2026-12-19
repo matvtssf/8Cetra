@@ -345,8 +345,8 @@ std::vector<std::string> songReport() {
       "reverb: the source's per-channel send is carried; the N64 AL aux-bus algorithm and curve are not the "
       "PS1 preset network, so the character is the target's preset (G3/P3); the sequence header names preset 4 "
       "so the send can sound, and the user can change it in DSP Reverb",
-      "priority: 1 channel(s) state a note priority; the canonical model has no priority operand and the "
-      "allocation profile has no source-priority rule, so it is counted and not modelled (G2/P2)",
+      "priority: 1 channel(s) state a note priority; carried into the hub priority lane "
+      "(notePriority/releasePriority) for the N64 engine's note-pool allocation law (docs/200 §200.17)",
       "program: 1 channel(s) select an instrument/soundfont; the N64 bank is not built in this increment, so "
       "no 0xA1 ProgramChange is emitted (N2)",
       "loop: the caller-supplied song-level loop at ticks 24..72 is written as a 0xC8 LoopStart plus 0xCA "
@@ -422,8 +422,9 @@ void testSong() {
   checkEq(result.stats.priorityEvents, 1, "song: priorityEvents (the channel summary)");
   checkEq(result.stats.programSites, 1, "song: programSites (deferred to N2)");
   checkEq(result.stats.loops, 2, "song: loops (one pair per kept track)");
-  // `droppedEvents` totals the classes with no canonical home (the priority fact is one of them, G2/P2).
-  checkEq(result.stats.droppedEvents, 1, "song: droppedEvents (the stated priority, G2/P2)");
+  // `droppedEvents` totals the classes with no canonical home; the priority fact is CARRIED now (docs/200
+  // §200.17), so it is no longer dropped.
+  checkEq(result.stats.droppedEvents, 0, "song: droppedEvents (priority is carried, not dropped)");
   checkEq(result.stats.emittedEvents, 25, "song: emittedEvents");
   checkNear(result.stats.sequenceSeconds, 0.7, 1e-9,
             "song: sequenceSeconds from the tempo map (0.5 s at 120 + 0.2 s at 150)");
@@ -707,8 +708,8 @@ std::vector<std::string> gapReport() {
       "emitted on change; the canonical model has no per-note velocity - P1/G1) - 1 0xA8 event(s) emitted",
       "reverb: 1 source reverb preset index site(s) have no model home, and the source states no send this "
       "increment could carry (G3b/P3)",
-      "priority: 1 channel(s) state a note priority; the canonical model has no priority operand and the "
-      "allocation profile has no source-priority rule, so it is counted and not modelled (G2/P2)",
+      "priority: 1 channel(s) state a note priority; carried into the hub priority lane "
+      "(notePriority/releasePriority) for the N64 engine's note-pool allocation law (docs/200 §200.17)",
       "pitch offset: 1 bend/bendfine/freqscale command(s) carried as the model's persistent 0xC0 Transpose "
       "+ 0xD8 Tuning registers (the source's channel freqScale register: bend 2^(v/127), bendfine 2^(v/762), "
       "freqscale v/32768; a layer bendfine composes on top; 2 model event(s); the D8 residual grid is 9.375 "
@@ -763,9 +764,9 @@ void testGaps() {
   checkEq(result.stats.unmappedEvents, 2, "gaps: unmappedEvents (mute + unknown)");
   checkEq(result.stats.unknownCommands, 1, "gaps: unknownCommands");
   checkEq(result.stats.programSites, 1, "gaps: programSites (the soundfont summary)");
-  checkEq(result.stats.droppedEvents, 8,
-          "gaps: droppedEvents totals the dropped classes (the bend site AND the panweight are carried now, "
-          "not dropped)");
+  checkEq(result.stats.droppedEvents, 7,
+          "gaps: droppedEvents totals the dropped classes (the bend site, the panweight AND the priority are "
+          "carried now, not dropped)");
   checkEq(result.stats.bendCarryEvents, 2,
           "gaps: the bend carry wrote 0xC0 + 0xD8 (bend 10 -> 12*10/127 = 0.9449 st -> whole 1, raw -1)");
   checkEq(result.stats.velocityBakedNotes, 2, "gaps: velocityBakedNotes");
@@ -870,8 +871,8 @@ void testTrackCeiling() {
       "reverb: the source's per-channel send is carried; the N64 AL aux-bus algorithm and curve are not the "
       "PS1 preset network, so the character is the target's preset (G3/P3); the sequence header names preset 4 "
       "so the send can sound, and the user can change it in DSP Reverb",
-      "priority: 1 channel(s) state a note priority; the canonical model has no priority operand and the "
-      "allocation profile has no source-priority rule, so it is counted and not modelled (G2/P2)",
+      "priority: 1 channel(s) state a note priority; carried into the hub priority lane "
+      "(notePriority/releasePriority) for the N64 engine's note-pool allocation law (docs/200 §200.17)",
       "program: 1 channel(s) select an instrument/soundfont; the N64 bank is not built in this increment, so "
       "no 0xA1 ProgramChange is emitted (N2)",
       "loop: the caller-supplied song-level loop at ticks 24..72 is written as a 0xC8 LoopStart plus 0xCA "
@@ -2919,6 +2920,5 @@ int main() {
   std::printf("n64_import: PASS\n");
   return 0;
 }
-
 
 
