@@ -481,7 +481,7 @@ SourceControlResult insertSourceTempo(Sequence& sequence, std::size_t trackIndex
   event.operand = *operand;
   event.signedOperand = *operand;
   event.tick = std::max<std::int32_t>(0, tick);
-  event.offset = 0;  // synthesized: never a branch target
+  event.offset = nextSyntheticEventOffset(sequence.tracks[trackIndex]);  // unique, never a branch target
   const std::size_t position = insertModelEvent(sequence.tracks[trackIndex], event);
   result.okValue = true;
   result.eventIndex = position;

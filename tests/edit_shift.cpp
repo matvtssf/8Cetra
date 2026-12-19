@@ -347,14 +347,20 @@ int main() {
     check(seq.tracks[0].events[4].offset == 0x1C, "the moved event is back at its post-move offset");
   }
 
-  // ---- A TRACK WITH A BRANCH OR COUNTED LOOP REFUSES THE MOVE (2026-11-03 audit) ---------------------
+  // ---- A BRANCH OR COUNTED LOOP BETWEEN OLD AND NEW POSITIONS REFUSES THE MOVE -----------------------
   {
-    std::printf("[5] a branch or counted loop on the track refuses the reorder\n");
+    std::printf("[5] a branch or counted loop between old and new positions refuses the reorder\n");
     Sequence seq = makeMoveSequence();
-    seq.tracks[0].events[0].opcode = 0xC8;  // a counted-loop command: the stream is addressed by byte
+    seq.tracks[0].events[4].opcode = 0xC8;  // marker at tick 24, between old (24) and new (48)
     const auto moved = moveControlEventToTick(seq, 0, 0x1B, 48);
-    check(!moved.ok(), "the move is refused on a track whose byte offsets are branch targets");
+    check(!moved.ok(), "the move is refused when a branch/loop marker lies between the two positions");
     check(seq.tracks[0].events[3].offset == 0x1B, "the refused move did not reorder anything");
+
+    // A marker elsewhere on the track is not crossed by this length-preserving reorder and must not refuse.
+    Sequence allowed = makeMoveSequence();
+    allowed.tracks[0].events[0].opcode = 0xC8;  // marker at tick 0, outside the 24..48 span
+    const auto accepted = moveControlEventToTick(allowed, 0, 0x1B, 48);
+    check(accepted.ok(), "a marker elsewhere on the track does not refuse the move");
   }
 
   // ---- THE VELOCITY TABLE FOLLOWS EVERY BYTE SHIFT (2026-11-03 audit) --------------------------------

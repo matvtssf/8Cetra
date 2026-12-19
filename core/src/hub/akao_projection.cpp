@@ -682,6 +682,24 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               case 0xA8:
                 if (!n64VelocityOnlyExpression) {
                   pushLevel(HubLevelParam::Expression, unit(event.raw[0]), 0);
+                } else {
+                  // THE N64 IMPORT BAKES EACH NOTE'S VELOCITY INTO A SAME-TICK 0xA8 AS WELL AS
+                  // `HubNote::velocity`; THAT copy is redundant and dropping it prevents a cubic gain.
+                  // ONLY DROP IT WHILE IT STILL MATCHES ITS NOTE'S VELOCITY. A point the user edited in
+                  // the Volume tab (for example 100 -> 20 while the note stays 100) must survive; the old
+                  // track-wide flag discarded every 0xA8 on the track, so the edit changed nothing audible.
+                  bool redundantImportBake = false;
+                  for (const codec::akao::Event& noteEvent : source.events) {
+                    if (noteEvent.category != codec::akao::Category::Note) continue;
+                    if (noteEvent.tick != event.tick || noteEvent.velocity <= 0) continue;
+                    if (static_cast<int>(event.raw[0]) == noteEvent.velocity) {
+                      redundantImportBake = true;
+                      break;
+                    }
+                  }
+                  if (!redundantImportBake) {
+                    pushLevel(HubLevelParam::Expression, unit(event.raw[0]), 0);
+                  }
                 }
                 break;
               case 0xAA: pushLevel(HubLevelParam::Pan, panUnit(event.raw[0]), 0); break;

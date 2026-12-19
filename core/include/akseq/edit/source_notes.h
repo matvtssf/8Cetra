@@ -37,6 +37,18 @@ namespace akseq::edit {
 // True for the families whose model events carry their own driver's bytes (not AKAO opcodes).
 [[nodiscard]] bool isSourceByteDocument(const codec::akao::Sequence& sequence) noexcept;
 
+// True for an AKAO-tagged document that is TICK-AUTHORITATIVE and has no byte image: IT, MIDI, N64, NDS, GC,
+// FF8/FF9, Sony SEQ, FFX and the other model-only importers all set `length == 0 && size == 0`. Their
+// `Event::key` is absolute, `Event::tick` is authoritative, `deltaTime == duration`, there are no 0xA5
+// octave events, and `Event::offset` is a per-track event identity (not a byte address). Editing one must
+// never splice bytes, insert 0xA5, or invoke `shiftFrom`.
+[[nodiscard]] bool isModelOnlyAkao(const codec::akao::Sequence& sequence) noexcept;
+
+// A fresh per-track event identity that collides with nothing already in the track. Used by every
+// tick-authoritative path (model-only AKAO and source-byte documents) for a synthesized event, so an
+// offset lookup cannot hit the first offset-0 event instead.
+[[nodiscard]] std::uint32_t nextSyntheticEventOffset(const codec::akao::Track& track) noexcept;
+
 struct SourceNoteResult {
   bool okValue = false;        // read through ok(), matching every other edit Result's convention
   std::string detail;          // one sentence on refusal, or the achieved distance on success
@@ -74,6 +86,13 @@ struct SourceNoteResult {
 [[nodiscard]] SourceNoteResult insertSourceNote(codec::akao::Sequence& sequence, std::size_t track,
                                                 std::size_t afterIndex, int key, std::int32_t tick,
                                                 std::int32_t durationTicks);
+
+// Insert a new note WITHOUT moving the timeline. The pencil/duplicate gestures draw into an existing gap:
+// later notes must stay where they are, so this variant clamps the written duration to the room before
+// the next timed event and refuses when there is no room (instead of shifting every later tick).
+[[nodiscard]] SourceNoteResult insertSourceNoteInPlace(codec::akao::Sequence& sequence, std::size_t track,
+                                                       std::size_t afterIndex, int key,
+                                                       std::int32_t tick, std::int32_t durationTicks);
 
 // Split one note at `splitTick` (strictly inside its written span): the first keeps the head, the second is a
 // clone for the tail. No time changes and no other event moves.

@@ -32,6 +32,82 @@ bool isLevelOpcode(std::uint8_t opcode) noexcept {
   }
 }
 
+// Does `projectCommon` unroll this sequence's tracks onto an expanded timeline? The bake matches hub points by
+// TICK, so a loop-expanded projection's ticks are not the model's ticks: reconciling them would delete the
+// events inside loop bodies and insert duplicates at the expanded positions. Refuse those and let the native
+// editor path handle the edit. Mirrors `needsPerTrackExpansion` in akakao_projection.cpp.
+bool needsPerTrackExpansion(const Sequence& sequence) noexcept {
+  bool hasAnyInfinite = false;
+  bool hasLoopSig = false;
+  std::int32_t globalC8 = -1;
+  std::int32_t globalC9 = -1;
+  int globalCount = -1;
+  std::int32_t maxNonLoopEndTick = 0;
+  for (const Track& track : sequence.tracks) {
+    int c9Count = 0;
+    bool trackHasInfinite = false;
+    std::vector<std::int32_t> stackC8;
+    std::int32_t trackLastC9 = -1;
+    for (const Event& event : track.events) {
+      if (event.category == Category::Note || event.category == Category::Control ||
+          event.category == Category::Tempo) {
+        maxNonLoopEndTick = std::max(maxNonLoopEndTick, event.tick + std::max(0, event.duration));
+        if (trackLastC9 >= 0 && event.tick >= trackLastC9) return true;
+      }
+      if (event.opcode == 0xF0) return true;
+      if (event.opcode == 0xC8) {
+        stackC8.push_back(event.tick);
+      } else if (event.opcode == 0xC9) {
+        ++c9Count;
+        if (c9Count > 1) return true;
+        const std::int32_t start = stackC8.empty() ? 0 : stackC8.back();
+        if (!stackC8.empty()) stackC8.pop_back();
+        const int count = (event.operand & 0xFF) == 0 ? 256 : (event.operand & 0xFF);
+        if (!hasLoopSig) {
+          hasLoopSig = true;
+          globalC8 = start;
+          globalC9 = event.tick;
+          globalCount = count;
+        } else if (start != globalC8 || event.tick != globalC9 || count != globalCount) {
+          return true;
+        }
+        trackLastC9 = event.tick;
+      } else if (event.opcode == 0xCA) {
+        trackHasInfinite = true;
+        hasAnyInfinite = true;
+        if (!stackC8.empty()) stackC8.pop_back();
+      }
+    }
+    if (c9Count > 0 && trackHasInfinite) return true;
+  }
+  if (hasLoopSig && maxNonLoopEndTick > globalC9) return true;
+  if (hasAnyInfinite) {
+    for (const Track& track : sequence.tracks) {
+      std::int32_t caTick = -1;
+      for (const Event& event : track.events) {
+        if (event.opcode == 0xCA) caTick = event.tick;
+      }
+      if (caTick >= 0 && caTick < maxNonLoopEndTick) return true;
+    }
+  }
+  return false;
+}
+
+int eventSortPriority(const Event& event) noexcept {
+  switch (event.category) {
+    case Category::Tempo: return 0;
+    case Category::Meter: return 1;
+    case Category::Control: return 2;
+    case Category::Loop: return 3;
+    case Category::Jump: return 4;
+    case Category::Note: return 5;
+    case Category::Tie: return 6;
+    case Category::Rest: return 7;
+    case Category::End: return 9;
+    default: return 8;
+  }
+}
+
 Event makeLevelEvent(HubLevelParam param, std::uint8_t opcode, const char* mnemonic, std::int32_t tick,
                      std::uint8_t first, std::uint8_t second, std::uint8_t operandBytes) {
   Event event;
@@ -126,6 +202,16 @@ AkaoEffectBakeResult bakeAkaoLevelLanes(Sequence& sequence, const HubScore& scor
                     std::to_string(static_cast<int>(sequence.driver)) + ")";
     return result;
   }
+  if (sequence.length != 0 || sequence.size != 0) {
+    result.detail = "REFUSED: the AKAO level-lane bake rewrites the event list and cannot splice a byte-stream "
+                    "document (length > 0); the native edit path writes this in place";
+    return result;
+  }
+  if (needsPerTrackExpansion(sequence)) {
+    result.detail = "REFUSED: this AKAO document is loop-expanded by the hub projection, so hub ticks are "
+                    "unrolled-timeline ticks rather than the model's own ticks; use the native edit path";
+    return result;
+  }
   if (sequence.tracks.size() != score.tracks.size()) {
     result.detail = "REFUSED: the sequence has " + std::to_string(sequence.tracks.size()) +
                     " track(s) but the hub score has " + std::to_string(score.tracks.size()) +
@@ -209,6 +295,9 @@ AkaoEffectBakeResult bakeAkaoLevelLanes(Sequence& sequence, const HubScore& scor
         break;
       }
       if (!updated) {
+        std::uint32_t highest = 0;
+        for (const Event& existing : kept) highest = std::max(highest, existing.offset);
+        encoded.offset = highest == 0xFFFFFFFFu ? highest : highest + 1u;
         kept.push_back(encoded);
         ++result.insertedEvents;
       } else if (changed) {
@@ -216,8 +305,10 @@ AkaoEffectBakeResult bakeAkaoLevelLanes(Sequence& sequence, const HubScore& scor
       }
     }
 
-    std::stable_sort(kept.begin(), kept.end(),
-                     [](const Event& a, const Event& b) { return a.tick < b.tick; });
+    std::stable_sort(kept.begin(), kept.end(), [](const Event& a, const Event& b) {
+      if (a.tick != b.tick) return a.tick < b.tick;
+      return eventSortPriority(a) < eventSortPriority(b);
+    });
     track.events = std::move(kept);
   }
 

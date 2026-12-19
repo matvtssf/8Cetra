@@ -386,8 +386,8 @@ int main() {
     const Family families[] = {
         {SourceDriver::NinSnes, 0xB0, 60, 0xED, 1, 64, 12, true},     // $80 + (60 - 24); $ED volume
         {SourceDriver::SuzukiSnes, 0x59, 79, 0xE2, 1, 64, 2, true},  // durIndex 6, noteIndex 5; $E2 volume
-        {SourceDriver::LufiaSnes, 0x3C, 60, 0xF1, 2, 12, 12, false}, // a long note: the byte IS the key; $F1 vol
-        {SourceDriver::Nes, 0x30, 60, 0xA3, 1, 64, 12, false},       // 2A03 stream byte; key is the model pitch
+        {SourceDriver::LufiaSnes, 0x3C, 60, 0xF1, 2, 12, 12, true}, // a long note: the byte IS the key; $F1 vol
+        {SourceDriver::Nes, 0x30, 60, 0xA3, 1, 64, 12, true},        // 2A03 stream byte; key is the model pitch
     };
     check(!isSourceByteDocument(Sequence{}),
           "dispatch: a default (AKAO) document is not a source-byte document");

@@ -108,6 +108,31 @@ Result<NoteChange> setNoteKey(Sequence& seq, std::size_t track, std::size_t even
     return failChange(Code::UnsupportedValue,
                       "setNoteKey: key " + std::to_string(newKey) + " is outside 0..127");
   }
+  // MODEL-ONLY AKAO: the model states an absolute key and a tick, with no byte stream and no 0xA5 octave
+  // state. The pitch class in the note opcode is a model convention the layout derives from `key`; write
+  // both directly instead of insisting the new key stay inside an octave the image never carried.
+  if (isModelOnlyAkao(seq)) {
+    const std::uint8_t before = e.opcode;
+    const std::uint8_t deltaIndex = static_cast<std::uint8_t>(before % 11);
+    const std::uint8_t after = static_cast<std::uint8_t>((newKey % 12) * 11 + deltaIndex);
+    if (after > 0x82) {
+      return failChange(Code::UnsupportedValue,
+                        "setNoteKey: the encoded note byte 0x" + std::to_string(after) +
+                            " would not be a note (notes are 0x00..0x82)");
+    }
+    const int keyBefore = e.key;
+    e.opcode = after;
+    e.key = newKey;
+    NoteChange change;
+    change.track = track;
+    change.eventIndex = eventIndex;
+    change.offset = e.offset;
+    change.before = before;
+    change.after = after;
+    change.keyBefore = keyBefore;
+    change.keyAfter = newKey;
+    return Result<NoteChange>{change, Error{}};
+  }
   const int octaveBase = (e.key / 12) * 12;
   if (newKey < octaveBase || newKey >= octaveBase + 12) {
     return failChange(Code::UnsupportedValue,
@@ -190,6 +215,27 @@ Result<NoteChange> setNoteDuration(Sequence& seq, std::size_t track, std::size_t
   if (!found.ok()) return failChange(found.error.code, found.error.detail);
   Event& e = *found.value;
 
+  // MODEL-ONLY AKAO: ticks are authoritative, so any positive length is legal. There is no delta table to
+  // snap to and no byte to rewrite; the layout derives the note's timing fields from the model.
+  if (isModelOnlyAkao(seq)) {
+    if (ticks <= 0) {
+      return failChange(Code::UnsupportedValue,
+                        "setNoteDuration: a note duration must be positive");
+    }
+    const std::uint8_t before = e.opcode;
+    e.duration = ticks;
+    e.deltaTime = ticks;
+    NoteChange change;
+    change.track = track;
+    change.eventIndex = eventIndex;
+    change.offset = e.offset;
+    change.before = before;
+    change.after = e.opcode;
+    change.keyBefore = e.key;
+    change.keyAfter = e.key;
+    return Result<NoteChange>{change, Error{}};
+  }
+
   const auto table = deltaTimeTable();
   const int currentIndex = e.opcode % 11;
   // The decoder's duration is derived from the delta value plus a state adjustment (slur, legato,
@@ -269,13 +315,19 @@ bool controlFlowMarkerBetween(const Track& track, std::int32_t afterTick, std::i
   return false;
 }
 
-// The CONTROL-EVENT move's own guard, kept whole-track: `moveControlEventToTick` reorders the event in the
-// track's list, so this round did not narrow it. (`moveNoteStart` no longer uses it - see above.)
-bool reorderable(const Track& track) {
+// The CONTROL-EVENT move's own guard: a loop/branch marker between the old and new positions would have its
+// byte position reordered underneath its target. Markers anywhere else in the track stay byte-addressable and
+// do not refuse the move (the whole-track version refused every control move on every FF7 song).
+bool controlFlowMarkerBetween(const Track& track, std::int32_t oldTick, std::int32_t newTick,
+                              std::uint32_t movedOffset) {
+  const std::int32_t lo = std::min(oldTick, newTick);
+  const std::int32_t hi = std::max(oldTick, newTick);
   for (const Event& e : track.events) {
-    if (e.opcode == 0xF0 || e.opcode == 0xEF || e.opcode == 0xC8 || e.opcode == 0xC9) return false;
+    if (e.offset == movedOffset) continue;
+    if (e.opcode != 0xF0 && e.opcode != 0xEF && e.opcode != 0xC8 && e.opcode != 0xC9) continue;
+    if (e.tick >= lo && e.tick <= hi) return true;
   }
-  return true;
+  return false;
 }
 
 }  // namespace
@@ -331,6 +383,45 @@ Result<NoteMove> moveNoteStart(Sequence& seq, std::size_t track, std::size_t eve
                 "moveNoteStart: event " + std::to_string(eventIndex) + " is a " +
                     categoryName(events[eventIndex].category) + ", not a note");
   }
+
+  // MODEL-ONLY AKAO: `tick` is the document's own statement, not a running sum of note delta bytes. Set the
+  // note's tick, carry the same-tick control group that follows it, re-sort stably and touch nothing else -
+  // in particular no later note's tick and no offset (which is a per-track event identity here).
+  if (isModelOnlyAkao(seq)) {
+    if (newTick < 0) {
+      return fail(Code::UnsupportedValue, "moveNoteStart: a note cannot start before tick 0");
+    }
+    const std::int32_t tickBefore = events[eventIndex].tick;
+    const std::uint32_t noteOffset = events[eventIndex].offset;
+    std::size_t groupEnd = eventIndex + 1;
+    while (groupEnd < events.size() && !advancesTime(events[groupEnd]) &&
+           events[groupEnd].tick == tickBefore) {
+      ++groupEnd;
+    }
+    const std::size_t carried = groupEnd - eventIndex - 1;
+    for (std::size_t i = eventIndex; i < groupEnd; ++i) events[i].tick = newTick;
+    std::stable_sort(events.begin(), events.end(),
+                     [](const Event& a, const Event& b) { return a.tick < b.tick; });
+    std::size_t newIndex = eventIndex;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+      if (events[i].category == Category::Note && events[i].offset == noteOffset &&
+          events[i].tick == newTick) {
+        newIndex = i;
+        break;
+      }
+    }
+    NoteMove result;
+    result.track = track;
+    result.wasEventIndex = eventIndex;
+    result.eventIndex = newIndex;
+    result.tickBefore = tickBefore;
+    result.tickAfter = events[newIndex].tick;
+    result.requestedTick = newTick;
+    result.movedTicks = result.tickAfter - tickBefore;
+    result.carriedEvents = carried;
+    return Result<NoteMove>{result, Error{}};
+  }
+
   // The predecessor that advances time. Only that kind has a delta to give.
   std::size_t pred = eventIndex;
   while (pred > 0) {
@@ -1190,6 +1281,31 @@ bool shiftFrom(Sequence& seq, std::uint32_t at, int delta) {
   const std::int64_t newSize = static_cast<std::int64_t>(seq.size) + delta;
   if (newSize < 0 || newSize > 0xFFFF) return false;
 
+  // PC-RELATIVE OPERANDS AND DRUM-KIT TARGETS MUST MOVE WITH THE STREAM.
+  // 0xEE/0xEF/0xF0/0xF1 carry a signed 16-bit displacement from the END of the instruction
+  // (`offset + 1 + operandBytes`); 0xEC DrumOn computes its kit target as `offset + 3 + raw[0..1]` and is
+  // not a Jump/Loop event, so the `e.target` shift alone does not update the bytes the Player and the hub
+  // actually read. Capture each event's resolved target BEFORE any offset moves, then recompute the
+  // displacement from the new address and the new target after the shift.
+  struct PcRelative {
+    Event* event = nullptr;
+    std::uint32_t oldTarget = 0;
+    bool branch = false;
+  };
+  std::vector<PcRelative> pcRelatives;
+  for (Track& track : seq.tracks) {
+    for (Event& e : track.events) {
+      if (e.opcode == 0xEC) {
+        const auto rel = static_cast<std::int16_t>(e.raw[0] | (e.raw[1] << 8));
+        const std::int64_t target = static_cast<std::int64_t>(e.offset) + 3 + rel;
+        pcRelatives.push_back(PcRelative{&e, target >= 0 ? static_cast<std::uint32_t>(target) : 0u,
+                                         false});
+      } else if (e.opcode == 0xEE || e.opcode == 0xEF || e.opcode == 0xF0 || e.opcode == 0xF1) {
+        pcRelatives.push_back(PcRelative{&e, e.target, true});
+      }
+    }
+  }
+
   for (auto& track : seq.tracks) {
     if (track.offset >= at) {
       track.offset = static_cast<std::uint32_t>(static_cast<std::int32_t>(track.offset) + delta);
@@ -1212,6 +1328,45 @@ bool shiftFrom(Sequence& seq, std::uint32_t at, int delta) {
         e.target = static_cast<std::uint32_t>(static_cast<std::int32_t>(e.target) + delta);
       }
     }
+  }
+  // A kit table lives in the sequence overlay too, so its target follows the same insertion/deletion.
+  for (Sequence::DrumKit& kit : seq.drumKits) {
+    if (kit.target >= at && kit.target > 0) {
+      kit.target = static_cast<std::uint32_t>(static_cast<std::int32_t>(kit.target) + delta);
+    }
+  }
+  const auto refreshOperandFields = [](Event& e) {
+    if (e.operandBytes == 0) {
+      e.operand = 0;
+      e.signedOperand = 0;
+    } else if (e.operandBytes == 1) {
+      e.operand = e.raw[0];
+      e.signedOperand = static_cast<std::int8_t>(e.raw[0]);
+    } else if (e.operandBytes == 2) {
+      const auto value = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
+      e.operand = value;
+      e.signedOperand = static_cast<std::int16_t>(value);
+    } else {
+      e.operand = e.raw[0];
+      e.signedOperand = static_cast<std::int16_t>(e.raw[1] | (e.raw[2] << 8));
+    }
+  };
+  for (const PcRelative& item : pcRelatives) {
+    Event& e = *item.event;
+    const std::uint32_t newTarget =
+        item.branch ? e.target
+                    : (item.oldTarget >= at
+                           ? static_cast<std::uint32_t>(static_cast<std::int32_t>(item.oldTarget) + delta)
+                           : item.oldTarget);
+    if (e.opcode == 0xEC && e.target > 0) e.target = newTarget;
+    const int width = 1 + static_cast<int>(e.operandBytes);
+    const std::int64_t rel =
+        static_cast<std::int64_t>(newTarget) - (static_cast<std::int64_t>(e.offset) + width);
+    const std::uint16_t encoded = static_cast<std::uint16_t>(static_cast<std::int16_t>(rel));
+    const std::size_t relIndex = e.operandBytes >= 2 ? e.operandBytes - 2 : 0;
+    e.raw[relIndex] = static_cast<std::uint8_t>(encoded & 0xFF);
+    e.raw[relIndex + 1] = static_cast<std::uint8_t>((encoded >> 8) & 0xFF);
+    refreshOperandFields(e);
   }
   seq.size = static_cast<std::uint16_t>(newSize);
   seq.length = static_cast<std::uint32_t>(newSize) + 0x10u;
@@ -1249,13 +1404,90 @@ Result<NoteEdit> insertNote(Sequence& seq, std::size_t track, std::size_t eventI
     NoteEdit edit;
     edit.track = track;
     edit.eventIndex = inserted.eventIndex;
-    edit.offset = 0;  // synthesized: a source model has no byte address for a new event
+    edit.offset = inserted.eventIndex < seq.tracks[track].events.size()
+                      ? seq.tracks[track].events[inserted.eventIndex].offset
+                      : 0;
     edit.delta = 0;
     edit.predecessorTicksBefore = span;
     edit.predecessorTicksAfter = span;
     edit.insertedTicks = span;
     edit.key = key;
     (void)shifts;  // no bytes move in a tick-authoritative model
+    return Result<NoteEdit>{edit, Error{}};
+  }
+  // MODEL-ONLY AKAO: subdivide the predecessor's tick span without a delta table, without 0xA5 octave state
+  // and without `shiftFrom` / the 16-bit byte-size header. Offsets are per-track identities, so the new
+  // event gets a fresh one and nothing else's changes.
+  if (isModelOnlyAkao(seq)) {
+    if (track >= seq.tracks.size()) {
+      return Result<NoteEdit>{NoteEdit{}, Error{Code::TrackOutOfRange, "insertNote: no such track"}};
+    }
+    auto& trackEvents = seq.tracks[track].events;
+    if (eventIndex == 0 || eventIndex >= trackEvents.size()) {
+      return Result<NoteEdit>{
+          NoteEdit{}, Error{Code::UnsupportedValue,
+                            "insertNote: need an event before index " + std::to_string(eventIndex) +
+                                " to take the time from"}};
+    }
+    Event& prev = trackEvents[eventIndex - 1];
+    if (!isTimedEvent(prev)) {
+      return Result<NoteEdit>{NoteEdit{}, Error{Code::UnsupportedValue,
+                                                "insertNote: the preceding event is not a note, tie or rest"}};
+    }
+    const std::int32_t total = prev.deltaTime > 0 ? prev.deltaTime : prev.duration;
+    if (total < 2) {
+      return Result<NoteEdit>{NoteEdit{}, Error{Code::UnsupportedValue,
+                                                "insertNote: the preceding event has no time to split"}};
+    }
+    if (key < 0 || key > 127) {
+      return Result<NoteEdit>{NoteEdit{}, Error{Code::UnsupportedValue,
+                                                "insertNote: key is outside 0..127"}};
+    }
+    const std::int32_t kept = total / 2;
+    const std::int32_t chosen = total - kept;
+    const auto table = deltaTimeTable();
+    int durationIndex = 0;
+    int bestError = 1 << 30;
+    for (std::size_t i = 0; i < table.size(); ++i) {
+      const int error = std::abs(static_cast<int>(table[i]) - chosen);
+      if (error < bestError) {
+        bestError = error;
+        durationIndex = static_cast<int>(i);
+      }
+    }
+    const std::uint32_t previousSpan = static_cast<std::uint32_t>(total);
+    prev.deltaTime = kept;
+    if (prev.category != Category::Rest) {
+      prev.duration = prev.duration > 0 ? std::max<std::int32_t>(1, std::min(prev.duration, kept))
+                                        : kept;
+    }
+    Event inserted;
+    inserted.offset = nextSyntheticEventOffset(seq.tracks[track]);
+    inserted.opcode = static_cast<std::uint8_t>((key % 12) * 11 + durationIndex);
+    inserted.operandBytes = 0;
+    inserted.category = Category::Note;
+    inserted.mnemonic = "Note";
+    inserted.tick = prev.tick + kept;
+    inserted.deltaTime = chosen;
+    inserted.duration = chosen;
+    inserted.key = key;
+    for (Event& other : trackEvents) {
+      if ((other.category == Category::Loop || other.category == Category::Jump) &&
+          other.target >= eventIndex) {
+        other.target += 1;
+      }
+    }
+    trackEvents.insert(trackEvents.begin() + static_cast<std::ptrdiff_t>(eventIndex), inserted);
+    NoteEdit edit;
+    edit.track = track;
+    edit.eventIndex = eventIndex;
+    edit.offset = inserted.offset;
+    edit.delta = 0;
+    edit.predecessorTicksBefore = static_cast<int>(previousSpan);
+    edit.predecessorTicksAfter = kept;
+    edit.insertedTicks = chosen;
+    edit.key = key;
+    (void)shifts;
     return Result<NoteEdit>{edit, Error{}};
   }
   if (track >= seq.tracks.size()) {
@@ -1398,6 +1630,41 @@ Result<NoteEdit> deleteNote(Sequence& seq, std::size_t track, std::size_t eventI
     edit.delta = -1;
     edit.predecessorTicksBefore = width;
     edit.predecessorTicksAfter = 0;
+    (void)shifts;
+    return Result<NoteEdit>{edit, Error{}};
+  }
+  // MODEL-ONLY AKAO: removing a note leaves a silent gap; nothing shifts in time, no byte offset moves and
+  // no size/length field changes (the model has no byte image).
+  if (isModelOnlyAkao(seq)) {
+    if (track >= seq.tracks.size()) {
+      return Result<NoteEdit>{NoteEdit{}, Error{Code::TrackOutOfRange, "deleteNote: no such track"}};
+    }
+    auto& trackEvents = seq.tracks[track].events;
+    if (eventIndex >= trackEvents.size()) {
+      return Result<NoteEdit>{NoteEdit{}, Error{Code::UnsupportedValue, "deleteNote: no such event"}};
+    }
+    if (!isTimedEvent(trackEvents[eventIndex])) {
+      return Result<NoteEdit>{NoteEdit{}, Error{Code::UnsupportedValue,
+                                                "deleteNote: only a note, tie or rest can be removed"}};
+    }
+    const std::uint32_t at = trackEvents[eventIndex].offset;
+    std::size_t last = eventIndex;
+    while (last + 1 < trackEvents.size() && trackEvents[last + 1].category == Category::Tie) ++last;
+    trackEvents.erase(trackEvents.begin() + static_cast<std::ptrdiff_t>(eventIndex),
+                      trackEvents.begin() + static_cast<std::ptrdiff_t>(last) + 1);
+    for (Event& other : trackEvents) {
+      if (other.category != Category::Loop && other.category != Category::Jump) continue;
+      if (other.target > last) {
+        other.target -= static_cast<std::uint32_t>(last - eventIndex + 1);
+      } else if (other.target >= eventIndex) {
+        other.target = static_cast<std::uint32_t>(eventIndex);
+      }
+    }
+    NoteEdit edit;
+    edit.track = track;
+    edit.eventIndex = eventIndex < trackEvents.size() ? eventIndex : 0;
+    edit.offset = at;
+    edit.delta = 0;
     (void)shifts;
     return Result<NoteEdit>{edit, Error{}};
   }
@@ -1676,6 +1943,56 @@ Result<NoteEdit> insertControlEventBytes(Sequence& seq, std::size_t track, std::
     (void)shifts;    // the model is tick-authoritative: there are no byte shifts to report
     return Result<NoteEdit>{edit, Error{}};
   }
+  // MODEL-ONLY AKAO: add a model control event with a fresh per-track identity. No byte splice, no size
+  // change and no cross-track offset shifts - the model is tick-authoritative and has no byte image.
+  if (isModelOnlyAkao(seq)) {
+    if (track >= seq.tracks.size()) {
+      return Result<NoteEdit>{
+          NoteEdit{}, Error{Code::TrackOutOfRange, "insertControlEventBytes: no such track"}};
+    }
+    if (operands.size() > 3) {
+      return Result<NoteEdit>{
+          NoteEdit{}, Error{Code::UnsupportedValue,
+                            "insertControlEventBytes: an AKAO event carries at most three operand bytes"}};
+    }
+    auto& trackEvents = seq.tracks[track].events;
+    if (eventIndex > trackEvents.size()) {
+      return Result<NoteEdit>{
+          NoteEdit{}, Error{Code::UnsupportedValue, "insertControlEventBytes: index past the end"}};
+    }
+    Event inserted;
+    inserted.offset = nextSyntheticEventOffset(seq.tracks[track]);
+    inserted.opcode = opcode;
+    inserted.operandBytes = static_cast<std::uint8_t>(operands.size());
+    for (std::size_t i = 0; i < operands.size(); ++i) inserted.raw[i] = operands[i];
+    inserted.category = (opcode == 0xE8) ? Category::Tempo : Category::Control;
+    inserted.mnemonic = mnemonic != nullptr ? mnemonic : "Control";
+    if (operands.size() == 2) {
+      const std::uint16_t v = static_cast<std::uint16_t>(operands[0] | (operands[1] << 8));
+      inserted.operand = v;
+      inserted.signedOperand = static_cast<std::int16_t>(v);
+    } else {
+      inserted.operand = operands.empty() ? 0 : operands[0];
+      inserted.signedOperand = operands.empty() ? 0 : static_cast<std::int8_t>(operands[0]);
+    }
+    inserted.tick = eventIndex < trackEvents.size()
+                        ? trackEvents[eventIndex].tick
+                        : (trackEvents.empty() ? 0 : trackEvents.back().tick);
+    for (Event& other : trackEvents) {
+      if ((other.category == Category::Loop || other.category == Category::Jump) &&
+          other.target >= eventIndex) {
+        other.target += 1;
+      }
+    }
+    trackEvents.insert(trackEvents.begin() + static_cast<std::ptrdiff_t>(eventIndex), inserted);
+    NoteEdit edit;
+    edit.track = track;
+    edit.eventIndex = eventIndex;
+    edit.offset = inserted.offset;
+    edit.delta = 0;
+    (void)shifts;
+    return Result<NoteEdit>{edit, Error{}};
+  }
   if (track >= seq.tracks.size()) {
     return Result<NoteEdit>{
         NoteEdit{}, Error{Code::TrackOutOfRange, "insertControlEventBytes: no such track"}};
@@ -1769,6 +2086,11 @@ Result<NoteChange> setNoteKeyAcrossOctaves(Sequence& seq, std::size_t track, std
     change.keyAfter = newKey;
     (void)shifts;  // no bytes move in a tick-authoritative model
     return Result<NoteChange>{change, Error{}};
+  }
+  // MODEL-ONLY AKAO: the key is absolute and there is no byte stream to keep in octave state. Write the key
+  // and its pitch-class opcode directly; no 0xA5 insert, no size/length field, no cross-track offset shifts.
+  if (isModelOnlyAkao(seq)) {
+    return setNoteKey(seq, track, eventIndex, newKey);
   }
   if (track >= seq.tracks.size()) {
     return Result<NoteChange>{NoteChange{}, Error{Code::TrackOutOfRange, "setNoteKey: no such track"}};
@@ -1925,17 +2247,46 @@ Result<ControlEventEdit> moveControlEventToTick(Sequence& seq, std::size_t track
     return controlEditError(Code::UnsupportedValue,
                             "moveControlEvent: only a control event can be moved this way");
   }
-  // A BRANCH OR A COUNTED LOOP ADDRESSES THE STREAM BY BYTE OFFSET, so reordering the event's bytes
-  // underneath it would leave the branch pointing at whatever slid into its old place. The move is
-  // refused and named rather than worked around - the same rule `moveNoteStart` follows.
-  if (!reorderable(t)) {
-    return controlEditError(Code::UnsupportedValue,
-                            "moveControlEvent: track " + std::to_string(track + 1) +
-                                " carries a branch or a counted loop, which addresses the stream by "
-                                "byte offset; moving the event would reorder the bytes those offsets "
-                                "point at");
+  // MODEL-ONLY AKAO: ticks are authoritative, so a control move is a tick change and a stable reorder.
+  // Offsets are per-track event identities and do not move; there is no byte stream and no branch target
+  // to protect from a length-preserving reorder.
+  if (isModelOnlyAkao(seq)) {
+    Event moved = t.events[index];
+    const std::int32_t before = moved.tick;
+    const std::int32_t wanted = std::max<std::int32_t>(0, newTick);
+    if (wanted == before) {
+      ControlEventEdit edit;
+      edit.track = track;
+      edit.offset = offset;
+      edit.tickBefore = before;
+      edit.tickAfter = before;
+      edit.requestedTick = newTick;
+      edit.bytes = 1 + moved.operandBytes;
+      edit.offsetAfter = offset;
+      return Result<ControlEventEdit>{edit, Error{}};
+    }
+    t.events.erase(t.events.begin() + static_cast<std::ptrdiff_t>(index));
+    moved.tick = wanted;
+    // A control written on a note's tick precedes that note, so it applies to the note's attack.
+    std::size_t insertAt = t.events.size();
+    for (std::size_t i = 0; i < t.events.size(); ++i) {
+      if (t.events[i].tick > wanted ||
+          (t.events[i].tick == wanted && isTimedEvent(t.events[i]))) {
+        insertAt = i;
+        break;
+      }
+    }
+    t.events.insert(t.events.begin() + static_cast<std::ptrdiff_t>(insertAt), moved);
+    ControlEventEdit edit;
+    edit.track = track;
+    edit.offset = offset;
+    edit.tickBefore = before;
+    edit.tickAfter = wanted;
+    edit.requestedTick = newTick;
+    edit.bytes = 1 + moved.operandBytes;
+    edit.offsetAfter = offset;
+    return Result<ControlEventEdit>{edit, Error{}};
   }
-
   ControlEventEdit edit;
   edit.track = track;
   edit.offset = offset;
@@ -1960,6 +2311,16 @@ Result<ControlEventEdit> moveControlEventToTick(Sequence& seq, std::size_t track
   edit.tickAfter = snapped;
 
   if (snapped == edit.tickBefore) return Result<ControlEventEdit>{edit, Error{}};
+
+  // A BRANCH OR COUNTED LOOP BETWEEN THE OLD AND NEW POSITIONS would be reordered underneath its target.
+  // Markers elsewhere in the track are unaffected by this length-preserving reorder (the old whole-track
+  // guard refused every volume-node move on every FF7 song, because every FF7 track has a loop pair).
+  if (controlFlowMarkerBetween(t, edit.tickBefore, snapped, offset)) {
+    return controlEditError(Code::UnsupportedValue,
+                            "moveControlEvent: track " + std::to_string(track + 1) +
+                                " carries a branch or a counted loop between the old and new positions; "
+                                "moving the event would reorder the bytes those offsets point at");
+  }
 
   const Event moved = t.events[index];
   const std::uint32_t width = 1u + moved.operandBytes;

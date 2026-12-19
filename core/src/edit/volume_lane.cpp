@@ -1,5 +1,7 @@
 #include "akseq/edit/volume_lane.h"
 
+#include "akseq/edit/effect_lanes.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -17,18 +19,44 @@ std::vector<VolumePoint> volumeLane(const Sequence& sequence, std::uint8_t track
   current.tick = 0;
   points.push_back(current);
 
-  // A NEVERLAND (Lufia) DOCUMENT'S BYTES ARE NOT AKAO'S. This walk reads 0xA3 Volume / 0xA8 Expression /
-  // 0xA9 ExpressionFade by opcode; a Lufia stream stores short notes as `0x80 | note`, so bytes 0xA3, 0xA8
-  // and 0xA9 are ordinary short notes and reading them here invented a whole fictional level envelope on
-  // the Volume page. The lane the user sees for these documents is derived from the driver's own `$F1`
-  // command in effect_lanes.cpp; this low-level state walk has nothing honest to add, so it reports only
-  // the model's default level (127 x 127), which IS what the bridge starts the track on.
-  if (sequence.driver == akseq::codec::akao::SourceDriver::LufiaSnes) return points;
-  // A MEGA MAN X2 DOCUMENT'S BYTES ARE NOT AKAO'S EITHER (docs/237): the driver's own
-  // `$07` volume byte would collide with AKAO's 0xA3 family if read here. The lane the user
-  // sees is the effect-lanes walk's; this low-level state walk has nothing honest to add
-  // for a Capcom V3 document, exactly like the Lufia branch above.
-  if (sequence.driver == akseq::codec::akao::SourceDriver::CapcomSnes) return points;
+  // SOURCE-BYTE DIALECTS HAVE THEIR OWN VOLUME COMMANDS, whose bytes collide with AKAO's note/tie family.
+  // Read the lane from the SAME dialect walk the Volume tab draws (`effectLanes`, effect_lanes.cpp) so a
+  // LevelNode and the line cannot disagree. Lufia `$F1`, N-SPC `$ED/$E7`, Suzuki `$E2` and Capcom `$07`
+  // all land here; a document with no such command still reports only its default level.
+  if (sequence.driver == akseq::codec::akao::SourceDriver::NinSnes ||
+      sequence.driver == akseq::codec::akao::SourceDriver::SuzukiSnes ||
+      sequence.driver == akseq::codec::akao::SourceDriver::LufiaSnes ||
+      sequence.driver == akseq::codec::akao::SourceDriver::CapcomSnes) {
+    for (const EffectLane& lane : effectLanes(sequence, track)) {
+      if (lane.kind != EffectKind::Volume) continue;
+      for (std::size_t i = 0; i < lane.points.size(); ++i) {
+        const EffectPoint& point = lane.points[i];
+        VolumePoint converted;
+        converted.tick = point.tick;
+        converted.volume = std::clamp(point.value, 0, 127);
+        converted.expression = 127;
+        converted.volumeOffset =
+            point.offset != 0xFFFFFFFFu ? point.offset : 0xFFFFFFFFu;
+        converted.expressionOffset = (point.fadeStart || point.fadeEnd)
+                                        ? converted.volumeOffset
+                                        : 0xFFFFFFFFu;
+        converted.fadeStart = point.fadeStart;
+        converted.fadeEnd = point.fadeEnd;
+        converted.fadeTarget = point.fadeEnd
+                                   ? point.value
+                                   : (point.fadeStart && i + 1 < lane.points.size()
+                                          ? std::clamp(lane.points[i + 1].value, 0, 127)
+                                          : -1);
+        points.push_back(converted);
+      }
+      break;
+    }
+    if (points.size() > 1) {
+      std::stable_sort(points.begin(), points.end(),
+                       [](const VolumePoint& a, const VolumePoint& b) { return a.tick < b.tick; });
+    }
+    return points;
+  }
 
   // THE FADE IN FLIGHT. See the header for why this exists: a fade that is interrupted by the next
   // volume/expression event never lands, and drawing its landing point anyway put the polyline's
@@ -72,6 +100,7 @@ std::vector<VolumePoint> volumeLane(const Sequence& sequence, std::uint8_t track
   };
 
   for (const Event& e : sequence.tracks[track].events) {
+    if (e.category != akseq::codec::akao::Category::Control) continue;
     if (e.opcode != 0xA3 && e.opcode != 0xA8 && e.opcode != 0xA9) continue;
 
     // Close the fade in flight BEFORE this event is applied: at its own landing when this event is at or

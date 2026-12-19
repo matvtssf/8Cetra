@@ -261,6 +261,18 @@ bool isSourceByteDocument(const Sequence& sequence) noexcept {
   return sequence.driver != SourceDriver::Akao;
 }
 
+bool isModelOnlyAkao(const Sequence& sequence) noexcept {
+  return sequence.driver == SourceDriver::Akao && sequence.size == 0 && sequence.length == 0;
+}
+
+std::uint32_t nextSyntheticEventOffset(const Track& track) noexcept {
+  std::uint32_t highest = 0;
+  for (const Event& event : track.events) {
+    highest = std::max(highest, event.offset);
+  }
+  return highest == 0xFFFFFFFFu ? highest : highest + 1u;
+}
+
 SourceNoteResult moveSourceNote(Sequence& sequence, std::size_t trackIndex, std::size_t eventIndex,
                                 std::int32_t newStartTick) {
   SourceNoteResult result;
@@ -441,8 +453,10 @@ SourceNoteResult deleteSourceNote(Sequence& sequence, std::size_t trackIndex, st
   return result;
 }
 
-SourceNoteResult insertSourceNote(Sequence& sequence, std::size_t trackIndex, std::size_t afterIndex,
-                                  int key, std::int32_t tick, std::int32_t durationTicks) {
+namespace {
+
+SourceNoteResult insertSourceNoteImpl(Sequence& sequence, std::size_t trackIndex, std::size_t afterIndex,
+                                      int key, std::int32_t tick, std::int32_t durationTicks, bool growTimeline) {
   SourceNoteResult result;
   if (trackIndex >= sequence.tracks.size()) {
     result.detail = trackError(trackIndex, sequence.tracks.size());
@@ -453,8 +467,29 @@ SourceNoteResult insertSourceNote(Sequence& sequence, std::size_t trackIndex, st
     result.detail = "a note key must be inside 0..127";
     return result;
   }
-  const std::int32_t span = std::max<std::int32_t>(1, durationTicks);
+  std::int32_t span = std::max<std::int32_t>(1, durationTicks);
   const std::int32_t at = std::max<std::int32_t>(0, tick);
+  if (!growTimeline) {
+    // NON-GROWING INSERT: the note must fit in the existing gap. Clamp to the next timed event's start;
+    // refuse when it would overlap the previous timed event or when there is no room at all.
+    std::int32_t allowed = span;
+    for (const Event& event : track.events) {
+      if (!isTimed(event)) continue;
+      if (event.tick < at) {
+        if (event.tick + spanOf(event) > at) {
+          result.detail = "a note cannot be drawn over the previous note (no free gap)";
+          return result;
+        }
+      } else if (event.tick >= at && event.tick < at + allowed) {
+        allowed = event.tick - at;
+      }
+    }
+    if (allowed < 1) {
+      result.detail = "there is no room before the next note for the new note";
+      return result;
+    }
+    span = allowed;
+  }
 
   // THE TEMPLATE: the track's own nearest note, so the note byte/octave
   // context the stream established is reused instead of synthesised from a guess.
@@ -496,20 +531,40 @@ SourceNoteResult insertSourceNote(Sequence& sequence, std::size_t trackIndex, st
   note.tick = at;
   note.duration = span;
   note.deltaTime = span;
-  note.offset = 0;  // synthesized: never a branch target (see the header)
+  // Synthesized: never a branch target, and a unique identity so an offset lookup cannot land on the
+  // first decoded event at offset 0.
+  note.offset = nextSyntheticEventOffset(track);
 
-  // THE TIMELINE GROWS: every later event moves by the inserted length, which is the same rule the AKAO insert
-  // path uses and keeps the model's absolute ticks consistent with the writer's forward-only stream.
-  for (Event& event : track.events) {
-    if (event.tick >= at) event.tick += span;
+  // EXPLICIT INSERT GROWS THE TIMELINE; the pencil/duplicate variant leaves every later tick where it was.
+  if (growTimeline) {
+    for (Event& event : track.events) {
+      if (event.tick >= at) event.tick += span;
+    }
   }
   const std::size_t position = insertSorted(track, note);
   shiftBranchesForInsert(track, position);
-  track.endTick += span;
+  if (growTimeline) {
+    track.endTick += span;
+  } else {
+    track.endTick = std::max(track.endTick, at + span);
+  }
   result.okValue = true;
   result.eventIndex = position;
-  result.detail = "note inserted at tick " + std::to_string(at);
+  result.detail = std::string(growTimeline ? "note inserted at tick " : "note placed at tick ") +
+                  std::to_string(at);
   return result;
+}
+
+}  // namespace
+
+SourceNoteResult insertSourceNote(Sequence& sequence, std::size_t trackIndex, std::size_t afterIndex,
+                                  int key, std::int32_t tick, std::int32_t durationTicks) {
+  return insertSourceNoteImpl(sequence, trackIndex, afterIndex, key, tick, durationTicks, true);
+}
+
+SourceNoteResult insertSourceNoteInPlace(Sequence& sequence, std::size_t trackIndex, std::size_t afterIndex,
+                                         int key, std::int32_t tick, std::int32_t durationTicks) {
+  return insertSourceNoteImpl(sequence, trackIndex, afterIndex, key, tick, durationTicks, false);
 }
 
 SourceNoteResult splitSourceNote(Sequence& sequence, std::size_t trackIndex, std::size_t eventIndex,
@@ -533,7 +588,7 @@ SourceNoteResult splitSourceNote(Sequence& sequence, std::size_t trackIndex, std
   tail.tick = splitTick;
   tail.duration = end - splitTick;
   tail.deltaTime = end - splitTick;
-  tail.offset = 0;  // synthesized continuation
+  tail.offset = nextSyntheticEventOffset(track);  // synthesized continuation, unique identity
   track.events[eventIndex].duration = splitTick - start;
   track.events[eventIndex].deltaTime = splitTick - start;
   const std::size_t position = insertSorted(track, tail);

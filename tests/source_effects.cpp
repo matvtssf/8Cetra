@@ -201,8 +201,14 @@ int main() {
           "refusal: an AKAO document is not handled by the source-dialect path");
     Sequence nes = makeSequence();
     nes.driver = SourceDriver::Nes;
-    check(!deleteSourceEffect(nes, 0, EffectKind::Volume).ok(),
-          "refusal: an unwired driver's command table is named");
+    check(deleteSourceEffect(nes, 0, EffectKind::Volume).ok() &&
+              countMnemonic(nes, 0, "Volume") == 0,
+          "the NES model's Volume events are removable");
+    Sequence nesPan = makeSequence();
+    nesPan.driver = SourceDriver::Nes;
+    const SourceEffectResult noNesPan = deleteSourceEffect(nesPan, 0, EffectKind::Pan);
+    check(!noNesPan.ok() && noNesPan.detail.find("mono") != std::string::npos,
+          "refusal: the NES 2A03 is mono and has no pan command");
   }
 
   std::printf("source effects: %d check(s), %d failure(s)\n", g_checks, g_failures);

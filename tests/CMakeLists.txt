@@ -2744,6 +2744,11 @@ target_link_libraries(archive_reader PRIVATE akseq_core)
 target_compile_options(archive_reader PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME archive_reader COMMAND archive_reader)
 
+add_executable(music_editing_bughunt music_editing_bughunt.cpp)
+target_link_libraries(music_editing_bughunt PRIVATE akseq_core)
+target_compile_options(music_editing_bughunt PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME gate_music_editing_bughunt COMMAND music_editing_bughunt)
+
 find_package(Qt6 QUIET COMPONENTS Core Gui Widgets Svg)
 if(Qt6_FOUND AND TARGET akseq-qt)
   add_executable(gate_ui_hscroll

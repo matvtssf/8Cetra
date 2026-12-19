@@ -540,9 +540,9 @@ int main() {
     // that states none - the default capability - is not offered those two tabs. Every other effect keeps
     // its row, so an unused one can still be added. This pin read "one row per effect" for EVERY source and
     // was red from that commit to 2026-12-05.
-    constexpr std::size_t kGatedRows = 2;  // Cutoff, Resonance
+    constexpr std::size_t kGatedRows = 4;  // Cutoff, Resonance (and the Capcom-only LfoRate/Portamento)
     check(rows.size() == static_cast<std::size_t>(akseq::edit::EffectKind::Count) - kGatedRows,
-          "the AKAO rack has one row per effect except the gated cutoff and resonance rows, so an unused "
+          "the AKAO rack has one row per effect except the gated filter and Capcom-only rows, so an unused "
           "effect can still be added");
     const auto trackerRows =
         akseq::edit::effectRack(seq, 0, nullptr, akseq::edit::FilterCapability::Tracker);
@@ -552,9 +552,9 @@ int main() {
       cutoffSeen = cutoffSeen || row.kind == akseq::edit::EffectKind::Cutoff;
       resonanceSeen = resonanceSeen || row.kind == akseq::edit::EffectKind::Resonance;
     }
-    check(trackerRows.size() == static_cast<std::size_t>(akseq::edit::EffectKind::Count) && cutoffSeen &&
+    check(trackerRows.size() == static_cast<std::size_t>(akseq::edit::EffectKind::Count) - 2 && cutoffSeen &&
               resonanceSeen,
-          "a source that states a filter (Impulse Tracker) gets the full rack, cutoff and resonance included");
+          "a source that states a filter (Impulse Tracker) gets the rack with cutoff and resonance included");
     bool vibrato = false, reverb = false, pan = false, velocity = false, slur = false, legato = false, pitchWheel = false;
     for (const auto& row : rows) {
       using akseq::edit::EffectKind;

@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "akseq/edit/volume_lane.h"
+#include "akseq/codec/snes/mmx2_to_akao.h"  // mmx2VolumeScalarFor: the driver's own volume curve
 
 namespace akseq::edit {
 
@@ -1112,9 +1113,15 @@ struct CapcomLanes {
         e.mnemonic != nullptr ? std::string_view(e.mnemonic) : std::string_view();
     if (m == "Volume") {
       out.volumeUsed = true;
-      // The Capcom volume byte is 0..255 and goes through the driver's 17-point curve; the
-      // Volume tab already exists for this driver. Its lane is left to the byte's own tab
-      // conventions rather than inventing a halved value here.
+      // The Capcom volume byte is 0..255 and goes through the driver's own 17-point curve. The
+      // lane is in the model's 0..127 volume cell (the Volume page's value axis); the node keeps
+      // the dialect's raw 0..255 operand so an edit writes the value the driver expects.
+      if (e.operandBytes >= 1) {
+        const int scalar = akseq::codec::snes::mmx2VolumeScalarFor(e.raw[0]);
+        const int level = static_cast<int>(
+            std::lround(static_cast<double>(std::clamp(scalar, 0, 255)) * 127.0 / 255.0));
+        addPoint(EffectKind::Volume, e.tick, level, e.offset);
+      }
     } else if (m == "Pan") {
       out.panUsed = true;
     } else if (m == "Lfo") {

@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <string_view>
 
 #include "akseq/edit/volume_lane.h"
 
 namespace akseq::edit {
 
 namespace {
+
+using akseq::codec::akao::Event;
 
 constexpr std::uint32_t kNoOffset = 0xFFFFFFFFu;
 
@@ -113,13 +116,13 @@ bool sequenceCameFromSnesDriver(const Sequence& sequence) noexcept {
 
 std::vector<LevelNode> levelNodes(const Sequence& sequence, std::uint8_t track) {
   std::vector<LevelNode> nodes;
-  // NO TYPED LEVEL NODES FOR A NEVERLAND DOCUMENT. `volumeLane` below is an AKAO-opcode walk (0xA3/0xA8/
-  // 0xA9); in a Lufia stream those bytes are ordinary short notes (short notes are `0x80 | note`), so the
-  // nodes would be a fiction. The Volume page's LANE for these documents comes from the driver's own `$F1`
-  // command (effect_lanes.cpp), and it is the honest picture until a Neverland node extractor exists - an
-  // empty node list is exactly what the N-SPC pages already report.
-  if (sequence.driver == akseq::codec::akao::SourceDriver::LufiaSnes) return nodes;
   const std::vector<VolumePoint> points = volumeLane(sequence, track);
+  // A Lufia document with no `$F1` volume command has no level nodes to offer (the historical empty-list
+  // contract the Lufia audit pins); once a dialect volume command exists, volumeLane reports it and the
+  // nodes below are its editable handles.
+  if (sequence.driver == akseq::codec::akao::SourceDriver::LufiaSnes && points.size() <= 1) {
+    return nodes;
+  }
   nodes.reserve(points.size());
 
   // The index of the ramp the walk is inside, so its landing/cut can inherit its shape and length. -1 when no
@@ -138,7 +141,6 @@ std::vector<LevelNode> levelNodes(const Sequence& sequence, std::uint8_t track) 
     // THE EFFECTIVE LEVEL, computed exactly as effect_lanes.cpp does for the lane the page draws: one
     // definition of "effective" in the model, so the node's number and the line's y cannot disagree.
     node.effective = (point.volume * point.expression) / 127;
-
     const bool isTickZeroDefault = i == 0 && !point.fadeStart && !point.fadeEnd &&
                                    point.volumeOffset == kNoOffset && point.expressionOffset == kNoOffset;
     if (isTickZeroDefault) {
@@ -191,6 +193,33 @@ std::vector<LevelNode> levelNodes(const Sequence& sequence, std::uint8_t track) 
       applyKind(node, kind);
       node.shape = LevelNodeShape::Set;
       node.offset = kind == LevelNodeKind::VolumeSet ? point.volumeOffset : point.expressionOffset;
+    }
+
+    // A SOURCE DIALECT'S VOLUME OPERAND HAS ITS OWN SCALE (N-SPC 0..255, Capcom 0..255, Lufia 0..127).
+    // `effective` stays in the drawn 0..127 cell so the glyph sits on the line; `volume` is the raw editable
+    // operand the field editor shows and `setControlEventOperand` writes back. Find it by the event offset
+    // the point already carries, so the node and the lane point cannot name different commands.
+    if (sequence.driver != akseq::codec::akao::SourceDriver::Akao &&
+        node.offset != kNoOffset && track < sequence.tracks.size()) {
+      for (const Event& event : sequence.tracks[track].events) {
+        if (event.offset != node.offset || event.mnemonic == nullptr) continue;
+        const std::string_view mnemonic(event.mnemonic);
+        if ((sequence.driver == akseq::codec::akao::SourceDriver::NinSnes ||
+             sequence.driver == akseq::codec::akao::SourceDriver::SuzukiSnes) &&
+            event.category == akseq::codec::akao::Category::Control && mnemonic == "Volume" &&
+            event.operandBytes >= 1) {
+          node.volume = sequence.driver == akseq::codec::akao::SourceDriver::SuzukiSnes
+                            ? static_cast<int>(event.raw[0] & 0x7F)
+                            : static_cast<int>(event.raw[0]);
+        } else if (sequence.driver == akseq::codec::akao::SourceDriver::LufiaSnes &&
+                   mnemonic == "vol" && event.operandBytes >= 2) {
+          node.volume = static_cast<int>(event.raw[1]);
+        } else if (sequence.driver == akseq::codec::akao::SourceDriver::CapcomSnes &&
+                   mnemonic == "Volume" && event.operandBytes >= 1) {
+          node.volume = static_cast<int>(event.raw[0]);
+        }
+        break;
+      }
     }
 
     nodes.push_back(node);
