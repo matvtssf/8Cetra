@@ -809,3 +809,51 @@ What is therefore needed to land §200.7: (1) write the Player's step law as one
 rate, (2) derive the native root from that equation rather than from the key fold, (3) re-run the chroma
 comparison with a ≤1 semitone gate. The comparison machinery exists (this round's opt-in `AKSEQ_N64_AB_WAV`
 dump renders the native path to `<song>-native.wav` beside the PlayStation one).
+
+## 200.16 Item 6, the same-channel retrigger click: the next note was overwriting its track's release voice (2026-12-18)
+
+**The user's report.** "For the N64 driver, I'm hearing some clicks, when notes get cut off ... if the notes in
+the channels are cutting it off (I believe we need to have the release ADSR playing for N64 to avoid clicks."
+That is item 6 from §200 again, now on the N64 engine (`kN64Playback.rendererBuilt = true`) rather than the PS1
+fallback.
+
+**Mechanism, measured in the engine's own voice table.** `SdspEngine::startNote` first looked at the voice slot
+whose index equals the plan track (`voices_[note.track]`). It accepted that slot if it was free **or if it was
+in the Release stage on the same track**, and then did `*target = Voice{}` - resetting the envelope to 0 and
+re-attacking the new note in the same slot. Every note that ends at the same tick the next note on its channel
+starts (the normal sequential case) had its release tail cancelled at whatever level it had reached; with 23
+free voices in the 24-note pool. That is a discontinuity in the waveform at every channel retrigger - the
+click. The N64 driver itself releases the previous note and allocates ANOTHER note from the pool (docs/190
+§190.1).
+
+**Fix.** The preferred-slot release reclaim is now restricted to the fixed-slot 8-voice S-DSP hardware target
+(`!weightedAuxSend && maxVoices <= 8`, each track = one DSP voice). Dynamic-pool engines (N64 16/24/44, IT 256,
+the software mixers) allocate a free voice so the release tail keeps sounding until its envelope ends; only a
+genuinely exhausted pool runs the steal rule. The same predicate already existed for the 8-voice "replace own
+active note" branch two blocks below.
+
+**Gate [M] - `tests/n64_playback.cpp` section [12] (fixture-free).** One track: note at tick 0 for 12 ticks
+(release 0.5 s), next note on the same track at tick 24 - inside that release. With 24 voices the engine must
+report TWO sounding voices, 0 notes stolen, and slot 0 still mid-release at 20 ms after the second note. On
+the pre-fix engine the same probe prints `sounding voices 1 (stolen 0), slot0 env 1.000` (the new note's
+attack replaced the tail) and fails both checks; after the fix it prints `sounding voices 2 (stolen 0), slot0
+env 0.710`. The probe reads the live voice table (`N64Renderer::soundingVoiceCount/voiceView/status`), not an
+aggregate.
+
+**One adjacent regression repaired in the same change.** `sdsp_engine.cpp`'s S-DSP 14-bit pitch-register
+clamp ([1/4096, $3FD0/4096]) was applied to every non-MMX2 engine by `181b23aa`, including the software
+engines. That is why `n64_playback` [9] was failing on HEAD before this change (key 84 measured 1278 Hz, 2.9x
+key 60, instead of 1764 Hz, 4x): the N64 engine has no S-DSP register and must keep its high-key headroom,
+and the software mixers already carry their own `maxPitchStep` (512x for IT). The register clamp now applies
+only when the source/target driver is an S-DSP hardware family (`config::isSdspHardwareVersion`); other engines
+clamp `target->step` to `maxPitchStep` (default 64) as before `181b23aa`. After: key 84=1764.1 Hz, 96=3528.2,
+108=7056.3, [9] passes.
+
+**Verification [M].**
+- `build-ui\tests\n64_playback.exe` with `AKSEQ_N64_DIR=<repo>`: **PASS, 163 checks, 0 failures** (includes
+  the real SM64 render and the OoT bytes-route section; the OoT census section still skips - that fixture is
+  absent).
+- `hub_planner` 256 passed; `n64_conker` 463 passed; `mmx2_spc` all checks passed (`mmx2_spc` is the S-DSP
+  hardware side of the pitch-clamp split).
+- `n64_oot_bugs` skipped (exit 3): its extracted OoT census fixture is not on this machine, so the shippable
+  path was verified by the fixture-free synthetic gate and `n64_playback`'s real SM64 section.

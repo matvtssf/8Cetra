@@ -3,6 +3,7 @@
 #include "akseq/play/sdsp_engine.h"
 
 #include "akseq/chip/snes_gain.h"
+#include "akseq/config/driver.h"
 #include "akseq/chip/snes_gaussian.h"
 #include "akseq/hub/envelope_matrix.h"
 #include "akseq/play/akao_bank.h"
@@ -944,7 +945,15 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   Voice* target = nullptr;
   if (note.track >= 0 && static_cast<std::size_t>(note.track) < voices_.size()) {
     Voice& preferred = voices_[static_cast<std::size_t>(note.track)];
-    if (!preferred.active || (preferred.track == note.track && preferred.stage == Voice::Stage::Release)) {
+    // ONLY THE FIXED-SLOT S-DSP TARGET MAY RECLAIM ITS TRACK'S OWN RELEASING VOICE (the user's 2026-11-13
+    // "release ADSR on the same channel clicks" report, docs/190 §190.1). On the 8-voice S-DSP hardware each
+    // track IS one DSP voice, so a retrigger has nowhere else to go. A dynamic-pool target - N64's 16/24/44
+    // note pool, IT's 256, the software mixers - has free voices and MUST allocate one: overwriting the
+    // track's releasing slot reset the envelope to 0 mid-release, cutting the tail at whatever level it had
+    // reached (a step, the audible click) and making the next same-channel note cancel the release.
+    const bool fixedTrackSlots = !config_.weightedAuxSend && config_.maxVoices <= 8;
+    if (!preferred.active ||
+        (fixedTrackSlots && preferred.track == note.track && preferred.stage == Voice::Stage::Release)) {
       target = &preferred;
     }
   }
@@ -1063,16 +1072,31 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
                  std::pow(2.0, (note.pitch - static_cast<double>(sample.rootKey)) / 12.0) *
                  std::pow(2.0, static_cast<double>(sample.tuneCents) / 1200.0);
   // For Capcom SNES (MMX2), defer 14-bit wrap & $0D64 quantization until render() after vibrato and slides
-  // modulate the unwrapped pitch, matching hardware $0CE6..$0D7E. Other SNES drivers retain [1/4096, $3FD0/4096].
+  // modulate the unwrapped pitch, matching hardware $0CE6..$0D7E. Other S-DSP HARDWARE drivers retain the
+  // 14-bit register range [1/4096, $3FD0/4096]. A software engine (N64 RSP, the IT/GC/PS2/NDS mixers) has no
+  // S-DSP pitch register: clamping it at 4x flattened N64's high keys (tests/n64_playback [9] failed at
+  // 0x3FD0/4096 with key 84 at only 2.9x) and ignored the engine's own `maxPitchStep` (512x for IT).
   const bool mmx2 = isCapcomSnesDriver(config_.targetDriver) ||
                     isCapcomSnesDriver(schedule_.sourceDriver);
+  const auto isSdspHardwareDriver = [](const std::string& id) {
+    if (id.empty()) return true;  // the engine's own default plan is the S-DSP shape
+    const config::MusicSystemDriver* driver = config::driverById(id);
+    return driver == nullptr || config::isSdspHardwareVersion(driver->akaoVersion);
+  };
+  const bool sdspHardware = isSdspHardwareDriver(config_.targetDriver) ||
+                            isSdspHardwareDriver(schedule_.sourceDriver);
   double baseStep32k = target->step * (config_.sampleRate / 32000.0);
   if (mmx2) {
     baseStep32k = std::max(1.0 / 4096.0, baseStep32k);
-  } else {
+  } else if (sdspHardware) {
     constexpr double kMaxPitchRegister = 0x3FD0 / 4096.0;
     constexpr double kMinPitchRegister = 1.0 / 4096.0;
     baseStep32k = std::clamp(baseStep32k, kMinPitchRegister, kMaxPitchRegister);
+  } else {
+    // THE SOFTWARE MIXER'S OWN STEP CEILING (the pre-181b23aa law): source samples per output frame.
+    const double maxStep = config_.maxPitchStep > 1.0 ? config_.maxPitchStep : 64.0;
+    target->step = std::clamp(target->step, 1.0 / 64.0, maxStep);
+    baseStep32k = target->step * (config_.sampleRate / 32000.0);
   }
   target->baseStep32k = baseStep32k;
   target->step = baseStep32k * (32000.0 / config_.sampleRate);

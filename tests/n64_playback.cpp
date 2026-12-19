@@ -1208,6 +1208,96 @@ void runN64PriorityAndPoolSection() {
   }
 }
 
+// ---- [12] THE SAME-CHANNEL RELEASE TAIL (fixture-free) -----------------------------------------------
+//
+// THE USER'S 2026-12-18 REPORT: "For the N64 driver, I'm hearing some clicks, when notes get cut off ... if the
+// notes in the channels are cutting it off (I believe we need to have the release ADSR playing for N64 to avoid
+// clicks".  On the N64 the note pool keeps a keyed-off note sounding its release while the next note on the same
+// channel allocates another note (docs/190 §190.1).  This engine's `startNote` looked up the track's PREFERRED
+// voice slot first and accepted it when it was in the Release stage, then overwrote it - so the next note on the
+// channel cut the previous note's release at whatever level it had reached (a step = a click) even with 23 free
+// voices.  `buildReleaseFixture`'s note ends at tick 12; the second note starts at tick 24, inside that release.
+// The check reads the LIVE voice table: two voices must be sounding (the release tail + the new note), the tail's
+// envelope must still be mid-release, and no voice may be stolen.  With the preferred-slot reclaim the engine
+// reports ONE sounding voice and the release envelope has been reset into the new note's attack, so this fails.
+void runN64ReleaseTailSection() {
+  std::printf("== [12] fixture-free: a same-channel next note keeps the previous release tail ==\n");
+  play::HubSchedule schedule;
+  schedule.ticksPerQuarter = 48;
+  schedule.lengthTicks = 96;
+  schedule.tempoMap.push_back(hub::HubTempoPoint{0, 120.0});
+  play::ScheduleTrack track;
+  track.id = 0;
+  track.endTick = 96;
+  const auto addNote = [&track](std::int32_t startTick, std::int32_t durationTicks, double pitch) {
+    play::ScheduleNote note;
+    note.track = 0;
+    note.startTick = startTick;
+    note.durationTicks = durationTicks;
+    note.pitch = pitch;
+    note.velocity = 1.0;
+    note.program = 0;
+    note.instrumentId = "psx:smp:0";
+    track.notes.push_back(note);
+  };
+  addNote(0, 12, 60.0);   // 0.125 s: key-off at tick 12
+  addNote(24, 12, 64.0);  // 0.250 s: starts while the first note's 0.5 s release is still sounding
+  hub::HubAdsrLane lane;
+  lane.tick = 0;
+  lane.attackSeconds = 0.0001;
+  lane.decaySeconds = 0.0;
+  lane.sustainLevel = 1.0;
+  lane.releaseSeconds = 0.5;
+  track.envelopes.push_back(lane);
+  schedule.tracks.push_back(std::move(track));
+  hub::HubInstrument instrument;
+  instrument.id = "psx:smp:0";
+  hub::HubRegion region;
+  region.lowKey = 0;
+  region.highKey = 127;
+  region.sample = "psx:smp:0";
+  instrument.regions.push_back(region);
+  schedule.instruments.push_back(std::move(instrument));
+  hub::HubSample sample;
+  sample.id = "psx:smp:0";
+  sample.encoding = "pcm_s16";
+  sample.sampleRate = 44100;
+  schedule.samples.push_back(std::move(sample));
+
+  play::N64RendererConfig config;
+  config.sampleRate = 44100;
+  config.maxVoices = 24;  // OoT/MM's note pool: plenty of free voices for the release tail
+  config.material = buildReleaseMaterial();
+  config.reverbSendGain = 0.0f;
+  play::N64Renderer renderer(config);
+  std::string error;
+  check(renderer.configureFromPlan(schedule, &error),
+        "12: the same-channel fixture plan configures: " + error);
+  const std::uint64_t tick24 = renderer.frameAtTick(24);
+  const std::uint64_t probeFrame = tick24 + 882;  // 20 ms after the second note starts
+  constexpr std::size_t kBlock = 16;
+  std::vector<float> left(kBlock, 0.0f);
+  std::vector<float> right(kBlock, 0.0f);
+  std::uint64_t rendered = 0;
+  while (rendered + kBlock <= probeFrame) {
+    std::fill(left.begin(), left.end(), 0.0f);
+    std::fill(right.begin(), right.end(), 0.0f);
+    renderer.render(left.data(), right.data(), kBlock);
+    rendered += kBlock;
+  }
+  std::printf("  release tail: at %.3f s sounding voices %zu (stolen %zu), slot0 env %.3f\n",
+              static_cast<double>(rendered) / 44100.0, renderer.soundingVoiceCount(),
+              renderer.status().notesStolen, renderer.voiceView(0).envelope);
+  checkEq(static_cast<long long>(renderer.soundingVoiceCount()), 2,
+          "12: the new note allocates a second voice instead of overwriting the release tail");
+  checkEq(static_cast<long long>(renderer.status().notesStolen), 0,
+          "12: no voice is stolen: the pool had free voices");
+  check(renderer.voiceView(0).active && renderer.voiceView(0).envelope > 0.2 &&
+            renderer.voiceView(0).envelope < 0.99,
+        "12: the keyed-off voice is still mid-release (envelope " +
+            std::to_string(renderer.voiceView(0).envelope) + ")");
+}
+
 void runN64PitchAndReverbSection() {
   std::printf("== [9] fixture-free: N64 pitch accuracy, high-key headroom, and reverb sends ==\n");
   constexpr double kPi = 3.14159265358979323846;
@@ -2043,6 +2133,7 @@ int main() {
   runN64PitchAndReverbSection();
   runN64LoopKernelSection();
   runN64PriorityAndPoolSection();
+  runN64ReleaseTailSection();
   if (gFailures != 0) {
     std::printf("n64_playback: FAIL - %d check(s), %d failure(s) (fixture-free sections)\n", gChecks,
                 gFailures);
