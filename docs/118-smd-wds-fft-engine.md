@@ -544,8 +544,9 @@ Notes that the table alone hides (all [C], addresses in the round artefact):
 * **Percussion** `0xAE`/`0xAF` toggle `T+0x00` bit 4; in percussion mode the note's **KEY**
   (`octave*12 + d/19`, the value the note handler passes the voice path in `$a2`) indexes the 4-byte drum
   entry table (`S+0x0C`), whose entry is `[program, pitch key, pan/?, volume]` (§6.3, §7.10 — the status
-  byte is a plain velocity and is NOT the selector; a key with no kit entry reads a zeroed slot, i.e. a
-  silent key-on). `0xB2`/`0xB3` manual key-on/off; `0xFF` waits for ENVX to reach zero before stopping.
+  byte is a plain velocity and is NOT the selector; a key with no kit entry reads a zeroed slot: bank
+  program 0, pitch 0, pan 0 with the status velocity — not silent; docs/242). `0xB2`/`0xB3` manual
+  key-on/off; `0xFF` waits for ENVX to reach zero before stopping.
 
 ### 6.3 WDS sample banks, instruments, samples and percussion
 
@@ -656,9 +657,13 @@ VOLL   = (Lgain * amp) >> 15 ; VOLR = (Rgain * amp) >> 15
 Measured with pan 64 and velocity 127: **`VOLL = floor(0.69759 · v · vel)`** — v = 1 → 88,
 2 → 177, 16 → 1,417, 64 → 5,670, 127 → 11,251 [M]. `0xE0` sets, `0xE1` offsets the 8.24 channel
 volume; **velocity is a pure linear multiplier** (it never touches ADSR/SSA/PITCH — measured) [M].
+The mixer loads the high **signed** halfword of the 8.24 volume (`(s16)(v << 8)` at 0x8003EC58), so
+`0xE0`/ramp operands **0x80..0xFF are negative and clamp to silence**, not to 127; the `0xE1`
+handler ANDs `0x7FFFFFFF` (`0x8003DB70`), so the effective byte is `(volume + s8) & 0x7F`.
 
 * **AKAO conversion:** `0xA3`/`0xA8` direct (the model's volume×expression is the same product);
-  velocity goes to the model's `NoteVelocities` side table. Error ≤ 0.5/127 volume unit (~0.6%).
+  the source note's status byte is its velocity and is carried as `0xA8 Expression`. Error ≤ 0.5/127
+  volume unit (~0.6%).
 * `0xA6`/`0xA7` are the *sequence* master volume (S+0x70) — song-level, never used by the corpus.
 
 ### 7.2 Volume slide `0xE2`
@@ -666,9 +671,14 @@ volume; **velocity is a pure linear multiplier** (it never touches ADSR/SSA/PITC
 `step = ((s8 target << 24) − current) / dur` in 8.24; applied **once per VSync frame**.
 Measured `e0 127, e2 20 10`: VOLL 8,859 at the onset, then −242 per 735 samples for 32 updates [M].
 
-* **AKAO:** `0xA9` volume slide; `frames → ticks` via `round(dur·BPM/75)` (≤ 0.5 tick error).
-  Approximate because the target steps per tick, not per 60 Hz frame.
-* `0xF8` (3-op volume ramp) arms the same step machinery with a start value; also `0xA9`.
+* **AKAO:** a tick-stepped run of `0xA3 Volume` events on the **volume** lane (NOT `0xA9`
+  ExpressionFade, which changes `0xA8 Expression`/velocity and left `0xA3` stale); `frames → ticks`
+  via `round(dur·BPM/75)` (≤ 0.5 tick error). Approximate because the target steps per tick, not per
+  60 Hz frame. A later `0xE0`/`0xE1`/`0xE2`/`0xF8` **replaces** the running step state, so a
+  converter must not pre-emit a whole ramp past the next source event (Awakening track 2's four
+  0xE2 slides overlap that way).
+* `0xF8` (3-op volume ramp) arms the same step machinery from a start value; the start and target
+  are both channel volume (`0xA3`), with the same tick-stepped conversion.
 
 ### 7.3 Tremolo `0xE3` (depth) / `0xE4` (length) / `0xE5` (form-select)
 
@@ -811,12 +821,26 @@ same mechanism as AKAO's slur (`0xCC`/`0xCD`), so the conversion is direct for F
 ### 7.10 Percussion `0xAE`/`0xAF`
 
 In percussion mode the note's **KEY** (`octave*12 + d/19`) indexes the drum table and the note's program is
-ignored; one entry = one instrument record + written pitch + written velocity, read from the record's bytes
-1–4. The **status byte is a plain velocity** and is not the selector: the note handler stores it as velocity
-(`T+0x6C`/`0x76`) and hands the computed KEY in `$a2` to the percussion note-on (`0x8003CC84`), which masks
-it and indexes `runtime_table + key*4`; the loader (`0x8003B0AC`) wrote each record at
-`runtime_table + record.note*4`. A key with no record reads the zeroed slot: instrument 0, pitch 0,
-volume 0 — a silent key-on.
+ignored; the **status byte is a plain velocity** and is not the selector: the note handler stores it as
+velocity (`T+0x76`, `0x8003C780`) and hands the computed KEY in `$a2` to the percussion note-on
+(`0x8003CC84`), which masks it and indexes `runtime_table + key*4`; the loader (`0x8003B0AC`) wrote each
+record at `runtime_table + record.note*4`.
+
+**The 5-byte record's fields (corrected 2026-12-18 from the driver code and the oracle):**
+
+```
+record +0 note answered by (MIDI key)
+record +1 instrument index        -> runtime entry byte 0, loaded at 0x8003CCA4/0x8003E5BC
+record +2 pitch key (60 = unity)  -> runtime entry byte 1, added at 0x8003CCB0
+record +3 level byte              -> runtime entry byte 2, NEVER READ (0x78 in all 147 corpus records)
+record +4 pan                     -> runtime entry byte 3, written to T+0x74 (pan) << 8 at 0x8003CCD4/CCDC
+```
+
+The note-on does **not** write velocity: the note's status byte stays its velocity at `T+0x76`, and
+record+4 is a **pan** (0..127), not a volume/velocity. A key with no record reads the zeroed runtime
+entry: instrument 0 (of the track's current bank), pitch key 0, pan 0 — with the note's status byte
+still its velocity. It is therefore a **bank-program-0 key-on at pitch 0 / pan 0**, not a silent one
+(see docs/242).
 
 **[Correction, 2026-11-13]** This section previously claimed the *status byte* selects the drum, citing the
 measurement quoted below. That measurement used synthetic percussion notes whose KEYS were 60..67, which
@@ -825,8 +849,10 @@ zeroed slot, so the constant **SSA 9216, PITCH 5424** output is evidence of the 
 velocity selection. Re-measured on the corpus: **749/749** of 119's percussion notes have a KEY equal to a
 kit record's note byte (50×121, 52×561, 53×56, 55×11), and matching by status byte instead coincides with a
 record in only 56/749; across all 23 kits the key match is complete except one note each in 108a/108b (key
-76, no record — silent). Consequence for the importer: select the record whose `note` equals the note's
-KEY; a key with no record is a silent key-on, counted, never clamped onto another record.
+76, no record — the zeroed slot, which the 2026-12-18 audit shows selects bank program 0 / pitch 0 /
+pan 0 with the note's status velocity, not silence). Consequence for the importer: select the record
+whose `note` equals the note's KEY; a key with no record reads the zeroed slot (counted, never clamped
+onto another record).
 
 **AKAO:** `0xEC`/`0xED` or `FE 04/05` cannot carry a per-key kit from another engine; bake drums as `A1`
 programs (audibly correct) and report the drum-mode events.
@@ -1292,7 +1318,7 @@ the model without a row in §12.2 would be an incomplete deliverable — there i
 | U-3 | **`0xD6` key-slide duration/step law** — the PITCH sweep is measured, its duration source is not located. | §7.5 [M]/[U] | disassembly of the flag-bit-2 post-processing path, or a sweep of the follow-on note lengths |
 | U-4 | **`0xC9`/`0xCA` musical meaning** (the two "mode" ADSR operations) — register deltas are exact; which envelope parameter they name is inferred. | §7.6 [M]/[U] | the same trace against an instrument whose envelope fields are all distinct |
 | U-5 | **The musical tempo constant.** `BPM = 1.2236·t` with `C ≈ 45,050 ± 350`; the driver-side base at `seq+0x66` is not in the SMD header. The VGMTrans constant (`1.1743·t`) is 4% low. | §7.8 [M] | a long very-slow trace (t = 32) to tighten C; then state C exactly |
-| U-6 | **Percussion table → drum mapping.** **CLOSED 2026-11-13** (the only correction needed was the selector): the loader (`0x8003B0AC`) writes `runtime_table[record.note]` and the note-on (`0x8003CC84`) indexes it with the note's KEY; the "status byte" claim in §7.10 was a zeroed-slot misread and is corrected there. The entry→(SSA,PITCH,ADSR,level) law is the record's own bytes (instrument/pitch/volume; pan unread). | §6.3, §7.10 [M] | — |
+| U-6 | **Percussion table → drum mapping.** **CLOSED 2026-11-13** (selector) and **2026-12-18** (field order): the loader (`0x8003B0AC`) writes `runtime_table[record.note]` and the note-on (`0x8003CC84`) indexes it with the note's KEY; the "status byte" claim in §7.10 was a zeroed-slot misread. The note-on reads record bytes 1/2/4 as instrument/pitch/pan (record+4 -> T+0x74); record+3 is unread, and velocity stays the note status byte at T+0x76. A missing key reads the zeroed entry: bank program 0 / pitch 0 / pan 0, status velocity. | §6.3, §7.10, docs/242 [M] | — |
 | U-7 | **`0xA9 SET62` and `0xAD DETUNE`** write track bytes with no consumer found in the driver region; `0xB8` writes sequence bytes then calls the game's SE manager. | §6.2 [C]/[U] | a wider xref search (the game-side module is not in the PSF image) |
 | U-8 | **Loop-replay convention.** Our decoder stops at the first infinite-loop wrap; VGMTrans emits one more iteration (10 songs differ in total count, all tails; every onset matches). 202 track 1 goes one short repeat *further* than VGMTrans. | §9 [M] | one synthetic infinite-loop probe traced through the real driver to a stop, defining the model's unroll rule |
 | U-9 | **Two songs have 25 tracks and the SPU has 24 voices.** How the driver maps 25 track structs onto voices (voice number = track index in `0xAA`/allocator path) is not fully traced; the model does not need it, bit-exact voice assignment would. | §4, §8 [M]/[U] | the allocator path `0x8003EF04` traced with a 25-track synthetic song |

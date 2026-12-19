@@ -56,18 +56,24 @@ disassembly addresses: loader `0x8003B0AC` writes `runtime_table[record.note]`, 
 an ORDINAL into the record vector, so every drum hit clamped onto the last record — on
 `119 Stage of Death` all 749 drum notes played bank 38 instrument 10 (record 4 of 4), the user's
 2026-11-13 report "#6 bank 38 program 10 is playing for all the drums". The importer now matches the
-record's `note` byte against the note KEY; a key with no record reads the driver's zeroed slot and becomes
-a named silent key-on (counted, never clamped). Measured after the fix: 119 reports 11 articulations /
-11 samples / 149,008 bytes and `percussion: 4-record kit keyed by note [50->7, 52->9, 53->6, 55->10];
-749 note(s) selected 4 distinct baked program(s)`; `tests/xg_import.cpp` pins the selector table, the
-distinct-program counts and the two corpus keys that have no kit record (108a/108b, key 76).
+record's `note` byte against the note KEY; a key with no record reads the driver's zeroed slot
+(bank program 0 / pitch 0 / pan 0 with the status velocity, docs/242), counted and never clamped.
+
+**[Correction, 2026-12-18 — docs/242]** The kit's **field order** was also wrong. The 5-byte record is
+`[note, instrument, pitch key, level-unread, pan]`; the percussion note-on (`0x8003CC84`) loads
+record+4 as **pan** (`T+0x74 << 8`) and leaves the note's status byte as velocity (`T+0x76`), while
+record+3 is never read. The importer had used record+4 as velocity (`0xA8`) and record+3 as pan
+metadata, so on `216 Awakening` (2,307 drum notes) every drum's level and pan came from the wrong
+bytes; volume slides/ramps (`0xE2`/`0xF8`) were also mapped to `0xA9 ExpressionFade` instead of the
+channel-volume lane (`0xA3`). Both are fixed and pinned in `tests/xg_import.cpp`; docs/242 records
+the oracle register measurements.
 
 ## 3. What each source family becomes in the model
 
 | SMD control | model carrier | note |
 |---|---|---|
-| channel volume `0xE0`/`0xE1` | `A3` (+`A8` velocity per note) | measured linear product |
-| volume slide/ramp `0xE2`, `0xF8` | `A9` (length frames→ticks, target) | 60 Hz frames |
+| channel volume `0xE0`/`0xE1` | `A3` (+`A8` velocity per note) | measured linear product; operands ≥ 0x80 are silence |
+| volume slide/ramp `0xE2`, `0xF8` | tick-stepped `A3` (length frames→ticks, target) | 60 Hz frames, VOLUME lane (not `A9` ExpressionFade); a later volume command replaces the ramp |
 | tremolo `0xE3`–`0xE7` | `B8`/`B9`/`BA` | rate/depth units converted by shape class |
 | vibrato `0xD7`–`0xD9` | `B4`/`B5`/`B6` | as above |
 | pan `0xE8`/`0xE9`, slide `0xEA` | `AA`/`AB` | linear law |
@@ -81,7 +87,7 @@ distinct-program counts and the two corpus keys that have no kit record (108a/10
 | time signature `0x97` | `FD` | |
 | program `0xAC`, bank `0xFE`/`0xFC` | flattened `A1` program map | bank identity kept in the report |
 | loops `0x91`/`0x90` | `C8`/`CA` | finite repeats unrolled |
-| percussion `0xAE`/`0xAF` | `A1` programs | kit identity in the report |
+| percussion `0xAE`/`0xAF` | `A1` programs + per-hit `AA` pan + status-byte `A8` velocity | record+4 is pan; record+3 is unread; missing key = bank program 0 / pitch 0 / pan 0 |
 | position `0xF9` | sequence markers | Markers tab |
 
 Everything with no model representation is **counted and named in the import report**, never silently

@@ -184,11 +184,23 @@ struct PercussionTable {
     std::uint8_t note = 0;
     std::uint8_t instrument = 0;
     std::uint8_t pitchKey = 0;
-    std::uint8_t pan = 0;
-    std::uint8_t volume = 0;
+    // THE DRIVER'S NOTE-ON READS ONLY BYTES 1, 2 AND 4 OF THE 5-BYTE RECORD (0x8003CC84):
+    //   0x8003CCA4  lbu  a0, 0(entry)  ; instrument
+    //   0x8003CCB0  lbu  v0, 1(entry)  ; pitch key
+    //   0x8003CCD4  lbu  v1, 3(entry)  ; -> T+0x74 (pan), shifted << 8 by 0x8003CCDC
+    // Byte 3 (the record's 4th byte, 0x78 in all 147 corpus records) is never loaded at all.
+    // The note's status byte is its velocity (stored at T+0x76 by 0x8003C780 before the percussion path),
+    // and the percussion path does not overwrite T+0x76.
+    std::uint8_t volumeByte = 0;  // +3: 0x78 in every corpus record; unread by the driver
+    std::uint8_t pan = 0;         // +4: runtime entry byte 3 -> T+0x74 (pan) << 8
   };
   std::vector<Record> records;
 };
+
+// THE 8.24 CHANNEL-VOLUME BYTE THE DRIVER'S MIXER ACTUALLY SEES. 0xE0 stores v<<24 and the mixer loads
+// the high signed halfword ((s16)(v<<8), 0x8003EC58): 0x80..0xFF are negative and clamp to zero
+// (0x8003EC88-0x8003EC90). A source operand >= 0x80 is therefore SILENCE, not 127.
+int sourceVolumeByte(int byte) { return byte < 0x80 ? byte : 0; }
 
 // THE PERCUSSION KIT IS INDEXED BY THE NOTE, NOT BY THE RECORD'S POSITION IN THE TABLE.
 //
@@ -1030,13 +1042,14 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
         record.note = image.u8(at + 0);
         record.instrument = image.u8(at + 1);
         record.pitchKey = image.u8(at + 2);
-        record.pan = image.u8(at + 3);
-        record.volume = image.u8(at + 4);
+        record.volumeByte = image.u8(at + 3);
+        record.pan = image.u8(at + 4);
         percussion.records.push_back(record);
       }
       out.stats.note("percussion: " + std::to_string(percussion.count) +
-                     "-record kit decoded (record = note, instrument, pitch key, pan, volume; the driver "
-                     "keys the kit by the record's NOTE byte, which is matched against the note's KEY)");
+                     "-record kit decoded (record = note, instrument, pitch key, level, pan; the driver "
+                     "keys the kit by the record's NOTE byte and writes record+4 to the track pan; the "
+                     "note's status byte stays its velocity, and record+3 is unread)");
     }
   }
 
@@ -1155,8 +1168,10 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
           // `runtime_table[key]`. The clamped ordinal read here was the bug: every kit hit folded onto the
           // last record, so one instrument sounded for all drums (119: all 749 notes = bank 38 program 10).
           const PercussionTable::Record* record = percussionRecordFor(percussion, event.key);
-          if (record == nullptr) continue;  // zeroed runtime slot = a silent key-on; no program to add
-          const int instrument = record->instrument;
+          // A key with no record indexes the zeroed runtime slot: instrument 0, pitch key 0, pan 0.
+          // The note-on still calls the instrument loader with index 0 (0x8003CC84 -> 0x8003E5BC), so
+          // the program it selects is bank program 0, not "no program".
+          const int instrument = record == nullptr ? 0 : record->instrument;
           std::uint32_t kitBank = bankId;
           if (instrument >= static_cast<int>(banks.at(kitBank).instruments.size()) &&
               banks.count(kSharedBankId) != 0) {
@@ -1288,7 +1303,9 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
       drum.key = static_cast<int>(record.note);
       drum.art = it == programIndex.end() ? -1 : static_cast<int>(it->second);
       drum.relUnity = record.pitchKey;
-      drum.attenuation = 127 - std::min(127, static_cast<int>(record.volume));
+      // The driver reads record+4 as the track PAN (0x8003CCD4 -> T+0x74) and never reads record+3.
+      // There is therefore no per-record attenuation: 0 is the SourceDrumRecord unity value.
+      drum.attenuation = 0;
       drum.panReverb = record.pan & 0x7F;
       out.sourceInstruments.drums.push_back(drum);
     }
@@ -1344,10 +1361,65 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
       events.push_back(event);
       ++eventOrder;
     };
+    // THE SOURCE'S CHANNEL-VOLUME SLIDES/RAMPS LIVE ON T+0x78 (the mixer's volume high halfword), NOT on
+    // the per-note velocity state (T+0x76). The model's 0xA9 ExpressionFade changes 0xA8 Expression, which
+    // is the track's velocity/expression multiplier; using it for a 0xE2/0xF8 slide left 0xA3 stale and
+    // multiplied the ramp by the note velocity at the end (e.g. a volume-39 track with velocity 100 sliding
+    // to 36 ended at 39*36 instead of 36*100). Emit the source ramp as tick-stepped 0xA3 Volume events,
+    // preserving 0xA3/0xA8 independence.
+    //
+    // THE RAMP IS ADVANCED ONLY UP TO THE NEXT SOURCE EVENT. Awakening's track 2 emits four 0xE2 slides
+    // 192 ticks apart, each with a 192-frame (432-tick) duration: the driver's handler REPLACES the step
+    // state at every new slide, so eagerly writing all 432 future steps would let an older slide's tail
+    // overwrite the newer slide after its tick. Generating steps just before the next event means a later
+    // 0xE0/0xE1/0xE2/0xF8 simply replaces the ramp state; no stale future events exist to retract.
+    struct VolumeRampState {
+      bool active = false;
+      int startTick = 0;
+      int lengthTicks = 0;
+      int from = 0;
+      int to = 0;
+      int steps = 0;
+      int nextStep = 1;
+    };
+    VolumeRampState volumeRamp;
+    const auto rampStepTick = [&](int k) {
+      return volumeRamp.startTick + (volumeRamp.lengthTicks * k) / volumeRamp.steps;
+    };
+    const auto advanceVolumeRampTo = [&](int tick) {
+      if (!volumeRamp.active) return;
+      while (volumeRamp.nextStep <= volumeRamp.steps &&
+             rampStepTick(volumeRamp.nextStep) < tick) {
+        const int k = volumeRamp.nextStep++;
+        const int value = std::clamp(
+            static_cast<int>(std::lround(static_cast<double>(volumeRamp.from) +
+                                         static_cast<double>(volumeRamp.to - volumeRamp.from) * k /
+                                             volumeRamp.steps)),
+            0, 127);
+        volume = value;
+        pushScene(makeControl(rampStepTick(k), 0xA3, codec::akao::Category::Control, "Volume",
+                              {value}));
+      }
+      if (volumeRamp.nextStep > volumeRamp.steps) volumeRamp.active = false;
+    };
+    const auto startVolumeRamp = [&](int atTick, int from, int to, int lengthTicks) {
+      if (lengthTicks <= 0 || from == to) {
+        volumeRamp.active = false;
+        return;
+      }
+      volumeRamp.active = true;
+      volumeRamp.startTick = atTick;
+      volumeRamp.lengthTicks = lengthTicks;
+      volumeRamp.from = from;
+      volumeRamp.to = to;
+      volumeRamp.steps = std::clamp(lengthTicks, 1, 512);
+      volumeRamp.nextStep = 1;
+    };
     const auto bpmHere = [&](int tick) { return bpmAtTick(tempo, tick); };
 
     for (const RawEvent& event : raw.events) {
       const int tick = event.tick;
+      advanceVolumeRampTo(tick);
       if (event.kind == RawKind::Rest) {
         ++out.stats.rests;
         continue;
@@ -1359,16 +1431,26 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
         int velocity = event.velocity;
         if (percussionOn && !percussion.records.empty()) {
           // THE NOTE KEY IS THE KIT SELECTOR, matched against the record's note byte. A key the kit has no
-          // record for reads the driver's ZEROED runtime slot (instrument 0, pitch byte 0, volume 0): the
-          // note is still emitted — the model's note count is a contract — but silent, and counted rather
-          // than folded onto another drum.
+          // record for reads the driver's ZEROED runtime slot (instrument 0, pitch key 0, pan 0). The
+          // note still keeps its status-byte velocity and selects bank program 0; the slot has no velocity
+          // field (T+0x76 is untouched by 0x8003CC84), so the old "silent key-on" was a misread of the
+          // kit's varying byte 4 as volume.
           const PercussionTable::Record* record = percussionRecordFor(percussion, event.key);
           if (record == nullptr) {
             ++out.stats.percussionUnmatched;
             ++out.stats.percussionNotes;
             key = 0;
-            velocity = 0;
-            art = lastArt >= 0 ? lastArt : 0;
+            const auto it = programIndex.find(ProgramKey{bankId, 0});
+            art = it == programIndex.end()
+                      ? 0
+                      : static_cast<int>(std::distance(
+                            programOrder.begin(),
+                            std::find(programOrder.begin(), programOrder.end(), it->first)));
+            if (pan != 0) {
+              pan = 0;
+              pushScene(makeControl(tick, 0xAA, codec::akao::Category::Control, "Pan", {pan}));
+              ++out.stats.panEvents;
+            }
           } else {
             std::uint32_t kitBank = bankId;
             if (record->instrument >= static_cast<int>(banks.at(kitBank).instruments.size()) &&
@@ -1382,7 +1464,13 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
                             programOrder.begin(),
                             std::find(programOrder.begin(), programOrder.end(), it->first)));
             key = static_cast<int>(record->pitchKey);
-            velocity = static_cast<int>(record->volume);
+            // The driver's percussion note-on writes record+4 to the PAN field (0x8003CCD4); the note's
+            // own status byte remains its velocity at T+0x76. (The old code used record+4 as velocity.)
+            if (record->pan != pan) {
+              pan = static_cast<int>(record->pan);
+              pushScene(makeControl(tick, 0xAA, codec::akao::Category::Control, "Pan", {pan}));
+              ++out.stats.panEvents;
+            }
             ++out.stats.percussionNotes;
             if (std::find(percussionArtsSeen.begin(), percussionArtsSeen.end(), art) ==
                 percussionArtsSeen.end()) {
@@ -1472,30 +1560,42 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
           ++out.stats.reverbEvents;
           break;
         case 0xE0:  // channel volume (measured law: a linear multiplier with velocity)
-          volume = std::clamp(static_cast<int>(event.operands[0]), 0, 127);
+          volumeRamp.active = false;  // 0xE0 clears the slide/ramp flags (0x8003DB40/0x8003DB4C)
+          volume = sourceVolumeByte(event.operands[0]);
           pushScene(makeControl(tick, 0xA3, codec::akao::Category::Control, "Volume", {volume}));
           ++out.stats.volumeEvents;
           break;
         case 0xE1:  // relative channel volume
-          volume = std::clamp(volume + static_cast<std::int8_t>(event.operands[0]), 0, 127);
+        {
+          // 0x8003DB58 adds the signed byte at <<24 to the 8.24 volume and ANDs 0x7FFFFFFF, so the
+          // effective byte is (volume + delta) & 0x7F (the sign bit is cleared, not clamped).
+          volumeRamp.active = false;  // 0xE1 also clears the slide/ramp flags
+          const int delta = static_cast<std::int8_t>(event.operands[0]);
+          volume = (volume + delta) & 0x7F;
           pushScene(makeControl(tick, 0xA3, codec::akao::Category::Control, "Volume", {volume}));
           ++out.stats.volumeEvents;
           break;
+        }
         case 0xE2: {  // volume slide: 60 Hz frame duration -> ticks, target level
-          const int length = std::min(256, framesToTicks(event.operands[0], bpmHere(tick)));
-          pushScene(makeControl(tick, 0xA9, codec::akao::Category::Control, "ExpressionFade",
-                                {length, static_cast<int>(event.operands[1]) & 0x7F}));
-          volume = static_cast<int>(event.operands[1]) & 0x7F;
+          // The handler slides T+0x78 (channel volume) from its current value to the signed target;
+          // 0x80..0xFF are negative and end at silence. Keep velocity/Expression untouched.
+          const int length = framesToTicks(event.operands[0], bpmHere(tick));
+          const int target = sourceVolumeByte(event.operands[1]);
+          if (length > 0 && target != volume) {
+            startVolumeRamp(tick, volume, target, length);
+          }
           ++out.stats.volumeSlides;
           break;
         }
         case 0xF8: {  // volume ramp: start volume, duration, target
-          const int length = std::min(256, framesToTicks(event.operands[1], bpmHere(tick)));
-          volume = std::clamp(static_cast<int>(event.operands[0]), 0, 127);
-          pushScene(makeControl(tick, 0xA3, codec::akao::Category::Control, "Volume", {volume}));
-          pushScene(makeControl(tick, 0xA9, codec::akao::Category::Control, "ExpressionFade",
-                                {length, static_cast<int>(event.operands[2]) & 0x7F}));
-          volume = static_cast<int>(event.operands[2]) & 0x7F;
+          const int start = sourceVolumeByte(event.operands[0]);
+          const int target = sourceVolumeByte(event.operands[2]);
+          const int length = framesToTicks(event.operands[1], bpmHere(tick));
+          if (length > 0 && target != start) {
+            volume = start;
+            pushScene(makeControl(tick, 0xA3, codec::akao::Category::Control, "Volume", {volume}));
+            startVolumeRamp(tick, start, target, length);
+          }
           ++out.stats.volumeSlides;
           break;
         }
@@ -1731,6 +1831,10 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
       }
     }
 
+    // Flush a channel-volume ramp that is still running at the track end (the driver's VSync step
+    // continues until the slide counter expires; the model's last tick is the track's end tick).
+    advanceVolumeRampTo(raw.endTick + 1);
+
     // LFOs left armed at the end of the track are switched off so a converted track cannot leak them.
     if (vibratoArmed) pushScene(makeControl(raw.endTick, 0xB6, codec::akao::Category::Control, "VibratoOff", {}));
     if (tremoloArmed) pushScene(makeControl(raw.endTick, 0xBA, codec::akao::Category::Control, "TremoloOff", {}));
@@ -1932,10 +2036,11 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
                    "-record kit keyed by note [" + kitSelectors + "]; " +
                    std::to_string(out.stats.percussionNotes) + " note(s) selected " +
                    std::to_string(out.stats.percussionPrograms) + " distinct baked program(s)" +
-                   (out.stats.percussionUnmatched > 0
-                        ? ", " + std::to_string(out.stats.percussionUnmatched) +
-                              " note key(s) had no kit record (silent key-on, named, not clamped)"
-                        : ""));
+                     (out.stats.percussionUnmatched > 0
+                         ? ", " + std::to_string(out.stats.percussionUnmatched) +
+                               " note key(s) had no kit record (zeroed slot: bank program 0, pitch 0, "
+                               "pan 0, status velocity; named, not clamped)"
+                         : ""));
   }
   if (out.stats.loops > 0) {
     out.stats.note("loops: " + std::to_string(out.stats.loops) +
@@ -1946,7 +2051,9 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
                    " event(s) converted to 0xFD (ticks/beat, beats/measure)");
   }
   out.stats.note("approximations (measured laws, docs/118 §7/§11): velocity is a linear multiplier baked "
-                 "as A8, volume as A3; slide durations are 60 Hz frames converted to ticks; pitch bend "
+                 "as A8, volume as A3; 0xE2/0xF8 channel-volume slides are tick-stepped 0xA3 events "
+                 "(the volume lane, not ExpressionFade); slide durations are 60 Hz frames converted to "
+                 "ticks; pitch bend "
                  "(1/32-semitone source unit) is baked into note keys; LFO depth/rate units and the "
                  "non-resident fixed waveforms are converted by shape class; ADSR fields are re-encoded; "
                  "the driver-wide SPU reverb preset is mapped to the closest AKAO template (see the reverb "

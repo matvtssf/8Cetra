@@ -93,13 +93,20 @@ std::vector<std::uint8_t> syntheticImage() {
   const std::size_t percPtr = titlePtr + titleBytes;
   const std::size_t kitBytes = 3 * 5;
   const std::size_t track0 = percPtr + kitBytes;
-  const std::uint8_t track0Bytes[] = {0xA0, 0x44, 0x97, 0x04, 0x04, 0x90};
+  const std::uint8_t track0Bytes[] = {0xA0, 0x44, 0x97, 0x04, 0x04, 0xE0, 0x80, 0x90};
   const std::size_t track1 = track0 + sizeof(track0Bytes);
   const std::uint8_t track1Bytes[] = {
       0x91,              // loop point
       0x94, 0x04,        // octave 4
       0x64, 0x00, 0x0C,  // note: velocity 100, data 0 -> key 48, duration table[0]=0, explicit 12
       0x80, 0x0C,        // rest 12
+      // THE VOLUME LANE: E0 39 sets channel volume 39; E2 16-frame slide to 36; F8 16-frame ramp 10 -> 20.
+      // The note's velocity (A8) stays 100: these map to tick-stepped 0xA3 Volume events, never 0xA9.
+      0xE0, 0x27,
+      0xE2, 0x10, 0x24,
+      0x80, 0x20,        // rest 32: lets the E2 slide finish before the next volume event
+      0xF8, 0x0A, 0x10, 0x14,
+      0x80, 0x20,        // rest 32: lets the F8 ramp finish
       0x90,              // end (infinite loop because 0x91 was set)
   };
   // THE DRIVER'S LOOP RECORD SAVES THE OCTAVE BASE, so a `0x95 OCTUP` inside a counted repeat must be
@@ -119,7 +126,7 @@ std::vector<std::uint8_t> syntheticImage() {
   // THE PERCUSSION TRACK. The kit's records are notes 48/50/52 (below) with different programs; the four
   // notes' velocities are deliberately unrelated to the kit notes (100/60/127/50) so a status-byte lookup
   // selects nothing a key lookup selects. Data byte d -> key = octave*12 + d/19: d = 0/38/76 give 48/50/52,
-  // d = 57 gives 51 (no record: the driver reads the zeroed slot = a silent key-on).
+  // d = 57 gives 51 (no record: the driver reads the zeroed slot = bank program 0, pitch key 0, pan 0).
   const std::size_t track3 = track2 + sizeof(track2Bytes);
   const std::uint8_t track3Bytes[] = {
       0x94, 0x04,        // octave 4
@@ -127,7 +134,7 @@ std::vector<std::uint8_t> syntheticImage() {
       0x64, 0x00, 0x0C,  // velocity 100, key 48 -> record 0 (bank 7 program 1, pitch 60, vol 74)
       0x3C, 0x26, 0x0C,  // velocity 60,  key 50 -> record 1 (bank 7 program 2, pitch 60, vol 64)
       0x7F, 0x4C, 0x0C,  // velocity 127, key 52 -> record 2 (bank 7 program 1, pitch 57, vol 50)
-      0x32, 0x39, 0x0C,  // velocity 50,  key 51 -> NO record (silent key-on)
+      0x32, 0x39, 0x0C,  // velocity 50,  key 51 -> NO record (zeroed slot: program 0, pan 0)
       0x90,              // end
   };
   const std::size_t length = track3 + sizeof(track3Bytes);
@@ -149,8 +156,8 @@ std::vector<std::uint8_t> syntheticImage() {
   put16(image, kSmd + 0x28, static_cast<std::uint16_t>(track3));
   // Title sits after the pointer table (two pad bytes first, as the real files do).
   std::memcpy(image.data() + kSmd + titlePtr, title, titleBytes);
-  // The percussion kit: [note, instrument, pitch key, pan, volume]. Record order is NOT note order, which
-  // is exactly the shape the driver's table-indexed loader allows (docs/118 §6.3).
+  // The percussion kit: [note, instrument, pitch key, level byte (unread), pan]. Record order is NOT note
+  // order, which is exactly the shape the driver's table-indexed loader allows (docs/118 §6.3).
   const std::uint8_t kitBytesArr[] = {
       48, 1, 60, 120, 74,  // record 0: note 48 -> bank 7 program 1
       50, 2, 60, 120, 64,  // record 1: note 50 -> bank 7 program 2
@@ -307,6 +314,14 @@ void fixtureFree() {
   check(loop != nullptr, "the loop start is a 0xC8");
   check(countEvents(song.sequence, 0xCA) == 1, "the loop end is a 0xCA");
   check(countEvents(song.sequence, 0xA0) == 4, "all four tracks end with 0xA0");
+  {
+    // E0 0x80 is 128 (signed high halfword negative) -> silence, not a clamp to 127.
+    bool zeroed = false;
+    for (const auto& event : song.sequence.tracks[0].events) {
+      if (event.opcode == 0xA3 && event.operand == 0) zeroed = true;
+    }
+    check(zeroed, "volume operand >= 0x80 becomes silence (0xA3 0), not 127");
+  }
 
   // ---- the octave-in-repeat regression: all three body passes and the post-loop note are key 48 ----
   {
@@ -321,6 +336,23 @@ void fixtureFree() {
   // The note's velocity is baked as A8 and the key as a note event (octave 4 + data 0).
   const akseq::codec::akao::Event* expression = firstEvent(song.sequence, 0xA8);
   check(expression != nullptr && expression->operand == 100, "velocity 100 becomes an A8 expression");
+  {
+    // Volume slides/ramps must stay on the Volume lane: E2 16 frames 39->36 and F8 16 frames 10->20
+    // become A3 steps ending at 36 and 20, with the track's A8 still 100 and no ExpressionFade.
+    bool has39 = false, has36 = false, has20 = false;
+    int expressionsOnTrack1 = 0;
+    for (const auto& event : song.sequence.tracks[1].events) {
+      if (event.opcode == 0xA3) {
+        has39 = has39 || event.operand == 39;
+        has36 = has36 || event.operand == 36;
+        has20 = has20 || event.operand == 20;
+      }
+      if (event.opcode == 0xA8) ++expressionsOnTrack1;
+    }
+    check(has39 && has36 && has20, "channel volume slide/ramp emit A3 steps on the Volume lane");
+    check(expressionsOnTrack1 == 1 && countEvents(song.sequence, 0xA9) == 0,
+          "a volume slide/ramp does not become an ExpressionFade or change the note velocity");
+  }
   {
     const akseq::codec::akao::Event* note = nullptr;
     for (const auto& event : song.sequence.tracks[1].events) {
@@ -345,10 +377,10 @@ void fixtureFree() {
             "SourceDrumRecord.key is the record's NOTE byte, not its table position");
       check(kit[0].relUnity == 60 && kit[1].relUnity == 60 && kit[2].relUnity == 57,
             "the kit's written pitch bytes are carried per record");
-      check(kit[0].attenuation == 53 && kit[1].attenuation == 63 && kit[2].attenuation == 77,
-            "the kit's volume byte becomes attenuation (127 - volume)");
-      check(kit[0].panReverb == 120 && kit[1].panReverb == 120 && kit[2].panReverb == 120,
-            "the kit's pan byte is carried");
+      check(kit[0].attenuation == 0 && kit[1].attenuation == 0 && kit[2].attenuation == 0,
+            "the driver never reads record+3, so there is no per-record attenuation");
+      check(kit[0].panReverb == 74 && kit[1].panReverb == 64 && kit[2].panReverb == 50,
+            "record+4 is the per-record pan the driver writes to T+0x74");
       // Program order: the looper's (7, 0) is art 0; the kit's instruments add (7, 1) = art 1 and
       // (7, 2) = art 2. Records 0 and 2 share instrument 1.
       check(kit[0].art == 1 && kit[1].art == 2 && kit[2].art == 1,
@@ -361,18 +393,22 @@ void fixtureFree() {
     check(song.stats.programs == 3, "the model program map holds the song program and the kit's two");
     std::vector<int> drumKeys;
     std::vector<int> drumExpressions;
+    std::vector<int> drumPans;
     int drumProgramChanges = 0;
     for (const auto& event : song.sequence.tracks[3].events) {
       if (event.category == Category::Note) drumKeys.push_back(event.key);
       if (event.opcode == 0xA8) drumExpressions.push_back(event.operand);
+      if (event.opcode == 0xAA) drumPans.push_back(event.operand);
       if (event.opcode == 0xA1) ++drumProgramChanges;
     }
     check(drumKeys == std::vector<int>({60, 60, 57, 0}),
-          "a matched drum note plays its record's pitch byte; the unrecorded key is the silent slot");
-    check(drumExpressions == std::vector<int>({74, 64, 50, 0}),
-          "a matched drum note plays its record's volume; the unrecorded key is silent (expression 0)");
-    check(drumProgramChanges == 3,
-          "A1 switches 1 -> 2 -> 1 across the matched hits; the silent note adds no program change");
+          "a matched drum note plays its record's pitch byte; the unrecorded key uses the zeroed slot's 0");
+    check(drumExpressions == std::vector<int>({100, 60, 127, 50}),
+          "a drum note keeps its status-byte velocity; record+4 is pan, not velocity");
+    check(drumPans == std::vector<int>({74, 64, 50, 0}),
+          "each drum hit writes record+4 as pan; the unrecorded key uses the zeroed slot's pan 0");
+    check(drumProgramChanges == 4,
+          "A1 switches 1 -> 2 -> 1 -> 0 (the unrecorded key selects bank program 0)");
   }
 }
 
@@ -577,9 +613,9 @@ void corpus() {
           check(kit[0].relUnity == 60 && kit[1].relUnity == 60 && kit[2].relUnity == 60 &&
                     kit[3].relUnity == 60,
                 "119's per-record written pitch bytes are carried");
-          check(kit[0].attenuation == 53 && kit[1].attenuation == 63 && kit[2].attenuation == 77 &&
-                    kit[3].attenuation == 77,
-                "119's per-record volumes become attenuations");
+          check(kit[0].attenuation == 0 && kit[1].attenuation == 0 && kit[2].attenuation == 0 &&
+                    kit[3].attenuation == 0,
+                "119's kit records carry no per-record attenuation (record+3 is unread)");
         }
         // The report line the fix adds: the old import could not name a kit selection at all.
         std::string diagnostics;
