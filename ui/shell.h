@@ -1677,7 +1677,8 @@ class MainWindow : public QMainWindow {
   // event (docs/09 §9.9) — the same verified export path a note edit takes.
   void cycleMeter();
   void commitTempo(const QString& text);
-  void checkSlurTrimmed(int track, std::size_t eventIndex, int newDuration);
+  void checkSlurTrimmed(int track, std::size_t eventIndex, int newDuration,
+                        std::vector<akseq::edit::Shift>* shifts = nullptr);
   // Re-read the metre from the model into the field, so a newly opened song cannot leave the field showing a
   // signature the sequence does not have. The field is read-only now, so this is the ONLY thing that writes it.
   void refreshMeterField();
@@ -2144,7 +2145,8 @@ class MainWindow : public QMainWindow {
                                              const std::shared_ptr<const akseq::play::AkaoBank>& bank,
                                              const std::string& sourceDriverId,
                                              const std::vector<std::uint8_t>& spcSnapshotBytes,
-                                             unsigned sampleRate);
+                                             unsigned sampleRate,
+                                             const akseq::edit::NoteVelocities* velocities = nullptr);
   // THE GENERIC PREVIEW ENGINE PLUMBING for the other native targets (docs/189 P5): the SAME plan the sequencer builds
   // for this document, then the caller's renderer factory. `makeRenderer` receives an error buffer and may refuse by name.
   [[nodiscard]] bool startPreviewPlanRenderer(
@@ -2152,7 +2154,8 @@ class MainWindow : public QMainWindow {
       const std::shared_ptr<const akseq::play::AkaoBank>& bank, const std::string& sourceDriverId,
       const std::string& label,
       const std::function<std::unique_ptr<akseq::play::Renderer>(std::string*)>& makeRenderer,
-      unsigned sampleRate, const akseq::hub::HubScore* hubCarrier = nullptr);
+      unsigned sampleRate, const akseq::hub::HubScore* hubCarrier = nullptr,
+      const akseq::edit::NoteVelocities* velocities = nullptr);
   [[nodiscard]] bool startN64PreviewEngine(const akseq::driver::ImportedSong& imported, unsigned sampleRate);
   // Push the loaded import's own instrument/sample model into the pane when it has one (GC/Wii, N64, IT);
   // otherwise build the bank-derived model. Centralised so a later refresh cannot put the FF7 catalogue back.

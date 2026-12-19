@@ -3071,27 +3071,20 @@ void MainWindow::buildUi() {
               return;
             }
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
-            auto& trk = seq_.tracks[track];
-            if (modelIndex >= trk.events.size()) return;
-
-            trk.events[modelIndex].duration = std::max(1, ticks);
-            trk.events[modelIndex].deltaTime = trk.events[modelIndex].duration;
-
-            const auto table = akseq::edit::deltaTimeTable();
-            int bestIdx = 0;
-            int bestErr = 1 << 30;
-            for (std::size_t d = 0; d < table.size(); ++d) {
-              int err = std::abs(static_cast<int>(table[d]) - ticks);
-              if (err < bestErr) {
-                bestErr = err;
-                bestIdx = static_cast<int>(d);
-              }
+            if (modelIndex >= seq_.tracks[track].events.size()) return;
+            // GO THROUGH THE CORE PRIMITIVE. A byte-stream AKAO note's delta byte IS its timing; writing
+            // `deltaTime = duration` and swapping the opcode's duration index shifted every later note on
+            // export. setNoteDuration owns the sounding-length edit and keeps the model consistent.
+            auto r = akseq::edit::setNoteDuration(seq_, static_cast<std::size_t>(track), modelIndex,
+                                                  std::max(1, ticks));
+            if (!r.ok()) {
+              statusBar()->showMessage(uiText("status.drag.refused",
+                                              {{"detail", r.error.detail}}));
+              return;
             }
-            const int pitchClass = trk.events[modelIndex].key % 12;
-            trk.events[modelIndex].opcode = static_cast<std::uint8_t>(pitchClass * 11 + bestIdx);
-
-            checkSlurTrimmed(track, modelIndex, ticks);
-            applyModelChange("Resize note end");
+            std::vector<akseq::edit::Shift> shifts;
+            checkSlurTrimmed(track, modelIndex, std::max(1, ticks), &shifts);
+            applyModelChange("Resize note end", std::move(shifts));
           });
   // A NOTE MOVE FROM THE NOTATION (2026-11-06 note-tools audit). This handler used to write the tick field
   // and re-sort the track, leaving `deltaTime` and the note byte's delta INDEX stale - and in AKAO the byte
@@ -3197,7 +3190,7 @@ void MainWindow::buildUi() {
 
             if (changed) {
               const std::int32_t tickAfter = seq_.tracks[track].events[modelIndex].tick;
-              checkSlurTrimmed(track, modelIndex, seq_.tracks[track].events[modelIndex].duration);
+              checkSlurTrimmed(track, modelIndex, seq_.tracks[track].events[modelIndex].duration, &shifts);
               applyModelChange(uiText("undo.label.notemove", {{"track", std::to_string(track + 1)},
                                                               {"before", std::to_string(tickBefore)},
                                                               {"after", std::to_string(tickAfter)}})
@@ -3260,36 +3253,42 @@ void MainWindow::buildUi() {
               return;
             }
             if (eventIndex == static_cast<std::size_t>(-1)) return;
-            auto& trk = seq_.tracks[track];
-
-            trk.events[eventIndex].tick = std::max<std::int32_t>(0, newStartTick);
-            trk.events[eventIndex].duration = std::max(1, newDuration);
-            trk.events[eventIndex].deltaTime = trk.events[eventIndex].duration;
-
-            const auto table = akseq::edit::deltaTimeTable();
-            int bestIdx = 0;
-            int bestErr = 1 << 30;
-            for (std::size_t d = 0; d < table.size(); ++d) {
-              int err = std::abs(static_cast<int>(table[d]) - newDuration);
-              if (err < bestErr) {
-                bestErr = err;
-                bestIdx = static_cast<int>(d);
-              }
+            // GO THROUGH THE CORE PRIMITIVES. Writing `tick` directly and re-sorting left the AKAO deltas
+            // stale, so every later note shifted on export/re-decode.
+            const std::int32_t wantedStart = std::max<std::int32_t>(0, newStartTick);
+            const int wantedDuration = std::max(1, newDuration);
+            akseq::codec::akao::Sequence probe = seq_;
+            std::string refusal;
+            auto probeMove = akseq::edit::moveNoteStart(probe, static_cast<std::size_t>(track),
+                                                        eventIndex, wantedStart);
+            if (!probeMove.ok()) {
+              refusal = probeMove.error.detail;
+            } else {
+              auto probeDur = akseq::edit::setNoteDuration(
+                  probe, static_cast<std::size_t>(track), probeMove.value.eventIndex, wantedDuration);
+              if (!probeDur.ok()) refusal = probeDur.error.detail;
             }
-            const int pitchClass = trk.events[eventIndex].key >= 0 ? (trk.events[eventIndex].key % 12) : 0;
-            trk.events[eventIndex].opcode = static_cast<std::uint8_t>(pitchClass * 11 + bestIdx);
-
-            std::stable_sort(trk.events.begin(), trk.events.end(),
-                             [](const auto& a, const auto& b) {
-                               if (a.tick != b.tick) return a.tick < b.tick;
-                               const bool aNote = (a.category == akseq::codec::akao::Category::Note);
-                               const bool bNote = (b.category == akseq::codec::akao::Category::Note);
-                               if (aNote != bNote) return !aNote;
-                               return false;
-                             });
-
-            checkSlurTrimmed(track, eventIndex, newDuration);
-            applyModelChange("Resize note start");
+            if (!refusal.empty()) {
+              statusBar()->showMessage(uiText("status.drag.refused", {{"detail", refusal}}));
+              return;
+            }
+            std::vector<akseq::edit::Shift> shifts;
+            auto moved = akseq::edit::moveNoteStart(seq_, static_cast<std::size_t>(track), eventIndex,
+                                                    wantedStart);
+            if (!moved.ok()) {
+              statusBar()->showMessage(
+                  uiText("status.drag.refused", {{"detail", moved.error.detail}}));
+              return;
+            }
+            auto resized = akseq::edit::setNoteDuration(
+                seq_, static_cast<std::size_t>(track), moved.value.eventIndex, wantedDuration);
+            if (!resized.ok()) {
+              statusBar()->showMessage(
+                  uiText("status.drag.refused", {{"detail", resized.error.detail}}));
+              return;
+            }
+            checkSlurTrimmed(track, moved.value.eventIndex, wantedDuration, &shifts);
+            applyModelChange("Resize note start", std::move(shifts));
           });
   connect(roll_, &PianoRollView::noteDuplicateRequested, this,
           [this](int track, std::size_t eventIndex, int newKey, std::int32_t newTick, int duration) {
@@ -3304,8 +3303,8 @@ void MainWindow::buildUi() {
             if (isSourceByteDocument()) {
               if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
               const std::int32_t span = duration > 0 ? duration : (seq_.ppqn > 0 ? seq_.ppqn : 48);
-              auto result = akseq::edit::insertSourceNote(seq_, static_cast<std::size_t>(track), modelIndex,
-                                                          newKey, modelTick, span);
+              auto result = akseq::edit::insertSourceNoteInPlace(
+                  seq_, static_cast<std::size_t>(track), modelIndex, newKey, modelTick, span);
               if (!result.ok()) {
                 statusBar()->showMessage(uiText("status.insert.refused", {{"detail", result.detail}}));
                 return;
@@ -3314,27 +3313,83 @@ void MainWindow::buildUi() {
               return;
             }
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
-            std::vector<akseq::edit::Shift> shifts;
-            auto r = akseq::edit::insertNote(seq_, static_cast<std::size_t>(track),
-                                             modelIndex + 1, newKey, &shifts);
-            if (r.ok()) {
-              std::size_t newIdx = r.value.eventIndex;
-              if (newIdx < seq_.tracks[track].events.size() && newKey != seq_.tracks[track].events[newIdx].key) {
-                (void)akseq::edit::setNoteKeyAcrossOctaves(seq_, static_cast<std::size_t>(track), newIdx, newKey, &shifts);
+            if (akseq::edit::isModelOnlyAkao(seq_)) {
+              // TICK-AUTHORITATIVE MODEL: the duplicate is a new event with a fresh per-track identity; no
+              // byte splice, no delta-table split, and nothing later is retimed.
+              auto& trackEvents = seq_.tracks[track].events;
+              if (modelIndex >= trackEvents.size()) return;
+              akseq::codec::akao::Event dup = trackEvents[modelIndex];
+              dup.offset = akseq::edit::nextSyntheticEventOffset(seq_.tracks[track]);
+              dup.tick = std::max<std::int32_t>(0, modelTick);
+              dup.key = newKey;
+              const int durationIdx = dup.opcode % 11;
+              int encoded = (newKey % 12) * 11 + durationIdx;
+              if (encoded > 0x82) encoded -= 1;
+              dup.opcode = static_cast<std::uint8_t>(encoded);
+              const std::int32_t span = duration > 0 ? duration : std::max<std::int32_t>(1, dup.deltaTime);
+              dup.duration = span;
+              dup.deltaTime = span;
+              std::size_t position = trackEvents.size();
+              for (std::size_t i = 0; i < trackEvents.size(); ++i) {
+                if (trackEvents[i].tick > dup.tick) {
+                  position = i;
+                  break;
+                }
               }
-              if (duration > 0 && newIdx < seq_.tracks[track].events.size()) {
-                seq_.tracks[track].events[newIdx].duration = duration;
-                seq_.tracks[track].events[newIdx].deltaTime = duration;
+              for (auto& other : trackEvents) {
+                if ((other.category == akseq::codec::akao::Category::Loop ||
+                     other.category == akseq::codec::akao::Category::Jump) &&
+                    other.target >= position) {
+                  other.target += 1;
+                }
               }
-              if (newIdx < seq_.tracks[track].events.size() && modelTick != seq_.tracks[track].events[newIdx].tick) {
-                seq_.tracks[track].events[newIdx].tick = std::max<std::int32_t>(0, modelTick);
-                std::stable_sort(seq_.tracks[track].events.begin(), seq_.tracks[track].events.end(),
-                                 [](const auto& a, const auto& b) { return a.tick < b.tick; });
-              }
+              trackEvents.insert(trackEvents.begin() + static_cast<std::ptrdiff_t>(position), dup);
               applyModelChange("Duplicate note");
-            } else {
-              statusBar()->showMessage(uiText("status.insert.refused", {{"detail", akseq::base::codeName(r.error.code)}}));
+              return;
             }
+            std::vector<akseq::edit::Shift> shifts;
+            const auto applyDuplicate = [&](akseq::codec::akao::Sequence& target,
+                                            std::vector<akseq::edit::Shift>* outShifts,
+                                            std::string* refusal) {
+              auto inserted = akseq::edit::insertNote(target, static_cast<std::size_t>(track),
+                                                      modelIndex + 1, newKey, outShifts);
+              if (!inserted.ok()) {
+                *refusal = inserted.error.detail;
+                return false;
+              }
+              std::size_t newIdx = inserted.value.eventIndex;
+              if (modelTick != target.tracks[track].events[newIdx].tick) {
+                auto moved = akseq::edit::moveNoteStart(target, static_cast<std::size_t>(track), newIdx,
+                                                        modelTick);
+                if (!moved.ok()) {
+                  *refusal = moved.error.detail;
+                  return false;
+                }
+                newIdx = moved.value.eventIndex;
+              }
+              if (duration > 0) {
+                auto resized = akseq::edit::setNoteDuration(
+                    target, static_cast<std::size_t>(track), newIdx, duration);
+                if (!resized.ok()) {
+                  *refusal = resized.error.detail;
+                  return false;
+                }
+              }
+              return true;
+            };
+            akseq::codec::akao::Sequence probe = seq_;
+            std::string duplicateRefusal;
+            if (!applyDuplicate(probe, nullptr, &duplicateRefusal)) {
+              statusBar()->showMessage(
+                  uiText("status.insert.refused", {{"detail", duplicateRefusal}}));
+              return;
+            }
+            if (!applyDuplicate(seq_, &shifts, &duplicateRefusal)) {
+              statusBar()->showMessage(
+                  uiText("status.insert.refused", {{"detail", duplicateRefusal}}));
+              return;
+            }
+            applyModelChange("Duplicate note", std::move(shifts));
           });
   connect(roll_, &PianoRollView::noteSplitRequested, this,
           [this](int track, std::size_t eventIndex, std::int32_t splitTick) {
@@ -3356,34 +3411,128 @@ void MainWindow::buildUi() {
               return;
             }
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
-            const auto& trk = seq_.tracks[track];
-            if (modelIndex >= trk.events.size()) return;
-            const int key = trk.events[modelIndex].key;
-            std::vector<akseq::edit::Shift> shifts;
-            auto r = akseq::edit::insertNote(seq_, static_cast<std::size_t>(track),
-                                             modelIndex + 1, key, &shifts);
-            if (r.ok()) {
-              std::size_t secondNoteIdx = r.value.eventIndex;
-              // Cutting a note: shut off slurring for that one single note, then restore for notes after it
-              akseq::codec::akao::Event offEv;
-              offEv.opcode = 0xCD;
-              offEv.mnemonic = "SlurOff";
-              offEv.category = akseq::codec::akao::Category::Control;
-              offEv.tick = seq_.tracks[track].events[secondNoteIdx].tick;
-              seq_.tracks[track].events.insert(seq_.tracks[track].events.begin() + secondNoteIdx, offEv);
-              ++secondNoteIdx;
-
-              akseq::codec::akao::Event onEv;
-              onEv.opcode = 0xCC;
-              onEv.mnemonic = "SlurOn";
-              onEv.category = akseq::codec::akao::Category::Control;
-              onEv.tick = seq_.tracks[track].events[secondNoteIdx].tick;
-              seq_.tracks[track].events.insert(seq_.tracks[track].events.begin() + secondNoteIdx + 1, onEv);
-
-              applyModelChange("Split note");
-            } else {
-              statusBar()->showMessage(uiText("status.insert.refused", {{"detail", akseq::base::codeName(r.error.code)}}));
+            if (modelIndex >= seq_.tracks[track].events.size()) return;
+            const akseq::codec::akao::Event sourceNote = seq_.tracks[track].events[modelIndex];
+            const int key = sourceNote.key;
+            const std::int32_t startTick = sourceNote.tick;
+            const std::int32_t written = std::max<std::int32_t>(1, sourceNote.deltaTime);
+            const std::int32_t endTick = startTick + written;
+            if (modelSplitTick <= startTick || modelSplitTick >= endTick) {
+              statusBar()->showMessage(
+                  uiText("status.insert.refused", {{"detail", "the split point is not inside the note"}}));
+              return;
             }
+            if (akseq::edit::isModelOnlyAkao(seq_)) {
+              // TICK-AUTHORITATIVE MODEL: shorten the head, insert a cloned tail at the split tick with a fresh
+              // offset, and place the slur controls through the model-event primitive (unique offsets, no
+              // byte splice). All other notes keep their ticks.
+              std::vector<akseq::edit::Shift> shifts;
+              auto head = akseq::edit::setNoteDuration(seq_, static_cast<std::size_t>(track), modelIndex,
+                                                       modelSplitTick - startTick);
+              if (!head.ok()) {
+                statusBar()->showMessage(
+                    uiText("status.insert.refused", {{"detail", head.error.detail}}));
+                return;
+              }
+              auto& trackEvents = seq_.tracks[track].events;
+              akseq::codec::akao::Event tail = sourceNote;
+              tail.offset = akseq::edit::nextSyntheticEventOffset(seq_.tracks[track]);
+              tail.tick = modelSplitTick;
+              tail.duration = endTick - modelSplitTick;
+              tail.deltaTime = endTick - modelSplitTick;
+              std::size_t tailPos = trackEvents.size();
+              for (std::size_t i = 0; i < trackEvents.size(); ++i) {
+                if (trackEvents[i].tick > modelSplitTick) {
+                  tailPos = i;
+                  break;
+                }
+              }
+              for (auto& other : trackEvents) {
+                if ((other.category == akseq::codec::akao::Category::Loop ||
+                     other.category == akseq::codec::akao::Category::Jump) &&
+                    other.target >= tailPos) {
+                  other.target += 1;
+                }
+              }
+              trackEvents.insert(trackEvents.begin() + static_cast<std::ptrdiff_t>(tailPos), tail);
+              const std::span<const std::uint8_t> noOperands;
+              auto off = akseq::edit::insertControlEventBytes(
+                  seq_, static_cast<std::size_t>(track), tailPos, 0xCD,
+                  noOperands, "SlurOff", &shifts);
+              if (!off.ok()) {
+                statusBar()->showMessage(
+                    uiText("status.insert.refused", {{"detail", off.error.detail}}));
+                return;
+              }
+              ++tailPos;  // the tail note moved one slot right when SlurOff was inserted
+              auto on = akseq::edit::insertControlEventBytes(
+                  seq_, static_cast<std::size_t>(track), tailPos + 1, 0xCC,
+                  noOperands, "SlurOn", &shifts);
+              if (!on.ok()) {
+                statusBar()->showMessage(
+                    uiText("status.insert.refused", {{"detail", on.error.detail}}));
+                return;
+              }
+              applyModelChange("Split note", std::move(shifts));
+              return;
+            }
+            std::vector<akseq::edit::Shift> shifts;
+            const std::span<const std::uint8_t> noOperands;
+            const auto applySplit = [&](akseq::codec::akao::Sequence& target,
+                                        std::vector<akseq::edit::Shift>* outShifts,
+                                        std::string* refusal) {
+              auto inserted = akseq::edit::insertNote(target, static_cast<std::size_t>(track),
+                                                      modelIndex + 1, key, outShifts);
+              if (!inserted.ok()) {
+                *refusal = inserted.error.detail;
+                return false;
+              }
+              std::size_t tail = inserted.value.eventIndex;
+              if (target.tracks[track].events[tail].tick != modelSplitTick) {
+                auto moved = akseq::edit::moveNoteStart(target, static_cast<std::size_t>(track), tail,
+                                                        modelSplitTick);
+                if (!moved.ok()) {
+                  *refusal = moved.error.detail;
+                  return false;
+                }
+                tail = moved.value.eventIndex;
+              }
+              auto duration = akseq::edit::setNoteDuration(
+                  target, static_cast<std::size_t>(track), tail, endTick - modelSplitTick);
+              if (!duration.ok()) {
+                *refusal = duration.error.detail;
+                return false;
+              }
+              auto off = akseq::edit::insertControlEventBytes(
+                  target, static_cast<std::size_t>(track), tail, 0xCD,
+                  noOperands, "SlurOff", outShifts);
+              if (!off.ok()) {
+                *refusal = off.error.detail;
+                return false;
+              }
+              ++tail;  // the tail note moved one slot right when SlurOff was inserted
+              auto on = akseq::edit::insertControlEventBytes(
+                  target, static_cast<std::size_t>(track), tail + 1, 0xCC,
+                  noOperands, "SlurOn", outShifts);
+              if (!on.ok()) {
+                *refusal = on.error.detail;
+                return false;
+              }
+              return true;
+            };
+            akseq::codec::akao::Sequence probe = seq_;
+            std::string splitRefusal;
+            if (!applySplit(probe, nullptr, &splitRefusal)) {
+              statusBar()->showMessage(
+                  uiText("status.insert.refused", {{"detail", splitRefusal}}));
+              return;
+            }
+            if (!applySplit(seq_, &shifts, &splitRefusal)) {
+              statusBar()->showMessage(
+                  uiText("status.insert.refused", {{"detail", splitRefusal}}));
+              return;
+            }
+            applyModelChange("Split note", std::move(shifts));
           });
   connect(roll_, &PianoRollView::noteDeleteRequested, this,
           [this](int track, std::size_t eventIndex) {
@@ -3424,8 +3573,9 @@ void MainWindow::buildUi() {
                   afterIndex = i;
                 }
               }
-              auto result = akseq::edit::insertSourceNote(seq_, static_cast<std::size_t>(track), afterIndex, key,
-                                                          std::max<std::int32_t>(0, tick), defaultDur);
+              auto result = akseq::edit::insertSourceNoteInPlace(
+                  seq_, static_cast<std::size_t>(track), afterIndex, key,
+                  std::max<std::int32_t>(0, tick), defaultDur);
               if (!result.ok()) {
                 statusBar()->showMessage(uiText("status.insert.refused", {{"detail", result.detail}}));
                 return;
@@ -3434,48 +3584,124 @@ void MainWindow::buildUi() {
               return;
             }
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
-            auto& trk = seq_.tracks[track];
-
-            akseq::codec::akao::Event ev;
-            ev.category = akseq::codec::akao::Category::Note;
-            ev.tick = std::max<std::int32_t>(0, tick);
-            ev.key = std::clamp(key, 0, 127);
-            // THE PENCIL'S DRAG-TO-LENGTH ARRIVES IN THE FOURTH ARGUMENT. The lambda used to take three
-            // parameters, which Qt allows against a four-argument signal — and silently dropped the
-            // duration, so every drag produced a ppqn-long note however far it was drawn (the preview
-            // rectangle showed the dragged length, the created note did not).
+            const int clampedKey = std::clamp(key, 0, 127);
+            const std::int32_t wantedTick = std::max<std::int32_t>(0, tick);
             const int defaultDur = seq_.ppqn > 0 ? seq_.ppqn : 48;
             const int dur = duration > 0 ? duration : defaultDur;
-            ev.duration = dur;
-            ev.deltaTime = dur;
-            ev.mnemonic = "Note";
-
-            const auto table = akseq::edit::deltaTimeTable();
-            int bestIdx = 0;
-            for (std::size_t d = 0; d < table.size(); ++d) {
-              if (static_cast<int>(table[d]) == dur) { bestIdx = static_cast<int>(d); break; }
-            }
-            const int pitchClass = ev.key % 12;
-            ev.opcode = static_cast<std::uint8_t>(pitchClass * 11 + bestIdx);
-
-            trk.events.push_back(ev);
-            std::stable_sort(trk.events.begin(), trk.events.end(),
-                             [](const auto& a, const auto& b) { return a.tick < b.tick; });
-
-            for (std::size_t i = 0; i < trk.events.size(); ++i) {
-              if (i + 1 < trk.events.size()) {
-                trk.events[i].deltaTime = std::max(0, trk.events[i + 1].tick - trk.events[i].tick);
+            if (akseq::edit::isModelOnlyAkao(seq_)) {
+              // TICK-AUTHORITATIVE MODEL: create the note with its own unique offset and stable tick order.
+              // Nothing else is retimed and no byte stream is touched.
+              auto& trk = seq_.tracks[track];
+              akseq::codec::akao::Event ev;
+              ev.category = akseq::codec::akao::Category::Note;
+              ev.tick = wantedTick;
+              ev.key = clampedKey;
+              ev.velocity = 0;
+              ev.duration = dur;
+              ev.deltaTime = dur;
+              ev.mnemonic = "Note";
+              ev.offset = akseq::edit::nextSyntheticEventOffset(trk);
+              const auto table = akseq::edit::deltaTimeTable();
+              int bestIdx = 0;
+              int bestErr = 1 << 30;
+              for (std::size_t d = 0; d < table.size(); ++d) {
+                const int err = std::abs(static_cast<int>(table[d]) - dur);
+                if (err < bestErr) {
+                  bestErr = err;
+                  bestIdx = static_cast<int>(d);
+                }
               }
+              int encoded = (clampedKey % 12) * 11 + bestIdx;
+              if (encoded > 0x82) encoded -= 1;
+              ev.opcode = static_cast<std::uint8_t>(encoded);
+              std::size_t position = trk.events.size();
+              for (std::size_t i = 0; i < trk.events.size(); ++i) {
+                if (trk.events[i].tick > wantedTick) {
+                  position = i;
+                  break;
+                }
+              }
+              for (auto& other : trk.events) {
+                if ((other.category == akseq::codec::akao::Category::Loop ||
+                     other.category == akseq::codec::akao::Category::Jump) &&
+                    other.target >= position) {
+                  other.target += 1;
+                }
+              }
+              trk.events.insert(trk.events.begin() + static_cast<std::ptrdiff_t>(position), ev);
+              applyModelChange("Create note");
+              return;
             }
-
-            applyModelChange("Create note");
+            // BYTE-STREAM AKAO: create through the core insert primitive (which divides its predecessor and
+            // shifts the bytes through shiftFrom), then move the new note to the requested tick and length.
+            // The old direct push/chase-recompute left offset 0 and an unencodable delta stream.
+            const auto applyCreate = [&](akseq::codec::akao::Sequence& target,
+                                         std::vector<akseq::edit::Shift>* outShifts,
+                                         std::string* refusal) {
+              auto& events = target.tracks[track].events;
+              std::size_t anchor = events.size();
+              for (std::size_t i = 0; i < events.size(); ++i) {
+                if ((events[i].category == akseq::codec::akao::Category::Note ||
+                     events[i].category == akseq::codec::akao::Category::Tie ||
+                     events[i].category == akseq::codec::akao::Category::Rest) &&
+                    events[i].tick <= wantedTick) {
+                  anchor = i;
+                }
+              }
+              if (anchor == events.size()) {
+                *refusal = "there is no preceding timed event to carry the new note's time";
+                return false;
+              }
+              auto inserted = akseq::edit::insertNote(target, static_cast<std::size_t>(track),
+                                                      anchor + 1, clampedKey, outShifts);
+              if (!inserted.ok()) {
+                *refusal = inserted.error.detail;
+                return false;
+              }
+              std::size_t index = inserted.value.eventIndex;
+              if (target.tracks[track].events[index].tick != wantedTick) {
+                auto moved = akseq::edit::moveNoteStart(target, static_cast<std::size_t>(track), index,
+                                                        wantedTick);
+                if (!moved.ok()) {
+                  *refusal = moved.error.detail;
+                  return false;
+                }
+                index = moved.value.eventIndex;
+              }
+              auto durationEdit = akseq::edit::setNoteDuration(
+                  target, static_cast<std::size_t>(track), index, dur);
+              if (!durationEdit.ok()) {
+                *refusal = durationEdit.error.detail;
+                return false;
+              }
+              return true;
+            };
+            akseq::codec::akao::Sequence probe = seq_;
+            std::string createRefusal;
+            if (!applyCreate(probe, nullptr, &createRefusal)) {
+              statusBar()->showMessage(
+                  uiText("status.insert.refused", {{"detail", createRefusal}}));
+              return;
+            }
+            std::vector<akseq::edit::Shift> createShifts;
+            if (!applyCreate(seq_, &createShifts, &createRefusal)) {
+              statusBar()->showMessage(
+                  uiText("status.insert.refused", {{"detail", createRefusal}}));
+              return;
+            }
+            applyModelChange("Create note", std::move(createShifts));
+            return;
           });
   connect(roll_, &PianoRollView::noteLengthExtendedOverNext, this,
           [this](int track, std::size_t eventIndex, int newDuration, std::size_t nextEventIndex) {
+            if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
+            const std::size_t modelIndex = resolveModelEventIndex(track, eventIndex);
+            if (modelIndex == static_cast<std::size_t>(-1)) return;
+            const std::size_t nextModelIndex = resolveModelEventIndex(track, nextEventIndex);
+            if (nextModelIndex == static_cast<std::size_t>(-1)) return;
             if (isSourceByteDocument()) {
-              if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
               auto result = akseq::edit::setSourceNoteDuration(seq_, static_cast<std::size_t>(track),
-                                                               eventIndex, newDuration);
+                                                               modelIndex, newDuration);
               if (!result.ok()) {
                 statusBar()->showMessage(uiText("status.drag.refused", {{"detail", result.detail}}));
                 return;
@@ -3483,45 +3709,49 @@ void MainWindow::buildUi() {
               applyModelChange("Extend note (slur)");
               return;
             }
-            if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
+            auto extended = akseq::edit::setNoteDuration(
+                seq_, static_cast<std::size_t>(track), modelIndex, std::max(1, newDuration));
+            if (!extended.ok()) {
+              statusBar()->showMessage(
+                  uiText("status.drag.refused", {{"detail", extended.error.detail}}));
+              return;
+            }
+            std::vector<akseq::edit::Shift> shifts;
             auto& trk = seq_.tracks[track];
-            if (eventIndex >= trk.events.size()) return;
-
-            trk.events[eventIndex].duration = std::max(1, newDuration);
-            trk.events[eventIndex].deltaTime = trk.events[eventIndex].duration;
 
             // Turn on slurring before nextEventIndex if not already on, and end it after nextEventIndex
             // so later notes on the track don't accidentally stay tied together.
             bool slurOn = false;
-            for (std::size_t i = 0; i <= nextEventIndex && i < trk.events.size(); ++i) {
+            for (std::size_t i = 0; i <= nextModelIndex && i < trk.events.size(); ++i) {
               if (trk.events[i].opcode == 0xCC) slurOn = true;
               else if (trk.events[i].opcode == 0xCD) slurOn = false;
             }
-            if (!slurOn && nextEventIndex < trk.events.size()) {
-              const std::int32_t nextTick = trk.events[nextEventIndex].tick;
-              const std::int32_t nextEndTick =
-                  nextTick + std::max<std::int32_t>(1, trk.events[nextEventIndex].duration);
-              akseq::codec::akao::Event onEv;
-              onEv.opcode = 0xCC;
-              onEv.mnemonic = "SlurOn";
-              onEv.category = akseq::codec::akao::Category::Control;
-              onEv.tick = nextTick;
-              trk.events.insert(trk.events.begin() + static_cast<std::ptrdiff_t>(nextEventIndex), onEv);
-
-              const std::size_t afterNextIdx = nextEventIndex + 2;
+            if (!slurOn && nextModelIndex < trk.events.size()) {
+              const std::span<const std::uint8_t> noOperands;
+              auto on = akseq::edit::insertControlEventBytes(
+                  seq_, static_cast<std::size_t>(track), nextModelIndex, 0xCC,
+                  noOperands, "SlurOn", &shifts);
+              if (!on.ok()) {
+                statusBar()->showMessage(
+                    uiText("status.drag.refused", {{"detail", on.error.detail}}));
+                return;
+              }
+              const std::size_t afterNextIdx = nextModelIndex + 2;
               const bool alreadyOffAfter =
                   afterNextIdx < trk.events.size() && trk.events[afterNextIdx].opcode == 0xCD;
               if (!alreadyOffAfter && afterNextIdx <= trk.events.size()) {
-                akseq::codec::akao::Event offEv;
-                offEv.opcode = 0xCD;
-                offEv.mnemonic = "SlurOff";
-                offEv.category = akseq::codec::akao::Category::Control;
-                offEv.tick = nextEndTick;
-                trk.events.insert(trk.events.begin() + static_cast<std::ptrdiff_t>(afterNextIdx), offEv);
+                auto off = akseq::edit::insertControlEventBytes(
+                    seq_, static_cast<std::size_t>(track), afterNextIdx, 0xCD,
+                    noOperands, "SlurOff", &shifts);
+                if (!off.ok()) {
+                  statusBar()->showMessage(
+                      uiText("status.drag.refused", {{"detail", off.error.detail}}));
+                  return;
+                }
               }
             }
 
-            applyModelChange("Extend note (slur)");
+            applyModelChange("Extend note (slur)", std::move(shifts));
           });
   connect(roll_, &PianoRollView::playheadSeeked, this, [this](std::int32_t tick) {
     // The view already applied the snap ladder; the Player just has to follow the ruler.
@@ -7155,7 +7385,15 @@ const akseq::edit::NoteVelocities& MainWindow::undoVelocities() const {
 }
 
 bool MainWindow::commitVelocityEdit(int track, std::uint32_t noteOffset, int velocity) {
-  if (velocities_ == nullptr || track < 0 || track > 255) return false;
+  if (track < 0 || track > 255) return false;
+  // A DOCUMENT WITH NO TABLE YET CAN STILL PLAY THE ACCENT: Playback applies the side table by stamping the
+  // note's velocity lane (IT/FFX/N64) or merging it into Volume/Expression for every other target. Create
+  // the table on the first edit instead of returning false with no message (the old silent no-op).
+  if (velocities_ == nullptr) {
+    velocities_ = std::make_shared<akseq::edit::NoteVelocities>();
+    playback_.setNoteVelocities(velocities_);
+    applyVelocityExtensionToViews();
+  }
   velocities_->set(static_cast<std::uint8_t>(track), noteOffset, velocity);
   // The SAME funnel an event edit takes: snapshot the sequence AND the table into undo, rebuild the Player
   // (which re-reads the table through Playback::setNoteVelocities) and refresh every view. One path means the
@@ -7377,13 +7615,15 @@ void MainWindow::addEffectToTrack(int track, akseq::edit::EffectKind kind) {
       return;
     }
     auto& out = seq_.tracks[static_cast<std::size_t>(track)].events;
+    std::uint32_t nextSyntheticOffset = akseq::edit::nextSyntheticEventOffset(
+        seq_.tracks[static_cast<std::size_t>(track)]);
     for (auto it = events.rbegin(); it != events.rend(); ++it) {
       akseq::codec::akao::Event event;
       event.category = akseq::codec::akao::Category::Control;
       event.mnemonic = it->mnemonic;
       event.opcode = it->opcode;
       event.tick = 0;
-      event.offset = 0;
+      event.offset = nextSyntheticOffset++;
       event.operandBytes = static_cast<std::uint8_t>(it->count);
       for (std::size_t i = 0; i < it->count && i < event.raw.size(); ++i) {
         event.raw[i] = it->operands[i];
@@ -8451,6 +8691,23 @@ bool MainWindow::setAkaoLevelThroughHub(int track, std::uint32_t eventOffset, st
   akseq::hub::HubScore edited = sessionHubScore_;
   const akseq::hub::HubEditResult set = akseq::hub::setControl(edited, track, *family, tick, value);
   if (!set.ok) return false;
+  // A SINGLE-VALUE EDIT ON AN EXISTING COMMAND IS LENGTH-PRESERVING: write the byte straight through the
+  // native primitive. This also keeps a byte-stream FF7 song encodable; the level-lane bake is for structural
+  // add/delete reconciliation and refuses a document with a byte image.
+  for (const akseq::codec::akao::Event& event : seq_.tracks[static_cast<std::size_t>(track)].events) {
+    if (event.offset != eventOffset) continue;
+    if (event.opcode == opcode && event.category == akseq::codec::akao::Category::Control) {
+      const auto direct = akseq::edit::setControlEventOperand(seq_, static_cast<std::size_t>(track),
+                                                              eventOffset, 0, raw);
+      if (direct.ok()) {
+        sessionHubScore_ = std::move(edited);
+        sessionHubSignature_ = 0;
+        applyModelChange(uiText("undo.label.rackValue").toStdString().c_str());
+        return true;
+      }
+    }
+    break;
+  }
   codec::akao::Sequence cooked = seq_;
   const akseq::hub::AkaoEffectBakeResult baked = akseq::hub::bakeAkaoLevelLanes(cooked, edited);
   if (!baked.ok) return false;
@@ -14103,7 +14360,8 @@ void MainWindow::sourceTransposeSelection(int semitones, bool wholeSong) {
   applyModelChange(report.c_str());
 }
 
-void MainWindow::checkSlurTrimmed(int track, std::size_t eventIndex, int newDuration) {
+void MainWindow::checkSlurTrimmed(int track, std::size_t eventIndex, int newDuration,
+                                  std::vector<akseq::edit::Shift>* shifts) {
   if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
   auto& trk = seq_.tracks[track];
   if (eventIndex >= trk.events.size()) return;
@@ -14141,31 +14399,34 @@ void MainWindow::checkSlurTrimmed(int track, std::size_t eventIndex, int newDura
     // Slurring should shut off for the note directly after it (Note B),
     // but then it should be turned on again for the notes after it (Note C, ...).
 
-    // Remove any 0xCC between eventIndex and nextNoteIdx
-    for (int i = static_cast<int>(nextNoteIdx) - 1; i > static_cast<int>(eventIndex); --i) {
+    // Remove any 0xCC between eventIndex and nextNoteIdx through the core delete primitive (a direct erase
+    // would leave byte-stream offsets/targets stale and would not report its byte shift).
+    for (std::size_t i = eventIndex + 1; i < nextNoteIdx && i < trk.events.size();) {
       if (trk.events[i].opcode == 0xCC) {
-        trk.events.erase(trk.events.begin() + i);
-        --nextNoteIdx;
+        const std::uint32_t offset = trk.events[i].offset;
+        if (akseq::edit::deleteControlEvent(seq_, static_cast<std::size_t>(track), offset, shifts).ok()) {
+          --nextNoteIdx;
+          continue;
+        }
       }
+      ++i;
     }
 
-    // Shut off slurring before Note B with 0xCD SlurOff:
-    akseq::codec::akao::Event offEv;
-    offEv.opcode = 0xCD;
-    offEv.mnemonic = "SlurOff";
-    offEv.category = akseq::codec::akao::Category::Control;
-    offEv.tick = trk.events[nextNoteIdx].tick;
-    trk.events.insert(trk.events.begin() + nextNoteIdx, offEv);
+    const std::span<const std::uint8_t> noOperands;
+    // Shut off slurring before Note B with 0xCD SlurOff through the core primitive.
+    auto off = akseq::edit::insertControlEventBytes(
+        seq_, static_cast<std::size_t>(track), nextNoteIdx, 0xCD,
+        noOperands, "SlurOff", shifts);
+    if (!off.ok()) return;
     ++nextNoteIdx;
 
-    // Turn slurring back on after Note B so subsequent notes stay slurred:
+    // Turn slurring back on after Note B so subsequent notes stay slurred. After the SlurOff insert the
+    // note sits at nextNoteIdx, so the restore goes immediately AFTER it, not before it (the old off-by-one
+    // put the restore one slot early).
     if (hasNoteAfterNext) {
-      akseq::codec::akao::Event onEv;
-      onEv.opcode = 0xCC;
-      onEv.mnemonic = "SlurOn";
-      onEv.category = akseq::codec::akao::Category::Control;
-      onEv.tick = trk.events[nextNoteIdx].tick;
-      trk.events.insert(trk.events.begin() + nextNoteIdx + 1, onEv);
+      (void)akseq::edit::insertControlEventBytes(
+          seq_, static_cast<std::size_t>(track), nextNoteIdx + 1, 0xCC,
+          noOperands, "SlurOn", shifts);
     }
   }
 }
@@ -14454,29 +14715,25 @@ void MainWindow::resizeSelectedNotesLength(int deltaTicks) {
     return;
   }
 
-  const auto table = akseq::edit::deltaTimeTable();
+  std::vector<akseq::edit::Shift> shifts;
+  std::size_t changed = 0;
   for (const auto& [track, idx] : targets) {
-    auto& trk = seq_.tracks[track];
-    const int oldDur = std::max(1, trk.events[idx].duration);
+    if (idx >= seq_.tracks[track].events.size()) continue;
+    const int oldDur = std::max(1, seq_.tracks[track].events[idx].duration);
     const int ticks = std::max(1, oldDur + deltaTicks);
-    trk.events[idx].duration = ticks;
-    trk.events[idx].deltaTime = ticks;
-    int bestIdx = 0;
-    int bestErr = 1 << 30;
-    for (std::size_t d = 0; d < table.size(); ++d) {
-      const int err = std::abs(static_cast<int>(table[d]) - ticks);
-      if (err < bestErr) {
-        bestErr = err;
-        bestIdx = static_cast<int>(d);
-      }
-    }
-    const int pitchClass = trk.events[idx].key >= 0 ? (trk.events[idx].key % 12) : 0;
-    trk.events[idx].opcode = static_cast<std::uint8_t>(pitchClass * 11 + bestIdx);
-    checkSlurTrimmed(track, idx, ticks);
+    // GO THROUGH THE CORE PRIMITIVE: rewriting `deltaTime` and the opcode's duration index directly moved
+    // every later note on a byte-stream document.
+    auto resized = akseq::edit::setNoteDuration(seq_, static_cast<std::size_t>(track), idx, ticks);
+    if (!resized.ok()) continue;
+    checkSlurTrimmed(track, idx, ticks, &shifts);
+    ++changed;
   }
-  applyModelChange(uiText("undo.label.resizeSelection", {{"notes", std::to_string(targets.size())}})
-                       .toStdString()
-                       .c_str());
+  if (changed > 0) {
+    applyModelChange(uiText("undo.label.resizeSelection", {{"notes", std::to_string(changed)}})
+                         .toStdString()
+                         .c_str(),
+                     std::move(shifts));
+  }
 }
 
 void MainWindow::resizeSelectedNotesStart(std::int32_t deltaStartTicks) {
@@ -14521,44 +14778,34 @@ void MainWindow::resizeSelectedNotesStart(std::int32_t deltaStartTicks) {
     return;
   }
 
-  const auto table = akseq::edit::deltaTimeTable();
-  std::set<int> touchedTracks;
+  std::vector<akseq::edit::Shift> shifts;
+  std::size_t changed = 0;
   for (const auto& [track, idx] : targets) {
-    auto& trk = seq_.tracks[track];
-    const std::int32_t oldStart = trk.events[idx].tick;
-    const int oldDur = std::max(1, trk.events[idx].duration);
+    if (idx >= seq_.tracks[track].events.size()) continue;
+    const std::int32_t oldStart = seq_.tracks[track].events[idx].tick;
+    const int oldDur = std::max(1, seq_.tracks[track].events[idx].duration);
     const std::int32_t newStart = std::max<std::int32_t>(0, oldStart + deltaStartTicks);
     const int newDur = std::max(1, static_cast<int>(oldStart + oldDur - newStart));
-    trk.events[idx].tick = newStart;
-    trk.events[idx].duration = newDur;
-    trk.events[idx].deltaTime = newDur;
-    int bestIdx = 0;
-    int bestErr = 1 << 30;
-    for (std::size_t d = 0; d < table.size(); ++d) {
-      const int err = std::abs(static_cast<int>(table[d]) - newDur);
-      if (err < bestErr) {
-        bestErr = err;
-        bestIdx = static_cast<int>(d);
-      }
-    }
-    const int pitchClass = trk.events[idx].key >= 0 ? (trk.events[idx].key % 12) : 0;
-    trk.events[idx].opcode = static_cast<std::uint8_t>(pitchClass * 11 + bestIdx);
-    touchedTracks.insert(track);
+    akseq::codec::akao::Sequence probe = seq_;
+    auto probeMove = akseq::edit::moveNoteStart(probe, static_cast<std::size_t>(track), idx, newStart);
+    if (!probeMove.ok()) continue;
+    auto probeDur = akseq::edit::setNoteDuration(
+        probe, static_cast<std::size_t>(track), probeMove.value.eventIndex, newDur);
+    if (!probeDur.ok()) continue;
+    auto moved = akseq::edit::moveNoteStart(seq_, static_cast<std::size_t>(track), idx, newStart);
+    if (!moved.ok()) continue;
+    auto resized = akseq::edit::setNoteDuration(
+        seq_, static_cast<std::size_t>(track), moved.value.eventIndex, newDur);
+    if (!resized.ok()) continue;
+    checkSlurTrimmed(track, moved.value.eventIndex, newDur, &shifts);
+    ++changed;
   }
-  for (const int track : touchedTracks) {
-    auto& trk = seq_.tracks[track];
-    std::stable_sort(trk.events.begin(), trk.events.end(),
-                     [](const auto& a, const auto& b) {
-                       if (a.tick != b.tick) return a.tick < b.tick;
-                       const bool aNote = (a.category == akseq::codec::akao::Category::Note);
-                       const bool bNote = (b.category == akseq::codec::akao::Category::Note);
-                       if (aNote != bNote) return !aNote;
-                       return false;
-                     });
+  if (changed > 0) {
+    applyModelChange(uiText("undo.label.resizeSelection", {{"notes", std::to_string(changed)}})
+                         .toStdString()
+                         .c_str(),
+                     std::move(shifts));
   }
-  applyModelChange(uiText("undo.label.resizeSelection", {{"notes", std::to_string(targets.size())}})
-                       .toStdString()
-                       .c_str());
 }
 
 void MainWindow::changeSelectedNotesInstrument(int program) {
@@ -14683,6 +14930,12 @@ void MainWindow::changeSelectedNotesInstrument(int program) {
 
   const auto insertUnbackedEvent = [](std::vector<akseq::codec::akao::Event>& evs, std::size_t pos,
                                       const akseq::codec::akao::Event& ev) {
+    std::uint32_t nextOffset = 1;
+    for (const auto& existing : evs) {
+      nextOffset = std::max(nextOffset, existing.offset + 1u);
+    }
+    akseq::codec::akao::Event copy = ev;
+    copy.offset = nextOffset;
     for (auto& other : evs) {
       if ((other.category == akseq::codec::akao::Category::Loop ||
            other.category == akseq::codec::akao::Category::Jump) &&
@@ -14690,7 +14943,7 @@ void MainWindow::changeSelectedNotesInstrument(int program) {
         other.target += 1;
       }
     }
-    evs.insert(evs.begin() + static_cast<std::ptrdiff_t>(pos), ev);
+    evs.insert(evs.begin() + static_cast<std::ptrdiff_t>(pos), copy);
   };
 
   const auto makeProgEvent = [progOpcode, progMnemonic, isLufia](std::uint8_t valByte,
@@ -19256,7 +19509,8 @@ bool MainWindow::startSdspPreviewEngine(const akseq::codec::akao::Sequence& sequ
                                         const std::shared_ptr<const akseq::play::AkaoBank>& bank,
                                         const std::string& sourceDriverId,
                                         const std::vector<std::uint8_t>& spcSnapshotBytes,
-                                        unsigned sampleRate) {
+                                        unsigned sampleRate,
+                                        const akseq::edit::NoteVelocities* velocities) {
   namespace snes = akseq::codec::snes;
   const auto snapshot = snes::SpcSnapshot::fromBytes(spcSnapshotBytes);
   if (!snapshot.ok()) return false;
@@ -19270,6 +19524,7 @@ bool MainWindow::startSdspPreviewEngine(const akseq::codec::akao::Sequence& sequ
   akseq::play::SdspSessionRequest request;
   request.plan.document = &sequence;
   request.plan.bank = bank.get();
+  request.plan.velocities = velocities;
   request.plan.sourceDriverId = sourceDriverId;
   request.plan.requireTempo = true;
   request.material.aram.assign(snapshot.value.aram().begin(), snapshot.value.aram().end());
@@ -19376,7 +19631,8 @@ bool MainWindow::startPreviewPlanRenderer(
     const std::shared_ptr<const akseq::play::AkaoBank>& bank, const std::string& sourceDriverId,
     const std::string& label,
     const std::function<std::unique_ptr<akseq::play::Renderer>(std::string*)>& makeRenderer,
-    unsigned sampleRate, const akseq::hub::HubScore* hubCarrier) {
+    unsigned sampleRate, const akseq::hub::HubScore* hubCarrier,
+    const akseq::edit::NoteVelocities* velocities) {
   const auto refuse = [this](std::string reason) {
     previewRendererRefusal_ = std::move(reason);
     return false;
@@ -19389,6 +19645,7 @@ bool MainWindow::startPreviewPlanRenderer(
   planRequest.document = &sequence;
   planRequest.hubCarrier = hubCarrier;
   planRequest.bank = bank.get();
+  planRequest.velocities = velocities;
   planRequest.sourceDriverId = sourceDriverId;
   akseq::play::SessionPlan planned = akseq::play::buildSessionPlan(planRequest);
   if (!planned.refusal.empty()) return refuse(planned.refusal);
@@ -19466,7 +19723,8 @@ bool MainWindow::startN64PreviewEngine(const akseq::driver::ImportedSong& import
         config.maxVoices = imported.n64NotePoolSize > 0 ? imported.n64NotePoolSize : 16;
         return std::make_unique<akseq::play::N64Renderer>(config);
       },
-      sampleRate);
+      sampleRate, nullptr,
+      imported.velocities.empty() ? nullptr : &imported.velocities);
 }
 
 bool MainWindow::startNesPreviewEngine(const akseq::codec::akao::Sequence& sequence,

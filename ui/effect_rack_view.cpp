@@ -4037,11 +4037,23 @@ std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
     }
     switch (node.kind) {
       case akseq::edit::LevelNodeKind::VolumeSet:
-        addInt("value", "effect.edit.value", node.volume, 0, 127);
+      {
+        const bool fullByteDialect =
+            seq_ != nullptr &&
+            (seq_->driver == akseq::codec::akao::SourceDriver::NinSnes ||
+             seq_->driver == akseq::codec::akao::SourceDriver::CapcomSnes);
+        addInt("value", "effect.edit.value", node.volume, 0, fullByteDialect ? 255 : 127);
         break;
+      }
       case akseq::edit::LevelNodeKind::ExpressionSet:
-        addInt("value", "effect.edit.value", node.expression, 0, 127);
+      {
+        const bool fullByteDialect =
+            seq_ != nullptr &&
+            (seq_->driver == akseq::codec::akao::SourceDriver::NinSnes ||
+             seq_->driver == akseq::codec::akao::SourceDriver::CapcomSnes);
+        addInt("value", "effect.edit.value", node.expression, 0, fullByteDialect ? 255 : 127);
         break;
+      }
       case akseq::edit::LevelNodeKind::ExpressionRamp: {
         const akseq::edit::LevelNode* start = nullptr;
         for (const auto& other : levelNodes_) {
@@ -4658,9 +4670,15 @@ bool LaneCanvas::requestFieldEdit(const std::string& fieldId, int value) {
   if (kind_ == EffectKind::Volume) {
     if (selectedLevelNode_ < 0 || selectedLevelNode_ >= static_cast<int>(levelNodes_.size())) return false;
     const auto& node = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
+    const bool fullByteDialect =
+        seq_ != nullptr &&
+        (seq_->driver == akseq::codec::akao::SourceDriver::NinSnes ||
+         seq_->driver == akseq::codec::akao::SourceDriver::CapcomSnes);
+    const int levelMax = fullByteDialect ? 255 : 127;
     if (fieldId == "levelKind") {
       request.action = RackNodeEdit::Action::Replace;
-      const std::uint8_t levelByte = static_cast<std::uint8_t>(std::clamp(node.effective, 0, 127));
+      const std::uint8_t levelByte =
+          static_cast<std::uint8_t>(std::clamp(node.volume, 0, levelMax));
       if (value == 0) {
         request.opcode = 0xA3;
         request.operands = {levelByte};
@@ -4681,13 +4699,13 @@ bool LaneCanvas::requestFieldEdit(const std::string& fieldId, int value) {
     }
     if (fieldId == "target") {
       operand = 1;
-      byte = value & 0x7F;
+      byte = std::clamp(value, 0, levelMax);
     } else if (fieldId == "length") {
       operand = 0;
       byte = value >= 256 ? 0 : std::clamp(value, 1, 255);
     } else if (fieldId == "value") {
       operand = 0;
-      byte = value & 0x7F;
+      byte = std::clamp(value, 0, levelMax);
     } else {
       return false;
     }
