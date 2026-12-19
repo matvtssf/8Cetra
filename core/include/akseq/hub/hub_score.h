@@ -302,6 +302,11 @@ struct HubScore {
   int schemaVersion = kHubSchemaVersion;
   HubProvenance provenance;
   HubTiming timing;
+  // TRUE WHEN THE SOURCE ENGINE'S VELOCITY-TO-GAIN LAW IS THE SQUARED ONE (N64 EAD AudioSeq: OoT/MM/SM64
+  // `velocitySquare = (vel/127)^2`, docs/166 §4.6). `HubNote::velocity` always stays the musical 0..1 velocity
+  // byte/127 so MIDI/SF2 exports keep the source accent; the rendering engine applies this law when it turns
+  // the velocity into a voice gain. False = linear (Conker's compact engine and every other source's default).
+  bool velocitySquared = false;
   std::optional<HubEchoState> echo;  // null when the source has no S-DSP echo (every PlayStation source)
   std::vector<HubTrack> tracks;
   std::vector<HubInstrument> instruments;

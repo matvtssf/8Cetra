@@ -939,6 +939,31 @@ void runRealRomSection(const std::filesystem::path& romPath) {
         checkEq(fx->bus[1].sections[0].gain, 29493, "FX: bus 1 gain (1.80 in Q14)");
         checkEq(fx->bus[1].sections[0].feedforward, 0, "FX: bus 1 has no feed-forward tap");
       }
+      // THE REVERB-TAB TEMPLATE (docs/200 §200.19): the static Conker template must be the same block the
+      // cartridge locates, or the tab would advertise a different room from the one the song plays.
+      const n64::ConkerFxParameters templateFx = n64::conkerTemplateFxParameters();
+      bool sameTemplate = templateFx.bus[0].sectionCount == fx->bus[0].sectionCount &&
+                          templateFx.bus[0].lengthSamples == fx->bus[0].lengthSamples &&
+                          templateFx.bus[1].sectionCount == fx->bus[1].sectionCount &&
+                          templateFx.bus[1].lengthSamples == fx->bus[1].lengthSamples;
+      for (int bus = 0; bus < 2 && sameTemplate; ++bus) {
+        if (templateFx.bus[bus].sections.size() != fx->bus[bus].sections.size()) {
+          sameTemplate = false;
+          break;
+        }
+        for (std::size_t i = 0; i < fx->bus[bus].sections.size(); ++i) {
+          const n64::ConkerFxSection& a = templateFx.bus[bus].sections[i];
+          const n64::ConkerFxSection& b = fx->bus[bus].sections[i];
+          if (a.inputSamples != b.inputSamples || a.outputSamples != b.outputSamples ||
+              a.feedback != b.feedback || a.feedforward != b.feedforward || a.gain != b.gain ||
+              a.chorusRate != b.chorusRate || a.chorusGain != b.chorusGain ||
+              a.lowpassCutoff != b.lowpassCutoff) {
+            sameTemplate = false;
+            break;
+          }
+        }
+      }
+      check(sameTemplate, "FX: the Reverb-tab Conker template equals the located retail block");
     }
     // The structural predicate is unique on the retail ROM, and the address the decomp names is the hit.
     auto atDecompAddress = n64::parseConkerFxParameters(rom, 0x2AE54);

@@ -2279,6 +2279,82 @@ void runN64PriorityLawSection() {
   }
 }
 
+// ---- [13b] THE VELOCITY-TO-GAIN LAW (fixture-free, docs/200 §200.18) ---------------------------------
+//
+// THE USER'S 2026-12-18 REPORT: "hearing some issues with velocity in some songs like Mario and Zelda".
+// The N64 EAD AudioSeq driver turns the note's velocity byte into a GAIN with `velocitySquare =
+// (velocity/127)^2` (docs/166 §4.6, docs/165 §7.2; OoT decomp seqplayer.c:1116 `SQ(velocity)/SQ(127)`).
+// The hub keeps `HubNote::velocity = velocity/127` (the musical byte, so MIDI/SF2 exports keep it), and the
+// old N64 engine used that value directly as the voice gain: a velocity-64 note (0.504) played 0.504 amplitude
+// instead of 0.254, compressing the dynamics by ~6 dB. The hub now states `velocitySquared` and the engine
+// squares the velocity before applying it; this check measures the two renders so a missing square fails.
+void runN64VelocityLawSection() {
+  std::printf("== [13b] fixture-free: the N64 velocity-to-gain law (squared) ==\n");
+  const auto makeHub = [](bool squared) {
+    hub::HubScore score;
+    score.timing.ticksPerQuarter = 48;
+    score.timing.lengthTicks = 48;
+    score.timing.tempoMap.push_back(hub::HubTempoPoint{0, 120.0});
+    score.velocitySquared = squared;
+    hub::HubTrack track;
+    track.id = 0;
+    track.endTick = 48;
+    hub::HubNote note;
+    note.startTick = 0;
+    note.durationTicks = 48;
+    note.pitch = 60.0;
+    note.velocity = 0.5;  // a mid velocity where linear and squared differ by exactly 0.5 (6 dB)
+    track.notes.push_back(note);
+    track.programs = {{0, 0, "psx:smp:0"}};
+    hub::HubAdsrLane envelope;
+    envelope.tick = 0;
+    envelope.attackSeconds = 0.0001;
+    envelope.sustainLevel = 1.0;
+    envelope.releaseSeconds = 0.05;
+    track.envelopes.push_back(envelope);
+    score.tracks.push_back(std::move(track));
+    hub::HubInstrument instrument;
+    instrument.id = "psx:smp:0";
+    hub::HubRegion region;
+    region.lowKey = 0;
+    region.highKey = 127;
+    region.sample = "psx:smp:0";
+    instrument.regions.push_back(region);
+    score.instruments.push_back(std::move(instrument));
+    hub::HubSample sample;
+    sample.id = "psx:smp:0";
+    sample.encoding = "pcm_s16";
+    sample.sampleRate = 44100;
+    score.samples.push_back(std::move(sample));
+    return score;
+  };
+  const auto renderPeak = [](const hub::HubScore& score) {
+    const play::HubSchedule plan = play::scheduleFromHub(score);
+    play::N64RendererConfig config;
+    config.sampleRate = 44100;
+    config.maxVoices = 1;
+    config.material = buildReleaseMaterial();
+    config.reverbSendGain = 0.0f;
+    play::N64Renderer renderer(config);
+    std::string error;
+    check(renderer.configureFromPlan(plan, &error), "13b: the velocity fixture configures: " + error);
+    constexpr std::size_t kFrames = 4410;  // 100 ms, inside the 0.5 s note
+    std::vector<float> left(kFrames, 0.0f), right(kFrames, 0.0f);
+    renderer.render(left.data(), right.data(), kFrames);
+    double peak = 0.0;
+    for (float value : left) peak = std::max(peak, std::abs(static_cast<double>(value)));
+    return peak;
+  };
+  const double linearPeak = renderPeak(makeHub(false));
+  const double squaredPeak = renderPeak(makeHub(true));
+  const double ratio = linearPeak > 0.0 ? squaredPeak / linearPeak : 0.0;
+  std::printf("  velocity 0.5 gain: linear peak %.6f, squared-law peak %.6f (ratio %.4f, expected 0.500)\n",
+              linearPeak, squaredPeak, ratio);
+  check(linearPeak > 0.001, "13b: the linear control renders a note");
+  check(ratio > 0.47 && ratio < 0.53,
+        "13b: velocity 0.5 is squared to 0.25 gain (ratio 0.5); applying the byte linearly fails this");
+}
+
 // ---- [14] 82b End Credits B's priority lane, from the real OoT ROM (fixture-gated) ---------------------
 //
 // THE USER'S 2026-12-18 REPORT: measure 10 of 82b End Credits B plays a release-hold instrument (decay
@@ -2365,6 +2441,7 @@ int runN64Priority82bSection(const std::string& root) {
   song.n64NotePoolSize = imported.value.notePoolSize;
   song.n64Priorities = std::move(imported.value.priorityTimeline);
   song.n64ModelTrackChannel = std::move(imported.value.modelTrackChannel);
+  song.n64VelocitySquared = imported.value.velocitySquared;
   song.sourceDriverId = "n64";
   const bool projected = akseq::driver::attachHubProjection(song, "test");
   check(projected, "14: the driver adoption funnel projects 82b to the hub");
@@ -2376,10 +2453,13 @@ int runN64Priority82bSection(const std::string& root) {
   check(song.hubScore.tracks.size() > 3 && !song.hubScore.tracks[3].priorities.empty() &&
             song.hubScore.tracks[3].priorities.front().priority == 10,
         "14: the hub priority lane carries channel 1's priority 10 on its track");
+  check(song.hubScore.velocitySquared,
+        "14: 82b (EAD AudioSeq) carries the squared velocity-to-gain law on the hub");
   const play::HubSchedule plan = play::scheduleFromHub(song.hubScore);
   check(plan.tracks.size() > 14 && !plan.tracks[14].priorities.empty() &&
             plan.tracks[14].priorities.front().priority == 2,
         "14: the plan the engine receives carries the priority lane on track 14");
+  check(plan.velocitySquared, "14: the plan the engine receives carries the squared velocity law");
   play::N64RendererConfig config;
   config.sampleRate = 44100;
   config.maxVoices = result.notePoolSize;
@@ -2429,6 +2509,7 @@ int main() {
   runN64PriorityAndPoolSection();
   runN64ReleaseTailSection();
   runN64PriorityLawSection();
+  runN64VelocityLawSection();
   if (gFailures != 0) {
     std::printf("n64_playback: FAIL - %d check(s), %d failure(s) (fixture-free sections)\n", gChecks,
                 gFailures);
@@ -2503,5 +2584,3 @@ int main() {
               gChecks);
   return 0;
 }
-
-

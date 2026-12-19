@@ -91,11 +91,32 @@
 #include <string>
 #include <vector>
 
+namespace akseq::codec::n64 {
+struct ConkerFxParameters;
+}
+
 namespace akseq::play {
 
-enum class N64ReverbSystem : std::uint8_t { Sm64 = 0, Zelda64 = 1 };
+// THE N64 REVERB TEMPLATES. SM64 and Zelda64 (OoT/MM) use the EAD session-preset ring-buffer unit this
+// module models. Conker/GoldenEye/Banjo-Kazooie/DK64/Banjo-Tooie use the game's own AL aux-bus
+// (`ConkerFxParameters`, modelled by ConkerAuxBus); naming them here lets the Reverb tab offer a template
+// for every supported N64 game that has reverb, while the renderer still uses the right engine for each.
+enum class N64ReverbSystem : std::uint8_t {
+  Sm64 = 0,
+  Zelda64 = 1,
+  Conker = 2,
+  GoldenEye = 3,
+  BanjoKazooie = 4,
+  Dk64 = 5,
+  BanjoTooie = 6,
+};
 
 [[nodiscard]] const char* n64ReverbSystemName(N64ReverbSystem system) noexcept;
+// True for the AL-aux-bus games (Conker/GoldenEye/Banjo-Kazooie/DK64/Banjo-Tooie); false for the EAD
+// session-preset games (SM64/Zelda64).
+[[nodiscard]] bool n64ReverbSystemUsesAuxBus(N64ReverbSystem system) noexcept;
+// The catalogue label the Reverb tab shows for each template family.
+[[nodiscard]] const char* n64ReverbSystemDisplayName(N64ReverbSystem system) noexcept;
 
 // The engine's parameters, in the engine's native units where possible. `windowSamples` is the ring length
 // at `nativeSampleRate`; `feedbackGain` is the per-pass tail gain as a fraction (the reference Q15 value
@@ -130,6 +151,12 @@ struct N64ReverbPreset {
 [[nodiscard]] int n64ReverbPresetCount(N64ReverbSystem system) noexcept;
 [[nodiscard]] const N64ReverbPreset* n64ReverbPreset(N64ReverbSystem system, int index) noexcept;
 [[nodiscard]] int n64ReverbDefaultPresetIndex(N64ReverbSystem system) noexcept;
+
+// THE AUX-BUS GAME TEMPLATES: fill `out` with the game's measured AL_FX_CUSTOM block (GoldenEye/Banjo-
+// Kazooie/DK64/Banjo-Tooie from the documented constants, Conker from the measured retail template). False
+// for the EAD systems and for an unknown enum value.
+[[nodiscard]] bool n64AuxBusParametersForSystem(N64ReverbSystem system,
+                                                akseq::codec::n64::ConkerFxParameters* out);
 
 // The Zelda64 scene selection: `gAudioSpecs[18]` names 1–2 preset units and the engine's native rate.
 struct N64ReverbZeldaSpec {

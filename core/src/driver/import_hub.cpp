@@ -77,6 +77,9 @@ bool attachHubProjection(ImportedSong& song, std::string_view sourceContainer) {
   // keeps the source channel's notePriority/releasePriority timeline and its model-track -> channel map as
   // side tables; the hub is where the plan reads it, so fill each projected track's lane here.
   (void)applyN64PriorityLane(song.hubScore, song.n64Priorities, song.n64ModelTrackChannel);
+  if (song.sourceDriverId == "n64" || !song.n64Priorities.empty()) {
+    song.hubScore.velocitySquared = song.n64VelocitySquared;
+  }
   return result.projected;
 }
 

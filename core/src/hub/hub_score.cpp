@@ -990,7 +990,7 @@ std::optional<std::string> hubScoreToJson(const HubScore& score, std::string* er
   std::vector<Json> fidelity;
   fidelity.reserve(score.fidelity.size());
   for (const HubFidelityEntry& entry : score.fidelity) fidelity.push_back(writeFidelity(entry));
-  const Json root = Json::objectValue({
+  std::vector<std::pair<std::string, Json>> rootFields{
       {"hub_version", integer(kHubSchemaVersion)},
       {"provenance", writeProvenance(score.provenance)},
       {"timing", writeTiming(score.timing)},
@@ -999,7 +999,13 @@ std::optional<std::string> hubScoreToJson(const HubScore& score, std::string* er
       {"instruments", Json::arrayValue(std::move(instruments))},
       {"samples", Json::arrayValue(std::move(samples))},
       {"fidelity", Json::arrayValue(std::move(fidelity))},
-  });
+  };
+  // Written only when the source actually states the squared law, so every existing hub document stays
+  // byte-identical.
+  if (score.velocitySquared) {
+    rootFields.emplace_back("velocity_squared", Json::booleanValue(true));
+  }
+  const Json root = Json::objectValue(std::move(rootFields));
   return detail::writeJson(root);
 }
 
@@ -1030,6 +1036,9 @@ std::optional<HubScore> hubScoreFromJson(const std::string& json, std::string* e
   const Json* timing = member(*parsed, "timing", "root", error);
   if (timing == nullptr) return std::nullopt;
   if (!readTiming(*timing, "timing", &score.timing, error)) return std::nullopt;
+  if (const Json* velocitySquared = parsed->find("velocity_squared"); velocitySquared != nullptr) {
+    if (!readBool(velocitySquared, "velocity_squared", &score.velocitySquared, error)) return std::nullopt;
+  }
   const Json* echo = member(*parsed, "echo", "root", error);
   if (echo == nullptr) return std::nullopt;
   if (!readEcho(*echo, "echo", &score.echo, error)) return std::nullopt;

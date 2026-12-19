@@ -925,3 +925,68 @@ the quietest/oldest released tail as the tie-break inside one priority (which is
   is carried, not dropped); `tests/hub_schema.cpp` 41 passed including the new priority-lane round-trip;
   `tests/hub_planner.cpp` 256 passed; `tests/n64_conker.cpp` with the fixture env 463 passed (the old Conker
   CC16 side channel still uses the off-by-default legacy path); `tests/mmx2_spc.cpp` all passed.
+
+## 200.18 N64 velocity was a linear approximation of a squared engine law (2026-12-18)
+
+**The user's report.** *"I am hearing some issues with velocity in some songs like Mario and Zelda, can we
+just double check to make sure velocity is supported if it is used in N64 games."*
+
+**What the source does.** Measured in the decompiled drivers (docs/166 §4.6, docs/165 §7.2):
+`layer->velocitySquare = SQ(velocity) / SQ(127)` and the note's gain is `velocitySquare * channelVolume`
+(OoT decomp `seqplayer.c:1116`; the same squared law is in the SM64 EAD driver and the NDS family the
+importer already follows). So a velocity byte of 64 is **0.254** gain, not 0.504.
+
+**What our hub/engine did.** `N64Import` correctly keeps the source velocity byte on the canonical note and
+the hub projector carries it as `HubNote::velocity = velocity / 127` (the musical 0..1 value, which MIDI/SF2
+exports need to keep). The N64 renderer then used that value **directly as the voice gain** (`SdspEngine`
+`on.gain = clamp(note.velocity, 0, 1)`), so every low-velocity note played about twice as loud as hardware
+while 127 stayed correct: the dynamics were compressed by up to ~6 dB, which is what the ear hears as
+"velocity issues". The Player fallback was already correct because the import's `0xA8 Expression` bake uses
+`round(127 * (v/127)^2)` (docs/200 §200.5.2 removed the double application).
+
+**Fix.** `HubScore::velocitySquared` (optional `velocity_squared` in hub JSON, only written when true so old
+documents are byte-identical) is true for the EAD ABIs (SM64/OoT/MM) and false for Conker's compact engine,
+which is linear (conker_import.cpp:207). `N64Import::velocitySquared` feeds it through `ImportedSong` and
+`attachHubProjection`; the shell keeps the bool so an edited-document hub re-projection keeps the law;
+`HubSchedule` carries it to `SdspEngine`, which squares `on.gain` only when the hub states the law. The
+source byte stays in `HubNote::velocity`, so exports remain faithful.
+
+**Gate [M].** `tests/n64_playback.cpp` section [13b] renders the same velocity-0.5 note through the real
+N64Renderer with `velocitySquared` false and true: linear peak 0.045807, squared-law peak 0.022903, ratio
+0.5000 (expected 0.500). The old linear path gives ratio 1.0 and fails. Section [14] also asserts that the
+real 82b OoT import carries `velocitySquared` on the hub and on the plan. `tests/hub_schema.cpp` 42 passed
+including the new field round-trip; `n64_import` 609 passed.
+
+## 200.19 The Reverb tab's N64 templates now cover every supported N64 game with reverb (2026-12-18)
+
+**The user's report.** *"The reverb templates in the reverb tab need to include reverb templates for all
+the games that we support that have reverb please, right now it only has Mario and Zelda."*
+
+**What the tab showed.** The N64 Reverb Settings page's Engine combo had only `SM64` and `Zelda64 (OoT/MM)`,
+because `N64ReverbSystem` only named the two EAD session-preset systems. The other supported N64 games have
+reverb through their own AL aux bus (`ConkerFxParameters`): Conker's Bad Fur Day, GoldenEye 007,
+Banjo-Kazooie, Donkey Kong 64 and Banjo-Tooie.
+
+**Fix.** `N64ReverbSystem` gained `Conker`, `GoldenEye`, `BanjoKazooie`, `Dk64` and `BanjoTooie`:
+- `n64ReverbSystemUsesAuxBus` identifies the five aux-bus games; they have no ring-buffer presets and the
+  ring unit refuses them.
+- `n64AuxBusParametersForSystem` returns each game's measured `ConkerFxParameters` block: GoldenEye/Banjo/
+  DK64/Banjo-Tooie from the documented `*FxParameters()` constants, Conker from the newly pinned retail
+  template `conkerTemplateFxParameters()` (the same values `locateConkerFxParameters` reads at ROM 0x2AE54;
+  `n64_conker` section [4b] checks every field against the located block). A Conker song still plays the
+  block located in the user's own ROM; the template is what the tab offers without a cartridge.
+- `n64ReverbSystemDisplayName` supplies the seven picker labels; the Reverb tab's combo is now a Template
+  picker listing SM64, Zelda64 (OoT/MM), Conker's Bad Fur Day, GoldenEye 007, Banjo-Kazooie, Donkey Kong 64,
+  Banjo-Tooie. Selecting an EAD template uses the existing Engine/Preset/ring-buffer fields; selecting an
+  aux-bus template installs that game's aux bus (Playback `setConkerAuxBus`) and shows its two-section-count/
+  length read-only facts instead of irrelevant ring fields.
+- The shell maps the loaded N64 ABI to its system (`n64ReverbSystemForAbi`), passes the same template to the
+  song-list preview and the session load, and clears a stale aux bus when an EAD song or EAD template is
+  chosen (a previous Conker block could otherwise override the SM64/Zelda unit).
+- New locale keys: `effect.edit.n64AuxBus0Sections`, `n64AuxBus0Length`, `n64AuxBus1Sections`,
+  `n64AuxBus1Length` (en + ja); `effect.edit.n64System` now reads "Template".
+
+**Gates [M].** `tests/n64_reverb.cpp` `testGameTemplates()` checks all five aux systems reject the ring unit,
+yield distinct non-empty sectioned parameter blocks, that SM64/Zelda stay EAD, and that the seven display
+names are distinct. `tests/n64_conker.cpp` section [4b] checks the static Conker template equals the located
+retail block field for field (464 checks, 0 failures). `n64_reverb` passes all checks.

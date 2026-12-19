@@ -2324,6 +2324,8 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
                         const N64ProgramBakePlan* bake = nullptr) {
   N64ImportStats& stats = out.stats;
   out.abi = abi.id;
+  out.velocitySquared =
+      abi.id == MmlAbiId::Sm64 || abi.id == MmlAbiId::Oot || abi.id == MmlAbiId::Mm;
   out.mml = mml;
   // THE SOURCE'S NOTE POOL, FROM THE ABI'S OWN AUDIO SPEC (docs/200 §200.9): OoT/MM allocate 24 notes
   // (`gAudioSpecs[0]`: "32000 Hz, 1 tick-set, 24 notes, 4 players", docs/166 §5), SM64's spec is not cited here so
@@ -3013,7 +3015,6 @@ Result<N64Import> importN64Set(std::span<const std::uint8_t> setImageBytes,
 }
 
 }  // namespace akseq::codec::n64
-
 
 
 

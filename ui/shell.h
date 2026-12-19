@@ -2602,6 +2602,7 @@ class MainWindow : public QMainWindow {
   // no priority operand, so the lane cannot come from the document projection itself).
   std::vector<akseq::codec::n64::N64Import::PriorityPoint> n64PriorityTimeline_;
   std::vector<int> n64ModelTrackChannel_;
+  bool n64VelocitySquared_ = false;
   void applyStoredN64PriorityLane(akseq::hub::HubScore& score) const;
   // THE ONE ADOPTION BODY for an N64 import (a song or a sound effect — the codec returns the SAME
   // `N64Import` for both, docs/167 §167.7 rule 2): install the model, the bank (or the named degraded

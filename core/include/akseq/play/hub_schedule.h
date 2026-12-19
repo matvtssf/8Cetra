@@ -77,6 +77,8 @@ struct HubSchedule {
   std::vector<hub::HubTempoPoint> tempoMap;
   std::vector<hub::HubMeterPoint> meterMap;
   hub::HubLoop loop;
+  // The source's velocity-to-gain law, carried from the hub: true = square HubNote::velocity before gain.
+  bool velocitySquared = false;
   std::optional<hub::HubEchoState> echo;
   std::vector<ScheduleTrack> tracks;
   // THE MATERIAL the engine must sound: instruments/samples in the hub's own identities and SOURCE encodings

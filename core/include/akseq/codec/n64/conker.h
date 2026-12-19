@@ -563,6 +563,12 @@ struct ConkerFxParameters {
                                                                  std::uint32_t scanFrom = 0x1000u,
                                                                  std::uint32_t scanTo = 0x40000u);
 
+// THE MEASURED RETAIL AUX-BUS TEMPLATE (docs/220): the values at ROM 0x2AE54 (bus 0 8 sections on a
+// 6712-sample line, bus 1 1 section on 1760), offered by the Reverb tab's N64 template catalogue so a
+// template can name the game without a cartridge loaded. Playback of a Conker song still uses the block
+// located in the user's own ROM (`locateConkerFxParameters`), not this constant.
+[[nodiscard]] ConkerFxParameters conkerTemplateFxParameters();
+
 // =================================================================================================
 // The audio set of a Conker ROM (the one in-memory container the driver contract reads)
 // =================================================================================================

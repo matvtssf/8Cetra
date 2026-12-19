@@ -2094,6 +2094,67 @@ Result<ConkerFxParameters> locateConkerFxParameters(std::span<const std::uint8_t
   return parsed;
 }
 
+ConkerFxParameters conkerTemplateFxParameters() {
+  // Values measured from the retail Conker's Bad Fur Day ROM at 0x2AE54 (docs/220, and the FX report the
+  // conker test prints): raw section fields, in the game's own order.
+  struct RawSection {
+    int input;
+    int output;
+    int feedback;
+    int feedforward;
+    int gain;
+    int chorusRate;
+    int chorusGain;
+    int lowpass;
+  };
+  constexpr RawSection kBus0[8] = {
+      {0, 192, 9830, -9830, 0, 0, 0, 0},
+      {192, 392, 9830, -9830, 11140, 0, 0, 9472},
+      {880, 2816, 16384, -16384, 4587, 0, 0, 12288},
+      {1056, 2112, 8192, -8192, 0, 0, 0, 0},
+      {3520, 6160, 16384, -16384, 4587, 0, 0, 13568},
+      {3696, 5280, 8192, -8192, 0, 0, 0, 0},
+      {5280, 5944, 8192, -8192, 0, 0, 0, 0},
+      {0, 6512, 13000, -13000, 0, 380, 10, 17664},
+  };
+  constexpr RawSection kBus1[1] = {
+      {0, 1536, 13108, 0, 29493, 0, 0, 0},
+  };
+  ConkerFxParameters parameters;
+  parameters.bus[0].sectionCount = 8;
+  parameters.bus[0].lengthSamples = 6712;
+  for (const RawSection& raw : kBus0) {
+    ConkerFxSection section;
+    section.inputSamples = raw.input;
+    section.outputSamples = raw.output;
+    section.feedback = raw.feedback;
+    section.feedforward = raw.feedforward;
+    section.gain = raw.gain;
+    section.chorusRate = raw.chorusRate;
+    section.chorusGain = raw.chorusGain;
+    section.lowpassCutoff = raw.lowpass;
+    parameters.bus[0].sections.push_back(section);
+  }
+  parameters.bus[1].sectionCount = 1;
+  parameters.bus[1].lengthSamples = 1760;
+  for (const RawSection& raw : kBus1) {
+    ConkerFxSection section;
+    section.inputSamples = raw.input;
+    section.outputSamples = raw.output;
+    section.feedback = raw.feedback;
+    section.feedforward = raw.feedforward;
+    section.gain = raw.gain;
+    section.chorusRate = raw.chorusRate;
+    section.chorusGain = raw.chorusGain;
+    section.lowpassCutoff = raw.lowpass;
+    parameters.bus[1].sections.push_back(section);
+  }
+  parameters.activeBus = 0;
+  parameters.note = "aux-bus template: the retail Conker block (docs/220, ROM 0x2AE54), 8 section(s) on a "
+                    "6712-sample line plus a 1760-sample second bus";
+  return parameters;
+}
+
 // =================================================================================================
 // The audio set of a Conker ROM
 // =================================================================================================

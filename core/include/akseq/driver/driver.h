@@ -138,6 +138,9 @@ struct ImportedSong {
   // to fill each track's priority lane. Empty for every other family.
   std::vector<codec::n64::N64Import::PriorityPoint> n64Priorities;
   std::vector<int> n64ModelTrackChannel;
+  // N64 EAD AudioSeq's velocity gain is (velocity/127)^2 (docs/200 §200.18); Conker's compact engine is
+  // linear. The hub carries the bool; this side table lets a document re-projection re-apply it.
+  bool n64VelocitySquared = false;
   // CONKER'S EFFECT USAGE (2026-11-28): the per-track volume/pan/reverb-send/surround/filter state the Effects
   // tab's Conker page shows (`conkerFxReport` renders the same data as text). Null for every other family,
   // whose effect state rides INSIDE the model as AKAO events.

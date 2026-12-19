@@ -3874,7 +3874,11 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
                                  ? static_cast<akseq::play::N64ReverbSystem>(n64ReverbSystem_)
                                  : akseq::play::N64ReverbSystem::Sm64;
     n64Config.reverbPreset = n64ReverbPreset_;
-    n64Config.customReverbParameters = n64ReverbParams_;
+    // An aux-bus game template (Conker/GoldenEye/Banjo/DK64/Banjo-Tooie) is rendered by the game's own
+    // AL aux bus, not by the EAD ring-buffer unit; never hand the ring unit a non-matching custom block.
+    if (!akseq::play::n64ReverbSystemUsesAuxBus(n64Config.reverbSystem)) {
+      n64Config.customReverbParameters = n64ReverbParams_;
+    }
     n64Config.reverbSendGain = static_cast<float>(reverbWet_) / 100.0f;
     auto engine = std::make_unique<akseq::play::N64Renderer>(n64Config);
     std::string engineError;

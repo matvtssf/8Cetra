@@ -4,6 +4,12 @@
 
 #include "akseq/play/n64_reverb.h"
 
+#include "akseq/codec/n64/banjo.h"
+#include "akseq/codec/n64/banjo_tooie.h"
+#include "akseq/codec/n64/conker.h"
+#include "akseq/codec/n64/dk64.h"
+#include "akseq/codec/n64/goldeneye.h"
+
 #include <algorithm>
 #include <cmath>
 
@@ -150,7 +156,10 @@ constexpr std::int16_t kLowPassRows[16][8] = {
 [[nodiscard]] const std::vector<N64ReverbPreset>& presetsFor(N64ReverbSystem system) {
   static const std::vector<N64ReverbPreset> sm64 = makeSm64Presets();
   static const std::vector<N64ReverbPreset> zelda = makeZeldaPresets();
-  return system == N64ReverbSystem::Zelda64 ? zelda : sm64;
+  static const std::vector<N64ReverbPreset> none;
+  if (system == N64ReverbSystem::Sm64) return sm64;
+  if (system == N64ReverbSystem::Zelda64) return zelda;
+  return none;
 }
 
 // gAudioSpecs[18] (session_config.c:64-83): native output rate, numReverbs, and the sReverbSettings row the
@@ -194,7 +203,17 @@ constexpr int kMaxRate = 192000;
 constexpr int kMaxWindowSamples = 1 << 20;
 
 [[nodiscard]] bool isKnownSystem(N64ReverbSystem system) noexcept {
-  return system == N64ReverbSystem::Sm64 || system == N64ReverbSystem::Zelda64;
+  switch (system) {
+    case N64ReverbSystem::Sm64:
+    case N64ReverbSystem::Zelda64:
+    case N64ReverbSystem::Conker:
+    case N64ReverbSystem::GoldenEye:
+    case N64ReverbSystem::BanjoKazooie:
+    case N64ReverbSystem::Dk64:
+    case N64ReverbSystem::BanjoTooie:
+      return true;
+  }
+  return false;
 }
 
 }  // namespace
@@ -203,8 +222,51 @@ const char* n64ReverbSystemName(N64ReverbSystem system) noexcept {
   switch (system) {
     case N64ReverbSystem::Sm64: return "sm64";
     case N64ReverbSystem::Zelda64: return "zelda64";
+    case N64ReverbSystem::Conker: return "conker";
+    case N64ReverbSystem::GoldenEye: return "goldeneye";
+    case N64ReverbSystem::BanjoKazooie: return "banjo-kazooie";
+    case N64ReverbSystem::Dk64: return "dk64";
+    case N64ReverbSystem::BanjoTooie: return "banjo-tooie";
   }
   return "unknown";
+}
+
+bool n64ReverbSystemUsesAuxBus(N64ReverbSystem system) noexcept {
+  switch (system) {
+    case N64ReverbSystem::Conker:
+    case N64ReverbSystem::GoldenEye:
+    case N64ReverbSystem::BanjoKazooie:
+    case N64ReverbSystem::Dk64:
+    case N64ReverbSystem::BanjoTooie:
+      return true;
+    default:
+      return false;
+  }
+}
+
+const char* n64ReverbSystemDisplayName(N64ReverbSystem system) noexcept {
+  switch (system) {
+    case N64ReverbSystem::Sm64: return "SM64";
+    case N64ReverbSystem::Zelda64: return "Zelda64 (OoT/MM)";
+    case N64ReverbSystem::Conker: return "Conker's Bad Fur Day";
+    case N64ReverbSystem::GoldenEye: return "GoldenEye 007";
+    case N64ReverbSystem::BanjoKazooie: return "Banjo-Kazooie";
+    case N64ReverbSystem::Dk64: return "Donkey Kong 64";
+    case N64ReverbSystem::BanjoTooie: return "Banjo-Tooie";
+  }
+  return "Unknown";
+}
+
+bool n64AuxBusParametersForSystem(N64ReverbSystem system, codec::n64::ConkerFxParameters* out) {
+  if (out == nullptr) return false;
+  switch (system) {
+    case N64ReverbSystem::Conker: *out = codec::n64::conkerTemplateFxParameters(); return true;
+    case N64ReverbSystem::GoldenEye: *out = codec::n64::goldenEyeFxParameters(); return true;
+    case N64ReverbSystem::BanjoKazooie: *out = codec::n64::banjoFxParameters(); return true;
+    case N64ReverbSystem::Dk64: *out = codec::n64::dk64FxParameters(); return true;
+    case N64ReverbSystem::BanjoTooie: *out = codec::n64::banjoTooieFxParameters(); return true;
+    default: return false;
+  }
 }
 
 int n64ReverbPresetCount(N64ReverbSystem system) noexcept {
@@ -226,7 +288,7 @@ const N64ReverbPreset* n64ReverbPreset(N64ReverbSystem system, int index) noexce
 }
 
 int n64ReverbDefaultPresetIndex(N64ReverbSystem system) noexcept {
-  return isKnownSystem(system) ? 0 : -1;
+  return (system == N64ReverbSystem::Sm64 || system == N64ReverbSystem::Zelda64) ? 0 : -1;
 }
 
 int n64ReverbZeldaSpecCount() noexcept {
@@ -274,7 +336,7 @@ bool N64Reverb::configure(const N64ReverbParameters& parameters, int outputSampl
 
 bool N64Reverb::configureValidated(int outputSampleRate) {
   const N64ReverbParameters& p = parameters_;
-  if (!isKnownSystem(p.system)) {
+  if (!isKnownSystem(p.system) || n64ReverbSystemUsesAuxBus(p.system)) {
     return false;
   }
   if (outputSampleRate < kMinRate || outputSampleRate > kMaxRate) {

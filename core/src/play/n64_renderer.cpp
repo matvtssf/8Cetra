@@ -160,14 +160,20 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   // leaves the dry voice mix (the report says so) rather than pretending a bus exists.
   reverb_.reset();
   auxBus_.reset();
+  const N64ReverbSystem requestedSystem = config_.customReverbParameters.has_value()
+                                              ? config_.customReverbParameters->system
+                                              : config_.reverbSystem;
+  const bool auxSystem = n64ReverbSystemUsesAuxBus(requestedSystem);
   // THE ENGINE DEFAULT PRESET when the caller passed -1 (the Player resolves the same way): n64ReverbPreset refuses a
   // negative index, so resolving it here is what makes the AL aux bus actually configure instead of falling back to dry.
   const int reverbPreset =
       config_.reverbPreset >= 0 ? config_.reverbPreset : n64ReverbDefaultPresetIndex(config_.reverbSystem);
   const bool reverbConfigured =
-      config_.customReverbParameters.has_value()
-          ? reverb_.configure(*config_.customReverbParameters, static_cast<int>(config_.sampleRate))
-          : reverb_.configure(config_.reverbSystem, reverbPreset, static_cast<int>(config_.sampleRate));
+      auxSystem ? false
+                : (config_.customReverbParameters.has_value()
+                       ? reverb_.configure(*config_.customReverbParameters, static_cast<int>(config_.sampleRate))
+                       : reverb_.configure(config_.reverbSystem, reverbPreset,
+                                           static_cast<int>(config_.sampleRate)));
   // CONKER'S OWN BUS REPLACES THE PRESET UNIT when the caller located one in the cartridge: the ROM's two
   // `n_alFxNew` blocks are the machine this music actually plays through, and the EAL preset catalogue describes a
   // different one. A refusal here leaves the preset path in place rather than silence.
@@ -177,8 +183,16 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   report_.clear();
   report_.push_back("engine: N64 RSP audio (software model, " + std::to_string(config_.maxVoices) +
                     "-voice AL channel pool)");
-  if (config_.conkerAuxBus != nullptr) {
-    if (auxBus_.configure(*config_.conkerAuxBus, static_cast<double>(config_.sampleRate))) {
+  bool auxConfigured = false;
+  codec::n64::ConkerFxParameters fallbackBus;
+  std::shared_ptr<const codec::n64::ConkerFxParameters> auxSource = config_.conkerAuxBus;
+  if (auxSource == nullptr && auxSystem &&
+      n64AuxBusParametersForSystem(requestedSystem, &fallbackBus)) {
+    auxSource = std::make_shared<const codec::n64::ConkerFxParameters>(fallbackBus);
+  }
+  if (auxSource != nullptr) {
+    if (auxBus_.configure(*auxSource, static_cast<double>(config_.sampleRate))) {
+      auxConfigured = true;
       // THE TRANSPORT'S REVERB MIX REACHES THE GAME'S BUS TOO (2026-11-28): the same `reverbSendGain` the preset
       // unit takes, so the user's Reverb control can balance it - the report was all-or-nothing before because
       // the only way to change it was muting. The base 0.5 is deliberate: the two buses' returns are SUMMED where
@@ -187,7 +201,7 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
       auxBus_.setMasterSendGain(static_cast<double>(config_.reverbSendGain));
       // AND THE BUS THE SONG'S CHANNELS NAME (CC92), not both: the source pulls a bus only for the voices that
       // select it, so mixing both is what made every song carry an echo under its reverb.
-      auxBus_.setActiveBus(config_.conkerAuxBus->activeBus);
+      auxBus_.setActiveBus(auxSource->activeBus);
       report_.push_back(auxBus_.report());
     } else {
       report_.push_back("conker aux bus: REFUSED (the located block has no sections); the preset unit stays");
@@ -218,7 +232,10 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
                     " track(s) carry the source's notePriority/releasePriority lane; the pool recycles "
                     "released voices first and steals an active voice only when its priority is lower "
                     "(OoT Audio_AllocNote law)");
-  if (reverbConfigured) {
+  if (auxConfigured) {
+    report_.push_back("reverb: " + std::string(n64ReverbSystemDisplayName(requestedSystem)) +
+                      " AL aux bus template");
+  } else if (reverbConfigured) {
     const std::string presetName = config_.customReverbParameters.has_value()
                                        ? std::string("custom AL aux parameters")
                                        : [&]() {

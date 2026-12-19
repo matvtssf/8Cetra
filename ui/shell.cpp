@@ -347,6 +347,20 @@ std::vector<std::filesystem::path> settingsCandidates() {
   return out;
 }
 
+// THE N64 REVERB TEMPLATE FOR A SOURCE ABI (docs/200 §200.19): each supported N64 game's reverb is its
+// own system - SM64's session presets, OoT/MM's sReverbSettings, or the AL aux-bus block of Conker /
+// GoldenEye / Banjo-Kazooie / DK64 / Banjo-Tooie. The Reverb tab lists all of them instead of only the
+// first two.
+akseq::play::N64ReverbSystem n64ReverbSystemForAbi(const std::string& abi) {
+  if (abi == "sm64") return akseq::play::N64ReverbSystem::Sm64;
+  if (abi == "conker") return akseq::play::N64ReverbSystem::Conker;
+  if (abi == "goldeneye") return akseq::play::N64ReverbSystem::GoldenEye;
+  if (abi == "banjo-kazooie") return akseq::play::N64ReverbSystem::BanjoKazooie;
+  if (abi == "dk64") return akseq::play::N64ReverbSystem::Dk64;
+  if (abi == "banjo-tooie") return akseq::play::N64ReverbSystem::BanjoTooie;
+  return akseq::play::N64ReverbSystem::Zelda64;
+}
+
 // A SPLITTER WHOSE HANDLES CAN BE DRIVEN FROM A CHECK. `QSplitter::moveSplitter` is a PROTECTED slot in Qt 6,
 // so the divider self-test cannot call it on a plain `QSplitter` — and a check that can only LOOK at a
 // splitter cannot answer "can the user move this divider". This subclass exposes exactly that one call and
@@ -2892,8 +2906,9 @@ void MainWindow::buildUi() {
     if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
       playback_.setHubOverrideForNextLoad(sessionHubScore_);
     }
-    const int sys = playback_.n64ReverbSystem() >= 0 ? playback_.n64ReverbSystem()
-                                                     : (n64AbiName_ == "sm64" ? 0 : 1);
+    const int sys = playback_.n64ReverbSystem() >= 0
+                        ? playback_.n64ReverbSystem()
+                        : static_cast<int>(n64ReverbSystemForAbi(n64AbiName_));
     playback_.setN64ReverbParameters(std::nullopt);
     std::string ignored;
     playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), false, false,
@@ -2908,6 +2923,7 @@ void MainWindow::buildUi() {
     const int resolvedSys = playback_.n64ReverbSystem() >= 0 ? playback_.n64ReverbSystem() : sys;
     rack_->setN64ReverbState(static_cast<akseq::play::N64ReverbSystem>(resolvedSys),
                              playback_.n64ReverbPreset(), playback_.effectiveN64ReverbParameters());
+    rack_->setN64AuxBusState(playback_.conkerAuxBus());
     refreshSongPanel();
     refreshAramPane();
   });
@@ -2922,9 +2938,23 @@ void MainWindow::buildUi() {
               playback_.setHubOverrideForNextLoad(sessionHubScore_);
             }
             const int nextSys = static_cast<int>(params.system);
-            const int nextPreset = (nextSys != playback_.n64ReverbSystem())
-                                       ? akseq::play::n64ReverbDefaultPresetIndex(params.system)
-                                       : playback_.n64ReverbPreset();
+            const bool auxSystem = akseq::play::n64ReverbSystemUsesAuxBus(params.system);
+            const int nextPreset = auxSystem
+                                       ? -1
+                                       : ((nextSys != playback_.n64ReverbSystem())
+                                              ? akseq::play::n64ReverbDefaultPresetIndex(params.system)
+                                              : playback_.n64ReverbPreset());
+            if (auxSystem) {
+              akseq::codec::n64::ConkerFxParameters aux;
+              if (akseq::play::n64AuxBusParametersForSystem(params.system, &aux)) {
+                playback_.setConkerAuxBus(
+                    std::make_shared<const akseq::codec::n64::ConkerFxParameters>(std::move(aux)));
+              }
+            } else {
+              // An EAD template selected in the Reverb tab replaces the game's aux bus rather than letting
+              // the old bus keep winning the render.
+              playback_.setConkerAuxBus(nullptr);
+            }
             playback_.setN64ReverbParameters(params);
             std::string ignored;
             playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), false, false,
@@ -2938,6 +2968,7 @@ void MainWindow::buildUi() {
             if (wasPlaying) playback_.play();
             rack_->setN64ReverbState(params.system, playback_.n64ReverbPreset(),
                                      playback_.effectiveN64ReverbParameters());
+            rack_->setN64AuxBusState(playback_.conkerAuxBus());
             refreshSongPanel();
             refreshAramPane();
           });
@@ -6706,8 +6737,7 @@ void MainWindow::refreshSongPanel() {
     const akseq::play::N64ReverbSystem system =
         playback_.n64ReverbSystem() >= 0
             ? static_cast<akseq::play::N64ReverbSystem>(playback_.n64ReverbSystem())
-            : (n64AbiName_ == "sm64" ? akseq::play::N64ReverbSystem::Sm64
-                                     : akseq::play::N64ReverbSystem::Zelda64);
+            : n64ReverbSystemForAbi(n64AbiName_);
     const bool hasCustom = playback_.n64ReverbParameters().has_value();
     const int presetIndex = playback_.n64ReverbPreset() >= 0
                                 ? playback_.n64ReverbPreset()
@@ -19404,7 +19434,7 @@ bool MainWindow::startN64PreviewEngine(const akseq::driver::ImportedSong& import
   std::shared_ptr<const akseq::play::AkaoBank> bank;
   if (!imported.bank.empty()) bank = std::make_shared<const akseq::play::AkaoBank>(imported.bank);
   const akseq::play::N64ReverbSystem system =
-      n64AbiName_ == "sm64" ? akseq::play::N64ReverbSystem::Sm64 : akseq::play::N64ReverbSystem::Zelda64;
+      n64ReverbSystemForAbi(n64AbiName_);
   const std::string label = "N64 RSP engine (preview, " +
                             std::to_string(imported.n64NativeBank->samples.size()) +
                             " native sample(s), AL aux bus)";
@@ -20386,7 +20416,7 @@ void MainWindow::previewPlaySongImpl(int row) {
     // plays, so the same ABI-derived system is selected here.
     options.useN64Reverb = true;
     options.unboundedPitch = true;  // N64 pitch range: the engine spans far beyond the PSX register ceiling
-    options.n64ReverbSystem = n64AbiName_ == "sm64" ? 0 : 1;
+    options.n64ReverbSystem = static_cast<int>(n64ReverbSystemForAbi(n64AbiName_));
     options.n64ReverbPreset = -1;
     std::shared_ptr<const akseq::play::AkaoBank> bank;
     if (!imported.bank.empty()) {
@@ -27398,6 +27428,9 @@ bool MainWindow::openGcFileForCheck(const std::filesystem::path& path, int songI
 
 void MainWindow::applyStoredN64PriorityLane(akseq::hub::HubScore& score) const {
   if (driverId_ != "n64") return;
+  // The stored hub may already carry the law (e.g. a reopened project); never downgrade it on a
+  // re-projection that starts from the model.
+  if (n64VelocitySquared_) score.velocitySquared = true;
   (void)akseq::driver::applyN64PriorityLane(score, n64PriorityTimeline_, n64ModelTrackChannel_);
 }
 
@@ -27418,6 +27451,7 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   (void)akseq::driver::attachHubProjection(imported, provenance);
   n64PriorityTimeline_ = imported.n64Priorities;
   n64ModelTrackChannel_ = imported.n64ModelTrackChannel;
+  n64VelocitySquared_ = imported.n64VelocitySquared;
   n64HubCarrierAttempted_ = imported.hubProjectionAttempted;
   n64HubCarrierSummary_ = imported.hubReport.empty() ? std::string("hub: EMPTY (no projection outcome)")
                                                     : imported.hubReport.front();
@@ -27481,6 +27515,12 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   playback_.setN64PriorityMoves(n64AbiName_ == "conker" ? conkerPriorityMovesFor(conkerFx_)
                                                         : std::vector<akseq::play::N64RendererConfig::PriorityMove>{});
   // GOLDENEYE 007 / BANJO-KAZOOIE / BANJO-TOOIE / DK64: documented constant AL_FX_CUSTOM blocks.
+  // An EAD song (SM64/OoT/MM) has no AL aux bus; a block cached from a previously opened aux-bus game
+  // must not stay attached and override the EAD preset unit.
+  const bool n64AuxBusAbi = n64AbiName_ == "conker" || n64AbiName_ == "goldeneye" ||
+                            n64AbiName_ == "banjo-kazooie" || n64AbiName_ == "dk64" ||
+                            n64AbiName_ == "banjo-tooie";
+  if (!n64AuxBusAbi) conkerFxParams_.reset();
   if (n64AbiName_ == "goldeneye") {
     conkerFxParams_ = akseq::codec::n64::goldenEyeFxParameters();
   } else if (n64AbiName_ == "banjo-kazooie") {
@@ -27526,7 +27566,7 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   playback_.setN64ReverbParameters(std::nullopt);
   if (!playback_.load(seq_, noImage, 0.0, 0.0, &loadError, bank, bankLabel,
                       /*carrySoundingState=*/false, /*allowPreviewBankWhenNoBank=*/!builtBank,
-                      /*n64ReverbSystem=*/n64AbiName_ == "sm64" ? 0 : 1,
+                      /*n64ReverbSystem=*/static_cast<int>(n64ReverbSystemForAbi(n64AbiName_)),
                       /*n64ReverbPreset=*/-1,
                       /*n64NativeBank=*/imported.n64NativeBank,
                       /*gcNativeMaterial=*/nullptr,
@@ -40190,10 +40230,12 @@ void MainWindow::refreshExpandedForViews() {
     }
     rack_->setLoopRegions(rackRegions);
     if (runningDriver().id == "n64") {
-      const int sys = playback_.n64ReverbSystem() >= 0 ? playback_.n64ReverbSystem()
-                                                       : (n64AbiName_ == "sm64" ? 0 : 1);
+      const int sys = playback_.n64ReverbSystem() >= 0
+                          ? playback_.n64ReverbSystem()
+                          : static_cast<int>(n64ReverbSystemForAbi(n64AbiName_));
       rack_->setN64ReverbState(static_cast<akseq::play::N64ReverbSystem>(sys), playback_.n64ReverbPreset(),
                                playback_.effectiveN64ReverbParameters());
+      rack_->setN64AuxBusState(playback_.conkerAuxBus());
     } else {
       rack_->setN64ReverbPreset(playback_.n64ReverbPreset());
     }
@@ -41040,10 +41082,12 @@ void MainWindow::applyEffectNamesToUi() {
     const akseq::config::MusicSystemDriver& driver = runningDriver();
     rack_->setTargetDriverId(QString::fromStdString(std::string(driver.id)));
     if (driver.id == "n64") {
-      const int sys = playback_.n64ReverbSystem() >= 0 ? playback_.n64ReverbSystem()
-                                                       : (n64AbiName_ == "sm64" ? 0 : 1);
+      const int sys = playback_.n64ReverbSystem() >= 0
+                          ? playback_.n64ReverbSystem()
+                          : static_cast<int>(n64ReverbSystemForAbi(n64AbiName_));
       rack_->setN64ReverbState(static_cast<akseq::play::N64ReverbSystem>(sys), playback_.n64ReverbPreset(),
                                playback_.effectiveN64ReverbParameters());
+      rack_->setN64AuxBusState(playback_.conkerAuxBus());
     }
     // AND THE SLIDE OPCODE: V3 (FF5) slides with $D6; a V4 driver (FF6/CT) decodes $D6 as an absolute
     // octave and slides with $C8, so the lane insert must follow the running driver, not the family.

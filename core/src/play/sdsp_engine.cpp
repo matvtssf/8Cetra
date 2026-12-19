@@ -674,6 +674,11 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       on.track = note.track;
       on.pitch = note.pitch;
       on.gain = std::clamp(note.velocity, 0.0, 1.0);
+      // THE SOURCE'S VELOCITY-TO-GAIN LAW (docs/200 §200.18): N64 EAD AudioSeq uses
+      // velocitySquare = (velocity/127)^2 (docs/166 §4.6 / docs/165 §7.2) while Conker's compact engine is
+      // linear. HubNote::velocity stays the musical 0..1 velocity; the engine squares it only for a hub that
+      // states that law, so the dynamics match the console and the exports keep the source byte.
+      if (schedule_.velocitySquared) on.gain *= on.gain;
       double pan = 0.0;
       // A LANE POINT IS AN ABSOLUTE LEVEL, SO THE LAST ONE AT OR BEFORE THE NOTE WINS - it is NOT a factor to
       // multiply in. These used to be `on.volume *= value` / `on.expression *= value`, which is only right for a

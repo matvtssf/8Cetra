@@ -16,6 +16,7 @@
 // ninSpcTempoPeriodFor: an N-SPC document's tempo vcmd converted to the model's period, so the Tempo page reads
 // the source dialect through the bridge's own law instead of finding no 0xE8 event (docs/132 §2.3).
 #include "akseq/codec/snes/ninspc_to_akao.h"
+#include "akseq/codec/n64/conker.h"
 #include "akseq/chip/spu_reverb.h"
 #include "akseq/chip/spu2_reverb.h"
 #include "akseq/play/lfo_forms.h"
@@ -908,6 +909,10 @@ class LaneCanvas : public QWidget {
     hasN64ReverbParams_ = true;
     updateEditor();
   }
+  void setN64AuxBusState(std::shared_ptr<const akseq::codec::n64::ConkerFxParameters> bus) {
+    n64AuxBus_ = std::move(bus);
+    if (page_ == 2 && kind_ == EffectKind::ReverbDepth) updateEditor();
+  }
   void setLoopRegions(const std::vector<RackLoopRegion>& regions) {
     loopRegions_ = regions;
     if (selectedLoopRegion_ >= static_cast<int>(loopRegions_.size())) {
@@ -1547,6 +1552,7 @@ class LaneCanvas : public QWidget {
   akseq::play::N64ReverbSystem n64ReverbSystem_ = akseq::play::N64ReverbSystem::Zelda64;
   akseq::play::N64ReverbParameters n64ReverbParams_{};
   bool hasN64ReverbParams_ = false;
+  std::shared_ptr<const akseq::codec::n64::ConkerFxParameters> n64AuxBus_;
   bool pencilDrawing_ = false;
   bool lineDrawing_ = false;
   int lineStartTick_ = 0;
@@ -4063,13 +4069,38 @@ std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
     if (targetDriverId_ == QStringLiteral("n64")) {
       const auto sys = hasN64ReverbParams_ ? n64ReverbParams_.system : n64ReverbSystem_;
       akseq::play::N64ReverbParameters p = hasN64ReverbParams_ ? n64ReverbParams_ : [&]() {
+        if (akseq::play::n64ReverbSystemUsesAuxBus(sys)) {
+          akseq::play::N64ReverbParameters auxiliary;
+          auxiliary.system = sys;
+          return auxiliary;
+        }
         const int defIdx = akseq::play::n64ReverbDefaultPresetIndex(sys);
         const auto* preset = akseq::play::n64ReverbPreset(sys, defIdx);
         return preset != nullptr ? preset->parameters : akseq::play::N64ReverbParameters{};
       }();
+      QStringList systemNames;
+      std::vector<int> systemValues;
+      for (int i = static_cast<int>(akseq::play::N64ReverbSystem::Sm64);
+           i <= static_cast<int>(akseq::play::N64ReverbSystem::BanjoTooie); ++i) {
+        systemValues.push_back(i);
+        systemNames << QString::fromLatin1(
+            akseq::play::n64ReverbSystemDisplayName(static_cast<akseq::play::N64ReverbSystem>(i)));
+      }
       addCombo("n64ReverbSystem", "effect.edit.n64System",
-               p.system == akseq::play::N64ReverbSystem::Zelda64 ? 1 : 0, {0, 1},
-               QStringList{QStringLiteral("SM64"), QStringLiteral("Zelda64")});
+               static_cast<int>(p.system), std::move(systemValues), std::move(systemNames));
+      if (akseq::play::n64ReverbSystemUsesAuxBus(p.system)) {
+        if (n64AuxBus_ != nullptr) {
+          addReadOnly("n64AuxBus0Sections", "effect.edit.n64AuxBus0Sections",
+                      n64AuxBus_->bus[0].sectionCount, 0, 1024);
+          addReadOnly("n64AuxBus0Length", "effect.edit.n64AuxBus0Length",
+                      n64AuxBus_->bus[0].lengthSamples, 0, 65536);
+          addReadOnly("n64AuxBus1Sections", "effect.edit.n64AuxBus1Sections",
+                      n64AuxBus_->bus[1].sectionCount, 0, 1024);
+          addReadOnly("n64AuxBus1Length", "effect.edit.n64AuxBus1Length",
+                      n64AuxBus_->bus[1].lengthSamples, 0, 65536);
+        }
+        return fields;
+      }
       const int count = akseq::play::n64ReverbPresetCount(p.system);
       QStringList presetNames;
       std::vector<int> presetValues;
@@ -4367,8 +4398,18 @@ bool LaneCanvas::requestFieldEdit(const std::string& fieldId, int value) {
       return true;
     }
     if (fieldId == "n64ReverbSystem") {
-      const auto newSys = value == 1 ? akseq::play::N64ReverbSystem::Zelda64
-                                     : akseq::play::N64ReverbSystem::Sm64;
+      const auto newSys = static_cast<akseq::play::N64ReverbSystem>(value);
+      if (akseq::play::n64ReverbSystemUsesAuxBus(newSys)) {
+        akseq::play::N64ReverbParameters next =
+            hasN64ReverbParams_ ? n64ReverbParams_ : akseq::play::N64ReverbParameters{};
+        next.system = newSys;
+        n64ReverbSystem_ = newSys;
+        n64ReverbPreset_ = -1;
+        n64ReverbParams_ = next;
+        hasN64ReverbParams_ = true;
+        rackView_->setN64ReverbParametersRequested(next);
+        return true;
+      }
       const int defIdx = akseq::play::n64ReverbDefaultPresetIndex(newSys);
       const auto* defPreset = akseq::play::n64ReverbPreset(newSys, defIdx);
       akseq::play::N64ReverbParameters next =
@@ -7763,6 +7804,7 @@ void EffectRackView::rebuildTabs() {
     } else {
       page->setN64ReverbPreset(n64ReverbPreset_);
     }
+    page->setN64AuxBusState(n64AuxBus_);
     page->setDriverTempoRange(driverTempoMin_, driverTempoMax_);
     // THE MODEL FIRST. `setKind` rebuilds the page's lanes immediately; doing that before the new track's
     // model is attached meant a PitchWheel page could rebuild against the previous track/sequence (the MM9
@@ -7791,6 +7833,7 @@ void EffectRackView::rebuildTabs() {
       } else {
         page->setN64ReverbPreset(n64ReverbPreset_);
       }
+      page->setN64AuxBusState(n64AuxBus_);
     }
   }
 
@@ -7916,6 +7959,14 @@ void EffectRackView::setN64ReverbState(akseq::play::N64ReverbSystem system, int 
   hasN64ReverbParams_ = true;
   for (LaneCanvas* page : pages_) {
     if (page != nullptr) page->setN64ReverbState(system, preset, params);
+  }
+}
+
+void EffectRackView::setN64AuxBusState(
+    std::shared_ptr<const akseq::codec::n64::ConkerFxParameters> bus) {
+  n64AuxBus_ = bus;
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setN64AuxBusState(bus);
   }
 }
 

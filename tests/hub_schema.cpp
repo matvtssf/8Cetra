@@ -40,6 +40,7 @@ HubScore makeScore() {
   score.timing.tempoMap = {{0, 120.0}, {480, 95.5}};
   score.timing.meterMap = {{0, 4, 4}, {960, 6, 8}};
   score.timing.loop = HubLoop{HubLoopKind::Counted, 480, 5760, 2};
+  score.velocitySquared = true;
 
   HubTrack track;
   track.id = 0;
@@ -111,6 +112,7 @@ void testRoundTrip() {
   check(decoded->provenance.nativeAnchor, "round-trip: the native-anchor flag survives");
   check(decoded->timing.loop.kind == HubLoopKind::Counted && decoded->timing.loop.executions == 2,
         "round-trip: the counted loop and its pass count survive");
+  check(decoded->velocitySquared, "round-trip: the squared velocity law survives on the hub");
   check(decoded->timing.meterMap.size() == 2 && decoded->timing.meterMap[1].denominator == 8,
         "round-trip: the meter map keeps numerator/denominator");
   check(decoded->tracks.size() == 1 && decoded->tracks[0].notes.size() == 2 &&

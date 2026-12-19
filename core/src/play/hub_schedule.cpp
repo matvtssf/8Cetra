@@ -31,6 +31,7 @@ HubSchedule scheduleFromHub(const akseq::hub::HubScore& score) {
   HubSchedule schedule;
   schedule.sourceDriver = score.provenance.sourceDriver;
   schedule.ticksPerQuarter = score.timing.ticksPerQuarter > 0 ? score.timing.ticksPerQuarter : 48;
+  schedule.velocitySquared = score.velocitySquared;
   schedule.lengthTicks = score.timing.lengthTicks;
   schedule.tempoMap = score.timing.tempoMap;
   schedule.meterMap = score.timing.meterMap;

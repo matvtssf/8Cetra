@@ -16,6 +16,7 @@
 // Build: part of the n64_reverb target; exit 0 = all checks pass, 1 = failures printed.
 
 #include "akseq/play/n64_reverb.h"
+#include "akseq/codec/n64/conker.h"
 
 #include <algorithm>
 #include <array>
@@ -492,6 +493,49 @@ void testValidationAndDeterminism() {
   check(identical, "determinism: two runs of the same parameters are bit-identical");
 }
 
+// THE GAME TEMPLATES (docs/200 §200.19): every supported N64 game with reverb must be named by the
+// catalogue the Reverb tab shows - the two EAD session-preset families plus the five AL aux-bus games.
+void testGameTemplates() {
+  const N64ReverbSystem auxGames[] = {
+      N64ReverbSystem::Conker, N64ReverbSystem::GoldenEye, N64ReverbSystem::BanjoKazooie,
+      N64ReverbSystem::Dk64, N64ReverbSystem::BanjoTooie};
+  bool allAux = true;
+  bool allTemplated = true;
+  bool allBusSane = true;
+  for (const N64ReverbSystem system : auxGames) {
+    allAux = allAux && akseq::play::n64ReverbSystemUsesAuxBus(system) &&
+             akseq::play::n64ReverbPresetCount(system) == 0;
+    akseq::codec::n64::ConkerFxParameters params;
+    const bool built = akseq::play::n64AuxBusParametersForSystem(system, &params);
+    allTemplated = allTemplated && built;
+    allBusSane = allBusSane && built && params.bus[0].sectionCount > 0 &&
+                 params.bus[0].lengthSamples > 0 && params.bus[0].sections.size() ==
+                                                          static_cast<std::size_t>(params.bus[0].sectionCount) &&
+                 !params.note.empty();
+    N64Reverb unit;
+    allAux = allAux && !unit.configure(system, 0, 32000);
+  }
+  check(allAux, "templates: the five aux-bus games have no ring-buffer presets and refuse the ring unit");
+  check(allTemplated, "templates: every aux-bus game yields its own measured parameter block");
+  check(allBusSane, "templates: every aux-bus template has a sectioned non-empty delay line");
+  check(!akseq::play::n64ReverbSystemUsesAuxBus(N64ReverbSystem::Sm64) &&
+            !akseq::play::n64ReverbSystemUsesAuxBus(N64ReverbSystem::Zelda64) &&
+            akseq::play::n64AuxBusParametersForSystem(N64ReverbSystem::Sm64, nullptr) == false,
+        "templates: SM64/Zelda64 stay the EAD ring-buffer systems");
+  // The 7 display names are distinct and non-empty (the combo the user sees).
+  std::vector<std::string> names;
+  for (int i = 0; i <= static_cast<int>(N64ReverbSystem::BanjoTooie); ++i) {
+    names.emplace_back(akseq::play::n64ReverbSystemDisplayName(static_cast<N64ReverbSystem>(i)));
+  }
+  bool distinct = names.size() == 7;
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    for (std::size_t j = i + 1; j < names.size(); ++j) {
+      if (names[i].empty() || names[i] == names[j]) distinct = false;
+    }
+  }
+  check(distinct, "templates: the Reverb tab catalogue names all 7 N64 game systems distinctly");
+}
+
 }  // namespace
 
 int main() {
@@ -504,6 +548,7 @@ int main() {
   testResetAndChannelSend();
   testInt16Path();
   testValidationAndDeterminism();
+  testGameTemplates();
   if (gFailures == 0) {
     std::printf("n64_reverb: PASS (all checks)\n");
     return 0;

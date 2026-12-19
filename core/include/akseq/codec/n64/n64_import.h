@@ -420,6 +420,11 @@ struct N64Import {
   };
   std::vector<PriorityPoint> priorityTimeline;
   std::vector<int> modelTrackChannel;  // parallel to sequence.tracks; -1 = no source channel
+  // THE SOURCE'S VELOCITY-TO-GAIN LAW (2026-12-18, docs/200 §200.18): EAD AudioSeq (SM64/OoT/MM) squares
+  // the normalized velocity, `velocitySquare = (vel/127)^2` (docs/166 §4.6, docs/165 §7.2); Conker's compact
+  // engine is linear. Carried on the hub so the engine applies the right curve while HubNote::velocity stays
+  // the musical 0..1 velocity for exports.
+  bool velocitySquared = false;
   // CONKER'S EFFECT USAGE (2026-11-28): the per-track volume/pan/reverb-send/surround/filter state the Effects
   // tab's Conker page shows, and the site counts the report prints. Null for every other family (the EAL
   // imports carry their effect state INSIDE the model as AKAO events). Shared because the shell hands it on
