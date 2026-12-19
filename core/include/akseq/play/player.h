@@ -276,6 +276,10 @@ struct PlayerOptions {
   // the way the file says it should. Zero means "no window": play the sequence to its own end.
   double playbackSeconds = 0.0;
   double fadeSeconds = 0.0;
+  // When true (the interactive sequencer/editor transport), looping suppresses the PSF `length` and
+  // `fade` window so playback loops indefinitely at full volume instead of fading out and stopping
+  // at the tag boundary. Default false preserves offline/WAV exports and timed window tests.
+  bool ignoreWindowWhenLooping = false;
   // Apply the sequence's own ADSR events (0xAD..0xB2, 0xB7, 0xBB, 0xBF) over the articulation's
   // stored envelope, which is how the driver works: a program change loads the instrument's ADSR as
   // the default and the sequence then edits it field by field.
@@ -1568,6 +1572,13 @@ class Player {
   // the loop guard tests against it explicitly rather than treating 0 as "loop for no time".
   std::uint64_t windowLengthFrames_ = 0;
   std::uint64_t fadeFrames_ = 0;
+  bool ignoreWindowWhenLooping_ = false;
+  [[nodiscard]] bool windowSuppressedForLoop() const noexcept {
+    return ignoreWindowWhenLooping_ && loopRequested_ && (loopEnabled_ || !hasLoop());
+  }
+  [[nodiscard]] std::uint64_t sequenceEndFrames() const noexcept {
+    return static_cast<std::uint64_t>(totalSeconds_ * static_cast<double>(sampleRate_));
+  }
   // TWO CLOCKS, and conflating them was a bug.
   //
   // `framesRendered_` is the position on the CUE TIMELINE: a loop rewinds it, because the notes after

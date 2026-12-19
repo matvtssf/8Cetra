@@ -2592,6 +2592,9 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   options.image = image_;
   options.playbackSeconds = playbackSeconds;
   options.fadeSeconds = fadeSeconds;
+  // Interactive sequencer/editor playback must keep looping at full volume instead of fading out and
+  // stopping at the PSF's `length`/`fade` tags; WAV exports construct Player with the default false.
+  options.ignoreWindowWhenLooping = true;
   options.reverbWetPercent = reverbWet_;
   // THE OUTPUT DRIVER'S ALLOCATION POLICY (docs/83 §3): FF8/FF9 are lowest-priority dynamic channels,
   // FF7 is one-to-one. The shell sets this from the session driver before calling load.

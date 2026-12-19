@@ -1721,6 +1721,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // The PSF's declared playback window. When one is given it REPLACES the sequence's own end: the
   // file is saying how long to play, and for a looping song that is longer than the sequence - 101 The
   // Prelude declares 4:19 against a 2:34 sequence, so it is meant to loop and then fade.
+  ignoreWindowWhenLooping_ = options.ignoreWindowWhenLooping;
   if (options.playbackSeconds > 0.0) {
     windowLengthFrames_ = static_cast<std::uint64_t>(options.playbackSeconds *
                                                      static_cast<double>(options.sampleRate));
@@ -4601,7 +4602,9 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     // The loop only runs inside the declared window, measured on the ELAPSED clock: past it the song
     // is fading, and wrapping back would contradict the file's own length tag.
     const std::uint64_t loopLimit =
-        windowLengthFrames_ > 0 ? windowLengthFrames_ : ~static_cast<std::uint64_t>(0);
+        (windowLengthFrames_ > 0 && !windowSuppressedForLoop())
+            ? windowLengthFrames_
+            : ~static_cast<std::uint64_t>(0);
     if (loopEnabled_ && loopEndFrame_ > loopStartFrame_ &&
         elapsedFrames_ + done < loopLimit && cueCursor >= loopEndFrame_) {
       // KEEP THE OVERSHOOT: the section re-enters at the loop start plus however far past the loop end
@@ -4719,11 +4722,15 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
           static_cast<std::size_t>(kModulationStep - (at % kModulationStep));
       chunk = std::min<std::size_t>(chunk, toBoundary);
     }
-    if (elapsedFrames_ + done >= totalFrames_) {
+    const std::uint64_t endLimit =
+        windowSuppressedForLoop()
+            ? (loopEnabled_ ? ~static_cast<std::uint64_t>(0) : sequenceEndFrames())
+            : totalFrames_;
+    if (elapsedFrames_ + done >= endLimit) {
       // Clamp the final chunk to the song's end so the tail is exact, not overrun. On the ELAPSED
       // clock, because that is the clock the end is defined on.
       const std::size_t remaining =
-          static_cast<std::size_t>(totalFrames_ - (elapsedFrames_ + done));
+          static_cast<std::size_t>(endLimit - (elapsedFrames_ + done));
       chunk = std::min<std::size_t>(chunk, std::max<std::size_t>(remaining, 1));
     }
     // THE CHIP RENDERS ONE DRY MIX AND (ON THE SPU2 PROFILE) TWO WET SEND BUSES. Core 1's pointer
@@ -4945,7 +4952,7 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
   // The fade the PSF's own `fade` tag asks for, applied to the finished mix so it is one linear ramp
   // per sample and cannot interact with anything the sequence does. Past the window it is silence
   // rather than a decaying tail: "the song ended" must not leave a drone hanging on the last chord.
-  if (fadeFrames_ > 0) {
+  if (fadeFrames_ > 0 && !windowSuppressedForLoop()) {
     const std::uint64_t start = bufferStart;
     for (std::size_t i = 0; i < frames; ++i) {
       const std::uint64_t at = start + i;
@@ -5047,6 +5054,10 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
 // past `loopLimit`, so an exported file with a length tag still ends exactly when it said it would, and only
 // the untagged case -- a ROM song in the app -- loops without end.
 bool Player::songEnded() const noexcept {
+  if (windowSuppressedForLoop()) {
+    if (loopEnabled_) return false;
+    return elapsedFrames_ >= sequenceEndFrames();
+  }
   if (elapsedFrames_ < totalFrames_) return false;
   if (!loopEnabled_) return true;
   return windowLengthFrames_ > 0 && elapsedFrames_ >= windowLengthFrames_;

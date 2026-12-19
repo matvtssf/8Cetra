@@ -2586,6 +2586,81 @@ int main() {
             "modulates the voice BELOW the carrier)");
     }
   }
+
+  std::printf("[loop-window] ignoreWindowWhenLooping suppresses PSF length/fade while looping\n");
+  {
+    const std::size_t rate = 44100;
+
+    // 1. Counted-loop song: with ignoreWindowWhenLooping=true, looping continues past length + fade
+    //    at full volume while totalSeconds() keeps reporting the PSF tag window for Export defaults.
+    Sequence looped = busySequence(6, 24);
+    Track& track = looped.tracks[0];
+    track.loops = true;
+    track.loopPoint = track.events.front().offset;
+    track.loopEnd = track.events.back().offset;
+
+    akseq::play::PlayerOptions opts;
+    opts.sampleRate = rate;
+    opts.loop = true;
+    opts.playbackSeconds = 2.0;
+    opts.fadeSeconds = 0.5;
+    opts.ignoreWindowWhenLooping = true;
+
+    akseq::play::Player editorPlayer(looped, opts);
+    check(editorPlayer.hasLoop() && editorPlayer.looping(), "editor player has counted loop enabled");
+    checkNear(editorPlayer.totalSeconds(), 2.5, 1e-9,
+              "totalSeconds still reports the declared PSF window for export metadata");
+
+    const std::size_t total = rate * 5;
+    std::vector<std::int16_t> pcm(total * 2, 0);
+    editorPlayer.render(pcm.data(), total);
+    check(editorPlayer.loopCount() > 0, "editor player wrapped past the PSF window");
+    check(!editorPlayer.finished(), "editor player did not stop at the PSF window while looping");
+
+    const double beforeWindow = rms(pcm, rate / 2, rate + rate / 2);
+    const double pastWindow = rms(pcm, rate * 3, rate * 4);
+    std::printf("      looped ignoreWindow: loops=%zu rms(0.5..1.5s)=%.1f rms(3.0..4.0s)=%.1f\n",
+                editorPlayer.loopCount(), beforeWindow, pastWindow);
+    check(beforeWindow > 0.0, "looped sequence produced audible signal before the window");
+    check(pastWindow > beforeWindow * 0.5,
+          "looped editor playback stays at full volume past length + fade");
+
+    // Turning Loop OFF restores the PSF window end.
+    editorPlayer.setLooping(false);
+    std::vector<std::int16_t> tail(rate / 10 * 2, 0);
+    editorPlayer.render(tail.data(), rate / 10);
+    check(editorPlayer.finished(), "disabling loop restores the PSF window end");
+
+    // 2. Unlooped song with ignoreWindowWhenLooping=true: bypasses PSF fade inside the sequence.
+    Sequence unlooped = busySequence(40, 24);
+    akseq::play::PlayerOptions unloopOpts;
+    unloopOpts.sampleRate = rate;
+    unloopOpts.loop = true;
+    unloopOpts.playbackSeconds = 0.5;
+    unloopOpts.fadeSeconds = 0.5;
+    unloopOpts.ignoreWindowWhenLooping = true;
+    akseq::play::Player unloopedEditor(unlooped, unloopOpts);
+    check(!unloopedEditor.hasLoop(), "unlooped fixture has no counted loop");
+    const std::size_t unloopFrames = rate * 12 / 10;
+    std::vector<std::int16_t> unloopPcm(unloopFrames * 2, 0);
+    unloopedEditor.render(unloopPcm.data(), unloopFrames);
+    const double unloopEarly = rms(unloopPcm, 0, rate * 4 / 10);
+    const double unloopInFade = rms(unloopPcm, rate * 7 / 10, rate);
+    std::printf("      unlooped ignoreWindow: finished=%d rms(0..0.4s)=%.1f rms(0.7..1.0s)=%.1f\n",
+                unloopedEditor.finished() ? 1 : 0, unloopEarly, unloopInFade);
+    check(!unloopedEditor.finished(), "unlooped editor playback does not stop at PSF window while looping");
+    check(unloopEarly > 0.0 && unloopInFade > unloopEarly * 0.5,
+          "unlooped editor playback does not fade out inside the PSF fade window");
+
+    // 3. Control: default ignoreWindowWhenLooping=false (WAV export path) still fades and ends.
+    opts.ignoreWindowWhenLooping = false;
+    akseq::play::Player exportPlayer(looped, opts);
+    std::vector<std::int16_t> exportPcm(rate * 3 * 2, 0);
+    exportPlayer.render(exportPcm.data(), rate * 3);
+    const double exportPast = rms(exportPcm, rate * 5 / 2, rate * 3);
+    check(exportPlayer.finished(), "default export player still ends at the PSF window");
+    checkNear(exportPast, 0.0, 1e-9, "default export player is silent past length + fade");
+  }
 std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
