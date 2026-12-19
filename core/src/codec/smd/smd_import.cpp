@@ -55,9 +55,14 @@ constexpr int kMaxSourceEventsPerTrack = 200000;
 constexpr int kMaxWalkSteps = 4000000;
 constexpr std::uint32_t kMaxSampleCollection = 0x100000u;
 
-// docs/118 §7.0: the driver's three clocks.
-constexpr double kMusicalTickBaseSamples = 45050.0;  // frames per tick = base / tempo operand
-constexpr double kTicksPerSecondBase = 55125.0;      // BPM = 55125 * tempo / 45050
+// docs/118 §7.0: the driver's three clocks. The musical-tick base is measured from the PSF-SPU-Player
+// oracle's note-onset slopes on TWO songs (216 Awakening, operand 138 → 168.254 BPM; 103 Bonds of Sea
+// and Fire, operand 68 → 82.909 BPM): both give C = 45212.4 samples ± 0.3, i.e. 0.36% SLOWER than the
+// old 45050 estimate. The old value made every XG song run slightly fast (the user's "tempo is a bit
+// too fast compared to the oracle"). The driver's 240 Hz callback + 16-bit accumulator is exactly
+// linear in the tempo operand, so one constant fits every operand.
+constexpr double kMusicalTickBaseSamples = 45212.5;
+constexpr double kTicksPerSecondBase = 55125.0;      // BPM = 55125 * tempo / 45212.5
 
 // The measured duration ladder: deltaTimeTable[] in the model (same table, docs/118 §3).
 const std::array<std::uint8_t, 19>& deltaTable() {
@@ -121,7 +126,9 @@ std::uint16_t tempoWordForOperand(int operand) {
   return tempoWordForBpm(bpm);
 }
 
-// 60 Hz VSync frames -> musical ticks at a BPM (docs/118 §7.0/§7.2: slides step per VSync frame).
+// The slide/ramp counters are decremented in the per-TICK updater (0x8003C4C4 is called inside the tick
+// loop at 0x8003C2D0, not once per VSync), so their operand is already in musical ticks. Kept for the
+// few callers that still pass a frame count; the 0xE2/0xEA/0xF8 handlers use the operand directly.
 int framesToTicks(int frames, double bpm) {
   if (frames <= 0) return 0;
   const double ticksPerSecond = std::max(1.0, bpm) * 48.0 / 60.0;
@@ -374,6 +381,58 @@ SampleSpan instrumentSampleSpan(const psx::Image& image, const WdsBank& bank, st
     }
   }
   return span;
+}
+
+// THE GAME-WIDE SHARED BANK 38, AS A FINGERPRINT TABLE.
+//
+// The driver's initialisation registers the bank at 0x800B0000 (bank 38 in 31 of the 46 corpus files)
+// BEFORE the song's own bank, so the loaded-bank list head is the shared bank. 0xFE looks a requested
+// id up in that list and on a miss stores the LIST HEAD into the track's bank pointer (0x8003E4F0):
+// `0xFE 00` in 216 Awakening therefore means "the shared bank 38", not "the song bank". In 15 PSFs the
+// ripper did not embed the shared bank at 0x800B0000 (the bytes are zero), so the PSF emulator
+// registers a bogus id-0 bank there and plays the wrong zero-bank program. The shared bank's sample
+// bodies are the standard game-wide collection and most are duplicated byte-for-byte in the song's own
+// bank; Awakening's shared program 2 (= 25280 bytes, 0xC7FFF00/0x0771) is exactly bank 68 program 15.
+// These fingerprints let the importer recover the intended shared-bank instrument from a duplicate
+// embedded sample instead of silently falling back to the song's current program. The table is derived
+// from the standard bank's 13 records (docs/242); the sample fingerprint is FNV-1a 64 over the body.
+struct SharedBankFingerprint {
+  std::uint32_t sampleBytes;
+  std::uint16_t loopUnits;
+  std::uint8_t fineTune;
+  std::uint8_t semitoneTune;
+  std::uint32_t rateWord;
+  std::uint16_t modeWord;
+  std::uint64_t sampleHash;
+};
+
+const std::array<SharedBankFingerprint, 13>& sharedBank38Fingerprints() {
+  static const std::array<SharedBankFingerprint, 13> kTable{{
+      {2240u, 274u, 243, 243, 0x0A7FFF00u, 0x0331u, 0xDE35AB94909D8CABull},
+      {7248u, 884u, 122, 254, 0x0A7FFF00u, 0x0331u, 0xECC29556E387826Full},
+      {25280u, 1282u, 251, 251, 0x0C7FFF00u, 0x0771u, 0x60BA20D70E211CEDull},
+      {18336u, 284u, 231, 246, 0x0B7FFF00u, 0x0731u, 0xDBDC60F88E12D2B7ull},
+      {21760u, 868u, 18, 19, 0x0B7FFF00u, 0x0731u, 0xD49BD499F42EACBAull},
+      {5712u, 708u, 241, 243, 0x0D38FF00u, 0x0771u, 0x222825E1A84BC037ull},
+      {21920u, 2738u, 202, 255, 0x0B7FFF00u, 0x0731u, 0x5F8F1A5C227CE7BCull},
+      {9376u, 1170u, 0, 0, 0x0C7FFF00u, 0x0731u, 0xF3A12D53709F5242ull},
+      {16448u, 2054u, 192, 255, 0x0C7FFF00u, 0x0731u, 0x12E7B909EA9D0E47ull},
+      {7472u, 932u, 213, 255, 0x0C7FFF00u, 0x0731u, 0x110C95ABEA8B0BD7ull},
+      {13216u, 1650u, 157, 237, 0x0C7FFF00u, 0x0775u, 0x304196143C7DC530ull},
+      {688u, 82u, 239, 236, 0x0C7FFF00u, 0x0731u, 0x590C96F6966A3E58ull},
+      {5168u, 644u, 0, 0, 0x047FFF00u, 0x0331u, 0x4050DDCBED4231BCull},
+  }};
+  return kTable;
+}
+
+std::uint64_t fnv1a64(const psx::Image& image, std::uint32_t vma, std::uint32_t bytes) {
+  const auto data = image.spanAt(vma, bytes);
+  std::uint64_t hash = 0xCBF29CE484222325ull;
+  for (const std::uint8_t byte : data) {
+    hash ^= byte;
+    hash *= 0x100000001B3ull;
+  }
+  return hash;
 }
 
 const WdsBank* bankById(const std::map<std::uint32_t, WdsBank>& banks, std::uint32_t id) {
@@ -1141,20 +1200,69 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
   for (const RawTrack& track : tracks) totalTicks = std::max(totalTicks, track.endTick);
 
   // ---- which (bank, program) pairs the song actually plays ---------------------------------------
+  // The driver's loaded-bank list has the shared bank 38 FIRST (registered from 0x800B0000 before the
+  // song bank), so a failed 0xFE lookup falls back to the shared bank, not to the song's default bank.
+  // Some PSF containers omit the shared bank's bytes; recover its instruments by fingerprinting the
+  // duplicate sample bodies in the embedded banks (see sharedBank38Fingerprints above).
+  std::map<int, ProgramKey> sharedAlias;  // shared-bank program -> embedded (bank, program)
+  if (banks.count(kSharedBankId) == 0) {
+    const auto& fingerprints = sharedBank38Fingerprints();
+    for (const auto& [bankId, bank] : banks) {
+      for (std::size_t i = 0; i < bank.instruments.size(); ++i) {
+        const SampleSpan span = instrumentSampleSpan(image, bank, i);
+        if (span.bytes == 0) continue;
+        const WdsInstrument& ins = bank.instruments[i];
+        const std::uint64_t hash = fnv1a64(image, image.baseVma() + span.imageOffset, span.bytes);
+        for (int p = 0; p < static_cast<int>(fingerprints.size()); ++p) {
+          if (sharedAlias.count(p) != 0) continue;
+          const SharedBankFingerprint& want = fingerprints[static_cast<std::size_t>(p)];
+          if (span.bytes == want.sampleBytes && ins.loopUnits == want.loopUnits &&
+              ins.fineTune == want.fineTune &&
+              static_cast<std::uint8_t>(ins.semitoneTune) == want.semitoneTune &&
+              ins.rateWord == want.rateWord && ins.modeWord == want.modeWord &&
+              hash == want.sampleHash) {
+            sharedAlias.emplace(p, ProgramKey{bankId, static_cast<int>(i)});
+          }
+        }
+      }
+    }
+  }
+  const auto resolveProgramKey = [&](std::uint32_t requestedBank, int program) -> ProgramKey {
+    const auto requested = banks.find(requestedBank);
+    if (requested != banks.end()) {
+      const int n = static_cast<int>(requested->second.instruments.size());
+      if (program >= 0 && program < n) return ProgramKey{requestedBank, program};
+      const auto shared = banks.find(kSharedBankId);
+      if (shared != banks.end() && !shared->second.instruments.empty()) {
+        return ProgramKey{kSharedBankId,
+                          std::clamp(program, 0, static_cast<int>(shared->second.instruments.size()) - 1)};
+      }
+      return ProgramKey{requestedBank, std::clamp(program, 0, std::max(0, n - 1))};
+    }
+    const auto shared = banks.find(kSharedBankId);
+    if (shared != banks.end() && !shared->second.instruments.empty()) {
+      return ProgramKey{kSharedBankId,
+                        std::clamp(program, 0, static_cast<int>(shared->second.instruments.size()) - 1)};
+    }
+    const auto alias = sharedAlias.find(program);
+    if (alias != sharedAlias.end()) return ProgramKey{kSharedBankId, program};
+    const WdsBank& fallback = banks.at(defaultBankId);
+    return ProgramKey{defaultBankId,
+                      std::clamp(program, 0, static_cast<int>(fallback.instruments.size()) - 1)};
+  };
+  const auto actualProgramKey = [&](const ProgramKey& key) -> ProgramKey {
+    if (banks.count(key.first) != 0) return key;
+    const auto alias = sharedAlias.find(key.second);
+    return alias != sharedAlias.end() ? alias->second : key;
+  };
   std::vector<ProgramKey> programOrder;
   std::map<ProgramKey, int> programIndex;
   const auto addProgram = [&](std::uint32_t bankId, int program) {
-    if (banks.count(bankId) == 0) return;
-    const WdsBank& bank = banks.at(bankId);
-    const int clamped = std::clamp(program, 0, static_cast<int>(bank.instruments.size()) - 1);
-    const ProgramKey key{bankId, clamped};
+    const ProgramKey key = resolveProgramKey(bankId, program);
     if (programIndex.count(key) != 0) return;
     const int index = static_cast<int>(programOrder.size());
     programIndex.emplace(key, index);
     programOrder.push_back(key);
-  };
-  const auto resolveBankId = [&](std::uint32_t requested) {
-    return banks.count(requested) != 0 ? requested : defaultBankId;
   };
   for (const RawTrack& track : tracks) {
     std::uint32_t bankId = defaultBankId;
@@ -1172,12 +1280,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
           // The note-on still calls the instrument loader with index 0 (0x8003CC84 -> 0x8003E5BC), so
           // the program it selects is bank program 0, not "no program".
           const int instrument = record == nullptr ? 0 : record->instrument;
-          std::uint32_t kitBank = bankId;
-          if (instrument >= static_cast<int>(banks.at(kitBank).instruments.size()) &&
-              banks.count(kSharedBankId) != 0) {
-            kitBank = kSharedBankId;
-          }
-          addProgram(kitBank, instrument);
+          addProgram(bankId, instrument);
         } else {
           addProgram(bankId, program);
         }
@@ -1187,14 +1290,14 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
       switch (event.opcode) {
         case 0xAC: {
           const WdsBank* bank = bankById(banks, bankId);
-          if (bank != nullptr && event.operands[0] < bank->instruments.size()) {
+          if (bank == nullptr || event.operands[0] < bank->instruments.size()) {
             program = event.operands[0];
           }
           break;
         }
-        case 0xFE: bankId = resolveBankId(event.operands[0]); break;
+        case 0xFE: bankId = event.operands[0]; break;
         case 0xFC:
-          bankId = resolveBankId(event.operands[0]);
+          bankId = event.operands[0];
           program = event.operands[1];
           break;
         case 0xAE: percussionOn = true; break;
@@ -1213,8 +1316,9 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
   std::vector<XgSampleOrigin> origins;
   int sampleBytesTotal = 0;
   for (const ProgramKey& key : programOrder) {
-    const WdsBank& bank = banks.at(key.first);
-    const int program = std::clamp(key.second, 0, static_cast<int>(bank.instruments.size()) - 1);
+    const ProgramKey actual = actualProgramKey(key);
+    const WdsBank& bank = banks.at(actual.first);
+    const int program = std::clamp(actual.second, 0, static_cast<int>(bank.instruments.size()) - 1);
     const WdsInstrument& instrument = bank.instruments[static_cast<std::size_t>(program)];
     const SampleSpan span = instrumentSampleSpan(image, bank, static_cast<std::size_t>(program));
     int specIndex = -1;
@@ -1240,10 +1344,14 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
     psx::PsxArtSpec art;
     art.sampleIndex = specIndex;
     art.adsr1 = instrument.adsr1;
-    art.adsr2 = instrument.adsr2;
+    // XG KEY-OFF FORCES ADSR2 = (old & 0xFFC0) | 6 on every released voice (0x8003EB5C): release mode
+    // bit5 cleared (linear) and release rate 6. The WDS record's own Rr/Rm never survives a key-off; bake
+    // the forced release into the articulation so every Player note-off rings exactly as the driver's
+    // (Awakening's track-21 triangle sample is the audible case: record Rr=10 exp → forced Rr=6 linear).
+    art.adsr2 = static_cast<std::uint16_t>((instrument.adsr2 & 0xFFC0u) | 6u);
     art.unityKey = 0x3C - static_cast<int>(instrument.semitoneTune);
     art.fineTuneCents = static_cast<double>(instrument.fineTune) * 100.0 / 256.0;
-    art.label = "bank " + std::to_string(bank.id) + " program " + std::to_string(program);
+    art.label = "bank " + std::to_string(key.first) + " program " + std::to_string(key.second);
     artSpecs.push_back(art);
 
     XgSampleOrigin origin;
@@ -1262,8 +1370,8 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
 
     XgInstrumentRow row;
     row.id = artNumber;
-    row.bankId = static_cast<int>(bank.id);
-    row.program = program;
+    row.bankId = static_cast<int>(key.first);
+    row.program = key.second;
     row.label = art.label;
     out.instrumentRows.push_back(std::move(row));
   }
@@ -1291,12 +1399,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
   if (!percussion.records.empty()) {
     for (std::size_t i = 0; i < percussion.records.size(); ++i) {
       const PercussionTable::Record& record = percussion.records[i];
-      std::uint32_t kitBank = defaultBankId;
-      if (record.instrument >= static_cast<int>(banks.at(kitBank).instruments.size()) &&
-          banks.count(kSharedBankId) != 0) {
-        kitBank = kSharedBankId;
-      }
-      const auto it = programIndex.find(ProgramKey{kitBank, record.instrument});
+      const auto it = programIndex.find(resolveProgramKey(defaultBankId, record.instrument));
       codec::akao::SourceDrumRecord drum;
       // THE KEY THE SEQUENCE WRITES TO PLAY THIS PIECE — the record's own note byte, matched against the
       // note KEY by the driver (not a position in the table, and not its index in this vector).
@@ -1440,7 +1543,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
             ++out.stats.percussionUnmatched;
             ++out.stats.percussionNotes;
             key = 0;
-            const auto it = programIndex.find(ProgramKey{bankId, 0});
+            const auto it = programIndex.find(resolveProgramKey(bankId, 0));
             art = it == programIndex.end()
                       ? 0
                       : static_cast<int>(std::distance(
@@ -1452,12 +1555,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
               ++out.stats.panEvents;
             }
           } else {
-            std::uint32_t kitBank = bankId;
-            if (record->instrument >= static_cast<int>(banks.at(kitBank).instruments.size()) &&
-                banks.count(kSharedBankId) != 0) {
-              kitBank = kSharedBankId;
-            }
-            const auto it = programIndex.find(ProgramKey{kitBank, record->instrument});
+            const auto it = programIndex.find(resolveProgramKey(bankId, record->instrument));
             art = it == programIndex.end()
                       ? 0
                       : static_cast<int>(std::distance(
@@ -1478,7 +1576,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
             }
           }
         } else {
-          const auto it = programIndex.find(ProgramKey{bankId, std::clamp(program, 0, 255)});
+          const auto it = programIndex.find(resolveProgramKey(bankId, std::clamp(program, 0, 255)));
           art = it == programIndex.end() ? 0 : static_cast<int>(std::distance(
                                                     programOrder.begin(),
                                                     std::find(programOrder.begin(), programOrder.end(),
@@ -1523,17 +1621,17 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
           // select in its corpus). An operand past the bank's end is not an instrument; keep the
           // current program rather than clamping onto the last record (the 255 case, 1,267 uses).
           const WdsBank* bank = bankById(banks, bankId);
-          if (bank != nullptr && event.operands[0] < bank->instruments.size()) {
+          if (bank == nullptr || event.operands[0] < bank->instruments.size()) {
             program = event.operands[0];
           }
           break;
         }
         case 0xFE:  // bank select
-          bankId = resolveBankId(event.operands[0]);
+          bankId = event.operands[0];
           ++out.stats.bankSwitches;
           break;
         case 0xFC:  // bank + program in one command
-          bankId = resolveBankId(event.operands[0]);
+          bankId = event.operands[0];
           program = event.operands[1];
           ++out.stats.bankSwitches;
           break;
@@ -1576,10 +1674,10 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
           ++out.stats.volumeEvents;
           break;
         }
-        case 0xE2: {  // volume slide: 60 Hz frame duration -> ticks, target level
+        case 0xE2: {  // volume slide: length operand is in musical ticks (per-tick updater 0x8003C4C4)
           // The handler slides T+0x78 (channel volume) from its current value to the signed target;
           // 0x80..0xFF are negative and end at silence. Keep velocity/Expression untouched.
-          const int length = framesToTicks(event.operands[0], bpmHere(tick));
+          const int length = std::max(0, static_cast<int>(event.operands[0]));
           const int target = sourceVolumeByte(event.operands[1]);
           if (length > 0 && target != volume) {
             startVolumeRamp(tick, volume, target, length);
@@ -1587,10 +1685,10 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
           ++out.stats.volumeSlides;
           break;
         }
-        case 0xF8: {  // volume ramp: start volume, duration, target
+        case 0xF8: {  // volume ramp: start volume, duration in musical ticks, target
           const int start = sourceVolumeByte(event.operands[0]);
           const int target = sourceVolumeByte(event.operands[2]);
-          const int length = framesToTicks(event.operands[1], bpmHere(tick));
+          const int length = std::max(0, static_cast<int>(event.operands[1]));
           if (length > 0 && target != start) {
             volume = start;
             pushScene(makeControl(tick, 0xA3, codec::akao::Category::Control, "Volume", {volume}));
@@ -1640,7 +1738,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
           ++out.stats.panEvents;
           break;
         case 0xEA: {  // pan slide
-          const int length = std::min(256, framesToTicks(event.operands[0], bpmHere(tick)));
+          const int length = static_cast<int>(event.operands[0]);
           pushScene(makeControl(tick, 0xAB, codec::akao::Category::Control, "PanFade",
                                 {length, static_cast<int>(event.operands[1]) & 0x7F}));
           pan = static_cast<int>(event.operands[1]) & 0x7F;
@@ -1748,8 +1846,8 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
           ++out.stats.adsrEvents;
           break;
         case 0xC5:
-          pushScene(makeControl(tick, 0xB2, codec::akao::Category::Control, "AdsrReleaseRate",
-                                {event.operands[0] & 0x1F}));
+          // The driver's key-off (0x8003EB5C) overwrites ADSR2's release rate/mode with Rr=6/linear on
+          // every released voice, so a sequence release-rate override never reaches the hardware.
           ++out.stats.adsrEvents;
           break;
         case 0xC8:
@@ -1763,8 +1861,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
           ++out.stats.adsrEvents;
           break;
         case 0xCA:
-          pushScene(makeControl(tick, 0xBF, codec::akao::Category::Control, "AdsrReleaseMode",
-                                {event.operands[0] & 0x07}));
+          // Same key-off override as 0xC5: the release mode byte is replaced at release.
           ++out.stats.adsrEvents;
           break;
         case 0xB4:  // noise frequency set (0..63): the model's noise clock
@@ -2052,8 +2149,9 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
   }
   out.stats.note("approximations (measured laws, docs/118 §7/§11): velocity is a linear multiplier baked "
                  "as A8, volume as A3; 0xE2/0xF8 channel-volume slides are tick-stepped 0xA3 events "
-                 "(the volume lane, not ExpressionFade); slide durations are 60 Hz frames converted to "
-                 "ticks; pitch bend "
+                 "(the volume lane, not ExpressionFade); 0xE2/0xEA/0xF8 durations are musical ticks "
+                 "(the per-tick updater 0x8003C4C4); key-off forces ADSR2 release Rr=6 linear "
+                 "(0x8003EB5C), baked into the articulation; pitch bend "
                  "(1/32-semitone source unit) is baked into note keys; LFO depth/rate units and the "
                  "non-resident fixed waveforms are converted by shape class; ADSR fields are re-encoded; "
                  "the driver-wide SPU reverb preset is mapped to the closest AKAO template (see the reverb "

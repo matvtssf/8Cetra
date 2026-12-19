@@ -47,10 +47,10 @@ All artefacts live under `scratch/smdwds/` (untracked): probes in the root, per-
   this corpus and 72 never do. The full table is §6.2 [M]/[C].
 * **The effects are measured, not guessed.** A synthetic test track inside a real PSF (round-trip
   proof: all 1,063 register writes reproduce byte-for-byte) gives the laws: three clocks (musical
-  tick C≈45,050/tempo; **60 Hz VSync for slides**; 240 Hz for LFOs), volume/velocity as a linear
-  product (`VOLL=floor(0.69759·v·vel)` at centre), **linear pan with a −3 dB centre**, the exact
-  pitch law, exact ADSR register deltas, EON-mask reverb, and **BPM = 1.2236·operand** (VGMTrans's
-  1.1743 is 4% low) [M].
+  tick C=45212.5/tempo; slides count musical ticks, corrected in docs/243; 240 Hz for LFOs),
+  volume/velocity as a linear product (`VOLL=floor(0.69759·v·vel)` at centre), **linear pan with a
+  −3 dB centre**, the exact pitch law, exact ADSR register deltas, EON-mask reverb, and
+  **BPM = 1.21923·operand** (VGMTrans's 1.1743 is ~3.7% low) [M].
 * **What translates where.** Free/direct: volume+expression, pan, pan slides, reverb send, slur
   (FF7/FF9), tempo (after rescale), time signature, loops, program change, noise. Lossy but carried:
   the three LFO families (rate/depth/form units + a depth envelope AKAO lacks), pitch bend
@@ -319,8 +319,11 @@ last block 0x03, one-shots carry a harmless 0x04 on the first audio block. The d
   `0xFE` occurs 293 times in 14 songs.
 * **Every `0xFE` operand observed in the corpus is a bank id present in that song** (the song's own id or
   the shared bank's 38), except **one `0xFE 00` in 216 Awakening**: the handler looks the id up in the
-  loaded-bank list and, when the lookup fails, falls back to the list head (the default bank) — so 0 is
-  "no such bank → default", measured in code at `0x8003E4F0`/`0x800383EC` [M]/[C].
+  loaded-bank list and, when the lookup fails, falls back to the **list head**. The driver registers
+  the shared bank at 0x800B0000 before the song bank, so the list head is **shared bank 38**, not the
+  song's default bank (docs/243 corrects the earlier "default bank" wording). When the PSF container
+  omits the shared bank bytes (216 is one of the 15), the shared instruments are recovered by
+  fingerprinting their duplicate sample bodies in the embedded bank.
 * This is a real model requirement absent from our current `Sequence`: the *instrument bank* can change
   mid-song, and the same program number means a different instrument before and after.
 
@@ -633,14 +636,14 @@ raw tracer) [M].
 
 | clock | period | drives | evidence |
 |---|---|---|---|
-| musical tick | `C / tempo` samples, **C ≈ 45,050 ± 350** | note durations, tempo, sequence timing | onset spacing of synthetic 12-tick groups [M] |
-| VSync update | **735 samples = 60.0 Hz** | volume/pan slide stepping, volume/pan→SPU conversion, key handling | slide registers change exactly every 735 samples [M] |
+| musical tick | `C / tempo` samples, **C ≈ 45,212.5** (oracle onset fit, docs/243) | note durations, tempo, sequence timing | oracle onset slopes on 216 (operand 138) and 103 (operand 68) |
+| VSync update | **735 samples = 60.0 Hz** | volume/pan→SPU conversion, key handling | the slide counters themselves are per-tick (0x8003C4C4) |
 | LFO timer | **184 samples ≈ 240 Hz** | tremolo / pan-LFO / vibrato output | 121 tremolo writes every 184 samples [M] |
 
-**The single most important conversion fact:** slide *duration* operands are **60 Hz VSync
-frames, not musical ticks** — `0xE2`, `0xEA`, `0xF8`, and the volume/pan conversion all step
-once per 735-sample video frame, while `0xD4` portamento counts musical ticks. An importer that
-treats both as ticks is wrong by `BPM·48/60` ≈ 20% at 80 BPM.
+**Conversion fact (corrected 2026-12-18, docs/243):** the 0xE2/0xEA/0xF8 slide counters are
+decremented in the per-TICK updater (0x8003C4C4 is called inside the tick loop at 0x8003C2D0),
+so their operands are **musical ticks**, like 0xD4 portamento. The old "60 Hz VSync frames"
+claim was a misread and made slide/ramp lengths BPM-dependent by `BPM·48/60`.
 
 ### 7.1 Volume `0xE0`/`0xE1` and velocity
 
@@ -799,10 +802,10 @@ driver-wide return level `0x3C00/0x7FFF` as container-side. docs/119 §3.1 has t
 
 ### 7.8 Tempo `0xA0` and tempo slide `0xA2`
 
-**`BPM = 1.2236 · t`**, because `frames_per_tick = C/t` with C ≈ 45,050 samples:
-`BPM = 55,125·t/C`. Measured frames/tick: t=32 → 1,408.33, 48 → 937.36, 68 → 662.49, 96 →
-467.78, 136 → 332.35, 170 → 265.12, 204 → 221.56, 255 → 174.82 [M]. **VGMTrans's
-`BPM = t·256/218 = 1.1743·t` is 4% low**: 103's `a0 44` is ≈83.2 BPM, not 79.9.
+**`BPM = 1.21923 · t`**, because `frames_per_tick = C/t` with **C = 45212.5 samples**
+(oracle onset fit on 216 Awakening and 103: 168.254 and 82.909 BPM). The earlier C≈45,050
+estimate was 0.36% fast; docs/243 records the fit. VGMTrans's `BPM = t·256/218 = 1.1743·t`
+is still ~3.7% low: 103's `a0 44` is ≈82.9 BPM, not 79.9.
 
 * **AKAO:** `0xE8` with `value = round(BPM·214.998204) = round(t·263.1)` (quantisation < 0.5
   AKAO unit); the FF9 writer then rescales to `FE 00` (BPM·218.453333). Approximate.
@@ -1080,8 +1083,8 @@ machine-readable comparison is `scratch/smdwds/census/vgmtrans_compare.json`.
   (`0x91` … `0x90`) becomes the model's loop pair: `0xC8` at the loop point and `0xCA` (forever) at the
   song end, with the post-loop tail (if any) preserved after the end marker — the same convention the
   Sony/TOSE importers use (docs/107 §4.2). Nested infinite loops are reported, not guessed.
-* **Tempo and meter**: `0xA0 b` is **BPM = 1.2236·b** (measured: `frames_per_tick = 45,050/b`, §7.8 —
-  VGMTrans's `b·256/218 = 1.1743·b` is 4% low). The model stores `0xE8` whose operand is
+* **Tempo and meter**: `0xA0 b` is **BPM = 1.21923·b** (oracle fit: `frames_per_tick = 45212.5/b`,
+  §7.8 — VGMTrans's `b·256/218 = 1.1743·b` is ~3.7% low). The model stores `0xE8` whose operand is
   `round(BPM·214.998204) = round(b·263.1)`, and the FF9 writer rescales again to `FE 00` (docs/83 §5).
   `0x97` (numerator, denominator) becomes `0xFD`/`FE 15`.
 * **Instruments and banks**: build the `AkaoBank` from the WDS banks — sample bodies copied verbatim
@@ -1159,7 +1162,7 @@ representation; **report** = dropped with a named diagnostic.
 | ADSR fields `0xC0`–`0xCA` | approx `0xAD`–`0xB3`, `0xB7`/`0xBB`/`0xBF` | approx (identity) | approx | field values re-encoded; C9/CA meaning [U] |
 | reverb send `0xBA`/`0xBB` | direct `0xC2`/`0xC3` | direct | direct | per-track send, same semantics |
 | reverb **preset** (container) | cannot carry | cannot carry | cannot carry | chosen by the target container; output driver must set it |
-| tempo `0xA0` | approx `0xE8`, `value=round(t·263.1)` | approx `FE 00` | approx `FE 00` | BPM=1.2236·t, not VGMTrans's 1.1743 |
+| tempo `0xA0` | approx `0xE8`, `value=round(BPM·214.998)` | approx `FE 00` | approx `FE 00` | BPM=1.21923·t, not VGMTrans's 1.1743 |
 | tempo slide `0xA2` | approx `0xE9` | approx `FE 01` | approx `FE 01` | ramp is in tick-rate domain |
 | time signature `0x97` | direct `0xFD` | direct `FE 15` | direct `FE 15` | |
 | slur `0xB0`/`0xB1` | direct `0xCC`/`0xCD` | approx `0xCC` only (`0xCD` is a driver no-op) | direct `0xCC`/`0xCD` (CD real, docs/109 §2) | |
@@ -1317,7 +1320,7 @@ the model without a row in §12.2 would be an incomplete deliverable — there i
 | U-2 | **LFO rate law.** Tremolo fits `rate = 120/P Hz`; pan LFO (207: 2.1 Hz for `ec 16 3C 00`) and vibrato (105: ≈4.8 Hz where 120/P predicts ~10) do not. | §7 [M]/[U] | a dedicated 5–10 s synthetic sweep of `E4`/`D8`/`EC` rate operands at several periods, with the depth envelope settled first |
 | U-3 | **`0xD6` key-slide duration/step law** — the PITCH sweep is measured, its duration source is not located. | §7.5 [M]/[U] | disassembly of the flag-bit-2 post-processing path, or a sweep of the follow-on note lengths |
 | U-4 | **`0xC9`/`0xCA` musical meaning** (the two "mode" ADSR operations) — register deltas are exact; which envelope parameter they name is inferred. | §7.6 [M]/[U] | the same trace against an instrument whose envelope fields are all distinct |
-| U-5 | **The musical tempo constant.** `BPM = 1.2236·t` with `C ≈ 45,050 ± 350`; the driver-side base at `seq+0x66` is not in the SMD header. The VGMTrans constant (`1.1743·t`) is 4% low. | §7.8 [M] | a long very-slow trace (t = 32) to tighten C; then state C exactly |
+| U-5 | **The musical tempo constant.** **CLOSED 2026-12-18 (docs/243):** oracle onset slopes give `C = 45212.5`, `BPM = 1.21923·t`. VGMTrans's `1.1743·t` is ~3.7% low. | §7.8 [M] | — |
 | U-6 | **Percussion table → drum mapping.** **CLOSED 2026-11-13** (selector) and **2026-12-18** (field order): the loader (`0x8003B0AC`) writes `runtime_table[record.note]` and the note-on (`0x8003CC84`) indexes it with the note's KEY; the "status byte" claim in §7.10 was a zeroed-slot misread. The note-on reads record bytes 1/2/4 as instrument/pitch/pan (record+4 -> T+0x74); record+3 is unread, and velocity stays the note status byte at T+0x76. A missing key reads the zeroed entry: bank program 0 / pitch 0 / pan 0, status velocity. | §6.3, §7.10, docs/242 [M] | — |
 | U-7 | **`0xA9 SET62` and `0xAD DETUNE`** write track bytes with no consumer found in the driver region; `0xB8` writes sequence bytes then calls the game's SE manager. | §6.2 [C]/[U] | a wider xref search (the game-side module is not in the PSF image) |
 | U-8 | **Loop-replay convention.** Our decoder stops at the first infinite-loop wrap; VGMTrans emits one more iteration (10 songs differ in total count, all tails; every onset matches). 202 track 1 goes one short repeat *further* than VGMTrans. | §9 [M] | one synthetic infinite-loop probe traced through the real driver to a stop, defining the model's unroll rule |

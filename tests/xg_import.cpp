@@ -303,12 +303,16 @@ void fixtureFree() {
   check(song.samples.front().unityKey == 68 && song.samples.front().adsr1 == 0x00FF &&
             song.samples.front().adsr2 == 0x5FEA,
         "the WDS ADSR words compose exactly as the driver packs them");
+  for (const auto& articulation : song.bank.articulations) {
+    check(articulation.adsrFields[4] == 6 && articulation.adsrFields[7] == 0,
+          "key-off forces ADSR2 release Rr=6 linear on every articulation (0x8003EB5C)");
+  }
   // The measured tempo law: BPM = 1.2236 * operand; the model stores word = BPM * 214.998204.
   const akseq::codec::akao::Event* tempo = firstEvent(song.sequence, 0xE8);
   check(tempo != nullptr, "the tempo command became 0xE8");
   if (tempo != nullptr) {
-    check(std::abs(bpmOfWord(static_cast<std::uint16_t>(tempo->operand)) - 1.2236 * 0x44) < 0.5,
-          "the tempo word follows the measured 1.2236*operand BPM law");
+    check(std::abs(bpmOfWord(static_cast<std::uint16_t>(tempo->operand)) - 1.21923 * 0x44) < 0.05,
+          "the tempo word follows the oracle-measured 1.21923*operand BPM law (C=45212.5)");
   }
   const akseq::codec::akao::Event* loop = firstEvent(song.sequence, 0xC8);
   check(loop != nullptr, "the loop start is a 0xC8");
@@ -624,6 +628,55 @@ void corpus() {
               "119's report names the kit keyed by note");
         check(diagnostics.find("749 note(s) selected 4 distinct baked program(s)") != std::string::npos,
               "119's report says its 749 drum notes selected four programs");
+      }
+    }
+  }
+
+  // ---- 216 Awakening: the driver's shared-bank fallback (0xFE 00 -> shared bank 38) ---------------
+  {
+    auto chain = akseq::psf::loadChain(dir / "216 Awakening.psf");
+    if (chain.ok()) {
+      auto program = akseq::psf::flatten(chain.value);
+      if (program.ok()) {
+        auto imported = akseq::codec::smd::importXg(program.value.image, program.value.loadVma);
+        check(imported.ok(), "216 Awakening imports");
+        if (imported.ok()) {
+          const XgImport& song = imported.value;
+          int art68prog2 = -1, art68prog15 = -1, artShared2 = -1;
+          for (std::size_t i = 0; i < song.bank.articulationNames.size(); ++i) {
+            const std::string& name = song.bank.articulationNames[i];
+            if (name == "bank 68 program 2") art68prog2 = static_cast<int>(i);
+            if (name == "bank 68 program 15") art68prog15 = static_cast<int>(i);
+            if (name == "bank 38 program 2") artShared2 = static_cast<int>(i);
+          }
+          check(artShared2 >= 0, "216's FE 00 fallback synthesizes shared bank 38 program 2");
+          check(art68prog15 >= 0 && artShared2 >= 0 && art68prog2 >= 0 &&
+                    song.bank.articulations[static_cast<std::size_t>(artShared2)].spuStart ==
+                        song.bank.articulations[static_cast<std::size_t>(art68prog15)].spuStart &&
+                    song.bank.articulations[static_cast<std::size_t>(artShared2)].spuStart !=
+                        song.bank.articulations[static_cast<std::size_t>(art68prog2)].spuStart,
+                "shared bank 38 program 2 resolves to the duplicate bank-68 program-15 sample, "
+                "different from the track's pre-switch program-2 sample");
+          int artAtSwitch = -1;
+          for (const auto& event : song.sequence.tracks[13].events) {
+            if (event.opcode == 0xA1 && event.tick == 5856) artAtSwitch = event.operand;
+          }
+          check(artAtSwitch == artShared2,
+                "track 13's measure-31 switch selects the shared-bank program (sample changes)");
+          for (const auto& articulation : song.bank.articulations) {
+            check(articulation.adsrFields[4] == 6 && articulation.adsrFields[7] == 0,
+                  "216 keeps every articulation's key-off release at Rr=6 linear");
+          }
+          bool tempoFound = false;
+          for (const auto& event : song.sequence.tracks[0].events) {
+            if (event.opcode == 0xE8) {
+              tempoFound = true;
+              check(std::abs(bpmOfWord(static_cast<std::uint16_t>(event.operand)) - 168.254) < 0.05,
+                    "216's tempo word is the oracle-measured 168.254 BPM");
+            }
+          }
+          check(tempoFound, "216 carries its tempo event");
+        }
       }
     }
   }

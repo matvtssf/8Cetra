@@ -83,7 +83,7 @@ the oracle register measurements.
 | slur `0xB0`/`0xB1` | `CC`/`CD` | |
 | portamento `0xD4` | `A4` | duration in ticks, signed semitones |
 | pitch bend `0xD0`–`0xD3` | note keys | 1/32-semitone source unit; residual counted |
-| tempo `0xA0`/`0xA1`/`0xA2` | `E8`/`E9` | **BPM = 1.2236·operand** (measured; VGMTrans's formula is 4 % low) |
+| tempo `0xA0`/`0xA1`/`0xA2` | `E8`/`E9` | **BPM = 1.21923·operand** (oracle fit C=45212.5, docs/243; VGMTrans's formula is ~3.7 % low) |
 | time signature `0x97` | `FD` | |
 | program `0xAC`, bank `0xFE`/`0xFC` | flattened `A1` program map | bank identity kept in the report |
 | loops `0x91`/`0x90` | `C8`/`CA` | finite repeats unrolled |
@@ -195,7 +195,7 @@ difference. Tests: `effect_nodes` 209 checks, `volume_lane` 169 checks.
 | `tests/xg_to_ff9_conversion` | **71 checks, 0 failures.** FF9 chain identity on 103/119/110, looped re-import, and the FF7-target identity for all three. |
 | full `ctest --test-dir build-smd` | **142/142 passed.** |
 | 46-file corpus vs the round's census | tracks and notes identical for **46/46** files (the two driver-variant documents only match once the track bound is the bank length — see §2). |
-| app open path, through the MCP seam | opening `XGPSX/103 Bonds of Sea and Fire.psf` reports `tracks=21`, `bpm=83.2053` (= 1.2236 × 0x44), `meter=3/4`, loop `0..5473`. |
+| app open path, through the MCP seam | opening `XGPSX/103 Bonds of Sea and Fire.psf` reported `tracks=21`, `bpm=83.2053` at the time; the corrected tempo law (docs/243) gives **82.909** and the same `meter=3/4` and loop `0..5473`. |
 | `--selftest-psx` | new `PASS psx xgpsx: driver=xgpsx tracks=21 notes=1038 bank=installed sourceBank=kept reverb=3/Studio Large target=ff9 fileDefault=ff9/xgpsx session=ff9 exportDefault=ff9`; all other rows still PASS. |
 | `--ui-strings` | 77 of 77 resolved PASS (both catalogues). |
 | PSF-SPU-Player sequence comparison | after removing the constant 60 ms driver-init latency, **103: 121/121 onsets (100 %)** and **119: 462/488 (94.67 %)** align within 30 ms with our model's notes; per-voice pitch intervals are preserved on every unambiguous onset (**17/17** and **10/10**). See §6.1. |
@@ -209,7 +209,8 @@ which speaks the server's stdio JSON-RPC). The oracle's register trace gives the
 onsets: each `KEYON_LO`/`KEYON_HI` write, plus the `PITCH` in force for that voice at that instant.
 Our side is the imported model's note onsets (the round's SMD decoder; the C++ importer matches its
 census exactly, so the comparison is against the same sequence the app plays), converted with the
-measured tempo law `BPM = 1.2236 · operand` at PPQN 48.
+tempo law `BPM = 1.2236 · operand` at PPQN 48 used by that historical comparison; the corrected
+constant is `BPM = 1.21923 · operand` (docs/243).
 
 Two properties of the trace have to be handled or the comparison is meaningless, and both are stated
 rather than hidden:
