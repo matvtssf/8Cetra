@@ -237,3 +237,22 @@ Checking the retail `Xenogears (Disc 1).bin` and `Xenogears (Disc 2).bin` ISOs s
   `216` is the only song in all 46 XGPSX PSFs with an unresolved `0xFE` + `0xAC` bank select.
   `PitchRange::WrapPsx` stays in place because all Square PSX drivers still genuinely mask `VxPitch`
   with `andi ..., 0x3FFF`.
+
+## 9. PitchSlide returning to 0.0 froze `voice.pitch` at the penultimate step
+
+Testing `216 Awakening` track 13's `D6 02` square-wave line exposed a general `Player` bug:
+when `CueKind::PitchSlide` returned `m.pitchSlide` to `0.0` on a track with no vibrato or tuning,
+`applyModulation`'s early-out (`m.pitchSlide == 0.0`) skipped the voice and `pitchModActive` was
+`false`, so `voice.pitch` stayed stuck at the penultimate slide step for the entire remaining note
+(e.g. `key 95` / B7 = `10280` froze at `9158` / A7 for 50 ms — every one of the 48 notes was 1–6
+semitones off).
+
+Fix: `Player::applyModulationCue`'s `CueKind::PitchSlide` handler now restores `voiceBasePitch_`
+(and `altVoiceBasePitch_`) immediately when `m.pitchSlide` transitions from nonzero back to `0.0`
+with `!m.vibrato && m.tuning == 0.0`. Solo track 13 now glides cleanly `8159 -> 9158 -> 10280`
+(G7 -> A7 -> B7) and holds `10280` (3952.88 Hz, MIDI 107.01) for the rest of the note.
+
+Also confirmed why PSF players miss `bank 0 prog 2` (`bank 251 prog 0`): all 46 PSF rips strip
+`bank 0`, `0xFE 00` falls back to head `bank 251` (`0x80050940`, `lastInstrument = 0`), and
+`0x8003E5BC` has no bounds check so `AC 02` reads past the 1-program header into `0x80050990`
+(silent PCM block 1, `adsr1=0, adsr2=0, fine=0, semi=0`).

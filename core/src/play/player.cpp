@@ -2115,9 +2115,28 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
       // transpose reset cannot wipe out a detune.
       m.tuning = static_cast<double>(cue.a) / 16.0;
       break;
-    case CueKind::PitchSlide:
-      m.pitchSlide = static_cast<double>(cue.a) / 16.0;
+    case CueKind::PitchSlide: {
+      const double next = static_cast<double>(cue.a) / 16.0;
+      const bool returningToBase = (m.pitchSlide != 0.0 && next == 0.0);
+      m.pitchSlide = next;
+      // When a slide returns to 0.0 with no vibrato or tuning active, applyModulation skips the
+      // voice (pitchSlide == 0.0 and slideRatio == 1.0), leaving voice.pitch stuck at the
+      // penultimate step (e.g. every D6 02 note in 216 Awakening track 13 froze halfway between
+      // previousKey and newKey). Restore the note's written base pitch immediately.
+      if (returningToBase && !m.vibrato && m.tuning == 0.0 &&
+          cue.track < voiceOfTrack_.size() && cue.track < voiceBasePitch_.size()) {
+        const std::size_t v = voiceOfTrack_[cue.track];
+        if (v < chip::spu::kVoiceCount && voiceBasePitch_[cue.track] > 0) {
+          chip_.voices[v].pitch = voiceBasePitch_[cue.track];
+        }
+        const std::uint8_t alt = alternateVoiceOfTrack_[cue.track];
+        if (alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount &&
+            altVoiceBasePitch_[cue.track] > 0) {
+          chip_.voices[alt].pitch = altVoiceBasePitch_[cue.track];
+        }
+      }
       break;
+    }
 
     // The reverb lives here rather than in its own handler because this function is the one thing both
     // the live cue path and the seek/loop state replay call. Putting it anywhere else is how a seek

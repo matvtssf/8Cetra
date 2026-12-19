@@ -860,6 +860,55 @@ void psxPitchWrap() {
   check(!akseq::config::wrapsPsxPitchRegister(AkaoVersion::ToseSntp), "TOSE does not mask 0x3FFF");
   check(!akseq::config::wrapsPsxPitchRegister(AkaoVersion::SonySeqVab), "Sony excluded until verified");
   check(!akseq::config::wrapsPsxPitchRegister(AkaoVersion::SnesV4), "SNES uses WrapSnes, not WrapPsx");
+
+  // Regression: a 0xC0 + 0xA4 slide returning to 0.0 (no vibrato/tuning) must restore base pitch,
+  // not freeze voice.pitch at the penultimate step (216 Awakening track 13's D6 02 fast line).
+#ifndef AKSEQ_NO_CHIP
+  akseq::codec::akao::Sequence seq;
+  seq.tracks.resize(1);
+  akseq::codec::akao::Event c0;
+  c0.tick = 0;
+  c0.opcode = 0xC0;
+  c0.category = Category::Control;
+  c0.operandBytes = 1;
+  c0.raw = {static_cast<std::uint8_t>(-4 & 0xFF)};
+  akseq::codec::akao::Event a4;
+  a4.tick = 0;
+  a4.opcode = 0xA4;
+  a4.category = Category::Control;
+  a4.operandBytes = 2;
+  a4.raw = {2, 4};  // glide +4 semitones back to 0.0 over 2 ticks
+  akseq::codec::akao::Event note;
+  note.tick = 0;
+  note.opcode = 0x00;
+  note.category = Category::Note;
+  note.key = 95;
+  note.duration = 8;
+  seq.tracks[0].events = {c0, a4, note};
+
+  akseq::play::AkaoBank sqBank;
+  sqBank.spuDest = 0x1000;
+  sqBank.samples.resize(32, 0);
+  akseq::play::AkaoArticulation sqArt;
+  sqArt.spuStart = 0x1000;
+  sqArt.spuLoop = 0x1000;
+  sqArt.unityKey = 80;
+  sqArt.fineTuneCents = 93;
+  sqBank.articulations.push_back(sqArt);
+
+  akseq::play::PlayerOptions opts;
+  opts.sampleRate = 44100;
+  opts.bank = std::make_shared<const akseq::play::AkaoBank>(sqBank);
+  opts.pitchRange = akseq::play::PitchRange::WrapPsx;
+  opts.playbackSeconds = 1.0;
+  opts.loop = false;
+  akseq::play::Player pl(seq, opts);
+  std::vector<std::int16_t> buf(4096 * 2, 0);
+  pl.render(buf.data(), 2048);  // ~46 ms, well past the 2-tick glide at 120 BPM (~21 ms)
+  const std::uint16_t expectedBase = sqBank.pitchFor(95, 0, 44100, false, false, true);
+  check(pl.voicePitch(0) == expectedBase,
+        "PitchSlide returning to 0.0 restores base pitch instead of sticking halfway");
+#endif
 }
 
 }  // namespace
