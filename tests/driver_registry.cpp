@@ -119,6 +119,10 @@ int main() {
   Check(akseq::config::preferredOutputTargetForSource("ffx") == "ffx",
         "an FFX source targets the ffx PSF2 writer — input and output match by id "
         "(the user's 2026-10-22 ruling; same-id answers first, the table agrees)");
+  Check(akseq::config::preferredOutputTargetForSource("xgpsx") == "xgpsx" &&
+            akseq::driver::outputTargetForSource("xgpsx") != nullptr &&
+            akseq::driver::outputTargetForSource("xgpsx")->id() == "xgpsx",
+        "a Xenogears source targets its own xgpsx playback driver, not the FF9 conversion target");
   Check(driverById("ff7")->status == DriverStatus::Current, "FF7 is Current");
   Check(driverById("ff5psx")->status == DriverStatus::Current,
         "ff5psx is Current, because this build really does open FF5 PSX music");
@@ -450,7 +454,8 @@ int main() {
   // asked to fix.
   constexpr const char* kExpectedOrder[] = {
       "ff1",   "ff2",  "ff3",  "smw",  "actraiser", "ff4",   "ff5",  "lufia1", "smas",  "sd2",
-      "actraiser2", "supermetroid", "ff6", "mmx2", "lufia2", "ct", "sd3",  "rd",   "smrpg",     "ff7",   "xgpsx", "fftpsx",
+      "actraiser2", "supermetroid", "ff6", "mmx2", "mmx1", "capcomv3", "lufia2", "ct", "sd3", "rd",
+      "smrpg", "ff7", "xgpsx", "fftpsx",
       "ff5psx", "pe", "ff8", "ff6psx",
       "ctpsx", "ff9",  "ff1psx", "n64", "ffx", "gc", "ff3ds",  "ff4ds", "ctds", "nds",   "it",
   };
@@ -478,7 +483,7 @@ int main() {
       {"ff1", "NES"},       {"ff2", "NES"},         {"ff3", "NES"},
       {"smw", "SFC/SNES"},  {"actraiser", "SFC/SNES"}, {"ff4", "SFC/SNES"},  {"ff5", "SFC/SNES"},
       {"lufia1", "SFC/SNES"}, {"smas", "SFC/SNES"}, {"sd2", "SFC/SNES"},    {"actraiser2", "SFC/SNES"}, {"ff6", "SFC/SNES"},
-      {"supermetroid", "SFC/SNES"}, {"mmx2", "SFC/SNES"},
+      {"supermetroid", "SFC/SNES"}, {"mmx2", "SFC/SNES"}, {"mmx1", "SFC/SNES"}, {"capcomv3", "SFC/SNES"},
       {"lufia2", "SFC/SNES"}, {"ct", "SFC/SNES"},   {"sd3", "SFC/SNES"},    {"rd", "SFC/SNES"},   {"smrpg", "SFC/SNES"},
       {"ff7", "PSX"},       {"xgpsx", "PSX"},       {"fftpsx", "PSX"},    {"ff5psx", "PSX"},    {"pe", "PSX"},
       {"ff8", "PSX"},       {"ff6psx", "PSX"},    {"ctpsx", "PSX"},       {"ff9", "PSX"},       {"ff1psx", "PSX"},

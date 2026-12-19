@@ -135,10 +135,14 @@ XG has **one driver-wide preset** — so the XG importer's reverb mapping is a d
 a per-song field. The importer's report says exactly which preset was mapped and which parts went
 container-side; the FF9 export is not left dry and not given a false claim of carrying the return mix.
 
-## 4. Output: the default target is FF9, and it is verified
+## 4. Output: the default target is xgpsx (its own playback driver); FF9 remains the explicit export test
 
-`config::kSourceOutputTargets` maps `xgpsx` → `ff9`, like the Sony/TOSE PlayStation sources. The chain is
-tested end to end (`tests/xg_to_ff9_conversion.cpp`):
+`config::kSourceOutputTargets` maps `xgpsx` → `xgpsx` and the registry registers an `xgpsx` output driver
+(`builtin_outputs.cpp` `XgOutput`, playback-only like the GameCube row; a native XG PSF writer is a named
+refusal). Before this, Xenogears had no output driver of its own and fell through to the FF9 conversion
+target, which made the Player use FF9's `LowestPriority` dynamic allocator instead of the XG row's
+`OneToOne` channel policy. The FF9 conversion chain is still tested end to end when FF9 is chosen
+explicitly (`tests/xg_to_ff9_conversion.cpp`):
 
 ```
 XGPSX document -> codec::smd import -> driver::OutputDriver "ff9" -> codec::akao::importFf9
@@ -196,7 +200,7 @@ difference. Tests: `effect_nodes` 209 checks, `volume_lane` 169 checks.
 | full `ctest --test-dir build-smd` | **142/142 passed.** |
 | 46-file corpus vs the round's census | tracks and notes identical for **46/46** files (the two driver-variant documents only match once the track bound is the bank length — see §2). |
 | app open path, through the MCP seam | opening `XGPSX/103 Bonds of Sea and Fire.psf` reported `tracks=21`, `bpm=83.2053` at the time; the corrected tempo law (docs/243) gives **82.909** and the same `meter=3/4` and loop `0..5473`. |
-| `--selftest-psx` | new `PASS psx xgpsx: driver=xgpsx tracks=21 notes=1038 bank=installed sourceBank=kept reverb=3/Studio Large target=ff9 fileDefault=ff9/xgpsx session=ff9 exportDefault=ff9`; all other rows still PASS. |
+| `--selftest-psx` | `PASS psx xgpsx: driver=xgpsx tracks=21 notes=1038 bank=installed sourceBank=kept reverb=3/Studio Large target=xgpsx fileDefault=xgpsx/xgpsx session=xgpsx exportDefault=xgpsx`; all other rows still PASS. |
 | `--ui-strings` | 77 of 77 resolved PASS (both catalogues). |
 | PSF-SPU-Player sequence comparison | after removing the constant 60 ms driver-init latency, **103: 121/121 onsets (100 %)** and **119: 462/488 (94.67 %)** align within 30 ms with our model's notes; per-voice pitch intervals are preserved on every unambiguous onset (**17/17** and **10/10**). See §6.1. |
 | PSF-SPU-Player oracle, reverb | the 103 trace's 32 preset writes equal the standard Studio Large entry and REVERB_VOL = 0x3C00/0x3C00 — the measurement the template mapping and its report sentence are based on. The image carries all seven standard presets, which is why the mapping uses the measured active entry (see §3.1). |
@@ -258,13 +262,14 @@ shows the same code. It is not in any path this round touched.
   "transpose + tuning residual": the five typed nodes now exist and can express that route for edited or
   FF7-native streams, but the importer's baked-key form is what the FF9 chain preserves note-for-note
   (§4), and it needs no new law for the tuning multiplier.
-* **Slide durations** are 60 Hz frames converted to ticks from the tempo map; **ADSR fields** are
+* **Slide durations** (`0xE2`/`0xEA`/`0xF8`) are musical ticks (docs/243); **ADSR fields** are
   re-encoded, not copied; **reverb** is mapped to the AKAO Studio Large template (type 3) with the
   per-track send carried and the driver-wide return level/preset block named as container-side in the
   report (§3.1); **drums** are baked as programs and the kit's per-key identity stays in the report;
   **bank identity** is flattened (a future slide-table writer mode can restore it).
 * **FF7 target:** the 24-track ceiling and the V1_0 16-bit size field are format limits, not importer
-  choices (see §4.1). The FF9 target is the lossless one and the default.
+  choices (see §4.1). The FF9 target is the lossless export one; playback defaults to the XG driver's own
+  `xgpsx` target (docs/243).
 * **Corpus range:** the 46 XGPSX documents are the measured set; the driver was not tested against a
   retail Xenogears disc image or another Square SMD game.
 * A cosmetic note: with a self-contained PSF, the status bar's "enclosed samples only" hint also shows

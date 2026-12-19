@@ -23359,13 +23359,15 @@ std::vector<std::string> MainWindow::psxImportSelfTest() {
       continue;
     }
     // THE DEFAULT TARGET IS A PROPERTY OF THE FILE, resolved the same way the Song List dialog and the
-    // Songs-tab preview resolve it. A source-only PlayStation set must answer ff9 here, before any open.
+    // Songs-tab preview resolve it. The source-only Sony/TOSE sets answer ff9 here; Xenogears now has its
+    // own registered playback target (`xgpsx`, docs/243) and must answer itself before any open.
+    const std::string expectedTarget = std::string(testCase.id) == "xgpsx" ? "xgpsx" : "ff9";
     std::string fileTarget;
     std::string fileSource;
     const bool fileTargetKnown =
         SongListDialog::psxPreferredOutputTarget(testCase.path, fileTarget, fileSource);
-    const bool defaultIsFf9 = fileTargetKnown && fileTarget == "ff9" &&
-                              fileSource == testCase.expectedSource;
+    const bool defaultIsExpectedTarget = fileTargetKnown && fileTarget == expectedTarget &&
+                                         fileSource == testCase.expectedSource;
 
     QString error;
     if (!openSong(QString::fromUtf8(testCase.path), &error)) {
@@ -23383,15 +23385,16 @@ std::vector<std::string> MainWindow::psxImportSelfTest() {
     const bool sourceBankKept = loadedSourceBank_ != nullptr;
     // THE SESSION ADOPTS THE TARGET, not merely resolves it: `currentDriverId_` is what the Song tab, the
     // Player and the export dialog read, and `psfOutputDriverId_` is the export's default.
-    const bool sessionAdoptedFf9 = currentDriverId_ == "ff9" && psfOutputDriverId_ == "ff9";
+    const bool sessionAdoptedTarget =
+        currentDriverId_ == expectedTarget && psfOutputDriverId_ == expectedTarget;
     // THE AKAO REVERB TEMPLATE must be carried into the model, never left dry: the imported sequence's
     // reverbType is a real template (1..6) parsed from the source or the AKAO default (Hall, 4). Without
     // it the Player plays the song dry while the FF9 export is wet - the user's "they all need to use the
     // Akao default reverb templates" (2026-10-20).
     const bool reverbTemplate = seq_.reverbType >= 1 && seq_.reverbType <= 6;
     const bool pass = driverId_ == testCase.id && !seq_.tracks.empty() && notes > 0 &&
-                      bankInstalled && sourceBankKept && target == "ff9" && defaultIsFf9 &&
-                      sessionAdoptedFf9 && reverbTemplate;
+                      bankInstalled && sourceBankKept && target == expectedTarget &&
+                      defaultIsExpectedTarget && sessionAdoptedTarget && reverbTemplate;
     char line[768];
     std::snprintf(line, sizeof(line),
                   "%s psx %s: driver=%s tracks=%zu notes=%zu bank=%s sourceBank=%s reverb=%u/%s "

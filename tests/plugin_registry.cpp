@@ -391,6 +391,14 @@ int main() {
     check(ffxOut != nullptr, "the ffx PSF2 output driver is discoverable by id");
     check(akseq::driver::outputTargetForSource("ffx") == ffxOut,
           "an FFX song targets the ffx PSF2 output, not ff7 or ff9");
+    // XENOGEARS now has its own playback target too (the owner's "why does xenogears default to FF9
+    // conversion? Please output it to its own driver"): its imported song must route to `xgpsx`, not
+    // fall through to ff9's dynamic allocator. The XG target is playback-only (export is a named
+    // refusal), like `gc`; the same-id rule answers before the preference table.
+    const akseq::driver::OutputDriver* xgOut = akseq::driver::outputDriverById("xgpsx");
+    check(xgOut != nullptr, "the xgpsx playback output driver is discoverable by id");
+    check(akseq::driver::outputTargetForSource("xgpsx") == xgOut,
+          "an Xenogears song targets its own xgpsx output driver, not ff9");
     // THE SOURCE-ONLY PLAYSTATION SYSTEMS ARE THE EXPLICIT EXCEPTION (docs/104 §6.3): they have no
     // writer of their own, but the user's default-target instruction is FF9 for all four, so they must
     // NOT fall through to the lowest target here.

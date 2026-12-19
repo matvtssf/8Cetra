@@ -223,6 +223,29 @@ constexpr TargetEffectCapabilities makeGcRow() noexcept {
   return capabilities;
 }
 
+// XENOGEARS SMD/WDS is likewise a PLAYBACK-only output target in this build (`builtin_outputs.cpp`
+// XgOutput, 2026-12-18): the imported song keeps its own WDS bank and now plays through the xgpsx
+// catalogue row (OneToOne allocation), while a native XG PSF writer is still pending. Its row promises
+// nothing a MIDI import could target and says why.
+constexpr TargetEffectCapabilities makeXgRow() noexcept {
+  TargetEffectCapabilities capabilities =
+      baseRow("xgpsx", "docs/243; builtin_outputs.cpp XgOutput (playback driver)");
+  capabilities.midiImportNote =
+      "the Xenogears SMD/WDS target is a PLAYBACK driver in this build; writing an XG PSF is a separate increment";
+  return capabilities;
+}
+
+// CAPCOM SNES V3 one output target (docs/237/238): the registered writer is still a pending stub, so
+// its row promises nothing a MIDI import could target. It exists so every registered output driver has
+// a capability row (`tests/target_effects.cpp` asserts that coverage).
+constexpr TargetEffectCapabilities makeCapcomV3Row() noexcept {
+  TargetEffectCapabilities capabilities =
+      baseRow("capcomv3", "docs/237; docs/238; builtin_outputs.cpp PendingSnesOutputDriver");
+  capabilities.midiImportNote =
+      "the Capcom SNES V3 target writer is still pending; the row documents the refusal";
+  return capabilities;
+}
+
 constexpr TargetEffectCapabilities makeNSpcRow(std::string_view driverId, const char* citation) noexcept {
   TargetEffectCapabilities capabilities = baseRow(driverId, citation);
   setSupport(capabilities, MidiEffectFamily::Markers, EffectSupport::Native);
@@ -273,8 +296,8 @@ constexpr TargetEffectCapabilities makeN64Row() noexcept {
   return capabilities;
 }
 
-constexpr std::array<TargetEffectCapabilities, 20> makeTargetEffects() noexcept {
-  std::array<TargetEffectCapabilities, 20> table{};
+constexpr std::array<TargetEffectCapabilities, 22> makeTargetEffects() noexcept {
+  std::array<TargetEffectCapabilities, 22> table{};
   std::size_t index = 0;
 
   table[index] = makePs1Row("ff7", "docs/77 §1-2; docs/143 §3-8; docs/153 §153.3");
@@ -313,10 +336,12 @@ constexpr std::array<TargetEffectCapabilities, 20> makeTargetEffects() noexcept 
   table[index++] = makeFfxRow();
   table[index++] = makeItRow();
   table[index++] = makeN64Row();
+  table[index++] = makeXgRow();
+  table[index++] = makeCapcomV3Row();
   return table;
 }
 
-constexpr std::array<TargetEffectCapabilities, 20> kTargetEffects = makeTargetEffects();
+constexpr std::array<TargetEffectCapabilities, 22> kTargetEffects = makeTargetEffects();
 
 }  // namespace
 

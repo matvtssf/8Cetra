@@ -1034,8 +1034,9 @@ machine-readable comparison is `scratch/smdwds/census/vgmtrans_compare.json`.
 * **Driver id `xgpsx`**, title "XENOGEARS (PLAYSTATION)", version label **"SQUARE SMD/WDS"**. The registry
   gets a new *source* `config::AkaoVersion::SquareSmdWds` whose `akaoVersionFamily()` is `None`, exactly
   as `SonySeqVab`/`ToseSntp` do (docs/107 §5): no AKAO capability predicate may leak from a non-AKAO
-  source. Default output target: **`ff9`**, through `config::kSourceOutputTargets` — the same routing the
-  PSX non-AKAO round established, for the reasons in §11.
+  source. Default output target: **`xgpsx`**, its own registered playback-only output driver (docs/243);
+  the FF9 conversion target remains available explicitly for export, the routing the PSX non-AKAO round
+  established for the Sony/TOSE sources.
 * **Structural detection, never by name** [D]. Accept a PSF when all of these hold, in order of cost:
   1. PSF1 magic + version 1 and a zlib stream at `0x10` that decompresses to a payload beginning
      `PS-X EXE` (rejects PSF2 and non-EXE packs);
@@ -1342,7 +1343,7 @@ four plugin adapters, a bank builder, ~12 tests and an oracle tool.
 | # | increment | files / work | size |
 |---|---|---|---|
 | 1 | **SMD/WDS format layer** — PSF1→EXE→text image, SMD header/tracks, 128-entry dispatch decode with the §6.2 widths, WDS header/record/sample decode, percussion table, bounded loop unroller with report | `core/include/akseq/codec/smd/smd_format.h`, `smd_import.h`; `core/src/codec/smd/smd_format.cpp`, `smd_import.cpp`; `tests/smd_format.cpp` (fixture-free synthetic + 46-file census) | ~2,200 lines + 1,500 test |
-| 2 | **`xgpsx` input driver** — structural detection (§10.1), catalogue row + `SquareSmdWds` source version + profile + `ff9` default target, shell open/preview path, `psfinfo --xg-import/--xg-render`, `--selftest-xg` | `core/src/codec/smd/smd_convert.cpp`; `core/src/driver/builtin_inputs.cpp`; `config/driver.h`, `config/instrument_standard.cpp`; `ui/shell.cpp`; `tools/psfinfo/main.cpp`; `tests/plugin_registry.cpp` additions | ~700 lines + 400 test |
+| 2 | **`xgpsx` input driver** — structural detection (§10.1), catalogue row + `SquareSmdWds` source version + profile + own `xgpsx` playback target (docs/243), shell open/preview path, `psfinfo --xg-import/--xg-render`, `--selftest-xg` | `core/src/codec/smd/smd_convert.cpp`; `core/src/driver/builtin_inputs.cpp`; `config/driver.h`, `config/instrument_standard.cpp`; `ui/shell.cpp`; `tools/psfinfo/main.cpp`; `tests/plugin_registry.cpp` additions | ~700 lines + 400 test |
 | 3 | **Effect conversion + diagnostics** — §7 laws → AKAO ops (volume/pan pitches/LFOs/ADSR/reverb/slur/tempo/timesig/loops/drums/bank flatten), velocity bake, 60 Hz-frame→tick conversion, the §12.4 reports | `core/src/codec/smd/smd_effects.cpp`; `tests/smd_import.cpp` (per-law constants from §7, the corpus census, the VGMTrans onset oracle) | ~1,400 lines + 1,200 test |
 | 4 | **Effect lanes/nodes** — the five typed node kinds (§12.3), their registry rows, explanations, en+ja strings, Pan-page/Pitch-page wiring, export sentences | `core/include/akseq/edit/effect_nodes.h`, `core/src/edit/effect_nodes.cpp`, `core/src/edit/effect_lanes.cpp`; `ui/effect_rack_view.cpp` (no new tab); `locales/en.txt`, `locales/ja.txt`; `tests/effect_nodes.cpp`, `tests/volume_lane.cpp`; `--selftest-ui` lines + screenshots | ~500 lines + 400 test |
 | 5 | **Output mapping/verification** — FF9 writer checks: tempo rescale (already in `mapEffects`), bank flatten, drum bake, LFO form class translation + the FF9 base-capability rule (docs/109 §9), FF7 fallback with the 24-track diagnostic; the FF9 round-trip test on converted XG songs | `core/src/codec/akao/akao_effect_map.cpp` (only if a gap appears), `core/src/driver/builtin_outputs.cpp`; `tests/psx_to_ff9_conversion.cpp`-style `tests/xg_to_ff9.cpp` | ~300 lines + 600 test |

@@ -88,3 +88,24 @@ Track 21's final note now decays with the driver's slow release.
 - `psfinfo --xg-import "XGPSX\216 Awakening.psf"`: 23 tracks, 3494 notes, 123.38 s, 19
   articulations, 18 samples, 2 bank selections.
 - `psfinfo --xg-render ... 50 44100`: rendered cleanly (peak 9112, RMS 1335.4).
+
+## 4. Output target: Xenogears now plays through its own xgpsx driver
+
+The owner asked why Xenogears defaulted to FF9 conversion when there is a Xenogears output
+driver, and asked for its own driver. The catalogue row existed, but no `OutputDriver` was
+registered under `xgpsx`, so `outputTargetForSource("xgpsx")` found no same-id output and used
+`config::kSourceOutputTargets`'s `{"xgpsx", "ff9"}` row. That routed playback through FF9's
+`LowestPriority` dynamic allocator instead of the XG row's `OneToOne` policy.
+
+`builtin_outputs.cpp` now registers `XgOutput` under `xgpsx` (the GameCube row's playback-only
+precedent: `version=SquareSmdWds`, `allocation=OneToOne`, `canEncode=false`, and a named export
+refusal until a native SMD/WDS PSF writer exists), and the source-target table maps `xgpsx` to
+itself. The app now reports `target bake target=xgpsx source=xgpsx baked=no` for `216`; no FF9
+conversion is attempted. The FF9 export chain remains available when explicitly selected and
+`tests/xg_to_ff9_conversion` still passes. `tests/plugin_registry` and `tests/driver_registry`
+pin `outputTargetForSource("xgpsx")` to the new driver; the PSX self-test expects
+`target=xgpsx fileDefault=xgpsx/xgpsx session=xgpsx exportDefault=xgpsx`.
+
+Also added the missing `capcomv3` target-effects capability row (pre-existing target-effects
+coverage failure) and brought `tests/driver_registry`'s release-order expectation up to date
+with the already-registered `mmx1`/`capcomv3` rows.

@@ -117,9 +117,10 @@ enum class AkaoVersion : std::uint8_t {
   // "by default we are going to have it convert to the Final Fantasy IX Akao driver."
   SonySeqVab = 32,  // FF5 PSX / FF Origins FF1: Sony PSY-Q `libsnd` SEQ (pQES) + VAB (pBAV)
   ToseSntp = 33,    // FF6 PSX / Chrono Trigger PSX: the undocumented TOSE "SNTp" engine
-  // SQUARE SMD/WDS: Xenogears' engine (the one VGMTrans calls "FFT"). A source-only system like
-  // the two above: it has no output writer of its own and its imported songs target the FF9 writer
-  // by default (docs/118).
+  // SQUARE SMD/WDS: Xenogears' engine (the one VGMTrans calls "FFT"). Like the two above it has no
+  // native SMD/WDS PSF writer yet, but its song PLAYBACK targets its own registered `xgpsx` output
+  // driver (a playback-only driver, the `gc` precedent) so the XG driver's OneToOne channel policy is
+  // used instead of FF9's LowestPriority allocator; a native XG file export is a named refusal.
   SquareSmdWds = 34,
   // NINTENDO DS / NITRO SOUND (2026-10-21, docs/121): the 2SF container whose `.2sflib` carries the
   // DS ARM7 firmware image with an SDAT archive inside (SSEQ sequences, SBNK banks, SWAR/SWAV samples).
@@ -915,12 +916,12 @@ inline constexpr MusicSystemDriver kDrivers[] = {
      ChannelAllocation::OneToOneWithReleaseAlternation, {24, 512u * 1024u, 24}, true, true, true},
      // released 1997-01-31
 
-    // XENOGEARS — SQUARE SMD/WDS (2026-10-21, docs/118). Another source-only PlayStation system: its
-    // imported songs are the FF7-shaped model from the moment they land, and it targets the FF9 writer
-    // by default (the user's conversion default, and the only target whose 32-track model keeps the
-    // two 25-track songs whole). `OneToOne` because the engine's own model is one struct per track; the
-    // 25 measured tracks include a conductor track, so a song's sounding tracks never exceed the SPU's
-    // 24 voices. The budget is the PlayStation SPU's; maxTracks is the SMD header's own ceiling (25).
+    // XENOGEARS — SQUARE SMD/WDS (2026-10-21, docs/118). A source-and-playback system: its imported
+    // songs are the FF7-shaped model from the moment they land, and its registered `xgpsx` output driver
+    // (playback-only; native PSF export is a named refusal) now makes it target ITSELF rather than FF9.
+    // `OneToOne` because the XG engine's model is one struct per track; the 25 measured tracks include a
+    // conductor track, so a song's sounding tracks never exceed the SPU's 24 voices. The budget is the
+    // PlayStation SPU's; maxTracks is the SMD header's own ceiling (25).
     {"xgpsx", "driver.title.xgpsx", AkaoVersion::SquareSmdWds, DriverStatus::Current,
      ChannelAllocation::OneToOne, {24, 512u * 1024u, 25}, false, false},  // released 1998-02-11
 
@@ -1373,6 +1374,8 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
 // the user asked for in so many words: "By default we are going to have it convert to the Final Fantasy
 // IX Akao driver." The conversion is the point of importing them — FF9's V3_2 vocabulary can carry their
 // notes, gates, loops, tuning and effects — so their default target is ff9, not the fallback.
+// Xenogears is now its own registered playback-only output driver (`xgpsx`), so the same-id rule
+// answers before this table; its row is kept explicit so table-only readers agree.
 //
 // It is a TABLE rather than a chain of `if`s so a future source-only system answers the same question in
 // the same place, and it is data rather than a function call so `outputTargetForSource` can read it
@@ -1387,7 +1390,7 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     {"ff1psx", "ff9"},  // Sony SEQ+VAB — FF Origins FF1
     {"ff6psx", "ff9"},  // TOSE SNTp — FF6 PSX
     {"ctpsx", "ff9"},   // TOSE SNTp — Chrono Trigger PSX
-    {"xgpsx", "ff9"},   // Square SMD/WDS — Xenogears
+    {"xgpsx", "xgpsx"}, // Square SMD/WDS — Xenogears: its own playback driver (export pending)
     {"fftpsx", "ff9"},  // Square SMD/WDS (`dwds` bank) — Final Fantasy Tactics
     {"pe", "ff9"},      // Parasite Eve (AKAO VERSION_2) — closest existing PS1 dynamic-allocation target
     {"ctds", "ff9"},    // Nitro 2SF/SDAT — Chrono Trigger DS

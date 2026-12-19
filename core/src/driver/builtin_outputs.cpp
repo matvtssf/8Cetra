@@ -1496,6 +1496,37 @@ class GcOutput final : public OutputDriver {
 
 const GcOutput kGcOutput;
 
+// THE XENOGEARS SMD/WDS OUTPUT DRIVER (2026-12-18, owner: "if there's a xenogears output driver, why
+// does xenogears default to FF9 conversion? Please output it to its own driver"). It is a PLAYBACK
+// target, like the GameCube row above: the imported XG song already carries its own sample bank, and
+// routing it through this driver makes the Player use the XG catalogue row's OneToOne channel policy
+// instead of FF9's LowestPriority dynamic allocator. Writing an XG PSF needs a driver-base container
+// and a native SMD/WDS encoder, neither of which is landed; export reports a named refusal rather than
+// silently converting the session to FF9.
+class XgOutput final : public OutputDriver {
+ public:
+  [[nodiscard]] std::string_view id() const noexcept override { return "xgpsx"; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override {
+    return config::AkaoVersion::SquareSmdWds;
+  }
+  [[nodiscard]] config::ChannelAllocation allocation() const noexcept override {
+    return config::ChannelAllocation::OneToOne;
+  }
+  [[nodiscard]] bool wantsDriverBase() const noexcept override { return false; }
+  [[nodiscard]] bool canEncode(const OutputRequest&) const noexcept override { return false; }
+  [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest&) const override {
+    OutputResult result;
+    result.report.diagnostics.emplace_back(
+        "XG output: the Xenogears SMD/WDS target is a PLAYBACK driver in this build; writing an XG "
+        "PSF is a separate increment");
+    return {.value = std::move(result),
+            .error = {.code = base::Code::UnsupportedValue,
+                      .detail = "Xenogears SMD/WDS export is not implemented yet"}};
+  }
+};
+
+const XgOutput kXgOutput;
+
 std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
   // ORDER IS THE CATALOGUE ORDER and the fallback rule (`docs/86`): the first entry is the LOWEST target,
   // so FF1-FF3 (which have no writer) keep resolving to ff7 no matter how the list grows. FF4/FF5/FF6
@@ -1524,7 +1555,10 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
                                                  codec::n64::builtinN64OutputDriver(),
                                                  // GAMECUBE (2026-11-14): the GC DSP playback target's
                                                  // output driver (export is a named refusal).
-                                                 &kGcOutput};
+                                                 &kGcOutput,
+                                                 // XENOGEARS (2026-12-18): its own playback target so
+                                                 // an xgpsx session no longer targets FF9's allocator.
+                                                 &kXgOutput};
   return kOutputs;
 }
 
