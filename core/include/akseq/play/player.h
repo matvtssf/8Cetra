@@ -83,11 +83,14 @@ enum class RenderQuality { Faithful = 0, High = 1 };
 
 // WHAT HAPPENS WHEN A NOTE ASKS FOR A PITCH REGISTER ABOVE THE CHIP'S 4x UNITY. The user's rule
 // (2026-10-22): a SNES-target session must behave like the S-DSP (14-bit register, wrap), while a
-// PSX/PS2-target session must keep the note by using an octave-up duplicated/decimated sample instead of
-// clamping it. `Clamp` is the historical default so every existing caller stays byte-identical.
+// PSX/PS2-target session that has octave-up decimated sample copies uses `ExtendSamples`.
+// `WrapPsx` matches the Square PSX software drivers (FF7/FF8/FF9/CC/PE/FFT/XG), which mask VxPitch with
+// `andi ..., 0x3FFF` (modulo 0x4000) in native 44100 Hz register units before writing the SPU.
+// `Clamp` is the historical default so every existing caller stays byte-identical.
 enum class PitchRange {
   Clamp,
   WrapSnes,
+  WrapPsx,
   ExtendSamples,
 };
 

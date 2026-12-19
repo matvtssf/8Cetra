@@ -14,6 +14,7 @@
 #include "akseq/codec/smd/smd_import.h"
 
 #include "akseq/codec/akao/akao_effect_map.h"  // kFf7TempoDivisor
+#include "akseq/config/driver.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
 #include "akseq/psf/psf_file.h"
@@ -657,6 +658,20 @@ void corpus() {
                         song.bank.articulations[static_cast<std::size_t>(art68prog2)].spuStart,
                 "shared bank 38 program 2 resolves to the duplicate bank-68 program-15 sample, "
                 "different from the track's pre-switch program-2 sample");
+          if (artShared2 >= 0) {
+            const auto sharedIdx = static_cast<std::size_t>(artShared2);
+            const auto clamped90 = song.bank.pitchFor(90, sharedIdx, 44100, false, false, false);
+            const auto wrapped90 = song.bank.pitchFor(90, sharedIdx, 44100, false, false, true);
+            const auto clamped95 = song.bank.pitchFor(95, sharedIdx, 44100, false, false, false);
+            const auto wrapped95 = song.bank.pitchFor(95, sharedIdx, 44100, false, false, true);
+            check(clamped90 == 0x3FFF && wrapped90 < 0x3FFF,
+                  "216 track 13 key 90 wraps mod 0x4000 under WrapPsx instead of clamping at 0x3FFF");
+            check(clamped95 == 0x3FFF && wrapped95 < 0x3FFF,
+                  "216 track 13 key 95 wraps mod 0x4000 under WrapPsx instead of clamping at 0x3FFF");
+            check(song.bank.pitchFor(40, sharedIdx, 44100, false, false, true) ==
+                      song.bank.pitchFor(40, sharedIdx, 44100, false, false, false),
+                  "216 track 13 key 40 below ceiling is unchanged under WrapPsx");
+          }
           int artAtSwitch = -1;
           int keySlideTranspose = -1;
           int keySlideLength = -1;
@@ -697,6 +712,16 @@ void corpus() {
             }
           }
           check(tempoFound, "216 carries its tempo event");
+          // Model track 7 (UI track 8, bank 68 program 12) executes `EC 18 3A 00 EB 48` (PanLfo
+          // before PanLfoDepth). Previously `0xBD` was emitted as 0 and `0xEB` never emitted depth.
+          int panLfoRate = 0;
+          int panLfoDepth = 0;
+          for (const auto& event : song.sequence.tracks[7].events) {
+            if (event.opcode == 0xBC && !event.raw.empty()) panLfoRate = event.raw[0];
+            if (event.opcode == 0xBD && !event.raw.empty()) panLfoDepth = event.raw[0];
+          }
+          check(panLfoRate == 34 && panLfoDepth == 116,
+                "216 model track 7 (UI track 8, bank 68 program 12) pan LFO emits rate 34 and depth 116");
         }
       }
     }
@@ -785,12 +810,63 @@ void corpus() {
   }
 }
 
+void psxPitchWrap() {
+  akseq::play::AkaoBank bank;
+  akseq::play::AkaoArticulation art;
+  art.unityKey = 60;
+  art.fineTuneCents = 0;
+  bank.articulations.push_back(art);
+
+  // Oracle-confirmed XG driver mask (`andi v0, 0x3FFF` at 0x8003EE04 in 216 Awakening):
+  //   key 88: 4096 * 2^(28/12) = 20642.53 -> 20643 mod 16384 = 4259 (oracle 4258)
+  //   key 90: 4096 * 2^(30/12) = 23170.47 -> 23170 mod 16384 = 6786 (oracle 6786)
+  //   key 95: 4096 * 2^(35/12) = 30928.88 -> 30929 mod 16384 = 14545 (oracle 14544)
+  const auto p88 = bank.pitchFor(88, 0, 44100, false, false, true);
+  const auto p90 = bank.pitchFor(90, 0, 44100, false, false, true);
+  const auto p95 = bank.pitchFor(95, 0, 44100, false, false, true);
+  check(p88 == 4258 || p88 == 4259, "WrapPsx key 88 wraps 20643 mod 16384 -> 4258/4259");
+  check(p90 == 6786, "WrapPsx key 90 wraps 23170 mod 16384 -> 6786");
+  check(p95 == 14544 || p95 == 14545, "WrapPsx key 95 wraps 30929 mod 16384 -> 14544/14545");
+
+  // Default Clamp policy stays byte-identical.
+  check(bank.pitchFor(88, 0, 44100, false, false, false) == 0x3FFF,
+        "Clamp policy pins key 88 at 0x3FFF");
+  check(bank.pitchFor(90, 0, 44100, false, false, false) == 0x3FFF,
+        "Clamp policy pins key 90 at 0x3FFF");
+
+  // Notes below the 4x ceiling are unchanged.
+  check(bank.pitchFor(60, 0, 44100, false, false, true) == 4096,
+        "WrapPsx key 60 (unity) is unchanged (4096)");
+  check(bank.pitchFor(72, 0, 44100, false, false, true) == 8192,
+        "WrapPsx key 72 (+1 oct) is unchanged (8192)");
+  check(bank.pitchFor(83, 0, 44100, false, false, true) ==
+            bank.pitchFor(83, 0, 44100, false, false, false),
+        "WrapPsx key 83 below ceiling matches Clamp");
+
+  // At 48 kHz output rate, wrapping MUST happen in native 44100 Hz register units before scaling.
+  const auto p88_48k = bank.pitchFor(88, 0, 48000, false, false, true);
+  const auto expected48k = static_cast<std::uint16_t>(std::lround(p88 * 44100.0 / 48000.0));
+  check(p88_48k == expected48k, "WrapPsx wraps in native 44.1 kHz units before 48 kHz scaling");
+
+  // Driver predicate matches verified Square PSX drivers only.
+  using akseq::config::AkaoVersion;
+  check(akseq::config::wrapsPsxPitchRegister(AkaoVersion::SquareSmdWds), "XG/FFT wrap 0x3FFF");
+  check(akseq::config::wrapsPsxPitchRegister(AkaoVersion::V1_0), "FF7 wraps 0x3FFF");
+  check(akseq::config::wrapsPsxPitchRegister(AkaoVersion::V2), "FF8/PE wrap 0x3FFF");
+  check(akseq::config::wrapsPsxPitchRegister(AkaoVersion::V3_0), "FF9/CC wrap 0x3FFF");
+  check(!akseq::config::wrapsPsxPitchRegister(AkaoVersion::ToseSntp), "TOSE does not mask 0x3FFF");
+  check(!akseq::config::wrapsPsxPitchRegister(AkaoVersion::SonySeqVab), "Sony excluded until verified");
+  check(!akseq::config::wrapsPsxPitchRegister(AkaoVersion::SnesV4), "SNES uses WrapSnes, not WrapPsx");
+}
+
 }  // namespace
 
 int main() {
   // Unbuffered: a crash must not swallow the progress line that localises it.
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("xg_import: start\n");
+  psxPitchWrap();
+  std::printf("xg_import: psxPitchWrap done\n");
   fixtureFree();
   std::printf("xg_import: fixture-free done\n");
   corpus();

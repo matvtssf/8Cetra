@@ -139,3 +139,64 @@ pin `outputTargetForSource("xgpsx")` to the new driver; the PSX self-test expect
 Also added the missing `capcomv3` target-effects capability row (pre-existing target-effects
 coverage failure) and brought `tests/driver_registry`'s release-order expectation up to date
 with the already-registered `mmx1`/`capcomv3` rows.
+
+## 6. High-note PITCH wrap (`andi ..., 0x3FFF` -> `PitchRange::WrapPsx`)
+
+The owner reported that track 14's (model track 13) measure-31 fast synth line still sounded
+wrong at the top of the run and asked whether a pitch limit was active. It was: `AkaoBank::pitchFor()`
+clamped anything at or above `0x4000` to `0x3FFF` for every non-SNES session (`PitchRange::ExtendSamples`
+falls through to `Clamp` when no octave-up copy exists).
+
+Disassembling the embedded PSF drivers confirms that **every Square PSX software driver masks the
+computed `VxPitch` with `andi ..., 0x3FFF` (modulo `0x4000`) before storing it to the SPU**, rather
+than clamping:
+
+| Game / driver | Family | Confirmed `andi ..., 0x3FFF` VMA | Notes |
+|---|---|---|---|
+| Xenogears (`xgpsx`) | `SquareSmdWds` | `0x8003EE04` | `sh v0, 0x0042(s0); ori v1, v1, 0x0004` |
+| Final Fantasy Tactics (`fftpsx`) | `SquareSmdWds` | `0x80017364` | `sh v0, 0x0046(s0); ori v1, v1, 0x0004` |
+| Final Fantasy VII (`ff7`) | `V1_0` | `0x8002F1D0`, `0x8002F23C`, `0x8002F6AC`, `0x8002F728` | `sh ..., 0x00F8(t0/a2)` |
+| Final Fantasy VIII (`ff8`) | `V2` | `0x80015A34`, `0x80015AB8`, `0x80015EAC`, `0x80015F3C` | `sh v0, 0x0104(a2)` |
+| Final Fantasy IX (`ff9`) | `V3_0` | `0x800580F8` | `sh v0, 0x0128(s0)` |
+| Chrono Cross (`ccpsx`) | `V3_0` | `0x8004CA48` | `sh v0, 0x0118(a2)` |
+| Parasite Eve (`pe`) | `V2` | `0x8008896C` | `sh v0, 0x010C(a2)` |
+| Chrono Trigger PSX (`ctpsx`) | `ToseSntp` | none (uses `slti 0x4000` -> clamp `0x3FFF`) | excluded from wrap |
+
+The PSF-SPU-Player oracle trace for `216 Awakening` (`voice 12`, `43.5..46.4 s`) confirms the wrap
+on both note-ons and `D6 02` slides:
+- key 88 (oracle unity 60): `4096 * 2^(28/12) = 20643` -> oracle `4258` (`20643 mod 16384 = 4259`, ±1 rounding)
+- key 90 (oracle unity 60): `4096 * 2^(30/12) = 23170` -> oracle `6786` (`23170 mod 16384 = 6786`)
+- key 95 (oracle unity 60): `4096 * 2^(35/12) = 30929` -> oracle `14544` (`30929 mod 16384 = 14545`, ±1 rounding)
+- descending slide at `45.5758 s`: `4258 -> 1482 -> 15464` (`1482 + 16384 = 17866`, smoothly descending across the wrap boundary).
+
+Fix:
+- Added `config::wrapsPsxPitchRegister(AkaoVersion)` (`V1_0..V3_2` and `SquareSmdWds`).
+- Added `PitchRange::WrapPsx` in `player.h`.
+- `AkaoBank::pitchFor(..., bool wrapPsxRegister = false)` wraps the native 44,100 Hz register value
+  modulo `kPitchMax` (`0x4000`) **before** scaling by `kSpuNativeRate / outputRate`, so 48 kHz live
+  playback produces the exact same folded hardware pitch as 44.1 kHz.
+- `Player`'s slide/bend/LFO `writePitch` path wraps modulo `0x4000 * kSpuNativeRate / sampleRate_`
+  for `PitchRange::WrapPsx`.
+- `ui/playback.cpp` selects `PitchRange::WrapPsx` for non-SNES sessions whose source driver satisfies
+  `wrapsPsxPitchRegister`. `Clamp` remains the default and `WrapSnes`/`ExtendSamples` are unchanged.
+
+## 7. Pan LFO on Track 8 / bank 68 program 12 (`EC 18 3A 00 EB 48`)
+
+The owner also reported a pan LFO being ignored on Track 8 (model track 7, UI track 8; bank 68
+program 12; source bytes `EC 18 3A 00 EB 48` right before `AC 0C`). Two defects in `smd_import.cpp`
+killed it:
+
+1. `0xEC` emitted `0xBD` (`PanLfoDepth`) using the local variable `panLfoDepth` (still `0` when
+   `EC` precedes `EB`), and `0xEB` only updated the local variable without emitting `0xBD`. The
+   same post-arm gap existed in `0xD7` (vibrato depth) and `0xE3` (tremolo depth).
+2. `0xEC`/`0xED`'s operand 1 (`0x3A` = 58 in `216`, `0x3C` = 60 in `207`) is the actual LFO
+   amplitude loaded by handler `0x8003DF78` (`lb a0, 1(s2); sll a0, a0, 24`). The oracle trace for
+   `216` voice 6 shows a full-swing triangle pan LFO (`VOLL`/`VOLR` 423..6204, period 132 updates =
+   1.892 Hz); `depthCodeForSourceLfo(0x48)` yielded only `14/128` (±11%).
+
+Fix:
+- `0xEC`/`0xED` now map nonzero signed operand 1 (`amp`) to `panLfoDepth = clamp(amp * 2, 1, 127)`
+  (`116` for `0x3A`, matching the oracle's ±90% swing), and `0xEB` emits `0xBD` when armed and
+  amplitude was not already provided by `0xEC`/`0xED`.
+- `0xD7` and `0xE3` now emit `0xB5`/`0xB9` when their respective LFOs are already armed.
+- `tests/xg_import.cpp` pins model track 7's `0xBC` rate `34` and `0xBD` depth `116`.

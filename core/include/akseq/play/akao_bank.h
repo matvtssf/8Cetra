@@ -680,12 +680,15 @@ struct AkaoBank {
   // The default is the native rate, so a 44100 caller is unaffected and a caller that forgets cannot
   // silently detune: it gets the hardware's own answer rather than 48000/44100 of a semitone.
   // `wrapRegister` is the SNES-target form of the 4x-unity ceiling: the S-DSP's pitch register is 14 bits,
-  // so a value at or above 0x4000 wraps back to a low pitch on the hardware rather than being clamped. When
-  // false the historical clamp is kept. The output driver chooses; see PlayerOptions::PitchRange.
+  // so a value at or above 0x4000 wraps back to a low pitch on the hardware rather than being clamped.
+  // `wrapPsxRegister` is the PSX software-driver form: Square PSX drivers (FF7/FF8/FF9/CC/PE/FFT/XG) mask
+  // VxPitch with `andi ..., 0x3FFF` (modulo 0x4000) in native 44100 Hz register units before writing the SPU.
+  // When both are false the historical clamp is kept. The output driver chooses; see PlayerOptions::PitchRange.
   [[nodiscard]] std::uint16_t pitchFor(int key, std::size_t articulation,
                                        unsigned outputRate = chip::spu::kSpuNativeRate,
                                        bool wrapRegister = false,
-                                       bool noCeiling = false) const noexcept;
+                                       bool noCeiling = false,
+                                       bool wrapPsxRegister = false) const noexcept;
 };
 
 // =============================================================================

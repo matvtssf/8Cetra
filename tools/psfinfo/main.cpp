@@ -5094,6 +5094,7 @@ int main(int argc, char** argv) {
       akseq::play::PlayerOptions options;
       options.sampleRate = rate;
       options.bank = std::make_shared<const akseq::play::AkaoBank>(song.bank);
+      options.pitchRange = akseq::play::PitchRange::WrapPsx;
       options.playbackSeconds = seconds;
       options.loop = false;
       akseq::play::Player player(song.sequence, options);

@@ -724,8 +724,11 @@ updates = 2.1 Hz**, VOL 301..6,680 [M]. The pan/vibrato rate formula is *not* th
 ### 7.5 Pitch: key/octave, bend, portamento, key-slide, vibrato
 
 **Note pitch** (`0x8003EEA0`): `PITCH = round(B · 2^((key + fine/256 − 60)/12}))` where B is the
-instrument's own pitch for key 60 and `fine` the record's fine tune. Measured for 103 program 2:
-key 36 → 382, 48 → 765, 60 → 1,530, 72 → 3,061, 84 → 6,122, 96 → 12,244 (max deviation 0.04%);
+instrument's own pitch for key 60 and `fine` the record's fine tune, then masked with
+`andi v0, 0x3FFF` (modulo `0x4000`) at `0x8003EE04` before storing to the voice pitch register
+(`0x8003EE08`; same mask in FFT at `0x80017364` and Square AKAO PSX drivers FF7/FF8/FF9/CC/PE,
+docs/243 §6). Values above `0x3FFF` wrap instead of clamping (`PitchRange::WrapPsx`). Measured for
+103 program 2: key 36 → 382, 48 → 765, 60 → 1,530, 72 → 3,061, 84 → 6,122, 96 → 12,244 (max deviation 0.04%);
 octave up/down `0x95`/`0x96` are exact ±12 [M]. **Implementation note (docs/119 §8, 2026-10-21): the
 octave base is part of the DRIVER'S LOOP RECORD — `0x98` stores it in record byte +2 and `0x99` restores
 it on every loop-back (handler bodies 0x8003CF2C-0x8003CF34 / 0x8003CF74-0x8003CF88), and the song loop

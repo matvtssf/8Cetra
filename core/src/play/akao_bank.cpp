@@ -429,7 +429,8 @@ std::string AkaoBank::sourceForArticulation(std::size_t articulation) const {
 }
 
 std::uint16_t AkaoBank::pitchFor(int key, std::size_t articulation, unsigned outputRate,
-                                 bool wrapRegister, bool noCeiling) const noexcept {
+                                 bool wrapRegister, bool noCeiling,
+                                 bool wrapPsxRegister) const noexcept {
   if (articulations.empty()) return chip::spu::kPitchUnity;
   const AkaoArticulation& art = articulations[std::min(articulation, articulations.size() - 1)];
   const double semitones = static_cast<double>(key - art.unityKey) + art.fineTuneCents / 100.0;
@@ -451,6 +452,18 @@ std::uint16_t AkaoBank::pitchFor(int key, std::size_t articulation, unsigned out
                                ? static_cast<double>(chip::spu::kSpuNativeRate) /
                                      static_cast<double>(outputRate)
                                : 1.0;
+  if (wrapPsxRegister && !noCeiling) {
+    // Square PSX drivers (FF7/FF8/FF9/CC/PE/FFT/XG) mask VxPitch with `andi ..., 0x3FFF` in native
+    // 44100 Hz register units before writing the SPU. Wrap BEFORE scaling to `outputRate` so 48 kHz
+    // playback produces the exact same folded hardware pitch as 44.1 kHz.
+    long nativeValue = std::lround(static_cast<double>(chip::spu::kPitchUnity) * ratio);
+    if (nativeValue < 1) nativeValue = 1;
+    nativeValue = static_cast<long>(static_cast<std::uint32_t>(nativeValue) % chip::spu::kPitchMax);
+    long scaled = std::lround(static_cast<double>(nativeValue) * rateScale);
+    if (nativeValue > 0 && scaled < 1) scaled = 1;
+    if (scaled > 0xFFFF) scaled = 0xFFFF;
+    return static_cast<std::uint16_t>(scaled);
+  }
   long value = std::lround(static_cast<double>(chip::spu::kPitchUnity) * ratio * rateScale);
   if (value < 1) value = 1;
   // THE PITCH-RANGE CEILING IS THE SAMPLE ROW'S OWN, NOT A CONSTANT. This function works in this model's

@@ -260,6 +260,26 @@ enum class AkaoVersionFamily : std::uint8_t {
   }
 }
 
+// Whether this driver's PlayStation software engine masks the computed VxPitch with `andi ..., 0x3FFF`
+// (modulo 0x4000) before storing it to the SPU register. Confirmed in the embedded PSF drivers:
+//   - FF7 (0x8002F1D0), FF8 (0x80015A34), FF9 (0x800580F8), CC (0x8004CA48), PE (0x8008896C)
+//   - XG (0x8003EE04), FFT (0x80017364)
+// SonySeqVab and ToseSntp (CTPSX clamps via slti 0x4000 -> 0x3FFF) are excluded until confirmed.
+[[nodiscard]] constexpr bool wrapsPsxPitchRegister(AkaoVersion version) noexcept {
+  switch (version) {
+    case AkaoVersion::V1_0:
+    case AkaoVersion::V1_2:
+    case AkaoVersion::V2:
+    case AkaoVersion::V3_0:
+    case AkaoVersion::V3_1:
+    case AkaoVersion::V3_2:
+    case AkaoVersion::SquareSmdWds:
+      return true;
+    default:
+      return false;
+  }
+}
+
 // HOW A DRIVER DECIDES WHICH VOICE A NOTE USES. This is the user's own distinction, stated twice:
 // "channels are typically mapped 1 to 1 in this driver", and of FF8/FF9 "it doesn't map, it just
 // finds the lowest channel priority and utilizes that, it doesn't matter what channel it is."

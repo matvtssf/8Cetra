@@ -2411,6 +2411,23 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
           target.pitch = static_cast<std::uint16_t>(
               std::clamp(pitched, 1.0, static_cast<double>(0x3FFF)));
         }
+      } else if (pitchRange_ == PitchRange::WrapPsx) {
+        // Square PSX drivers (FF7/FF8/FF9/CC/PE/FFT/XG) mask VxPitch with `andi ..., 0x3FFF` before
+        // storing it to the SPU. Convert the 0x4000 native modulus into this model's output-rate pitch units.
+        const double rateScale =
+            sampleRate_ > 0
+                ? static_cast<double>(chip::spu::kSpuNativeRate) / static_cast<double>(sampleRate_)
+                : 1.0;
+        const double modulus = static_cast<double>(chip::spu::kPitchMax) * rateScale;
+        if (modulus > 1.0) {
+          double wrapped = std::fmod(pitched, modulus);
+          if (wrapped < 0.0) wrapped += modulus;
+          if (wrapped < 1.0) wrapped = 1.0;
+          target.pitch = static_cast<std::uint16_t>(std::clamp(wrapped, 1.0, 65535.0));
+        } else {
+          target.pitch = static_cast<std::uint16_t>(
+              std::clamp(pitched, 1.0, static_cast<double>(0x3FFF)));
+        }
       } else {
         target.pitch = static_cast<std::uint16_t>(std::clamp(pitched, 1.0, 65535.0));
       }
@@ -3429,7 +3446,7 @@ void Player::apply(const Cue& cue) noexcept {
           // note would have had -- on whichever zone row the slurred key falls in.
           voice.pitch = bank_->pitchFor(cue.a, resolveNoiseZoneForNote(cue.track, artIndex, cue.a),
                                         sampleRate_, pitchRange_ == PitchRange::WrapSnes,
-                                        unboundedPitch_);
+                                        unboundedPitch_, pitchRange_ == PitchRange::WrapPsx);
         } else {
           voice.pitch = pitchFor(cue.a, instruments[artIndex], sampleRate_);
         }
@@ -3591,7 +3608,8 @@ void Player::apply(const Cue& cue) noexcept {
           // The rate is passed because the register is a step per OUTPUT sample - see the note on
           // AkaoBank::pitchFor. Without it the bank path is 147 cents sharp at 48000 Hz.
           voice.pitch = bank_->pitchFor(noteKey, artIndex, sampleRate_,
-                                        pitchRange_ == PitchRange::WrapSnes, unboundedPitch_);
+                                        pitchRange_ == PitchRange::WrapSnes, unboundedPitch_,
+                                        pitchRange_ == PitchRange::WrapPsx);
           // The sample's own stored rate sets the chip's physical step ceiling for this voice (the
           // S-DSP decodes one four-sample BRR group per DSP sample; see snesStepLimit).
           applyVoiceStepLimit(voice, art.storedRateHz);

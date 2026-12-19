@@ -4498,10 +4498,20 @@ void applySourcePitchPolicy(akseq::play::PlayerOptions& options, const std::stri
   };
   // AN S-DSP SONG WAS WRITTEN FOR THE 14-BIT PITCH REGISTER: it wraps on hardware, so clamping the base at
   // 4x unity leaves a modulated high note able to swing only one way. The target also decides for a
-  // converted song (an S-DSP target wraps); a PSX/PS2-only path keeps `ExtendSamples`.
-  options.pitchRange = (isSdspHardware(targetDriverId) || isSdspHardware(sourceDriverId))
-                           ? akseq::play::PitchRange::WrapSnes
-                           : akseq::play::PitchRange::ExtendSamples;
+  // converted song (an S-DSP target wraps). Square PSX drivers (FF7/FF8/FF9/CC/PE/FFT/XG) mask VxPitch with
+  // `andi ..., 0x3FFF` (modulo 0x4000) before storing it to the SPU, so those sources use `WrapPsx`; other
+  // non-SNES paths keep `ExtendSamples`.
+  const auto isPsxWrapDriver = [](const std::string& id) {
+    const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(id);
+    return driver != nullptr && akseq::config::wrapsPsxPitchRegister(driver->akaoVersion);
+  };
+  if (isSdspHardware(targetDriverId) || isSdspHardware(sourceDriverId)) {
+    options.pitchRange = akseq::play::PitchRange::WrapSnes;
+  } else if (isPsxWrapDriver(sourceDriverId)) {
+    options.pitchRange = akseq::play::PitchRange::WrapPsx;
+  } else {
+    options.pitchRange = akseq::play::PitchRange::ExtendSamples;
+  }
   // AND THE S-DSP'S OWN PMON LAW FOR AN S-DSP SOURCE. The PSX chip law clips the modulated step at 4x unity;
   // the S-DSP does not (Mesen's DspVoice.cpp Step3c: `Pitch += ((OutX[x-1] >> 5) * Pitch) >> 10`, then the
   // interpolation position saturates at 0x7FFF). The register it multiplies is proportional to the voice's

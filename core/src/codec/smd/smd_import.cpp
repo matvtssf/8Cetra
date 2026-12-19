@@ -1457,6 +1457,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
     bool vibratoArmed = false;
     bool tremoloArmed = false;
     bool panLfoArmed = false;
+    bool panLfoHasAmplitude = false;
     int lastArt = -1;
     // XG 0xD6 (SLIDETOKEY) is a track STATE, not a one-shot: while it is armed every new note starts
     // at the previous note's key and glides to the new key over the operand's tick count (the note
@@ -1721,6 +1722,10 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
         }
         case 0xE3:  // volume-LFO depth
           volumeLfoDepth = depthCodeForSourceLfo(event.operands[0]);
+          if (tremoloArmed) {
+            pushScene(makeControl(tick, 0xB9, codec::akao::Category::Control, "TremoloDepth",
+                                  {volumeLfoDepth}));
+          }
           ++out.stats.tremoloCommands;
           break;
         case 0xE4: {  // volume LFO with the driver's fixed waveform (shape not resident in the PSF)
@@ -1768,11 +1773,22 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
           break;
         }
         case 0xEB:
-          panLfoDepth = depthCodeForSourceLfo(event.operands[0]);
+          if (!panLfoHasAmplitude) {
+            panLfoDepth = depthCodeForSourceLfo(event.operands[0]);
+            if (panLfoArmed) {
+              pushScene(makeControl(tick, 0xBD, codec::akao::Category::Control, "PanLfoDepth",
+                                    {panLfoDepth}));
+            }
+          }
           ++out.stats.panLfoCommands;
           break;
         case 0xEC: {
           const int rate = rateCodeForSourceLfo(event.operands[0], panLfoForm);
+          const int amp = std::abs(static_cast<int>(static_cast<std::int8_t>(event.operands[1])));
+          if (amp > 0) {
+            panLfoDepth = std::clamp(amp * 2, 1, 127);
+            panLfoHasAmplitude = true;
+          }
           pushScene(makeControl(tick, 0xBC, codec::akao::Category::Control, "PanLfo", {rate, panLfoForm}));
           pushScene(makeControl(tick, 0xBD, codec::akao::Category::Control, "PanLfoDepth",
                                 {panLfoDepth}));
@@ -1782,6 +1798,11 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
         case 0xED: {
           panLfoForm = akaoFormForSourceWave(event.operands[2]);
           const int rate = rateCodeForSourceLfo(event.operands[0], panLfoForm);
+          const int amp = std::abs(static_cast<int>(static_cast<std::int8_t>(event.operands[1])));
+          if (amp > 0) {
+            panLfoDepth = std::clamp(amp * 2, 1, 127);
+            panLfoHasAmplitude = true;
+          }
           pushScene(makeControl(tick, 0xBC, codec::akao::Category::Control, "PanLfo", {rate, panLfoForm}));
           pushScene(makeControl(tick, 0xBD, codec::akao::Category::Control, "PanLfoDepth",
                                 {panLfoDepth}));
@@ -1794,9 +1815,14 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
         case 0xEF:
           pushScene(makeControl(tick, 0xBE, codec::akao::Category::Control, "PanLfoOff", {}));
           panLfoArmed = false;
+          panLfoHasAmplitude = false;
           break;
         case 0xD7:
           pitchLfoDepth = depthCodeForSourceLfo(event.operands[0]);
+          if (vibratoArmed) {
+            pushScene(makeControl(tick, 0xB5, codec::akao::Category::Control, "VibratoDepth",
+                                  {pitchLfoDepth}));
+          }
           ++out.stats.vibratoCommands;
           break;
         case 0xD8: {  // pitch LFO with the driver's fixed waveform (shape not resident)
