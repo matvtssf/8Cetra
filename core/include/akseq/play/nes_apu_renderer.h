@@ -58,6 +58,16 @@ class NesApuRenderer final : public Renderer {
   void setMutedTracks(std::uint64_t mask) noexcept override {
     mutedTracks_.store(mask, std::memory_order_relaxed);
   }
+  void setTrackGain(int track, int gain) noexcept override {
+    if (track >= 0 && track < 64) {
+      trackGainOverride_[static_cast<std::size_t>(track)].store(gain, std::memory_order_relaxed);
+    }
+  }
+  void setTrackPan(int track, int pan) noexcept override {
+    if (track >= 0 && track < 64) {
+      trackPanOverride_[static_cast<std::size_t>(track)].store(pan, std::memory_order_relaxed);
+    }
+  }
   void render(float* left, float* right, std::size_t frames) noexcept override;
 
   [[nodiscard]] std::uint64_t frameAtTick(std::int32_t tick) const noexcept override;
@@ -138,6 +148,8 @@ class NesApuRenderer final : public Renderer {
     LevelLane expressionLane;
     double noiseExpressionScale = 1.0;  // 127/64 when nesToAkao halved SPU noise expression
     int writtenVolume = -1;  // the nibble last written to this channel's register (-1 = none yet)
+    int appliedGainOverride = -1;
+    int appliedPanOverride = -1;
 
     // Pitch modulation state (`track.vibratos` & `track.slides`).
     std::vector<hub::HubVibrato> vibratos;
@@ -186,6 +198,8 @@ class NesApuRenderer final : public Renderer {
   bool dmcArmed_ = false;
   bool apuEnabled_ = true;
   std::atomic<std::uint64_t> mutedTracks_{0};
+  std::array<std::atomic<int>, 64> trackGainOverride_{};
+  std::array<std::atomic<int>, 64> trackPanOverride_{};
   std::uint64_t mutedTracksApplied_ = 0;
   std::vector<std::string> report_;
 };

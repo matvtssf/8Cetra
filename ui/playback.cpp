@@ -2202,6 +2202,8 @@ Playback::Playback() {
   // `displayTickSmooth` extrapolates against this clock; a default-constructed QElapsedTimer is
   // invalid and `nsecsElapsed` on one is undefined.
   interpClock_.start();
+  mixerGain_.fill(-1);
+  mixerPan_.fill(-1);
 }
 
 Playback::~Playback() {
@@ -2949,7 +2951,11 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // A bake or a velocity expansion is NOT a bridge and keeps the prepared copy.
   const akseq::codec::akao::Sequence& engineDocument =
       (playbackSequence_ != nullptr && !bridgedPlaybackCopy_) ? *playbackSequence_ : seq;
-  buildSdspEngine(engineDocument, previousSdspActive ? previousSdspFrames : 0);
+  const bool velocityPreparedCopy =
+      noteVelocities_ != nullptr && !noteVelocities_->empty() &&
+      playbackSequence_ != nullptr && !bridgedPlaybackCopy_;
+  buildSdspEngine(engineDocument, previousSdspActive ? previousSdspFrames : 0,
+                  velocityPreparedCopy ? nullptr : noteVelocities_.get());
   hubOverride_.reset();
   if (engineRenderRequested && sdspEngine_ != nullptr) {
     sdspRendererActive_.store(true, std::memory_order_relaxed);
@@ -3717,7 +3723,8 @@ void Playback::setHubOverrideForNextLoad(akseq::hub::HubScore score) noexcept {
   pendingHubOverride_ = std::move(score);
 }
 
-void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uint64_t startFrame) {
+void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uint64_t startFrame,
+                               const akseq::edit::NoteVelocities* velocities) {
   // THE ROUTE (docs/189 P3c-3): the session's own document -> the ONE hub dispatch -> the target-neutral plan ->
   // the native S-DSP engine fed by the snapshot's own ARAM/DIR. Every failure is a NAMED no-engine state, never a
   // silent relabel: the surfaces keep reporting the declared engine as a fallback when this returns early.
@@ -3748,6 +3755,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   planRequest.document = &seq;
   planRequest.hubCarrier = hubOverride_.has_value() ? &*hubOverride_ : nullptr;
   planRequest.bank = bank_.get();
+  planRequest.velocities = velocities;
   planRequest.sourceDriverId = playbackSourceDriverId_;
   akseq::play::SessionPlan planned = akseq::play::buildSessionPlan(planRequest);
   if (!planned.refusal.empty()) {
@@ -4405,16 +4413,28 @@ void Playback::pushTransientStateToEngine() {
   // in `setReverbBypassed`/`setReverbSoloed` fix for a running engine.
   if (sdspEngine_ == nullptr) return;
   sdspEngine_->setMutedTracks(mutedMask_);
+  for (int track = 0; track < 64; ++track) {
+    sdspEngine_->setTrackGain(track, mixerGain_[static_cast<std::size_t>(track)]);
+    sdspEngine_->setTrackPan(track, mixerPan_[static_cast<std::size_t>(track)]);
+  }
   sdspEngine_->setReverbBypassed(reverbBypassed_);
   sdspEngine_->setReverbSoloed(reverbSoloed_);
 }
 
 void Playback::setTrackGain(int track, int gain) {
+  if (track >= 0 && track < 64) mixerGain_[static_cast<std::size_t>(track)] = gain;
   if (player_ != nullptr) player_->setTrackGain(track, gain);
+  if (sdspEngine_ != nullptr) sdspEngine_->setTrackGain(track, gain);
+  std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxRenderer_ != nullptr) sandboxRenderer_->setTrackGain(track, gain);
 }
 
 void Playback::setTrackPan(int track, int pan) {
+  if (track >= 0 && track < 64) mixerPan_[static_cast<std::size_t>(track)] = pan;
   if (player_ != nullptr) player_->setTrackPan(track, pan);
+  if (sdspEngine_ != nullptr) sdspEngine_->setTrackPan(track, pan);
+  std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxRenderer_ != nullptr) sandboxRenderer_->setTrackPan(track, pan);
 }
 
 void Playback::setReverbBypassed(bool bypassed) {

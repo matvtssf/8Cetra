@@ -263,6 +263,18 @@ class SdspEngine {
   void setMutedTracks(std::uint64_t mask) noexcept {
     mutedTracks_.store(mask, std::memory_order_relaxed);
   }
+  // PER-TRACK MIXER OVERRIDES (-1 = the song's own value; 0..127 = mixer override, pan 64 = centre).
+  // Atomic so the interface thread can move a fader while the render thread reads it, matching Player.
+  void setTrackGain(int track, int gain) noexcept {
+    if (track >= 0 && track < 64) {
+      trackGainOverride_[static_cast<std::size_t>(track)].store(gain, std::memory_order_relaxed);
+    }
+  }
+  void setTrackPan(int track, int pan) noexcept {
+    if (track >= 0 && track < 64) {
+      trackPanOverride_[static_cast<std::size_t>(track)].store(pan, std::memory_order_relaxed);
+    }
+  }
   // THE TRANSPORT'S REVERB BUTTONS (the Player's law is the contract, player.cpp's render chunk): SOLO forces
   // the echo unit on and sounds the wet return only; BYPASS silences the unit (the dry path keeps the song's
   // main volume, the tail freezes); with neither, the unit follows the plan's own enable. Solo wins when both
@@ -497,12 +509,24 @@ class SdspEngine {
   std::vector<std::size_t> nextPanLfo_;
   std::vector<Voice> voices_;
   std::atomic<std::uint64_t> mutedTracks_{0};
+  std::array<std::atomic<int>, 64> trackGainOverride_{};
+  std::array<std::atomic<int>, 64> trackPanOverride_{};
   std::atomic<bool> reverbBypassed_{false};
   std::atomic<bool> reverbSoloed_{false};
   std::uint64_t muteMaskApplied_ = 0;
   [[nodiscard]] bool isTrackMuted(int track) const noexcept {
     return track >= 0 && track < 64 &&
            (mutedTracks_.load(std::memory_order_relaxed) & (std::uint64_t{1} << track)) != 0;
+  }
+  [[nodiscard]] int trackGainOverride(int track) const noexcept {
+    return track >= 0 && track < 64
+               ? trackGainOverride_[static_cast<std::size_t>(track)].load(std::memory_order_relaxed)
+               : -1;
+  }
+  [[nodiscard]] int trackPanOverride(int track) const noexcept {
+    return track >= 0 && track < 64
+               ? trackPanOverride_[static_cast<std::size_t>(track)].load(std::memory_order_relaxed)
+               : -1;
   }
   std::size_t nextNoteOn_ = 0;
   std::size_t nextNoteOff_ = 0;

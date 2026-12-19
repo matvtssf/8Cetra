@@ -64,6 +64,8 @@ NesApuRenderer::NesApuRenderer(unsigned sampleRate) : sampleRate_(sampleRate), a
   channels_[2].kind = VoiceKind::Triangle;
   channels_[3].kind = VoiceKind::Noise;
   channels_[4].kind = VoiceKind::Dmc;
+  for (auto& gain : trackGainOverride_) gain.store(-1, std::memory_order_relaxed);
+  for (auto& pan : trackPanOverride_) pan.store(-1, std::memory_order_relaxed);
 }
 
 // THE NES PROGRAM CONTRACT, as this engine reads it. A program number is `voice * 16 + instrument index`; the voice
@@ -337,7 +339,14 @@ void NesApuRenderer::startNote(Channel& channel, const ScheduleNote& note) noexc
   const double volLevel = std::clamp(channel.volumeLane.current, 0.0, 1.0);
   const double exprLevel =
       std::clamp(channel.expressionLane.current * channel.noiseExpressionScale, 0.0, 1.0);
-  const std::uint8_t volume = constantVolumeFor(note.velocity * volLevel * exprLevel);
+  const int mixerGain =
+      channel.track >= 0 && channel.track < 64
+          ? trackGainOverride_[static_cast<std::size_t>(channel.track)].load(std::memory_order_relaxed)
+          : -1;
+  const double trackLevel =
+      mixerGain >= 0 ? static_cast<double>(std::clamp(mixerGain, 0, 127)) / 127.0
+                     : volLevel * exprLevel;
+  const std::uint8_t volume = constantVolumeFor(note.velocity * trackLevel);
   channel.writtenVolume = volume;
   channel.noteStartTick = note.startTick;
   channel.noteBasePitch = note.pitch;
@@ -432,7 +441,14 @@ void NesApuRenderer::applyVolume(Channel& channel) noexcept {
   const double volLevel = std::clamp(channel.volumeLane.current, 0.0, 1.0);
   const double exprLevel =
       std::clamp(channel.expressionLane.current * channel.noiseExpressionScale, 0.0, 1.0);
-  const std::uint8_t volume = constantVolumeFor(channel.velocity * volLevel * exprLevel);
+  const int mixerGain =
+      channel.track >= 0 && channel.track < 64
+          ? trackGainOverride_[static_cast<std::size_t>(channel.track)].load(std::memory_order_relaxed)
+          : -1;
+  const double trackLevel =
+      mixerGain >= 0 ? static_cast<double>(std::clamp(mixerGain, 0, 127)) / 127.0
+                     : volLevel * exprLevel;
+  const std::uint8_t volume = constantVolumeFor(channel.velocity * trackLevel);
   if (static_cast<int>(volume) == channel.writtenVolume) return;
   channel.writtenVolume = static_cast<int>(volume);
   switch (channel.kind) {
@@ -643,6 +659,17 @@ void NesApuRenderer::stepEventsAtCurrentFrame() noexcept {
     if (channel.active && fNow >= frameAtTick(channel.endTick)) stopChannel(channel);
 
     bool volumeTouched = false;
+    if (channel.track >= 0 && channel.track < 64) {
+      const int gain =
+          trackGainOverride_[static_cast<std::size_t>(channel.track)].load(std::memory_order_relaxed);
+      const int pan =
+          trackPanOverride_[static_cast<std::size_t>(channel.track)].load(std::memory_order_relaxed);
+      if (gain != channel.appliedGainOverride || pan != channel.appliedPanOverride) {
+        channel.appliedGainOverride = gain;
+        channel.appliedPanOverride = pan;
+        volumeTouched = true;
+      }
+    }
     const auto advanceLane = [&](Channel::LevelLane& lane) {
       if (lane.ramping) {
         const std::uint64_t endFrame = frameAtTick(lane.rampEndTick);
@@ -825,6 +852,28 @@ std::uint64_t NesApuRenderer::nextEventFrame(std::uint64_t limitFrame) const noe
 
 void NesApuRenderer::renderSegment(float* left, float* right, std::size_t frames) noexcept {
   apu_.render(left, right, frames);
+  // THE MIXER PAN: the 2A03 has one mono output, so a per-track pan can only be applied to the mono
+  // mix when every sounding track agrees on the same override (the single-track/mixer-fader case). If
+  // tracks carry different pan overrides there is no hardware separation to honour, and the song stays
+  // centred rather than inventing a routing. -1 (the default) is the song's own pan and changes nothing.
+  int sharedPan = -1;
+  bool conflictingPan = false;
+  for (const Channel& channel : channels_) {
+    if (!channel.active || channel.track < 0 || channel.track >= 64) continue;
+    const int pan =
+        trackPanOverride_[static_cast<std::size_t>(channel.track)].load(std::memory_order_relaxed);
+    if (pan < 0) continue;
+    if (sharedPan < 0) {
+      sharedPan = pan;
+    } else if (sharedPan != pan) {
+      conflictingPan = true;
+      break;
+    }
+  }
+  const double panValue =
+      sharedPan >= 0 && !conflictingPan ? static_cast<double>(std::clamp(sharedPan, 0, 127)) : 64.0;
+  const double leftPanGain = panValue <= 64.0 ? 1.0 : (127.0 - panValue) / 63.0;
+  const double rightPanGain = panValue >= 64.0 ? 1.0 : panValue / 64.0;
   // The APU mixer is unipolar; a one-pole DC blocker centres the signal on the transport's bus.
   for (std::size_t i = 0; i < frames; ++i) {
     const double x = static_cast<double>(left[i]);
@@ -832,8 +881,8 @@ void NesApuRenderer::renderSegment(float* left, float* right, std::size_t frames
     dcX1_ = x;
     dcY1_ = y;
     const float sample = static_cast<float>(std::clamp(y, -1.0, 1.0));
-    left[i] = sample;
-    right[i] = sample;
+    left[i] = static_cast<float>(sample * leftPanGain);
+    right[i] = static_cast<float>(sample * rightPanGain);
   }
 }
 

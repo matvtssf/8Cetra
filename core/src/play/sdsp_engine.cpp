@@ -257,7 +257,10 @@ std::int32_t SdspEngine::tickAtFrame(std::uint64_t frame) const noexcept {
   return lo;
 }
 
-SdspEngine::SdspEngine() = default;
+SdspEngine::SdspEngine() {
+  for (auto& gain : trackGainOverride_) gain.store(-1, std::memory_order_relaxed);
+  for (auto& pan : trackPanOverride_) pan.store(-1, std::memory_order_relaxed);
+}
 SdspEngine::~SdspEngine() = default;
 
 std::size_t SdspEngine::voiceCount() const noexcept { return voices_.size(); }
@@ -1805,7 +1808,14 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       if (voice.filter.enabled()) value = voice.filter.process(value);
       voice.volume += (voice.targetVolume - voice.volume) * gainRampAlpha;
       voice.expression += (voice.targetExpression - voice.expression) * gainRampAlpha;
-      const double chanGain = voice.gain * voice.volume * voice.expression;      const double shapedGain = isNinSpc ? (chanGain * chanGain) : chanGain;
+      // THE ARRANGEMENT MIXER'S FADER REPLACES THE TRACK LEVEL (Player::restoreTrackLevels / note-on path):
+      // -1 leaves the song's own volume x expression in force; 0..127 replaces that combined track level.
+      const int mixerGain = trackGainOverride(voice.track);
+      const double trackLevel = mixerGain >= 0
+                                    ? static_cast<double>(std::clamp(mixerGain, 0, 127)) / 127.0
+                                    : voice.volume * voice.expression;
+      const double chanGain = voice.gain * trackLevel;
+      const double shapedGain = isNinSpc ? (chanGain * chanGain) : chanGain;
       double tremoloGain = 1.0;
       if (voice.track >= 0 && static_cast<std::size_t>(voice.track) < tremoloStates_.size()) {
         const TremoloState& tremolo = tremoloStates_[static_cast<std::size_t>(voice.track)];
@@ -1826,8 +1836,15 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       }
       const float level = static_cast<float>(voice.envelope * shapedGain * tremoloGain * bsGameSongGain);
       if (slot < outx.size()) outx[slot] = level;
+      const int mixerPan = trackPanOverride(voice.track);
+      const double mixerPanNorm = mixerPan >= 0
+                                      ? (static_cast<double>(std::clamp(mixerPan, 0, 127)) - 64.0) / 64.0
+                                      : voice.pan;
       double panLeft = voice.panLeft;
       double panRight = voice.panRight;
+      if (mixerPan >= 0) {
+        sdspPanGains(mixerPanNorm, schedule_.sourceDriver, &panLeft, &panRight);
+      }
       if (voice.track >= 0 && static_cast<std::size_t>(voice.track) < panLfoStates_.size()) {
         const PanLfoState& panLfo = panLfoStates_[static_cast<std::size_t>(voice.track)];
         if (panLfo.active && renderedFrames_ >= panLfo.sinceFrame) {
@@ -1842,7 +1859,7 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
           } else {
             panWave = std::sin(2.0 * 3.14159265358979323846 * panLfo.rateHz * seconds);
           }
-          sdspPanGains(voice.pan + panLfo.depth * panWave, schedule_.sourceDriver, &panLeft, &panRight);
+          sdspPanGains(mixerPanNorm + panLfo.depth * panWave, schedule_.sourceDriver, &panLeft, &panRight);
         }
       }
       const float leftValue = value * level * static_cast<float>(panLeft);

@@ -58,6 +58,8 @@ class Spu2Renderer final : public Renderer {
   }
   void releaseAll() noexcept override;
   void setMutedTracks(std::uint64_t mask) noexcept override { engine_.setMutedTracks(mask); }
+  void setTrackGain(int track, int gain) noexcept override { engine_.setTrackGain(track, gain); }
+  void setTrackPan(int track, int pan) noexcept override { engine_.setTrackPan(track, pan); }
   // THE TRANSPORT'S REVERB BYPASS/SOLO on the core-0 unit (the Player's law; see Renderer's comment).
   void setReverbBypassed(bool bypassed) noexcept override {
     reverbBypassed_.store(bypassed, std::memory_order_relaxed);

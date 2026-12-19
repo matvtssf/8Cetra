@@ -65,6 +65,8 @@ class SoftwareMixerRenderer final : public Renderer {
   void seekToFrame(std::uint64_t frame) noexcept override { engine_.seekToFrame(frame); }
   void releaseAll() noexcept override;
   void setMutedTracks(std::uint64_t mask) noexcept override { engine_.setMutedTracks(mask); }
+  void setTrackGain(int track, int gain) noexcept override { engine_.setTrackGain(track, gain); }
+  void setTrackPan(int track, int pan) noexcept override { engine_.setTrackPan(track, pan); }
   void render(float* left, float* right, std::size_t frames) noexcept override;
   [[nodiscard]] std::uint64_t frameAtTick(std::int32_t tick) const noexcept override;
   [[nodiscard]] std::int32_t tickAtFrame(std::uint64_t frame) const noexcept override;

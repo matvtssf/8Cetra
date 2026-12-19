@@ -51,6 +51,7 @@ SessionPlan buildSessionPlan(const SessionPlanRequest& request) {
     akseq::hub::DocumentProjectionOptions options;
     options.sourceDriver = request.sourceDriverId;
     options.sourceContainer = request.sourceContainer;
+    options.velocities = request.velocities;
     options.decodedAt.clear();  // deterministic: no clock in a check, and two builds of one song are comparable
     options.nativeAnchor = true;
     const akseq::hub::DocumentProjectionResult projection =

@@ -40,6 +40,10 @@ namespace akseq::codec::akao {
 struct Sequence;
 }
 
+namespace akseq::edit {
+class NoteVelocities;
+}
+
 namespace akseq::hub {
 struct HubScore;
 }
@@ -53,6 +57,7 @@ struct SessionPlanRequest {
   const akseq::codec::akao::Sequence* document = nullptr;
   const akseq::hub::HubScore* hubCarrier = nullptr;
   const AkaoBank* bank = nullptr;
+  const akseq::edit::NoteVelocities* velocities = nullptr;  // per-note velocity side table (IT / MIDI)
   std::string sourceDriverId;     // the session's driver id: provenance and the projection's family dispatch
   std::string sourceContainer;
   bool requireTempo = false;      // a preview needs a stated tempo; a loaded session does not

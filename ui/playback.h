@@ -1048,7 +1048,8 @@ void triggerMetronomeClick(int sound);
   void startAudio();
   // THE ENGINE IS BUILT FROM THE DOCUMENT ARGUMENT (the caller's own sequence), not from the bridged playback
   // copy: the hub projection dispatches on the DOCUMENT's source family, exactly as the session probe does.
-  void buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uint64_t startFrame);
+  void buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uint64_t startFrame,
+                       const akseq::edit::NoteVelocities* velocities = nullptr);
   // THE TRANSIENT STATE A FRESHLY BUILT ENGINE STARTS WITH: the mixer's mute/solo mask AND the transport's
   // reverb bypass/solo (2026-11-15: an engine built while the reverb was bypassed still sounded the echo).
   // Called once per engine install in `buildSdspEngine`, and by `setMutedMask`/`setReverb*` for the live one.
@@ -1340,6 +1341,8 @@ void triggerMetronomeClick(int sound);
   akseq::play::TargetBakeReport bakeReport_;
   std::string foldReport_;
   std::uint64_t mutedMask_ = 0;
+  std::array<int, 64> mixerGain_{};
+  std::array<int, 64> mixerPan_{};
   std::string status_ = "audio not started";
   std::string bankName_ = "preview";
   // The loop bounds as the Player has them, copied at load. Zero/zero means "no loop", which is what

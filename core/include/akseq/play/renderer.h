@@ -69,6 +69,16 @@ class Renderer {
   // WHICH TRACKS ARE AUDIBLE (mute + solo folded by the shell into one mask). Tracks 0..63; engines without a
   // track model may ignore it, but the ones that have one must not silently disagree with the mixer.
   virtual void setMutedTracks(std::uint64_t mask) noexcept { (void)mask; }
+  // THE ARRANGEMENT MIXER'S PER-TRACK VOLUME AND PAN OVERRIDES (-1 = song's own state; 0..127 = mixer override,
+  // with 64 centre pan — matching Player::setTrackGain / Player::setTrackPan).
+  virtual void setTrackGain(int track, int gain) noexcept {
+    (void)track;
+    (void)gain;
+  }
+  virtual void setTrackPan(int track, int pan) noexcept {
+    (void)track;
+    (void)pan;
+  }
   // THE TRANSPORT'S REVERB BYPASS/SOLO, ON THE ENGINE PATH (2026-11-15: the buttons moved state on a dormant
   // Player while a native renderer sounded the song). The Player's law is the contract (player.cpp's render
   // chunk): SOLO forces the stage on and sounds the wet return only (the dry voices are muted); BYPASS removes
@@ -113,6 +123,8 @@ class SdspRenderer final : public Renderer {
   void seekToFrame(std::uint64_t frame) noexcept override { engine_.seekToFrame(frame); }
   void releaseAll() noexcept override;
   void setMutedTracks(std::uint64_t mask) noexcept override { engine_.setMutedTracks(mask); }
+  void setTrackGain(int track, int gain) noexcept override { engine_.setTrackGain(track, gain); }
+  void setTrackPan(int track, int pan) noexcept override { engine_.setTrackPan(track, pan); }
   void setReverbBypassed(bool bypassed) noexcept override { engine_.setReverbBypassed(bypassed); }
   void setReverbSoloed(bool soloed) noexcept override { engine_.setReverbSoloed(soloed); }
   void render(float* left, float* right, std::size_t frames) noexcept override;
