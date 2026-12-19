@@ -125,6 +125,7 @@ struct EffectNodeSettings {
   int form = -1;   // the driver's LFO table index (0..15), NOT a frequency
   int depth = -1;  // 0..127 in the model's units
   int depthRange = -1;  // 0xB5 bit 7: 0 = the narrow cents range, 1 = the wide one; -1 when no such field
+  int fadeCs = -1;  // optional 0xBD raw[1]: per-note linear LFO fade-in in 10 ms units (-1 = instant)
 };
 
 // ONE TYPED NODE on a modulation tab.

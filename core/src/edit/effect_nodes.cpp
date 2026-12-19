@@ -383,7 +383,7 @@ void extractPan(const Sequence& sequence, std::uint8_t track, std::vector<Effect
         lfoArmed = true;
         break;
       }
-      case 0xBD: {  // Pan LFO depth: a Step inside the armed region
+      case 0xBD: {  // Pan LFO depth: a Step inside the armed region (optional raw[1]: fade-in in 10 ms units)
         cutDepthFadeAt(e.tick);  // a depth set interrupts an in-flight depth fade (same sink)
         EffectNode depth;
         depth.kind = EffectNodeKind::PanLfoDepth;
@@ -393,12 +393,15 @@ void extractPan(const Sequence& sequence, std::uint8_t track, std::vector<Effect
         depth.value = static_cast<int>(e.operand) & 0x7F;
         depth.offset = e.offset;
         depth.settings.depth = depth.value;
+        const int fadeCs = e.raw.size() >= 2 ? static_cast<int>(e.raw[1]) : 0;
+        if (fadeCs > 0) depth.settings.fadeCs = fadeCs;
         nodes.push_back(depth);
         lfoDepth = depth.value;
         if (openArm != static_cast<std::size_t>(-1)) {
           // The pane must show the depth IN FORCE, not the value at the instant 0xBC happened: a song usually
           // writes 0xBD on the same tick, so the arm's initial 0 would be a misleading "depth 0".
           nodes[openArm].settings.depth = lfoDepth;
+          if (fadeCs > 0) nodes[openArm].settings.fadeCs = fadeCs;
         }
         break;
       }

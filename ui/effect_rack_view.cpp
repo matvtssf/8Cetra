@@ -2970,7 +2970,8 @@ void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band) {
     QPolygonF lower;
     upper.reserve(xEnd - xStart + 2);
     lower.reserve(xEnd - xStart + 2);
-    const bool retriggerOnNote = !isPan && !noteOnTicks.empty();
+    const int panFadeCs = (isPan && node.settings.fadeCs > 0) ? node.settings.fadeCs : 0;
+    const bool retriggerOnNote = (!isPan || panFadeCs > 0) && !noteOnTicks.empty();
     const double delayTicks = node.settings.delay > 0 ? static_cast<double>(node.settings.delay) : 0.0;
     std::size_t noteIndex = 0;
     while (noteIndex + 1 < noteOnTicks.size() && noteOnTicks[noteIndex + 1] <= tickStart) {
@@ -3022,8 +3023,16 @@ void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band) {
           rawMax = range.second;
         }
       }
-      const double normMin = std::clamp(static_cast<double>(rawMin) / 32767.0, -1.0, 1.0);
-      const double normMax = std::clamp(static_cast<double>(rawMax) / 32767.0, -1.0, 1.0);
+      double normMin = std::clamp(static_cast<double>(rawMin) / 32767.0, -1.0, 1.0);
+      double normMax = std::clamp(static_cast<double>(rawMax) / 32767.0, -1.0, 1.0);
+      if (panFadeCs > 0) {
+        const double ticksPerSec = std::max(1.0, bpm / 60.0 * static_cast<double>(ppqn));
+        const double fadeTicks = (static_cast<double>(panFadeCs) * 0.01) * ticksPerSec;
+        const double panFade =
+            fadeTicks > 0.0 ? std::clamp((tick0 - phaseOriginTick) / fadeTicks, 0.0, 1.0) : 1.0;
+        normMin *= panFade;
+        normMax *= panFade;
+      }
       const int base = laneBaseAt(static_cast<std::int32_t>(tick0));
       const int depth = depthAt(static_cast<std::int32_t>(tick0));
       upper.push_back(QPointF(x, yForNorm(normMax, base, depth)));
@@ -3120,6 +3129,15 @@ void LaneCanvas::paintEffectGlyph(QPainter& p, const akseq::edit::EffectNode& no
       p.setPen(QPen(theme_.windowBg, 1.0));
       p.setBrush(colour);
       p.drawEllipse(QPointF(x, y), 3.4, 3.4);
+      if (node.sink == EffectNodeSink::PanLfo || node.sink == EffectNodeSink::Tremolo ||
+          node.sink == EffectNodeSink::Vibrato) {
+        QFont labelFont = p.font();
+        labelFont.setPixelSize(9);
+        labelFont.setBold(true);
+        p.setFont(labelFont);
+        p.setPen(colour);
+        p.drawText(x + 6, y + 3, QStringLiteral("LFO"));
+      }
       break;
     case NodeShape::Step: {
       p.setPen(QPen(theme_.windowBg, 1.0));
