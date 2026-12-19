@@ -324,9 +324,10 @@ class NodeEditorPanel : public QWidget {
         auto* picker = new LfoShapeButton(this);
         picker->setTheme(theme_);
         picker->setForm(field.value);
+        if (field.readOnly) picker->setEnabled(false);
         const std::string id = field.id;
-        connect(picker, &LfoShapeButton::formChosen, this, [this, id](int form) {
-          if (onEdit_ == nullptr) return;
+        connect(picker, &LfoShapeButton::formChosen, this, [this, id, field](int form) {
+          if (field.readOnly || onEdit_ == nullptr) return;
           onEdit_(id, form);
         });
         pickers_.push_back(picker);
@@ -4295,6 +4296,17 @@ std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
       break;
     case akseq::edit::EffectNodeKind::PanLfoDepth:
       addInt("value", "effect.edit.depth", node.value, 0, 127);
+      // Show the governing PanLfoArm's rate and LFO waveform when the user clicks the stacked 0xBD
+      // node (which sits at the same tick as 0xBC).
+      for (auto it = effectNodes_.rbegin(); it != effectNodes_.rend(); ++it) {
+        if (it->kind == akseq::edit::EffectNodeKind::PanLfoArm && it->tick <= node.tick) {
+          addInt("armRate", "effect.edit.rate", it->settings.rate, 0, 127);
+          fields.back().readOnly = true;
+          addFormPicker("armForm", "effect.edit.form", it->settings.form);
+          fields.back().readOnly = true;
+          break;
+        }
+      }
       break;
     case akseq::edit::EffectNodeKind::TremoloArm:
     case akseq::edit::EffectNodeKind::VibratoArm:
