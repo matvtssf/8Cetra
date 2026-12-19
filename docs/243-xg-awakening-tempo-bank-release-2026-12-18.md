@@ -196,7 +196,9 @@ killed it:
 
 Fix:
 - `0xEC`/`0xED` now map nonzero signed operand 1 (`amp`) to `panLfoDepth = clamp(amp * 2, 1, 127)`
-  (`116` for `0x3A`, matching the oracle's ±90% swing), and `0xEB` emits `0xBD` when armed and
-  amplitude was not already provided by `0xEC`/`0xED`.
+  (`116` for `0x3A`, matching the oracle's ±90% swing), default to smooth bipolar sine
+  (`LFO_FORM_07`, not the 2-step bipolar pulse `LFO_FORM_01`), and use the half-tremolo rate law
+  (`hz = 60 / P`, giving `rate = 3` / `2.03 Hz` on `216` vs oracle `1.892 Hz` and matching `207`'s
+  `2.10 Hz`). `0xEB` emits `0xBD` when armed and amplitude was not already provided by `0xEC`/`0xED`.
 - `0xD7` and `0xE3` now emit `0xB5`/`0xB9` when their respective LFOs are already armed.
-- `tests/xg_import.cpp` pins model track 7's `0xBC` rate `34` and `0xBD` depth `116`.
+- `tests/xg_import.cpp` pins model track 7's `0xBC` form `7`, rate `3`, and `0xBD` depth `116`.

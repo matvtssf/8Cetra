@@ -760,6 +760,16 @@ int rateCodeForSourceLfo(int op0, int form) {
   return std::clamp(static_cast<int>(std::lround(code)), 1, 255);
 }
 
+// Pan LFO (0xEC/0xED) cycles at half the tremolo formula rate: measured on 207 (op0=22 -> 2.10 Hz,
+// 60/P=2.03 Hz) and 216 (op0=24 -> 1.89 Hz, 60/P=1.82 Hz).
+int rateCodeForSourcePanLfo(int op0, int form) {
+  const double period = static_cast<double>(op0) + static_cast<double>(op0) * op0 / 64.0;
+  const double hz = 60.0 / std::max(1.0, period);
+  const int loopLength = form == 1 ? 2 : (form == 9 ? 16 : 40);
+  const double code = 243.75 / std::max(0.1, hz * loopLength);
+  return std::clamp(static_cast<int>(std::lround(code)), 1, 255);
+}
+
 // Model vibrato/tremolo/pan-LFO depth operand: the source depth byte `op` sets an internal scale
 // 256/(op+1) (smaller operand = deeper), so invert it onto the model's 0..127 depth range.
 int depthCodeForSourceLfo(int op) {
@@ -1453,7 +1463,9 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
     int panLfoDepth = 0;
     int vibratoForm = 1;
     int tremoloForm = 1;
-    int panLfoForm = 1;
+    // Default pan LFO shape is smooth bipolar sine (LFO_FORM_07), not the 2-step bipolar pulse
+    // (LFO_FORM_01); oracle voice 6 on 216 Awakening sweeps smoothly across stereo L/R (~1.89 Hz).
+    int panLfoForm = 7;
     bool vibratoArmed = false;
     bool tremoloArmed = false;
     bool panLfoArmed = false;
@@ -1783,7 +1795,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
           ++out.stats.panLfoCommands;
           break;
         case 0xEC: {
-          const int rate = rateCodeForSourceLfo(event.operands[0], panLfoForm);
+          const int rate = rateCodeForSourcePanLfo(event.operands[0], panLfoForm);
           const int amp = std::abs(static_cast<int>(static_cast<std::int8_t>(event.operands[1])));
           if (amp > 0) {
             panLfoDepth = std::clamp(amp * 2, 1, 127);
@@ -1797,7 +1809,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
         }
         case 0xED: {
           panLfoForm = akaoFormForSourceWave(event.operands[2]);
-          const int rate = rateCodeForSourceLfo(event.operands[0], panLfoForm);
+          const int rate = rateCodeForSourcePanLfo(event.operands[0], panLfoForm);
           const int amp = std::abs(static_cast<int>(static_cast<std::int8_t>(event.operands[1])));
           if (amp > 0) {
             panLfoDepth = std::clamp(amp * 2, 1, 127);
