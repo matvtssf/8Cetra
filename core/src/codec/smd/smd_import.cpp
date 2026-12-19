@@ -2086,6 +2086,33 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
     out.sequence.tracks.push_back(std::move(modelTrack));
   }
 
+  // ---- the song loop as timeline markers (the measure header and Markers tab read these) -----------
+  //
+  // The SMD `0x91` … `0x90` back-edge already lands as the model's `C8`/`CA` pair on every looping track,
+  // and `edit::loopRegions` draws the blocks from it. The header and the Markers tab, however, draw
+  // `Sequence::markers`: the SNES readers, the MIDI importer and the FF6/CT converter all publish their
+  // loop there as a Loop Start / Loop End pair, so Xenogears was the one driver whose loop only ever
+  // appeared as a `#loop` badge in the row blocks. One pair for the song, at the loop point and the
+  // back-edge tick, matches the contract the other drivers already follow.
+  {
+    int songLoopStart = -1;
+    int songLoopEnd = -1;
+    for (std::uint8_t ti = 0; ti < trackCount; ++ti) {
+      const RawTrack& track = tracks[ti];
+      if (!track.infiniteLoop || track.loopPointTick < 0) continue;
+      if (songLoopStart < 0 || track.loopPointTick < songLoopStart) songLoopStart = track.loopPointTick;
+      if (songLoopEnd < 0 || track.endTick > songLoopEnd) songLoopEnd = track.endTick;
+    }
+    if (songLoopStart >= 0 && songLoopEnd > songLoopStart) {
+      out.sequence.markers.push_back(codec::akao::SequenceMarker{
+          songLoopStart, "Loop Start",
+          "the driver's 0x91 loop point at tick " + std::to_string(songLoopStart)});
+      out.sequence.markers.push_back(codec::akao::SequenceMarker{
+          songLoopEnd, "Loop End",
+          "the 0x90 back-edge at tick " + std::to_string(songLoopEnd) + " returns to the loop start"});
+    }
+  }
+
   // ---- global tempo lane and time signature onto the first track --------------------------------
   out.stats.tempoEvents = static_cast<int>(tempo.size());
   out.stats.timesigEvents = static_cast<int>(timesigs.size());

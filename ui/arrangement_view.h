@@ -275,8 +275,9 @@ class ArrangementView : public QAbstractScrollArea {
     std::int32_t modelStartTick = 0;
     std::int32_t modelEndTick = 0;
     int count = 0;   // how many times the body plays
-    // AN UNCOUNTED REGION -- FF6's `0xCA LoopAgain`, drawn as ONE pass and badged `#loop` rather than with a
-    // number, because the cartridge takes that back-edge for ever. See `LoopRegion::uncounted`.
+    // AN UNCOUNTED REGION -- FF6's `0xCA LoopAgain`, drawn as ONE pass and marked on the measure header (the
+    // sequence's Loop Start / Loop End markers, the way every driver with a loop does). The block only falls
+    // back to a `#loop` badge when the sequence carries no header marker for it. See `LoopRegion::uncounted`.
     bool uncounted = false;
     int depth = 0;   // nesting, drawn inset so an inner region stays visible inside its parent
     // Each pass's tick span on the music timeline. `count` of them, in order.
@@ -285,6 +286,9 @@ class ArrangementView : public QAbstractScrollArea {
   void rebuildRegions();
   [[nodiscard]] QRect regionRectFor(const akseq::view::TrackRow& row, const RegionBox& region,
                                     std::size_t pass) const;
+  // True when the measure header already carries a Loop marker at this uncounted region's start, so the
+  // region block does not repeat `#loop` in every row. Counted regions keep their `#N` badge regardless.
+  [[nodiscard]] bool uncountedRegionIsMarked(const RegionBox& region) const;
 
   const akseq::codec::akao::Sequence* seq_ = nullptr;
   const akseq::play::ExpandedTimeline* timeline_ = nullptr;

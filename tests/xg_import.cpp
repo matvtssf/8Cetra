@@ -737,6 +737,26 @@ void corpus() {
   if (imported.ok()) {
     const XgImport& song = imported.value;
     check(song.sequence.reverbType == 3, "103's reverb is Studio Large (AKAO type 3)");
+    // THE LOOP ON THE MEASURE HEADER (and Markers tab): the SMD 0x91..0x90 loop is published as the
+    // Loop Start / Loop End marker pair at the model's C8/CA ticks, the same contract the SNES readers
+    // and the MIDI importer use. Without it Xenogears showed the loop only as `#loop` in the row blocks.
+    int loopStartMarkerTick = -1;
+    int loopEndMarkerTick = -1;
+    for (const auto& marker : song.sequence.markers) {
+      if (marker.name == "Loop Start") loopStartMarkerTick = marker.tick;
+      if (marker.name == "Loop End") loopEndMarkerTick = marker.tick;
+    }
+    bool hasLoopStartEvent = false;
+    bool hasLoopEndEvent = false;
+    for (const auto& track : song.sequence.tracks) {
+      for (const auto& event : track.events) {
+        if (event.opcode == 0xC8 && event.tick == loopStartMarkerTick) hasLoopStartEvent = true;
+        if (event.opcode == 0xCA && event.tick == loopEndMarkerTick) hasLoopEndEvent = true;
+      }
+    }
+    check(loopStartMarkerTick >= 0 && loopEndMarkerTick > loopStartMarkerTick &&
+              hasLoopStartEvent && hasLoopEndEvent,
+          "103 publishes its loop as Loop Start / Loop End markers at the C8/CA ticks");
     {
       const auto profile = akseq::codec::smd::xgReverbProfile(program.value.image);
       check(profile.found && profile.presetName == "Studio Large",

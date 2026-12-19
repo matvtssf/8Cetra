@@ -550,6 +550,19 @@ QString ArrangementView::firstRegionBadge() const {
   return QStringLiteral("#%1").arg(regions_.front().count);
 }
 
+bool ArrangementView::uncountedRegionIsMarked(const RegionBox& region) const {
+  if (!region.uncounted || seq_ == nullptr) return false;
+  for (const auto& marker : seq_->markers) {
+    if (marker.tick != region.startTick) continue;
+    // The driver markers that name a loop all carry "Loop" (Loop Start / Loop End / 0xF6 Loop); a Position
+    // marker at the same tick is not a loop marker.
+    if (QString::fromStdString(marker.name).contains(QStringLiteral("Loop"), Qt::CaseInsensitive)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // A POT'S VALUE FOR A POINTER X, on 0..127, from the rect's INCLUSIVE edges — one function for the drag
 // and the self-test, so the check cannot pass while the control disagrees with it.
 int ArrangementView::valueForX(const QRect& track, int x) {
@@ -1014,6 +1027,24 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
                   Qt::IntersectClip);
 
     const QColor ink = theme_.trackColour(static_cast<int>(row.track));
+    const QColor regionBase = muted ? ink.darker(180) : ink;
+    // ---- the loop regions' soft body wash, UNDER the notes -------------------------------------
+    //
+    // The blocks used to be a white-ish frame (`ink.lighter(140)` plus a `lighter(150)` leading edge), which
+    // read as an outline fighting the coloured note texture — the user's "white outlines". A clip is now a
+    // soft wash of the row's own colour under the notes, with its edge drawn in that same colour over them.
+    for (const RegionBox& region : regions_) {
+      if (region.track != trackIndex) continue;
+      for (std::size_t pass = 0; pass < region.passes.size(); ++pass) {
+        const QRect box = regionRectFor(row, region, pass);
+        if (box.isEmpty() || box.right() < labelWidth_ || box.left() > viewW) continue;
+        QColor fill = regionBase;
+        fill.setAlpha(pass == 0 ? 44 : 22);
+        p.setPen(Qt::NoPen);
+        p.setBrush(fill);
+        p.drawRect(box);
+      }
+    }
     p.setPen(Qt::NoPen);
     p.setBrush(muted ? ink.darker(180) : ink);
     const auto* eventsSource =
@@ -1071,43 +1102,43 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
       }
     }
 
-    // ---- the loop regions: one outline per pass, with the repeat count on the first ----
+    // ---- the loop regions: a coloured edge per pass, with the repeat count on the first ----
     //
     // Drawn per row rather than in one pass so a region cannot paint over a row it does not belong to.
     for (const RegionBox& region : regions_) {
       if (region.track != trackIndex) continue;
-      const QColor regionInk = ink.lighter(140);
+      const bool headerMarked = uncountedRegionIsMarked(region);
       for (std::size_t pass = 0; pass < region.passes.size(); ++pass) {
         const QRect box = regionRectFor(row, region, pass);
         if (box.isEmpty() || box.right() < labelWidth_ || box.left() > viewW) continue;
         ++lastPaintedRegionPasses_;
 
-        // AN OUTLINE, NOT A FILL. A filled block hides the very notes it is meant to bracket, and the
-        // point of the block is to show what is inside it: the frame says "these notes repeat".
+        // THE EDGE IS THE ROW'S OWN COLOUR, not a brightened near-white: solid on the first pass and a
+        // dashed dimmer line on the repeats, the same language the rack's loop-region bands use.
         p.setBrush(Qt::NoBrush);
-        p.setPen(QPen(pass == 0 ? regionInk : regionInk.darker(140), 1));
+        p.setPen(QPen(pass == 0 ? regionBase : regionBase.darker(125), 1,
+                      pass == 0 ? Qt::SolidLine : Qt::DashLine));
         p.drawRect(box.adjusted(0, 0, -1, -1));
 
-        // A brighter leading edge, so where a region starts is unambiguous when blocks abut.
-        p.setPen(QPen(regionInk.lighter(150), 2));
-        p.drawLine(box.left(), box.top(), box.left(), box.bottom());
+        // A thicker leading edge in the same colour, so where a region starts is unambiguous when blocks abut.
+        p.fillRect(QRect(box.left(), box.top(), std::min(3, box.width()), box.height()), regionBase);
 
         // THE `#x` BADGE, in the TOP-LEFT corner of the FIRST pass — the one place the count belongs,
         // because every pass after it is the same phrase and would repeat the same number.
         //
-        // AN UNCOUNTED REGION SAYS `#loop`: FF6's `0xCA LoopAgain` repeats for ever, so a number here would be
-        // invented. This is the badge the user actually sees (the `firstRegionBadge` seam is read by the
-        // headless checks), so the wording has to live in BOTH places or the screen and the check disagree.
-        if (pass == 0 && box.width() >= 18 && box.height() >= 10) {
-          // Same catalog word as `firstRegionBadge()`; the two have to stay in step or the screen and the
-          // headless seam describe one badge two ways.
+        // AN UNCOUNTED REGION IS MARKED ON THE MEASURE HEADER (Loop Start / Loop End, like every other
+        // driver); the block only falls back to `#loop` when the sequence carries no marker for it.
+        // Counted regions keep their repeat number in all cases.
+        const bool showBadge = pass == 0 && box.width() >= 18 && box.height() >= 10 &&
+                               (!region.uncounted || !headerMarked);
+        if (showBadge) {
           const QString badge = region.uncounted
                                     ? QString::fromStdString(
                                           akseq::loc::tr("arrangement.region.loopBadge"))
                                     : QStringLiteral("#%1").arg(region.count);
           const QRect badgeRect = regionBadgeRect(box, badge, regionBadgeMetrics);
           p.fillRect(badgeRect, theme_.windowBg);
-          p.setPen(regionInk.lighter(170));
+          p.setPen(regionBase.lighter(115));
           // The face the rect was measured with, set explicitly (see `regionBadgeMetrics`).
           p.save();
           p.setFont(theme_.uiFont(-1));
@@ -1295,13 +1326,16 @@ void ArrangementView::mousePressEvent(QMouseEvent* event) {
   // `regionBadgeRect` with the same measuring face — so a click cannot land on the pill and miss it.
   for (const RegionBox& region : regions_) {
     if (region.track != trackRow.track) continue;
+    const bool headerMarked = uncountedRegionIsMarked(region);
     bool onBadge = false;
     bool onBlock = false;
     for (std::size_t pass = 0; pass < region.passes.size(); ++pass) {
       const QRect box = regionRectFor(trackRow, region, pass);
       if (box.isEmpty()) continue;
       if (box.contains(pos)) onBlock = true;
-      if (pass == 0 && box.width() >= 18 && box.height() >= 10) {
+      const bool showBadge = pass == 0 && box.width() >= 18 && box.height() >= 10 &&
+                             (!region.uncounted || !headerMarked);
+      if (showBadge) {
         const QString badge = region.uncounted
                                   ? QString::fromStdString(
                                         akseq::loc::tr("arrangement.region.loopBadge"))
