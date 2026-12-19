@@ -778,6 +778,19 @@ int depthCodeForSourceLfo(int op) {
   return std::clamp(static_cast<int>(std::lround(scaled)), 1, 127);
 }
 
+// XG 0xEB (disassembled at 0x8003DF3C) computes the per-tick depth-ramp step:
+//   step = 1024 / (4 * ((op + 1) & 0xFF))   at 240 Hz
+// so depth accumulates linearly from 0 to 1024 in (1024 / step) / 240 s and resets on each note-on.
+// For 216 Awakening `EB 48` (op=72): step=3 -> 341 ticks = 1.42 s (oracle ramps 0.7485 s -> 2.20 s).
+// Encoded as the optional second operand of 0xBD in 10 ms units (142 for EB 48).
+int panLfoFadeCsForSource(int op) {
+  const int denom = 4 * ((op + 1) & 0xFF);
+  if (denom <= 0) return 0;
+  const int step = std::max(1, 1024 / denom);
+  const double seconds = (1024.0 / static_cast<double>(step)) / 240.0;
+  return std::clamp(static_cast<int>(std::lround(seconds * 100.0)), 1, 255);
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Tempo map (for the slide conversions and the duration report)
 // ---------------------------------------------------------------------------------------------------
@@ -1461,6 +1474,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
     int pitchLfoDepth = 0;
     int volumeLfoDepth = 0;
     int panLfoDepth = 0;
+    int panLfoFade = 0;  // 10 ms units for 0xBD's optional second operand
     int vibratoForm = 1;
     int tremoloForm = 1;
     // Default pan LFO shape is smooth bipolar sine (LFO_FORM_07), not the 2-step bipolar pulse
@@ -1785,12 +1799,13 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
           break;
         }
         case 0xEB:
+          panLfoFade = panLfoFadeCsForSource(event.operands[0]);
           if (!panLfoHasAmplitude) {
             panLfoDepth = depthCodeForSourceLfo(event.operands[0]);
-            if (panLfoArmed) {
-              pushScene(makeControl(tick, 0xBD, codec::akao::Category::Control, "PanLfoDepth",
-                                    {panLfoDepth}));
-            }
+          }
+          if (panLfoArmed) {
+            pushScene(makeControl(tick, 0xBD, codec::akao::Category::Control, "PanLfoDepth",
+                                  {panLfoDepth, panLfoFade}));
           }
           ++out.stats.panLfoCommands;
           break;
@@ -1803,7 +1818,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
           }
           pushScene(makeControl(tick, 0xBC, codec::akao::Category::Control, "PanLfo", {rate, panLfoForm}));
           pushScene(makeControl(tick, 0xBD, codec::akao::Category::Control, "PanLfoDepth",
-                                {panLfoDepth}));
+                                {panLfoDepth, panLfoFade}));
           panLfoArmed = true;
           break;
         }
@@ -1817,7 +1832,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
           }
           pushScene(makeControl(tick, 0xBC, codec::akao::Category::Control, "PanLfo", {rate, panLfoForm}));
           pushScene(makeControl(tick, 0xBD, codec::akao::Category::Control, "PanLfoDepth",
-                                {panLfoDepth}));
+                                {panLfoDepth, panLfoFade}));
           panLfoArmed = true;
           break;
         }
@@ -1828,6 +1843,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
           pushScene(makeControl(tick, 0xBE, codec::akao::Category::Control, "PanLfoOff", {}));
           panLfoArmed = false;
           panLfoHasAmplitude = false;
+          panLfoFade = 0;
           break;
         case 0xD7:
           pitchLfoDepth = depthCodeForSourceLfo(event.operands[0]);

@@ -1133,9 +1133,10 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         case 0xBC:
           cues_.push_back(Cue{frameOf(e.tick), CueKind::PanLfo, track, e.raw[0], e.raw[1]});
           break;
-        case 0xBD:  // Pan LFO depth, on its own
+        case 0xBD:  // Pan LFO depth, on its own (optional raw[1]: per-note fade-in in 10 ms units)
           panDepthOfTrack[t] = e.raw[0];
-          cues_.push_back(Cue{frameOf(e.tick), CueKind::PanLfoDepth, track, e.raw[0], 0});
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::PanLfoDepth, track, e.raw[0],
+                              e.raw.size() >= 2 ? e.raw[1] : 0});
           break;
         case 0xBE:  // Pan LFO off
           cues_.push_back(Cue{frameOf(e.tick), CueKind::PanLfoOff, track, 0, 0});
@@ -2104,6 +2105,7 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
       break;
     case CueKind::PanLfoDepth:
       if (cue.a >= 0) m.panDepth = static_cast<double>(cue.a);
+      m.panFadeSeconds = cue.b > 0 ? static_cast<double>(cue.b) * 0.01 : 0.0;
       break;
     case CueKind::PanLfoOff:
       m.panLfo = false;
@@ -2478,7 +2480,9 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
         } else {
           panWave = std::sin(6.283185307179586 * m.panRateHz * panSince);
         }
-        panSwing = (m.panDepth / 128.0) * panWave * scale;
+        const double panFade =
+            m.panFadeSeconds > 0.0 ? std::clamp(panSince / m.panFadeSeconds, 0.0, 1.0) : 1.0;
+        panSwing = (m.panDepth / 128.0) * panWave * panFade * scale;
       }
     }
     if (panModActive) {
@@ -3815,8 +3819,11 @@ void Player::apply(const Cue& cue) noexcept {
       // notes play, so the vibrato doesn't play all over the slur"), so a retune moves the LFO's phase zero
       // exactly as a key-on does.
       if (cue.track < modulation_.size()) {
-        modulation_[cue.track].noteOnSeconds = static_cast<double>(cue.frame) /
-                                               static_cast<double>(sampleRate_);
+        Modulation& m = modulation_[cue.track];
+        m.noteOnSeconds = static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
+        // XG's pan LFO depth ramp (0xEB) restarts from 0 on every note-on. Non-fading 0xBC songs
+        // leave panFadeSeconds == 0 and keep their continuous phase byte-identically.
+        if (m.panLfo && m.panFadeSeconds > 0.0) m.panStartSeconds = m.noteOnSeconds;
       }
       ++notesTriggered_;
       break;

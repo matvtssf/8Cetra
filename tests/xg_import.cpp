@@ -717,15 +717,19 @@ void corpus() {
           int panLfoRate = 0;
           int panLfoForm = 0;
           int panLfoDepth = 0;
+          int panLfoFade = 0;
           for (const auto& event : song.sequence.tracks[7].events) {
             if (event.opcode == 0xBC && event.raw.size() >= 2) {
               panLfoRate = event.raw[0];
               panLfoForm = event.raw[1];
             }
-            if (event.opcode == 0xBD && !event.raw.empty()) panLfoDepth = event.raw[0];
+            if (event.opcode == 0xBD && !event.raw.empty()) {
+              panLfoDepth = event.raw[0];
+              if (event.raw.size() >= 2) panLfoFade = event.raw[1];
+            }
           }
-          check(panLfoRate == 3 && panLfoForm == 7 && panLfoDepth == 116,
-                "216 model track 7 (UI track 8, bank 68 program 12) pan LFO emits sine form 7, rate 3, depth 116");
+          check(panLfoRate == 3 && panLfoForm == 7 && panLfoDepth == 116 && panLfoFade == 142,
+                "216 model track 7 (UI track 8, bank 68 program 12) pan LFO emits sine form 7, rate 3, depth 116, fade 1.42s");
         }
       }
     }

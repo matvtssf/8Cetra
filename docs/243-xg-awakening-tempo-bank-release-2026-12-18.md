@@ -199,6 +199,13 @@ Fix:
   (`116` for `0x3A`, matching the oracle's ±90% swing), default to smooth bipolar sine
   (`LFO_FORM_07`, not the 2-step bipolar pulse `LFO_FORM_01`), and use the half-tremolo rate law
   (`hz = 60 / P`, giving `rate = 3` / `2.03 Hz` on `216` vs oracle `1.892 Hz` and matching `207`'s
-  `2.10 Hz`). `0xEB` emits `0xBD` when armed and amplitude was not already provided by `0xEC`/`0xED`.
+  `2.10 Hz`).
+- `0xEB` is a **per-note linear depth fade-in** (`0x8003DF3C`): `step = 1024 / (4 * (op + 1))` at
+  240 Hz, ramping from 0 to full depth 1024 and resetting on every note-on. For `216`'s `EB 48`
+  (`op = 72`): `step = 3` -> `341 ticks` = **1.42 s** (oracle voice 6 starts at center `4519/4520`
+  at `0.7485 s`, ramps through `4124`, `5008`, `2540`, `5660`, `955` to full `6204/423` at `2.20 s`,
+  then resets to center on the next note at `3.6055 s`). Carried as the optional second operand of
+  `0xBD` (10 ms units: `142`); `Player` multiplies `panSwing` by `clamp(panSince / panFadeSeconds, 0, 1)`
+  and resets `panStartSeconds` on note-on when `panFadeSeconds > 0`.
 - `0xD7` and `0xE3` now emit `0xB5`/`0xB9` when their respective LFOs are already armed.
-- `tests/xg_import.cpp` pins model track 7's `0xBC` form `7`, rate `3`, and `0xBD` depth `116`.
+- `tests/xg_import.cpp` pins model track 7's `0xBC` form `7`, rate `3`, and `0xBD` depth `116`, fade `142`.

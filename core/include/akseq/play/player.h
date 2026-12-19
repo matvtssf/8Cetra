@@ -1668,6 +1668,9 @@ class Player {
     double panDepth = 0.0;
     int panShape = 1;  // the shape 0xBC names in the FF7 set, against the vibrato's usual 6
     double panStartSeconds = 0.0;
+    // Per-note linear fade-in duration from 0 to full pan LFO depth (0 = instant, the FF7 default).
+    // Set from the optional second operand of 0xBD (in 10 ms units); XG 0xEB 48 -> 1.42 s.
+    double panFadeSeconds = 0.0;
     // 0xD8 Tuning, in SEMITONES, signed and absolute. 59 events across 19 of the 90 songs.
     //
     // docs/11 11.18.3 dismissed this as "60 parts in 65536, about 0.09 cents" and therefore inaudible.
