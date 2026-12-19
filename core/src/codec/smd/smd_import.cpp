@@ -1071,6 +1071,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
 
   // ---- the WDS sample banks (the driver's own template bank 251 is not a song bank) --------------
   std::map<std::uint32_t, WdsBank> banks;
+  std::optional<WdsBank> templateBank;  // driver's built-in bank 251 (0x80050940): 48-byte 50% square wave
   int templateBanks = 0;
   bool fftFamily = false;
   const std::uint32_t scanLimit =
@@ -1088,6 +1089,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
     if (bank.dwds) fftFamily = true;
     if (!bank.dwds && bank.id == kTemplateBankId) {
       ++templateBanks;
+      if (!templateBank.has_value()) templateBank = std::move(bank);
       continue;
     }
     if (banks.count(bank.id) == 0) banks.emplace(bank.id, std::move(bank));
@@ -1261,6 +1263,17 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
                           std::clamp(program, 0, static_cast<int>(shared->second.instruments.size()) - 1)};
       }
       return ProgramKey{requestedBank, std::clamp(program, 0, std::max(0, n - 1))};
+    }
+    // Verified against Xenogears Disc 1 (LBA 108754) & Disc 2 (LBA 173066): retail `bank 0 program 2`
+    // is the 48-byte 50%-duty square wave (unityKey=80, fine=238, loop=0x20, adsr=00ff7f0431037f00),
+    // which is byte-identical to the driver's resident built-in `bank 251 program 0` at 0x80050940
+    // (registered FIRST at the head of bank list 0x80069558 by 0x8003F6E8, present in 46/46 PSFs).
+    if (requestedBank == 0 && program == 2 && templateBank.has_value() &&
+        !templateBank->instruments.empty()) {
+      if (banks.count(kTemplateBankId) == 0) {
+        banks.emplace(kTemplateBankId, *templateBank);
+      }
+      return ProgramKey{kTemplateBankId, 0};
     }
     const auto shared = banks.find(kSharedBankId);
     if (shared != banks.end() && !shared->second.instruments.empty()) {

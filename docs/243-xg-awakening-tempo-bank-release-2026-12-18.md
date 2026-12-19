@@ -209,3 +209,31 @@ Fix:
   and resets `panStartSeconds` on note-on when `panFadeSeconds > 0`.
 - `0xD7` and `0xE3` now emit `0xB5`/`0xB9` when their respective LFOs are already armed.
 - `tests/xg_import.cpp` pins model track 7's `0xBC` form `7`, rate `3`, and `0xBD` depth `116`, fade `142`.
+
+## 8. Retail ISO verification: `FE 00 AC 02` IS the 50%-duty square wave (`bank 0 prog 2` == `bank 251 prog 0`)
+
+Checking the retail `Xenogears (Disc 1).bin` and `Xenogears (Disc 2).bin` ISOs settled §2 definitively:
+
+- `216 Awakening`'s `smds` (Disc 1 LBA `118907`) and `wds bank 68` (Disc 1 LBA `118749`) are **100%
+  byte-identical** to `216 Awakening.psf`. The PSF sequence and song bank are not corrupted.
+- However, all 46 XGPSX PSFs omit **bank 0** (the 39-program resident wave/SFX bank at Disc 1 LBAs
+  `108754`/`110836`/`257077` and Disc 2 LBAs `173066`/`175148`/`244306`; all 6 copies byte-identical,
+  `hdr = 0x2A0`, `pcm = 0xEE50`, `max_prog = 38`, `bank 0 prog 0..4` = noise, sine, 50% square, saw,
+  pulse).
+- **Retail `bank 0 program 2`** is a 48-byte pure **50%-duty square wave** (block 2 =
+  `00 07 66666666666666 aaaaaaaaaaaaaa`, 14× `+24576` / 14× `-24576`, loop `0x20`, `unityKey = 80`,
+  `fine = 238` / `+93 cents`, `adsr = 00ff7f0431037f00`).
+- **Even better, that exact same 48-byte square wave is already embedded in 46/46 XGPSX PSFs at
+  `0x80050940` as `wds bank 251` (`0xFB`, 1 program)** — registered **first** at the head of
+  `0x80069558` by `0x8003F6E8` (and `0x8003806C` appends later banks at the tail). `smd_import.cpp`
+  previously skipped `kTemplateBankId` (`251`) and fell back to `bank 38 program 2` (= `bank 68
+  program 15`, `unityKey = 65`), which was the wrong instrument and caused keys 90..95 to wrap.
+- With the true `unityKey = 80, fine = 238` square wave, track 13's fast line (keys 40..95) plays
+  from `166 Hz` (E3) to `3956 Hz` (B7, `PITCH = 10287`), **never reaching `0x3FFF`** and matching the
+  owner's OST MP3 ears. (Why the PSF oracle sounded wrong: `0x8003E5BC` has no bounds check, so
+  `AC 02` read past `bank 251`'s 1-program table into zeroed memory / `unity = 60`!)
+- `smd_import.cpp` now retains `bank 251` (`templateBank`) and resolves `requestedBank == 0,
+  program == 2` to `ProgramKey{251, 0}` (`bank 251 program 0`, 19 samples / 322,560 bytes on `216`).
+  `216` is the only song in all 46 XGPSX PSFs with an unresolved `0xFE` + `0xAC` bank select.
+  `PitchRange::WrapPsx` stays in place because all Square PSX drivers still genuinely mask `VxPitch`
+  with `andi ..., 0x3FFF`.

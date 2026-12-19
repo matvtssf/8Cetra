@@ -643,34 +643,29 @@ void corpus() {
         check(imported.ok(), "216 Awakening imports");
         if (imported.ok()) {
           const XgImport& song = imported.value;
-          int art68prog2 = -1, art68prog15 = -1, artShared2 = -1;
+          int art68prog2 = -1, art68prog15 = -1, artSquare = -1;
           for (std::size_t i = 0; i < song.bank.articulationNames.size(); ++i) {
             const std::string& name = song.bank.articulationNames[i];
             if (name == "bank 68 program 2") art68prog2 = static_cast<int>(i);
             if (name == "bank 68 program 15") art68prog15 = static_cast<int>(i);
-            if (name == "bank 38 program 2") artShared2 = static_cast<int>(i);
+            if (name == "bank 251 program 0") artSquare = static_cast<int>(i);
           }
-          check(artShared2 >= 0, "216's FE 00 fallback synthesizes shared bank 38 program 2");
-          check(art68prog15 >= 0 && artShared2 >= 0 && art68prog2 >= 0 &&
-                    song.bank.articulations[static_cast<std::size_t>(artShared2)].spuStart ==
+          check(artSquare >= 0,
+                "216's FE 00 AC 02 resolves to the resident 50%-duty square wave (bank 251 prog 0 == retail bank 0 prog 2)");
+          check(art68prog15 >= 0 && artSquare >= 0 && art68prog2 >= 0 &&
+                    song.bank.articulations[static_cast<std::size_t>(artSquare)].spuStart !=
                         song.bank.articulations[static_cast<std::size_t>(art68prog15)].spuStart &&
-                    song.bank.articulations[static_cast<std::size_t>(artShared2)].spuStart !=
-                        song.bank.articulations[static_cast<std::size_t>(art68prog2)].spuStart,
-                "shared bank 38 program 2 resolves to the duplicate bank-68 program-15 sample, "
-                "different from the track's pre-switch program-2 sample");
-          if (artShared2 >= 0) {
-            const auto sharedIdx = static_cast<std::size_t>(artShared2);
-            const auto clamped90 = song.bank.pitchFor(90, sharedIdx, 44100, false, false, false);
-            const auto wrapped90 = song.bank.pitchFor(90, sharedIdx, 44100, false, false, true);
-            const auto clamped95 = song.bank.pitchFor(95, sharedIdx, 44100, false, false, false);
-            const auto wrapped95 = song.bank.pitchFor(95, sharedIdx, 44100, false, false, true);
-            check(clamped90 == 0x3FFF && wrapped90 < 0x3FFF,
-                  "216 track 13 key 90 wraps mod 0x4000 under WrapPsx instead of clamping at 0x3FFF");
-            check(clamped95 == 0x3FFF && wrapped95 < 0x3FFF,
-                  "216 track 13 key 95 wraps mod 0x4000 under WrapPsx instead of clamping at 0x3FFF");
-            check(song.bank.pitchFor(40, sharedIdx, 44100, false, false, true) ==
-                      song.bank.pitchFor(40, sharedIdx, 44100, false, false, false),
-                  "216 track 13 key 40 below ceiling is unchanged under WrapPsx");
+                    song.bank.articulations[static_cast<std::size_t>(artSquare)].spuStart !=
+                        song.bank.articulations[static_cast<std::size_t>(art68prog2)].spuStart &&
+                    song.bank.articulations[static_cast<std::size_t>(artSquare)].unityKey == 80,
+                "square wave has its own sample (not bank 68 prog 2 or prog 15) and unityKey 80");
+          if (artSquare >= 0) {
+            const auto sqIdx = static_cast<std::size_t>(artSquare);
+            // With unityKey=80, fine=238 (~+93 cents), even key 95 is well below 0x3FFF (10287).
+            const auto p95Clamp = song.bank.pitchFor(95, sqIdx, 44100, false, false, false);
+            const auto p95Wrap = song.bank.pitchFor(95, sqIdx, 44100, false, false, true);
+            check(p95Clamp == p95Wrap && p95Wrap < 0x3FFF,
+                  "216 track 13 key 95 plays cleanly below 0x3FFF on the square wave (no wrap)");
           }
           int artAtSwitch = -1;
           int keySlideTranspose = -1;
@@ -690,8 +685,8 @@ void corpus() {
               keySlideReset = true;
             }
           }
-          check(artAtSwitch == artShared2,
-                "track 13's measure-31 switch selects the shared-bank program (sample changes)");
+          check(artAtSwitch == artSquare,
+                "track 13's measure-31 switch selects the square wave (sample changes)");
           // The source's `D6 02` at 5856 is SLIDETOKEY: every note in the fast line starts at the
           // previous source key and glides to the new key over 2 ticks (oracle PITCH key53 -> key40).
           // The first note is key 40 after source key 53, so the model offset is +13 (key 53).
