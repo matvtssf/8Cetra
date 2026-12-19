@@ -1458,6 +1458,15 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
     bool tremoloArmed = false;
     bool panLfoArmed = false;
     int lastArt = -1;
+    // XG 0xD6 (SLIDETOKEY) is a track STATE, not a one-shot: while it is armed every new note starts
+    // at the previous note's key and glides to the new key over the operand's tick count (the note
+    // still key-ons; oracle 216 Awakening track 13 shows key 53 -> key 40 as PITCH 2733 -> 1878 ->
+    // 1290, exactly two glide steps for `D6 02`). Carry it as the model's absolute pitch offset
+    // (0xC0) plus a per-note relative glide (0xA4); the offset is cleared when `D6 00` disarms it.
+    bool keySlideOn = false;
+    int keySlideTicks = 0;
+    int previousKey = -1;
+    int globalTranspose = 0;
 
     const auto pushScene = [&](codec::akao::Event event) {
       event.tick = std::max(0, event.tick);
@@ -1529,6 +1538,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
       }
       if (event.kind == RawKind::Note) {
         ++out.stats.notes;
+        const int sourceKey = event.key;  // the key the track state carries for 0xD6 (not a kit pitch key)
         int art = -1;
         int key = event.key;
         int velocity = event.velocity;
@@ -1586,6 +1596,18 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
         const int rawKey = key + bendSemitones;
         key = clampKey(rawKey);
         if (key != rawKey) ++out.stats.clampedKeys;
+        if (keySlideOn && keySlideTicks > 0 && previousKey >= 0) {
+          const int offset = previousKey - sourceKey;
+          const int absolute = std::clamp(globalTranspose + offset, -128, 127);
+          pushScene(makeControl(tick, 0xC0, codec::akao::Category::Control, "Transpose",
+                                {(absolute & 0xFF)}));
+          if (offset != 0) {
+            pushScene(makeControl(tick, 0xA4, codec::akao::Category::Control, "PitchSlide",
+                                  {keySlideTicks, ((-offset) & 0xFF)}));
+            ++out.stats.pitchSlides;
+          }
+        }
+        previousKey = sourceKey;
         if (art != lastArt) {
           pushScene(makeControl(tick, 0xA1, codec::akao::Category::Control, "ProgramChange", {art}));
           lastArt = art;
@@ -1879,13 +1901,32 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
           pushScene(makeControl(tick, 0xC5, codec::akao::Category::Control, "NoiseOff", {}));
           break;
         case 0xA4:  // global transpose (unused by the corpus): carried as the model's absolute transpose
+          globalTranspose = static_cast<std::int8_t>(event.operands[0]);
           pushScene(makeControl(tick, 0xC0, codec::akao::Category::Control, "Transpose",
-                                {event.operands[0]}));
+                                {globalTranspose & 0xFF}));
           break;
         case 0xA5:
+          globalTranspose =
+              std::clamp(globalTranspose + static_cast<int>(static_cast<std::int8_t>(event.operands[0])),
+                         -128, 127);
           pushScene(makeControl(tick, 0xC1, codec::akao::Category::Control, "TransposeRel",
                                 {event.operands[0]}));
           break;
+        case 0xD6: {  // SLIDETOKEY: arm/disarm per-note glide from the previous key
+          const int duration = static_cast<int>(event.operands[0]);
+          if (duration == 0) {
+            keySlideOn = false;
+            keySlideTicks = 0;
+            // The per-note model Transpose (0xC0) is track state; clear it so a following ordinary
+            // note does not inherit the last glide's offset.
+            pushScene(makeControl(tick, 0xC0, codec::akao::Category::Control, "Transpose",
+                                  {globalTranspose & 0xFF}));
+          } else {
+            keySlideOn = true;
+            keySlideTicks = duration;
+          }
+          break;
+        }
         case 0xF9: {  // song position counters -> a model marker (the Markers tab already draws these)
           codec::akao::SequenceMarker marker;
           marker.tick = tick;
@@ -1903,7 +1944,6 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
         case 0xB3:  // manual key-off
         case 0xB8:  // game-side sequence/SE manager call
         case 0xD5:  // slide-freeze flag
-        case 0xD6:  // key-slide: duration law not established (docs/118 §13 U-3)
         case 0xDC:  // cancel portamento
         case 0xF0: case 0xF1: case 0xF2:  // game-side LFO setup (unused)
         case 0xF6: case 0xF7:            // generic LFO on/off (unused)

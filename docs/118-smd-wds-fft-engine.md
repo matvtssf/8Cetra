@@ -748,8 +748,13 @@ approximation; the AKAO length unit is ~2 ticks shorter than the operand (docs/1
 **Key-slide `0xD6`** (the opcode table's SLIDETOKEY; *not* detune — corrected after a second
 experiment) — the PITCH **does** sweep over the following ticks: `d6 40` then a 96-tick note key 60
 gives PITCH 12,208 at key-on then 152, 4,712, 9,536, 14,624, 3,616 … (fast sweep wrapping mod
-0x4000); `d6 30` gives a slow smooth ramp to 1,530 over the note [M]. Duration/step law is open
-[U]. **AKAO:** `0xA4` with the length derived from the open law → approximate.
+0x4000); `d6 30` gives a slow smooth ramp to 1,530 over the note [M]. **Solved 2026-12-18
+(docs/243):** the operand is the glide length in ticks; `0x8003D884` stores it at `T+0x70` and
+sets `T+0x04` bit 2, and the note handler (`0x8003CB34`-`0x8003CBA4`) starts PITCH at the previous
+key, computes `(newKey-oldKey)/ticks`, and steps once per tick to the new key while still keying
+the note on. The importer carries the armed state as a per-note absolute offset (`0xC0`) plus
+`0xA4` glide, and clears the offset on `D6 00`; Awakening track 13's `D6 02` is the measure-31
+slur.
 
 **Vibrato `0xD7`/`0xD8`/`0xD9`** — same 240 Hz LFO engine as tremolo, sine, target = pitch
 accumulator; depth `256/(d+1)`, period `P = b0 + b0²/64`, wave-select D9. Real-song measurement
@@ -1158,7 +1163,7 @@ representation; **report** = dropped with a named diagnostic.
 | pan LFO `0xEB`–`0xEF` | approx `0xBC`/`0xBD`/`0xBE` | approx | approx | rate law open (§7.12) |
 | pitch bend `0xD0`–`0xD3` | approx `0xC0`/`0xC1` + `0xD8`/`0xD9` | approx | approx | 1/32-semitone quantisation; state applied at note-on |
 | portamento `0xD4` | approx-good `0xA4` (+`0xDA`/`0xDB`) | approx | approx | operand unit is ticks in both |
-| key-slide `0xD6` | approx `0xA4` | approx | approx | duration law open |
+| key-slide `0xD6` | `0xC0` offset + `0xA4` glide | approximate (semitone-linear steps) | approximate | duration is ticks; per-note offset starts at the previous key |
 | vibrato `0xD7`–`0xD9` (+`0xDA`/`0xDB`) | approx `0xB4`/`0xB5`/`0xB6` | approx | approx | form by shape class; FF9 base must render it |
 | ADSR fields `0xC0`–`0xCA` | approx `0xAD`–`0xB3`, `0xB7`/`0xBB`/`0xBF` | approx (identity) | approx | field values re-encoded; C9/CA meaning [U] |
 | reverb send `0xBA`/`0xBB` | direct `0xC2`/`0xC3` | direct | direct | per-track send, same semantics |
@@ -1191,7 +1196,7 @@ representation; **report** = dropped with a named diagnostic.
   tempo 541 events.
 * **Lossy but carried** (needs an importer-side conversion, no new target command): the three LFO
   families (rate/depth/form units, the depth ramp, the unresolved rate law), pitch bend
-  (1/32-semitone quantisation), key-slide (open duration law), ADSR field re-encode, tempo slide,
+(1/32-semitone quantisation), key-slide (semitone-linear rather than PITCH-register-linear steps), ADSR field re-encode, tempo slide,
   loop break, drum bake, bank flatten. Each must be counted and named in the import report; the
   numbers are tiny except the LFOs (pitch LFO 232 + pan LFO 115 + volume LFO 30 events) and ADSR
   (1,044).
@@ -1319,7 +1324,7 @@ the model without a row in §12.2 would be an incomplete deliverable — there i
 |---|---|---|---|
 | U-1 | **The two fixed-waveform LFO commands (`0xD8`, `0xEC`, `0xE4`) call functions `0x8004F2A0`/`0x8004F240` that are zero-filled in all 46 PSF images.** Their waveform law is not derivable from this corpus. | §6.2, §7.12 [C]/[U] | a RAM dump from a running game, or another driver revision with the functions resident |
 | U-2 | **LFO rate law.** Tremolo fits `rate = 120/P Hz`; pan LFO (207: 2.1 Hz for `ec 16 3C 00`) and vibrato (105: ≈4.8 Hz where 120/P predicts ~10) do not. | §7 [M]/[U] | a dedicated 5–10 s synthetic sweep of `E4`/`D8`/`EC` rate operands at several periods, with the depth envelope settled first |
-| U-3 | **`0xD6` key-slide duration/step law** — the PITCH sweep is measured, its duration source is not located. | §7.5 [M]/[U] | disassembly of the flag-bit-2 post-processing path, or a sweep of the follow-on note lengths |
+| U-3 | **`0xD6` key-slide duration/step law.** **CLOSED 2026-12-18 (docs/243):** operand = ticks; note handler starts at the previous key and steps `(new-old)/ticks`; importer emits `0xC0` + `0xA4`. | §7.5 [M] | — |
 | U-4 | **`0xC9`/`0xCA` musical meaning** (the two "mode" ADSR operations) — register deltas are exact; which envelope parameter they name is inferred. | §7.6 [M]/[U] | the same trace against an instrument whose envelope fields are all distinct |
 | U-5 | **The musical tempo constant.** **CLOSED 2026-12-18 (docs/243):** oracle onset slopes give `C = 45212.5`, `BPM = 1.21923·t`. VGMTrans's `1.1743·t` is ~3.7% low. | §7.8 [M] | — |
 | U-6 | **Percussion table → drum mapping.** **CLOSED 2026-11-13** (selector) and **2026-12-18** (field order): the loader (`0x8003B0AC`) writes `runtime_table[record.note]` and the note-on (`0x8003CC84`) indexes it with the note's KEY; the "status byte" claim in §7.10 was a zeroed-slot misread. The note-on reads record bytes 1/2/4 as instrument/pitch/pan (record+4 -> T+0x74); record+3 is unread, and velocity stays the note status byte at T+0x76. A missing key reads the zeroed entry: bank program 0 / pitch 0 / pan 0, status velocity. | §6.3, §7.10, docs/242 [M] | — |

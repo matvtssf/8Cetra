@@ -658,11 +658,32 @@ void corpus() {
                 "shared bank 38 program 2 resolves to the duplicate bank-68 program-15 sample, "
                 "different from the track's pre-switch program-2 sample");
           int artAtSwitch = -1;
+          int keySlideTranspose = -1;
+          int keySlideLength = -1;
+          int keySlideDelta = 0;
+          bool keySlideReset = false;
           for (const auto& event : song.sequence.tracks[13].events) {
             if (event.opcode == 0xA1 && event.tick == 5856) artAtSwitch = event.operand;
+            if (event.tick == 5856 && event.opcode == 0xC0) {
+              keySlideTranspose = static_cast<std::int8_t>(event.raw[0]);
+            }
+            if (event.tick == 5856 && event.opcode == 0xA4) {
+              keySlideLength = event.raw[0];
+              keySlideDelta = static_cast<std::int8_t>(event.raw[1]);
+            }
+            if (event.tick == 6240 && event.opcode == 0xC0 && event.raw[0] == 0) {
+              keySlideReset = true;
+            }
           }
           check(artAtSwitch == artShared2,
                 "track 13's measure-31 switch selects the shared-bank program (sample changes)");
+          // The source's `D6 02` at 5856 is SLIDETOKEY: every note in the fast line starts at the
+          // previous source key and glides to the new key over 2 ticks (oracle PITCH key53 -> key40).
+          // The first note is key 40 after source key 53, so the model offset is +13 (key 53).
+          check(keySlideTranspose == 13 && keySlideLength == 2 && keySlideDelta == -13,
+                "D6 02 becomes a 13-semitone, 2-tick glide from source key 53 to key 40");
+          check(keySlideReset,
+                "D6 00 at 6240 clears the per-note transpose so later notes do not inherit it");
           for (const auto& articulation : song.bank.articulations) {
             check(articulation.adsrFields[4] == 6 && articulation.adsrFields[7] == 0,
                   "216 keeps every articulation's key-off release at Rr=6 linear");

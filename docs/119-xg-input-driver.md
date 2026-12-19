@@ -93,7 +93,9 @@ the oracle register measurements.
 Everything with no model representation is **counted and named in the import report**, never silently
 dropped: game-side sequence-manager calls (`0xB8`, `0x9C`–`0x9E`), manual key on/off (`0xB2`/`0xB3`),
 voice assignment (`0xAA`), the two writes with no consumer (`0xA9`, `0xAD`), master volume (`0xA6`/`0xA7`),
-`0xD5`/`0xD6`, `0xFD`/`0xFF`, and ADSR forms outside the field commands (`0xC1`/`0xC6`/`0xC7`).
+`0xD5`, `0xFD`/`0xFF`, and ADSR forms outside the field commands (`0xC1`/`0xC6`/`0xC7`). `0xD6`
+SLIDETOKEY is now modelled (docs/243): the armed state becomes a per-note `0xC0` offset plus an
+`0xA4` glide, and `D6 00` clears it.
 
 ### 3.1 The reverb profile — measured with PSF-SPU-Player, and how it reaches the output driver
 

@@ -78,18 +78,48 @@ Rr=6 + linear into every XG articulation, and the sequence's `0xC5`/`0xCA` relea
 overrides are ignored for key-off purposes because the driver overwrites them at release.
 Track 21's final note now decays with the driver's slow release.
 
+## 4. Track 14's fast synth line: `0xD6 02` is SLIDETOKEY (the slurring)
+
+The owner's follow-up: the measure-31 synth still sounded wrong — in the original it was
+louder and slurring. Track 13 (UI track 14) has two events the importer was still dropping:
+
+```
+5856: D6 02     SLIDETOKEY over 2 ticks
+6240: D6 00     disarms it
+```
+
+Driver handler `0x8003D884` stores the operand in `T+0x70`, sets the `T+0x04` bit-2 key-slide
+flag for a nonzero operand, and clears that flag for zero. The note handler
+(`0x8003CB34`-`0x8003CBA4`) then, on every note while the flag is set, computes
+`(newKey - oldKey) << 24`, divides by `T+0x70`, starts PITCH at the **old key**, and adds that
+step once per tick until it reaches the new key (while still keying on the note). The oracle
+trace for `216` track 13 shows this exactly for the first fast note: key 53 at 43.539 s →
+intermediate → key 40 at 43.555 s, i.e. two ticks, then key 40 → key 42 over the next two ticks.
+
+The importer now models the armed state as a per-note absolute pitch offset (`0xC0`, the old-vs-new
+key difference) plus a relative glide (`0xA4`, length = the D6 operand, delta = the negative of
+that difference). `D6 00` emits a `0xC0 0` reset so following ordinary notes do not inherit the
+last glide's offset. In `216` the first fast note becomes `C0 = 13` (key 40 + 13 = old key 53)
+and `A4` length 2 / delta -13, matching the oracle's key 53 → 46.5 → 40 path; the 48 fast notes
+now carry 48 slides and the import reports `dropped 0 event(s)` (it previously reported two D6
+drops). The source's `0xE0 18` channel volume (24) and status velocities 20→60 are unchanged:
+the driver's oracle VOLL at the first note is 472 with pan 0, which the model's volume × velocity
+product already reproduces; the missing loudness/character was the missing pitch trajectory, not
+an unread volume command.
+
 ## Verification
 
 - `pwsh -File tools/devbuild.ps1 -Target xg_import,psfinfo`: builds clean.
-- `build-ui\tests\xg_import.exe`: **408 checks, 0 failures** — including new assertions for the
+- `build-ui\tests\xg_import.exe`: **410 checks, 0 failures** — including new assertions for the
   oracle-measured 216 tempo, the shared-bank alias resolving to bank 68 program 15 (and not the
-  pre-switch program 2), track 13 selecting the shared art at tick 5856, and every XG
-  articulation's forced Rr=6/linear key-off.
+  pre-switch program 2), track 13 selecting the shared art at tick 5856, its `D6 02` key-slide
+  (13-semitone offset, 2-tick glide, cleared at 6240), and every XG articulation's forced
+  Rr=6/linear key-off.
 - `psfinfo --xg-import "XGPSX\216 Awakening.psf"`: 23 tracks, 3494 notes, 123.38 s, 19
   articulations, 18 samples, 2 bank selections.
 - `psfinfo --xg-render ... 50 44100`: rendered cleanly (peak 9112, RMS 1335.4).
 
-## 4. Output target: Xenogears now plays through its own xgpsx driver
+## 5. Output target: Xenogears now plays through its own xgpsx driver
 
 The owner asked why Xenogears defaulted to FF9 conversion when there is a Xenogears output
 driver, and asked for its own driver. The catalogue row existed, but no `OutputDriver` was
