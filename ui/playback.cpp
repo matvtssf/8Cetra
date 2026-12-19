@@ -1,5 +1,6 @@
 #include <QString>
 #include <QSettings>
+#include <thread>
 #include "playback.h"
 
 #include "akseq/audio/audio_output.h"
@@ -217,7 +218,7 @@ constexpr unsigned kMaxSampleRate = 96000;
 // while the key stays down. The old 1.5-second slot made a held note end on its own; a later key-up then
 // found an already-ended slot (or replayed the release from silence), which is the reported bug.
 constexpr int kAuditionHoldTicks = 480000;  // ~83 min at the audition's 120 BPM
-constexpr double kAuditionInitialSeconds = 3.0;
+constexpr double kAuditionInitialSeconds = 0.35;
 constexpr double kAuditionExtendChunkSeconds = 8.0;
 constexpr double kAuditionExtendMarginSeconds = 2.0;
 // THE RING-OUT'S TWO NUMBERS: how long the note sounds in the ring-out buffer before it is released (48 ticks,
@@ -239,17 +240,26 @@ constexpr int kRingOutReleaseTicks = 48;
   auto fn = std::make_shared<AuditionRenderFn>(
       [options, n64Target, bank, nativeBank, directArticulation, audioRate, n64ReverbSystem, n64ReverbPreset,
        n64ReverbParams, reverbSendGain, auditionReverb, conkerBus](const akseq::codec::akao::Sequence& seq,
-                                                                   std::size_t frames) {
+                                                                   std::size_t frames,
+                                                                   const std::atomic<bool>* cancel) {
         std::vector<std::int16_t> pcm(frames * 2, 0);
         bool usedN64 = false;
         if (n64Target && bank != nullptr && nativeBank != nullptr && !nativeBank->samples.empty()) {
+          if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) return std::vector<std::int16_t>{};
           usedN64 = renderN64AuditionPcm(
               seq, *bank, nativeBank, directArticulation, static_cast<unsigned>(audioRate), n64ReverbSystem,
               n64ReverbPreset, n64ReverbParams, reverbSendGain, auditionReverb <= 0, frames, pcm, conkerBus);
         }
         if (!usedN64) {
           akseq::play::Player player(seq, options);
-          player.render(pcm.data(), frames);
+          constexpr std::size_t kChunk = 4096;
+          std::size_t done = 0;
+          while (done < frames) {
+            if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) return std::vector<std::int16_t>{};
+            const std::size_t step = std::min(kChunk, frames - done);
+            player.render(pcm.data() + done * 2, step);
+            done += step;
+          }
         }
         return pcm;
       });
@@ -862,7 +872,7 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
       conkerAuxBus_);
   const std::size_t auditionFrames = std::max<std::size_t>(
       1, static_cast<std::size_t>(static_cast<double>(audioRate_) * kAuditionInitialSeconds));
-  std::vector<std::int16_t> pcm = (*renderer)(toPlay, auditionFrames);
+  std::vector<std::int16_t> pcm = (*renderer)(toPlay, auditionFrames, nullptr);
 
   {
     std::lock_guard<std::mutex> lock(auditionMutex_);
@@ -894,13 +904,18 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
   for (std::int16_t sample : pcm) peak = std::max(peak, std::abs(static_cast<int>(sample)));
 
   // PUBLISH THE WHOLE NOTE AND THEN ITS CURSOR, both inside the lock, so the device thread can never read
-  // a half-written slot: it sees either the previous note or this one complete.
-  std::future<std::vector<std::int16_t>> staleKeyOff;
-  std::future<std::vector<std::int16_t>> staleExtend;
+  // a half-written slot: it sees either the previous note or this one complete. Any superseded background
+  // render is cancelled atomically and detached rather than joined on the UI thread.
   {
     std::lock_guard<std::mutex> lock(auditionMutex_);
-    staleKeyOff = std::move(auditionKeyOffPending_);  // a new note supersedes any key-off render still in flight
-    staleExtend = std::move(auditionExtendPending_);  // and any hold extension from the previous note
+    if (auditionKeyOffJob_ != nullptr) {
+      auditionKeyOffJob_->cancelled.store(true, std::memory_order_relaxed);
+      auditionKeyOffJob_.reset();
+    }
+    if (auditionExtendJob_ != nullptr) {
+      auditionExtendJob_->cancelled.store(true, std::memory_order_relaxed);
+      auditionExtendJob_.reset();
+    }
     auditionKeyOffRewind_ = 0;
     auditionReleaseStarted_ = false;
     auditionPcm_ = std::move(pcm);
@@ -922,6 +937,7 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
     auditionPeak_ = peak;
     auditionActive_.store(true, std::memory_order_relaxed);
   }
+  maintainAuditionHold();
 
   // AND THE DEVICE HAS TO BE RUNNING, or the buffer is never mixed and the click is silent. Starting it
   // here rather than requiring the user to press play is the whole point of an audition; a machine with no
@@ -1083,17 +1099,21 @@ void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::pla
       auditionReverb, conkerAuxBus_);
   const std::size_t auditionFrames = std::max<std::size_t>(
       1, static_cast<std::size_t>(static_cast<double>(audioRate_) * kAuditionInitialSeconds));
-  std::vector<std::int16_t> pcm = (*renderer)(toPlay, auditionFrames);
+  std::vector<std::int16_t> pcm = (*renderer)(toPlay, auditionFrames, nullptr);
 
   int peak = 0;
   for (std::int16_t sample : pcm) peak = std::max(peak, std::abs(static_cast<int>(sample)));
 
-  std::future<std::vector<std::int16_t>> staleKeyOff;
-  std::future<std::vector<std::int16_t>> staleExtend;
   {
     std::lock_guard<std::mutex> lock(auditionMutex_);
-    staleKeyOff = std::move(auditionKeyOffPending_);  // a new audition supersedes any key-off render still in flight
-    staleExtend = std::move(auditionExtendPending_);  // and any hold extension from the previous note
+    if (auditionKeyOffJob_ != nullptr) {
+      auditionKeyOffJob_->cancelled.store(true, std::memory_order_relaxed);
+      auditionKeyOffJob_.reset();
+    }
+    if (auditionExtendJob_ != nullptr) {
+      auditionExtendJob_->cancelled.store(true, std::memory_order_relaxed);
+      auditionExtendJob_.reset();
+    }
     auditionKeyOffRewind_ = 0;
     auditionReleaseStarted_ = false;
     auditionPcm_ = std::move(pcm);
@@ -1124,6 +1144,7 @@ void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::pla
     auditionRenderer_ = renderer;
     auditionActive_.store(true, std::memory_order_relaxed);
   }
+  maintainAuditionHold();
 
   if (output_ == nullptr || !output_->isRunning()) startAudio();
 }
@@ -1161,8 +1182,8 @@ void Playback::maintainAuditionHold() {
   std::unique_lock<std::mutex> lock(auditionMutex_, std::try_to_lock);
   if (!lock.owns_lock()) return;
   if (!auditionActive_.load(std::memory_order_relaxed)) return;
-  if (auditionReleaseStarted_ || auditionKeyOffPending_.valid()) return;
-  if (auditionExtendPending_.valid()) return;
+  if (auditionReleaseStarted_ || auditionKeyOffJob_ != nullptr) return;
+  if (auditionExtendJob_ != nullptr) return;
   if (auditionRenderer_ == nullptr) return;
   const std::size_t rate = std::max<std::size_t>(1, static_cast<std::size_t>(audioRate_));
   const std::size_t available = auditionPcm_.size() / 2;
@@ -1176,19 +1197,16 @@ void Playback::maintainAuditionHold() {
   const std::size_t target = std::max(available, pos) + chunk;
   auto renderer = auditionRenderer_;
   auto source = auditionSource_;
-  const int token = auditionCount_;
+  auto job = std::make_shared<AuditionAsyncJob>();
+  auditionExtendJob_ = job;
   lock.unlock();
-  auto future = std::async(std::launch::async,
-                           [renderer = std::move(renderer), source = std::move(source), target]() {
-                             return (*renderer)(source, target);
-                           });
-  lock.lock();
-  // A new key press can land while the extension renders; its count changed, so discard this one.
-  if (auditionCount_ != token || !auditionActive_.load(std::memory_order_relaxed) ||
-      auditionReleaseStarted_ || auditionKeyOffPending_.valid()) {
-    return;
-  }
-  auditionExtendPending_ = std::move(future);
+  std::thread([job = std::move(job), renderer = std::move(renderer), source = std::move(source), target]() {
+    auto pcm = (*renderer)(source, target, &job->cancelled);
+    if (!job->cancelled.load(std::memory_order_relaxed) && !pcm.empty()) {
+      job->pcm = std::move(pcm);
+      job->ready.store(true, std::memory_order_release);
+    }
+  }).detach();
 }
 
 void Playback::stopAudition() {
@@ -1212,6 +1230,10 @@ void Playback::stopAudition() {
   // still happens rather than leaving the slot active forever.
   const std::size_t pos = std::min(auditionPos_, available - 1);
   auditionReleaseStarted_ = true;
+  if (auditionExtendJob_ != nullptr) {
+    auditionExtendJob_->cancelled.store(true, std::memory_order_relaxed);
+    auditionExtendJob_.reset();
+  }
 
   // THE RING-OUT FIRST. When this audition is playing through a reverb preset, the stop hands over to the
   // ring-out buffer's tail and leaves the slot ACTIVE, so the device keeps mixing the decay to the end of the
@@ -1273,40 +1295,51 @@ void Playback::stopAudition() {
     // buffer from frame 0 could never reach the release point of a long hold.
     const std::size_t auditionFrames =
         pos + static_cast<std::size_t>(options.sampleRate) * 8;
-    auto staleKeyOff = std::move(auditionKeyOffPending_);  // discard any previous key-off render outside the lock
-    lock.unlock();
-    staleKeyOff = {};  // never block auditionMutex_ waiting for an old std::async future
-    auto future = std::async(std::launch::async,
-                             [released = std::move(released), options, pos, auditionFrames, useN64Worker,
-                              directArt, n64BankCopy, n64Sys, n64Pre, n64Par, n64Send, bus = conkerAuxBus_]() {
-                               std::vector<std::int16_t> full(auditionFrames * 2, 0);
-                               bool renderedN64 = false;
-                               if (useN64Worker && options.bank != nullptr) {
-                                 renderedN64 = renderN64AuditionPcm(
-                                     released, *options.bank, n64BankCopy, directArt,
-                                     static_cast<unsigned>(options.sampleRate), n64Sys, n64Pre, n64Par,
-                                     n64Send, /*reverbBypassed=*/false, auditionFrames, full, bus);
-                               }
-                               if (!renderedN64) {
-                                 akseq::play::Player player(released, options);
-                                 player.render(full.data(), auditionFrames);
-                               }
-                               if (akseq::base::debugEnvSet("AKSEQ_AUDITION_FLAG_CHECK")) {
-                                 long long tail = 0;
-                                 for (std::size_t i = pos; i < full.size() / 2; ++i) {
-                                   tail += std::abs(static_cast<int>(full[i * 2])) +
-                                           std::abs(static_cast<int>(full[i * 2 + 1]));
-                                 }
-                                 std::fprintf(stderr,
-                                              "audition key-off: released at frame %zu, tail energy %lld\n",
-                                              pos, tail);
-                               }
-                               return full;
-                             });
-    lock.lock();
-    auditionKeyOffPending_ = std::move(future);
+    if (auditionKeyOffJob_ != nullptr) {
+      auditionKeyOffJob_->cancelled.store(true, std::memory_order_relaxed);
+      auditionKeyOffJob_.reset();
+    }
+    auto job = std::make_shared<AuditionAsyncJob>();
+    auditionKeyOffJob_ = job;
     auditionKeyOffRewind_ = rewind;
     ++auditionRingOuts_;
+    lock.unlock();
+    std::thread([job = std::move(job), released = std::move(released), options, pos, auditionFrames, useN64Worker,
+                 directArt, n64BankCopy, n64Sys, n64Pre, n64Par, n64Send, bus = conkerAuxBus_]() {
+      std::vector<std::int16_t> full(auditionFrames * 2, 0);
+      bool renderedN64 = false;
+      if (useN64Worker && options.bank != nullptr) {
+        if (job->cancelled.load(std::memory_order_relaxed)) return;
+        renderedN64 = renderN64AuditionPcm(
+            released, *options.bank, n64BankCopy, directArt,
+            static_cast<unsigned>(options.sampleRate), n64Sys, n64Pre, n64Par,
+            n64Send, /*reverbBypassed=*/false, auditionFrames, full, bus);
+      }
+      if (!renderedN64) {
+        akseq::play::Player player(released, options);
+        constexpr std::size_t kChunk = 4096;
+        std::size_t done = 0;
+        while (done < auditionFrames) {
+          if (job->cancelled.load(std::memory_order_relaxed)) return;
+          const std::size_t step = std::min(kChunk, auditionFrames - done);
+          player.render(full.data() + done * 2, step);
+          done += step;
+        }
+      }
+      if (job->cancelled.load(std::memory_order_relaxed)) return;
+      if (akseq::base::debugEnvSet("AKSEQ_AUDITION_FLAG_CHECK")) {
+        long long tail = 0;
+        for (std::size_t i = pos; i < full.size() / 2; ++i) {
+          tail += std::abs(static_cast<int>(full[i * 2])) +
+                  std::abs(static_cast<int>(full[i * 2 + 1]));
+        }
+        std::fprintf(stderr,
+                     "audition key-off: released at frame %zu, tail energy %lld\n",
+                     pos, tail);
+      }
+      job->pcm = std::move(full);
+      job->ready.store(true, std::memory_order_release);
+    }).detach();
     return;  // the channel stays active; mixAudition swaps in the release/reverb tail when it is ready
   }
 
@@ -2109,40 +2142,34 @@ void Playback::mixAuditionPcm(std::int16_t* interleaved, std::size_t frames) noe
   // AUDIT UI-04: ADOPT THE KEY-OFF RENDER WHEN THE WORKER HAS FINISHED. This is the only place the result is
   // taken, so the swap happens on the device thread at a buffer boundary, with the live cursor known.
   const auto adoptKeyOff = [&]() {
-    if (!auditionKeyOffPending_.valid()) return;
-    if (auditionKeyOffPending_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
-    try {
-      auditionPcm_ = auditionKeyOffPending_.get();
+    if (auditionKeyOffJob_ == nullptr) return;
+    if (!auditionKeyOffJob_->ready.load(std::memory_order_acquire)) return;
+    if (!auditionKeyOffJob_->pcm.empty()) {
+      auditionPcm_ = std::move(auditionKeyOffJob_->pcm);
       const std::size_t resume = auditionPos_;
       // Resume behind the live cursor by the same rewind the synchronous version used: the device renders a
       // whole buffer ahead of what is heard, so replaying a few milliseconds beats dropping them.
       auditionPos_ = resume > auditionKeyOffRewind_ ? resume - auditionKeyOffRewind_ : 0;
-    } catch (...) {
-      // A render that failed must not silence the slot: keep the old buffer and drop the bad future.
     }
-    auditionKeyOffPending_ = {};
+    auditionKeyOffJob_.reset();
   };
-  const bool keyOffWasPending = auditionKeyOffPending_.valid();
+  const bool keyOffWasPending = auditionKeyOffJob_ != nullptr;
   adoptKeyOff();
   // THE HOLD EXTENSION. A finished worker's longer buffer replaces the slot's buffer; the prefix is
   // identical, so the live cursor keeps its place and the note simply continues. Never adopt one after
   // a key-off has started (that buffer belongs to the release).
   const auto adoptExtend = [&]() {
-    if (!auditionExtendPending_.valid()) return;
-    if (auditionExtendPending_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
-    try {
-      auto extended = auditionExtendPending_.get();
-      auditionExtendPending_ = {};
-      if (auditionReleaseStarted_ || auditionKeyOffPending_.valid()) return;
-      if (extended.size() >= auditionPcm_.size()) auditionPcm_ = std::move(extended);
-    } catch (...) {
-      auditionExtendPending_ = {};
-    }
+    if (auditionExtendJob_ == nullptr) return;
+    if (!auditionExtendJob_->ready.load(std::memory_order_acquire)) return;
+    auto extended = std::move(auditionExtendJob_->pcm);
+    auditionExtendJob_.reset();
+    if (auditionReleaseStarted_ || auditionKeyOffJob_ != nullptr) return;
+    if (extended.size() >= auditionPcm_.size()) auditionPcm_ = std::move(extended);
   };
   if (!keyOffWasPending) adoptExtend();
-  const bool waitingForKeyOff = auditionKeyOffPending_.valid();
+  const bool waitingForKeyOff = auditionKeyOffJob_ != nullptr;
   const bool waitingForExtension =
-      auditionExtendPending_.valid() && !auditionReleaseStarted_;
+      auditionExtendJob_ != nullptr && !auditionReleaseStarted_;
 
   const std::size_t available = auditionPcm_.size() / 2;
   const std::size_t pos = auditionPos_;
@@ -2165,8 +2192,8 @@ void Playback::mixAuditionPcm(std::int16_t* interleaved, std::size_t frames) noe
     interleaved[i * 2 + 1] = static_cast<std::int16_t>(std::clamp(right, -32768, 32767));
   }
   auditionPos_ += n;
-  if (auditionPos_ >= available && !auditionKeyOffPending_.valid() &&
-      !(auditionExtendPending_.valid() && !auditionReleaseStarted_)) {
+  if (auditionPos_ >= available && auditionKeyOffJob_ == nullptr &&
+      !(auditionExtendJob_ != nullptr && !auditionReleaseStarted_)) {
     auditionActive_.store(false, std::memory_order_relaxed);
   }
 }
@@ -2180,6 +2207,17 @@ Playback::Playback() {
 Playback::~Playback() {
   // Stop the device before anything it points at is destroyed. stop() is idempotent and waits, so the
   // callback cannot be running once it returns.
+  {
+    std::lock_guard<std::mutex> lock(auditionMutex_);
+    if (auditionKeyOffJob_ != nullptr) {
+      auditionKeyOffJob_->cancelled.store(true, std::memory_order_relaxed);
+      auditionKeyOffJob_.reset();
+    }
+    if (auditionExtendJob_ != nullptr) {
+      auditionExtendJob_->cancelled.store(true, std::memory_order_relaxed);
+      auditionExtendJob_.reset();
+    }
+  }
   stopAudio();
 }
 

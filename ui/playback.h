@@ -68,8 +68,14 @@ namespace akseq::ui {
 // Render one audition buffer (a one-note sequence) for the current target. Shared by the initial
 // key-on render, the hold extension and the key-off render so all three use the same engine and
 // options; the lambda is pure (copies only), so a worker thread can call it safely.
-using AuditionRenderFn =
-    std::function<std::vector<std::int16_t>(const akseq::codec::akao::Sequence&, std::size_t)>;
+using AuditionRenderFn = std::function<std::vector<std::int16_t>(
+    const akseq::codec::akao::Sequence&, std::size_t, const std::atomic<bool>*)>;
+
+struct AuditionAsyncJob {
+  std::atomic<bool> ready{false};
+  std::atomic<bool> cancelled{false};
+  std::vector<std::int16_t> pcm;
+};
 
 // APPLY THE SOURCE-SONG PITCH POLICY TO A PLAYER OPTIONS BLOCK.
 //
@@ -1231,15 +1237,16 @@ void triggerMetronomeClick(int sound);
   int auditionReverb_ = -1;  // the preset this audition plays through; < 0 means a dry audition
   int auditionRingOuts_ = 0;  // stops that handed over to the tail: UI thread only, for the gated check
   // AUDIT UI-04, the off-thread half. The key-off re-render used to run on the GUI thread; it now runs on a
-  // worker and the DEVICE thread adopts the finished buffer here. Guarded by auditionMutex_; the worker
-  // lambda captures only copies (sequence, options, cursor), so it never touches Playback state.
-  std::future<std::vector<std::int16_t>> auditionKeyOffPending_;
+  // cancellable detached worker and the DEVICE thread adopts the finished buffer here. Guarded by
+  // auditionMutex_; discarding a superseded job sets `cancelled` and drops the handle without blocking the
+  // UI thread (unlike `~std::future()` from `std::async`).
+  std::shared_ptr<AuditionAsyncJob> auditionKeyOffJob_;
   std::size_t auditionKeyOffRewind_ = 0;  // frames to rewind from the live cursor when the buffer is adopted
   // THE HELD-NOTE EXTENSION: the source/renderer are kept for every audition (not only a reverb one),
   // and the device thread adopts a longer buffer when the worker finishes. `auditionReleaseStarted_`
   // stops an in-flight extension from overwriting the key-off buffer.
   std::shared_ptr<const AuditionRenderFn> auditionRenderer_;
-  std::future<std::vector<std::int16_t>> auditionExtendPending_;
+  std::shared_ptr<AuditionAsyncJob> auditionExtendJob_;
   bool auditionReleaseStarted_ = false;
   // THE AUDITION'S OWN SOURCE, kept so that a stop can be a real KEY OFF rather than a buffer swap: the same
   // sequence is re-rendered with its note released exactly at the cursor, which reproduces the voice's release
