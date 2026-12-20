@@ -6634,8 +6634,12 @@ void LaneCanvas::paintMarkersPage(QPainter& p) {
         p.drawRect(rect);
 
         if (pIdx == 0) {
-          const QString badge = r.uncounted ? QStringLiteral("T%1 #loop").arg(r.track + 1)
-                                            : QStringLiteral("T%1 x%2").arg(r.track + 1).arg(r.count);
+          const QString badge =
+              r.uncounted
+                  ? QStringLiteral("T%1 %2")
+                        .arg(r.track + 1)
+                        .arg(QString::fromStdString(akseq::loc::tr("arrangement.region.loopBadge")))
+                  : QStringLiteral("T%1 x%2").arg(r.track + 1).arg(r.count);
           p.setPen(theme_.textPrimary);
           p.drawText(rect.adjusted(5, 0, -4, 0), Qt::AlignVCenter | Qt::AlignLeft, badge);
         }

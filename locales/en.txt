@@ -2632,7 +2632,7 @@ song.value.reverb.spu2hint = Two independent SPU2 reverb units, one per 24-voice
 # --- bilingual audit round (docs/21 Part III, 2026-10-25) -------------------------------
 # User-visible strings that the UI wrote as English literals. Added by the audit round
 # that translated the Song Info pane, its driver modal and the rest of the app.
-arrangement.region.loopBadge = #loop
+arrangement.region.loopBadge = loop
 arrangement.row.channel = ch {number}
 effect.add.dialog.confirm = Add Effect
 effect.add.more = + More...

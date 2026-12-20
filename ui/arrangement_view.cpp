@@ -1,5 +1,6 @@
 #include "arrangement_view.h"
 #include "cakewalk_zoom_widget.h"
+#include "svg_icons.h"
 
 #include "knob.h"  // paintKnobFace — the pan knob is the envelope pane's control
 
@@ -10,6 +11,7 @@
 #include <QFontMetrics>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QResizeEvent>
 #include <QScrollBar>
 #include <QWheelEvent>
@@ -61,18 +63,51 @@ constexpr int kKnobMax = 16;
 constexpr int kRegionInsetBase = 2;
 constexpr int kRegionInsetStep = 3;
 
-// THE REGION BADGE'S RECT, SIZED FROM ITS OWN TEXT. Thirty pixels is the room "#4", "#256" and "#loop"
-// already had, so the English geometry is unchanged; the Japanese word for an uncounted region (`#ループ`) is
-// wider than its English one, and a label that spills out of its own dark pill is the clipping docs/07 §7.6
-// warns about. The extra width is taken only when the word needs it.
-//
-// THE PAINTER AND THE HIT TEST BOTH CALL THIS. The pane's rule for every control it draws is that the click
-// target IS the painted rect, so a second hard-coded `30` in the press handler would let the two drift apart
-// the moment a translation got wider.
-QRect regionBadgeRect(const QRect& box, const QString& badge, const QFontMetrics& metrics) {
-  constexpr int kMinBadgeWidth = 30;
-  const int width = std::max(kMinBadgeWidth, metrics.horizontalAdvance(badge) + 6);
-  return QRect(box.left() + 2, box.top() + 1, width, std::min(box.height() - 2, 12));
+// THE REPEAT BADGE: a bold repeat glyph followed by the count. No pill or dark background (user request);
+// the SVG lives in the workbench store with currentColor so the theme color still applies.
+constexpr int kRepeatGlyphSize = 10;
+constexpr int kRepeatGlyphGap = 2;
+
+QRect regionBadgeRect(const QRect& box, const QString& countText, const QFontMetrics& metrics) {
+  const int width = kRepeatGlyphSize + kRepeatGlyphGap + metrics.horizontalAdvance(countText) + 2;
+  const int height = std::min(box.height() - 2, 12);
+  return QRect(box.left() + 3, box.top() + 1, width, height);
+}
+
+// Draw the repeat symbol at `size`, tinted `colour`. The SVG is the shipped asset; the painted fallback
+// keeps the badge meaningful on a Qt build without Qt6::Svg.
+void drawRepeatGlyph(QPainter& p, const QPoint& topLeft, int size, const QColor& colour) {
+  const qreal dpr = p.device() != nullptr ? p.device()->devicePixelRatioF() : 1.0;
+  const QPixmap pixmap = svgIconPixmap(QStringLiteral("arrangement.repeat"), colour, size, dpr);
+  if (!pixmap.isNull()) {
+    p.drawPixmap(topLeft, pixmap);
+    return;
+  }
+  const QRectF r(topLeft.x(), topLeft.y(), size, size);
+  p.save();
+  p.setRenderHint(QPainter::Antialiasing, true);
+  p.setPen(QPen(colour, std::max(1.2, size * 0.15), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+  p.setBrush(Qt::NoBrush);
+  const qreal y1 = r.top() + r.height() * 0.34;
+  const qreal y2 = r.top() + r.height() * 0.66;
+  const qreal xL = r.left() + r.width() * 0.12;
+  const qreal xR = r.left() + r.width() * 0.88;
+  const qreal arrow = r.width() * 0.22;
+  QPainterPath path;
+  path.moveTo(xL, y1);
+  path.lineTo(xR, y1);
+  path.moveTo(xR, y1);
+  path.lineTo(xR - arrow, y1 - arrow);
+  path.moveTo(xR, y1);
+  path.lineTo(xR - arrow, y1 + arrow);
+  path.moveTo(xR, y2);
+  path.lineTo(xL, y2);
+  path.moveTo(xL, y2);
+  path.lineTo(xL + arrow, y2 - arrow);
+  path.moveTo(xL, y2);
+  path.lineTo(xL + arrow, y2 + arrow);
+  p.drawPath(path);
+  p.restore();
 }
 
 }  // namespace
@@ -534,33 +569,13 @@ int ArrangementView::nextRepeatCount(int current, bool backwards) {
 
 QString ArrangementView::firstRegionBadge() const {
   if (regions_.empty()) return QString();
-  // The `#x` the user asked for: "Repeated notation sequences should show a #x in the top left corner
-  // showing how many times the region repeats". `#` rather than `x` because that is the character they
-  // named, and it reads as a count rather than as a dimension.
-  //
-  // AN UNCOUNTED REGION GETS A WORD, NOT A NUMBER. FF6's `0xCA LoopAgain` repeats for ever, so `#loop` says
-  // what is true and `#256` -- the format's ceiling for a counted `0xC9` -- would claim something the bytes do
-  // not say. The `.count` path below is FF4/FF7's and is unchanged.
-  //
-  // THE WORD IS THE CATALOG'S (`arrangement.region.loopBadge`): a count is notation and stays a number, but
-  // "loop" is prose, and it is the only English this badge could still show in a Japanese window.
+  // The clip badge is now the repeat glyph + number; this seam reports the text half for checks. An
+  // uncounted region has no clip badge (its loop marker lives in the header), so it reports the word used
+  // by the Markers tab.
   if (regions_.front().uncounted) {
     return QString::fromStdString(akseq::loc::tr("arrangement.region.loopBadge"));
   }
-  return QStringLiteral("#%1").arg(regions_.front().count);
-}
-
-bool ArrangementView::uncountedRegionIsMarked(const RegionBox& region) const {
-  if (!region.uncounted || seq_ == nullptr) return false;
-  for (const auto& marker : seq_->markers) {
-    if (marker.tick != region.startTick) continue;
-    // The driver markers that name a loop all carry "Loop" (Loop Start / Loop End / 0xF6 Loop); a Position
-    // marker at the same tick is not a loop marker.
-    if (QString::fromStdString(marker.name).contains(QStringLiteral("Loop"), Qt::CaseInsensitive)) {
-      return true;
-    }
-  }
-  return false;
+  return QString::number(regions_.front().count);
 }
 
 // A POT'S VALUE FOR A POINTER X, on 0..127, from the rect's INCLUSIVE edges — one function for the drag
@@ -827,7 +842,7 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
   // The face the region badge's rect is measured with, resolved once for the same reason the badges above
   // are: the row loop below runs at frame rate, and the badge is drawn with this face explicitly so the
   // measurement and the ink cannot disagree (a marker pass leaves its own bold face installed).
-  const QFontMetrics regionBadgeMetrics(theme_.uiFont(-1));
+  const QFontMetrics regionBadgeMetrics(theme_.uiFont(-1, true));
 
   // ---- measure ruler, pinned: it does not scroll vertically ------------------------------------
   p.fillRect(QRect(0, 0, viewW, kRulerHeight), theme_.headerBg);
@@ -874,20 +889,76 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
     markerFont.setPixelSize(10);
     markerFont.setBold(true);
     p.setFont(markerFont);
+    // Ticks first, labels after: a label drawn before a later tick would have that tick's dashed line cut
+    // through its text.
     for (const auto& marker : seq_->markers) {
       const int x = scale_->xForTick(marker.tick);
       if (x < labelWidth_ - 1 || x > viewW) continue;
       p.setPen(QPen(theme_.accent, 1.5, Qt::DashLine));
       p.drawLine(x, 0, x, kRulerHeight - 1);
+    }
+    std::vector<QRect> drawnMarkerLabels;
+    for (const auto& marker : seq_->markers) {
+      const int x = scale_->xForTick(marker.tick);
+      if (x < labelWidth_ - 1 || x > viewW) continue;
 
       const QString name = QString::fromStdString(marker.name);
       const int textW = p.fontMetrics().horizontalAdvance(name);
-      const QRect badgeRect(x + 2, 2, textW + 8, kRulerHeight - 4);
-      p.fillRect(badgeRect, theme_.accent.darker(150));
-      p.setPen(theme_.accent);
-      p.drawRect(badgeRect);
+      // No dark pill behind the marker: bold text directly on the ruler, next to its dashed tick.
+      // Dense marker sets (a converted SNES stream can carry dozens) overlap; keep the first label at a
+      // position and skip only the labels that would collide — the dashed ticks and the Markers tab still
+      // carry every marker.
+      const QRect labelRect(x + 3, 0, textW + 4, kRulerHeight);
+      bool overlaps = false;
+      for (const QRect& taken : drawnMarkerLabels) {
+        if (taken.intersects(labelRect)) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (overlaps) continue;
       p.setPen(theme_.textPrimary);
-      p.drawText(badgeRect, Qt::AlignCenter, name);
+      p.drawText(labelRect, Qt::AlignLeft | Qt::AlignVCenter, name);
+      drawnMarkerLabels.push_back(labelRect);
+    }
+  }
+
+  // UNCOUNTED LOOPS: ONE HEADER MARKER, NOT A `#loop` BADGE PER TRACK. The header draws a single bracket
+  // from the earliest uncounted loop start to the latest end (the repeat glyph sits at the start); the
+  // Markers tab lists every track's own loop range. Drivers that already publish Loop markers through
+  // seq_->markers keep them untouched.
+  if (seq_ != nullptr && !regions_.empty()) {
+    std::int32_t loopStart = -1;
+    std::int32_t loopEnd = -1;
+    for (const RegionBox& region : regions_) {
+      if (!region.uncounted) continue;
+      if (loopStart < 0 || region.startTick < loopStart) loopStart = region.startTick;
+      if (loopEnd < region.endTick) loopEnd = region.endTick;
+    }
+    bool alreadyMarked = false;
+    if (loopStart >= 0) {
+      for (const auto& marker : seq_->markers) {
+        if (marker.tick == loopStart &&
+            QString::fromStdString(marker.name).contains(QStringLiteral("Loop"), Qt::CaseInsensitive)) {
+          alreadyMarked = true;
+          break;
+        }
+      }
+    }
+    if (loopStart >= 0 && !alreadyMarked) {
+      const int xs = scale_->xForTick(loopStart);
+      const int xe = scale_->xForTick(loopEnd);
+      if (xs >= labelWidth_ - 1 && xs <= viewW) {
+        const QColor loopInk = theme_.accent;
+        p.setPen(QPen(loopInk, 1.5, Qt::DashLine));
+        p.drawLine(xs, 0, xs, kRulerHeight - 1);
+        p.setPen(QPen(loopInk, 1.0));
+        const int right = std::clamp(xe, labelWidth_ - 1, viewW);
+        p.drawLine(xs, 1, right, 1);
+        p.drawLine(xs, 1, xs, 6);
+        if (xe >= labelWidth_ - 1 && xe <= viewW) p.drawLine(xe, 1, xe, 6);
+        drawRepeatGlyph(p, QPoint(xs + 3, 3), 11, loopInk);
+      }
     }
   }
 
@@ -1005,9 +1076,12 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
       p.drawText(parts.write, Qt::AlignCenter, writeBadge);
     }
 
-    // A separator under the row, so the eye can follow a channel across the timeline.
+    // A dark divider between track rows; the left track-list column gets a slightly lighter one so it
+    // reads as its own pane.
+    p.setPen(theme_.windowBg);
+    p.drawLine(labelWidth_, y + row.height - 1, viewW, y + row.height - 1);
     p.setPen(theme_.rowLine);
-    p.drawLine(0, y + row.height - 1, viewW, y + row.height - 1);
+    p.drawLine(0, y + row.height - 1, std::min(labelWidth_ - 1, viewW), y + row.height - 1);
 
     // ---- the music, over the music timeline ----
     //
@@ -1028,6 +1102,8 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
 
     const QColor ink = theme_.trackColour(static_cast<int>(row.track));
     const QColor regionBase = muted ? ink.darker(180) : ink;
+    // UNSELECTED CLIPS ARE DARKER; the selected track's clips keep their lighter brightness.
+    const QColor clipInk = selected ? regionBase.lighter(108) : regionBase.darker(150);
     // ---- the loop regions' soft body wash, UNDER the notes -------------------------------------
     //
     // The blocks used to be a white-ish frame (`ink.lighter(140)` plus a `lighter(150)` leading edge), which
@@ -1038,7 +1114,7 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
       for (std::size_t pass = 0; pass < region.passes.size(); ++pass) {
         const QRect box = regionRectFor(row, region, pass);
         if (box.isEmpty() || box.right() < labelWidth_ || box.left() > viewW) continue;
-        QColor fill = regionBase;
+        QColor fill = clipInk;
         fill.setAlpha(pass == 0 ? 44 : 22);
         p.setPen(Qt::NoPen);
         p.setBrush(fill);
@@ -1107,7 +1183,6 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
     // Drawn per row rather than in one pass so a region cannot paint over a row it does not belong to.
     for (const RegionBox& region : regions_) {
       if (region.track != trackIndex) continue;
-      const bool headerMarked = uncountedRegionIsMarked(region);
       for (std::size_t pass = 0; pass < region.passes.size(); ++pass) {
         const QRect box = regionRectFor(row, region, pass);
         if (box.isEmpty() || box.right() < labelWidth_ || box.left() > viewW) continue;
@@ -1116,33 +1191,29 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
         // THE EDGE IS THE ROW'S OWN COLOUR, not a brightened near-white: solid on the first pass and a
         // dashed dimmer line on the repeats, the same language the rack's loop-region bands use.
         p.setBrush(Qt::NoBrush);
-        p.setPen(QPen(pass == 0 ? regionBase : regionBase.darker(125), 1,
+        p.setPen(QPen(pass == 0 ? clipInk : clipInk.darker(125), 1,
                       pass == 0 ? Qt::SolidLine : Qt::DashLine));
         p.drawRect(box.adjusted(0, 0, -1, -1));
 
         // A thicker leading edge in the same colour, so where a region starts is unambiguous when blocks abut.
-        p.fillRect(QRect(box.left(), box.top(), std::min(3, box.width()), box.height()), regionBase);
+        p.fillRect(QRect(box.left(), box.top(), std::min(3, box.width()), box.height()), clipInk);
 
-        // THE `#x` BADGE, in the TOP-LEFT corner of the FIRST pass — the one place the count belongs,
-        // because every pass after it is the same phrase and would repeat the same number.
-        //
-        // AN UNCOUNTED REGION IS MARKED ON THE MEASURE HEADER (Loop Start / Loop End, like every other
-        // driver); the block only falls back to `#loop` when the sequence carries no marker for it.
-        // Counted regions keep their repeat number in all cases.
-        const bool showBadge = pass == 0 && box.width() >= 18 && box.height() >= 10 &&
-                               (!region.uncounted || !headerMarked);
+        // THE REPEAT COUNT, in the TOP-LEFT corner of the FIRST pass: a bold repeat glyph followed by the
+        // count, with no background pill. Uncounted regions show the header loop marker instead.
+        const bool showBadge = pass == 0 && !region.uncounted && box.width() >= 18 &&
+                               box.height() >= 10;
         if (showBadge) {
-          const QString badge = region.uncounted
-                                    ? QString::fromStdString(
-                                          akseq::loc::tr("arrangement.region.loopBadge"))
-                                    : QStringLiteral("#%1").arg(region.count);
-          const QRect badgeRect = regionBadgeRect(box, badge, regionBadgeMetrics);
-          p.fillRect(badgeRect, theme_.windowBg);
-          p.setPen(regionBase.lighter(115));
-          // The face the rect was measured with, set explicitly (see `regionBadgeMetrics`).
+          const QString countText = QString::number(region.count);
+          const QRect badgeRect = regionBadgeRect(box, countText, regionBadgeMetrics);
+          const QColor badgeInk = selected ? theme_.textPrimary : theme_.textDim;
+          drawRepeatGlyph(p, QPoint(badgeRect.left(), badgeRect.center().y() - kRepeatGlyphSize / 2),
+                          kRepeatGlyphSize, badgeInk);
           p.save();
-          p.setFont(theme_.uiFont(-1));
-          p.drawText(badgeRect.adjusted(2, 0, -2, 0), Qt::AlignLeft | Qt::AlignVCenter, badge);
+          p.setFont(theme_.uiFont(-1, true));
+          p.setPen(badgeInk);
+          p.drawText(QRect(badgeRect.left() + kRepeatGlyphSize + kRepeatGlyphGap, badgeRect.top(),
+                           badgeRect.width() - kRepeatGlyphSize - kRepeatGlyphGap, badgeRect.height()),
+                     Qt::AlignLeft | Qt::AlignVCenter, countText);
           p.restore();
         }
       }
@@ -1326,21 +1397,19 @@ void ArrangementView::mousePressEvent(QMouseEvent* event) {
   // `regionBadgeRect` with the same measuring face — so a click cannot land on the pill and miss it.
   for (const RegionBox& region : regions_) {
     if (region.track != trackRow.track) continue;
-    const bool headerMarked = uncountedRegionIsMarked(region);
     bool onBadge = false;
     bool onBlock = false;
     for (std::size_t pass = 0; pass < region.passes.size(); ++pass) {
       const QRect box = regionRectFor(trackRow, region, pass);
       if (box.isEmpty()) continue;
       if (box.contains(pos)) onBlock = true;
-      const bool showBadge = pass == 0 && box.width() >= 18 && box.height() >= 10 &&
-                             (!region.uncounted || !headerMarked);
+      const bool showBadge = pass == 0 && !region.uncounted && box.width() >= 18 &&
+                             box.height() >= 10;
       if (showBadge) {
-        const QString badge = region.uncounted
-                                  ? QString::fromStdString(
-                                        akseq::loc::tr("arrangement.region.loopBadge"))
-                                  : QStringLiteral("#%1").arg(region.count);
-        if (regionBadgeRect(box, badge, QFontMetrics(theme_.uiFont(-1))).contains(pos)) onBadge = true;
+        const QString countText = QString::number(region.count);
+        if (regionBadgeRect(box, countText, QFontMetrics(theme_.uiFont(-1, true))).contains(pos)) {
+          onBadge = true;
+        }
       }
     }
     if (!onBadge && !onBlock) continue;

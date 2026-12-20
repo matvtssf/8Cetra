@@ -16870,7 +16870,8 @@ std::vector<std::string> MainWindow::uiSelfTest() {
         QStringLiteral("cursor.scissors"),        QStringLiteral("cursor.stopsign"),
         QStringLiteral("glyph.window.minimize"),  QStringLiteral("glyph.window.maximize"),
         QStringLiteral("glyph.window.restore"),   QStringLiteral("glyph.window.close"),
-        QStringLiteral("glyph.zoom.plus"),        QStringLiteral("transport.snap")};
+        QStringLiteral("glyph.zoom.plus"),        QStringLiteral("transport.snap"),
+        QStringLiteral("arrangement.repeat")};
     int missing = 0;
     int unrenderable = 0;
     for (const QString& id : expected) {
