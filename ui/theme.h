@@ -64,7 +64,11 @@ constexpr int kToolbarHeight = 40;
 // the panes and the buttons do not grow with them.
 constexpr int kRibbonHeight = 64;
 constexpr int kTitleHeight = 26;
-constexpr int kHeaderHeight = kTitleHeight + kRibbonHeight;
+constexpr int kHeaderTopPad = 4;
+constexpr int kHeaderBottomPad = 8;
+constexpr int kHeaderDividerHeight = 1;
+constexpr int kHeaderHeight =
+    kTitleHeight + kRibbonHeight + kHeaderTopPad + kHeaderBottomPad + kHeaderDividerHeight;
 // The frameless window's top strip: the menu bar plus the drag area beside it. This REPLACES the OS caption,
 // so it is the only thing that carries "move the window" — see `DragBar` in shell.cpp.
 constexpr int kMenuBarHeight = 24;
