@@ -1,5 +1,7 @@
 # 192 — Convert Original for games that have no writer of their own (Xenogears → FF9 keeps XG's samples)
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 **Status: executed and verified.** The user's 2026-11-13 report, verbatim:
 
 > "ok well there's a slight issue, for games that support certain drivers but don't have a target output

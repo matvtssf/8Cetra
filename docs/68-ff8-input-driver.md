@@ -1,5 +1,7 @@
 # 68. The FF8 input driver — VERSION_3_1 songs as static-channel FF7 songs
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 This document describes the input driver added for the FF8 round: it reads an FF8 (AKAO
 `VERSION_3_1`) document out of its flattened PS-X EXE image and converts it into the model this build's
 existing player already speaks — an FF7-shaped `Sequence` plus a hand-built `AkaoBank`. It is the

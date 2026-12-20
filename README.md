@@ -316,6 +316,11 @@ Two documents are worth reading before changing anything: `docs/03-architecture.
 this is a re-synthesiser rather than an emulator, and `docs/04-verification-and-testing.md` explains
 the rule that a skipped test is never a pass.
 
+What each driver can actually do — which output writers exist, which are read-only/playback-only, the
+playback engines and voice pools, multisample support, and where the effects-destination table gets each
+of its facts — is audited in
+[docs/247-effects-destination-capability-audit.md](docs/247-effects-destination-capability-audit.md).
+
 ## Licence
 
 8Cetra is released under the [MIT Licence](LICENSE).

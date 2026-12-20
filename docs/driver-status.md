@@ -8,6 +8,7 @@ To edit, `## Name` starts a group and `### Game — ゲーム名` starts an entr
 `en: ...` and `ja: ...` are the status lines; either may be omitted. Keep one of each per entry.
 
 Updated 2026-12-19: condensed the status text and moved Mega Man X, X2 and X3 into their own Capcom V3 SNES group.
+Updated 2026-12-20: Parasite Eve targets FF9 and Xenogears targets its own xgpsx playback driver (capability audit, docs/247).
 
 ## Nintendo GameCube / Wii
 
@@ -34,8 +35,8 @@ en: near completion. Import, playback and export verified end to end; exports lo
 ja: 完成に近づいています。取り込み・再生・書き出しを検証済みで、書き出しは実 FF7 プレイヤーで読み込み確認済み。残項目: シーケンス側リバーブ変換、詳細監査。楽器の出典には未検証の AI 仮入力があり、所有者確認済みは user-confirmed と表示します。
 
 ### Parasite Eve — パラサイト・イヴ
-en: working. AKAO VERSION_2 importer; all 38 documents import and render. Open: pan law differs from FF7, key-split region volume not applied, unknown-articulation program changes skipped and counted, no PE writer (imports target FF7).
-ja: 動作します。AKAO VERSION_2 の取り込みに対応し、38 文書すべてを取り込み・再生可能。残項目: パン法則が FF7 と不一致、キースプリット領域の音量未適用、未知アーティキュレーションのスキップ（件数記録）、PE 書き出しなし（FF7 を対象）。
+en: working. AKAO VERSION_2 importer; all 38 documents import and render. Open: pan law differs from FF7, key-split region volume not applied, unknown-articulation program changes skipped and counted, no PE writer (imports target FF9).
+ja: 動作します。AKAO VERSION_2 の取り込みに対応し、38 文書すべてを取り込み・再生可能。残項目: パン法則が FF7 と不一致、キースプリット領域の音量未適用、未知アーティキュレーションのスキップ（件数記録）、PE 書き出しなし（FF9 を対象）。
 
 ### Final Fantasy 8 — ファイナルファンタジー VIII
 en: near completion. Retail corpus imports and plays with multisample instruments; the MiniPSF writer round-trips. Open: deep audit.
@@ -178,8 +179,8 @@ ja: 動作します。市販全曲（75/75）を取り込み・再生、FF9 に�
 ## Square SMD/WDS
 
 ### Xenogears PSX — ゼノギアス PS1
-en: working. Imports and plays; the 25-track SMD header is preserved through the FF9 target. Open: deep audit.
-ja: 動作します。取り込み・再生に対応し、25 トラックの SMD ヘッダーは FF9 対象を経由して保持されます。残項目: 詳細監査。
+en: working. Imports and plays through its own xgpsx output driver (OneToOne allocation, playback-only; no native XG PSF writer yet). The 25-track SMD header is preserved and the session's target is xgpsx, not FF9. Open: deep audit.
+ja: 動作します。専用の xgpsx 出力ドライバー（OneToOne 割り当て・再生専用、ネイティブの XG PSF 書き出しは未対応）で取り込み・再生します。25 トラックの SMD ヘッダーは保持され、対象は FF9 ではなく xgpsx です。残項目: 詳細監査。
 
 ### Final Fantasy Tactics PSX — ファイナルファンタジー タクティクス PS1
 en: working. Same SMD grammar as Xenogears with the dwds bank variant (byte-offset ptBody/ptLoop, six-byte envelopes). Verified on two songs (Character Making 21 tracks / 578 notes; Decisive Battle 17 tracks / 2,931 notes); the Xenogears corpus is unchanged. Open: no FFT writer (imports target the FF9 driver).

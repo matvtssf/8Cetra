@@ -1,5 +1,7 @@
 #include "akseq/hub/multisample_bake.h"
 
+#include "akseq/config/driver.h"  // driverSupportsNativeMultisample: the one shared capability predicate
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -14,23 +16,6 @@
 
 namespace akseq::hub {
 namespace {
-
-[[nodiscard]] std::string toLowerAscii(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (const char ch : s) {
-    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-  }
-  return out;
-}
-
-[[nodiscard]] bool startsWithAny(std::string_view s,
-                                 std::initializer_list<std::string_view> prefixes) {
-  for (const std::string_view prefix : prefixes) {
-    if (s.rfind(prefix, 0) == 0) return true;
-  }
-  return false;
-}
 
 [[nodiscard]] int parseTrailingProgramIndex(std::string_view id) {
   const std::size_t colon = id.rfind(':');
@@ -167,17 +152,9 @@ struct SplitSlot {
 }  // namespace
 
 bool driverSupportsNativeMultisample(std::string_view targetDriverId) {
-  const std::string lower = toLowerAscii(targetDriverId);
-  if (lower.empty()) return false;
-  if (lower == "ff4ds" || lower == "ds" || lower.ends_with("_ds") || lower.ends_with("-ds")) {
-    return true;
-  }
-  if (startsWithAny(lower,
-                    {"ff8", "ff9", "ffx", "n64", "z64", "usf", "oot", "gc", "wii", "jaudio", "nds",
-                     "nitro", "2sf", "sf2", "it", "midi"})) {
-    return true;
-  }
-  return false;
+  // THE PREDICATE LIVES IN config/driver.h so the instrument-capability table's compile-time check can
+  // read the same answer (the old copy here answered false for ff3ds/ctds while true for ff4ds/nds).
+  return config::driverSupportsNativeMultisample(targetDriverId);
 }
 
 MultiSampleBakeResult bakeMultiSampleInstrumentsForTarget(const HubScore& input,

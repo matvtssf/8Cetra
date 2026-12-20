@@ -1,5 +1,7 @@
 # 86 — Output targets corrected: FF9 output is reachable, every game targets its own writer, and FF8/FF9 keep their tracks
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 This is the verification companion to `docs/83` (the plugin/allocator design), `docs/85` (the FF8/FF9 output
 round) and `docs/78`/`docs/82` (the measured allocators). It records one round: the user's correction of the
 output drivers after using the build the previous round packaged.

@@ -1,5 +1,7 @@
 # 121 — NDS / Nitro 2SF: container, SDAT, SSEQ, banks and the import plan
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 **Status:** Phase A of the NDS/Nitro round, 2026-10-21. This is the format-and-behaviour reference the
 round's implementation follows; it is a research document, not an implementation record. The only product
 code it describes as landed is the PSF-family container extension of §1.4 (landed earlier in this round)

@@ -248,15 +248,66 @@ void testFf4GainExplanation() {
   }
 }
 
-void testKeySplitAgreesWithTheRegistryFlag() {
+void testKeySplitAgreesWithMultisampleCapability() {
   for (const akseq::config::MusicSystemDriver& driver : akseq::config::drivers()) {
     const DriverInstrumentProfile& profile = akseq::config::instrumentProfileFor(driver);
     const bool native =
         profile.method(InstrumentEffect::KeySplit, InstrumentKind::Melodic).storage ==
         EffectStorage::NativeInstrumentData;
-    CHECK(native == driver.multisample, "key-split storage agrees with the registry's multisample flag",
-          std::string(driver.id), driver.multisample ? "native" : "baked");
+    // The hub's capability predicate, NOT the AKAO-only `MusicSystemDriver::multisample` flag: the
+    // modal's summary prints driverSupportsNativeMultisample, so the table must agree with that. (The
+    // flag is true for FF8/FF9 only; the modal said "native multi-sample" beside a BAKED KeySplit row for
+    // N64/IT/GC/FFX/DS.)
+    const bool capability = akseq::config::driverSupportsNativeMultisample(driver.id);
+    CHECK(native == capability, "key-split storage agrees with driverSupportsNativeMultisample",
+          std::string(driver.id), capability ? "native" : "baked");
   }
+  CHECK(!akseq::config::driverSupportsNativeMultisample("ff7"),
+        "FF7 is still one sample per articulation", "false", "false");
+  CHECK(akseq::config::driverSupportsNativeMultisample("n64") &&
+            akseq::config::driverSupportsNativeMultisample("it") &&
+            akseq::config::driverSupportsNativeMultisample("gc") &&
+            akseq::config::driverSupportsNativeMultisample("ffx") &&
+            akseq::config::driverSupportsNativeMultisample("ff3ds") &&
+            akseq::config::driverSupportsNativeMultisample("ctds") &&
+            akseq::config::driverSupportsNativeMultisample("ff4ds") &&
+            akseq::config::driverSupportsNativeMultisample("nds"),
+        "every native multi-sample driver family answers true (DS rows included)", "some false",
+        "all true");
+}
+
+void testEffectApplicationFollowsTheOutputWriter() {
+  // THE MODAL NO LONGER ASKS canBakeFor() ("can this build insert AKAO VERSION_1_0 bake bytes?"), which
+  // answered "no encoder" for every driver that writes its own format. The verdict is the output-writer
+  // registry: a writable writer is an encoder (FF8/FF9, the SNES families, N64, IT, ...); a read-only
+  // writer is playback-only (GC, XG, Capcom V3); no writer at all is noEncoder (NES, the PSX source-only
+  // rows, NDS, ...). Pin the drivers the user actually sees.
+  const auto wordFor = [](const char* id) {
+    const DriverInstrumentProfile* profile = akseq::config::instrumentProfileForDriver(id);
+    if (profile == nullptr) return std::string("missing");
+    return std::string(akseq::config::instrumentEffectApplicationWord(
+        akseq::config::instrumentEffectApplication(
+            id, *profile, InstrumentKind::Melodic)));
+  };
+  for (const char* id : {"ff7", "ff8", "ff9", "ff4", "ff5", "ff6", "ct", "rd", "smw", "sd2",
+                         "sd3", "smrpg", "lufia1", "lufia2", "ffx", "n64", "it"}) {
+    CHECK(wordFor(id) == "encoded", "a registered writable writer is an encoder, not 'no encoder'", id,
+          "encoded");
+  }
+  for (const char* id : {"gc", "xgpsx", "capcomv3"}) {
+    CHECK(wordFor(id) == "playbackOnly", "a read-only output driver is playback-only", id,
+          "playbackOnly");
+  }
+  for (const char* id : {"ff1", "ff5psx", "pe", "nds", "ff3ds", "fftpsx"}) {
+    CHECK(wordFor(id) == "noEncoder", "a driver with no writer has no encoder", id, "noEncoder");
+  }
+  CHECK(wordFor("n64") != "noEncoder", "N64 does NOT claim to play/export through the FF7 stream", "n64",
+        "encoded");
+  CHECK(std::string(akseq::config::instrumentEffectApplicationWord(
+            akseq::config::InstrumentEffectApplication::Encoded)) == "encoded" &&
+            std::string(akseq::config::instrumentEffectApplicationWord(
+                akseq::config::InstrumentEffectApplication::PlaybackOnly)) == "playbackOnly",
+        "the readback words are stable", "encoded/playbackOnly", "encoded/playbackOnly");
 }
 
 void testPlanAndKeys() {
@@ -583,7 +634,8 @@ int main() {
   testFf7DrumsAreInstruments();
   testSnesAndNesCommands();
   testFf4GainExplanation();
-  testKeySplitAgreesWithTheRegistryFlag();
+  testKeySplitAgreesWithMultisampleCapability();
+  testEffectApplicationFollowsTheOutputWriter();
   testPlanAndKeys();
   testVolumeGainLaw();
   testRegionLookup();

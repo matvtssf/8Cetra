@@ -1,5 +1,7 @@
 # 164 — The driver lists are release-ordered, with the system before the game
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 **User request, 2026-11-08:**
 
 > please reorder the output driver dropdown lists to match their release orders (you don't need to put the

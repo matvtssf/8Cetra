@@ -1,5 +1,7 @@
 # 79 — FF8 drum records carry per-key attenuation, pan and reverb-on (and the driver consumes all three)
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 **Status: research (§79.0-§79.12) plus two later sections.** The user's request for the research round was
 *"don't fix this, only research the driver and use the PSF MCP to confirm if possible"*, so §79.0-§79.12 are
 the measurement, the model options and the corrections to the existing FF8 docs. **§79.13 records the

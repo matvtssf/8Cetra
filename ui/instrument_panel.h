@@ -354,9 +354,10 @@ class InstrumentPanel : public QWidget {
   // The running driver (the shell's fact) and its capability profile; never inferred from the song.
   [[nodiscard]] QString runningDriverId() const;
   [[nodiscard]] const akseq::config::DriverInstrumentProfile& runningProfile() const;
-  // The APPLICATION verdict for the RUNNING driver: "native" when every destination row is instrument data,
-  // "importBake" when the conversion writes the leftovers into a stream this build encodes, and "noEncoder"
-  // otherwise. The modal states the same rule for a selectable target.
+  // The APPLICATION verdict for the RUNNING driver, from the output-writer registry: "native" when every
+  // destination row is instrument data, "encoded" when a writable output writer exists, "playbackOnly" for
+  // a read-only output writer, and "noEncoder" otherwise. The modal states the same rule for a selectable
+  // target (config::instrumentEffectApplication).
   [[nodiscard]] QString applicationName() const;
   // Open the EFFECT DESTINATIONS modal for the currently selected kind.
   void openDestinationsDialog();

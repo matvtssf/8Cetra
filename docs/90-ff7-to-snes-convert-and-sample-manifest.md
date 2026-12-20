@@ -1,5 +1,7 @@
 # 90 — The Convert path: FF7's samples through the FF4/FF5/FF6 drivers, and the SPC sample manifest
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 **Status: implemented and verified (2026-10-19).** The user's scenario 1 is fixed end to end: opening an
 FF7 song under the FF4, FF5 or FF6 output driver and answering the mapping modal's **Convert Original**
 now plays the FF7 sample library (converted to BRR) through the target driver, and the exported `.spc`

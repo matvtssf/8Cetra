@@ -1,5 +1,7 @@
 # 119 — The Xenogears (Square SMD/WDS) input driver, implemented
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 **Round:** 2026-10-21 (same day as the research round that produced
 [118-smd-wds-fft-engine.md](118-smd-wds-fft-engine.md)). **Scope:** implement the driver's input and
 output in the product — decoder, model conversion, sample bank, plugin registration, shell open path,

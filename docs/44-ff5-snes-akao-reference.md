@@ -1,5 +1,7 @@
 # AKAO SNES V3 (Final Fantasy V) — verified reference
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 **Status: research round 1 complete for everything that does not need an executing driver.** Every claim
 below is tagged with the evidence that supports it, and each section names the measurement that produced it.
 

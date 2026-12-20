@@ -1,5 +1,7 @@
 # 74 — The FF9 input driver: implementation plan, reuse map and acceptance tests
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 **Status:** the plan this round implements. It is the FF8 plan's shape (`docs/68`) with FF9's measured
 differences folded in. The measured facts are `docs/69`–`docs/72`; this document is about **code**.
 

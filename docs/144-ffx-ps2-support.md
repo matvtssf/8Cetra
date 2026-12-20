@@ -1,5 +1,7 @@
 # 144 — FFX / PS2-SPU2 support: the implementation record
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 **Executed plan: docs/122-ps2-spu2-support-plan.md (P0–P5).** P0's research report is
 docs/123-ffx-square-ps2-format.md. This document records what the implementation phases landed, the
 measured evidence for each, and the named limits that remain. docs/STATE.md carries the one-page round

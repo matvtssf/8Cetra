@@ -276,6 +276,11 @@ docs/       設計ドシエ — まず docs/README.md を読んでください
 エミュレータではなく再合成器である理由を説明し、`docs/04-verification-and-testing.md` は
 スキップされたテストが決して合格にならないという規則を説明しています。
 
+各ドライバーが実際に何をできるか — どの出力ライターがあるか、どれが再生専用か、再生エンジンと
+ボイス数、マルチサンプル対応、そしてエフェクトの格納先表があらゆる事実をどこから得ているか — は
+[docs/247-effects-destination-capability-audit.md](docs/247-effects-destination-capability-audit.md)
+で監査しています。
+
 ## ライセンス
 
 8Cetra は [MIT ライセンス](LICENSE) で公開されています。

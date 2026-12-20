@@ -406,10 +406,14 @@ instrument.dest.column.carrier = キャリア
 instrument.dest.bakedas = {command} として焼き込み
 instrument.dest.nativeas = ネイティブ: {command}
 #. 格納先の表の下に出る APPLICATION の文。選択中のターゲットに対して 1 つだけ表示します:
-#. ドライバーが楽器データに格納する値、変換時に焼き込まれる値、このビルドが書き出せないドライバー。
+#. すべての値が楽器データにある (native)、書き出し可能な出力ライターがある (encoded)、
+#. 登録された出力ドライバーが再生専用 (playbackOnly)、書き出しライターがない (noEncoder)。
+#. noEncoder の文には、実在する変換先ドライバー ({target}) だけを入れます。FF7 固定ではありません。
 instrument.application.native = これらの値はこのドライバーの楽器データに格納されます
-instrument.application.importBake = このドライバーが格納できない値は、曲の変換時にシーケンスストリームへ焼き込まれます
-instrument.application.noEncoder = このビルドには {driver} の出力エンコーダーがありません - 読み込んだ曲は FF7 ストリームで再生されます
+instrument.application.importBake = このビルドには {driver} 独自の出力エンコーダーがあります - 楽器データに格納できない値は、曲の変換時にこのドライバーのシーケンスストリームへ書き込まれます
+instrument.application.playbackOnly = {driver} はこのビルドでは再生専用の出力ドライバーです - {driver} の出力エンコーダーはなく、ネイティブ書き出しはできません
+instrument.application.noEncoder = このビルドには {driver} の出力エンコーダーがありません
+instrument.application.noEncoderTarget = このビルドには {driver} の出力エンコーダーがありません - 曲は {target} ドライバーへ変換されます
 
 #. 格納先の表を作る 8 個のエフェクト名と 4 つの格納先の語。格納先の語は EffectStorage の値です:
 #. ネイティブの楽器データ、FF7 のシーケンス常駐キット、イベントとしてシーケンスに焼き込む値、
@@ -481,7 +485,7 @@ driver.label = ドライバーモード
 driver.current = 現在のドライバーシステム
 driver.unknown = (不明なドライバー)
 driver.change = 変更
-driver.readonly.note = 読み取り専用の出力ドライバーです。再生専用で、このビルドにはネイティブの書き出し機能がないため、PSF/SPC/IT の書き出しタブは表示されません。
+driver.readonly.note = 読み取り専用の出力ドライバーです。再生専用で、このビルドにはネイティブの書き出し機能がないため、このドライバーへのネイティブ書き出しは表示されません。
 driver.status.current = 現行
 driver.status.future = 将来対応
 driver.status.todo = 未着手
@@ -2738,6 +2742,13 @@ adaptation.reportHeading = リアルタイム適応プランと警告
 driver.cap.alloc.oneToOne = {tracks}トラック / {voices}ボイス（1対1固定割り当て）
 driver.cap.alloc.dynamic = {tracks}トラック / {voices}ボイス（動的・最低優先度ボイス割り当て）
 driver.cap.alloc.unlimited = ソフトウェアミキサー（{tracks}トラック / {voices}ボイス）
+#. トラック数の上限がないハードウェアエンジン（FFX: 48 SPU2 ボイスに maxTracks 0）はソフトウェア
+#. ミキサーではありません。実際の割り当て文言のままトラック数無制限と表示します。
+driver.cap.alloc.dynamicUnlimited = トラック数無制限 / {voices}ボイス（動的・最低優先度ボイス割り当て）
+driver.cap.alloc.oneToOneUnlimited = トラック数無制限 / {voices}ボイス（1対1固定割り当て）
+#. ソフトウェアミキサーの {voices} 欄。実測のノートプールがチャンネル数より広いドライバー
+#. （N64: SM64 は 16 ノート、OoT/MM は 24 ノート）で固定値の代わりに使います。
+driver.cap.voices.range = {min}-{max} 仮想
 driver.cap.monoNoArp = トラック単音（1音/トラック・和音/アルペジオ命令なし。同時発音は別トラックへ分割または明示アルペジオ化が必要）
 driver.cap.polyTracks = トラック内和音対応（1トラック内で複数音を同時発音可能）
 driver.cap.multisample.yes = ネイティブ・マルチサンプル（キー分割楽器）対応

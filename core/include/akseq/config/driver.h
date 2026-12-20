@@ -1135,6 +1135,46 @@ inline constexpr MusicSystemDriver kDrivers[] = {
   return driver.akaoVersion == AkaoVersion::N64Mml || driver.akaoVersion == AkaoVersion::ImpulseTracker;
 }
 
+// DOES THIS DRIVER'S FORMAT CARRY MULTI-SAMPLE, KEY-SPLIT INSTRUMENTS NATIVELY? This is the HUB'S
+// capability question (used by the export multisample bake, the adaptation limits and the effects-
+// destinations capability summary) - a different question from the AKAO-only
+// `MusicSystemDriver::multisample` flag above, which says whether a PlayStation AKAO import may stop
+// baking high-note ProgramChanges. The two agreed while FF8/FF9 were the only multi-sample formats; after
+// the N64/IT/GC/FFX/DS imports they do not. ONE predicate now answers the hub question for both the hub
+// and the instrument-capability table (instrument_standard.cpp's compile-time check), so a row cannot be
+// "native multi-sample" in the capability summary and "BAKED" in the effects-destination table.
+//
+// The list is the formats whose instrument records really carry key zones: FF8/FF9 (V3 AKAO regions),
+// FFX (WD regions), N64 (soundfont TunedSamples), GC/Wii JAS (IBNK regions), Impulse Tracker's keyboard
+// map, and every Nintendo DS SBNK row (ff3ds/ff4ds/ctds/nds - the DS predicate used to answer true only
+// for ff4ds and nds, a same-format disagreement). Aliases (z64/usf/wii/nitro/2sf/sf2/midi) are kept for
+// callers that name a family rather than a catalogue row.
+[[nodiscard]] constexpr bool driverSupportsNativeMultisample(std::string_view driverId) noexcept {
+  if (driverId.empty()) return false;
+  const auto lower = [](char c) constexpr {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+  };
+  const auto same = [&](std::string_view word) constexpr {
+    if (driverId.size() != word.size()) return false;
+    for (std::size_t i = 0; i < word.size(); ++i) {
+      if (lower(driverId[i]) != word[i]) return false;
+    }
+    return true;
+  };
+  const auto startsWith = [&](std::string_view prefix) constexpr {
+    if (driverId.size() < prefix.size()) return false;
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+      if (lower(driverId[i]) != prefix[i]) return false;
+    }
+    return true;
+  };
+  if (same("ff4ds") || same("ff3ds") || same("ctds") || same("nds") || same("ds")) return true;
+  return startsWith("ff8") || startsWith("ff9") || startsWith("ffx") || startsWith("n64") ||
+         startsWith("z64") || startsWith("usf") || startsWith("oot") || startsWith("gc") ||
+         startsWith("wii") || startsWith("jaudio") || startsWith("nitro") || startsWith("2sf") ||
+         startsWith("sf2") || startsWith("midi") || startsWith("it");
+}
+
 // THE HARDWARE OUTPUT CHANNELS a driver's unit feeds. 2 for the software mixers above (one stereo pair);
 // 0 for the console rows, where the number the UI quotes is a hardware VOICE count — calling that an output
 // channel would be a different lie. A caller that prints "2 hardware output channels" asks this, never a

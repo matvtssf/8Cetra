@@ -2410,6 +2410,8 @@ and is NAMED, never skipped by guesswork.
 
 Neither is a format unknown; both are new parsers for a tag container already present in the repo's v1 code path.
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 ## 194.24 The howl octave: the pitch-ratio window was not the game's law (2026-11-21)
 
 The user: *"howl_tamashii_duo.bms has a howl that's playing at the wrong octave and we need to fix why"*. The cause

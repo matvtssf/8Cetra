@@ -1,5 +1,7 @@
 # 189 — The central format and the playback rework: design of record (2026-11-13)
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 **Status: DESIGN OF RECORD + EXECUTION LOG.** This is the design the user's 2026-11-12 direction asked the rework
 session to lead; [docs/188](188-playback-psx-coupling-2026-11-12.md) confirms the mechanisms and deliberately
 proposes none. It implements [docs/120](120-universal-hub-project-and-batch-plan.md) §120.3 and

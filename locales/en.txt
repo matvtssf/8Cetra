@@ -440,11 +440,17 @@ instrument.dest.column.carrier = CARRIER
 #. {command} is the driver's own field name or opcode, untranslated because it is a format fact.
 instrument.dest.bakedas = baked as {command}
 instrument.dest.nativeas = native: {command}
-#. The APPLICATION sentence under the destination table. Exactly one is shown, for the selected target:
-#. values the driver stores natively; values the conversion bakes; or a driver this build cannot write.
+#. The APPLICATION sentence under the destination table. Exactly one is shown, for the selected target,
+#. from the output-writer registry: every value is instrument data ("native"); a writable output writer
+#. exists for this driver so what the instrument data cannot hold is written by its encoder ("encoded",
+#. catalogue key instrument.application.importBake); the registered output driver is read-only/playback
+#. only; or there is no writer under this id, in which case the sentence names the target the registry
+#. really converts to ({target}) - never a hard-coded FF7 stream.
 instrument.application.native = these values are stored in the instrument data of this driver
-instrument.application.importBake = values this driver cannot store are baked into the sequence stream when a song is converted
-instrument.application.noEncoder = this build has no {driver} output encoder - imported songs play through the FF7 stream
+instrument.application.importBake = this build has its own {driver} output encoder - values its instrument data cannot hold are written into its sequence stream when a song is converted
+instrument.application.playbackOnly = {driver} is a playback-only driver in this build - there is no {driver} output encoder, so native export is not available
+instrument.application.noEncoder = this build has no {driver} output encoder
+instrument.application.noEncoderTarget = this build has no {driver} output encoder - its songs are converted to the {target} driver
 
 #. The eight effect names and the four storage words the destination table is built from. The storage
 #. words are the EffectStorage values: native instrument data, FF7's sequence-resident kit, a value baked
@@ -543,7 +549,7 @@ driver.label = DRIVER MODE
 driver.current = Current Driver System
 driver.unknown = (unknown driver)
 driver.change = Change
-driver.readonly.note = Read-only output driver: playback only. This build has no native writer for it, so its PSF/SPC/IT export tab is not offered.
+driver.readonly.note = Read-only output driver: playback only. This build has no native writer for it, so no native export is offered for this driver.
 driver.status.current = CURRENT
 #. Shown beside the driver that this build plays.
 driver.status.future = FUTURE
@@ -2976,6 +2982,13 @@ adaptation.reportHeading = Live Adaptation Plan & Warnings
 driver.cap.alloc.oneToOne = {tracks} tracks / {voices} voices (1:1 fixed track-to-voice mapping)
 driver.cap.alloc.dynamic = {tracks} tracks / {voices} voices (dynamic lowest-priority voice allocation)
 driver.cap.alloc.unlimited = Software mixer ({tracks} tracks / {voices} voices)
+#. A hardware engine with NO architectural track ceiling (FFX: maxTracks 0 over 48 SPU2 voices) is not a
+#. software mixer - these keep the real allocation wording with an unlimited track count.
+driver.cap.alloc.dynamicUnlimited = Unlimited tracks / {voices} voices (dynamic lowest-priority voice allocation)
+driver.cap.alloc.oneToOneUnlimited = Unlimited tracks / {voices} voices (1:1 fixed track-to-voice mapping)
+#. The {voices} slot of the software-mixer line when the driver's engine has a MEASURED note pool wider
+#. than its channel count (N64: SM64 16 notes, OoT/MM 24) instead of one fixed number.
+driver.cap.voices.range = {min}-{max} virtual
 driver.cap.monoNoArp = Monophonic per track (1 note/track; no native chord or arpeggio opcode — overlapping notes must be split across tracks or arpeggiated explicitly)
 driver.cap.polyTracks = Polyphonic tracks supported (multiple simultaneous notes per track)
 driver.cap.multisample.yes = Native multi-sample key-split instruments

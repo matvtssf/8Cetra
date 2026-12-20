@@ -1,5 +1,7 @@
 # 195 — GameCube / Wii JAudio input driver — fact sheet (2026-11-14)
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 Copied from `library/drivers/fact-sheet.md`; the design of record for the catalogue row, the report lines
 and the tests. Research: `docs/194-gamecube-jaudio-driver.md`. Evidence tags: `[V]` measured in this
 workspace, `[C]` community/other-implementation claim, `[?]` open. Nothing in the driver may default a

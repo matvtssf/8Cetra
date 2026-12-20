@@ -12,6 +12,7 @@
 
 #include "akseq/config/driver.h"
 #include "akseq/config/instrument_standard.h"
+#include "akseq/driver/registry.h"  // outputDriverById: is there a real writer behind the target id?
 
 #include <cstddef>
 
@@ -389,57 +390,55 @@ constexpr DriverInstrumentProfile kPe = makeProfile(
 // B4/B8/BC family, which is also software, so no instrument-standard row is needed for it.
 constexpr DriverInstrumentProfile kCtDs = makeProfile(
     "ctds", false,
-    Methods{baked("0xA3 Volume baked from SSEQ 0xC1/0xD5 + note velocity"),
-            baked("0xAA Pan baked from SSEQ 0xC0"),
+    Methods{baked("SSEQ 0xC1/0xD5 channel volume and note velocity"),
+            baked("SSEQ 0xC0 pan"),
             unsupportedWith("DS has no hardware reverb/echo: the import is dry (no 0xC2 send)"),
-            baked("0xAD AttackRate baked from SSEQ 0xD0 (inverted: DS 127=fast)"),
-            baked("0xB1 SustainRate baked from the SBNK record"),
-            baked("0xBB SustainMode baked from the SBNK record"),
-            baked("0xB2 ReleaseRate baked from SSEQ 0xD3 (inverted, 5-bit)"),
-            baked("0xA1 ProgramChange per SBNK key-split region")},
-    Methods{baked("0xA3 Volume baked from SSEQ 0xC1/0xD5 + note velocity"),
-            baked("0xAA Pan baked from SSEQ 0xC0 and the drum record"),
+            nativeData("SBNK record attack rate (DS 127 = fast; SSEQ 0xD0 can override)"),
+            nativeData("SBNK record sustain rate"),
+            nativeData("SBNK record sustain mode"),
+            nativeData("SBNK record release rate (5-bit; SSEQ 0xD3 can override)"),
+            nativeData("SBNK key-split record (regions)")},
+    Methods{baked("SSEQ 0xC1/0xD5 channel volume and note velocity"),
+            baked("SSEQ 0xC0 pan and the drum record"),
             unsupportedWith("DS has no hardware reverb/echo: the import is dry (no 0xC2 send)"),
-            baked("0xAD AttackRate baked from SSEQ 0xD0 (inverted: DS 127=fast)"),
-            baked("0xB1 SustainRate baked from the SBNK drum record"),
-            baked("0xBB SustainMode baked from the SBNK drum record"),
-            baked("0xB2 ReleaseRate baked from SSEQ 0xD3 (inverted, 5-bit)"),
-            baked("0xA1 ProgramChange per SBNK drum-kit key")});
+            nativeData("SBNK drum record attack rate (DS 127 = fast; SSEQ 0xD0 can override)"),
+            nativeData("SBNK drum record sustain rate"),
+            nativeData("SBNK drum record sustain mode"),
+            nativeData("SBNK drum record release rate (5-bit; SSEQ 0xD3 can override)"),
+            nativeData("SBNK drum-kit record")});
 
 constexpr DriverInstrumentProfile kFf3Ds = makeProfile("ff3ds", false, kCtDs.melodic, kCtDs.drum);
 constexpr DriverInstrumentProfile kFf4Ds = makeProfile("ff4ds", false, kCtDs.melodic, kCtDs.drum);
 // The general Nitro row: same format and same transcode, only the game is unidentified.
 constexpr DriverInstrumentProfile kNds = makeProfile("nds", false, kCtDs.melodic, kCtDs.drum);
 
-// FINAL FANTASY X — SQUARE PS2 / SPU2 (2026-10-21, docs/122/123). The WD REGION records carry the
-// envelope as the hardware ADSR1/ADSR2 words (exactly like the Sony/TOSE/XG records above), so the
-// four envelope effects are baked from the WD side; volume/pan/expression are BGM-stream commands the
-// import bakes into the model (0x22 -> 0xA3, 0x26 -> 0xAA; expression rides 0xA8); key splits are WD
-// regions resolved to a per-note program pick at import (the XG/sony nearest-region rule), which is
-// what the KeySplit slot's text promises. The stream has NO reverb-send command at all — no reverb
-// opcode appears anywhere in the 92-song corpus (docs/123 §123.3), so Reverb is unsupported by
-// measurement, not by omission. The sequence-level ADSR overrides 0x31/0x34/0x35 are consumed and
-// reported as import diagnostics rather than mapped (P3's effect work, docs/123 §123.8 item 5).
+// FINAL FANTASY X — SQUARE PS2 / SPU2 (2026-10-21, docs/122/123; reverb update 2026-10-24).
+// THE TABLE NOW NAMES THE TARGET'S OWN DATA, not the FF7-shaped model an import built:
+//   * WD REGION records carry ADSR1/ADSR2 and the key range → the four envelope rows and KeySplit are
+//     native instrument data (the old rows printed the model's 0xAD.. opcodes, which are not FFX
+//     commands, and the writer now keeps the WD region envelope in the bank);
+//   * volume 0x22, pan 0x26 and the per-track wet send 0x60/0x61 are the BGM stream's own commands
+//     (measured P3 law, square_ps2_export.cpp) → SequenceEvent, NOT "no reverb command". The old
+//     comment said no reverb opcode existed; the corpus has EON broadly and 0x60/0x61 are its send;
+//   * the sequence-level ADSR overrides 0x31/0x34/0x35 are also mapped to the model's ADSR fields.
 constexpr DriverInstrumentProfile kFfx = makeProfile(
     "ffx", false,
-    Methods{baked("0xA3 Volume baked from SquarePS2 0x22 channel volume"),
-            baked("0xAA Pan baked from SquarePS2 0x26 signed pan"),
-            baked("0xC2 send defaulted ON for every track (no reverb opcode exists; the oracle "
-                  "shows the driver managing EON broadly)"),
-            baked("0xAD AttackRate baked from WD region ADSR1"),
-            baked("0xB1 SustainRate baked from WD region ADSR2"),
-            baked("0xBB SustainMode baked from WD region ADSR2 mode"),
-            baked("0xB2 ReleaseRate baked from WD region ADSR2"),
-            baked("0xA1 ProgramChange per WD instrument (regions flattened per key at import)")},
-    Methods{baked("0xA3 Volume baked from SquarePS2 0x22 channel volume"),
-            baked("0xAA Pan baked from SquarePS2 0x26 signed pan"),
-            baked("0xC2 send defaulted ON for every track (no reverb opcode exists; the oracle "
-                  "shows the driver managing EON broadly)"),
-            baked("0xAD AttackRate baked from WD region ADSR1"),
-            baked("0xB1 SustainRate baked from WD region ADSR2"),
-            baked("0xBB SustainMode baked from WD region ADSR2 mode"),
-            baked("0xB2 ReleaseRate baked from WD region ADSR2"),
-            baked("0xA1 ProgramChange per WD drum key (regions flattened per key at import)")});
+    Methods{baked("SquarePS2 0x22 channel volume"),
+            baked("SquarePS2 0x26 signed pan"),
+            baked("SquarePS2 0x60/0x61 per-track wet send"),
+            nativeData("WD region ADSR1 attack"),
+            nativeData("WD region ADSR2 sustain rate"),
+            nativeData("WD region ADSR2 sustain mode"),
+            nativeData("WD region ADSR2 release rate"),
+            nativeData("WD instrument key regions")},
+    Methods{baked("SquarePS2 0x22 channel volume"),
+            baked("SquarePS2 0x26 signed pan"),
+            baked("SquarePS2 0x60/0x61 per-track wet send"),
+            nativeData("WD drum region ADSR1 attack"),
+            nativeData("WD drum region ADSR2 sustain rate"),
+            nativeData("WD drum region ADSR2 sustain mode"),
+            nativeData("WD drum region ADSR2 release rate"),
+            nativeData("WD drum key regions")});
 
 // ---- N-SPC (Nintendo SPC700): ActRaiser / ActRaiser 2 / Super Mario World (docs/132) -----------
 //
@@ -451,8 +450,8 @@ constexpr DriverInstrumentProfile kFfx = makeProfile(
 // names a logical program (BGM base / `$0FE0` lookup), a percussion status byte names a slot.
 constexpr Methods kMelodicNinSpc = {
     baked("$ED/$EE Volume/Fade"), baked("$E1/$E2 Pan/Fade"), baked("$F5/$F6 EchoOn/Off"),
-    baked("slot +1 ADSR1 attack"), baked("slot +2 ADSR2 sustain rate"),
-    baked("slot +2 ADSR2 sustain level"), baked("slot +2 ADSR2 release"),
+    nativeData("slot +1 ADSR1 attack"), nativeData("slot +2 ADSR2 sustain rate"),
+    nativeData("slot +2 ADSR2 sustain level"), nativeData("slot +2 ADSR2 release"),
     baked("$E0 ProgramChange per resolved slot")};
 constexpr DriverInstrumentProfile kActraiser = makeProfile("actraiser", false, kMelodicNinSpc, kMelodicNinSpc);
 constexpr DriverInstrumentProfile kActraiser2 =
@@ -489,8 +488,8 @@ constexpr DriverInstrumentProfile kSd2 = makeProfile(
 // the envelope is the per-SRCN ADSR table (read at import), and $DE names the SRCN-table program.
 constexpr Methods kMelodicSuzukiSnes = {
     baked("$E2 Volume"), baked("$E7 Pan"), baked("$FA/$FB EchoOn/Off"),
-    baked("SRCN table ADSR1 attack"), baked("SRCN table ADSR2 sustain rate"),
-    baked("SRCN table ADSR2 sustain level"), baked("KOFF release"),
+    nativeData("SRCN table ADSR1 attack"), nativeData("SRCN table ADSR2 sustain rate"),
+    nativeData("SRCN table ADSR2 sustain level"), baked("KOFF release"),
     baked("$DE ProgramChange per SRCN-table program")};
 constexpr DriverInstrumentProfile kSd3 = makeProfile("sd3", false, kMelodicSuzukiSnes, kMelodicSuzukiSnes);
 constexpr DriverInstrumentProfile kSmrpg =
@@ -564,88 +563,87 @@ constexpr DriverInstrumentProfile kCapcomV3 = makeProfile(
 
 // ---- IMPULSE TRACKER: THE PC TRACKER (2026-10-24, docs/138) ---------------------------------------
 //
-// IT is the first row in this table that is NOT a console music system: a software mixer on a PC. Its
-// instrument data is rich — a 120-key map to samples, a global/default volume and pan, and three
-// multi-point envelopes — but this build does not PLAY an IT instrument directly: the import bakes every
-// one of those fields into the canonical sequence (docs/140), and the `.it` writer re-expresses the baked
-// model (docs/141). So every row is `SequenceEvent` (a declaration of what the import bakes), the
-// envelope fields name the volume envelope's segments, KeySplit is the per-note 0xA1 program that selects
-// the key map's sample, and `streamWritable` stays false: the writer produces a MODULE from the canonical
-// model, not a native instrument stream the bake could write into. Reverb is `Unsupported` for the user's
-// own reason — "No reverb is used in Impulse Tracker" — and the import emits no send, so a session reads
-// dry rather than showing a leftover preset.
-//
+// IT is the first row in this table that is NOT a console music system: a software mixer on a PC, and a
+// real output target (the `.it` module writer, docs/141, is a registered encoder). The rows below name
+// THE IT FORMAT'S OWN STORAGE, not the FF7-shaped model opcodes the import used to bake into:
+//   * volume and pan are the module's sequence controls (volume column, channel/global volume, Xxx and
+//     the pan envelope) -> SequenceEvent;
+//   * the volume envelope's attack/sustain/release segments and the 120-key sample map belong to the IT
+//     INSTRUMENT (native instrument data; the writer rebuilds each instrument's keyboard map and volume
+//     envelope, docs/141 §1/§3.4a);
+//   * IT has no reverb unit - Unsupported, for the user's own reason "No reverb is used in Impulse
+//     Tracker" - and the import emits no send, so a session reads dry.
 // The melodic and drum rows are identical because IT draws no distinction at the instrument level: a
-// percussion instrument is just an instrument whose key map happens to be a kit, and the same baked
-// volume/pan/envelope/program law applies to it.
+// percussion instrument is just an instrument whose key map happens to be a kit.
 constexpr DriverInstrumentProfile kIt = makeProfile(
     "it", false,
-    Methods{baked("0xA3/0xA8 Volume baked from the volume column + envelope + channel/global volume"),
-            baked("0xAA/0xAB Pan baked from the pan envelope + Xxx / Pxy effect"),
+    Methods{baked("IT volume column / channel and global volume"),
+            baked("IT pan (Xxx, volume-column pan, pan envelope)"),
             unsupportedWith("Impulse Tracker has no reverb unit: the import is dry (no 0xC2 send)"),
-            baked("0xAD AttackRate baked from the volume envelope's attack segment"),
-            baked("0xB1 SustainRate baked from the volume envelope's sustain segment"),
-            baked("0xBB SustainMode baked from the envelope's sustain flag"),
-            baked("0xB2 ReleaseRate baked from the volume envelope's release segment"),
-            baked("0xA1 ProgramChange per key-map region / octave copy")},
-    Methods{baked("0xA3/0xA8 Volume baked from the volume column + envelope + channel/global volume"),
-            baked("0xAA/0xAB Pan baked from the pan envelope + Xxx / Pxy effect"),
+            nativeData("IT instrument volume envelope (attack segment)"),
+            nativeData("IT instrument volume envelope (sustain segment)"),
+            nativeData("IT instrument volume envelope (sustain loop)"),
+            nativeData("IT instrument volume envelope (release segment)"),
+            nativeData("IT instrument keyboard map (sample per key)")},
+    Methods{baked("IT volume column / channel and global volume"),
+            baked("IT pan (Xxx, volume-column pan, pan envelope)"),
             unsupportedWith("Impulse Tracker has no reverb unit: the import is dry (no 0xC2 send)"),
-            baked("0xAD AttackRate baked from the volume envelope's attack segment"),
-            baked("0xB1 SustainRate baked from the volume envelope's sustain segment"),
-            baked("0xBB SustainMode baked from the envelope's sustain flag"),
-            baked("0xB2 ReleaseRate baked from the volume envelope's release segment"),
-            baked("0xA1 ProgramChange per key-map region / octave copy")});
+            nativeData("IT instrument volume envelope (attack segment)"),
+            nativeData("IT instrument volume envelope (sustain segment)"),
+            nativeData("IT instrument volume envelope (sustain loop)"),
+            nativeData("IT instrument volume envelope (release segment)"),
+            nativeData("IT instrument keyboard map (sample per key)")});
 
 // ---- NINTENDO 64: EAD AUDIOSEQ / MUSIC MACRO LANGUAGE (2026-11-08, docs/165-170) --------------------
 //
-// Source-only playback through this build's PlayStation SPU model, exactly like the NDS rows: every field
-// the driver reads is baked into the model by the importer. Volume/pan/reverb are MML channel commands;
-// the envelope is the source's own script + release law measured at import into the PSX ADSR fields
-// (docs/167 section 167.5.2); the instrument selector is resolved through the ABI's operand ranges
-// (instrument / percussion / synthetic wave / font SFX list) and baked as one 0xA1 program per resolved
-// (font, operand, key). The family is also an OUTPUT target, but its writer emits a sequence stream, not
-// an instrument stream, so these rows describe what the import bakes — `streamWritable` stays false.
+// N64's own formats (docs/167 F6/F12, docs/165/166): the MML sequence has native volume / expression /
+// gain, pan and reverb-send commands; the envelope script and the instrument's key zones live in the
+// soundfont/instrument BANK, not in the sequence. Those are the rows below now - not the FF7-shaped model
+// opcodes (0xA3/0xAA/0xC2/0xAD...) the importer used to bake into, which are not N64 bytes at all.
+// N64 is a real output target: its writer (n64_output.cpp) emits the MML sequence, or passes an unedited
+// native anchor through. It writes the SONG PROGRAM ONLY - the bank/set stays the user's original
+// container (docs/167 §167.10) - so bank-resident envelope/key-zone values are the format's storage, and
+// the writer-limitation belongs in the application sentence, not in a false "no encoder / FF7 stream".
 constexpr DriverInstrumentProfile kN64 = makeProfile(
     "n64", false,
-    Methods{baked("0xA3 Volume baked from the MML channel volume (+ UQ4.4 gain)"),
-            baked("0xAA Pan baked from the MML channel/layer pan"),
-            baked("0xC2 send baked from the MML reverb command; the character is the target's preset"),
-            baked("0xAD AttackRate baked from the measured envelope script (PSX field choice)"),
-            baked("0xB1 SustainRate baked from the measured envelope script"),
-            baked("0xBB SustainMode baked from the measured envelope script"),
-            baked("0xB2 ReleaseRate baked from the measured envelope script / release-rate law"),
-            baked("0xA1 ProgramChange per resolved instrument/percussion/wave/SFX operand and key")},
-    Methods{baked("0xA3 Volume baked from the MML channel volume (+ UQ4.4 gain)"),
-            baked("0xAA Pan baked from the MML channel/layer pan"),
-            baked("0xC2 send baked from the MML reverb command; the character is the target's preset"),
-            baked("0xAD AttackRate baked from the measured envelope script (PSX field choice)"),
-            baked("0xB1 SustainRate baked from the measured envelope script"),
-            baked("0xBB SustainMode baked from the measured envelope script"),
-            baked("0xB2 ReleaseRate baked from the measured envelope script / release-rate law"),
-            baked("0xA1 ProgramChange per drum-kit key (drum rows baked at kPercussionProgramBase)")});
+    Methods{baked("MML channel volume / expression / gain (vol, volexp, UQ4.4 gain)"),
+            baked("MML channel/layer pan (pan, panweight)"),
+            baked("MML reverb send (reverb); the room preset gives the character"),
+            nativeData("soundfont instrument envelope script (bank)"),
+            nativeData("soundfont instrument envelope script (bank)"),
+            nativeData("soundfont instrument envelope script (bank)"),
+            nativeData("soundfont instrument envelope script (bank)"),
+            nativeData("soundfont instrument key zones (3 TunedSamples per instrument)")},
+    Methods{baked("MML channel volume / expression / gain (vol, volexp, UQ4.4 gain)"),
+            baked("MML channel/layer pan (pan, panweight)"),
+            baked("MML reverb send (reverb); the room preset gives the character"),
+            nativeData("soundfont drum instrument envelope script (bank)"),
+            nativeData("soundfont drum instrument envelope script (bank)"),
+            nativeData("soundfont drum instrument envelope script (bank)"),
+            nativeData("soundfont drum instrument envelope script (bank)"),
+            nativeData("soundfont percussion instrument keys (bank)")});
 
 // The table, in the registry's own order (ff7, ff8, ff9, ff1..ff6, then the two PlayStation non-AKAO
 // systems and their per-game rows). Order is data so a caller that lists drivers and their profiles
 // cannot put them in two different orders.
 constexpr DriverInstrumentProfile kGc = makeProfile(
     "gc", false,
-    Methods{baked("0xA3 Volume from the bank velocity-region volume (first layer only)"),
-            unsupportedWith("GC pan/expression laws are unmeasured: the import is centred"),
-            unsupportedWith("GC reverb/room table is unmeasured: the import is dry"),
-            unsupported(),
-            unsupported(),
-            unsupported(),
-            unsupported(),
-            baked("0xA1 ProgramChange per IBNK instrument/region")},
-    Methods{baked("0xA3 Volume from the bank velocity-region volume (first layer only)"),
-            unsupportedWith("GC pan/expression laws are unmeasured: the import is centred"),
-            unsupportedWith("GC reverb/room table is unmeasured: the import is dry"),
-            unsupported(),
-            unsupported(),
-            unsupported(),
-            unsupported(),
-            baked("0xA1 ProgramChange per IBNK instrument/region")});
+    Methods{baked("GC DSP volume (sequence volume register / velocity-region volume)"),
+            baked("GC DSP pan (register 3, per voice)"),
+            baked("GC DSP AX AUX room send (clean-room stand-in room; the source states no FX send)"),
+            nativeData("JAS instrument volume oscillator (bank ENVT/OSCT)"),
+            nativeData("JAS instrument volume oscillator (bank ENVT/OSCT)"),
+            nativeData("JAS instrument volume oscillator (bank ENVT/OSCT)"),
+            nativeData("JAS instrument volume oscillator (bank ENVT/OSCT)"),
+            nativeData("IBNK instrument key regions")},
+    Methods{baked("GC DSP volume (sequence volume register / velocity-region volume)"),
+            baked("GC DSP pan (register 3, per voice)"),
+            baked("GC DSP AX AUX room send (clean-room stand-in room; the source states no FX send)"),
+            nativeData("JAS drum volume oscillator (bank ENVT/OSCT)"),
+            nativeData("JAS drum volume oscillator (bank ENVT/OSCT)"),
+            nativeData("JAS drum volume oscillator (bank ENVT/OSCT)"),
+            nativeData("JAS drum volume oscillator (bank ENVT/OSCT)"),
+            nativeData("IBNK percussion key records (PER2/Pmap)")});
 
 constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf1,    kFf2,
                                                  kFf3,    kFf4,     kFf5,    kFf6,    kMmx2,    kMmx1,    kCapcomV3,
@@ -691,20 +689,19 @@ constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexce
   return true;
 }
 
-// A NATIVE INSTRUMENT-DATA CLAIM IS FF8/FF9'S ALONE. VERSION_3_0 and above is where instruments become
-// multisample and drum records carry the three defaults (docs/79 sections 79.2-79.5); below that boundary
-// the bank is one record per sample with no volume/pan/reverb fields. A row that claims otherwise would
-// make the tab show a NATIVE badge for a field no driver can read.
+// A NATIVE INSTRUMENT-DATA CLAIM MUST NAME THE FIELD THAT HOLDS IT. This check used to allow only AKAO
+// V3.0+ because FF8/FF9 were the first formats with per-record fields; today the N64 soundfont bank, the
+// JAS/IBNK bank, the IT instrument, the FFX WD region, the SBNK record and the N-SPC/Suzuki instrument
+// slots all carry their own native fields (the same capability `driverSupportsNativeMultisample` records
+// for key splits). A bare NATIVE badge with no carrier is the dishonest row that remains.
 [[nodiscard]] constexpr bool nativeDataClaimsAreHonest() noexcept {
   for (const DriverInstrumentProfile& profile : kProfiles) {
-    const MusicSystemDriver* driver = driverRowFor(profile.driverId);
-    if (driver == nullptr) continue;
-    const bool isV3 = akaoVersionFamily(driver->akaoVersion) == AkaoVersionFamily::Ps1 &&
-                      driver->akaoVersion >= AkaoVersion::V3_0;
     for (const Methods* methods : {&profile.melodic, &profile.drum}) {
       for (const EffectMethod& method : *methods) {
-        if (method.storage == EffectStorage::NativeInstrumentData && !isV3) return false;
-        if (method.nativeStorage == EffectStorage::NativeInstrumentData && !isV3) return false;
+        if (method.storage == EffectStorage::NativeInstrumentData && method.carrier.empty()) return false;
+        if (method.nativeStorage == EffectStorage::NativeInstrumentData && method.nativeCarrier.empty()) {
+          return false;
+        }
       }
     }
   }
@@ -754,16 +751,18 @@ constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexce
   return true;
 }
 
-// THE KEY-SPLIT ROW IS THE MULTISAMPLE CAPABILITY, and it must agree with the registry's own `multisample`
-// flag: the two descriptions of the same fact are checked against each other rather than trusted.
-[[nodiscard]] constexpr bool keySplitAgreesWithMultisampleFlag() noexcept {
+// THE KEY-SPLIT ROW IS THE MULTISAMPLE CAPABILITY, and it must agree with the hub's own predicate.
+// It used to compare against `MusicSystemDriver::multisample`, which is the narrower AKAO-only import
+// flag (true for FF8/FF9 only); the capability the modal's summary prints and the export bake uses is
+// `driverSupportsNativeMultisample` (FF8/FF9/FFX/N64/GC/IT/DS). Check against that one - one source of
+// truth, so the summary cannot say "native multi-sample" while the table says BAKED (or vice versa).
+[[nodiscard]] constexpr bool keySplitAgreesWithMultisampleCapability() noexcept {
   for (const DriverInstrumentProfile& profile : kProfiles) {
-    const MusicSystemDriver* driver = driverRowFor(profile.driverId);
-    if (driver == nullptr) continue;
+    if (driverRowFor(profile.driverId) == nullptr) continue;
     const bool native =
         profile.melodic[static_cast<std::size_t>(InstrumentEffect::KeySplit)].storage ==
         EffectStorage::NativeInstrumentData;
-    if (native != driver->multisample) return false;
+    if (native != driverSupportsNativeMultisample(profile.driverId)) return false;
   }
   return true;
 }
@@ -772,8 +771,8 @@ static_assert(profilesCoverTheRegistry(),
               "a driver in config::drivers() has no DriverInstrumentProfile (or a profile names no "
               "driver): every music system must answer where its instrument effects live");
 static_assert(nativeDataClaimsAreHonest(),
-              "a driver claims NativeInstrumentData outside AKAO VERSION_3_0+: only FF8/FF9 instrument "
-              "records carry volume, pan, reverb and per-region envelope fields (docs/79 sections 79.2-79.5)");
+              "a driver claims NativeInstrumentData without naming the field that holds it: every NATIVE "
+              "row must carry the driver's own record/field name");
 static_assert(sequenceInstrumentClaimsAreHonest(),
               "a driver claims a sequence-resident instrument record outside AKAO VERSION_1_0: the 0xEC "
               "drum kit is FF7's mechanism only (docs/12 section 8, docs/77 section 2)");
@@ -784,8 +783,8 @@ static_assert(v3MelodicPanReverbAreBaked(),
               "FF8/FF9 melodic regions carry no pan and no reverb (docs/79 section 79.5): those rows must "
               "stay Unsupported-natively and baked, and a row claiming otherwise makes the tab promise a "
               "field the driver's voice setup never reads");
-static_assert(keySplitAgreesWithMultisampleFlag(),
-              "the key-split storage row and MusicSystemDriver::multisample describe the same capability "
+static_assert(keySplitAgreesWithMultisampleCapability(),
+              "the key-split storage row and driverSupportsNativeMultisample describe the same capability "
               "and disagree: fix one of them rather than leaving two sources of truth");
 
 }  // namespace
@@ -846,6 +845,44 @@ const char* effectStorageNameKey(EffectStorage storage) noexcept {
     case EffectStorage::Unsupported: return "instrument.storage.unsupported";
   }
   return "instrument.storage.unsupported";
+}
+
+InstrumentEffectApplication instrumentEffectApplication(std::string_view driverId,
+                                                        const DriverInstrumentProfile& profile,
+                                                        InstrumentKind kind) noexcept {
+  // WHAT THE INSTRUMENT DATA HOLDS: every row native (or FF7's sequence-resident 0xEC kit) means there is
+  // nothing to bake, whatever the writer situation. This branch is unreachable for the current profiles
+  // (every driver has at least one stream-level effect) but the rule is not "FF7-only" and must stay
+  // honest if a driver with a complete instrument standard joins the table.
+  bool allNative = true;
+  const auto plan = planInstrumentEffects(profile, kind);
+  for (const InstrumentEffectPlan& row : plan) {
+    if (row.method.storage != EffectStorage::NativeInstrumentData &&
+        row.method.storage != EffectStorage::SequenceInstrument) {
+      allNative = false;
+      break;
+    }
+  }
+  if (allNative) return InstrumentEffectApplication::Native;
+
+  // THE BUILD'S ACTUAL ENCODER: the output-writer registry, not `streamWritable` (which is specifically
+  // "this build can write the AKAO VERSION_1_0 instrument-bake command bytes into this stream"). A
+  // registered writer with isReadOnly() == false is a real encoder for this target (FF8/FF9/SNES/N64/IT/
+  // FFX/...); a read-only row is playback-only (GC/XG/Capcom V3); no row at all means there is no encoder.
+  const akseq::driver::OutputDriver* writer = akseq::driver::outputDriverById(driverId);
+  if (writer == nullptr) return InstrumentEffectApplication::NoEncoder;
+  if (writer->isReadOnly()) return InstrumentEffectApplication::PlaybackOnly;
+  return InstrumentEffectApplication::Encoded;
+}
+
+const char* instrumentEffectApplicationWord(InstrumentEffectApplication application) noexcept {
+  switch (application) {
+    case InstrumentEffectApplication::Native: return "native";
+    case InstrumentEffectApplication::Encoded: return "encoded";
+    case InstrumentEffectApplication::PlaybackOnly: return "playbackOnly";
+    case InstrumentEffectApplication::NoEncoder: return "noEncoder";
+  }
+  return "noEncoder";
 }
 
 bool regionCoversKey(const InstrumentRegion& region, int key) noexcept {

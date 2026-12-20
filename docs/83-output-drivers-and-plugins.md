@@ -1,5 +1,7 @@
 # 83 — Enabling the FF8/FF9 output drivers: modular drivers, dynamic channel priority, effect mapping and VU meters
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 **Status:** the design this round implements. The research it stands on is already in the tree:
 `docs/78` (FF8's allocator, measured), `docs/82` (FF9's allocator and reserved voices, measured),
 `docs/81` (the FF8/FF9 instrument standard, the driver-capability table and the bake), `docs/80`

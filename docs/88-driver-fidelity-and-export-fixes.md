@@ -1,5 +1,7 @@
 # Driver fidelity and the export/preview corrections
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 Status: written 2026-10-18. §1–§6 are landed and verified. §7 is the driver-faithful playback round opened by
 the user's follow-up report; it records the root cause already fixed and the work in flight, and is filled in
 as each piece is measured.

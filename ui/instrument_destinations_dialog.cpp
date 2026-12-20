@@ -2,8 +2,8 @@
 #include "dialog_chrome.h"
 #include "driver_picker.h"  // driverPickerLabel: "<system> - <game>", the one label every picker composes
 
-#include "akseq/codec/akao/akao_instrument_bake.h"  // canBakeFor - the "importBake" half of the rule
 #include "akseq/config/driver.h"                   // the driver registry: the TARGET picker and the titles
+#include "akseq/driver/registry.h"                 // outputTargetForSource: the REAL conversion destination
 #include "akseq/loc/loc.h"                         // every word in this dialog comes from the catalogue
 
 #include <QAbstractItemView>
@@ -214,37 +214,47 @@ const akseq::config::DriverInstrumentProfile& InstrumentDestinationsDialog::targ
 }
 
 QString InstrumentDestinationsDialog::applicationName() const {
-  // THE THREE ANSWERS, in the order the rule states them: every destination row stored in instrument data
-  // -> "native"; otherwise a stream this build can write -> "importBake"; otherwise "noEncoder". ONE
-  // derivation for the sentence, the summary and the headless check, so they cannot disagree.
-  const auto plan = akseq::config::planInstrumentEffects(targetProfile(), kind_);
-  bool allNative = true;
-  for (const akseq::config::InstrumentEffectPlan& row : plan) {
-    if (row.method.storage != akseq::config::EffectStorage::NativeInstrumentData &&
-        row.method.storage != akseq::config::EffectStorage::SequenceInstrument) {
-      allNative = false;
-      break;
-    }
-  }
-  if (allNative) return QStringLiteral("native");
-  if (akseq::codec::akao::canBakeFor(targetProfile())) return QStringLiteral("importBake");
-  return QStringLiteral("noEncoder");
+  // THE BUILD'S ACTUAL VERDICT, from the output-writer registry (see instrument_standard.h 2b): a
+  // registered writable writer is an encoder even when it writes the driver's own opcodes rather than
+  // FF7's; a read-only writer is playback-only; only a missing writer is "noEncoder". ONE derivation for
+  // the sentence, the summary and the headless check, so they cannot disagree.
+  return QString::fromLatin1(akseq::config::instrumentEffectApplicationWord(
+      akseq::config::instrumentEffectApplication(targetDriverId().toStdString(), targetProfile(), kind_)));
 }
 
 QString InstrumentDestinationsDialog::applicationSentenceFor(const QString& application) const {
   if (application == QLatin1String("native")) {
     return locText("instrument.application.native");
   }
-  if (application == QLatin1String("importBake")) {
-    return locText("instrument.application.importBake");
-  }
-  // THE THIRD SENTENCE NAMES THE DRIVER, from the catalogue title the picker itself displays, so the
-  // sentence and the combo row cannot call it two different things. The title is re-resolved from the
+  // THE REMAINING SENTENCES NAME THE DRIVER, from the catalogue title the picker itself displays, so
+  // the sentence and the combo row cannot call it two different things. The title is re-resolved from the
   // selected id rather than read from the combo, so this function stays usable by the readback.
+  const std::string targetId = targetDriverId().toStdString();
   std::string driverTitle = akseq::loc::tr("driver.unknown");
-  if (const akseq::config::MusicSystemDriver* driver =
-          akseq::config::driverById(targetDriverId().toStdString())) {
+  if (const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(targetId)) {
     driverTitle = akseq::loc::tr(driver->title);
+  }
+  if (application == QLatin1String("encoded")) {
+    // The driver HAS its own encoder; this sentence says what it does with the values its instrument
+    // data cannot hold (the old "importBake" catalogue key is kept).
+    return locText("instrument.application.importBake", {{"driver", driverTitle}});
+  }
+  if (application == QLatin1String("playbackOnly")) {
+    return locText("instrument.application.playbackOnly", {{"driver", driverTitle}});
+  }
+  // NO ENCODER: name the target the registry ACTUALLY converts this driver's songs to (FF7 for the 2A03
+  // rows, FF9 for the PSX source-only systems, SMW for All-Stars, ...). Never the old hard-coded "FF7
+  // stream": it is false for every source whose preferred target is FF9 or its own playback driver.
+  if (const akseq::driver::OutputDriver* destination =
+          akseq::driver::outputTargetForSource(targetId);
+      destination != nullptr && destination->id() != targetId) {
+    if (const akseq::config::MusicSystemDriver* destinationRow =
+            akseq::config::driverById(destination->id());
+        destinationRow != nullptr && !destinationRow->title.empty()) {
+      return locText("instrument.application.noEncoderTarget",
+                     {{"driver", driverTitle},
+                      {"target", akseq::loc::tr(destinationRow->title)}});
+    }
   }
   return locText("instrument.application.noEncoder", {{"driver", driverTitle}});
 }
@@ -252,7 +262,7 @@ QString InstrumentDestinationsDialog::applicationSentenceFor(const QString& appl
 QString InstrumentDestinationsDialog::applicationWordFromLabel() const {
   if (application_ == nullptr) return QStringLiteral("none");
   const QString shown = application_->text();
-  for (const char* word : {"native", "importBake", "noEncoder"}) {
+  for (const char* word : {"native", "encoded", "playbackOnly", "noEncoder"}) {
     if (shown == applicationSentenceFor(QString::fromLatin1(word))) {
       return QString::fromLatin1(word);
     }
@@ -359,6 +369,15 @@ QString InstrumentDestinationsDialog::summary() const {
                     .arg(target_ != nullptr ? target_->count() : 0)
                     .arg(table_ != nullptr ? table_->rowCount() : 0)
                     .arg(applicationWordFromLabel());
+  // THE CAPABILITY SUMMARY is a label the dialog shows, not part of the table. It is read back here too
+  // (newlines folded to " | ") so a headless check can assert the lines the user actually sees - e.g.
+  // the measured N64 note-pool range rather than the old "16 voices".
+  QString capabilities = capabilities_ != nullptr ? capabilities_->text() : QString();
+  capabilities.replace(QLatin1Char('\n'), QLatin1String(" | "));
+  out += QStringLiteral("capabilities=%1\n").arg(capabilities);
+  // The sentence the dialog SHOWS (not a re-derived one): the headless check can prove its wording names
+  // the real conversion target instead of a hard-coded FF7 stream.
+  out += QStringLiteral("applicationSentence=%1\n").arg(application_ != nullptr ? application_->text() : QString());
   for (int row = 0; row < akseq::config::kInstrumentEffectCount; ++row) {
     out += QStringLiteral("effect=%1 storage=%2 carrier=%3\n")
                .arg(cellText(row, 0), cellText(row, 1), cellText(row, 2));

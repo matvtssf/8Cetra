@@ -102,14 +102,36 @@ namespace akseq::ui {
 
   const std::string tracksStr =
       lim.maxTracks > 0 ? std::to_string(lim.maxTracks) : akseq::loc::tr("adaptation.summary.unlimited");
-  const std::string voicesStr =
+  std::string voicesStr =
       lim.maxVoices > 0 ? std::to_string(lim.maxVoices) : akseq::loc::tr("adaptation.summary.unlimited");
 
+  // THE SOFTWARE MIXERS' VOICE NUMBER IS THE MEASURED NOTE POOL, not the source's channel count. The
+  // adaptation limit takes max(budget.channels, playback.voices); for N64 both are 16 while the engine's
+  // measured pool is the per-game note pool (SM64 16, OoT/MM 24), so the old line said "16 voices" for a
+  // machine that sounds up to 24 simultaneous notes (the same fact driverPlayableNote states). IT's 256
+  // virtual voices already come from the playback profile and stay as they are.
+  const bool softwareChannels = drv != nullptr && akseq::config::driverChannelsAreSoftware(*drv);
+  if (softwareChannels) {
+    const akseq::config::VirtualVoiceFacts facts = akseq::config::virtualVoicesForDriver(driverId);
+    if (facts.simultaneousNotesMax > 0 && facts.simultaneousNotesMin < facts.simultaneousNotesMax &&
+        lim.maxVoices < facts.simultaneousNotesMax) {
+      voicesStr = akseq::loc::tr("driver.cap.voices.range",
+                                 {{"min", std::to_string(facts.simultaneousNotesMin)},
+                                  {"max", std::to_string(facts.simultaneousNotesMax)}});
+    }
+  }
+
+  // A ZERO TRACK LIMIT IS NOT A SOFTWARE MIXER. FFX has no architectural track ceiling (maxTracks 0)
+  // over 48 SPU2 voices: the old shared test (`softwareChannels || maxTracks == 0`) printed
+  // "Software mixer (Unlimited tracks / 48 voices)" for it, calling the PS2 SPU2 a host mixer. Use a
+  // separate no-track-ceiling phrasing that keeps the actual engine/allocation word.
   const char* allocKey = "driver.cap.alloc.oneToOne";
-  if ((drv != nullptr && akseq::config::driverChannelsAreSoftware(*drv)) || lim.maxTracks == 0) {
+  if (softwareChannels) {
     allocKey = "driver.cap.alloc.unlimited";
   } else if (!lim.oneToOneVoiceMap) {
-    allocKey = "driver.cap.alloc.dynamic";
+    allocKey = lim.maxTracks == 0 ? "driver.cap.alloc.dynamicUnlimited" : "driver.cap.alloc.dynamic";
+  } else if (lim.maxTracks == 0) {
+    allocKey = "driver.cap.alloc.oneToOneUnlimited";
   }
   const QString allocLine = QString::fromStdString(
       akseq::loc::tr(allocKey, {{"tracks", tracksStr}, {"voices", voicesStr}}));

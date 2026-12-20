@@ -1,5 +1,7 @@
 # 158 — The hub is the editor: one editable model for every input, target-driven effects
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 Date: 2026-11-07. Status: **DECISION RECORD (docs/120 Phase 0 of the edit-model migration).** The Phase 1
 adapters start in the same round this doc lands; later phases are scheduled in §158.4. No product behaviour
 changed by the doc alone.

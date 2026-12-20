@@ -1,5 +1,7 @@
 # 118 — Square SMD/WDS ("FFT engine") PlayStation music: the Xenogears input driver, output-target translation and the effect-lane plan
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer or defaulting to FF9 describe that round, not today: Xenogears now targets its own `xgpsx` playback driver, and 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 **Status: research round, 2026-10-21 (03:00–… Pacific).** This document is the deliverable of the 3AM
 round specified in `scratch/smdwds/3am-smd-wds-research-prompt.md`. It characterises Xenogears' SMD
 sequence + WDS sample-bank engine from the 46 self-contained PSFs in `XGPSX/`, designs the future input

@@ -254,6 +254,15 @@ target_link_libraries(instrument_standard PRIVATE akseq_core)
 target_compile_options(instrument_standard PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME instrument_standard COMMAND instrument_standard)
 
+# THE DRIVER CAPABILITY AUDIT: the effects-destinations modal reads the output-writer registry, the
+# playback profiles, the hub's multisample predicate and the instrument profile. Fixture-free; it prints
+# the live capability matrix and pins the modal's facts (notably: no driver with its own writer may be
+# described as having no output encoder / playing through FF7).
+add_executable(driver_capabilities driver_capabilities.cpp)
+target_link_libraries(driver_capabilities PRIVATE akseq_core)
+target_compile_options(driver_capabilities PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME driver_capabilities COMMAND driver_capabilities)
+
 # The instrument-default bake (codec/akao/akao_instrument_bake.h): which effects a target driver needs
 # baked, the exact AKAO commands, the per-track dedup and the decoded-sequence insertion order. Fixture-free
 # so it runs everywhere; the FF8/FF9 importers' fixture tests prove the same writer on real songs.

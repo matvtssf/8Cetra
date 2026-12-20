@@ -16945,6 +16945,105 @@ std::vector<std::string> MainWindow::uiSelfTest() {
                   ": the system name comes before the game (the user's 2026-11-08 example)");
   }
 
+  // ---- EFFECT DESTINATIONS: THE DETAILS FOLLOW THE BUILD'S REAL DRIVERS (2026-12-20) -------------
+  //
+  // The user's report: "one n64 driver saying it plays through the FF7 driver which isn't true
+  // anymore". The modal used canBakeFor() ("can this build write AKAO V1 bake events?") as its encoder
+  // test, so every driver with its own writer answered "no encoder - play through the FF7 stream".
+  // This block builds the real dialog, selects every driver through its check hook, and asserts the
+  // application word against the output-writer registry; the specific lines pin N64's own writer/engine
+  // and the measured note-pool range, not the old FF7-only text.
+  {
+    const auto all = akseq::config::drivers();
+    InstrumentDestinationsDialog dest(theme_, std::string(akseq::config::kDefaultDriverId),
+                                      akseq::config::InstrumentKind::Melodic, this);
+    const auto summaryWord = [](const QString& summary) {
+      const QString marker = QStringLiteral("application=");
+      const int at = summary.indexOf(marker);
+      if (at < 0) return QString();
+      const int start = at + marker.size();
+      int end = summary.indexOf(QLatin1Char('\n'), start);
+      if (end < 0) end = summary.size();
+      return summary.mid(start, end - start);
+    };
+    int mismatches = 0;
+    QString firstMismatch;
+    bool writableWriterIsNoEncoder = false;
+    for (const akseq::config::MusicSystemDriver& driver : all) {
+      dest.setTargetDriverForCheck(std::string(driver.id));
+      const QString got = summaryWord(dest.summary());
+      const akseq::config::DriverInstrumentProfile* profile =
+          akseq::config::instrumentProfileForDriver(driver.id);
+      const QString expected =
+          profile == nullptr
+              ? QString()
+              : QString::fromLatin1(akseq::config::instrumentEffectApplicationWord(
+                    akseq::config::instrumentEffectApplication(driver.id, *profile,
+                                                               akseq::config::InstrumentKind::Melodic)));
+      if (got != expected) {
+        ++mismatches;
+        if (firstMismatch.isEmpty()) {
+          firstMismatch = QStringLiteral("%1 is '%2', expected '%3'")
+                              .arg(QString::fromLatin1(driver.id.data(),
+                                                       static_cast<int>(driver.id.size())),
+                                   got, expected);
+        }
+      }
+      const akseq::driver::OutputDriver* writer = akseq::driver::outputDriverById(driver.id);
+      if (writer != nullptr && !writer->isReadOnly() && got == QLatin1String("noEncoder")) {
+        writableWriterIsNoEncoder = true;
+      }
+    }
+    out.push_back(QStringLiteral("effect destinations application: %1/%2 driver(s) match the writer registry -> %3%4")
+                      .arg(static_cast<int>(all.size()) - mismatches)
+                      .arg(static_cast<int>(all.size()))
+                      .arg(mismatches == 0 ? QStringLiteral("PASS") : QStringLiteral("FAIL"))
+                      .arg(firstMismatch.isEmpty() ? QString() : QStringLiteral(" ") + firstMismatch)
+                      .toStdString());
+    out.push_back(std::string("effect destinations application: a writable writer is never 'no encoder' -> ") +
+                  (!writableWriterIsNoEncoder ? "PASS" : "FAIL"));
+    const auto wordFor = [&](const char* id) {
+      dest.setTargetDriverForCheck(id);
+      return summaryWord(dest.summary());
+    };
+    dest.setTargetDriverForCheck("n64");
+    const QString n64Summary = dest.summary();
+    const QString n64Word = summaryWord(n64Summary);
+    const bool n64Ok = n64Word == QLatin1String("encoded") &&
+                       !n64Summary.contains(QLatin1String("FF7 stream")) &&
+                       n64Summary.contains(QLatin1String("16-24 virtual voices"));
+    out.push_back(std::string("effect destinations n64: application=") + n64Word.toStdString() + " -> " +
+                  (n64Ok ? "PASS" : "FAIL") +
+                  ": its own N64 MML writer/engine, and the measured 16-24 note pool");
+    const bool encodedOk = wordFor("ff8") == QLatin1String("encoded") &&
+                           wordFor("ff9") == QLatin1String("encoded") &&
+                           wordFor("it") == QLatin1String("encoded") &&
+                           wordFor("ffx") == QLatin1String("encoded") &&
+                           wordFor("smw") == QLatin1String("encoded");
+    out.push_back(std::string("effect destinations writers: ff8/ff9/it/ffx/smw all 'encoded' -> ") +
+                  (encodedOk ? "PASS" : "FAIL"));
+    const bool readOnlyOk = wordFor("gc") == QLatin1String("playbackOnly") &&
+                            wordFor("xgpsx") == QLatin1String("playbackOnly") &&
+                            wordFor("capcomv3") == QLatin1String("playbackOnly");
+    out.push_back(std::string("effect destinations read-only drivers: gc/xgpsx/capcomv3 'playbackOnly' -> ") +
+                  (readOnlyOk ? "PASS" : "FAIL"));
+    dest.setTargetDriverForCheck("ffx");
+    const QString ffxSummary = dest.summary();
+    const bool ffxOk = ffxSummary.contains(QLatin1String("Unlimited tracks / 48 voices")) &&
+                       !ffxSummary.contains(QLatin1String("Software mixer"));
+    out.push_back(std::string("effect destinations ffx: SPU2 with no track ceiling, not a software mixer -> ") +
+                  (ffxOk ? "PASS" : "FAIL"));
+    dest.setTargetDriverForCheck("ff1");
+    const QString ff1Summary = dest.summary();
+    const bool ff1Ok = summaryWord(ff1Summary) == QLatin1String("noEncoder") &&
+                       ff1Summary.contains(QLatin1String("FINAL FANTASY VII"));
+    out.push_back(std::string("effect destinations no-encoder sentence names the real target: ff1 -> ") +
+                  (ff1Ok ? "PASS" : "FAIL") +
+                  (ff1Ok ? std::string() : std::string(" [summary=") +
+                                              ff1Summary.simplified().left(260).toStdString() + "]") +
+                  ": the 2A03 rows convert to FF7, and the sentence names that driver");
+  }
+
   // ---- THE INSTALLED SVG ASSETS (the user's workbench assignments) -------------------------------
   //
   // The user spent an evening assigning replacement SVGs through tools/icon_workbench and asked "any
@@ -18162,8 +18261,15 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   "adaptation.cap.monoPoly", "adaptation.cap.multisample", "adaptation.cap.ram",
   "adaptation.cap.notes", "adaptation.reportHeading",
   "driver.cap.alloc.oneToOne", "driver.cap.alloc.dynamic", "driver.cap.alloc.unlimited",
+  "driver.cap.alloc.dynamicUnlimited", "driver.cap.alloc.oneToOneUnlimited",
   "driver.cap.monoNoArp", "driver.cap.polyTracks", "driver.cap.multisample.yes",
   "driver.cap.multisample.no", "driver.cap.ff9Note", "driver.cap.ramLine",
+  // 2026-12-20 capability audit (docs/247): the software mixers' measured note-pool range and the
+  // output-writer-registry application sentences (encoded / playback-only / no encoder, real target).
+  "driver.cap.voices.range",
+  "instrument.application.native", "instrument.application.importBake",
+  "instrument.application.playbackOnly", "instrument.application.noEncoder",
+  "instrument.application.noEncoderTarget",
   "progress.gc.title", "progress.gc.done", "progress.gc.importing",
   "progress.loading.file", "progress.loading.song", "progress.loading.sfx",
   "progress.loading.folder", "progress.n64.title", "progress.iso.title",

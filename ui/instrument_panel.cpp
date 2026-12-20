@@ -8,7 +8,7 @@
 #include "instrument_destinations_dialog.h"
 #include "value_spin.h"
 
-#include "akseq/codec/akao/akao_instrument_bake.h"  // canBakeFor — the APPLICATION verdict's middle case
+#include "akseq/config/instrument_standard.h"  // instrumentEffectApplication: the pane's own verdict word
 #include "akseq/config/driver.h"                    // the destination modal lists every registered driver
 #include "akseq/config/instrument_catalog.h"        // the session driver's own source definition
 #include "akseq/loc/loc.h"  // akseq::loc::tr — every user-visible word in this pane comes from the catalog
@@ -2947,21 +2947,11 @@ const akseq::config::DriverInstrumentProfile& InstrumentPanel::runningProfile() 
 }
 
 QString InstrumentPanel::applicationName() const {
-  // THE THREE ANSWERS, in the order the shell's rule states them: every destination row stored in
-  // instrument data -> "native"; otherwise a stream this build can write -> "importBake"; otherwise
-  // "noEncoder". One derivation for the summary and for the modal's sentence.
-  const auto plan = akseq::config::planInstrumentEffects(runningProfile(), currentKind());
-  bool allNative = true;
-  for (const akseq::config::InstrumentEffectPlan& row : plan) {
-    if (row.method.storage != akseq::config::EffectStorage::NativeInstrumentData &&
-        row.method.storage != akseq::config::EffectStorage::SequenceInstrument) {
-      allNative = false;
-      break;
-    }
-  }
-  if (allNative) return QStringLiteral("native");
-  if (akseq::codec::akao::canBakeFor(runningProfile())) return QStringLiteral("importBake");
-  return QStringLiteral("noEncoder");
+  // ONE DERIVATION, shared with the dialog: the build's real verdict comes from the output-writer
+  // registry (a writable writer is an encoder even when its opcodes are not FF7's; a read-only writer is
+  // playback-only). One word for the summary and for the modal's sentence.
+  return QString::fromLatin1(akseq::config::instrumentEffectApplicationWord(
+      akseq::config::instrumentEffectApplication(runningDriverId_, runningProfile(), currentKind())));
 }
 
 void InstrumentPanel::setEffectName(const QString& upperName) {

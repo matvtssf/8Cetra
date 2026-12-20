@@ -1,5 +1,14 @@
 # 81 — The FF8/FF9 instrument standard, the driver capability table, and the bake
 
+> **Update 2026-12-20 — effects-destinations capability audit (docs/247).** The output-writer round and the
+> hub landed after this document was written. Its "only AKAO VERSION_1_0 is written", "no native FF8/FF9
+> output driver" and "FF4-6 rows are declarations" statements are **superseded**: 22 output writers are
+> registered today (19 writable, 3 read-only: gc/xgpsx/capcomv3), the destination table names each driver's
+> own storage (N64 MML commands + soundfont bank, IT instrument, JAS/IBNK, WD, SBNK, N-SPC/Suzuki slots) and
+> the application verdict comes from the **output-writer registry** (`native` / `encoded` / `playbackOnly` /
+> `noEncoder`), never `canBakeFor()`. The bake described in §81.3 is unchanged and remains FF7-model-only.
+> Section §81.6 has been annotated item by item; the full audit is docs/247.
+
 **Status: implementation round.** This is the reference for three pieces that now exist together:
 
 * the **instrument standard** — what an FF8 (`VERSION_3_1`) / FF9 (`VERSION_3_2`) instrument actually
@@ -54,10 +63,10 @@ its rationale. `[U]` = not established; listed in §81.6.
 7. **The instrument tab now shows the song's real instruments** for an FF8/FF9 import — slot regions, direct
    arts, the drum kit — and an **EFFECT DESTINATIONS** table for a selectable target driver, which is the
    selection tool made visible. `[C]` (§81.4.3)
-8. **What does not exist**: no native FF8/FF9 output driver (so the `NATIVE` rows describe the format, not a
-   writer); FF7 kit extraction from a loaded song is not wired into the model or the tab; no in-app caller
-   for the decoded-sequence bake; and FF9's exact drum pitch law is not re-derived (the record fields
-   themselves are now driver-confirmed by docs/79 §79.14). §81.6 lists every one.
+8. **What does not exist** *(updated 2026-12-20: FF8/FF9 DO have native output writers now — see docs/247)*:
+   FF7 kit extraction from a loaded song is not wired into the model or the tab; no in-app caller for the
+   decoded-sequence bake; and FF9's exact drum pitch law is not re-derived (the record fields themselves are
+   now driver-confirmed by docs/79 §79.14). §81.6 lists every one.
 
 ---
 
@@ -170,11 +179,17 @@ applies the driver's own `24 + key % 12` read when the table is the twelve-recor
 `DriverInstrumentProfile` (`instrument_standard.h:236-253`) answers two different questions for each of the
 eight effects, in each of the two contexts (melodic instrument, drum kit):
 
-1. **Where the format puts it** — `nativeStorage` / `nativeCarrier`. FF8/FF9 have a real instrument field;
-   FF7 has the sequence-resident `0xEC` kit for drum attenuation and pan (and no reverb); the SNES and NES
-   engines have no instrument-level home at all.
-2. **What this build will do with it** — `storage` / `carrier`. A format's native representation is only
-   useful when a writer for it exists; `streamWritable` says whether this build encodes that driver's stream.
+1. **Where the driver stores it** — `storage` / `carrier`. *(2026-12-20: these are the driver's own facts
+   after the audit — FF8/FF9 regions, the N64 soundfont bank, the JAS/IT/FFX/DS instrument records and each
+   driver's own sequence commands. They are no longer FF7 `0xA3`/`0xAA`/`0xC2`/`0xAD` opcodes copied into
+   every non-FF7 row.)*
+2. **The instrument-record alternative** — `nativeStorage` / `nativeCarrier`, where the format has a native
+   instrument field the build bakes over (FF7's `0xEC` kit for drum attenuation and pan). It equals
+   `storage` when they agree and is `Unsupported` for a purely sequence-baked row.
+
+What THIS BUILD can do with the target (its encoder) is the separate APPLICATION verdict,
+`config::instrumentEffectApplication()`: from the output-writer registry, not `canBakeFor()` and not
+`streamWritable` (which is only the AKAO V1.0 bake gate — docs/247 §247.2).
 
 The two contexts are arrays, not one flat list, because the same driver genuinely answers differently: FF7's
 melodic bank has no volume or pan field, while its drum kit carries both. `[C]`
@@ -191,11 +206,12 @@ melodic bank has no volume or pan field, while its drum kit carries both. `[C]`
 
 `[C]` (`instrument_standard.h:197-214`)
 
-`streamWritable` is one level up and deliberately separate: **only AKAO `VERSION_1_0` is written by this
-build**, so only the FF7 row sets it true. The FF8/FF9/SNES/NES `SequenceEvent` rows are **declarations** of
-what their own command sets would be — not executable bake steps until an encoder for those streams exists.
-A compile-time check enforces that no other row claims a writable stream. `[C]`
-(`instrument_standard.cpp:240-246`, static assert at `:286-288`)
+`streamWritable` is one level up and deliberately separate: **only AKAO `VERSION_1_0` can receive the
+FF7-model instrument-bake command bytes**, so only the FF7 row sets it true. *(Updated 2026-12-20: this is
+not "the build has no encoder for the others". FF8/FF9, the SNES families, N64, IT and FFX each have their
+own registered output writer; the destination modal now asks the output-writer registry through
+`instrumentEffectApplication()`. The old sentence "the FF8/FF9/SNES/NES rows are declarations" is
+superseded — docs/247.)* `[C]` (`instrument_standard.cpp:240-246`, static assert at `:286-288`)
 
 ### 81.2.3 The matrix — melodic instruments
 
@@ -290,11 +306,11 @@ bake skip an effect the stream could carry. `instrument_standard.cpp` therefore 
 | check | refuses |
 |---|---|
 | `profilesCoverTheRegistry()` | a registry driver with no profile, or a profile naming no driver — a new music system cannot be added without answering |
-| `nativeDataClaimsAreHonest()` | `NativeInstrumentData` outside AKAO `VERSION_3_0+` — only FF8/FF9 instrument records carry volume, pan, reverb and per-region envelope fields |
+| `nativeDataClaimsAreHonest()` | *(2026-12-20)* a `NativeInstrumentData` claim with no carrier: every native row must name the driver record/field that holds the value (FF8/FF9, N64, IT, GC, FFX, DS, N-SPC, Suzuki all have native fields) |
 | `sequenceInstrumentClaimsAreHonest()` | `SequenceInstrument` outside AKAO `VERSION_1_0` — the `0xEC` kit is FF7's mechanism only |
 | `writableStreamsAreImplemented()` | a driver claiming a writable stream while the build has no encoder for it |
 | `v3MelodicPanReverbAreBaked()` | an FF8/FF9 melodic pan/reverb row claiming a native field the voice setup never reads |
-| `keySplitAgreesWithMultisampleFlag()` | the key-split row and `MusicSystemDriver::multisample` disagreeing — two sources of truth for one capability |
+| `keySplitAgreesWithMultisampleCapability()` | the key-split row and `driverSupportsNativeMultisample` disagreeing — two sources of truth for one capability (FF8/FF9/FFX/N64/GC/IT/DS are native) |
 
 The checks read the **registry's own `akaoVersion`** (`config::driver.h`) rather than driver ids, so a renamed
 id cannot quietly pass them. `[C]` (`instrument_standard.cpp:172-198`)
@@ -489,7 +505,7 @@ data: `[C]`/`[D]` (`akao_instrument_bake.h:129-155`; docs/79 §79.7.2)
 | **No key-split/region-map bake** | making a note play a different sample means creating a bank program and an `0xA1` change — the converter's job, and the FF8/FF9 importers already do it (docs/68 §68.4). The bake counts it zero; the profile row exists only so the tab can say so. | [C] `akao_instrument_bake.cpp:35-38`; docs/68 §68.4 |
 | **The envelope's other three digits stay the articulation's** | the bake writes attack rate + attack shape, sustain rate, sustain mode and release rate. The **decay rate, sustain level and release mode** have no `InstrumentEnvelope` field and are left to whatever articulation is in force. **Convert-original is exact**: the synthesized bank's register was composed from the same art and the sequence overrides it with identical digits. **Arranged to a host FF7 bank, those three digits are the HOST program's** — the user's envelope survives for attack/sustain/release, while the decay/sustain-level/release shape is the host articulation's. Named rather than approximated. `[D]` (the bake's own `0xAD`/`0xB7`/`0xB1`/`0xBB`/`0xB2` set, §81.3.2) |
 | **The attack SHAPE is composed, not raw** | a region/record byte whose bit 7 is clear still plays an exponential attack when the articulation's ADSR1 bit 15 is set (the voice setup ORs it in — docs/62 §9.3). The bake therefore splits the COMPOSED ADSR1/ADSR2 pair (`envelopeFromComposedRegisters`) and carries the composed shape: that is what makes the convert-original trace equal the source register exactly, and it is not an approximation of the record byte. The corpus never sets a region's bit 7 (values 0,24,43,44,48,51,52,53,58), so on the measured songs the split's attack equals the record's own byte. `[M]` docs/62 §9.3; `[C]` `instrument_standard.h` `envelopeFromComposedRegisters` |
-| **Only AKAO `VERSION_1_0` is writable** | `canBakeFor` requires `streamWritable` **and** the registry's version being `VERSION_1_0`; a baked FF5 command written as an FF7 byte would sound plausible in this player and be wrong the moment the file left it. | [C] `akao_instrument_bake.cpp:423-436` |
+| **Only AKAO `VERSION_1_0` can receive this bake** *(2026-12-20: this is the bake's limit, not a statement that no other writer exists — docs/247)* | `canBakeFor` requires `streamWritable` **and** the registry's version being `VERSION_1_0`; a baked FF5 command written as an FF7 byte would sound plausible in this player and be wrong the moment the file left it. Each other writer has its own encoder and its own effect rows. | [C] `akao_instrument_bake.cpp:423-436` |
 | **No per-voice anything** | FF7's stream has no per-voice pan or EON command in this model; values are track state by construction. The model can express a per-record intent, not its per-voice reproduction. | [C]/[D] |
 | **A missing map is not an error** | a key outside every region gets the neutral answer (unity volume, inherit pan/reverb, no envelope). An FF4-FF7 instrument is one sample over the whole keyboard and carries no defaults, so the bake leaves the track alone. | [C] `instrument_model.cpp:297-301` |
 
@@ -1012,10 +1028,12 @@ track and was not rebuilt by this change; only `ff8_import`/`ff9_import` were re
    from the layout. What remains `[U]` is the **exact drum pitch law**: record `+1` reaches the pitch
    calculator, but the cent-level result was not re-derived (docs/79 §79.14.10 item 1), and the exact
    `player+0x5E` pan-bias behaviour (item 2 there) is unmeasured. `[U]`
-2. **No native FF8/FF9 output driver.** The `NATIVE` rows in §81.2 describe the formats' storage; no writer
-   for those streams exists in this build, and `streamWritable` is false for both. The instrument tab says
-   so in its application sentence ("this build has no {driver} output encoder"), and `canBakeFor` refuses
-   them rather than writing FF7 bytes under their names.
+2. **~~No native FF8/FF9 output driver.~~ (SUPERSEDED 2026-12-20 — docs/247.)** FF8 (VERSION_3_1 MiniPSF
+   overlay) and FF9 (self-contained VERSION_3_2 PSF) each have a registered writable output writer since the
+   output-driver round. The instrument tab now says "this build has its own … output encoder" for them. What
+   remains true is narrower: `canBakeFor` still only inserts AKAO VERSION_1_0 bytes, so the FF7-model bake
+   refuses FF8/FF9 rather than writing FF7 bytes under their names; the destination modal's verdict no
+   longer uses that test.
 3. **FF7 kit extraction from a loaded song is not wired into the model or the tab.** The `0xEC` kit records
    can be read (`player.cpp:284-308`) and the model type can hold them, but nothing populates
    `Instrument::drumRecords` from a decoded FF7 sequence, so the tab cannot yet edit an FF7 kit. When that
@@ -1048,9 +1066,10 @@ track and was not rebuilt by this change; only `ff8_import`/`ff9_import` were re
    appear in the source set with the same program). Keeping both is deliberate (docs/68 §68.5 needs the
    projection; a future output driver needs the source), but a change to one must be checked against the
    other.
-10. **FF4/FF5/FF6 command rows are declarations, not writers.** Their carriers come from docs/77's
-    form-verified tables, and a future SNES output driver would have to write them; this build only has the
-    FF7 encoder. `streamWritable` false is the fact the pane shows.
+10. **~~FF4/FF5/FF6 command rows are declarations, not writers.~~ (SUPERSEDED 2026-12-20 — docs/247.)**
+    FF4, FF5, FF6, CT, RD, the SD2/Suzuki/Lufia/N-SPC families and N64/IT/FFX all have registered output
+    writers now. The carriers are their own commands/fields; the modal's APPLICATION word is "encoded".
+    `streamWritable=false` only says the FF7-model instrument-bake opcodes cannot be written into them.
 11. **The converter bake is complete for every field the model carries, and exact in convert-original.** A
     converted FF8/FF9 song inherits every limitation in items 5-6 (the record defaults become track state in
     the FF7 stream). The instrument **envelope is now baked on every note path** (§81.4.2): convert-original is

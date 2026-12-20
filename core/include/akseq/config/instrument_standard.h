@@ -41,14 +41,21 @@
 //
 // So every effect has two facts, and they are different questions:
 //
-//   1. WHERE THE FORMAT PUTS IT - `nativeStorage`/`nativeCarrier`. FF8/FF9 have a real instrument field;
-//      FF7 has the sequence-resident `0xEC` kit for attenuation and pan (no reverb); the SNES and NES
-//      engines have no instrument-level home at all.
-//   2. WHAT THIS BUILD WILL DO WITH IT - `storage`/`carrier`. A format's native representation is only
-//      useful when there is a writer for it. This build's only output stream is AKAO VERSION_1_0 (the
-//      FF7 driver), so before an FF8/FF9 output driver exists the answer is "bake it as the FF7 command",
-//      and `DriverInstrumentProfile::streamWritable` is what says so. A future FF8 output driver changes
-//      one flag and one storage row, not a chain of call sites.
+//   1. WHERE THE VALUE LIVES - `storage`/`carrier`: the driver's own record/field (NATIVE), FF7's
+//      sequence-resident 0xEC kit (SEQUENCE KIT), a sequence command (BAKED - the driver's own opcode, or
+//      for a source-only format with no writer the canonical-model command its import bakes), or
+//      UNSUPPORTED when the format cannot carry it. AFTER THE OUTPUT-WRITER ROUND (audit 2026-12-20)
+//      THESE ARE THE TARGET FORMAT'S OWN FACTS: FF8/FF9 regions, the N64 soundfont bank, the JAS/IT/FFX/
+//      DS instrument records and each driver's own sequence commands - not FF7 opcodes copied into every
+//      row. The modal's capability summary and its table therefore agree (see
+//      `driverSupportsNativeMultisample` for the key-split check).
+//   2. WHERE THE FORMAT'S INSTRUMENT RECORD COULD STORE IT INSTEAD - `nativeStorage`/`nativeCarrier`,
+//      when that differs from the build's storage (FF7's drum attenuation/pan in its 0xEC kit). Equal for
+//      an ordinary row, both UNSUPPORTED for a purely sequence-baked row.
+//
+// `streamWritable` is now a NARROW fact: only AKAO VERSION_1_0 (FF7) can receive the FF7-model
+// instrument-bake command bytes (`canBakeFor`). It is NOT "does this build have an encoder" - that is
+// answered live from the output-writer registry by `instrumentEffectApplication()` below.
 //
 // The profile is DATA, not a switch statement, for the same reason `config/driver.h` is a table: the
 // claim and its justification sit beside each other, a test can iterate every driver, and a driver cannot
@@ -288,16 +295,21 @@ enum class EffectStorage : std::uint8_t {
 };
 
 struct EffectMethod {
-  // WHAT THIS BUILD WILL DO. A native row here means the build can write that representation today.
+  // WHERE THE SELECTED DRIVER STORES THE EFFECT: its own instrument data, FF7's sequence-resident kit, a
+  // sequence command, or nowhere. NATIVE means the driver's own record/field carries it (FF8/FF9 region,
+  // N64 soundfont, JAS/IT/FFX/DS instrument record, N-SPC/Suzuki slot); BAKED means the driver's own
+  // stream command (or, for a source-only format with no writer, the canonical-model command its import
+  // bakes). See the header's 2b block for what THIS BUILD can do with the target (the output writer).
   EffectStorage storage = EffectStorage::Unsupported;
   // The driver's own field or command, UNTRANSLATED because it is a format fact ("0xAA Pan",
   // "region +7 volume"). Empty for Unsupported.
   std::string_view carrier;
 
-  // WHAT THE FORMAT ITSELF CAN CARRY, when that differs from what this build does. For FF7 drums: the
-  // format stores attenuation and pan in the `0xEC` kit, while this build bakes them as `0xA3`/`0xAA`
-  // until the kit writer exists. For FF8/FF9 melodic pan/reverb: the format has no field (Unsupported)
-  // and the build bakes them. `nativeStorage == storage` when they agree, which is the ordinary case.
+  // THE INSTRUMENT-RECORD ALTERNATIVE, when it differs from `storage`. For FF7 drums: the format stores
+  // attenuation and pan in the `0xEC` kit, while the build bakes them as `0xA3`/`0xAA` until the kit
+  // writer exists; the modal's tooltip shows this native alternative. FF8/FF9 melodic pan/reverb are
+  // SequenceEvent with nativeStorage Unsupported (the melodic region has no such field). Equal to
+  // `storage` when they agree, which is the ordinary case after the 2026-12-20 audit.
   EffectStorage nativeStorage = EffectStorage::Unsupported;
   std::string_view nativeCarrier;
 
@@ -314,9 +326,10 @@ struct DriverInstrumentProfile {
   std::string_view driverId;  // matches MusicSystemDriver::id
   std::array<EffectMethod, kInstrumentEffectCount> melodic{};
   std::array<EffectMethod, kInstrumentEffectCount> drum{};
-  // Whether this build can WRITE this driver's sequence stream. Only AKAO VERSION_1_0 (the FF7 driver) is
-  // written here today; the FF8/FF9/SNS/NES rows describe formats whose output drivers do not exist yet,
-  // which is why their SequenceEvent rows are declarations rather than executable bake steps.
+  // WHETHER THIS STREAM CAN RECEIVE THE FF7-MODEL INSTRUMENT-BAKE COMMAND BYTES (`canBakeFor`): true for
+  // AKAO VERSION_1_0 only. That is a narrower question than "does this build have an output writer for
+  // this driver" - since the output-writer round FF8/FF9, the SNES families, N64, IT and FFX all have
+  // their own writers and are NOT "no encoder". Use `instrumentEffectApplication()` for that verdict.
   bool streamWritable = false;
 
   [[nodiscard]] const EffectMethod& method(InstrumentEffect effect,
@@ -334,9 +347,8 @@ struct DriverInstrumentProfile {
 // each other at compile time.
 [[nodiscard]] const DriverInstrumentProfile& instrumentProfileFor(const MusicSystemDriver& driver) noexcept;
 
-// The profile the build actually plays - AKAO VERSION_1_0, i.e. FF7's. Exposed for the bake, which always
-// writes that stream today; when an FF8 output driver lands, the bake is replaced by native storage for
-// its rows and this function keeps its meaning ("the stream this build writes").
+// The default profile (AKAO VERSION_1_0, FF7's) - the one the FF7-model bake writes. The bake is unchanged
+// by the other writers: it only ever inserts AKAO VERSION_1_0 opcodes (canBakeFor).
 [[nodiscard]] const DriverInstrumentProfile& defaultInstrumentProfile() noexcept;
 
 // True when `driverId` supports per-instrument / per-region sample tuning (coarse semitones + fine cents)
@@ -360,6 +372,38 @@ struct InstrumentEffectPlan {
 
 // The catalogue key for a short storage word ("NATIVE", "SEQUENCE KIT", "BAKED", "UNSUPPORTED").
 [[nodiscard]] const char* effectStorageNameKey(EffectStorage storage) noexcept;
+
+// =============================================================================
+// 2b. WHAT THIS BUILD CAN ACTUALLY DO WITH THE SELECTED TARGET
+// =============================================================================
+//
+// THE THREE-WAY RULE WAS WRITTEN WHEN FF7 WAS THE ONLY WRITER. It asked `canBakeFor()` - "can this
+// build insert AKAO VERSION_1_0 control events into that stream?" - and called a "no" an "no output
+// encoder". After the output-writer round that is false for every other driver with its own encoder
+// (FF8/FF9, the SNES families, N64, IT, FFX, ...): they have a writer, just not FF7's opcodes. The
+// destination modal said "this build has no NINTENDO 64 output encoder - imported songs play through
+// the FF7 stream" for a driver whose own N64 MML writer is registered.
+//
+// The verdict is therefore computed from the OUTPUT WRITER REGISTRY, the actual capability:
+//   * Native       - every effect row is stored in the driver's own instrument data (no stream bake).
+//   * Encoded      - a writable output writer exists for this id; what the instrument data cannot hold
+//                    is written by that writer's own stream encoder (the old "importBake" sentence).
+//   * PlaybackOnly - a registered output driver exists under this id, but it is read-only: this build
+//                    plays it and refuses native export (GC, XG, Capcom V3 today).
+//   * NoEncoder    - no output writer exists for this id. The sentence names the target the registry
+//                    actually converts a song of this driver to (FF7 for the 2A03 rows, FF9 for the PSX
+//                    source-only systems, ...), never a hard-coded "FF7 stream".
+enum class InstrumentEffectApplication : std::uint8_t {
+  Native = 0,
+  Encoded = 1,
+  PlaybackOnly = 2,
+  NoEncoder = 3,
+};
+[[nodiscard]] InstrumentEffectApplication instrumentEffectApplication(
+    std::string_view driverId, const DriverInstrumentProfile& profile, InstrumentKind kind) noexcept;
+
+// The stable word the readback prints ("native", "encoded", "playbackOnly", "noEncoder").
+[[nodiscard]] const char* instrumentEffectApplicationWord(InstrumentEffectApplication application) noexcept;
 
 // =============================================================================
 // 3. The value-level rules shared by the model, the bake and the UI

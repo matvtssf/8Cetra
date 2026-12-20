@@ -1,5 +1,7 @@
 # 168 — N64 MML/Audioseq import: phased implementation plan
 
+> **2026-12-20 capability audit:** this is an earlier round's record. Statements about a driver having no output writer (FF8/FF9, FF4-6/SNES, N64, GC, IT, FFX, ...) describe that round, not today: 22 output writers are registered (19 writable, 3 read-only). The current state is `docs/247-effects-destination-capability-audit.md`.
+
 Date: 2026-11-08. Status: **plan** — forward-looking; check `docs/STATE.md` before acting and the design of
 record in [docs/167](167-n64-import-design.md) before implementing anything. This is deliverable C of the
 N64 research round.
