@@ -3607,6 +3607,12 @@ void Playback::clearSdspMaterial() {
   }
 }
 
+void Playback::clearSdspMaterialForOpen() {
+  sdspAram_.clear();
+  sdspDirectoryPage_ = -1;
+  sdspDspRegisters_.clear();
+}
+
 Playback::PlanEquivalence Playback::auditPlanAgainstPlayer(const akseq::codec::akao::Sequence& document) {
   // THE NATIVE ANCHOR IS THE ONLY PLACE THIS COMPARISON IS HONEST. A same-driver PS1 session builds the Player from
   // the very sequence the plan is projected from, so a note-for-note disagreement would be a real projection defect.

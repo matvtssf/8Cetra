@@ -690,6 +690,11 @@ void triggerMetronomeClick(int sound);
   void setSdspMaterial(std::vector<std::uint8_t> aram, int directoryPage,
                        std::vector<std::uint8_t> dspRegisters = {});
   void clearSdspMaterial();
+  // DROP ONLY THE STORED SNAPSHOT BUFFERS, NOT THE LIVE ENGINE: the audio thread may still be inside
+  // `sdspEngine_` while the UI starts opening another file. Playback::load safely stops/joins the device and
+  // destroys the outgoing engine afterwards. Use this at the top of an open path; use clearSdspMaterial()
+  // when the engine itself must be torn down as part of a conversion.
+  void clearSdspMaterialForOpen();
   [[nodiscard]] bool hasSdspMaterial() const noexcept {
     return !sdspAram_.empty() && sdspDirectoryPage_ >= 0;
   }

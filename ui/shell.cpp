@@ -8040,7 +8040,7 @@ void MainWindow::adoptImportedMidi(akseq::edit::NoteVelocities velocities,
   // A NEW DOCUMENT MUST NOT KEEP THE PREVIOUS SONG'S CAPTURED S-DSP MATERIAL (ARAM/DIR/DSP): only a
   // snapshot route installs one for its own load. A stale one made the next load build the native engine
   // from another song's sample memory.
-  playback_.clearSdspMaterial();
+  playback_.clearSdspMaterialForOpen();
   // A MIDI IMPORT IS A NEW DOCUMENT: the previous song's decoded source samples must not shadow its bank
   // (2026-12-14; the Samples tab prefers a native sample over the bank's when their ids collide).
   clearNativeSamples();
@@ -9937,7 +9937,7 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error, boo
     (void)captureSdspMaterialFromSnapshot(sourceSpcBytes_);
   } else {
     // A PROJECT WITHOUT A SNAPSHOT HAS NO S-DSP MATERIAL; the previous session's must not be reused.
-    playback_.clearSdspMaterial();
+    playback_.clearSdspMaterialForOpen();
   }
   instrumentModel_ = std::move(project.instrumentModel);
   importedInstrumentModel_.reset();
@@ -16607,7 +16607,7 @@ void MainWindow::onDriverChange(const QString& driverId) {
 }
 
 void MainWindow::newSong(const QString& driverId, int trackCount) {
-  playback_.clearSdspMaterial();
+  playback_.clearSdspMaterialForOpen();
   // A NEW SONG HAS NO VELOCITY EXTENSION (docs/138 §4.6): the table is an IT-import extension, so it must not
   // survive into a hand-written FF7/SNES document.
   clearVelocityExtension();
@@ -27520,7 +27520,7 @@ akseq::collection::SongCatalog MainWindow::gcCollectionCatalog() const { return 
 bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std::string displayTitle,
                                     std::string provenance, int songIndex, QString* error,
                                     bool groupOpen) {
-  playback_.clearSdspMaterial();
+  playback_.clearSdspMaterialForOpen();
   // A HUB-FIRST FAMILY (GC JAS2, and JAI v1) may carry its display tracks only in the hub score; the legacy
   // canonical sequence is the PS1/SNES path's model.
   if (imported.sequence.tracks.empty() && imported.hubScore.tracks.empty()) {
@@ -27759,7 +27759,7 @@ void MainWindow::applyStoredN64PriorityLane(akseq::hub::HubScore& score) const {
 // the session's source identity, and marks the active row in whichever tab it lives.
 bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std::string displayTitle,
                                      std::string provenance, int songIndex, int sfxRow, QString* error) {
-  playback_.clearSdspMaterial();
+  playback_.clearSdspMaterialForOpen();
   if (error != nullptr) error->clear();
   if (imported.sequence.tracks.empty()) {
     if (error != nullptr) *error = QStringLiteral("the N64 import produced no model tracks");
@@ -28325,7 +28325,7 @@ bool MainWindow::openIsoSong(akseq::collection::SongKind kind, int sourceIndex, 
 }
 
 bool MainWindow::openIsoSongImpl(akseq::collection::SongKind kind, int sourceIndex, QString* error) {
-  playback_.clearSdspMaterial();
+  playback_.clearSdspMaterialForOpen();
   clearVelocityExtension();  // an ISO song import has no per-note velocity extension (docs/138 §4.6)
   clearNativeSamples();
   // THE SECOND DISC FAMILY FIRST: its rows are not FF7 scan entries, so they must not reach the FF7 decode.
@@ -28676,7 +28676,7 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
                               const QString& label, bool replaceBank, bool fromRom) {
   // This route overwrites the material below from THIS snapshot; clearing first keeps a refused capture
   // from leaving the previous song's material installed.
-  playback_.clearSdspMaterial();
+  playback_.clearSdspMaterialForOpen();
   // THE ROUTE A `--replace-bank` OR A ROM IMPORT TAKES HAS NO IT VELOCITY EXTENSION (docs/138 §4.6).
   clearVelocityExtension();
   clearNativeSamples();
@@ -30709,7 +30709,7 @@ InstrumentMappingDialog* MainWindow::nesMapperDialog() {
 }
 
 bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping) {
-  playback_.clearSdspMaterial();
+  playback_.clearSdspMaterialForOpen();
   clearVelocityExtension();  // a NES song import has no per-note velocity extension (docs/138 §4.6)
   clearNativeSamples();
   if (romBytes_.empty() || nesRomProbe_.game == akseq::codec::nes::NesGame::Unknown) {
@@ -31014,7 +31014,7 @@ bool MainWindow::openNesSoundEffect(int sfxIndex, QString* error) {
 }
 
 bool MainWindow::openNesSoundEffectImpl(int sfxIndex, QString* error) {
-  playback_.clearSdspMaterial();
+  playback_.clearSdspMaterialForOpen();
   if (romBytes_.empty() || nesRomProbe_.game == akseq::codec::nes::NesGame::Unknown) {
     if (error != nullptr) *error = QStringLiteral("no NES ROM is open");
     return false;
@@ -31497,7 +31497,7 @@ QString MainWindow::recentMenuLabelReportForCheck() {
 bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBankForThisImport) {
   // Snapshot-synthesising branches install their own S-DSP material in openSpcBytes; the FF4/FF6/CT ROM
   // branches do not. Clearing here keeps those ROM loads from reusing a previous SPC's ARAM/DSP.
-  playback_.clearSdspMaterial();
+  playback_.clearSdspMaterialForOpen();
   clearVelocityExtension();  // a SNES song import has no per-note velocity extension (docs/138 §4.6)
   clearNativeSamples();
   if (songIndex < 0 || songIndex >= static_cast<int>(snesSongs_.size())) return false;
@@ -32567,7 +32567,7 @@ bool MainWindow::openSnesSoundEffect(int sfxIndex, QString* error) {
 }
 
 bool MainWindow::openSnesSoundEffectImpl(int sfxIndex, QString* error) {
-  playback_.clearSdspMaterial();
+  playback_.clearSdspMaterialForOpen();
   // MEGA MAN X1/X2'S ONE-SHOTS (docs/237 §237.8, docs/238 §238.4): the ROM scan appends the SFX
   // blocks to `snesSongs_` with `addressIsAram` set, and the music open path already synthesises
   // an SFX snapshot from the block's ARAM base and runs the ordinary decode/bank/bridge. The
@@ -37344,7 +37344,7 @@ bool MainWindow::cacheWasReused() const { return roll_ != nullptr && roll_->cach
 // to carry: the per-note velocity table and the source instrument list.
 bool MainWindow::openItModule(std::vector<std::uint8_t>& bytes, QString* error, const QString& path,
                               const QString& label) {
-  playback_.clearSdspMaterial();
+  playback_.clearSdspMaterialForOpen();
   if (error != nullptr) error->clear();
   // THE ONE IMPORT ROUTE (docs/148). `importItModuleBytes` is the same registry read the folder list's
   // info column and the Song List preview use, so accepting a row and auditioning it cannot import the
@@ -37437,7 +37437,7 @@ bool MainWindow::openItModule(std::vector<std::uint8_t>& bytes, QString* error, 
 }
 
 bool MainWindow::openSong(const QString& path, QString* error) {
-  playback_.clearSdspMaterial();
+  playback_.clearSdspMaterialForOpen();
   appendLoadLog(QStringLiteral("open path=\"%1\"").arg(path));
   const QFileInfo fileInfo(path);
   const QString resolvedPath = (fileInfo.isRelative() && fileInfo.exists())
