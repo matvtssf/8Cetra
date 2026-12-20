@@ -178,6 +178,46 @@ double akaoLfoRateHzForProjection(int code, int shape) noexcept {
   return (6.25 * 39.0) / (static_cast<double>(code <= 0 ? 1 : code) * loopLength);
 }
 
+// ---- THE N64 (EAD AudioSeq) VIBRATO LAW (docs/245) -----------------------------------------
+//
+// An `n64` source's 0xB4/0xB5 events carry the SOURCE's own bytes (vibdelay/vibfreq/vibdepth operands),
+// not the FF7 clock/table the same opcodes mean for an AKAO document. The two families' law, from the
+// decompilations (OoT/MM: zeldaret/oot src/audio/internal/effects.c Audio_GetVibratoFreqScale; SM64:
+// n64decomp/sm64 src/audio/effects.c get_vibrato_freq_scale):
+//
+//   per Audio_ProcessNotes call:  time += rate_internal;  index = (time >> 10) & 0x3F
+//     OoT/MM: pitchChange = 64-entry sine, multiplier bounded by d and 1/d, d = 1 + depth_internal/4096
+//             depth_internal = vibdepth*8  ->  a sine of +/-1200*log2(d) cents:
+//             peak-to-peak = 2400*log2(1 + vibdepth/512)
+//     SM64:   pitchChange = the folded gVibratoCurve triangle in -120..120,
+//             ratio = 1 + (depth_internal/4096) * (2^(p/127) - 1), depth_internal = vibdepth*8
+//   rate_internal = vibfreq*32 (channel default 0x800 = vibfreq 64)
+//   the update clock is fixed in real time (independent of tempo):
+//     OoT/MM ticksPerUpdate 3 at the NTSC frame, the tempo law's own maxTempo 10770/60 = 179.5 calls/s
+//     SM64 4 updates per 60 Hz frame = 240 calls/s (docs/165 §9; docs/166 §4.3)
+//
+// The model's `shape` operand doubles as the family selector for an n64 source: 0 = the OoT/MM sine,
+// 1 = the SM64 folded triangle. (For every other source shape stays the AKAO LFO form index.)
+constexpr double kN64OotVibratoCallsPerSecond = 179.5;   // maxTempo 10770 / 60
+constexpr double kN64Sm64VibratoCallsPerSecond = 240.0;  // 4 updates per 60 Hz frame
+
+double n64VibratoRateHz(int rateOperand, int shape) noexcept {
+  const double calls = shape == 1 ? kN64Sm64VibratoCallsPerSecond : kN64OotVibratoCallsPerSecond;
+  return static_cast<double>(rateOperand) * 32.0 * calls / 65536.0;
+}
+
+// Peak-to-peak cents for a vibdepth byte.
+double n64VibratoDepthCents(int depthByte, int shape) noexcept {
+  if (depthByte <= 0) return 0.0;
+  if (shape == 1) {
+    const double extent = static_cast<double>(depthByte) / 512.0;  // depth_internal/4096, *8
+    const double hi = 1.0 + extent * (std::pow(2.0, 120.0 / 127.0) - 1.0);
+    const double lo = 1.0 + extent * (std::pow(2.0, -120.0 / 127.0) - 1.0);
+    return 1200.0 * std::log2(hi / lo);
+  }
+  return 2400.0 * std::log2(1.0 + static_cast<double>(depthByte) / 512.0);
+}
+
 // The common walk. `echo` is filled only for the SNES profile when the model carries S-DSP state.
 HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBank* bank,
                        const FamilyProfile& profile, const std::string& sourceDriver,
@@ -694,7 +734,14 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                   for (const codec::akao::Event& noteEvent : source.events) {
                     if (noteEvent.category != codec::akao::Category::Note) continue;
                     if (noteEvent.tick != event.tick || noteEvent.velocity <= 0) continue;
-                    if (static_cast<int>(event.raw[0]) == noteEvent.velocity) {
+                    // THE N64 BAKE IS SQUARED (`round(127*(v/127)^2)`, n64_import.cpp bakedExpression): compare
+                    // the 0xA8 byte with the VALUE THE IMPORT WOULD HAVE WRITTEN, not only the raw velocity.
+                    // The old single comparison matched only v=127, so every other note kept both carriers
+                    // and the Player applied the square twice (the [11g] pin in tests/n64_import.cpp).
+                    const double normalised = static_cast<double>(noteEvent.velocity) / 127.0;
+                    const int baked = static_cast<int>(std::lround(127.0 * normalised * normalised));
+                    if (static_cast<int>(event.raw[0]) == noteEvent.velocity ||
+                        static_cast<int>(event.raw[0]) == baked) {
                       redundantImportBake = true;
                       break;
                     }
@@ -846,19 +893,38 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               break;
             }
             case 0xB4: {
+              // AN n64 SOURCE'S 0xB4 CARRIES ITS OWN BYTES, not the AKAO clock: rate = vibfreq*32 at the
+              // fixed tick-call rate, delay = the vibdelay operand in tick-calls (converted to model ticks
+              // through the tempo in force), shape = 0 (OoT/MM sine) or 1 (SM64 triangle).
+              double rateHz =
+                  akaoLfoRateHzForProjection(event.raw[1] <= 0 ? 1 : event.raw[1], event.raw[2]);
+              double delayTicks = static_cast<double>(event.raw[0]);
+              if (sourceDriver == "n64") {
+                rateHz = n64VibratoRateHz(event.raw[1], event.raw[2]);
+                double bpm = 120.0;
+                std::int32_t bestTick = -1;
+                for (const HubTempoPoint& point : score.timing.tempoMap) {
+                  if (point.tick <= event.tick && point.tick > bestTick && point.bpm > 0.0) {
+                    bestTick = point.tick;
+                    bpm = point.bpm;
+                  }
+                }
+                const double calls = static_cast<double>(event.raw[0]) * 16.0;  // vibratoDelay = v*16 calls
+                const double callsPerSecond =
+                    event.raw[2] == 1 ? kN64Sm64VibratoCallsPerSecond : kN64OotVibratoCallsPerSecond;
+                delayTicks = static_cast<double>(std::llround(calls * 0.8 * bpm / callsPerSecond));
+              }
               if (!track.vibratos.empty() && track.vibratos.back().tick == event.tick) {
                 HubVibrato& existing = track.vibratos.back();
-                existing.delayTicks = event.raw[0];
-                const int code = event.raw[1] <= 0 ? 1 : event.raw[1];
+                existing.delayTicks = static_cast<int>(delayTicks);
                 existing.shape = event.raw[2];
-                existing.rateHz = akaoLfoRateHzForProjection(code, existing.shape);
+                existing.rateHz = rateHz;
               } else {
                 HubVibrato vibrato;
                 vibrato.tick = event.tick;
-                vibrato.delayTicks = event.raw[0];
-                const int code = event.raw[1] <= 0 ? 1 : event.raw[1];
+                vibrato.delayTicks = static_cast<int>(delayTicks);
                 vibrato.shape = event.raw[2];
-                vibrato.rateHz = akaoLfoRateHzForProjection(code, vibrato.shape);
+                vibrato.rateHz = rateHz;
                 track.vibratos.push_back(vibrato);
                 ++projectedTypedPoints;
               }
@@ -866,18 +932,24 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               break;
             }
             case 0xB5: {
+              // For an n64 source the byte is the vibdepth operand: the N64 law turns it into cents.
+              const double depthCents =
+                  sourceDriver == "n64"
+                      ? n64VibratoDepthCents(event.raw[0],
+                                             !track.vibratos.empty() && track.vibratos.back().shape == 1 ? 1 : 0)
+                      : static_cast<double>(event.raw[0]);
               if (!track.vibratos.empty() && track.vibratos.back().tick == event.tick) {
-                track.vibratos.back().depthCents = static_cast<double>(event.raw[0]);
+                track.vibratos.back().depthCents = depthCents;
               } else if (!track.vibratos.empty() && track.vibratos.back().tick < event.tick) {
                 HubVibrato next = track.vibratos.back();
                 next.tick = event.tick;
-                next.depthCents = static_cast<double>(event.raw[0]);
+                next.depthCents = depthCents;
                 track.vibratos.push_back(next);
                 ++projectedTypedPoints;
               } else {
                 HubVibrato vibrato;
                 vibrato.tick = event.tick;
-                vibrato.depthCents = static_cast<double>(event.raw[0]);
+                vibrato.depthCents = depthCents;
                 track.vibratos.push_back(vibrato);
                 ++projectedTypedPoints;
               }

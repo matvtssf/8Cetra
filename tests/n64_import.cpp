@@ -42,6 +42,7 @@
 // Exit 0 pass / 1 fail (never 3: this target is fixture-free, a SKIP would be a vacuous pass - docs/04 §4.5).
 
 #include "akseq/codec/n64/n64_import.h"
+#include "akseq/edit/effect_lanes.h"
 #include "akseq/hub/document.h"
 
 #include "akseq/driver/driver.h"
@@ -714,9 +715,12 @@ std::vector<std::string> gapReport() {
       "+ 0xD8 Tuning registers (the source's channel freqScale register: bend 2^(v/127), bendfine 2^(v/762), "
       "freqscale v/32768; a layer bendfine composes on top; 2 model event(s); the D8 residual grid is 9.375 "
       "cents, worst rounding error 4.7 cents - the G5/P5 fix, 2026-11-10 audit)",
-      "vibrato: 2 vibrato command(s) counted and not converted: the model's 0xB4/0xB5 arm is a divisor on the "
-      "Player's own LFO clock, and the source byte->rate/depth law is documented for SM64 only while OoT/MM's "
-      "unit law is unstated (docs/165 §7.5, docs/166 §4.7, docs/167 §167.4)",
+      "vibrato: 2 vibrato command(s) carried as 3 model event(s) (0xB4 Vibrato + 0xB5 VibratoDepth, the "
+      "source's own operands) and projected at the N64 law: OoT/MM Audio_GetVibratoFreqScale (64-entry sine, "
+      "d = 1 + depth/4096, 2400*log2(1 + byte/512) cents p-p at 179.5 tick-calls/s), SM64 "
+      "get_vibrato_freq_scale (folded gVibratoCurve triangle, extent*(2^(p/127)-1), 240 calls/s); readable "
+      "and editable in the Vibrato tab; the corpus uses only the default rate 0x800 and the depth byte, the "
+      "whole command set (vibfreq/vibdepth/vibdelay/vibreset) is mapped",
       "envelope: 2 envelope-select/release-rate/sustain site(s) deferred to the bank increment: the model's "
       "per-articulation ADSR is chosen from the instrument's envelope script by measured time (docs/167 "
       "§167.5.2) and that script lives in the soundfont (N2; P6/P8/G4b)",
@@ -751,6 +755,8 @@ void testGaps() {
   checkEq(result.stats.priorityEvents, 1, "gaps: priorityEvents");
   checkEq(result.stats.pitchBendEvents, 1, "gaps: pitchBendEvents");
   checkEq(result.stats.vibratoEvents, 2, "gaps: vibratoEvents");
+  // The vibrato family is CARRIED since docs/200 §200.19: one 0xB4 arm + two 0xB5 depth points.
+  checkEq(result.stats.vibratoEventsWritten, 3, "gaps: vibrato model events written (0xB4 + 2 x 0xB5)");
   checkEq(result.stats.adsrEvents, 2, "gaps: adsrEvents (envelope select + release rate)");
   checkEq(result.stats.portamentoEvents, 1, "gaps: portamentoEvents");
   checkEq(result.stats.perNotePanEvents, 1,
@@ -2865,6 +2871,159 @@ void testHubVelocityNotDoubleCounted() {
   }
 }
 
+// [11h] THE N64 VIBRATO / PITCH-LFO LANE (docs/200 §200.19). The Gerudo Valley pattern measured over the
+// whole corpus: a note starts with vibdepth 0, then 12 ticks later vibdepth 3 turns the vibrato on; the rate
+// stays at the source's default 0x800. The import writes the canonical model's 0xB4 (Vibrato: delay
+// operand, rate operand, shape) + 0xB5 (VibratoDepth: the depth byte) events with the source's own
+// operands, so the EffectRack's Vibrato tab has a lane to show and edit; the hub projection then applies
+// the N64 law and carries the physical-unit HubVibrato lane: 5.609375 Hz and 2400*log2(1 + 3/512) =
+// 20.23 cents peak-to-peak.
+void testVibratoLane() {
+  std::printf("[11h] N64 vibrato: the channel depth state becomes model events + a physical-unit hub lane\n");
+  MmlSequence mml;
+  mml.abi = MmlAbiId::Oot;
+  mml.tempo.push_back(MmlTempo{0, 120});
+  mml.endTick = 48;
+  MmlChannel channel;
+  channel.index = 0;
+  channel.present = true;
+  channel.priority = 0;
+  channel.program = -1;
+  channel.soundfont = -1;
+  channel.endTick = 48;
+  MmlLayer layer;
+  layer.index = 0;
+  layer.endTick = 48;
+  layer.commands.push_back(layerNote(0, 60, 48, 100));
+  channel.layers.push_back(std::move(layer));
+  mml.channels.push_back(std::move(channel));
+  placeChannelCommands(mml.channels[0], mml.channels[0].layers[0],
+                       {channelCommand(MmlCommandKind::VibratoDepth, 0, {0}),
+                        channelCommand(MmlCommandKind::VibratoDepth, 12, {3})});
+  const auto imported = importN64SequenceOnly(mml, abiOf(MmlAbiId::Oot));
+  check(imported.ok(), "vibrato: import succeeds");
+  if (!imported.ok()) return;
+  const Sequence& model = imported.value.sequence;
+  checkEq(imported.value.stats.vibratoEvents, 2, "vibrato: both depth sites counted");
+  checkEq(imported.value.stats.vibratoEventsWritten, 3,
+          "vibrato: 1 arm (0xB4) + 2 depths (0xB5) written to the model");
+  // THE EFFECTRACK'S VIBRATO TAB READS THE 0xB5 DEPTH POINTS (effect_lanes.cpp deriveAkaoLanes):
+  // find them in the model track and check the source's own operands.
+  std::vector<const Event*> depths;
+  int arms = 0;
+  for (const Event& e : model.tracks[0].events) {
+    if (e.opcode == 0xB4) {
+      ++arms;
+      checkEq(e.raw[0], 0, "vibrato: the arm carries the vibdelay operand (0)");
+      checkEq(e.raw[1], 64, "vibrato: the arm carries the default vibfreq operand 0x800/32 = 64");
+      checkEq(e.raw[2], 0, "vibrato: the OoT/MM shape is 0 (sine)");
+    }
+    if (e.opcode == 0xB5) depths.push_back(&e);
+  }
+  checkEq(arms, 1, "vibrato: one 0xB4 arm event opens the Vibrato tab");
+  checkEq(static_cast<long long>(depths.size()), 2, "vibrato: two 0xB5 VibratoDepth points");
+  if (depths.size() == 2) {
+    checkEq(depths[0]->tick, 0, "vibrato: the depth-0 point is at tick 0");
+    checkEq(depths[0]->raw[0], 0, "vibrato: the depth-0 point carries operand 0");
+    checkEq(depths[1]->tick, 12, "vibrato: the depth-on point is at the command's tick");
+    checkEq(depths[1]->raw[0], 3, "vibrato: the depth-on point carries the source's vibdepth 3");
+  }
+  // THE USER'S REPORT: "I don't see a tab for it". The EffectRack's Vibrato row is inUse from the model's
+  // 0xB4/0xB5 events, and its lane carries the two depth points the solver drew.
+  {
+    const auto rack = akseq::edit::effectRack(model, 0);
+    bool vibratoTab = false;
+    for (const auto& entry : rack) {
+      if (entry.kind == akseq::edit::EffectKind::VibratoDepth && entry.inUse) vibratoTab = true;
+    }
+    check(vibratoTab, "vibrato: the EffectRack offers the Vibrato tab (inUse) for the N64 track");
+    std::size_t vibratoPoints = 0;
+    for (const auto& lane : akseq::edit::effectLanes(model, 0)) {
+      if (lane.kind != akseq::edit::EffectKind::VibratoDepth) continue;
+      vibratoPoints = lane.points.size();
+    }
+    checkEq(static_cast<long long>(vibratoPoints), 2, "vibrato: the Vibrato tab lane has the 2 depth points");
+  }
+  akseq::hub::DocumentProjectionOptions options;
+  options.sourceDriver = "n64";
+  const akseq::hub::DocumentProjectionResult projection = akseq::hub::projectDocument(model, nullptr, options);
+  check(projection.projected, "vibrato: the N64 document projects");
+  if (!projection.projected || projection.score.tracks.empty()) return;
+  const akseq::hub::HubTrack& hubTrack = projection.score.tracks[0];
+  checkEq(static_cast<long long>(hubTrack.vibratos.size()), 2,
+          "vibrato: the hub lane carries both points");
+  if (hubTrack.vibratos.size() == 2) {
+    const akseq::hub::HubVibrato& on = hubTrack.vibratos[1];
+    checkEq(on.tick, 12, "vibrato: the hub point sits at the same tick");
+    checkNear(on.rateHz, 2048.0 * 179.5 / 65536.0, 1e-9,
+              "vibrato: hub rateHz is the N64 rate law: 0x800 at 179.5 calls/s = 5.609375 Hz");
+    checkNear(on.depthCents, 2400.0 * std::log2(1.0 + 3.0 / 512.0), 1e-9,
+              "vibrato: hub depthCents is the N64 depth law: 2400*log2(1+3/512) = 20.23 cents p-p");
+    checkEq(on.shape, 0, "vibrato: hub shape 0 (sine)");
+    check(!on.freeRunning, "vibrato: not free-running (the N64 driver restarts time at every note-on)");
+  }
+  // The SM64 law is the same structure with the folded gVibratoCurve and a 240 Hz update clock:
+  // 7.5 Hz at the 0x800 default, a triangle, and the asymmetric curve's span in cents.
+  mml.abi = MmlAbiId::Sm64;
+  const auto sm64 = importN64SequenceOnly(mml, abiOf(MmlAbiId::Sm64));
+  check(sm64.ok(), "vibrato: the SM64 variant imports");
+  if (sm64.ok()) {
+    akseq::hub::DocumentProjectionResult sm64Projection =
+        akseq::hub::projectDocument(sm64.value.sequence, nullptr, options);
+    check(sm64Projection.projected && !sm64Projection.score.tracks.empty() &&
+              sm64Projection.score.tracks[0].vibratos.size() == 2,
+          "vibrato: the SM64 variant projects both lane points");
+    if (sm64Projection.projected && !sm64Projection.score.tracks.empty() &&
+        sm64Projection.score.tracks[0].vibratos.size() == 2) {
+      const akseq::hub::HubVibrato& on = sm64Projection.score.tracks[0].vibratos[1];
+      checkNear(on.rateHz, 2048.0 * 240.0 / 65536.0, 1e-9,
+                "vibrato: SM64 default rate 0x800 is 7.5 Hz at 240/s");
+      const double extent = 3.0 / 512.0;
+      const double hi = 1.0 + extent * (std::pow(2.0, 120.0 / 127.0) - 1.0);
+      const double lo = 1.0 + extent * (std::pow(2.0, -120.0 / 127.0) - 1.0);
+      checkNear(on.depthCents, 1200.0 * std::log2(hi / lo), 1e-9,
+                "vibrato: SM64 depth is the folded-triangle curve's cents span");
+      checkEq(on.shape, 1, "vibrato: the SM64 curve is carried as the triangle shape");
+    }
+  }
+  // The rest of the command set (the corpus never uses it, the format has it): freq, delay, gradient, reset.
+  MmlSequence full = mml;
+  full.abi = MmlAbiId::Oot;
+  full.channels[0].commands.clear();
+  placeChannelCommands(full.channels[0], full.channels[0].layers[0],
+                       {channelCommand(MmlCommandKind::VibratoFreq, 0, {32}),
+                        channelCommand(MmlCommandKind::VibratoDepth, 0, {2}),
+                        channelCommand(MmlCommandKind::VibratoDelay, 0, {2}),
+                        channelCommand(MmlCommandKind::VibratoDepthLinear, 4, {2, 4, 1}),
+                        channelCommand(MmlCommandKind::VibratoReset, 24)});
+  const auto fullImported = importN64SequenceOnly(full, abiOf(MmlAbiId::Oot));
+  check(fullImported.ok(), "vibrato: the full command set imports");
+  if (fullImported.ok()) {
+    checkEq(fullImported.value.stats.vibratoRamps, 1,
+            "vibrato: the depth gradient site is counted as carried at its target value");
+    akseq::hub::DocumentProjectionResult fullProjection =
+        akseq::hub::projectDocument(fullImported.value.sequence, nullptr, options);
+    check(fullProjection.projected && !fullProjection.score.tracks.empty(),
+          "vibrato: the full command set projects");
+    if (fullProjection.projected && !fullProjection.score.tracks.empty()) {
+      const auto& lane = fullProjection.score.tracks[0].vibratos;
+      check(lane.size() >= 3, "vibrato: the full command set produces hub lane points");
+      if (lane.size() >= 3) {
+        checkNear(lane.front().rateHz, 32.0 * 32.0 * 179.5 / 65536.0, 1e-9,
+                  "vibrato: vibfreq 32 sets rate 32*32 at 179.5 calls/s");
+        checkEq(lane.front().delayTicks, 17,
+                "vibrato: vibdelay 2 = 2*16 calls = 17 model ticks at 120 BPM");
+        checkNear(lane.front().depthCents, 2400.0 * std::log2(1.0 + 2.0 / 512.0), 1e-9,
+                  "vibrato: vibdepth 2 = 2400*log2(1+2/512) cents p-p");
+        checkNear(lane[lane.size() - 2].depthCents, 2400.0 * std::log2(1.0 + 4.0 / 512.0), 1e-9,
+                  "vibrato: the gradient command lands at its target depth byte 4");
+        checkNear(lane.back().depthCents, 0.0, 1e-12, "vibrato: vibreset turns the lane off (depth 0)");
+        checkNear(lane.back().rateHz, 0.0, 1e-12, "vibrato: vibreset also clears the rate");
+      }
+    }
+  }
+}
+
 void testSetZeldaOutOfRangeSequenceName() {
   std::printf("[10b-2] Zelda64 out-of-range seq_NNN.aseq name falls back to dense ordinal without OOB\n");
   auto built = buildZeldaSyntheticSet(MmlAbiId::Oot, true);
@@ -2907,6 +3066,7 @@ int main() {
   testVolumeScaleFold();
   testSequenceVolumeScaleFold();
   testHubVelocityNotDoubleCounted();
+  testVibratoLane();
   testLayerPolicy();
   testTrackCeiling();
   testTieLadder();

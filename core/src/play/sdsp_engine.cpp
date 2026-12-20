@@ -272,6 +272,7 @@ SdspVoiceView SdspEngine::voiceView(std::size_t slot) const noexcept {
   view.active = voice.active;
   view.envelope = voice.active ? std::clamp(voice.envelope, 0.0, 1.0) : 0.0;
   view.track = voice.track;
+  view.vibratoCents = voice.active ? voice.vibratoCents : 0.0;
   return view;
 }
 
@@ -1860,6 +1861,7 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       // THE TRACK'S VIBRATO (the hub vibrato lane - the projected Lufia II LFO): the sounding voice's pitch
       // swings depth/2 cents either side of its base step at rate Hz, sine-shaped, phase continuous from the
       // lane point's frame. (The driver's own LFO waveform is a half-sine; shape 0 names that approximation.)
+      voice.vibratoCents = 0.0;
       if (voice.track >= 0 && static_cast<std::size_t>(voice.track) < vibratoStates_.size()) {
         const VibratoState& vibrato = vibratoStates_[static_cast<std::size_t>(voice.track)];
         const std::uint64_t vibBase =
@@ -1883,6 +1885,7 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
             wave = std::sin(2.0 * 3.14159265358979323846 * cyc);
           }
           const double swing = wave * (vibrato.depthCents * 0.5);
+          voice.vibratoCents = swing;
           step *= std::pow(2.0, swing / 1200.0);
         }
       }

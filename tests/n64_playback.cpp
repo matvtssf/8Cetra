@@ -977,6 +977,113 @@ void runN64ReleaseSection() {
   checkNear(hold, 0.500, 0.02, "gate: a 0.5 s note is held 0.500 s (+/- 20 ms) and then released");
 }
 
+// ---- [9b] THE N64 VIBRATO LANE IN THE N64 ENGINE (docs/200 §200.19) ---------------------------------
+// A one-note sine through N64Renderer: a HubVibrato lane point carrying the measured source law
+// (5.609375 Hz, 20.23 cents peak-to-peak from vibdepth 3) must swing the sounding pitch by that depth, and
+// the same plan without the lane point must not swing. Before this lane existed the N64 import counted the
+// 32 vibrato commands of Gerudo Valley and emitted no lane, so the N64 engine played a flat note.
+void runN64VibratoSection() {
+  std::printf("== [9b] fixture-free: the N64 vibrato lane reaches the N64 engine and swings the pitch ==\n");
+  constexpr double kPi = 3.14159265358979323846;
+  auto bank = std::make_shared<n64::N64NativeBank>();
+  n64::N64NativeSample sample;
+  sample.pcm.resize(100);
+  for (std::size_t i = 0; i < sample.pcm.size(); ++i) {
+    sample.pcm[i] = static_cast<std::int16_t>(
+        std::sin(2.0 * kPi * static_cast<double>(i) / 100.0) * 16000.0);
+  }
+  sample.looped = true;
+  sample.loopStartSamples = 0;
+  sample.loopEndSamples = 100;
+  sample.sourceRateHz = 44100.0;
+  sample.rootKey = 69;
+  sample.rootKeyFull = 69.0;
+  bank->samples.push_back(std::move(sample));
+
+  auto measureCentsSwing = [&](bool withVibrato) {
+    Sequence seq;
+    seq.ppqn = 48;
+    Track tr;
+    Event pc;
+    pc.category = Category::Control;
+    pc.opcode = 0xA1;
+    pc.tick = 0;
+    pc.operand = 0;
+    tr.events.push_back(pc);
+    Event note;
+    note.category = Category::Note;
+    note.opcode = 0x00;
+    note.tick = 0;
+    note.duration = 96;
+    note.key = 69;
+    note.operand = 0;
+    tr.events.push_back(note);
+    tr.endTick = 96;
+    seq.tracks.push_back(std::move(tr));
+    play::AkaoBank akaoBank;
+    akseq::play::AkaoArticulation art;
+    art.unityKey = 60;
+    akaoBank.articulations.push_back(art);
+    hub::PsxProjectionOptions projOpts;
+    projOpts.sourceDriver = "n64";
+    hub::PsxProjectionResult proj = hub::projectPsxSequence(seq, &akaoBank, projOpts);
+    if (withVibrato && !proj.score.tracks.empty()) {
+      hub::HubVibrato vibrato;
+      vibrato.tick = 0;
+      vibrato.rateHz = 2048.0 * 179.5 / 65536.0;              // the 0x800 default rate (OoT/MM)
+      vibrato.depthCents = 2400.0 * std::log2(1.0 + 3.0 / 512.0);  // vibdepth 3
+      vibrato.shape = 0;
+      vibrato.freeRunning = false;
+      proj.score.tracks[0].vibratos.push_back(vibrato);
+    }
+    const play::HubSchedule plan = play::scheduleFromHub(proj.score);
+    play::N64RendererConfig cfg;
+    cfg.sampleRate = 48000;
+    cfg.targetDriver = "n64";
+    cfg.maxVoices = 8;
+    cfg.reverbSendGain = 0.0f;
+    cfg.material = bank;
+    play::N64Renderer renderer(cfg);
+    std::string err;
+    check(renderer.configureFromPlan(plan, &err), "vibrato: N64Renderer configures cleanly: " + err);
+    const std::size_t frames = 48000;  // 1.0 s: the note's 96 ticks at 120 BPM
+    // Sample the engine's own vibrato offset (SdspVoiceView::vibratoCents) every 64 frames: the swing is the
+    // pitch-LFO lane's actual effect, not an estimate from the PCM's zero crossings (whose interpolator noise
+    // was 15 cents on its own).
+    std::vector<float> chunkLeft(64, 0.0f), chunkRight(64, 0.0f);
+    double lo = 1e9, hi = -1e9;
+    std::size_t sampled = 0;
+    for (std::size_t done = 0; done + 64 <= frames; done += 64) {
+      std::fill(chunkLeft.begin(), chunkLeft.end(), 0.0f);
+      std::fill(chunkRight.begin(), chunkRight.end(), 0.0f);
+      renderer.render(chunkLeft.data(), chunkRight.data(), 64);
+      double value = 0.0;
+      for (std::size_t slot = 0; slot < 8; ++slot) {
+        const play::SdspVoiceView view = renderer.voiceView(slot);
+        if (view.active) {
+          value = view.vibratoCents;
+          break;
+        }
+      }
+      if (done >= 4800) {  // skip the first 0.1 s (attack)
+        lo = std::min(lo, value);
+        hi = std::max(hi, value);
+        ++sampled;
+      }
+    }
+    if (sampled == 0) return 0.0;
+    return hi - lo;
+  };
+
+  const double swingWith = measureCentsSwing(true);
+  const double swingWithout = measureCentsSwing(false);
+  std::printf("  vibrato: engine pitch-offset cents swing with lane = %.2f (expected %.2f p-p), without = %.2f\n",
+              swingWith, 2400.0 * std::log2(1.0 + 3.0 / 512.0), swingWithout);
+  check(swingWith > 15.0 && swingWith < 27.0,
+        "vibrato: the N64 engine swings the pitch by the source's vibdepth-3 peak-to-peak (~20.2 cents)");
+  check(swingWithout < 1.0, "vibrato: the same plan with no vibrato lane stays flat (< 1 cent)");
+}
+
 // ---- [10] THE LOOP KERNEL: the taps at a wrap come from the loop's END ------------------------------
 //
 // THE USER'S 2026-11-28 REPORT: "still hearing clicks in sample loops". The loop points and the seam measure sound
@@ -2505,6 +2612,7 @@ int main() {
   runN64ReverbSection();
   runN64ReleaseSection();
   runN64PitchAndReverbSection();
+  runN64VibratoSection();
   runN64LoopKernelSection();
   runN64PriorityAndPoolSection();
   runN64ReleaseTailSection();

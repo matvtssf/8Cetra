@@ -152,12 +152,17 @@
 //                                         the model events written; `stats.bendClampEvents` the offsets too
 //                                         wide for the registers (freqscale below 1/4096th).
 //
+// THE N64 VIBRATO / PITCH-LFO FAMILY (docs/245) IS CARRIED: the channel's vibrato state timeline
+// becomes the canonical model's own 0xB4 Vibrato {delay, rate, shape} + 0xB5 VibratoDepth {depth byte}
+// CONTROL events on every track the channel became. The operands are the source's N64 bytes, so the
+// EffectRack's Vibrato tab appears and edits them like any other document; the hub projection applies
+// the N64 rate/depth law for an `n64` source and turns the pair into `HubVibrato` lane points in
+// physical units. `stats.vibratoEvents` counts the source sites; `stats.vibratoEventsWritten` the model
+// events. The rate/depth GRADIENT commands (0xE1/0xE2) are carried at their target value: the hub has
+// no vibrato ramp lane, so `vibratoRamps` names those sites and the report line says so.
+//
 // COUNTED AND NAMED, NOT CARRIED (no canonical home; one report line each, counts asserted by the test):
 //   * priority (G2/P2)                 stats.priorityEvents          (`MmlChannel::priority` summary)
-//   * vibrato family                   stats.vibratoEvents           (arm exists 0xB4/0xB5 but the source's
-//                                                                     byte->Hz/cents law is per-ABI and only
-//                                                                     SM64's is documented; OoT/MM's unit law
-//                                                                     is unstated - docs/166 §4.7, §167.4)
 //   * envelope select/release/sustain  stats.adsrEvents              (deferred to N2: the model's ADSR comes
 //   (P6/P8/G4b)                                                       from the instrument's envelope script,
 //                                                                     chosen by measured time - §167.5.2)
@@ -320,7 +325,10 @@ struct N64ImportStats {
                                  // them, and they are NOT part of `droppedEvents` any more)
   int bendCarryEvents = 0;       // 0xC0 Transpose + 0xD8 Tuning events written for those sites
   int bendClampEvents = 0;       // carried offsets clamped to the registers' range (freqscale extremes)
-  int vibratoEvents = 0;         // vibrato family sites (counted; law not settled for OoT/MM)
+  int vibratoEvents = 0;         // vibrato family sites (carried since docs/245: see the CARRIED block;
+                                 // sites stay counted so the report line can total them)
+  int vibratoEventsWritten = 0;  // 0xB4/0xB5 vibrato events written to the model (one copy per model track)
+  int vibratoRamps = 0;          // rate/depth gradient sites carried at their TARGET value (no hub ramp lane)
   int adsrEvents = 0;            // envelope select / release rate / sustain sites (deferred to N2)
   int portamentoEvents = 0;
   int portamentoGlides = 0;      // layer-scope portamento sites carried as per-note glide-ins
@@ -420,6 +428,12 @@ struct N64Import {
   };
   std::vector<PriorityPoint> priorityTimeline;
   std::vector<int> modelTrackChannel;  // parallel to sequence.tracks; -1 = no source channel
+  // THE N64 VIBRATO / PITCH-LFO FAMILY (docs/245) is carried as the canonical model's own
+  // 0xB4 Vibrato {delay operand, rate operand, shape} + 0xB5 VibratoDepth {depth byte} CONTROL events on
+  // every track the source channel became. The operands are the SOURCE's own N64 bytes (vibdelay/vibfreq/
+  // vibdepth values); the hub projection recognises an `n64` source and applies the N64 rate/depth law
+  // (akao_projection.cpp), so the 0xB4/0xB5 events stay editable in the sequencer's Vibrato tab.
+  // Shape 0 = the OoT/MM sine, shape 1 = the SM64 folded triangle.
   // THE SOURCE'S VELOCITY-TO-GAIN LAW (2026-12-18, docs/200 §200.18): EAD AudioSeq (SM64/OoT/MM) squares
   // the normalized velocity, `velocitySquare = (vel/127)^2` (docs/166 §4.6, docs/165 §7.2); Conker's compact
   // engine is linear. Carried on the hub so the engine applies the right curve while HubNote::velocity stays

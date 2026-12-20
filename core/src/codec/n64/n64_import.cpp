@@ -437,12 +437,8 @@ constexpr CountedClass kCountedClasses[] = {
     {MmlCommandKind::Priority, &N64ImportStats::priorityEvents},
     // Bend/BendFine/FreqScale are NOT here: the pitch-bend carry (G5/P5 fix, 2026-11-10) handles them in
     // the channel/layer mappers' own switches and counts the sites into stats.pitchBendEvents there.
-    // docs/167 §167.4 vibrato row: arm exists, byte->rate/depth law is not settled for OoT/MM.
-    {MmlCommandKind::VibratoFreq, &N64ImportStats::vibratoEvents},
-    {MmlCommandKind::VibratoDepth, &N64ImportStats::vibratoEvents},
-    {MmlCommandKind::VibratoDelay, &N64ImportStats::vibratoEvents},
-    {MmlCommandKind::VibratoFreqLinear, &N64ImportStats::vibratoEvents},
-    {MmlCommandKind::VibratoDepthLinear, &N64ImportStats::vibratoEvents},
+    // The vibrato family is NOT here since docs/245: it is carried as the model's own 0xB4/0xB5
+    // events by buildN64VibratoEvents below (the site counter is incremented there).
     // P6/P8/G4b: deferred to N2 - the model's ADSR is chosen from the instrument's envelope script.
     {MmlCommandKind::EnvelopeSelect, &N64ImportStats::adsrEvents},
     {MmlCommandKind::ReleaseRate, &N64ImportStats::adsrEvents},
@@ -515,8 +511,6 @@ constexpr CountedClass kCountedClasses[] = {
     {MmlCommandKind::Stereo, &N64ImportStats::perNotePanEvents},
     // G4b/Hang: the envelope script's hang sentinel is part of the deferred envelope conversion (N2).
     {MmlCommandKind::Hang, &N64ImportStats::adsrEvents},
-    // docs/167 §167.4 vibrato row: a reset is state, counted with the family.
-    {MmlCommandKind::VibratoReset, &N64ImportStats::vibratoEvents},
 };
 
 // Kinds with no dedicated counter: Mute family, unknown/reserved bytes. Named in the sorted "not carried"
@@ -575,6 +569,138 @@ bool countFlow(MmlCommandKind kind, N64ImportStats& stats) {
     default: break;
   }
   return false;
+}
+
+// ---- the N64 vibrato / pitch-LFO lane (docs/245) ------------------------------------------
+//
+// THE SOURCE LAW (OoT/MM: zeldaret/oot src/audio/internal/effects.c Audio_NoteVibratoInit /
+// Audio_GetVibratoFreqScale; SM64: n64decomp/sm64 src/audio/effects.c note_vibrato_init /
+// get_vibrato_freq_scale - the same structure, a different curve):
+//   at note-on   vib.time = 0; vib.delay = channel.vibratoDelay; vib.depth = target (start when a gradient
+//                is armed); vib.rate = target (start); rate/time advance once per Audio_ProcessNotes call
+//     if (delay) { delay--; return 1.0; }        // nothing moves while the delay counts down
+//     time += rate;  index = (time >> 10) & 0x3F
+//     OoT/MM: pitchChange = 64-entry sine table, then a multiplier bounded by d and 1/d
+//             d = 1 + depth/4096  ->  a SINE of +/-1200*log2(d) cents about the note
+//     SM64:   pitchChange = folded gVibratoCurve triangle in -120..120,
+//             ratio = 1 + (depth/4096) * (2^(pitchChange/127) - 1)
+// THE WHOLE CORPUS (109 OoT + 123 MM + 35 SM64 sequences, every decoded vibrato site) uses ONLY the
+// depth command (0xD8): the rate stays at its 0x800 default and no vibrato delay or gradient occurs.
+// Rate 0x800 at OoT/MM's 179.5 tick-calls per second is 5.609 Hz (SM64: 240/s -> 7.5 Hz); a depth byte v
+// is 2400*log2(1 + v/512) cents peak-to-peak (OoT/MM). The full command set is mapped for completeness.
+//
+// RATE: the update clock is fixed in real time - Audio_ProcessNotes runs once per tick-call, whatever the
+// tempo - so rateHz = rate_internal * callsPerSecond / 65536. OoT/MM: ticksPerUpdate 3 at the NTSC frame
+// (the tempo law's own maxTempo 10770 / 60 = 179.5 calls/s, docs/166 §4.3). SM64: 4 updates per 60 Hz
+// frame = 240 calls/s (docs/165 §9). The projection applies these constants to the model events
+// (akao_projection.cpp n64VibratoRateHz / n64VibratoDepthCents).
+constexpr int kN64VibratoDefaultRate = 0x800;            // seqplayer.c channel init, both families
+
+struct N64VibratoChannelState {
+  int rateStart = kN64VibratoDefaultRate;
+  int rateTarget = kN64VibratoDefaultRate;
+  int rateChangeDelay = 0;   // tick-calls
+  int depthStart = 0;
+  int depthTarget = 0;
+  int depthChangeDelay = 0;  // tick-calls
+  int delayCalls = 0;        // tick-calls
+};
+
+bool isVibratoKind(MmlCommandKind kind) noexcept {
+  switch (kind) {
+    case MmlCommandKind::VibratoFreq:
+    case MmlCommandKind::VibratoDepth:
+    case MmlCommandKind::VibratoDelay:
+    case MmlCommandKind::VibratoFreqLinear:
+    case MmlCommandKind::VibratoDepthLinear:
+    case MmlCommandKind::VibratoReset: return true;
+    default: return false;
+  }
+}
+
+// Walk the channel's vibrato commands (tick order, already normalised/deduplicated by the collector) and
+// return the canonical MODEL events: 0xB4 Vibrato { delay operand, rate operand, shape } and 0xB5
+// VibratoDepth { depth byte }. The operands are the source's own N64 bytes (the vibdelay, vibfreq and
+// vibdepth values), so the EffectRack's Vibrato tab lists the depth points and edits them like any other
+// document event; the hub projection applies the N64 rate/depth law for an `n64` source
+// (akao_projection.cpp, docs/245). The shape operand is also the law selector: 0 = the OoT/MM
+// 64-entry sine, 1 = SM64's folded triangle. Emit only what changed - a 0xB4 when the rate, delay or
+// shape changed, a 0xB5 when the depth changed - so the rack's depth lane has no duplicate points.
+std::vector<Event> buildN64VibratoEvents(const std::vector<MmlCommand>& commands, MmlAbiId abi,
+                                         N64ImportStats& stats) {
+  std::vector<Event> events;
+  N64VibratoChannelState state;
+  int emittedRate = -1;
+  int emittedDelay = -1;
+  int emittedDepth = -1;
+  int emittedShape = -1;
+  const int shape = abi == MmlAbiId::Sm64 ? 1 : 0;
+  const auto flush = [&](int tick) {
+    ++stats.vibratoEvents;
+    const int rateOperand = clampInt(state.rateTarget / 32, 0, 255);
+    const int delayOperand = clampInt(state.delayCalls / 16, 0, 255);
+    const int depthByte = clampInt(state.depthTarget / 8, 0, 255);
+    if (rateOperand != emittedRate || delayOperand != emittedDelay || shape != emittedShape) {
+      events.push_back(
+          makeControl(tick, 0xB4, Category::Control, "Vibrato", {delayOperand, rateOperand, shape}));
+      emittedRate = rateOperand;
+      emittedDelay = delayOperand;
+      emittedShape = shape;
+      ++stats.vibratoEventsWritten;
+    }
+    if (depthByte != emittedDepth) {
+      events.push_back(makeControl(tick, 0xB5, Category::Control, "VibratoDepth", {depthByte}));
+      emittedDepth = depthByte;
+      ++stats.vibratoEventsWritten;
+    }
+  };
+  for (const MmlCommand& command : commands) {
+    if (!isVibratoKind(command.kind)) continue;
+    switch (command.kind) {
+      case MmlCommandKind::VibratoFreq:
+        state.rateTarget = state.rateStart = clampInt(argAt(command, 0), 0, 255) * 32;
+        state.rateChangeDelay = 0;
+        flush(command.tick);
+        break;
+      case MmlCommandKind::VibratoDepth:
+        // seqplayer.c: depth = v*8; depthStart = 0; depthChangeDelay = 0 (the depth IS the target).
+        state.depthTarget = clampInt(argAt(command, 0), 0, 255) * 8;
+        state.depthStart = 0;
+        state.depthChangeDelay = 0;
+        flush(command.tick);
+        break;
+      case MmlCommandKind::VibratoDelay:
+        state.delayCalls = clampInt(argAt(command, 0), 0, 255) * 16;
+        flush(command.tick);
+        break;
+      case MmlCommandKind::VibratoFreqLinear:
+        state.rateStart = clampInt(argAt(command, 0), 0, 255) * 32;
+        state.rateTarget = clampInt(argAt(command, 1), 0, 255) * 32;
+        state.rateChangeDelay = clampInt(argAt(command, 2), 0, 255) * 16;
+        // The hub's vibrato lane has no rate RAMP: the target value is carried from this tick on, and
+        // the site is named in the report (vibratoRamps) so the approximation is never silent.
+        if (state.rateChangeDelay > 0) ++stats.vibratoRamps;
+        flush(command.tick);
+        break;
+      case MmlCommandKind::VibratoDepthLinear:
+        state.depthStart = clampInt(argAt(command, 0), 0, 255) * 8;
+        state.depthTarget = clampInt(argAt(command, 1), 0, 255) * 8;
+        state.depthChangeDelay = clampInt(argAt(command, 2), 0, 255) * 16;
+        if (state.depthChangeDelay > 0) ++stats.vibratoRamps;
+        flush(command.tick);
+        break;
+      case MmlCommandKind::VibratoReset:
+        state.depthTarget = state.depthStart = 0;
+        state.depthChangeDelay = 0;
+        state.rateTarget = state.rateStart = 0;
+        state.rateChangeDelay = 0;
+        flush(command.tick);
+        break;
+      default:
+        break;
+    }
+  }
+  return events;
 }
 
 // Purely structural kinds: the decoder consumed them into discovery/flow, nothing musical is lost.
@@ -913,6 +1039,15 @@ std::vector<Event> mapChannelControls(const MmlChannel& channel,
         // The source channel's note-allocation priority: carried into the hub priority lane (docs/200 §200.17)
         // rather than into a canonical-model operand; the channel timeline is built in mapDecodedSequence.
         ++stats.priorityEvents;
+        break;
+      case MmlCommandKind::VibratoFreq:
+      case MmlCommandKind::VibratoDepth:
+      case MmlCommandKind::VibratoDelay:
+      case MmlCommandKind::VibratoFreqLinear:
+      case MmlCommandKind::VibratoDepthLinear:
+      case MmlCommandKind::VibratoReset:
+        // Carried as the model's 0xB4/0xB5 events by buildN64VibratoEvents (docs/245); counted
+        // there. The projection applies the N64 rate/depth law to these operands for a n64 source.
         break;
       default:
         if (countNonCarried(command.kind, stats, unmapped)) break;
@@ -1377,10 +1512,21 @@ void appendMappingReport(const N64ImportOptions& options, ProgramLineMode progra
     stats.note(std::move(line));
   }
   if (stats.vibratoEvents > 0) {
-    stats.note("vibrato: " + std::to_string(stats.vibratoEvents) +
-               " vibrato command(s) counted and not converted: the model's 0xB4/0xB5 arm is a divisor on the "
-               "Player's own LFO clock, and the source byte->rate/depth law is documented for SM64 only while "
-               "OoT/MM's unit law is unstated (docs/165 §7.5, docs/166 §4.7, docs/167 §167.4)");
+    std::string line =
+        "vibrato: " + std::to_string(stats.vibratoEvents) + " vibrato command(s) carried as " +
+        std::to_string(stats.vibratoEventsWritten) +
+        " model event(s) (0xB4 Vibrato + 0xB5 VibratoDepth, the source's own operands) and projected at the "
+        "N64 law: OoT/MM Audio_GetVibratoFreqScale (64-entry sine, d = 1 + depth/4096, 2400*log2(1 + "
+        "byte/512) cents p-p at 179.5 tick-calls/s), SM64 get_vibrato_freq_scale (folded gVibratoCurve "
+        "triangle, extent*(2^(p/127)-1), 240 calls/s); readable and editable in the Vibrato tab; the corpus "
+        "uses only the default rate 0x800 and the depth byte, the whole command set "
+        "(vibfreq/vibdepth/vibdelay/vibreset) is mapped";
+    if (stats.vibratoRamps > 0) {
+      line += "; " + std::to_string(stats.vibratoRamps) +
+              " rate/depth gradient command(s) carried at their target value (the hub has no vibrato "
+              "ramp lane)";
+    }
+    stats.note(std::move(line));
   }
   if (stats.adsrEvents > 0) {
     stats.note("envelope: " + std::to_string(stats.adsrEvents) +
@@ -2489,9 +2635,17 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
 
     std::vector<BendPoint> channelBends;
     std::vector<PanLawPoint> channelPan;
-    const std::vector<Event> channelControls =
+    std::vector<Event> channelControls =
         mapChannelControls(channel, channelCommands, masterVolume, &channelBends, nullptr, &channelPan, stats,
                            unmapped);
+    // THE N64 VIBRATO / PITCH-LFO FAMILY (docs/245): the channel's vibrato state timeline becomes
+    // the model's own 0xB4/0xB5 events (the source's own operands), copied onto every track the channel
+    // became. The EffectRack Vibrato tab reads those 0xB5 depth points; the hub projection applies the
+    // N64 rate/depth law to the pair (akao_projection.cpp).
+    {
+      std::vector<Event> vibratoEvents = buildN64VibratoEvents(channelCommands, abi.id, stats);
+      channelControls.insert(channelControls.end(), vibratoEvents.begin(), vibratoEvents.end());
+    }
     if (!channelControls.empty()) {
       for (PendingTrack& track : channelTracks) {
         track.events.insert(track.events.begin(), channelControls.begin(), channelControls.end());

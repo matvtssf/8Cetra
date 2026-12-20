@@ -52,6 +52,9 @@ struct SdspVoiceView {
   bool active = false;
   double envelope = 0.0;  // 0..1, the S-DSP level E / 2047
   int track = -1;         // the plan track the voice is sounding (-1 = none)
+  // THE VIBRATO OFFSET THE TRACK LANE APPLIED ON THE LAST RENDERED FRAME, in cents (docs/245):
+  // additive diagnostic for the pitch-LFO lane, so a check can measure the swing without guessing from PCM.
+  double vibratoCents = 0.0;
 };
 
 // ONE BRR SAMPLE THE ENGINE CAN SOUND, in the caller's numbering: `samples[i]` answers the hub's
@@ -359,6 +362,7 @@ class SdspEngine {
     // - the official driver's `GetLoopInformation` law.
     bool loopReleased = false;
     double step = 1.0;
+    double vibratoCents = 0.0;  // the last frame's track-vibrato swing (cents), for SdspVoiceView
     double baseStep32k = 1.0;  // samples per 32 kHz S-DSP tick at the unmodulated pitch (PMON's base)
     int slot = 0;               // this voice's S-DSP voice number (PMON and the VU strip are per slot)
     double envelope = 0.0;  // 0..1
