@@ -31,7 +31,7 @@ FF5 8-channel target the same ring was 2,048 px of danger red (#E84242) outside 
 leaked 88 px/cell (2,112 px/frame).
 
 **Fix** (only `ui/shell.cpp`, `SpuChannelStrip::paintEvent`): integer cell rects, `setClipRect` per cell
-around trough/bar/stripe, the trough drawn as a **filled** 1-logical-px border (a stroke would straddle the
+around trough/bar, the trough drawn as a **filled** 1-logical-px border (a stroke would straddle the
 boundary again) with integer inner and outer rects, the bar an integer rect inside the cell with the level
 mapping unchanged, the number clipped to its own integer label rect.
 
@@ -673,4 +673,3 @@ target decoders (`decodeFf5SpcToFf7` / `decodeFf6SpcToFf7`, 33 / 56 ADSR field c
 files), because the shipped CLI has no V4-sequence reader; and the Open card still supports FF5 `.spc`
 snapshots only, so exported FF4/FF6 files are verified by their driver decoders rather than by re-opening
 them in the app.
-

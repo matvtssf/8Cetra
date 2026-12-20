@@ -1763,10 +1763,9 @@ class SpuChannelStrip : public QWidget {
         p.drawRoundedRect(QRectF(bar), barRadius, barRadius);
       }
 
-      // A relocated voice gets an accent stripe down the cell's left edge (docs/83 §4), inside the cell.
-      if (dynamic_ && served != 0xFF && served != static_cast<std::uint8_t>(i)) {
-        p.fillRect(QRect(cell.x(), cell.y() + 1, 2, cell.height() - 2), theme_.accentHover);
-      }
+      // A relocated voice is marked by its accent-coloured track NUMBER below the cell (see the label
+      // pass), not by a stripe down the left edge: the 2px stripe read as a thicker left border on the
+      // meter (user report on the N64 dynamic mode), and the four trough edges must stay uniform.
       p.restore();
 
       // THE NUMBER UNDER A CELL. OneToOne: the hardware channel. Dynamic: the TRACK that voice is
@@ -3887,25 +3886,27 @@ void MainWindow::buildUi() {
       // THE MIXER DISPLAY FOLLOWS THE SONG. The Player's live per-track volume and pan are what the rows
       // show when the user has not overridden them, so they are pushed as the playhead moves.
       pushLiveMix();
+      // THE HEX GRID'S "REAL TIME" HALF (docs/89): the same tick, but resolved to the BYTES of the events
+      // the document says are executing. Only when the tick changed and the tab is visible - the previous
+      // unconditional 8 ms call rebuilt the live-span vector and repainted the grid 125 times a second
+      // even while the tick (and the spans) stood still.
+      if (hex_ != nullptr && hex_->isVisible()) refreshHexLiveSpans(tick);
+      // The keyboard lights the notes sounding on the selected track, read from the MODEL rather than
+      // approximated - so it cannot show a key lit that the notation shows silent. Reported with the tick
+      // because "lit nothing" during a rest is correct and looks identical to broken. Only on a tick change:
+      // scanning every event of the selected track on an unchanged tick was pure per-poll waste.
+      if (instruments_ != nullptr && instruments_->isVisible()) {
+        instruments_->setSoundingFromSequence(&seq_, selectedTrack(), tick);
+        char kbuf[96];
+        std::snprintf(kbuf, sizeof(kbuf), "keyboardSounding tick=%d track=%d litKeys=%d", tick,
+                      selectedTrack() + 1, instruments_->soundingKeyCount());
+        lastSoundingNote_ = kbuf;
+      }
     }
     // The MML pane highlights the token under the playhead. Only when it is the visible tab: an extra
     // selection over a hidden document is work nobody can see.
     if (mml_ != nullptr && mml_->isVisible()) mml_->setPlayheadTick(tick);
     if (trackerView_ != nullptr && trackerView_->isVisible()) trackerView_->setPlayheadTick(tick);
-    // THE HEX GRID'S "REAL TIME" HALF (docs/89): the same tick, but resolved to the BYTES of the events the
-    // document says are executing. Only the visible tab, for the same reason as the MML line above — the
-    // span lookup is a binary search per track, but a hidden 64 KiB SPC has nothing to show.
-    if (hex_ != nullptr && hex_->isVisible()) refreshHexLiveSpans(tick);
-    // The keyboard lights the notes sounding on the selected track, read from the MODEL rather than
-    // approximated — so it cannot show a key lit that the notation shows silent. Reported with the tick
-    // because "lit nothing" during a rest is correct and looks identical to broken.
-    if (instruments_ != nullptr && instruments_->isVisible()) {
-      instruments_->setSoundingFromSequence(&seq_, selectedTrack(), tick);
-      char kbuf[96];
-      std::snprintf(kbuf, sizeof(kbuf), "keyboardSounding tick=%d track=%d litKeys=%d", tick,
-                    selectedTrack() + 1, instruments_->soundingKeyCount());
-      lastSoundingNote_ = kbuf;
-    }
     const double liveBpm = playback_.bpmAtPlayhead();
     transport_->setPlayState(playback_.isPlaying(), playback_.isPaused());
     transport_->setPosition(playback_.displaySeconds(), playback_.totalSeconds(), tick, lastTick_);
@@ -19667,7 +19668,8 @@ bool MainWindow::startPreviewPlanRenderer(
   return true;
 }
 
-bool MainWindow::startN64PreviewEngine(const akseq::driver::ImportedSong& imported, unsigned sampleRate) {
+bool MainWindow::startN64PreviewEngine(const akseq::driver::ImportedSong& imported, unsigned sampleRate,
+                                       const std::string& abiName) {
   // THE PREVIEW OBEYS THE SAME GATE AS PLAYBACK (2026-11-15). This function built an N64Renderer whenever the import had
   // native material, whatever `kN64Playback.rendererBuilt` said - so after the main path was put back on the PS1 SPU the
   // SONG LIST PREVIEW still ran the unverified engine, and the user heard both of its open defects: "the pitches are all
@@ -19690,14 +19692,15 @@ bool MainWindow::startN64PreviewEngine(const akseq::driver::ImportedSong& import
   if (imported.n64NativeBank == nullptr || imported.n64NativeBank->samples.empty()) return false;
   std::shared_ptr<const akseq::play::AkaoBank> bank;
   if (!imported.bank.empty()) bank = std::make_shared<const akseq::play::AkaoBank>(imported.bank);
+  const std::string abi = abiName.empty() ? n64AbiName_ : abiName;
   const akseq::play::N64ReverbSystem system =
-      n64ReverbSystemForAbi(n64AbiName_);
+      n64ReverbSystemForAbi(abi);
   const std::string label = "N64 RSP engine (preview, " +
                             std::to_string(imported.n64NativeBank->samples.size()) +
                             " native sample(s), AL aux bus)";
   return startPreviewPlanRenderer(
       imported.sequence, bank, imported.sourceDriverId, label,
-      [this, &imported, sampleRate, system](std::string*) -> std::unique_ptr<akseq::play::Renderer> {
+      [this, &imported, sampleRate, system, abi](std::string*) -> std::unique_ptr<akseq::play::Renderer> {
         akseq::play::N64RendererConfig config;
         config.sampleRate = sampleRate;
         config.material = imported.n64NativeBank;
@@ -19709,12 +19712,12 @@ bool MainWindow::startN64PreviewEngine(const akseq::driver::ImportedSong& import
         // parameters from the cartridge, cached when it was opened.
         // GOLDENEYE 007 (2026-11-28) is the same bus with no filter: the game's own AL_FX_CUSTOM block (CC91 is
         // the engine's equal-power wet fraction), and the corpus states no CC33/34/35 at all.
-        if (n64AbiName_ == "conker") {
+        if (abi == "conker") {
           config.filterMoves = conkerFilterMovesFor(imported.sequence);
           config.priorityMoves = conkerPriorityMovesFor(imported.conkerFx);
           config.conkerAuxBus = conkerAuxBusParameters();
-        } else if (n64AbiName_ == "goldeneye" || n64AbiName_ == "banjo-kazooie" ||
-                   n64AbiName_ == "dk64" || n64AbiName_ == "banjo-tooie") {
+        } else if (abi == "goldeneye" || abi == "banjo-kazooie" ||
+                   abi == "dk64" || abi == "banjo-tooie") {
           config.conkerAuxBus = conkerAuxBusParameters();
         }
         // THE SOURCE'S POOL, THE SESSION'S OWN NUMBER (2026-11-15 parity; docs/200 §200.9): the loaded song's
@@ -21124,6 +21127,51 @@ void MainWindow::previewPlaySongImpl(int row) {
       // not audition a different pitch law than the loaded Player.
       akseq::ui::applySourcePitchPolicy(options, previewTargetDriverId_, "it");
       auto player = std::make_unique<akseq::play::Player>(moduleSequence, options);
+      playback_.playSandbox(std::move(player));
+      previewPlaying_ = true;
+      if (transport_ != nullptr) transport_->setHasSong(false);
+      songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+      if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+      return;
+    }
+    // A `.miniusf`/`.usf` FOLDER ROW IS AN N64 SOURCE: the same single-song load + import + engine the
+    // N64 Songs-tab preview runs, instead of falling through to the PSF chain below (which reported the
+    // USF as a broken PSF "chain/flatten" error - the user's "usf files don't seem to be loading, a lot of
+    // errors"). One picked file is one song, so there is no catalogue/row indirection here.
+    if (extension == ".miniusf" || extension == ".usf") {
+      auto loaded = akseq::ui::loadN64SetFromPath(path);
+      if (!loaded.ok() || loaded.value.songs.empty()) {
+        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+        return;
+      }
+      const int sequenceIndex = loaded.value.songs.front().sequenceIndex;
+      auto result = akseq::ui::importN64SetSong(loaded.value.set, sequenceIndex,
+                                                akseq::ui::pathUtf8(path), n64ConkerCache_);
+      if (!result.ok() || result.value.sequence.tracks.empty()) {
+        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+        return;
+      }
+      akseq::driver::ImportedSong imported = std::move(result.value);
+      const std::string abiName = loaded.value.abiName;
+      if (imported.hubScore.tracks.empty()) {
+        (void)akseq::driver::attachHubProjection(imported, akseq::ui::pathUtf8(path));
+      }
+      previewTargetDriverId_ = "n64";
+      if (startN64PreviewEngine(imported, previewSampleRate, abiName)) return;
+      akseq::play::PlayerOptions options;
+      options.sampleRate = previewSampleRate;
+      options.image = flattened_;
+      options.loop = true;
+      options.useN64Reverb = true;
+      options.unboundedPitch = true;
+      options.n64ReverbSystem = static_cast<int>(n64ReverbSystemForAbi(abiName));
+      options.n64ReverbPreset = -1;
+      std::shared_ptr<const akseq::play::AkaoBank> bank;
+      if (!imported.bank.empty()) {
+        bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.bank));
+      }
+      options.bank = bank;
+      auto player = std::make_unique<akseq::play::Player>(imported.sequence, options);
       playback_.playSandbox(std::move(player));
       previewPlaying_ = true;
       if (transport_ != nullptr) transport_->setHasSong(false);
@@ -31090,7 +31138,8 @@ std::vector<std::filesystem::path> MainWindow::folderSongPaths() const {  std::v
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (ext == ".minipsf" || ext == ".psf" || ext == ".spc" || ext == ".mini2sf" || ext == ".2sf" ||
-        ext == ".minipsf2" || ext == ".psf2" || ext == ".nes" || ext == ".it") {
+        ext == ".minipsf2" || ext == ".psf2" || ext == ".nes" || ext == ".it" ||
+        ext == ".miniusf" || ext == ".usf") {
       found.push_back(entry.path());
     }
   }
@@ -34155,6 +34204,19 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
         out.push_back("FAIL: single .miniusf open: pickerRequested=" +
                       std::string(noPicker ? "no" : "YES") + ", loaded '" + loadedTitle + "' member " +
                       std::to_string(n64ActiveSongIndex()) + " of " + std::to_string(n64SongCount()));
+      }
+      // THE GENERIC `openSong` ROUTE (the Song List folder row, a positional argument, a recent file) MUST
+      // TAKE THE SAME N64 PATH. It used to fall into the PSF-chain branch and fail with chain/flatten errors.
+      QString routeError;
+      const bool routeOpened = openSong(akseq::ui::pathText(single), &routeError);
+      const std::string routedTitle = currentSongLabel();
+      if (routeOpened && routedTitle.find("End Credits A") != std::string::npos) {
+        out.push_back("Single .miniusf via openSong: opened '" + routedTitle +
+                      "' through the N64 route (no PSF-chain error)");
+      } else {
+        out.push_back("FAIL: single .miniusf openSong route: opened=" +
+                      std::string(routeOpened ? "1" : "0") + " error='" +
+                      routeError.toStdString() + "' title='" + routedTitle + "'");
       }
       // (b) REPORT 1, the Instruments tab / track rows must describe the N64 bank, never the FF7 catalogue.
       //     The list this checks is the SAME `instrumentModel_` the track rows and score labels read, and the
@@ -37384,6 +37446,20 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         return false;
       }
       return openItModule(moduleBytes, error, resolvedPath, QFileInfo(resolvedPath).fileName());
+    }
+    // A `.miniusf`/`.usf`/`.usflib` IS A N64 SOURCE, not a PSF chain (user report: USF files opened from
+    // the folder list "don't seem to be loading, a lot of errors"). `openFileByPath` already sends these to
+    // `openN64Rom`, but the Song List rows and the positional/`--song` routes come through THIS function,
+    // where they fell into the PSF-chain branch below and produced chain/flatten errors. Route them through
+    // the same N64 loader the Open dialog uses. A picked `.miniusf`/`.usf` is one song (the loader marks it
+    // singleSong and imports it directly); a `.usflib` is a library, so it keeps the N64 set/picker route.
+    if (extension == ".miniusf" || extension == ".usf" || extension == ".usflib") {
+      songFolderFilePath_ = akseq::ui::pathText(fsPath);
+      if (extension == ".usflib") {
+        openN64Rom(fsPath);
+        return true;
+      }
+      return openN64FileForCheck(fsPath, -1, error);
     }
   }
   songFolderFilePath_ = akseq::ui::pathText(fsPath);

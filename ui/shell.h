@@ -2156,7 +2156,8 @@ class MainWindow : public QMainWindow {
       const std::function<std::unique_ptr<akseq::play::Renderer>(std::string*)>& makeRenderer,
       unsigned sampleRate, const akseq::hub::HubScore* hubCarrier = nullptr,
       const akseq::edit::NoteVelocities* velocities = nullptr);
-  [[nodiscard]] bool startN64PreviewEngine(const akseq::driver::ImportedSong& imported, unsigned sampleRate);
+  [[nodiscard]] bool startN64PreviewEngine(const akseq::driver::ImportedSong& imported, unsigned sampleRate,
+                                           const std::string& abiName = {});
   // Push the loaded import's own instrument/sample model into the pane when it has one (GC/Wii, N64, IT);
   // otherwise build the bank-derived model. Centralised so a later refresh cannot put the FF7 catalogue back.
   void applyInstrumentPaneModel();

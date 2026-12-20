@@ -1379,7 +1379,7 @@ class LaneCanvas : public QWidget {
   [[nodiscard]] int yForEffectNode(double value, const QRect& band) const;
   [[nodiscard]] int laneValueAt(std::int32_t tick) const;
   [[nodiscard]] int lfoDepthAt(std::int32_t tick, akseq::edit::EffectNodeSink sink) const;
-  void paintLfoScopes(QPainter& p, const QRect& band);
+  void paintLfoScopes(QPainter& p, const QRect& band, const QRect& dirty);
   void paintEffectNodes(QPainter& p, const QRect& band);
   void paintEffectGlyph(QPainter& p, const akseq::edit::EffectNode& node, int x, int y, bool selected);
   [[nodiscard]] int hitLevelNodeAt(const QPoint& pos) const;
@@ -2776,7 +2776,7 @@ std::pair<int, int> lfoValueRange(const LfoRangeTables& tables, std::uint64_t fi
 
 }  // namespace
 
-void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band) {
+void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band, const QRect& dirty) {
   // THE LFO SHAPE, FROM THE DRIVER'S OWN TABLE (the user: "The envelopes also need to show the pan LFO shape in
   // the envelope"). For every armed region the page draws the form's own amplitudes as a scope.
   //
@@ -2840,8 +2840,12 @@ void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band) {
   for (const auto& node : effectNodes_) {
     if (node.shape != NodeShape::Arm) continue;
     if (node.regionEndTick <= node.tick) continue;
-    const int xStart = std::max(band.left() + 1, xForTick(node.tick));
-    const int xEnd = std::min(band.right() - 1, xForTick(node.regionEndTick));
+    // ONLY THE DIRTY STRIP. The translucent playhead overlay makes Qt repaint the strip under the bar every
+    // frame, so this paint is called with a narrow update rect while playing; evaluating the form for the
+    // whole width (every arm, every pixel) was the cost that slowed the VU meter on a dense Vibrato/LFO page.
+    // A wider margin keeps the antialiased edges of the drawn band intact when only a strip is requested.
+    const int xStart = std::max({band.left() + 1, dirty.left() - 2, xForTick(node.tick)});
+    const int xEnd = std::min({band.right() - 1, dirty.right() + 2, xForTick(node.regionEndTick)});
     if (xEnd - xStart < 4) continue;
 
     const bool isPan = node.sink == EffectNodeSink::PanLfo;
@@ -6214,7 +6218,7 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
       paintEffectNodes(p, band);
     } else if (page_ != 0 && akseq::edit::tabHasEffectNodes(lane.kind)) {
       // The LFO REGION first (it is a band behind the curve), then the typed glyphs on top of the curve.
-      paintLfoScopes(p, band);
+      paintLfoScopes(p, band, event->rect());
       paintEffectNodes(p, band);
     }
     if (page_ == 0) y += bandH + kLaneGap;

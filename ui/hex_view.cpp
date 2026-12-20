@@ -935,6 +935,15 @@ void HexPane::showSource(int index) {
 }
 
 void HexPane::setLiveSpans(const std::vector<akseq::hexdoc::LiveSpan>& spans) {
+  // The transport poll calls this whenever the tick changes; most ticks carry the same sounding events (a
+  // long note spans many ticks), and a write/clear of the whole 64 KiB grid per tick was invisible work on
+  // the Hex tab. Compare first so the grid repaints only when the highlighted bytes actually change.
+  const bool same = impl_->liveSpans.size() == spans.size() &&
+                    std::equal(spans.begin(), spans.end(), impl_->liveSpans.begin(),
+                               [](const akseq::hexdoc::LiveSpan& a, const akseq::hexdoc::LiveSpan& b) {
+                                 return a.begin == b.begin && a.end == b.end && a.track == b.track;
+                               });
+  if (same) return;
   impl_->liveSpans = spans;
   // Follow BEFORE the repaint so the frame that shows the new spans is already scrolled to them; the grid's
   // forward-only rule lives in `HexGrid::followRow`.

@@ -354,10 +354,69 @@ class ScoreCanvas : public QAbstractScrollArea {
   void zoomBy(double factor) { setZoom(zoomRequest_ * factor); }
 
   void setPlayheadTick(std::int32_t musicTick) {
+    const QRect oldDirty = playheadDirtyRect();
+    const int oldScroll = verticalScrollBar()->value();
     playheadMusicTick_ = musicTick;
     playheadModelTick_ = musicToModel(musicTick);
     followPlayhead();
-    viewport()->update();
+    if (verticalScrollBar()->value() != oldScroll) {
+      // A system change scrolled the page; everything moved, so redrawing the whole viewport is the
+      // honest update (this is rare: once per system).
+      viewport()->update();
+      return;
+    }
+    // THE SCORE ITSELF IS STATIC DURING PLAYBACK. Moving the playhead used to call update() on the whole
+    // canvas, repainting every visible staff, note and annotation at tick rate. Repaint only the old and new
+    // playhead bands (the line/head plus the tinted measure they sit in) instead.
+    QRegion dirty(oldDirty);
+    dirty += playheadDirtyRect();
+    if (dirty.isEmpty()) {
+      viewport()->update();
+    } else {
+      viewport()->update(dirty);
+    }
+  }
+
+  // The part of the viewport a playhead update can touch: the line/head, and the measure tint under it.
+  // Follows drawPlayhead's transforms exactly (contentScale about the page top, then page/view scale).
+  [[nodiscard]] QRect playheadDirtyRect() const {
+    if (layout_.systems.empty()) return {};
+    const double x = layout_.xForTick(playheadModelTick_);
+    if (x < 0.0) return {};
+    double top = layout_.systems.front().topY - 8.0;
+    double bottom = layout_.systems.back().bottomY;
+    double pageTop = 0.0;
+    const bool paginated = !layout_.pageTops.empty() && layout_.pageHeight > 0.0;
+    const int systemIndex = layout_.systemIndexForTick(playheadModelTick_);
+    if (systemIndex >= 0 && static_cast<std::size_t>(systemIndex) < layout_.systems.size()) {
+      const ScoreSystem& system = layout_.systems[static_cast<std::size_t>(systemIndex)];
+      top = system.topY - 8.0;
+      bottom = system.bottomY;
+      if (!system.staves.empty()) {
+        top = system.staves.front().topY - 6.0;
+        bottom = system.staves.back().topY + 4.0 * layout_.pixelsPerSpace + 6.0;
+      }
+      if (paginated && system.page >= 0 &&
+          static_cast<std::size_t>(system.page) < layout_.pageTops.size()) {
+        pageTop = layout_.pageTops[static_cast<std::size_t>(system.page)];
+      }
+    }
+    QRectF band(x - 8.0, top, 16.0, bottom - top);
+    if (const auto* measure = layout_.measureForTick(playheadModelTick_)) {
+      band = band.united(QRectF(measure->x, top, measure->width, bottom - top));
+    }
+    const double centreX = layout_.width / 2.0;
+    const double left = centreX + (band.left() - centreX) * contentScale_;
+    const double right = centreX + (band.right() - centreX) * contentScale_;
+    const double yTop = pageTop + (band.top() - pageTop) * contentScale_;
+    const double yBottom = pageTop + (band.bottom() - pageTop) * contentScale_;
+    const double scale = std::max(viewScale_, 1e-6);
+    const int scroll = verticalScrollBar()->value();
+    QRect viewRect(static_cast<int>(std::floor(kPageX + left * scale)) - 2,
+                   static_cast<int>(std::floor(kPageY - scroll + yTop * scale)) - 2,
+                   static_cast<int>(std::ceil((right - left) * scale)) + 4,
+                   static_cast<int>(std::ceil((yBottom - yTop) * scale)) + 4);
+    return viewRect.intersected(viewport()->rect());
   }
 
   void setAuditionHandler(std::function<void(int, int)> handler) { onAudition_ = std::move(handler); }
@@ -831,8 +890,13 @@ class ScoreCanvas : public QAbstractScrollArea {
   }
 
   // ---- painting ------------------------------------------------------------------------------
-  void paintEvent(QPaintEvent*) override {
-    chipHits_.clear();
+  void paintEvent(QPaintEvent* event) override {
+    // A playhead tick now paints only a narrow band; the chip hit map must keep the chips outside that band
+    // from the last full paint, or clicking them would stop working after the first tick. Rebuild the map
+    // only on a full repaint.
+    const bool fullPaint = event->rect() == viewport()->rect();
+    if (fullPaint) chipHits_.clear();
+    recordChipHits_ = fullPaint;
     QPainter p(viewport());
     p.setRenderHint(QPainter::Antialiasing, true);
     p.fillRect(viewport()->rect(), theme_.windowBg);
@@ -848,6 +912,17 @@ class ScoreCanvas : public QAbstractScrollArea {
     // THE PAPER IS FIT TO THE WINDOW'S WIDTH, and the print path applies the same page geometry to the
     // printer's paper. The scroll range is in scaled pixels for the same reason.
     p.scale(viewScale_, viewScale_);
+    // Only the systems in the viewport are painted. The score can be many sheets tall, and tracking the
+    // playhead redraws the canvas on every tick — painting every off-screen sheet's notes and annotations
+    // was the Score tab's playback cost even though QPainter clipped the result away.
+    const double scale = std::max(viewScale_, 1e-6);
+    // CULL TO WHAT THIS PAINT ACTUALLY TOUCHES (event->rect()), not merely the viewport: a playhead
+    // update asks for a narrow band, and the other systems on the page must not be walked for it.
+    const QRect clip = event->rect();
+    visiblePageRect_ = QRectF((static_cast<double>(clip.left()) - kPageX) / scale,
+                              (static_cast<double>(clip.top()) - kPageY + scroll) / scale,
+                              static_cast<double>(clip.width()) / scale,
+                              static_cast<double>(clip.height()) / scale);
     paintSheets(p);
     drawPlayhead(p);
   }
@@ -879,6 +954,7 @@ class ScoreCanvas : public QAbstractScrollArea {
     const std::size_t lastPage = paginated ? layout_.pageTops.size() - 1 : 0;
     const double top = paginated ? layout_.pageTops[sheet] : 0.0;
     const double sheetHeight = paginated ? layout_.pageHeight : layout_.height;
+    if (top + sheetHeight < visiblePageRect_.top() || top > visiblePageRect_.bottom()) return;
     const QRectF page(0.0, top, layout_.width, sheetHeight);
     p.fillRect(page, theme_.paneBg);
     // NO BRUSH FOR THE BORDER: drawRect FILLS with the current brush, and a brush left over from the previous
@@ -897,6 +973,12 @@ class ScoreCanvas : public QAbstractScrollArea {
     if (sheet == 0) drawHeader(p);
     for (const ScoreSystem& system : layout_.systems) {
       if (paginated && static_cast<std::size_t>(system.page) != sheet) continue;
+      const double systemTopInPage = top + (system.topY - top) * contentScale_;
+      const double systemBottomInPage = top + (system.bottomY - top) * contentScale_;
+      if (systemBottomInPage < visiblePageRect_.top() ||
+          systemTopInPage > visiblePageRect_.bottom()) {
+        continue;
+      }
       drawSystem(p, system);
     }
     if (sheet == lastPage) drawLegend(p);
@@ -1826,7 +1908,7 @@ class ScoreCanvas : public QAbstractScrollArea {
         p.drawRoundedRect(box, 4.0, 4.0);
         p.setPen(theme_.textPrimary);
         p.drawText(box.adjusted(4.0, 0.0, -2.0, 0.0), Qt::AlignLeft | Qt::AlignVCenter, chip);
-        chipHits_.emplace_back(box, a);
+        if (recordChipHits_) chipHits_.emplace_back(box, a);
         ++stripRow;
         if (stripRow > 1) stripRow = 0;
       } else if (a.placement == ScoreAnnotationPlacement::OnNote) {
@@ -1996,6 +2078,9 @@ class ScoreCanvas : public QAbstractScrollArea {
   int followedSystem_ = -1;
   std::int32_t playheadMusicTick_ = 0;
   std::int32_t playheadModelTick_ = 0;
+  // The part of the score page the viewport is showing, in page coordinates (set by paintEvent).
+  QRectF visiblePageRect_{};
+  bool recordChipHits_ = true;
   std::vector<std::pair<int, int>> musicToModel_;
   std::vector<std::pair<int, int>> modelToMusic_;
   std::function<void(int, int)> onAudition_;

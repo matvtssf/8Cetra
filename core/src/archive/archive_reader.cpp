@@ -1024,7 +1024,8 @@ bool hasArchiveExtension(const std::filesystem::path& path) {
 bool isSupportedSongExtension(const std::filesystem::path& path) {
   const std::string ext = asciiLower(pathToUtf8(path.extension()));
   return ext == ".minipsf" || ext == ".psf" || ext == ".spc" || ext == ".mini2sf" ||
-         ext == ".2sf" || ext == ".minipsf2" || ext == ".psf2" || ext == ".nes" || ext == ".it";
+         ext == ".2sf" || ext == ".minipsf2" || ext == ".psf2" || ext == ".nes" || ext == ".it" ||
+         ext == ".miniusf" || ext == ".usf";
 }
 
 ArchiveFormat detectArchiveFormat(const std::filesystem::path& path) {
