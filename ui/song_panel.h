@@ -220,6 +220,9 @@ class SongPanel : public QWidget {
   QPushButton* driverChangeButton_ = nullptr;
   QLabel* driverArchBadge_ = nullptr;
   QLabel* driverAkaoVer_ = nullptr;
+  // Shown only for a read-only (playback-only) output driver: the Info tab states there is no writer.
+  QWidget* driverReadOnlyRow_ = nullptr;
+  QLabel* driverReadOnlyVal_ = nullptr;
   QLabel* allocRuleVal_ = nullptr;
   // THE "IMPORT NOTE" ROW: the action button and its row, both hidden when `SongFacts::importNote` is empty.
   // Clicking the button opens the full Import Notes modal (including the classified caution summary line).

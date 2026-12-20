@@ -23,6 +23,7 @@
 #include <QPushButton>
 #include <QSpinBox>
 #include <QComboBox>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QVBoxLayout>
 #include <QWindow>
@@ -84,6 +85,20 @@ bool driverWritesModule(const QString& driverId) {
   if (driverId.isEmpty()) return false;
   const akseq::driver::OutputDriver* driver = akseq::driver::outputDriverById(driverId.toStdString());
   return driver != nullptr && driver->id() == "it";
+}
+
+// THE OTHER TWO NON-PSF NATIVE FORMATS, named by the writer that actually produces them: FFX emits a
+// complete PSF2 container, and the N64 writer emits a cartridge sequence file (.m64/.aseq), not a PSF.
+bool driverWritesPsf2(const QString& driverId) {
+  if (driverId.isEmpty()) return false;
+  const akseq::driver::OutputDriver* driver = akseq::driver::outputDriverById(driverId.toStdString());
+  return driver != nullptr && driver->id() == "ffx";
+}
+
+bool driverWritesN64Sequence(const QString& driverId) {
+  if (driverId.isEmpty()) return false;
+  const akseq::driver::OutputDriver* driver = akseq::driver::outputDriverById(driverId.toStdString());
+  return driver != nullptr && driver->id() == "n64";
 }
 
 }  // namespace
@@ -426,6 +441,7 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
     : QDialog(parent),
       theme_(theme),
       outputDriverId_(outputDriverId),
+      readOnly_(akseq::driver::driverIsReadOnly(outputDriverId.toStdString())),
       hubScore_(hubScore),
       midiSf2Options_(midiOptions) {
   setWindowTitle(text("export.title"));
@@ -479,15 +495,18 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
       "QTabWidget::pane { border: none; background: transparent; padding: 0; margin: 0; }"
       "QTabWidget > QStackedWidget { background: transparent; }"
       "QDialog QTabWidget > QStackedWidget > QWidget { background: transparent; }"));
-  const auto addFormatTab = [this](const char* key) {
+  const auto addFormatTab = [this](const char* key, ExportFormat format) {
     auto* page = new QWidget(tabs_);
     page->setFixedHeight(0);
     page->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     tabs_->addTab(page, text(key));
+    tabs_->tabBar()->setTabData(tabs_->count() - 1, static_cast<int>(format));
   };
-  addFormatTab("export.tab.psf");
-  addFormatTab("export.tab.mid");
-  addFormatTab("export.tab.wav");
+  // A READ-ONLY OUTPUT DRIVER HAS NO NATIVE WRITER, so its native PSF/SPC/IT tab is not offered at all.
+  // MID/SF2 and WAV are format-independent and remain available from the song document / renderer.
+  if (!readOnly_) addFormatTab("export.tab.psf", ExportFormat::Psf);
+  addFormatTab("export.tab.mid", ExportFormat::MidiSf2);
+  addFormatTab("export.tab.wav", ExportFormat::Wav);
   tabs_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
   column->addWidget(tabs_);
 
@@ -654,8 +673,20 @@ void ExportDialog::syncFormatLabels() {
   const bool spc = selectedDriverIsSnes();
   // AND THE IT WRITER SAYS "IT MODULE": a complete module file is not a PSF either (docs/138).
   const bool module = driverWritesModule(outputDriverId());
-  if (tabs_ != nullptr && tabs_->count() > 0) {
-    tabs_->setTabText(0, text(module ? "export.tab.it" : spc ? "export.tab.spc" : "export.tab.psf"));
+  const bool psf2 = driverWritesPsf2(outputDriverId());
+  const bool n64Sequence = driverWritesN64Sequence(outputDriverId());
+  // The native tab is looked up by format data, not by index: a read-only driver has no native tab
+  // (tab 0 is then MID/SF2), and the other tabs must never be renamed in its place.
+  if (tabs_ != nullptr) {
+    for (int i = 0; i < tabs_->count(); ++i) {
+      if (tabs_->tabBar()->tabData(i).toInt() != static_cast<int>(ExportFormat::Psf)) continue;
+      tabs_->setTabText(i, text(module ? "export.tab.it"
+                                      : spc ? "export.tab.spc"
+                                            : psf2 ? "export.tab.psf2"
+                                                   : n64Sequence ? "export.tab.n64"
+                                                                 : "export.tab.psf"));
+      break;
+    }
   }
   if (note_ != nullptr) {
     // THE HEADER DESCRIBES THE TAB THAT IS OPEN, not always the first one. The sentence was set once at
@@ -666,7 +697,10 @@ void ExportDialog::syncFormatLabels() {
     } else if (format() == ExportFormat::Wav) {
       note_->setText(text("export.note.wav"));
     } else {
-      note_->setText(text(module ? "export.note.it" : spc ? "export.note.spc" : "export.note"));
+      note_->setText(text(module ? "export.note.it"
+                                 : spc ? "export.note.spc"
+                                       : psf2 ? "export.note.psf2"
+                                              : n64Sequence ? "export.note.n64" : "export.note"));
     }
   }
   // THE MUSIC-SYSTEM ROW NAMES THE DRIVER THAT WILL WRITE, not the loaded document's source. The user's
@@ -682,8 +716,11 @@ void ExportDialog::syncFormatLabels() {
   }
 
   const bool unlocked = isDriverUnlocked();
+  // The lock warning is about the native writer's driver base. MID/SF2 and WAV do not use it, and a
+  // read-only driver has no native tab at all, so the warning only belongs on the native PSF/SPC/IT tab.
+  const bool nativeLocked = format() == ExportFormat::Psf && !unlocked;
   if (lockWarning_ != nullptr) {
-    if (unlocked) {
+    if (!nativeLocked) {
       lockWarning_->setVisible(false);
     } else {
       const std::string req = akseq::driver::driverRequirementDescription(outputDriverId_.toStdString());
@@ -709,7 +746,11 @@ bool ExportDialog::exportAllowedForCheck() const {
 }
 
 QString ExportDialog::formatTabText() const {
-  return tabs_ == nullptr || tabs_->count() == 0 ? QString() : tabs_->tabText(0);
+  if (tabs_ == nullptr) return QString();
+  for (int i = 0; i < tabs_->count(); ++i) {
+    if (tabs_->tabBar()->tabData(i).toInt() == static_cast<int>(ExportFormat::Psf)) return tabs_->tabText(i);
+  }
+  return QString();
 }
 
 QString ExportDialog::systemTextForCheck() const {
@@ -717,14 +758,13 @@ QString ExportDialog::systemTextForCheck() const {
 }
 
 ExportFormat ExportDialog::format() const {
-  switch (tabs_ == nullptr ? 0 : tabs_->currentIndex()) {
-    case 1:
-      return ExportFormat::MidiSf2;
-    case 2:
-      return ExportFormat::Wav;
-    default:
-      return ExportFormat::Psf;
+  if (tabs_ != nullptr && tabs_->currentIndex() >= 0) {
+    const int tabFormat = tabs_->tabBar()->tabData(tabs_->currentIndex()).toInt();
+    if (tabFormat == static_cast<int>(ExportFormat::MidiSf2)) return ExportFormat::MidiSf2;
+    if (tabFormat == static_cast<int>(ExportFormat::Wav)) return ExportFormat::Wav;
+    if (tabFormat == static_cast<int>(ExportFormat::Psf)) return ExportFormat::Psf;
   }
+  return ExportFormat::Psf;
 }
 
 QString ExportDialog::title() const { return title_ == nullptr ? QString() : title_->text(); }
@@ -753,6 +793,8 @@ QString ExportDialog::summary() const {
   if (format() == ExportFormat::Wav) which = "wav";
   // THE FORMAT TOKEN FOLLOWS THE WRITER, like the tab title: the SNES writers produce a `.spc` snapshot.
   if (format() == ExportFormat::Psf && selectedDriverIsSnes()) which = "spc";
+  if (format() == ExportFormat::Psf && driverWritesPsf2(outputDriverId())) which = "psf2";
+  if (format() == ExportFormat::Psf && driverWritesN64Sequence(outputDriverId())) which = "n64";
   return QStringLiteral("export %1  \"%2\"  artist \"%3\"  length %4s  fade %5s  sf2=%6")
       .arg(QString::fromLatin1(which))
       .arg(title())

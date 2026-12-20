@@ -326,6 +326,11 @@ bool isDriverUnlocked(std::string_view driverId) {
   return hasDriverEngine(driverId);
 }
 
+bool driverIsReadOnly(std::string_view driverId) {
+  const OutputDriver* driver = outputDriverById(driverId);
+  return driver != nullptr && driver->isReadOnly();
+}
+
 std::string driverRequirementDescription(std::string_view driverId) {
   if (driverId == "ff8") return "Requires FF8 sound driver (open an FF8 PSF / ff8.psflib)";
   if (driverId == "ff9") return "Requires FF9 sound driver (open an FF9 PSF)";

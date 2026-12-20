@@ -404,6 +404,12 @@ class OutputDriver {
   // Can this driver encode this song at all? Called before encode() so the UI can say "needs your
   // ff8.psflib" instead of failing after the user picked a filename.
   [[nodiscard]] virtual bool canEncode(const OutputRequest& request) const noexcept = 0;
+  // A READ-ONLY / PLAYBACK-ONLY TARGET: this build has no native writer for it, so it can never
+  // produce a file (GC DSP, Xenogears SMD/WDS and the pending Capcom V3 SPC writer). Distinct from
+  // canEncode(request) == false, which also covers a real writer that merely needs a base this song
+  // has not supplied yet. The export dialog must not offer a native PSF/SPC/IT tab for a read-only
+  // driver, and the Song Info and driver-info surfaces must say so.
+  [[nodiscard]] virtual bool isReadOnly() const noexcept { return false; }
   [[nodiscard]] virtual base::Result<OutputResult> encode(const OutputRequest& request) const = 0;
 };
 

@@ -62,4 +62,9 @@ namespace akseq::driver {
 // Human-readable requirement explanation when a driver is locked (e.g. "Requires FF8 driver (open an FF8 PSF)").
 [[nodiscard]] std::string driverRequirementDescription(std::string_view driverId);
 
+// True when the output driver is a read-only / playback-only target: this build registers no native
+// writer for it, so it can never encode a file. The UI hides its native PSF/SPC/IT tab and states
+// read-only in Song Info and the driver information surfaces.
+[[nodiscard]] bool driverIsReadOnly(std::string_view driverId);
+
 }  // namespace akseq::driver

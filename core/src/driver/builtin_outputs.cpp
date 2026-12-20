@@ -1247,6 +1247,7 @@ class PendingSnesOutputDriver final : public OutputDriver {
     return config::ChannelAllocation::OneToOne;
   }
   [[nodiscard]] bool wantsDriverBase() const noexcept override { return true; }
+  [[nodiscard]] bool isReadOnly() const noexcept override { return true; }
   [[nodiscard]] bool canEncode(const OutputRequest&) const noexcept override {
     // NEVER. The writer does not exist; `encode`'s refusal is the user-visible answer.
     return false;
@@ -1482,6 +1483,7 @@ class GcOutput final : public OutputDriver {
     return config::ChannelAllocation::OneToOne;
   }
   [[nodiscard]] bool wantsDriverBase() const noexcept override { return false; }
+  [[nodiscard]] bool isReadOnly() const noexcept override { return true; }
   [[nodiscard]] bool canEncode(const OutputRequest&) const noexcept override { return false; }
   [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest&) const override {
     OutputResult result;
@@ -1513,6 +1515,7 @@ class XgOutput final : public OutputDriver {
     return config::ChannelAllocation::OneToOne;
   }
   [[nodiscard]] bool wantsDriverBase() const noexcept override { return false; }
+  [[nodiscard]] bool isReadOnly() const noexcept override { return true; }
   [[nodiscard]] bool canEncode(const OutputRequest&) const noexcept override { return false; }
   [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest&) const override {
     OutputResult result;

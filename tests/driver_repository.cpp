@@ -1,4 +1,5 @@
 #include "akseq/driver/driver_repository.h"
+#include "akseq/driver/registry.h"
 
 #include <cstdio>
 #include <filesystem>
@@ -111,6 +112,19 @@ int main() {
         "no leftover .tmp file after storeDriverEngine");
   const auto loaded = akseq::driver::loadDriverEngine("ff9");
   check(loaded.ok() && loaded.value == payload, "loadDriverEngine round-trips exact bytes");
+
+  // READ-ONLY OUTPUT DRIVERS (Export audit): the exact set whose native writer does not exist in this
+  // build. A real writer that merely needs a base must never be classified read-only.
+  for (const char* id : {"gc", "xgpsx", "capcomv3"}) {
+    const std::string label = std::string("driverIsReadOnly(") + id + ") is true";
+    check(akseq::driver::driverIsReadOnly(id), label.c_str());
+  }
+  for (const char* id : {"ff7", "ff8", "ff9", "ff4", "ff5", "ff6", "ct", "rd", "ffx", "actraiser",
+                         "actraiser2", "smw", "sd2", "sd3", "smrpg", "lufia1", "lufia2", "it", "n64"}) {
+    const std::string label = std::string("driverIsReadOnly(") + id + ") is false";
+    check(!akseq::driver::driverIsReadOnly(id), label.c_str());
+  }
+  check(!akseq::driver::driverIsReadOnly("not-a-driver"), "unknown driver is not read-only");
 
   std::printf("driver_repository: %d passed, %d failed\n", gPassed, gFailed);
   return gFailed == 0 ? 0 : 1;

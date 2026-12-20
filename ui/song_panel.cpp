@@ -4,6 +4,7 @@
 #include "akseq/config/driver.h"
 #include "akseq/chip/spu2_reverb.h"  // the measured FFX SPU2 room the DSP card names for an ffx song
 #include "akseq/driver/driver.h"  // driverSupportsReverb: the reverb-hardware law by output driver
+#include "akseq/driver/driver_repository.h"  // driverIsReadOnly: the read-only output-driver state
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/loc/loc.h"
 #include "aram_pane.h"
@@ -649,6 +650,16 @@ void SongPanel::build() {
   driverAkaoVer_->setTextInteractionFlags(Qt::TextSelectableByMouse);
   addCardDetailRow(driverBodyLayout, "song.row.driverArch", driverAkaoVer_);
 
+  // READ-ONLY OUTPUT DRIVER: the Info tab states it plainly, because there is no native writer to
+  // export with. Hidden for writable drivers so the card keeps its ordinary shape.
+  driverReadOnlyVal_ = new QLabel(driverBody);
+  driverReadOnlyVal_->setObjectName(QStringLiteral("songMonoValue"));
+  driverReadOnlyVal_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  driverReadOnlyRow_ = addCardDetailRow(driverBodyLayout, "song.row.driverExport", driverReadOnlyVal_);
+  driverReadOnlyVal_->setStyleSheet(QStringLiteral("color: %1;").arg(caution(theme_).name()));
+  driverReadOnlyVal_->setVisible(false);
+  if (driverReadOnlyRow_ != nullptr) driverReadOnlyRow_->setVisible(false);
+
   // ---- THE IMPORT NOTE: ACTION BUTTON OPENING THE FULL NOTES MODAL (SUMMARY LIVES IN THE MODAL) --
   importNoteButton_ = new QPushButton(driverBody);
   importNoteButton_->setObjectName(QStringLiteral("songImportNotesButton"));
@@ -882,6 +893,11 @@ void SongPanel::refresh() {
     kpiTracksValue_->setText(QStringLiteral("0"));
     kpiNotesValue_->setText(QStringLiteral("0"));
     driverAkaoVer_->setText(QStringLiteral("—"));
+    if (driverReadOnlyVal_ != nullptr) {
+      driverReadOnlyVal_->setText(QStringLiteral("—"));
+      driverReadOnlyVal_->setVisible(false);
+    }
+    if (driverReadOnlyRow_ != nullptr) driverReadOnlyRow_->setVisible(false);
     if (allocRuleVal_ != nullptr) allocRuleVal_->setText(QStringLiteral("—"));
     // A SESSION FACT, SO IT SURVIVES HAVING NO SONG: the row keeps naming the driver in force rather than
     // blanking to a dash, which is also what keeps the Change modal reachable from an empty session.
@@ -997,6 +1013,13 @@ void SongPanel::refresh() {
                 "driver.version",
                 {{"version", std::string(akseq::config::akaoVersionDisplayName(driver->akaoVersion))}}))
           : QStringLiteral("—"));
+
+  const bool readOnlyDriver = akseq::driver::driverIsReadOnly(driverId);
+  if (driverReadOnlyVal_ != nullptr) {
+    driverReadOnlyVal_->setText(QString::fromStdString(akseq::loc::tr("song.value.driverReadOnly")));
+    driverReadOnlyVal_->setVisible(readOnlyDriver);
+  }
+  if (driverReadOnlyRow_ != nullptr) driverReadOnlyRow_->setVisible(readOnlyDriver);
 
   if (allocRuleVal_ != nullptr) {
     const char* allocKey =

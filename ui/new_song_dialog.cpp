@@ -172,7 +172,10 @@ NewSongDialog::NewSongDialog(const Theme& theme, QWidget* parent) : QDialog(pare
     // calling `newsong.driver.playable` after the 2026-11-12 key split and rendered a missing-key placeholder
     // instead of the sentence. It also keeps the playable line's wording in ONE place, so the modal and this
     // dialog cannot disagree about hardware voices, software channels or the engine's virtual-voice count.
-    driverNote_->setText(akseq::ui::driverPlayableNote(d));
+    QString driverNote = akseq::ui::driverPlayableNote(d);
+    const QString readOnly = akseq::ui::driverReadOnlyNote(d.id);
+    if (!readOnly.isEmpty()) driverNote += QStringLiteral("\n") + readOnly;
+    driverNote_->setText(driverNote);
   });
   // Trigger the initial note.
   emit driver_->currentIndexChanged(driver_->currentIndex());

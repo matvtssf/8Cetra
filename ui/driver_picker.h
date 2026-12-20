@@ -88,6 +88,14 @@ namespace akseq::ui {
        {"version", version}}));
 }
 
+// The one sentence every driver-info surface adds when the target is READ-ONLY / playback-only: there
+// is no native writer in this build, so the Export dialog offers no native PSF/SPC/IT tab for it.
+// Separate from the capability lines so the Song List tooltip and the New Song note can add it once.
+[[nodiscard]] inline QString driverReadOnlyNote(std::string_view driverId) {
+  if (!akseq::driver::driverIsReadOnly(driverId)) return {};
+  return QString::fromStdString(akseq::loc::tr("driver.readonly.note"));
+}
+
 [[nodiscard]] inline QString driverCapabilitySummary(std::string_view driverId) {
   const akseq::hub::AdaptationTargetLimits lim = akseq::hub::targetLimitsForDriver(driverId);
   const akseq::config::MusicSystemDriver* drv = akseq::config::driverById(driverId);
@@ -134,7 +142,10 @@ namespace akseq::ui {
     sampleLine += QStringLiteral(" \u00B7 ") + QString::fromStdString(ramText);
   }
 
-  return allocLine + QStringLiteral("\n") + polyLine + QStringLiteral("\n") + sampleLine;
+  QString summary = allocLine + QStringLiteral("\n") + polyLine + QStringLiteral("\n") + sampleLine;
+  const QString readOnly = driverReadOnlyNote(driverId);
+  if (!readOnly.isEmpty()) summary += QStringLiteral("\n") + readOnly;
+  return summary;
 }
 
 [[nodiscard]] inline QString driverPickerLabelWithStatus(const akseq::config::MusicSystemDriver& driver) {

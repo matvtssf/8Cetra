@@ -205,9 +205,10 @@ class ExportDialog : public QDialog {
   // registry - so it names exactly the encoders this build has. Meaningful only on the PSF tab; the
   // other formats ignore it (MIDI/WAV are not PSF containers).
 
-  // THE FORMAT THE FIRST TAB NAMES RIGHT NOW: "SPC" when the session's output driver is an FF4/FF5/FF6
-  // (SNES S-DSP) writer, "PSF" for a PlayStation writer. Read back by the headless check so the label the
-  // user sees is asserted directly instead of being inferred from the code that changes it.
+  // THE FORMAT THE NATIVE TAB NAMES RIGHT NOW: "SPC" for an S-DSP snapshot writer, "IT MODULE" for the
+  // Tracker writer, "PSF" for a PlayStation container writer. Empty when the output driver is read-only
+  // (playback-only) and its native tab is absent. Read back by the headless checks so the label is
+  // asserted directly instead of being inferred from the code that changes it.
   [[nodiscard]] QString formatTabText() const;
 
   // THE EXPORT USES THE DRIVER THE SESSION IS ALREADY IN; THE MODAL HAS NO DRIVER PICKER.
@@ -266,6 +267,9 @@ class ExportDialog : public QDialog {
   // NO DRIVER COMBO: the export writes with the session's loaded driver (the user's 2026-10-19 report). The
   // id is kept so the format labels and the summary can still name the writer.
   QString outputDriverId_;
+  // TRUE while the output driver has no native writer in this build (GC/XG/pending Capcom V3): the
+  // native PSF/SPC/IT tab is not added, leaving only the format-independent MID/SF2 and WAV tabs.
+  bool readOnly_ = false;
   QPushButton* okButton_ = nullptr;  // the OK button the (removed) base row used to gate
   QLabel* lockWarning_ = nullptr;
   QCheckBox* selfContainedCheck_ = nullptr;
