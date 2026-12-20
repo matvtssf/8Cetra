@@ -1,7 +1,8 @@
 # 244 — FF6 SPC slurs and SNES echo, and the singular-vs-ROM/ISO parity audit
 
 **Date:** 2026-12-19
-**Status:** fixed and gated; commit `4f8bc01a` (`fix(sdsp,play): sound slurs and dynamic SNES echo on SPCs`).
+**Status:** fixed and gated; commits `4f8bc01a` (engine/slur/echo), `88f0c0d2` (slur envelope-stage
+preservation), `e549e4a6` (safe stale-material clearing on open).
 
 The user's report: *"There's a bug with FF6's SPCs where the slurs and snes echoes aren't playing,
 but they do when played from the rom. Please fix, and investigate all other singular formats and
@@ -74,10 +75,14 @@ S-DSP material.
 `Playback` keeps the captured snapshot material across reloads of the *same* song (edits re-use it),
 but no non-snapshot open route ever cleared it. Opening an FF4/FF6/CT ROM (or a PSF/IT/N64/ISO file)
 after an `.spc` could therefore leave the previous song's ARAM/DSP installed. Every non-snapshot
-open entry now calls `playback_.clearSdspMaterial()` (PSF `openSong`, NES, ISO, IT, N64/GC imported
-loads, new song, MIDI adoption, project load without a snapshot, and `openSnesSongImpl` before the
-FF4/FF6/CT ROM branches). `openSpcBytes` clears and then installs THIS snapshot's material; project
-loads with a snapshot install it as before. This also protects the later output-driver change path.
+open entry now calls `playback_.clearSdspMaterialForOpen()` (PSF `openSong`, NES, ISO, IT, N64/GC
+imported loads, new song, MIDI adoption, project load without a snapshot, and `openSnesSongImpl`
+before the FF4/FF6/CT ROM branches). That new method clears only the stored ARAM/DIR/DSP buffers: the
+outgoing native engine may still be rendering on the audio thread while the UI starts the next open,
+so it must not be reset there; `Playback::load` joins the device and destroys it safely. The older
+`clearSdspMaterial()` (tears the engine down) stays for the conversion paths that used it.
+`openSpcBytes` clears and then installs THIS snapshot's material; project loads with a snapshot
+install it as before. This also protects the later output-driver change path.
 
 ## 3. Verification
 
