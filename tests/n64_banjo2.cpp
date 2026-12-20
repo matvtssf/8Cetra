@@ -394,6 +394,9 @@ int main() {
           for (const akseq::play::AkaoArticulation& art : imp->bank.articulations) {
             if (art.instrumentVibratoRateHz <= 0.0) continue;
             sawVibratoArticulation = true;
+            std::printf("  vibrato articulation: '%s' rate %.4f Hz, depth %.3f cents p-p, delay %.6f s\n",
+                        targetTitle.c_str(), art.instrumentVibratoRateHz, art.instrumentVibratoDepthCents,
+                        art.instrumentVibratoDelaySeconds);
             check(std::abs(art.instrumentVibratoRateHz - 5.0) < 1e-9,
                   "4: the vibrato instrument's rate is 60/(259-247) = 5 Hz on the articulation");
             check(std::abs(art.instrumentVibratoDepthCents - 2.0 * std::pow(1.0309929847717, 115.0)) < 1e-6,

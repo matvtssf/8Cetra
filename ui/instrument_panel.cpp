@@ -16,6 +16,7 @@
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDoubleSpinBox>
 #include <QFontMetrics>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -366,6 +367,51 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
       QString::fromStdString(akseq::loc::tr("instrument.gain.tooltip")));
   gainReadoutLabel_->setVisible(false);
   headerLayout->addWidget(gainReadoutLabel_);
+  // THE INSTRUMENT'S OWN VIBRATO OSCILLATOR (docs/246 §246.2): GoldenEye / Banjo-Kazooie / Banjo-Tooie / DK64
+  // put a pitch LFO on the INSTRUMENT record (ALInstrument vibType 0x80, vibRate, vibDepth, vibDelay) where
+  // the Zelda64 / SM64 families put it on the track. The bank builder carries the source's three numbers on
+  // the articulation; this strip reads them for the selected instrument and edits through the shell's reload
+  // path (the tuning knobs' path). Hidden for every instrument that has none.
+  vibratoBlock_ = new QWidget(form_);
+  auto* vibratoLayout = new QHBoxLayout(vibratoBlock_);
+  vibratoLayout->setContentsMargins(0, 0, 0, 0);
+  vibratoLayout->setSpacing(metrics::kPadSmall);
+  vibratoHeading_ = new QLabel(QString::fromStdString(akseq::loc::tr("instrument.vibrato")), vibratoBlock_);
+  vibratoHeading_->setObjectName(QStringLiteral("formLabel"));
+  vibratoLayout->addWidget(vibratoHeading_);
+  const auto addVibratoField = [&](QLabel*& label, QDoubleSpinBox*& box, const char* labelKey, double minimum,
+                                   double maximum, int decimals) {
+    label = new QLabel(QString::fromStdString(akseq::loc::tr(labelKey)), vibratoBlock_);
+    label->setObjectName(QStringLiteral("formLabel"));
+    box = new QDoubleSpinBox(vibratoBlock_);
+    box->setDecimals(decimals);
+    box->setRange(minimum, maximum);
+    box->setSingleStep(decimals >= 3 ? 0.01 : 0.1);
+    box->setKeyboardTracking(false);
+    box->setFixedWidth(100);
+    box->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.vibrato.tooltip")));
+    vibratoLayout->addWidget(label);
+    vibratoLayout->addWidget(box);
+    connect(box, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) {
+      if (loading_ || !loaded_ || tab_ != 0) return;
+      if (vibratoRate_ == nullptr || vibratoDepth_ == nullptr || vibratoDelay_ == nullptr) return;
+      if (instrumentRow_ < 0 || instrumentRow_ >= static_cast<int>(model_.instruments.size())) return;
+      const auto& inst = model_.instruments[static_cast<std::size_t>(instrumentRow_)];
+      // `sampleId` (the articulation the strip is showing) travels WITH `program`: the grouped N64 model's
+      // instrument.program is the LAYOUT row, not a bank program, so articulationForProgram(program) would
+      // edit a different row (the tuning knobs' handler had the same lesson).
+      emit instrumentVibratoEdited(inst.program, inst.samples.empty() ? -1 : inst.samples.front(),
+                                   vibratoRate_->value(), vibratoDepth_->value(), vibratoDelay_->value());
+    });
+  };
+  addVibratoField(vibratoRateLabel_, vibratoRate_, "instrument.vibrato.rate", 0.0, 60.0, 2);
+  addVibratoField(vibratoDepthLabel_, vibratoDepth_, "instrument.vibrato.depth", 0.0, 2400.0, 2);
+  addVibratoField(vibratoDelayLabel_, vibratoDelay_, "instrument.vibrato.delay", 0.0, 4.0, 3);
+  vibratoRate_->setObjectName(QStringLiteral("instrumentVibratoRate"));
+  vibratoDepth_->setObjectName(QStringLiteral("instrumentVibratoDepth"));
+  vibratoDelay_->setObjectName(QStringLiteral("instrumentVibratoDelay"));
+  vibratoBlock_->setVisible(false);
+  headerLayout->addWidget(vibratoBlock_);
   // The block takes the slack (stretch 1); the switch stays its own width at the far right.
   fieldRowLayout->addWidget(form_, 1, Qt::AlignTop);
 
@@ -1445,6 +1491,7 @@ void InstrumentPanel::showInstrument(int row) {
     rebuildKeyMapStrips();
     updateEnvelopePreview();
     refreshEnvelopeSection();
+    refreshVibratoSection();
     updateSummary();
     return;
   }
@@ -1535,6 +1582,7 @@ void InstrumentPanel::showInstrument(int row) {
   rebuildKeyMapStrips();
   updateEnvelopePreview();
   refreshEnvelopeSection();
+  refreshVibratoSection();
   updateSummary();
 }
 
@@ -3186,6 +3234,23 @@ void InstrumentPanel::retranslate() {
         QString::fromStdString(akseq::loc::tr("instrument.gain.tooltip")));
     updateGainReadout();
   }
+  if (vibratoHeading_ != nullptr) {
+    vibratoHeading_->setText(QString::fromStdString(akseq::loc::tr("instrument.vibrato")));
+  }
+  if (vibratoRateLabel_ != nullptr) {
+    vibratoRateLabel_->setText(QString::fromStdString(akseq::loc::tr("instrument.vibrato.rate")));
+  }
+  if (vibratoDepthLabel_ != nullptr) {
+    vibratoDepthLabel_->setText(QString::fromStdString(akseq::loc::tr("instrument.vibrato.depth")));
+  }
+  if (vibratoDelayLabel_ != nullptr) {
+    vibratoDelayLabel_->setText(QString::fromStdString(akseq::loc::tr("instrument.vibrato.delay")));
+  }
+  for (QDoubleSpinBox* box : {vibratoRate_, vibratoDepth_, vibratoDelay_}) {
+    if (box != nullptr) {
+      box->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.vibrato.tooltip")));
+    }
+  }
   if (coarseKnobLabel_ != nullptr) {
     coarseKnobLabel_->setText(QString::fromStdString(akseq::loc::tr("instrument.map.column.coarse")));
   }
@@ -3315,6 +3380,53 @@ void InstrumentPanel::updateGainReadout() {
   const QString text = gainReadoutText();
   gainReadoutLabel_->setText(text);
   gainReadoutLabel_->setVisible(!text.isEmpty());
+}
+
+// THE INSTRUMENT'S OWN VIBRATO (docs/246 §246.2): the bank articulation the selected instrument's sample
+// resolves to. For the grouped N64 model (instrumentLayout) `instrument.samples.front()` is the first
+// articulation of that source instrument; the flat model's is the same. Every region of a compact instrument
+// shares its vibrato (the oscillator is a property of the instrument record), so the first row answers.
+void InstrumentPanel::refreshVibratoSection() {
+  if (vibratoBlock_ == nullptr || vibratoRate_ == nullptr || vibratoDepth_ == nullptr ||
+      vibratoDelay_ == nullptr) {
+    return;
+  }
+  const bool hasInstrument = instrumentRow_ >= 0 &&
+                             instrumentRow_ < static_cast<int>(model_.instruments.size());
+  if (bank_ == nullptr || !hasInstrument) {
+    vibratoBlock_->setVisible(false);
+    return;
+  }
+  const auto& instrument = model_.instruments[static_cast<std::size_t>(instrumentRow_)];
+  std::size_t articulation = bank_->articulationForProgram(instrument.program);
+  if (!instrument.samples.empty() && instrument.samples.front() >= 0 &&
+      static_cast<std::size_t>(instrument.samples.front()) < bank_->articulations.size()) {
+    articulation = static_cast<std::size_t>(instrument.samples.front());
+  }
+  if (articulation >= bank_->articulations.size()) {
+    vibratoBlock_->setVisible(false);
+    return;
+  }
+  const akseq::play::AkaoArticulation& art = bank_->articulations[articulation];
+  const bool present = art.instrumentVibratoRateHz > 0.0 || art.instrumentVibratoDepthCents > 0.0;
+  vibratoBlock_->setVisible(present);
+  if (!present) return;
+  const bool wasLoading = loading_;
+  loading_ = true;
+  vibratoRate_->setValue(art.instrumentVibratoRateHz);
+  vibratoDepth_->setValue(art.instrumentVibratoDepthCents);
+  vibratoDelay_->setValue(art.instrumentVibratoDelaySeconds);
+  loading_ = wasLoading;
+}
+
+QString InstrumentPanel::vibratoSummary() const {
+  if (vibratoBlock_ == nullptr || !vibratoBlock_->isVisibleTo(const_cast<InstrumentPanel*>(this))) {
+    return QStringLiteral("vibrato: none for this instrument");
+  }
+  return QStringLiteral("vibrato: rate=%1 Hz depth=%2 cents-p-p delay=%3 s")
+      .arg(vibratoRate_ != nullptr ? vibratoRate_->value() : 0.0, 0, 'f', 2)
+      .arg(vibratoDepth_ != nullptr ? vibratoDepth_->value() : 0.0, 0, 'f', 2)
+      .arg(vibratoDelay_ != nullptr ? vibratoDelay_->value() : 0.0, 0, 'f', 3);
 }
 
 void InstrumentPanel::updateSummary() {
@@ -3451,7 +3563,7 @@ QString InstrumentPanel::summary() const {
              "  removedSections: assignedSamples=%35 sampleDetails=%36 envelopePane=%37"
              " destSection=%38 previewRightOfStrips=%39"
              " listRows=%40 programs=%41 heading=\"%42\""
-             " gain=\"%43\"")
+             " gain=\"%43\" vibrato=\"%44\"")
       .arg(model_.instruments.size())
       .arg(model_.samples.size())
       .arg(tab_ == 0 ? QStringLiteral("instruments") : QStringLiteral("samples"))
@@ -3508,7 +3620,10 @@ QString InstrumentPanel::summary() const {
       .arg(heading_ != nullptr ? heading_->text() : QString())
       // THE FF4 PER-INSTRUMENT GAIN READOUT, as the label shows it (empty for every other bank). A headless
       // check can therefore prove the sentence is built from the bank's own measured rate.
-      .arg(gainReadoutText());
+      .arg(gainReadoutText())
+      // THE INSTRUMENT'S OWN VIBRATO (docs/246 §246.2), as the new strip shows it: none for an instrument
+      // without one, else rate / depth / delay read back from the spin boxes.
+      .arg(vibratoSummary());
 }
 
 }  // namespace akseq::ui

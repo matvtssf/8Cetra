@@ -4198,6 +4198,44 @@ void MainWindow::buildUi() {
             applyMuteSolo();
             if (wasPlaying) playback_.play();
           });
+  connect(instruments_, &InstrumentPanel::instrumentVibratoEdited, this,
+          [this](int program, int sampleId, double rateHz, double depthCents, double delaySeconds) {
+            // THE INSTRUMENT'S OWN VIBRATO (docs/246 §246.2): the golden path is an AkaoBank articulation edit -
+            // exactly the tuning knobs' reload - because the hub instrument is projected from the bank each load
+            // (the hub override was consumed at the previous load and cleared), so the same edit reaches the
+            // N64/S-DSP engine's per-voice oscillator.
+            const std::shared_ptr<const akseq::play::AkaoBank> current = playback_.sharedBank();
+            if (current == nullptr) return;
+            // `sampleId` first: the grouped N64 model's program is its layout row, not a bank program.
+            std::size_t idx = sampleId >= 0 ? static_cast<std::size_t>(sampleId)
+                                            : current->articulationForProgram(program);
+            if (idx >= current->articulations.size()) return;
+            auto edited = std::make_shared<akseq::play::AkaoBank>(*current);
+            edited->articulations[idx].instrumentVibratoRateHz = std::clamp(rateHz, 0.0, 60.0);
+            edited->articulations[idx].instrumentVibratoDepthCents = std::clamp(depthCents, 0.0, 2400.0);
+            edited->articulations[idx].instrumentVibratoDelaySeconds = std::clamp(delaySeconds, 0.0, 4.0);
+            loopEditedBank_ = edited;
+            const std::int32_t resumeTick = playback_.currentTick();
+            const bool wasPlaying = playback_.isPlaying();
+            std::string playError;
+            if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, edited, std::string(), false,
+                                false, playback_.n64ReverbSystem(), playback_.n64ReverbPreset(),
+                                playback_.n64NativeBank(), playback_.gcNativeMaterial(),
+                                playback_.n64NotePoolSize())) {
+              statusBar()->showMessage(QString::fromStdString("vibrato edit: " + playError), 5000);
+              return;
+            }
+            instruments_->setBank(edited, instrumentNames_);
+            if (resumeTick > 0) playback_.seekToTick(resumeTick);
+            applyMixer();
+            applyMuteSolo();
+            if (wasPlaying) playback_.play();
+            statusBar()->showMessage(QString::fromStdString("Instrument vibrato: " +
+                                                             std::to_string(rateHz) + " Hz, " +
+                                                             std::to_string(depthCents) + " cents p-p, " +
+                                                             std::to_string(delaySeconds) + " s delay"),
+                                     5000);
+          });
   connect(instruments_, &InstrumentPanel::pwmPulseSettingsEdited, this,
           [this](double minDuty, double maxDuty, double lfoHz, double updateHz) {
             playback_.setPwmPulseSettings(minDuty, maxDuty, lfoHz, updateHz);

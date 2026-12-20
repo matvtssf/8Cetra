@@ -262,6 +262,14 @@ instrument.source = 出典
 instrument.gain.readout = GAIN レート {rate} · 指数減衰 · -60 dB 約 {seconds} 秒（楽器ごとに固定）
 instrument.gain.hold = GAIN レート 0 · ホールド（この楽器は減衰しません。楽器ごとに固定）
 instrument.gain.tooltip = FF4 のドライバーには ADSR がありません。各音符は S-DSP の GAIN レジスタで減衰し、GAIN レートはゲームの音色バンクの固定プロパティです（実測、docs/45 §3）。初期の声部 GAIN バイトを書き込むドライバルーチンが未特定（docs/27）のため、楽曲側で指定できる設定はなく、表示のみです。
+#. 楽器自身のビブラート発振器（docs/246）。Rare 系コンパクトシリーズ（GoldenEye、Banjo-Kazooie、Banjo-Tooie、
+#. DK64）は、バンクの楽器にピッチ LFO を持ちます: レートは Hz、深さはピーク間のセント値（サイン波の全振幅）、
+#. ディレイは各音符のビブラート開始までの秒数で、音ごとに再スタートします。この値を持つ音色でのみ表示します。
+instrument.vibrato = VIBRATO
+instrument.vibrato.rate = RATE (Hz)
+instrument.vibrato.depth = DEPTH (セント p-p)
+instrument.vibrato.delay = DELAY (秒)
+instrument.vibrato.tooltip = 楽器自身のビブラート発振器（Rare 系コンパクトドライバーの ALInstrument）: このレートのサイン波が、ピーク間で指定セントだけ揺れ、各音符の後で指定秒だけ遅れて始まります。ライブで編集できます。レートか深さが 0 ならオフです。
 #. 自由記述: この楽器の出典。
 instrument.gmpatch = MIDI プログラム#
 

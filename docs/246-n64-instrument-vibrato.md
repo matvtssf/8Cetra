@@ -78,17 +78,42 @@ The census also checked whether a shared sound is claimed by two instruments wit
 * `ctest -R "^n64_"` (with `AKSEQ_N64_DIR`): 22/22 pass, same two pre-existing SKIPs.
 * `psfinfo --n64-import <OoT> 94` unchanged: 32 vibrato commands → 34 model events (docs/245).
 
-## 246.4 Open (`[?]`)
+## 246.4 The Instrument tab's vibrato strip (the UI half)
 
-1. **Instrument-tab vibrato settings**: the data now reaches the Instruments pane's source
-   (`InstrumentPanel::setBank` gets the `AkaoBank` whose articulations carry the fields) but the
-   panel has no vibrato widget yet — the "we need vibrato settings in the instrument tab" half is not
-   built. The EffectRack Vibrato tab is the sequence lane and remains the OoT/MM/SM64 view.
-2. **Tremolo (`vibType == 1` / 0x01)** is not carried (the osc law is audible in GoldenEye: 2
+The user: "If it's in the instrument then we need vibrato settings in the instrument tab." The Instruments
+pane now reads the selected instrument's articulation and, when it has an instrument vibrato (`rate > 0`
+or `depth > 0`), shows a **VIBRATO** strip in the header block beside NAME/SOURCE: **RATE (Hz)**,
+**DEPTH (cents p-p)**, **DELAY (s)** — each a decimal spin box holding the exact numbers the engine uses.
+
+* `InstrumentPanel::refreshVibratoSection()` fills the three from `AkaoArticulation::instrumentVibrato*`
+  using the selected instrument's first sample's articulation. (The grouped N64 model's `program` is the
+  layout row, not a bank program, so the sample id travels with the signal like the tuning knobs'.) The
+  strip is hidden for every instrument that has none.
+* Editing one emits `InstrumentPanel::instrumentVibratoEdited(program, sampleId, rateHz, depthCents,
+  delaySeconds)`; the shell copies the current `AkaoBank`, writes the three values on that articulation
+  (rate 0..60 Hz, depth 0..2400 cents p-p, delay 0..4 s) and reloads through the same `playback_.load(...)`
+  call the tuning edit uses. That reload projects the hub from the edited bank again (the previous hub
+  override was consumed and cleared), so the new values reach `HubInstrument::vibrato*` and the engine.
+  `instruments_->setBank(edited, ...)` refreshes the pane.
+* `vibratoSummary()` is appended to `InstrumentPanel::summary()` as `vibrato="..."` for headless readback.
+* Labels/tooltip are in both catalogs (`instrument.vibrato*`); `--locale en|ja --ui-strings` both
+  pass 489/489; `--selftest-ui` PASS.
+
+Screenshot (dev build, 2026-12-20): `build-ui\ui\akseq-qt.exe --n64-rom "banjo2n64\spiral mountain -
+normal.miniusf" --rail 3 --instrument 8` shows `VIBRATO  RATE (Hz) 5.00  DEPTH (CENTS P-P) 66.90  DELAY
+(S) 0.180` for "007 Instrument 55" (source inst 55: 247/115/11). Readback:
+`vibrato="vibrato: rate=5.00 Hz depth=66.90 cents-p-p delay=0.180 s"`. GoldenEye's 101 Dam (instruments
+21,41,45,49,53,54,58,59,60,63,64) has no vibrato instrument, so its strip is hidden.
+
+## 246.5 Open (`[?]`)
+
+1. **Tremolo (`vibType == 1` / 0x01)** is not carried (the osc law is audible in GoldenEye: 2
    instruments also set tremType).
-3. **The Player path** ignores instrument vibrato (only the S-DSP engine applies it this round).
-4. **MIDI/SF2 export** does not express the per-instrument LFO (the hub instrument holds it; the
+2. **The Player path** ignores instrument vibrato (only the S-DSP engine applies it this round).
+3. **MIDI/SF2 export** does not express the per-instrument LFO (the hub instrument holds it; the
    generic hub exports have no carrier for it yet).
-5. **Shared sounds**: the articulation-level owner is correct for the measured banks (0 conflicting
+4. **Shared sounds**: the articulation-level owner is correct for the measured banks (0 conflicting
    shared sounds); a future bank with one sound under two different vibrato instruments would need a
    per-note (or per-instrument) owner.
+5. The vibrato strip's edit round trip is wired like the tuning knobs but is not exercised by an
+   automated gate (the screenshot + `vibrato=` readback verify display and values).

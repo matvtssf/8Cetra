@@ -295,6 +295,15 @@ instrument.source = Source
 instrument.gain.readout = GAIN rate {rate} · exponential decay · -60 dB about {seconds} s (fixed per instrument)
 instrument.gain.hold = GAIN rate 0 · HOLD (this instrument does not decay; fixed per instrument)
 instrument.gain.tooltip = FF4's driver runs no ADSR: each note decays on the S-DSP GAIN register, and the GAIN rate is a fixed property of the game's instrument bank (measured, docs/45 section 3). The app shows it read-only because the driver routine that loads the initial per-voice GAIN byte has not been located (docs/27), so no song setting can author it.
+#. THE INSTRUMENT'S OWN VIBRATO OSCILLATOR (docs/246). The Rare compact families (GoldenEye, Banjo-Kazooie,
+#. Banjo-Tooie, DK64) state the pitch LFO on the bank instrument: rate in Hz, depth in cents peak-to-peak
+#. (the sine's full swing), delay in seconds before each note's vibrato starts, restarted at every note-on.
+#. Only shown for an instrument whose articulation carries one.
+instrument.vibrato = VIBRATO
+instrument.vibrato.rate = RATE (Hz)
+instrument.vibrato.depth = DEPTH (cents p-p)
+instrument.vibrato.delay = DELAY (s)
+instrument.vibrato.tooltip = The instrument's own vibrato oscillator (the Rare compact driver's ALInstrument): a sine at this rate, swinging this many cents peak-to-peak, starting this many seconds after each note-on. Edited live; 0 rate or 0 depth is off.
 #. Free text: where this instrument was transcribed from.
 instrument.gmpatch = MIDI PRG#
 

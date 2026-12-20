@@ -55,6 +55,7 @@
 
 class QLabel;
 class QLineEdit;
+class QDoubleSpinBox;
 class QListWidget;
 class QToolButton;
 class QVBoxLayout;
@@ -166,6 +167,10 @@ class InstrumentPanel : public QWidget {
   // reads the bank's own `AkaoArticulation::gainRate`, so the readout and the data cannot disagree.
   [[nodiscard]] QString gainReadoutText() const;
   void updateGainReadout();
+  // THE INSTRUMENT'S OWN VIBRATO (docs/246 §246.2): fill rate / depth / delay from the selected instrument's
+  // articulation (and show the block only when it has one), and the check readback for gates.
+  void refreshVibratoSection();
+  [[nodiscard]] QString vibratoSummary() const;
   // The keyboard's own check: it hit-tests the centre of a black key and reports which key that resolved
   // to, plus the sample colours painted and where the numbers sit vertically. If drawing and hit-testing
   // ever drift, or the numbers are not bottom-aligned, these numbers are where it shows.
@@ -223,6 +228,11 @@ class InstrumentPanel : public QWidget {
   void pwmPulseSettingsEdited(double dutyMin, double dutyMax, double lfoHz, double updateHz);
   // Per-instrument or per-region tuning edited in the panel (coarse semitones, fine cents).
   void instrumentTuningEdited(int program, int sampleId, int coarseSemitones, int fineCents);
+  // THE INSTRUMENT'S OWN VIBRATO OSCILLATOR (docs/246 §246.2): the Rare compact-sequence families (GoldenEye,
+  // Banjo-Kazooie/Tooie, DK64) state the LFO on the bank INSTRUMENT - rate Hz, depth cents peak-to-peak and a
+  // per-note delay seconds - not as a track command. This is the editable form of that setting: the shell
+  // writes the three values onto the articulation and reloads, the way an instrument tuning edit does.
+  void instrumentVibratoEdited(int program, int sampleId, double rateHz, double depthCents, double delaySeconds);
 
  private:
   void rebuildList();
@@ -392,6 +402,17 @@ class InstrumentPanel : public QWidget {
   // docs/27 §2/§5), so this label STATES it - it is deliberately not a control. Hidden for every bank whose
   // articulations do not carry a measured rate (AkaoArticulation::gainRate == 0xFF).
   QLabel* gainReadoutLabel_ = nullptr;
+  // THE INSTRUMENT'S OWN VIBRATO (docs/246 §246.2) - the same kind of header block, but a CONTROL: rate,
+  // depth (cents peak-to-peak) and delay (seconds). Shown only when the selected instrument's articulation
+  // carries an instrument vibrato (>0 rate or depth); hidden for every other instrument.
+  QWidget* vibratoBlock_ = nullptr;
+  QLabel* vibratoHeading_ = nullptr;
+  QLabel* vibratoRateLabel_ = nullptr;
+  QLabel* vibratoDepthLabel_ = nullptr;
+  QLabel* vibratoDelayLabel_ = nullptr;
+  QDoubleSpinBox* vibratoRate_ = nullptr;
+  QDoubleSpinBox* vibratoDepth_ = nullptr;
+  QDoubleSpinBox* vibratoDelay_ = nullptr;
   QLabel* gmLabel_ = nullptr;
   QLabel* typeLabel_ = nullptr;
   QToolButton* kindMelodic_ = nullptr;
