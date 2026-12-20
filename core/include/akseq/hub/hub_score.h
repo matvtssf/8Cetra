@@ -245,6 +245,14 @@ struct HubInstrument {
   int gmPatch = -1;
   std::vector<HubRegion> regions;
   std::vector<HubDrumRecord> drumRecords;
+  // THE INSTRUMENT'S OWN PITCH-LFO (docs/246 §246.2): the Rare compact-sequence families' ALInstrument
+  // vibrato oscillator. Per NOTE: it restarts at every note-on of this instrument, after delaySeconds, as a
+  // sine at rateHz with a peak-to-peak swing of depthCents. Zero rate/depth = the instrument has none (and
+  // every pre-existing bank reads so). A source VALUE the bank states, not a track command: it belongs to
+  // the instrument, hence here rather than in HubTrack::vibratos.
+  double vibratoRateHz = 0.0;
+  double vibratoDepthCents = 0.0;  // peak-to-peak
+  double vibratoDelaySeconds = 0.0;
 };
 
 struct HubSampleLoop {

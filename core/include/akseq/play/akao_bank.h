@@ -202,6 +202,16 @@ struct AkaoArticulation {
   // its 44100 Hz store; the engine played +417c sharp until this field let the projection tell the
   // two facts apart. 0 on rows whose transcode needed no stretch.
   int loopPitchCorrectionCents = 0;
+  // THE INSTRUMENT'S OWN VIBRATO OSCILLATOR (the Rare compact-sequence families: Conker, GoldenEye,
+  // Banjo-Kazooie, Banjo-Tooie, DK64; docs/246 §246.2). Their `ALInstrument` carries vibType/vibRate/
+  // vibDepth/vibDelay: type 0x80 is a sine pitch LFO, period `259 - vibRate` audio frames at 60 Hz,
+  // depth = 1.0309929847717^vibDepth cents (peak), delay = vibDelay<<14 microseconds, and it only runs
+  // when vibDelay > 0. This is a property of the INSTRUMENT, not of a track command, and it restarts per
+  // note. The Player ignores these fields; the hub projection copies them onto HubInstrument and the
+  // S-DSP/N64 engine applies them per note. 0 rate/depth = this row has no instrument vibrato.
+  double instrumentVibratoRateHz = 0.0;
+  double instrumentVibratoDepthCents = 0.0;    // peak-to-peak
+  double instrumentVibratoDelaySeconds = 0.0;
 };
 
 // Compose the SPU's 32-bit ADSR register from the eight AKAO rate/mode bytes, as the reference

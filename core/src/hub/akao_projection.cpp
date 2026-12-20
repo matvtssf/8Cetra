@@ -1295,6 +1295,12 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
         }
         instrument.drumRecords.push_back(record);
       }
+      // THE INSTRUMENT'S OWN PITCH-LFO (docs/246 §246.2): the compact-sequence families' ALInstrument
+      // vibrato oscillator travels on the articulation; copy it onto the hub instrument, where the engines
+      // read it per note. Every other family's articulation defaults to zero (no instrument vibrato).
+      instrument.vibratoRateHz = articulation.instrumentVibratoRateHz;
+      instrument.vibratoDepthCents = articulation.instrumentVibratoDepthCents;
+      instrument.vibratoDelaySeconds = articulation.instrumentVibratoDelaySeconds;
       score.instruments.push_back(std::move(instrument));
 
       HubSample sample;

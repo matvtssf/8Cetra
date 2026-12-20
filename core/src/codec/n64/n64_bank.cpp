@@ -5335,6 +5335,28 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
         art.percussionIndex = static_cast<std::int16_t>(kitKey);
         art.percussionPan = static_cast<std::int16_t>(std::clamp(sound.samplePan, 0, 127));
       }
+      // THE INSTRUMENT'S OWN VIBRATO OSCILLATOR (docs/246 §246.2): the Rare compact players copy the
+      // instrument's vibType/vibRate/vibDepth/vibDelay into the channel state at a program change and start
+      // the oscillator at every note-on when vibDelay > 0. Type 0x80 is the only vibrato type the decomp's
+      // osc_init/osc_update implements; period = 259-vibRate audio frames at 60 Hz; depth =
+      // 1.0309929847717^vibDepth cents peak; delay = vibDelay<<14 microseconds. The census found no shared
+      // sound used by two instruments with different vibrato settings, so the per-(sound,key) articulation
+      // is a safe owner; a shared sound with the same settings is of course identical.
+      {
+        const int sourceInstrument = uses[i].instrument;
+        if (sourceInstrument >= 0 &&
+            static_cast<std::size_t>(sourceInstrument) < bank.instruments.size()) {
+          const ConkerInstrument& sourceInst =
+              bank.instruments[static_cast<std::size_t>(sourceInstrument)];
+          const int period = 259 - sourceInst.vibrato[1];
+          if (sourceInst.present && sourceInst.vibrato[0] == 0x80 && sourceInst.vibrato[3] > 0 && period > 0) {
+            art.instrumentVibratoRateHz = 60.0 / static_cast<double>(period);
+            art.instrumentVibratoDepthCents =
+                2.0 * std::pow(1.0309929847717, static_cast<double>(sourceInst.vibrato[2]));
+            art.instrumentVibratoDelaySeconds = static_cast<double>(sourceInst.vibrato[3]) * 0.016384;
+          }
+        }
+      }
       build.bank.articulations.push_back(art);
       // THE ROW'S OWN NAME, for the Tracks and Instruments panes: the source names nothing, so the honest
       // label is the bank record the row transcodes - which instrument and which key selected it - never a

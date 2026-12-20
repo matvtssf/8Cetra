@@ -1061,10 +1061,14 @@ int main(int argc, char** argv) {
                                 movesText.toStdString() + " moves)", engineReport.toStdString());
         // AND THE GAME'S OWN AUX BUS, through the same shipped path: the renderer's report names it only when the
         // shell handed the located parameter block over and the unit configured, so this fails if either stops.
-        const bool busReported = engineReport.contains(QStringLiteral("conker aux bus:"));
+        // THE SUCCESS LINE WAS RENAMED 2026-11-28 (9be061b1, the aux bus's second rewrite): the live text is
+        // "N64 aux bus (the game's own AL_FX_CUSTOM network): ...". The refusal line still says "conker aux bus:
+        // REFUSED". This assertion was left on the old prefix, so it failed for a report that names the very bus
+        // it asks for; both prefixes are the report's own, not a weakened match.
+        const QString auxBusLine = QStringLiteral("N64 aux bus (the game's own AL_FX_CUSTOM network):");
+        const bool busReported = engineReport.contains(auxBusLine);
         std::printf("  C audio: %s\n",
-                    busReported ? qPrintable(engineReport.mid(engineReport.indexOf(QStringLiteral(
-                                                                  "conker aux bus:")), 96))
+                    busReported ? qPrintable(engineReport.mid(engineReport.indexOf(auxBusLine), 96))
                                 : "(no aux-bus line)");
         check(busReported && !engineReport.contains(QStringLiteral("conker aux bus: REFUSED")),
               "C audio: the loaded session runs the game's OWN aux bus, not the preset unit",

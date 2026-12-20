@@ -273,6 +273,7 @@ SdspVoiceView SdspEngine::voiceView(std::size_t slot) const noexcept {
   view.envelope = voice.active ? std::clamp(voice.envelope, 0.0, 1.0) : 0.0;
   view.track = voice.track;
   view.vibratoCents = voice.active ? voice.vibratoCents : 0.0;
+  view.instrumentVibratoCents = voice.active ? voice.instrumentVibratoCents : 0.0;
   return view;
 }
 
@@ -768,6 +769,14 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
         }
         break;
       }
+      // THE INSTRUMENT'S OWN VIBRATO (docs/246 §246.2): the Rare compact families state an LFO on the
+      // instrument record, not a track command. Copy it onto the note (the engine applies it per voice,
+      // restarting at each note-on after its own delay). Zero for every other family.
+      if (matchedInstrument != nullptr) {
+        on.instrumentVibratoRateHz = matchedInstrument->vibratoRateHz;
+        on.instrumentVibratoDepthCents = matchedInstrument->vibratoDepthCents;
+        on.instrumentVibratoDelaySeconds = matchedInstrument->vibratoDelaySeconds;
+      }
       // JAudio CLAMPS A KEY OUTSIDE EVERY REGION TO THE NEAREST REGION; it does not go silent (oracle
       // 2026-11-14: 11.4% of TP notes were silent from exactly this). Counted so a report can name it.
       if (on.sampleIndex < 0 && matchedInstrument != nullptr && !matchedInstrument->regions.empty()) {
@@ -1113,6 +1122,10 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   target->panLeft = note.panLeft;
   target->panRight = note.panRight;
   target->reverbSend = note.reverbSend;
+  // THE INSTRUMENT'S OWN VIBRATO (docs/246 §246.2): per voice, restarted at this note-on, on its own delay.
+  target->instrumentVibratoRateHz = note.instrumentVibratoRateHz;
+  target->instrumentVibratoDepthCents = note.instrumentVibratoDepthCents;
+  target->instrumentVibratoDelaySeconds = note.instrumentVibratoDelaySeconds;
   // THE NOTE'S OWN FREQUENCY, for a KEY-TRACKED filter cutoff (Conker: CC34 = 64 puts the corner on the note).
   // MIDI 69 = A4 = 440 Hz, and the plan's pitch already carries the source's cents.
   // THE CUTOFF'S REFERENCE POINT (2026-11-28): Conker's law is `440 * 2^((key - keyBase + CC34 - 64)/12)`, so 440 Hz
@@ -1886,6 +1899,25 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
           }
           const double swing = wave * (vibrato.depthCents * 0.5);
           voice.vibratoCents = swing;
+          step *= std::pow(2.0, swing / 1200.0);
+        }
+      }
+      // THE INSTRUMENT'S OWN VIBRATO (docs/246 §246.2): the Rare compact families' ALInstrument oscillator.
+      // Per voice and per note: a sine at `vibratoRateHz` (period = 259-vibRate frames at 60 Hz) whose
+      // peak-to-peak swing is `vibratoDepthCents` cents, starting `vibratoDelaySeconds` after this note-on.
+      // (The source's osc_update: sin(2*pi*count/period) * _depth2Cents(depth), applied as a pitch ratio.)
+      voice.instrumentVibratoCents = 0.0;
+      if (voice.instrumentVibratoRateHz > 0.0 && voice.instrumentVibratoDepthCents > 0.0) {
+        const std::uint64_t instrumentStart =
+            voice.startFrame + static_cast<std::uint64_t>(std::llround(
+                                   std::max(0.0, voice.instrumentVibratoDelaySeconds) * config_.sampleRate));
+        if (renderedFrames_ >= instrumentStart) {
+          const double seconds =
+              static_cast<double>(renderedFrames_ - instrumentStart) / static_cast<double>(config_.sampleRate);
+          const double wave =
+              std::sin(2.0 * 3.14159265358979323846 * voice.instrumentVibratoRateHz * seconds);
+          const double swing = wave * (voice.instrumentVibratoDepthCents * 0.5);
+          voice.instrumentVibratoCents = swing;
           step *= std::pow(2.0, swing / 1200.0);
         }
       }

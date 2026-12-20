@@ -1084,6 +1084,134 @@ void runN64VibratoSection() {
   check(swingWithout < 1.0, "vibrato: the same plan with no vibrato lane stays flat (< 1 cent)");
 }
 
+// ---- [9c] THE INSTRUMENT'S OWN VIBRATO (docs/246 §246.2) ---------------------------------------------
+// The Rare compact-sequence families (Conker, GoldenEye, Banjo-Kazooie/Tooie, DK64) state vibrato on the
+// INSTRUMENT record (vibType 0x80/vibRate/vibDepth/vibDelay), not as a track command. The hub instrument
+// now carries it (rate Hz, peak-to-peak cents, delay seconds) and the SdspEngine applies it per VOICE,
+// restarting at each note-on after the delay. This gate pins the projection copy and the audit trail:
+// the engine's own instrumentVibratoCents swing must be the source's 2*1.0309929847717^depth cents.
+void runN64InstrumentVibratoSection() {
+  std::printf("== [9c] fixture-free: an instrument's own vibrato (Rare ALInstrument oscillator) ==\n");
+  constexpr double kPi = 3.14159265358979323846;
+  auto bank = std::make_shared<n64::N64NativeBank>();
+  n64::N64NativeSample sample;
+  sample.pcm.resize(100);
+  for (std::size_t i = 0; i < sample.pcm.size(); ++i) {
+    sample.pcm[i] = static_cast<std::int16_t>(
+        std::sin(2.0 * kPi * static_cast<double>(i) / 100.0) * 16000.0);
+  }
+  sample.looped = true;
+  sample.loopStartSamples = 0;
+  sample.loopEndSamples = 100;
+  sample.sourceRateHz = 44100.0;
+  sample.rootKey = 69;
+  sample.rootKeyFull = 69.0;
+  bank->samples.push_back(std::move(sample));
+
+  play::AkaoBank akaoBank;
+  play::AkaoArticulation art;
+  art.unityKey = 60;
+  // GoldenEye instrument 20's bytes: vibType 0x80, vibRate 240 (period 259-240=19 frames -> 60/19 Hz),
+  // vibDepth 80 (2 * 1.0309929847717^80 cents p-p), vibDelay 10 (10 << 14 us).
+  art.instrumentVibratoRateHz = 60.0 / 19.0;
+  art.instrumentVibratoDepthCents = 2.0 * std::pow(1.0309929847717, 80.0);
+  art.instrumentVibratoDelaySeconds = 10.0 * 0.016384;
+  akaoBank.articulations.push_back(art);
+
+  Sequence seq;
+  seq.ppqn = 48;
+  Track tr;
+  Event pc;
+  pc.category = Category::Control;
+  pc.opcode = 0xA1;
+  pc.tick = 0;
+  pc.operand = 0;
+  tr.events.push_back(pc);
+  Event note;
+  note.category = Category::Note;
+  note.opcode = 0x00;
+  note.tick = 0;
+  note.duration = 96;
+  note.key = 69;
+  note.operand = 0;
+  tr.events.push_back(note);
+  tr.endTick = 96;
+  seq.tracks.push_back(std::move(tr));
+  hub::PsxProjectionOptions projOpts;
+  projOpts.sourceDriver = "n64";
+  const hub::PsxProjectionResult proj = hub::projectPsxSequence(seq, &akaoBank, projOpts);
+  check(!proj.score.instruments.empty(), "instrument vibrato: the projection builds a hub instrument");
+  if (proj.score.instruments.empty()) return;
+  const hub::HubInstrument& hi = proj.score.instruments[0];
+  checkNear(hi.vibratoRateHz, art.instrumentVibratoRateHz, 1e-9,
+            "instrument vibrato: the articulation's rate reaches HubInstrument");
+  checkNear(hi.vibratoDepthCents, art.instrumentVibratoDepthCents, 1e-9,
+            "instrument vibrato: the articulation's p-p depth reaches HubInstrument");
+  checkNear(hi.vibratoDelaySeconds, art.instrumentVibratoDelaySeconds, 1e-9,
+            "instrument vibrato: the articulation's delay reaches HubInstrument");
+  {
+    // The instrument LFO is optional in the hub JSON: written when present, read back; absent = none.
+    std::string jsonError;
+    const std::optional<std::string> json = hub::hubScoreToJson(proj.score, &jsonError);
+    check(json.has_value(), "instrument vibrato: the hub score serialises (" + jsonError + ")");
+    if (json.has_value()) {
+      const std::optional<hub::HubScore> back = hub::hubScoreFromJson(*json, &jsonError);
+      check(back.has_value() && !back->instruments.empty(),
+            "instrument vibrato: the hub score reads back (" + jsonError + ")");
+      if (back.has_value() && !back->instruments.empty()) {
+        checkNear(back->instruments[0].vibratoRateHz, art.instrumentVibratoRateHz, 1e-9,
+                  "instrument vibrato: rate survives the hub JSON round trip");
+        checkNear(back->instruments[0].vibratoDepthCents, art.instrumentVibratoDepthCents, 1e-9,
+                  "instrument vibrato: depth survives the hub JSON round trip");
+        checkNear(back->instruments[0].vibratoDelaySeconds, art.instrumentVibratoDelaySeconds, 1e-9,
+                  "instrument vibrato: delay survives the hub JSON round trip");
+      }
+    }
+  }
+  const play::HubSchedule plan = play::scheduleFromHub(proj.score);
+  play::N64RendererConfig cfg;
+  cfg.sampleRate = 48000;
+  cfg.targetDriver = "n64";
+  cfg.maxVoices = 8;
+  cfg.reverbSendGain = 0.0f;
+  cfg.material = bank;
+  play::N64Renderer renderer(cfg);
+  std::string err;
+  check(renderer.configureFromPlan(plan, &err), "instrument vibrato: N64Renderer configures cleanly: " + err);
+  const std::size_t frames = 48000;
+  std::vector<float> chunkLeft(64, 0.0f), chunkRight(64, 0.0f);
+  double lo = 1e9, hiSwing = -1e9;
+  double beforeDelay = 0.0;
+  const std::size_t delayFrames = static_cast<std::size_t>(std::llround(art.instrumentVibratoDelaySeconds * 48000.0));
+  for (std::size_t done = 0; done + 64 <= frames; done += 64) {
+    std::fill(chunkLeft.begin(), chunkLeft.end(), 0.0f);
+    std::fill(chunkRight.begin(), chunkRight.end(), 0.0f);
+    renderer.render(chunkLeft.data(), chunkRight.data(), 64);
+    double value = 0.0;
+    for (std::size_t slot = 0; slot < 8; ++slot) {
+      const play::SdspVoiceView view = renderer.voiceView(slot);
+      if (view.active) {
+        value = view.instrumentVibratoCents;
+        break;
+      }
+    }
+    if (done + 64 <= delayFrames) {
+      beforeDelay = std::max(beforeDelay, std::abs(value));
+    } else {
+      lo = std::min(lo, value);
+      hiSwing = std::max(hiSwing, value);
+    }
+  }
+  const double swing = hiSwing - lo;
+  std::printf("  instrument vibrato: engine instrumentVibratoCents swing = %.2f cents p-p (expected %.2f), "
+              "before the delay = %.3f\n", swing, art.instrumentVibratoDepthCents, beforeDelay);
+  check(swing > 0.8 * art.instrumentVibratoDepthCents && swing < 1.2 * art.instrumentVibratoDepthCents,
+        "instrument vibrato: the engine applies the instrument's own 2*1.0309929847717^depth cents p-p swing");
+  check(beforeDelay < 0.01, "instrument vibrato: silence before the oscDelay (vibDelay<<14 us) has elapsed");
+  check(art.instrumentVibratoDelaySeconds > 0.16 && art.instrumentVibratoDelaySeconds < 0.17,
+        "instrument vibrato: vibDelay 10 = 10<<14 us = 0.16384 s");
+}
+
 // ---- [10] THE LOOP KERNEL: the taps at a wrap come from the loop's END ------------------------------
 //
 // THE USER'S 2026-11-28 REPORT: "still hearing clicks in sample loops". The loop points and the seam measure sound
@@ -2613,6 +2741,7 @@ int main() {
   runN64ReleaseSection();
   runN64PitchAndReverbSection();
   runN64VibratoSection();
+  runN64InstrumentVibratoSection();
   runN64LoopKernelSection();
   runN64PriorityAndPoolSection();
   runN64ReleaseTailSection();

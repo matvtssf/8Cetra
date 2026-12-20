@@ -55,6 +55,8 @@ struct SdspVoiceView {
   // THE VIBRATO OFFSET THE TRACK LANE APPLIED ON THE LAST RENDERED FRAME, in cents (docs/245):
   // additive diagnostic for the pitch-LFO lane, so a check can measure the swing without guessing from PCM.
   double vibratoCents = 0.0;
+  // THE INSTRUMENT'S OWN VIBRATO OSCILLATOR OFFSET on the last rendered frame, in cents (docs/246 §246.2).
+  double instrumentVibratoCents = 0.0;
 };
 
 // ONE BRR SAMPLE THE ENGINE CAN SOUND, in the caller's numbering: `samples[i]` answers the hub's
@@ -363,6 +365,11 @@ class SdspEngine {
     bool loopReleased = false;
     double step = 1.0;
     double vibratoCents = 0.0;  // the last frame's track-vibrato swing (cents), for SdspVoiceView
+    // THE INSTRUMENT'S OWN PITCH-LFO (docs/246 §246.2): copied from the instrument that started this voice.
+    double instrumentVibratoRateHz = 0.0;
+    double instrumentVibratoDepthCents = 0.0;   // peak-to-peak
+    double instrumentVibratoDelaySeconds = 0.0;
+    double instrumentVibratoCents = 0.0;        // the last frame's offset, for SdspVoiceView
     double baseStep32k = 1.0;  // samples per 32 kHz S-DSP tick at the unmodulated pitch (PMON's base)
     int slot = 0;               // this voice's S-DSP voice number (PMON and the VU strip are per slot)
     double envelope = 0.0;  // 0..1
@@ -477,6 +484,10 @@ class SdspEngine {
     double reverbSend = 0.0;  // no source send = DRY (the AUX used to default to full, giving every Wii song reverb it never asked for)  // the track's AUX send at the note's start
     bool slurred = false;  // retune the track's sounding voice instead of starting a new attack
     bool defaultInstrument = false;  // no program stated: the engine's own default sample was used (counted)
+    // THE INSTRUMENT'S OWN VIBRATO (docs/246 §246.2), copied from the HubInstrument this note resolved to.
+    double instrumentVibratoRateHz = 0.0;
+    double instrumentVibratoDepthCents = 0.0;   // peak-to-peak
+    double instrumentVibratoDelaySeconds = 0.0;
   };
   struct NoteOff {
     std::uint64_t frame = 0;

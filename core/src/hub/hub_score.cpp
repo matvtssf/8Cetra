@@ -301,7 +301,7 @@ Json writeInstrument(const HubInstrument& instrument) {
         {"reverb", record.reverb.has_value() ? integer(*record.reverb) : Json::null()},
     }));
   }
-  return Json::objectValue({
+  std::vector<std::pair<std::string, Json>> fields{
       {"id", text(instrument.id)},
       {"name", text(instrument.name)},
       {"kind", text(instrument.kind == HubInstrument::Kind::Drum ? "drum" : "melodic")},
@@ -309,7 +309,17 @@ Json writeInstrument(const HubInstrument& instrument) {
                                 {"patch", integer(instrument.gmPatch)}})},
       {"regions", Json::arrayValue(std::move(regions))},
       {"drum_records", Json::arrayValue(std::move(drums))},
-  });
+  };
+  // THE INSTRUMENT'S OWN PITCH-LFO (docs/246 §246.2) is written only when present, so every hub written
+  // before it existed stays byte-identical.
+  if (instrument.vibratoRateHz > 0.0 || instrument.vibratoDepthCents > 0.0) {
+    fields.emplace_back("vibrato", Json::objectValue({
+                                       {"rate_hz", number(instrument.vibratoRateHz)},
+                                       {"depth_cents", number(instrument.vibratoDepthCents)},
+                                       {"delay_seconds", number(instrument.vibratoDelaySeconds)},
+                                   }));
+  }
+  return Json::objectValue(std::move(fields));
 }
 
 Json writeSample(const HubSample& sample) {
@@ -901,6 +911,19 @@ bool readInstrument(const Json& object, const std::string& path, HubInstrument* 
       return false;
     }
     out->drumRecords.push_back(record);
+  }
+  // THE INSTRUMENT'S OWN PITCH-LFO (docs/246 §246.2): optional on read - a hub written before the field
+  // existed states none, and the honest reading is the struct default (no instrument vibrato).
+  if (const Json* vibrato = object.find("vibrato"); vibrato != nullptr) {
+    const std::string vibratoPath = path + ".vibrato";
+    if (!readDouble(member(*vibrato, "rate_hz", vibratoPath, error), vibratoPath + ".rate_hz",
+                    &out->vibratoRateHz, error) ||
+        !readDouble(member(*vibrato, "depth_cents", vibratoPath, error), vibratoPath + ".depth_cents",
+                    &out->vibratoDepthCents, error) ||
+        !readDouble(member(*vibrato, "delay_seconds", vibratoPath, error), vibratoPath + ".delay_seconds",
+                    &out->vibratoDelaySeconds, error)) {
+      return false;
+    }
   }
   return true;
 }

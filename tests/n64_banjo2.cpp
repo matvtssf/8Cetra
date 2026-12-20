@@ -361,6 +361,7 @@ int main() {
         "Cloud Cuckooland: Normal",
         "Isle o' Hags: Normal",
     };
+    bool sawVibratoArticulation = false;
     for (const std::string& targetTitle : mustImport) {
       int idx = -1;
       int seen = 0;
@@ -385,6 +386,22 @@ int main() {
         const auto imp = n64::importConkerSequenceSet(*set, opt);
         check(imp.ok() && imp->hasBank && imp->stats.notes > 0 && imp->stats.unresolvedNotes == 0,
               "4: '" + targetTitle + "' imports cleanly with bank and 0 unresolved notes");
+        // THE INSTRUMENT'S OWN VIBRATO (docs/246 §246.2): Banjo-Tooie instrument 55 is vibType 0x80,
+        // vibRate 247, vibDepth 115, vibDelay 11. The compact bank builder must put the oscillator on the
+        // articulation (rate 60/(259-247) Hz, 2*1.0309929847717^115 cents p-p, 11<<14 us) - that is what
+        // the hub projection then carries to HubInstrument and the SdspEngine applies per note.
+        if (imp.ok()) {
+          for (const akseq::play::AkaoArticulation& art : imp->bank.articulations) {
+            if (art.instrumentVibratoRateHz <= 0.0) continue;
+            sawVibratoArticulation = true;
+            check(std::abs(art.instrumentVibratoRateHz - 5.0) < 1e-9,
+                  "4: the vibrato instrument's rate is 60/(259-247) = 5 Hz on the articulation");
+            check(std::abs(art.instrumentVibratoDepthCents - 2.0 * std::pow(1.0309929847717, 115.0)) < 1e-6,
+                  "4: the vibrato instrument's depth is 2*1.0309929847717^115 cents p-p on the articulation");
+            check(std::abs(art.instrumentVibratoDelaySeconds - 11.0 * 0.016384) < 1e-9,
+                  "4: the vibrato instrument's delay is vibDelay<<14 us = 0.180224 s on the articulation");
+          }
+        }
         if (imp.ok() && (targetTitle == "An Evil Plan" || targetTitle == "Cloud Cuckooland: Normal")) {
           bool hasTempoOnTrack0 = false;
           if (!imp->sequence.tracks.empty()) {
@@ -400,6 +417,8 @@ int main() {
       }
     }
 
+    check(sawVibratoArticulation,
+          "4: at least one imported Banjo-Tooie articulation carries the instrument vibrato");
     const auto sfx = n64::enumerateN64SoundEffects(*set);
     check(sfx.ok() && sfx->rows.size() == 695u, "4: enumerateN64SoundEffects returns 695 rows");
     if (sfx.ok() && sfx->rows.size() > 100u) {
