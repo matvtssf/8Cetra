@@ -119,6 +119,7 @@ HubSchedule scheduleFromHub(const akseq::hub::HubScore& score) {
         out.durationTicks = note.durationTicks;
         out.pitch = note.pitch;
         out.velocity = note.velocity;
+        out.slurred = note.slurred;
         out.program = currentProgram;
         out.instrumentId = currentInstrument;
         // PERCUSSION IS A PROPERTY OF THE NOTE'S INSTRUMENT, NOT OF ITS TRACK (2026-11-21). JAS decides between the

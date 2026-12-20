@@ -47,6 +47,10 @@ struct ScheduleNote {
   int program = -1;       // -1 = the track states no program at this note
   std::string instrumentId;  // namespaced hub id, "" when unresolved or not stated
   bool percussion = false;   // the whole track's voice kind (per-note identity is a named gap)
+  // HUB NOTE -> ENGINE: the note connects to the sounding note before it instead of retriggering
+  // (HubNote::slurred). The Player has always honoured this through the model's 0xCC/0xCD cues; the
+  // native engines read the plan and therefore need the same fact carried on the note itself.
+  bool slurred = false;
 };
 
 struct ScheduleTrack {

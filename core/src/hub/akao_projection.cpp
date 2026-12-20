@@ -220,6 +220,8 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
   std::vector<std::pair<std::uint32_t, std::string>> drumKitInstruments;
   std::set<std::size_t> noAttackArticulations;
   std::int32_t lengthTicks = 0;
+  // The SNES drivers' `$F2 EchoVolume` (model 0xEA): the song rewrites the global EVOL register mid-song.
+  std::vector<HubEchoVolumePoint> echoVolumePoints;
 
   const bool expandPerTrack = needsPerTrackExpansion(sequence);
   play::ExpandedTimeline expanded;
@@ -726,6 +728,9 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                 if (event.operandBytes >= 2) {
                   const int depth = static_cast<int>(event.raw[0]) | (static_cast<int>(event.raw[1]) << 8);
                   reverbDepth = std::clamp(static_cast<double>(depth) / 10240.0, 0.0, 1.0);
+                  if (profile.snes) {
+                    echoVolumePoints.push_back(HubEchoVolumePoint{event.tick, reverbDepth});
+                  }
                   if (reverbOn) {
                     if (!track.controls.empty() &&
                         track.controls.back().param == HubLevelParam::ReverbSend &&
@@ -1337,6 +1342,11 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     }
     echo.routingMask = sequence.snesEcho.routingMask;
     echo.source = sequence.snesEcho.source;
+    if (!echoVolumePoints.empty()) {
+      std::stable_sort(echoVolumePoints.begin(), echoVolumePoints.end(),
+                       [](const HubEchoVolumePoint& a, const HubEchoVolumePoint& b) { return a.tick < b.tick; });
+      echo.volumePoints = std::move(echoVolumePoints);
+    }
     score.echo = echo;
   }
 
@@ -1384,6 +1394,11 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
       report.push_back(std::string("snes projection: NOT projected in this increment (no hub mapping yet, "
                                    "named rather than silently dropped): ") +
                        std::to_string(pitchSlides) + " driver pitch-slide trajectory(ies)");
+    }
+    if (score.echo.has_value() && !score.echo->volumePoints.empty()) {
+      report.push_back("snes projection: " + std::to_string(score.echo->volumePoints.size()) +
+                       " echo volume point(s) (EVOL automation from the song's ReverbDepth events) carried on "
+                       "the hub echo state");
     }
     if (projectedExpressionDecays > 0) {
       report.push_back(std::string("snes projection: ") + std::to_string(projectedExpressionDecays) +

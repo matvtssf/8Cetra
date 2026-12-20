@@ -295,6 +295,8 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   noteOns_.clear();
   noteOffs_.clear();
   controlEvents_.clear();
+  echoVolumeEvents_.clear();
+  nextEchoVolume_ = 0;
   pitchSlideEvents_.clear();
   trackPitchDelta_.clear();
   vibratoStates_.clear();
@@ -557,6 +559,37 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   }
   std::stable_sort(controlEvents_.begin(), controlEvents_.end(),
                    [](const ControlEvent& a, const ControlEvent& b) { return a.frame < b.frame; });
+  // ECHO VOLUME AUTOMATION (the song's $F2 EchoVolume / model 0xEA events): frame-domain points applied in
+  // applyEvents, exactly like the level lanes. A hub without the lane keeps the static echo volume.
+  if (schedule_.echo.has_value()) {
+    for (const hub::HubEchoVolumePoint& point : schedule_.echo->volumePoints) {
+      EchoVolumeEvent event;
+      event.frame = frameAtTick(std::max<std::int32_t>(0, point.tick));
+      event.volume = std::clamp(point.volume, 0.0, 1.0);
+      echoVolumeEvents_.push_back(event);
+    }
+    std::stable_sort(echoVolumeEvents_.begin(), echoVolumeEvents_.end(),
+                     [](const EchoVolumeEvent& a, const EchoVolumeEvent& b) { return a.frame < b.frame; });
+  }
+  // ---- dynamic echo routing (see the header): a track with a ReverbSend lane follows it; a track with
+  // none keeps the snapshot's captured EON bit ----
+  trackEchoSend_.fill(0);
+  initialTrackEchoSend_.fill(0);
+  trackEchoLane_.fill(0);
+  if (echoConfigured_) {
+    for (const ScheduleTrack& track : schedule_.tracks) {
+      if (track.id < 0 || track.id >= 64) continue;
+      const bool maskOn = track.id < 8 && ((echoRoutingMask_ >> track.id) & 1u) != 0u;
+      initialTrackEchoSend_[static_cast<std::size_t>(track.id)] = maskOn ? 1 : 0;
+      trackEchoSend_[static_cast<std::size_t>(track.id)] = maskOn ? 1 : 0;
+      for (const hub::HubControlPoint& control : track.controls) {
+        if (control.param == hub::HubLevelParam::ReverbSend) {
+          trackEchoLane_[static_cast<std::size_t>(track.id)] = 1;
+          break;
+        }
+      }
+    }
+  }
 
   // THE PITCH-SLIDE LANE (the hub pitch lane; JAS/gc/SNES pitch bends). The hub stores an absolute endPitch, so
   // convert it here to a semitone delta against the active note on the track at that tick, ramping over
@@ -677,6 +710,7 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       on.track = note.track;
       on.pitch = note.pitch;
       on.gain = std::clamp(note.velocity, 0.0, 1.0);
+      on.slurred = note.slurred;
       // THE SOURCE'S VELOCITY-TO-GAIN LAW (docs/200 §200.18): N64 EAD AudioSeq uses
       // velocitySquare = (velocity/127)^2 (docs/166 §4.6 / docs/165 §7.2) while Conker's compact engine is
       // linear. HubNote::velocity stays the musical 0..1 velocity; the engine squares it only for a hub that
@@ -848,7 +882,9 @@ void SdspEngine::reset() noexcept {
   nextNoteOn_ = 0;
   nextNoteOff_ = 0;
   nextControl_ = 0;
+  nextEchoVolume_ = 0;
   nextPitchSlide_ = 0;
+  trackEchoSend_ = initialTrackEchoSend_;
   std::fill(trackPitchDelta_.begin(), trackPitchDelta_.end(), 0.0);
   // THE FILTER LANE IS STATE, AND A SEEK REPLAYS IT FROM ZERO. `sdspSeekToFrame` calls reset() and then
   // pre-rolls silence up to the target frame, which is how every other lane rebuilds the state a jump lands
@@ -966,6 +1002,10 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
     ++status_.missingSamples;
     return;
   }
+  // A SLUR IS A RETUNE OF THE TRACK'S SOUNDING VOICE, NOT A NEW ATTACK: no key-on, no envelope reset and
+  // no sample jump. Only a note that actually has a sounding voice to bend takes this path (the first
+  // note after SlurOn, or one after the previous note ended, attacks normally).
+  if (note.slurred && slurRetune(note)) return;
   // PMON NEEDS VOICE NUMBERS, SO A NOTE PREFERS THE SLOT OF ITS OWN PLAN TRACK (an S-DSP source's eight tracks ARE
   // its eight voices, docs/189 P3c-6); a dynamic target still falls back to any free slot, and then to the steal rule.
   Voice* target = nullptr;
@@ -1126,11 +1166,20 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   target->envelope = 0.0;
   target->position = 0.0;
   target->loopWrapped = false;
+  applyNotePitchToVoice(*target, note);
+  target->slot = static_cast<int>(target - voices_.data());
+  ++status_.notesStarted;
+  if (note.defaultInstrument) ++status_.notesDefaultInstrument;
+}
+
+void SdspEngine::applyNotePitchToVoice(Voice& voice, const NoteOn& note) noexcept {
+  if (voice.sampleIndex < 0 || static_cast<std::size_t>(voice.sampleIndex) >= samples_.size()) return;
+  const DecodedSample& sample = samples_[static_cast<std::size_t>(voice.sampleIndex)];
   // PITCH = the source-rate ratio x the key ratio x the row's own fine tuning (the Player's pitchFor parity: the tuning
   // was previously dropped, so a detuned row sounded wrong on the native engine even after the rate fix).
-  target->step = (sample.sourceRate / static_cast<double>(config_.sampleRate)) *
-                 std::pow(2.0, (note.pitch - static_cast<double>(sample.rootKey)) / 12.0) *
-                 std::pow(2.0, static_cast<double>(sample.tuneCents) / 1200.0);
+  double step = (sample.sourceRate / static_cast<double>(config_.sampleRate)) *
+                std::pow(2.0, (note.pitch - static_cast<double>(sample.rootKey)) / 12.0) *
+                std::pow(2.0, static_cast<double>(sample.tuneCents) / 1200.0);
   // For Capcom SNES (MMX2), defer 14-bit wrap & $0D64 quantization until render() after vibrato and slides
   // modulate the unwrapped pitch, matching hardware $0CE6..$0D7E. Other S-DSP HARDWARE drivers retain the
   // 14-bit register range [1/4096, $3FD0/4096]. A software engine (N64 RSP, the IT/GC/PS2/NDS mixers) has no
@@ -1145,7 +1194,7 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   };
   const bool sdspHardware = isSdspHardwareDriver(config_.targetDriver) ||
                             isSdspHardwareDriver(schedule_.sourceDriver);
-  double baseStep32k = target->step * (config_.sampleRate / 32000.0);
+  double baseStep32k = step * (config_.sampleRate / 32000.0);
   if (mmx2) {
     baseStep32k = std::max(1.0 / 4096.0, baseStep32k);
   } else if (sdspHardware) {
@@ -1155,20 +1204,66 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   } else {
     // THE SOFTWARE MIXER'S OWN STEP CEILING (the pre-181b23aa law): source samples per output frame.
     const double maxStep = config_.maxPitchStep > 1.0 ? config_.maxPitchStep : 64.0;
-    target->step = std::clamp(target->step, 1.0 / 64.0, maxStep);
-    baseStep32k = target->step * (config_.sampleRate / 32000.0);
+    step = std::clamp(step, 1.0 / 64.0, maxStep);
+    baseStep32k = step * (config_.sampleRate / 32000.0);
   }
-  target->baseStep32k = baseStep32k;
-  target->step = baseStep32k * (32000.0 / config_.sampleRate);
-  target->slot = static_cast<int>(target - voices_.data());
-  ++status_.notesStarted;
-  if (note.defaultInstrument) ++status_.notesDefaultInstrument;
+  voice.baseStep32k = baseStep32k;
+  voice.step = baseStep32k * (32000.0 / config_.sampleRate);
+  const double rateUnfoldSemitones =
+      (sample.filterRateHz > 0.0 && sample.sourceRate > 0.0)
+          ? 12.0 * std::log2(sample.filterRateHz / sample.sourceRate)
+          : 0.0;
+  const double effectiveRootKey =
+      static_cast<double>(sample.rootKey) - static_cast<double>(sample.tuneCents) / 100.0 +
+      rateUnfoldSemitones;
+  voice.noteHz = ResonantFilter::keyTrackedCutoffHz(note.pitch, effectiveRootKey, 0);
+}
+
+bool SdspEngine::slurRetune(const NoteOn& note) noexcept {
+  if (note.track < 0) return false;
+  // The voice a slur can continue: the track's sounding voice, or one whose key-off landed on THIS frame
+  // (the previous note's end equals the slurred note's start - the ordinary back-to-back slur).
+  auto eligible = [&](const Voice& candidate) {
+    if (!candidate.active || candidate.track != note.track || candidate.sampleIndex < 0) return false;
+    return candidate.stage != Voice::Stage::Release || candidate.releaseFrame == renderedFrames_;
+  };
+  Voice* voice = nullptr;
+  if (static_cast<std::size_t>(note.track) < voices_.size() &&
+      eligible(voices_[static_cast<std::size_t>(note.track)])) {
+    voice = &voices_[static_cast<std::size_t>(note.track)];
+  }
+  if (voice == nullptr) {
+    for (Voice& candidate : voices_) {
+      if (!eligible(candidate)) continue;
+      if (voice == nullptr || candidate.startFrame >= voice->startFrame) voice = &candidate;
+    }
+  }
+  if (voice == nullptr) return false;
+  if (voice->stage == Voice::Stage::Release && voice->releaseFrame == renderedFrames_) {
+    // The key-off is cancelled: the driver never released the voice, it retuned it. Restore the stage
+    // (and the loop-switch state releaseNote changed) so the envelope continues without a re-attack.
+    voice->stage = voice->stageBeforeRelease == Voice::Stage::Release
+                       ? Voice::Stage::Sustain
+                       : voice->stageBeforeRelease;
+    if (voice->stage == Voice::Stage::Done) voice->stage = Voice::Stage::Sustain;
+    voice->stageSeconds = 0.0;
+    voice->loopReleased = false;
+    voice->loopWrapped = voice->loopWrappedBeforeRelease;
+  }
+  voice->noteId = note.noteId;
+  applyNotePitchToVoice(*voice, note);
+  // The Player restarts the LFO phase on a slur; the vibrato/tremolo lanes anchor at the voice's startFrame.
+  voice->startFrame = renderedFrames_;
+  return true;
 }
 
 void SdspEngine::releaseNote(std::uint64_t noteId) noexcept {
   for (Voice& voice : voices_) {
     if (!voice.active || voice.noteId != noteId) continue;
     if (voice.stage == Voice::Stage::Release) return;
+    voice.stageBeforeRelease = voice.stage;
+    voice.releaseFrame = renderedFrames_;
+    voice.loopWrappedBeforeRelease = voice.loopWrapped;
     voice.stage = Voice::Stage::Release;
     voice.stageSeconds = 0.0;
     // THE RELEASED NOTE'S OWN PRIORITY (docs/200 §200.17): the OoT driver swaps the channel's
@@ -1271,7 +1366,20 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
         voice.reverbSend = std::clamp(event.value, 0.0, 1.0);
       }
     }
+    if (event.param == hub::HubLevelParam::ReverbSend && event.track >= 0 && event.track < 64) {
+      // DYNAMIC ECHO ROUTING: a ReverbSend lane point is the song's 0xC2/0xC3 (0xD4/0xD5) echo on/off for
+      // this track. The hardware EON bit follows it; a lane point of 0 switches the voice's send off.
+      trackEchoSend_[static_cast<std::size_t>(event.track)] = event.value > 0.0 ? 1 : 0;
+    }
     ++nextControl_;
+  }
+  // THE ECHO VOLUME LANE: each point sets the S-DSP EVOL register (the inverse of the converter's
+  // `EVOL * 10240 / 127` depth scaling), the same quantity the Player's `setVolumeFromDepth` sets.
+  while (nextEchoVolume_ < echoVolumeEvents_.size() &&
+         echoVolumeEvents_[nextEchoVolume_].frame <= frameLimit) {
+    const double scaled = std::clamp(echoVolumeEvents_[nextEchoVolume_].volume * 10240.0, 0.0, 10240.0);
+    echo_.setVolumeFromDepth(static_cast<std::uint16_t>(std::llround(scaled)));
+    ++nextEchoVolume_;
   }
   // THE PITCH-SLIDE LANE: a lane point sets the semitone delta for every sounding voice of its track (and every
   // note that starts later inherits it through `trackPitchDelta_` in render).
@@ -1887,8 +1995,12 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       dryLeft += dryLeftValue;
       dryRight += dryRightValue;
       const int echoChannel = voice.track >= 0 ? voice.track : static_cast<int>(slot);
-      if (tapSend || (echoConfigured_ && echoChannel >= 0 && echoChannel < 8 &&
-                      ((routing >> static_cast<unsigned>(echoChannel)) & 1u) != 0u)) {
+      const bool trackEchoOn =
+          echoConfigured_ && echoChannel >= 0 && echoChannel < 8 &&
+          (trackEchoLane_[static_cast<std::size_t>(echoChannel)] != 0
+               ? trackEchoSend_[static_cast<std::size_t>(echoChannel)] != 0
+               : ((routing >> static_cast<unsigned>(echoChannel)) & 1u) != 0u);
+      if (tapSend || trackEchoOn) {
         // The echo send is tapped from the voice sum BEFORE the main volume (the hardware's order, docs/175 WP-G).
         // The GameCube/Wii AUX bus weights each voice by its track's source send; every other target sends 1.0.
         const double sendWeight =

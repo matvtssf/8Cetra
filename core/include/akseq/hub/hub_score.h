@@ -284,6 +284,10 @@ struct HubFidelityEntry {
 // states them: the delay is the EDL 16 ms unit, the feedback is the raw signed 8-bit EFB register (the
 // hardware stores it signed; masking it to 0..127 turned a decaying echo into a growing one), the volume is
 // EVOL 0..127 normalised to 0..1, and the FIR coefficients are the eight signed registers as written.
+struct HubEchoVolumePoint {
+  std::int32_t tick = 0;
+  double volume = 0.0;  // EVOL magnitude 0..1 (same unit as HubEchoState::volume)
+};
 struct HubEchoState {
   bool enabled = false;              // FLG echo-write enable (bit 5 CLEAR means enabled)
   int delayUnits16Ms = 0;            // EDL, 0..15
@@ -296,6 +300,10 @@ struct HubEchoState {
   std::array<int, 8> fir{};
   std::uint8_t routingMask = 0;      // EON: bit v = voice v sends to the echo
   std::string source;                // diagnostic provenance, never invented for a source that has none
+  // ECHO VOLUME AUTOMATION (2026-12-19): the SNES drivers' `$F2 EchoVolume` / `0xEA ReverbDepth` events
+  // rewrite EVOL mid-song. A Player has always followed those cues (snesEcho_.setVolumeFromDepth); the hub
+  // carried only the static snapshot volume, so the native S-DSP engine could not. Empty = static `volume`.
+  std::vector<HubEchoVolumePoint> volumePoints;
 };
 
 struct HubScore {

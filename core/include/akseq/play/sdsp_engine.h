@@ -375,6 +375,12 @@ class SdspEngine {
     // (the GameCube/Wii engine), so the S-DSP/N64 paths keep sending every voice at full weight.
     double reverbSend = 0.0;  // no source send = DRY (the AUX used to default to full, giving every Wii song reverb it never asked for)
     enum class Stage : std::uint8_t { Attack, Decay, Sustain, Release, Done } stage = Stage::Done;
+    // A SLUR RETUNE CANCELS A NOTE-OFF THAT LANDED ON THIS VERY FRAME (the previous note's end equals the
+    // next note's start). `releaseNote` snapshots the envelope/loop state it is about to change so the
+    // retune can restore it: a slur is one sounding voice, not a release followed by a new attack.
+    std::uint64_t releaseFrame = 0;
+    Stage stageBeforeRelease = Stage::Done;
+    bool loopWrappedBeforeRelease = false;
     double attackSeconds = 0.001;
     // THE ATTACK SHAPE THE SOURCE STATES (docs/200 §200.12): the AKAO/PSX register's attack mode is either a linear
     // ramp or an exponential increase, and the plan carries that flag. Ignoring it made every exponential-attack voice
@@ -408,6 +414,11 @@ class SdspEngine {
     int track = -1;
     hub::HubLevelParam param = hub::HubLevelParam::Volume;
     double value = 0.0;
+  };
+  // An echo-volume (EVOL) automation point from HubEchoState::volumePoints, converted to its frame.
+  struct EchoVolumeEvent {
+    std::uint64_t frame = 0;
+    double volume = 0.0;
   };
   // A TRACK'S ACTIVE VIBRATO (the hub vibrato lane; the Lufia II LFO was projected but never sounded). One
   // state per plan track: while active, a sounding voice's pitch oscillates depth/2 cents either side of its
@@ -459,6 +470,7 @@ class SdspEngine {
     double panLeft = 1.0;
     double panRight = 1.0;
     double reverbSend = 0.0;  // no source send = DRY (the AUX used to default to full, giving every Wii song reverb it never asked for)  // the track's AUX send at the note's start
+    bool slurred = false;  // retune the track's sounding voice instead of starting a new attack
     bool defaultInstrument = false;  // no program stated: the engine's own default sample was used (counted)
   };
   struct NoteOff {
@@ -477,6 +489,11 @@ class SdspEngine {
   void applyEvents(std::uint64_t frameLimit) noexcept;
   void startNote(const NoteOn& note) noexcept;
   void releaseNote(std::uint64_t noteId) noexcept;
+  // Retune the voice a slurred note continues. Returns false when the track has no voice a slur can bend
+  // (the first note after SlurOn, or a note after the previous one has fully ended): the caller attacks.
+  [[nodiscard]] bool slurRetune(const NoteOn& note) noexcept;
+  // The note's pitch -> the voice's step/baseStep32k (one formula for startNote and slurRetune).
+  void applyNotePitchToVoice(Voice& voice, const NoteOn& note) noexcept;
   [[nodiscard]] bool renderSample(Voice& voice, float* value) noexcept;
   void updateEnvelope(Voice& voice) noexcept;
   // One voice, `span` frames, no output: the silent counterpart of the per-frame envelope/sample/smoother code.
@@ -488,6 +505,8 @@ class SdspEngine {
   std::vector<NoteOn> noteOns_;
   std::vector<NoteOff> noteOffs_;
   std::vector<ControlEvent> controlEvents_;
+  std::vector<EchoVolumeEvent> echoVolumeEvents_;
+  std::size_t nextEchoVolume_ = 0;
   std::vector<FilterEvent> filterEvents_;
   std::size_t nextFilter_ = 0;
   std::array<TrackFilterState, 64> trackFilters_{};
@@ -540,6 +559,12 @@ class SdspEngine {
   bool planEchoEnabled_ = false;  // the plan's own FLG echo-write enable, restored when solo/bypass let go
   double echoWetEnergy_ = 0.0;
   std::uint8_t echoRoutingMask_ = 0;  // EON: bit v = voice slot v sends to the echo
+  // DYNAMIC ECHO ROUTING (2026-12-19): the song's 0xD4/0xD5 (projected ReverbSend lane points) toggle a
+  // track's EON bit mid-song. The snapshot's routingMask is only the state at capture time. A track with
+  // no ReverbSend lane keeps the static mask bit; a lane-driven track follows its lane (> 0 = send on).
+  std::array<std::uint8_t, 64> trackEchoSend_{};
+  std::array<std::uint8_t, 64> initialTrackEchoSend_{};
+  std::array<std::uint8_t, 64> trackEchoLane_{};
   double dryGain_ = 1.0;  // MVOL/127; the hub carries no MVOL field yet (named gap) so it stays unity
   std::size_t plannedNotes_ = 0;
   std::size_t plannedNotesWithSample_ = 0;

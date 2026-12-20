@@ -15,6 +15,17 @@ else()
   message(STATUS "akseq tests: Python3 interpreter not found; generated_provenance gate is not registered")
 endif()
 
+# THE NATIVE S-DSP ENGINE'S SLUR + ECHO PARITY (2026-12-19): a lone FF6 .spc plays through the SdspEngine
+# while the same song from the ROM falls back to the Player; the engine must honour HubNote::slurred and the
+# projected ReverbSend routing so the SPC sounds like the ROM route. Fixture-free for the synthetic slur
+# case; the real-snapshot echo case exits 3 (SKIP) when FF6SNES/ is absent.
+add_executable(sdsp_slur_echo sdsp_slur_echo.cpp)
+target_link_libraries(sdsp_slur_echo PRIVATE akseq_core)
+target_compile_options(sdsp_slur_echo PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(sdsp_slur_echo PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+add_test(NAME sdsp_slur_echo COMMAND sdsp_slur_echo)
+set_tests_properties(sdsp_slur_echo PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE FF6 SLUR WINDOWS, pinned by the check the pre-fix tree fails: no REST may lie inside a
 # `0xCC`..`0xCD` window (the driver clears BOTH flags at the rest), the span rule holds inside and outside,
 # and 119 The Serpent Trench keeps the continuous run the Mesen watch measured. Needs the ROM, so it exits

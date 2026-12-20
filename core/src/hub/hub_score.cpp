@@ -342,7 +342,7 @@ Json writeEcho(const HubEchoState& echo) {
   std::vector<Json> fir;
   fir.reserve(echo.fir.size());
   for (const int coefficient : echo.fir) fir.push_back(integer(coefficient));
-  return Json::objectValue({
+  Json object = Json::objectValue({
       {"enabled", Json::booleanValue(echo.enabled)},
       {"delay_units_16ms", integer(echo.delayUnits16Ms)},
       {"feedback_signed", integer(echo.feedbackSigned)},
@@ -351,6 +351,18 @@ Json writeEcho(const HubEchoState& echo) {
       {"routing_mask", integer(echo.routingMask)},
       {"source", text(echo.source)},
   });
+  if (!echo.volumePoints.empty()) {
+    std::vector<Json> points;
+    points.reserve(echo.volumePoints.size());
+    for (const HubEchoVolumePoint& point : echo.volumePoints) {
+      points.push_back(Json::objectValue({
+          {"tick", integer(point.tick)},
+          {"volume", number(point.volume)},
+      }));
+    }
+    object.object.emplace_back("volume_points", Json::arrayValue(std::move(points)));
+  }
+  return object;
 }
 
 // ---- readers --------------------------------------------------------------------------------
@@ -501,6 +513,23 @@ bool readEcho(const Json& value, const std::string& path, std::optional<HubEchoS
   echo.routingMask = static_cast<std::uint8_t>(integerValue);
   if (!readString(member(value, "source", path, error), path + ".source", &echo.source, error)) {
     return false;
+  }
+  // OPTIONAL (older documents do not carry it): the song's own echo-volume automation.
+  if (const Json* points = value.find("volume_points"); points != nullptr && points->type != Json::Type::Null) {
+    if (!readArray(points, path + ".volume_points", error)) return false;
+    echo.volumePoints.clear();
+    for (std::size_t i = 0; i < points->array.size(); ++i) {
+      const std::string itemPath = path + ".volume_points[" + std::to_string(i) + "]";
+      HubEchoVolumePoint point;
+      if (!readInt(member(points->array[i], "tick", itemPath, error), itemPath + ".tick", &integerValue,
+                   error, 0, (1ll << 40)) ||
+          !readDouble(member(points->array[i], "volume", itemPath, error), itemPath + ".volume", &point.volume,
+                      error)) {
+        return false;
+      }
+      point.tick = static_cast<std::int32_t>(integerValue);
+      echo.volumePoints.push_back(point);
+    }
   }
   *out = std::move(echo);
   return true;
