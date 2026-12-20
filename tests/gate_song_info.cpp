@@ -1358,6 +1358,72 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ---- [H] A NEW SONG MUST NOT ADAPT THE PREVIOUS DOCUMENT'S HUB INTO THE NEW BANK (2026-12-19) ---------
+  // REPORT: "I loaded Gerudo Valley (Zelda 64), then a Xenogears PSF; the Xenogears samples changed but
+  // the sequence was still Gerudo Valley." The bank label `adapted bank (xgpsx)` can only be written by the
+  // adaptation path (applyAdaptedHubToSession), so that path had realised a previous document's hub into seq_.
+  // In openSong the mapping/adaptation offer ran BEFORE refreshFromModel -> refreshSessionHubProjection, so it
+  // analysed the PREVIOUS song's hub against the NEW driver and bank. A polyphonic predecessor makes the
+  // defect deterministic and measurable: Wii Shop (12 tracks / 1,326 notes, chords) then Dazil.psf used to
+  // leave 24 tracks / 1,326 notes -- the realised Wii Shop score -- under the `adapted bank (xgpsx)` name.
+  {
+    const std::filesystem::path dazil =
+        std::filesystem::path("XGPSX") / "111 Dazil ~ City of Burning Sands.psf";
+    const std::filesystem::path shopPath = std::filesystem::path("gc") / "wiishop";
+    const std::filesystem::path gerudo =
+        std::filesystem::path("Zelda64N64") / "68 Gerudo Valley.miniusf";
+    const bool haveDazil = std::filesystem::exists(dazil, ec);
+    if (haveDazil && std::filesystem::exists(shopPath, ec)) {
+      akseq::ui::MainWindow window;
+      window.setSuppressModals(true);
+      window.show();  // the offer only runs for a visible window, as it does in the app
+      QApplication::processEvents();
+      QString error;
+      const bool shopOpened = window.openGcFileForCheck(shopPath, 4, &error);
+      check(shopOpened, "H: the polyphonic Wii Shop song opens", error.toStdString());
+      QApplication::processEvents();
+      error.clear();
+      const bool dazilOpened =
+          shopOpened && window.openSong(QString::fromStdString(dazil.string()), &error);
+      check(dazilOpened, "H: Dazil opens after the Wii Shop song", error.toStdString());
+      const QString playing = window.playingSequenceReportForCheck();
+      const QString info = window.songInfoForCheck().section(QLatin1Char('\n'), 0);
+      const QString hub = window.sessionHubReportForCheck();
+      std::printf("  H WiiShop->Dazil playing: %s\n", qPrintable(playing));
+      std::printf("  H WiiShop->Dazil hub: %s\n", qPrintable(hub.left(220)));
+      check(contains(playing, "model tracks=17 notes=2290"),
+            "H: the model is the Xenogears PSF, not the previous song's adapted hub", playing.toStdString());
+      check(contains(info, "driver=xgpsx") && contains(info, "currentDriver=xgpsx"),
+            "H: the Xenogears source and target both stay in force", info.toStdString());
+      check(contains(hub, "projected 17 track(s)") && contains(hub, "from 'xgpsx'"),
+            "H: the session hub carrier is the Xenogears hub before the offer reads it", hub.left(220).toStdString());
+    } else {
+      std::printf("SKIP gate_song_info [H] (Wii Shop): missing gc/wiishop or Dazil fixture\n");
+    }
+    // The user's own order, with the GS/SNES predecessor that was actually loaded: Gerudo Valley (N64) ->
+    // Dazil.psf must leave the Xenogears document (17 tracks / 2,290 notes), its hub from 'xgpsx'.
+    if (haveDazil && std::filesystem::exists(gerudo, ec)) {
+      akseq::ui::MainWindow window;
+      window.setSuppressModals(true);
+      window.show();
+      QApplication::processEvents();
+      window.openN64Rom(gerudo);
+      QApplication::processEvents();
+      QString error;
+      const bool dazilOpened = window.openSong(QString::fromStdString(dazil.string()), &error);
+      check(dazilOpened, "H: Dazil opens after Gerudo Valley", error.toStdString());
+      const QString playing = window.playingSequenceReportForCheck();
+      const QString hub = window.sessionHubReportForCheck();
+      std::printf("  H Gerudo->Dazil playing: %s\n", qPrintable(playing));
+      check(contains(playing, "model tracks=17 notes=2290"),
+            "H: the model is the Xenogears PSF, not Gerudo Valley", playing.toStdString());
+      check(contains(hub, "projected 17 track(s)") && contains(hub, "from 'xgpsx'"),
+            "H: the hub carrier after Gerudo is the Xenogears hub", hub.left(220).toStdString());
+    } else {
+      std::printf("SKIP gate_song_info [H] (Gerudo): missing Gerudo or Dazil fixture\n");
+    }
+  }
+
   std::printf("\n");
   if (g_failures == 0) {
     std::printf("gate_song_info: PASS (%d checks)\n", g_checks);

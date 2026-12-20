@@ -34988,6 +34988,21 @@ bool MainWindow::applyAdaptedHubToSession(akseq::hub::HubScore adaptedHub,
     seq_ = realized.sequence;
     clearVelocityExtension();
   }
+  // THE ADAPTATION IS PART OF THE LOAD HISTORY. loads.log records the load order but said nothing about a
+  // later adaptation that REPLACES the sequence with an old document's hub realised into the new bank - the
+  // 2026-12-19 report ("the Xenogears samples changed but the sequence was still Gerudo Valley") left only
+  // the adapted 22-track/6,309-note count in the loaded line. This one line names the hub and the result so a
+  // future occurrence can be read back: how many hub tracks/notes went in, and what seq_ holds after.
+  {
+    std::size_t hubNotes = 0;
+    for (const akseq::hub::HubTrack& track : sessionHubScore_.tracks) hubNotes += track.notes.size();
+    appendLoadLog(QStringLiteral("adapted hub target=%1 source=%2 hubTracks=%3 hubNotes=%4 tracks=%5 notes=%6")
+                      .arg(QString::fromStdString(target), QString::fromStdString(driverId_))
+                      .arg(QString::number(static_cast<qulonglong>(sessionHubScore_.tracks.size())),
+                           QString::number(static_cast<qulonglong>(hubNotes)),
+                           QString::number(static_cast<qulonglong>(seq_.tracks.size())),
+                           QString::number(static_cast<qulonglong>(seq_.noteCount))));
+  }
 
   const auto keepN64Native =
       (!bankOptimized && target == "n64" && driverId_ == "n64" && !targetBankMapApplied_ &&
@@ -38526,6 +38541,16 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   // when the window is not yet on screen (a command-line load): a modal before the first paint would appear
   // over nothing, so the Song Info Change dialog and the next open are the interactive entry points for that
   // load - and the headless checks drive the same `mapLoadedSongIntoOutputTarget` seam directly.
+  // THE HUB CARRIER MUST BELONG TO THIS DOCUMENT BEFORE THE OFFER READS IT (2026-12-19).
+  // Everything above this line installs a new `seq_`, `driverId_` and bank; `sessionHubScore_` is still the
+  // PREVIOUS document's until `refreshSessionHubProjection` runs, and it used to run only in `refreshFromModel`
+  // BELOW. So the mapping/adaptation offer analysed the previous song's hub against the new document's bank:
+  // measured with a Wii Shop song (chords) then Dazil.psf, the headless adaptation replaced the Xenogears
+  // sequence with the realised Wii Shop one (24 tracks / 1,326 notes) under the new `(xgpsx)` bank name. That
+  // is the reported "the samples changed but the sequence was still the old song". The offer must see THIS
+  // document's hub. This also sets `sessionHubSignature_` to the current document, so `refreshFromModel`'s own
+  // projection below is a no-op rather than a second answer.
+  refreshSessionHubProjection();
   if (isVisible()) {
     // `legacyImportAlreadyMapped` is true here: a source whose own per-driver modal already asked for an ff7
     // target (FF8/FF9/SNES/NES) must not be asked again for the same load.
