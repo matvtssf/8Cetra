@@ -738,6 +738,12 @@ int main(int argc, char** argv) {
         check(contains(lufiaStop, "closed=1") && contains(lufiaStop, "bounded=1"),
               "C lufia: a stop rewinds within the engine's bounded tail (no multi-second lag)",
               lufiaStop.toStdString());
+        const QString lufiaPause = window.sdspPauseLatencyReportForCheck();
+        std::printf("  C lufia pause: %s\n", qPrintable(lufiaPause));
+        check(contains(lufiaPause, "closed=1") && contains(lufiaPause, "bounded=1") &&
+                  contains(lufiaPause, "faded=1"),
+              "C lufia: a pause settles within the engine's short faded tail (no 1.2 s lag, no hard cut)",
+              lufiaPause.toStdString());
       }
     } else {
       std::printf("  C lufia SKIP: no Lufia fixture at %s\n", lufiaFixture.string().c_str());

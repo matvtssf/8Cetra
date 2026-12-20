@@ -324,6 +324,28 @@ void crossfadeSongs(std::int16_t* outgoing, const std::int16_t* incoming, std::s
   }
 }
 
+// THE TAIL'S DECLICK FADE (pause/stop): a raised-cosine gain from 1 at the tail's first frame to 0 at its
+// last. `remaining` is the number of tail frames left INCLUDING this block's first frame; `total` is the
+// window length chosen when the tail began. Frames at or past the end are written as silence — the tail is
+// a bounded response, so the window's end IS the last audible frame, with no step to silence to click on.
+void applyTailFade(std::int16_t* interleaved, std::size_t frames, std::int64_t remaining,
+                   std::int64_t total) noexcept {
+  if (interleaved == nullptr || frames == 0 || total <= 0) return;
+  constexpr double kPi = 3.14159265358979323846;
+  for (std::size_t frame = 0; frame < frames; ++frame) {
+    const std::int64_t left = remaining - static_cast<std::int64_t>(frame);
+    double gain = 0.0;
+    if (left > 0) {
+      const double progress = 1.0 - static_cast<double>(left) / static_cast<double>(total);
+      gain = 0.5 * (1.0 + std::cos(kPi * std::clamp(progress, 0.0, 1.0)));
+    }
+    interleaved[frame * 2] = static_cast<std::int16_t>(
+        std::lround(static_cast<double>(interleaved[frame * 2]) * gain));
+    interleaved[frame * 2 + 1] = static_cast<std::int16_t>(
+        std::lround(static_cast<double>(interleaved[frame * 2 + 1]) * gain));
+  }
+}
+
 }  // namespace
 
 akseq::codec::akao::Sequence prepareVelocityForPlayback(
@@ -368,8 +390,9 @@ void Playback::beginTail() {
   tailHeldTick_ = heldTick_;
   savedMuteMask_.store(mutedMask_, std::memory_order_relaxed);
   renderTarget_.player->setMutedTracks(~std::uint64_t{0});  // all 64: key-off everything, start nothing
-  tailFramesLeft_.store(static_cast<std::int64_t>(kTailSeconds * audioRate_),
-                        std::memory_order_relaxed);
+  const auto fadeFrames = static_cast<std::int64_t>(kTailSeconds * audioRate_);
+  tailFramesLeft_.store(fadeFrames, std::memory_order_relaxed);
+  tailFadeFrames_.store(fadeFrames, std::memory_order_relaxed);
   tailActive_.store(true, std::memory_order_relaxed);
 }
 
@@ -556,16 +579,18 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
   // THE ENGINE'S OWN TAIL (docs/189 P3c-3 part 4): the voices were keyed off, so keep rendering their release through
   // the engine for the same window the Player path uses. A stop's rewind lands when the window closes, not before.
   if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspTailActive_.load(std::memory_order_relaxed)) {
-    // THE TAIL ENDS WHEN THE MUSIC HAS: if every engine voice has finished its release, waiting out the remaining window
-    // would keep the transport frozen on silence (the user's "a few seconds before the song stops" report). The window is
-    // still the ceiling for a long release; the early exit is what makes a quick release rewind immediately.
-    if (sdspEngine_ != nullptr && sdspEngine_->soundingVoiceCount() == 0) {
-      sdspTailFramesLeft_.store(0, std::memory_order_relaxed);
-    }
+    // THE TAIL IS ONE BOUNDED, FADED WINDOW for every path: pause and stop key the voices off, then the
+    // output is ramped to silence over kTailSeconds. The old engine path ended early when every voice had
+    // finished its release — but an instrument with a long (or zero-rate) release kept the tail at full
+    // level until the 1.2 s window expired: the user's "a bit of a delay when a user clicks pause". The
+    // window now bounds the response itself, whatever the patch's release does.
     const std::int64_t tailLeft = sdspTailFramesLeft_.load(std::memory_order_relaxed);
     if (tailLeft > 0) {
       sdspTailFramesLeft_.store(tailLeft - static_cast<std::int64_t>(frames), std::memory_order_relaxed);
-      if (renderSdspBlock(interleaved, frames, /*allowLoop=*/false)) return;
+      if (renderSdspBlock(interleaved, frames, /*allowLoop=*/false, tailLeft,
+                          tailFadeFrames_.load(std::memory_order_relaxed))) {
+        return;
+      }
     }
     sdspTailFramesLeft_.store(0, std::memory_order_relaxed);
     sdspTailActive_.store(false, std::memory_order_relaxed);
@@ -580,8 +605,10 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
     if (left > 0) {
       tailFramesLeft_.store(left - static_cast<std::int64_t>(frames), std::memory_order_relaxed);
       if (renderTarget_.player != nullptr) {
-        // Into the OUTPUT buffer, not a scratch one — that is the whole fix.
+        // Into the OUTPUT buffer, not a scratch one — that is the whole fix. The fade is applied to the
+        // music BEFORE the metronome and audition mixes, which are not part of the paused song.
         renderTarget_.player->render(interleaved, frames);
+        applyTailFade(interleaved, frames, left, tailFadeFrames_.load(std::memory_order_relaxed));
         mixMetronome(interleaved, frames);
         mixAudition(interleaved, frames);
         return;
@@ -4141,17 +4168,17 @@ void Playback::sdspSeekToFrame(std::uint64_t frame) {
 
 void Playback::beginSdspTail(bool rewind) {
   // THE RING-OUT TAIL (docs/189 P3c-3 part 4): key off every sounding voice and let each release through its own
-  // envelope while the callback keeps rendering. A PAUSE may use the full player window (`kTailSeconds`) because the
-  // playhead is held anyway; a STOP delays the user-visible rewind, and the measured Lufia case showed the voices can
-  // release for the whole window (1207 ms before this cap). A stop therefore rings out for at most a short window and
-  // rewinds promptly; the user's "lagging on its stop" report is what this bound is for (the gate measures it).
+  // envelope while the callback keeps rendering. The window is the same short one for pause and stop and the
+  // render path fades its output to silence across it — the measured Lufia stop (1207 ms) and the user's pause
+  // ("a bit of a delay when a user clicks pause") both came from letting the PATCH's release set the response
+  // time. The gate measures the boundary from both verbs.
   if (sdspEngine_ == nullptr) return;
   tailHeldTick_ = heldTick_;
   sdspEngine_->releaseAll();
   const double rate = audioRate_ > 0.0 ? audioRate_ : 44100.0;
-  constexpr double kStopTailSeconds = 0.25;
-  const double tailSeconds = rewind ? kStopTailSeconds : kTailSeconds;
-  sdspTailFramesLeft_.store(static_cast<std::int64_t>(tailSeconds * rate), std::memory_order_relaxed);
+  const auto fadeFrames = static_cast<std::int64_t>(kTailSeconds * rate);
+  sdspTailFramesLeft_.store(fadeFrames, std::memory_order_relaxed);
+  tailFadeFrames_.store(fadeFrames, std::memory_order_relaxed);
   sdspTailRewind_.store(rewind, std::memory_order_relaxed);
   sdspTailRewindTick_.store(rewind ? 0 : -1, std::memory_order_relaxed);
   sdspTailActive_.store(true, std::memory_order_relaxed);
@@ -4165,7 +4192,8 @@ std::uint64_t Playback::playerFrameAtTickForCheck(std::int32_t tick) const {
   return player_ == nullptr ? 0 : player_->frameAtTick(tick);
 }
 
-bool Playback::renderSdspBlock(std::int16_t* interleaved, std::size_t frames, bool allowLoop) {
+bool Playback::renderSdspBlock(std::int16_t* interleaved, std::size_t frames, bool allowLoop,
+                               std::int64_t fadeRemaining, std::int64_t fadeTotal) {
   if (sdspEngine_ == nullptr || interleaved == nullptr || frames == 0) return false;
   if (frames > sdspScratchLeft_.size()) return false;  // NAMED fall-through: bigger than the callback scratch
   const std::int32_t seekTick = sdspSeekTick_.exchange(-1, std::memory_order_relaxed);
@@ -4272,6 +4300,8 @@ bool Playback::renderSdspBlock(std::int16_t* interleaved, std::size_t frames, bo
                                                   sdspEngine_->status().missingSamples),
                        std::memory_order_relaxed);
   }
+  // THE TAIL FADE GOES UNDER THE METRONOME/AUDITION, like the Player path: those are not the paused song.
+  if (fadeRemaining > 0 && fadeTotal > 0) applyTailFade(interleaved, frames, fadeRemaining, fadeTotal);
   mixMetronome(interleaved, frames);
   mixAudition(interleaved, frames);
   return true;

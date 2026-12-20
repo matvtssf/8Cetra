@@ -1580,6 +1580,9 @@ class MainWindow : public QMainWindow {
   // The stop-to-rewind latency through the SHIPPED path: play, render a block, stop, then render until the engine's tail
   // window closes. Reports the measured milliseconds and whether they are inside the 1.2 s window's bound (docs/189 P3c-3).
   QString sdspStopLatencyReportForCheck();
+  // The same measurable bound for PAUSE through the shipped render path: rendered milliseconds until the pause
+  // tail closes. The user's "a bit of a delay when a user clicks pause" was a 1.2 s tail; this must stay short.
+  QString sdspPauseLatencyReportForCheck();
   // Compare the native S-DSP engine's tick->frame timeline against the PREVIEW engine's (the Player) on this session: a
   // tempo-law divergence between the hub plan and the Player shows up here as frame drift (user report 2026-11-15).
   QString sdspTimingReportForCheck();

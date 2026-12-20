@@ -9068,6 +9068,61 @@ QString MainWindow::sdspStopLatencyReportForCheck() {
       .arg(bounded ? 1 : 0);
 }
 
+QString MainWindow::sdspPauseLatencyReportForCheck() {
+  // THE PAUSE EQUIVALENT OF THE STOP-LATENCY CHECK, through the same shipped render path. The report is the
+  // number of rendered milliseconds until the pause's tail closes; the gate asserts it is inside the short
+  // bound. Before the fade the engine's tail waited for the instrument's own release and could run the full
+  // 1.2 s window (measured on FF6 "Awakening": tail still ringing at +1.02 s), which is the reported delay.
+  if (!playback_.hasSdspEngineForCheck() || !playback_.sdspRendererActiveForCheck()) {
+    return QStringLiteral("sdsp-pause: no active engine to measure");
+  }
+  playback_.play();
+  std::vector<std::int16_t> pcm(1024 * 2, 0);
+  playback_.renderForDevice(pcm.data(), 1024);
+  playback_.pause();
+  const double rate = 44100.0;  // the device rate the check's renderer runs at
+  std::size_t blocks = 0;
+  constexpr std::size_t kBlockFrames = 512;
+  std::vector<std::int16_t> tailPcm(kBlockFrames * 2, 0);
+  bool closed = !playback_.sdspTailActiveForCheck();
+  int firstTailPeak = 0;
+  int endTailPeak = 0;
+  while (!closed && blocks < 600) {  // at most ~7 s of rendering; a closed tail breaks immediately
+    std::fill(tailPcm.begin(), tailPcm.end(), std::int16_t{0});
+    playback_.renderForDevice(tailPcm.data(), kBlockFrames);
+    int blockPeak = 0;
+    for (const std::int16_t value : tailPcm) blockPeak = std::max(blockPeak, std::abs(static_cast<int>(value)));
+    if (blocks == 0) firstTailPeak = blockPeak;
+    // THE LAST 64 FRAMES OF THE FINAL TAIL BLOCK: the fade must have taken them to zero. Without the fade the
+    // shortened window would simply cut the music at this point — an audible step, the thing the fade prevents.
+    int endPeak = 0;
+    for (std::size_t i = (kBlockFrames - 64) * 2; i < tailPcm.size(); ++i) {
+      endPeak = std::max(endPeak, std::abs(static_cast<int>(tailPcm[i])));
+    }
+    endTailPeak = endPeak;
+    ++blocks;
+    closed = !playback_.sdspTailActiveForCheck();
+  }
+  const double tailMs = (static_cast<double>(blocks) * static_cast<double>(kBlockFrames)) / rate * 1000.0;
+  const bool bounded = closed && tailMs < 500.0;  // a pause must settle promptly, not wait out a 1.2 s ring-out
+  const bool faded = firstTailPeak == 0 || endTailPeak * 8 <= firstTailPeak;
+  // Return the transport to the same stopped-at-zero state the stop-latency probe leaves behind, so the next
+  // check in the gate cannot see a half-tailed pause.
+  playback_.stop();
+  std::size_t cleanupBlocks = 0;
+  while (playback_.sdspTailActiveForCheck() && cleanupBlocks < 600) {
+    playback_.renderForDevice(tailPcm.data(), kBlockFrames);
+    ++cleanupBlocks;
+  }
+  return QStringLiteral("sdsp-pause: tail-ms=%1 closed=%2 bounded=%3 faded=%4 start-peak=%5 end-peak=%6")
+      .arg(QString::number(tailMs, 'f', 1))
+      .arg(closed ? 1 : 0)
+      .arg(bounded ? 1 : 0)
+      .arg(faded ? 1 : 0)
+      .arg(firstTailPeak)
+      .arg(endTailPeak);
+}
+
 QString MainWindow::lufiaEditedExportReportForCheck() {
   if (!hasSong() || seq_.tracks.empty()) return QStringLiteral("<none>");
   if (driverId_ != "lufia1" && driverId_ != "lufia2") {
@@ -18256,6 +18311,24 @@ std::vector<std::string> MainWindow::transportSelfTest() {
   }
 
   playback_.pause();
+  // HOW LONG THE PAUSE TOOK TO SETTLE, measured on the transport the user drives: how long the callback
+  // keeps rendering after the click. The tail is bounded by the fade window (kTailSeconds = 0.25) instead
+  // of waiting for the patch's release — the report that prompted this was "a bit of a delay when a user
+  // clicks pause", and the old window let the raw cursor advance for ~1.2 s. A run with no audio device
+  // never drains the tail (nothing calls renderForDevice), so that case is a NOTE, not a verdict.
+  QElapsedTimer pauseSettleClock;
+  pauseSettleClock.start();
+  while (playback_.tailRinging() && pauseSettleClock.elapsed() < 1500) {
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+    QThread::msleep(2);
+  }
+  const bool pauseTailDrained = !playback_.tailRinging();
+  const qint64 pauseSettleMs = pauseSettleClock.elapsed();
+  say("transport pause settles: %lld ms %s", static_cast<long long>(pauseSettleMs),
+      !pauseTailDrained
+          ? "NOTE: no audio device drained the tail; the settle time was not measured"
+          : (pauseSettleMs <= 600 ? "PASS: the pause's tail closes promptly"
+                                  : "FAIL: the pause tail outlasted its bounded window"));
   pump(120);
   const std::int32_t atPause = playback_.displayTick();
   // Captured WITH the tick, so the frozen-seconds check below compares the same instant the frozen-tick check
@@ -18278,7 +18351,7 @@ std::vector<std::string> MainWindow::transportSelfTest() {
                             : "FAIL: the playhead advanced while paused");
   say("transport ring-out: raw cursor %d -> %d %s", atPause, playback_.currentTick(),
       playback_.currentTick() != atPause
-          ? "PASS: the tail is ringing through the render path"
+          ? "PASS: the tail was rendered through the render path (its cursor advance is the fade)"
           : "NOTE: no tail advance (silent render path)");
   // THE PROGRESS BAR MUST NOT CARRY ON THROUGH THE TAIL. The user: "the song progress bar keeps animating
   // after a song has stopped or paused." The cause was `currentSeconds()` reading the player's raw frame
@@ -18300,13 +18373,13 @@ std::vector<std::string> MainWindow::transportSelfTest() {
   say("transport isPlaying after pause: %d %s", playback_.isPlaying() ? 1 : 0,
       playback_.isPlaying() ? "FAIL: still reports playing" : "PASS: reports paused");
 
-  // WAIT OUT THE RING-OUT AND RE-READ. The checks above sample ~1.0 s after the pause — inside the 1.2 s
-  // tail window, while `tailActive_` still holds the playhead. This block crosses the window's end, which
-  // is the state the user's 2026-11-05 report is about: open the Open modal over a playing song (the modal
-  // PAUSES), and once the decay finished the playhead jumped forward by the tail's length and kept drifting
-  // whenever a preview handed the device back to the leftover tail — "the playhead continues trying to play
-  // even though playback has been halted". The cause: `displayTick` fell through to the raw frame cursor,
-  // which the tail advanced by kTailSeconds of audio. Without the fix this line FAILS whenever a device is
+  // WAIT OUT THE TAIL AND RE-READ. The checks above sample ~1.0 s after the pause — already past the short
+  // fade the settle line measured. This block re-reads after the window's end, which is the state the
+  // user's 2026-11-05 report is about: open the Open modal over a playing song (the modal PAUSES), and once
+  // the decay finished the playhead jumped forward by the tail's length and kept drifting whenever a
+  // preview handed the device back to the leftover tail — "the playhead continues trying to play even
+  // though playback has been halted". The cause: `displayTick` fell through to the raw frame cursor, which
+  // the tail advanced by kTailSeconds of audio. Without the fix this line FAILS whenever a device is
   // running; with it the playhead still reads the pause point after the decay.
   //
   // On a machine with no audio device the tail never drains (nothing calls renderForDevice), so

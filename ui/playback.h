@@ -1045,9 +1045,13 @@ void triggerMetronomeClick(int sound);
   };
   // Called by the device callback.
   void renderForDevice(std::int16_t* interleaved, std::size_t frames);
-  // True while a pause or stop is ringing out. The UI uses it so the playhead does not advance during the
-  // tail — the music has stopped even though the reverb has not.
-  [[nodiscard]] bool tailRinging() const { return tailActive_.load(std::memory_order_relaxed); }
+  // True while a pause or stop is ringing out, on either render path (the Player's tail or the native
+  // engine's). The UI uses it so the playhead does not advance during the tail — the music has stopped
+  // even though the reverb has not.
+  [[nodiscard]] bool tailRinging() const {
+    return tailActive_.load(std::memory_order_relaxed) ||
+           sdspTailActive_.load(std::memory_order_relaxed);
+  }
 
  private:
   void startAudio();
@@ -1062,7 +1066,8 @@ void triggerMetronomeClick(int sound);
   // THE LIVE ENGINE BLOCK (docs/189 P3c-3 part 2b): render one device period through the engine, applying the
   // pending seek request and the loop wrap, and mixing the metronome/audition the Player path mixes. Returns
   // false only for a buffer larger than the engine scratch (a NAMED fall-through to the Player for that buffer).
-  bool renderSdspBlock(std::int16_t* interleaved, std::size_t frames, bool allowLoop = true);
+  bool renderSdspBlock(std::int16_t* interleaved, std::size_t frames, bool allowLoop = true,
+                       std::int64_t fadeRemaining = -1, std::int64_t fadeTotal = 0);
   void beginSdspTail(bool rewind);
   void sdspSeekToFrame(std::uint64_t frame);
   [[nodiscard]] std::uint64_t sdspFrameAtTick(std::int32_t tick) const;
@@ -1081,9 +1086,15 @@ void triggerMetronomeClick(int sound);
   // `kTailSeconds`. The tail is heard, not computed and discarded — the first version made that mistake
   // and it was audibly identical to a hard cut.
   void beginTail();
-  // The tail is a musical window, chosen rather than inherited from the SPU's registers: this is a
-  // sequencer that sounds like the real thing, not an emulator bound by its limits.
-  static constexpr double kTailSeconds = 1.2;
+  // THE RING-OUT WINDOW, shared by pause and stop on BOTH render paths. The output is faded to silence
+  // across this window (a raised cosine), so the response is bounded by the window instead of by the
+  // instrument's release: the previous 1.2 s let a long (or zero-rate) release stay at full level and was
+  // the user's "a bit of a delay when a user clicks pause". 250 ms still lets the release and its reverb
+  // be heard before the fade reaches zero.
+  static constexpr double kTailSeconds = 0.25;
+  // The window length the active tail fades over (frames). Written when a tail begins, read by the
+  // audio callback — the fade's 1.0 comes from the frame count, never from a wall clock.
+  std::atomic<std::int64_t> tailFadeFrames_{0};
 
   // Guards the transport state across threads: the UI writes it, the device thread reads it every callback.
   std::atomic<bool> playing_{false};
