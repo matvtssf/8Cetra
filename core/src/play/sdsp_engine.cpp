@@ -1246,7 +1246,7 @@ bool SdspEngine::slurRetune(const NoteOn& note) noexcept {
                        ? Voice::Stage::Sustain
                        : voice->stageBeforeRelease;
     if (voice->stage == Voice::Stage::Done) voice->stage = Voice::Stage::Sustain;
-    voice->stageSeconds = 0.0;
+    voice->stageSeconds = voice->stageSecondsBeforeRelease;
     voice->loopReleased = false;
     voice->loopWrapped = voice->loopWrappedBeforeRelease;
   }
@@ -1262,6 +1262,7 @@ void SdspEngine::releaseNote(std::uint64_t noteId) noexcept {
     if (!voice.active || voice.noteId != noteId) continue;
     if (voice.stage == Voice::Stage::Release) return;
     voice.stageBeforeRelease = voice.stage;
+    voice.stageSecondsBeforeRelease = voice.stageSeconds;
     voice.releaseFrame = renderedFrames_;
     voice.loopWrappedBeforeRelease = voice.loopWrapped;
     voice.stage = Voice::Stage::Release;

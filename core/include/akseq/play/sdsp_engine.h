@@ -380,6 +380,7 @@ class SdspEngine {
     // retune can restore it: a slur is one sounding voice, not a release followed by a new attack.
     std::uint64_t releaseFrame = 0;
     Stage stageBeforeRelease = Stage::Done;
+    double stageSecondsBeforeRelease = 0.0;
     bool loopWrappedBeforeRelease = false;
     double attackSeconds = 0.001;
     // THE ATTACK SHAPE THE SOURCE STATES (docs/200 §200.12): the AKAO/PSX register's attack mode is either a linear
