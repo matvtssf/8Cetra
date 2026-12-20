@@ -15,6 +15,7 @@
 #include "akseq/codec/akao/akao_ff9_import.h"
 #include "akseq/codec/n64/n64_import.h"
 #include "akseq/codec/ps2/square_ps2_import.h"
+#include "akseq/codec/smd/smd_import.h"
 #include "akseq/codec/snes/akao_snes_rd_rom.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
@@ -25,6 +26,8 @@
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
 #include "akseq/codec/snes/lufia_rom.h"
 #include "akseq/codec/snes/lufia_spc.h"
+#include "akseq/codec/snes/mmx1_spc.h"
+#include "akseq/codec/snes/mmx2_spc.h"
 #include "akseq/codec/snes/ninspc_cart.h"
 #include "akseq/codec/snes/ninspc_spc.h"
 #include "akseq/codec/snes/snes_export_base.h"
@@ -741,6 +744,48 @@ TargetLibraryChoice suzukiLibrary(std::string_view id, const TargetLibrarySearch
 }
 
 // =========================================================================================================
+// CAPCOM V3 (Mega Man X / X2 / X3) — a snapshot is the direct route (decoded via MMX2 or MMX1 reader).
+// =========================================================================================================
+TargetLibraryChoice capcomv3Library(std::string_view id, const TargetLibrarySearch& search,
+                                    std::initializer_list<const char*> folders) {
+  TargetLibraryChoice choice;
+  const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(id);
+  choice.titleKey = driver != nullptr ? std::string(driver->title) : std::string("driver.unknown");
+  using namespace akseq::codec::snes;
+  std::vector<fs::path> snapshots = cacheFiles(id, {".spc"});
+  for (const fs::path& folder : gameFolders(search, folders)) {
+    for (const fs::path& file : filesWithExtensions(folder, {".spc"})) snapshots.push_back(file);
+  }
+  BankPtr bank;
+  std::string detail;
+  for (const fs::path& snapshot : snapshots) {
+    std::vector<std::uint8_t> spc;
+    if (!readFileBytes(snapshot, &spc)) continue;
+    auto decoded = decodeMmx2Spc(spc);
+    if (!decoded.ok()) decoded = decodeMmx1Spc(spc);
+    if (!decoded.ok()) continue;
+    std::string buildDetail;
+    BankPtr built = akseq::play::buildMmx2SpcBankForImport(spc, decoded.value, nullptr, &buildDetail);
+    if (built != nullptr && !built->empty()) {
+      bank = std::move(built);
+      detail = "the " + std::string(id) + " snapshot \"" + snapshot.filename().string() + "\", " +
+               std::to_string(bank->articulationCount()) + " articulation(s)";
+      break;
+    }
+  }
+  if (bank == nullptr) {
+    choice.detail = "no usable Capcom V3 (.spc) snapshot found in the local library cache or MMX1SNES/MMX2SNES/MMX3SNES folders";
+    return choice;
+  }
+  choice.bank = bank;
+  choice.rowNames = bankRowNames(*bank);
+  choice.detail = detail;
+  choice.built = true;
+  choice.offerConvertOriginal = true;
+  return choice;
+}
+
+// =========================================================================================================
 // LUFIA 1 / 2 — the Neverland driver. A snapshot is the direct route; the cached cartridge (the library's
 // own lufia1/lufia2 sound bank) synthesises one through the ROM route.
 // =========================================================================================================
@@ -896,6 +941,54 @@ TargetLibraryChoice ff9Library(const TargetLibrarySearch& search) {
   choice.detail = detail;
   choice.built = true;
   choice.offerConvertOriginal = true;  // the FF9 writer embeds the kept bank's own collection
+  return choice;
+}
+
+// =========================================================================================================
+// XENOGEARS (PSX SMD/WDS) — the WDS banks live in a song's PSF container.
+// =========================================================================================================
+TargetLibraryChoice xgpsxLibrary(const TargetLibrarySearch& search) {
+  TargetLibraryChoice choice;
+  choice.titleKey = "driver.title.xgpsx";
+  std::vector<fs::path> documents = cacheFiles("xgpsx", {".psf", ".minipsf"});
+  for (const fs::path& folder : gameFolders(search, {"XGPSX"})) {
+    for (const fs::path& file : filesWithExtensions(folder, {".psf", ".minipsf"})) {
+      documents.push_back(file);
+    }
+  }
+  BankPtr bank;
+  std::string detail;
+  for (const fs::path& document : documents) {
+    std::vector<std::uint8_t> image;
+    std::uint32_t loadVma = 0;
+    std::string loadDetail;
+    if (!loadPsfImage(document, &image, &loadVma, &loadDetail)) continue;
+    auto imported = akseq::codec::smd::importXg(image, loadVma);
+    if (!imported.ok()) {
+      detail = "the Xenogears document \"" + document.filename().string() + "\" was refused: " +
+               imported.error.detail;
+      continue;
+    }
+    if (imported.value.bank.articulations.empty()) {
+      detail = "the Xenogears document \"" + document.filename().string() + "\" carried no WDS bank";
+      continue;
+    }
+    bank = std::make_shared<const AkaoBank>(std::move(imported.value.bank));
+    detail = "the Xenogears document \"" + document.filename().string() + "\"'s own WDS bank, " +
+             std::to_string(bank->articulationCount()) + " articulation(s)";
+    break;
+  }
+  if (bank == nullptr) {
+    choice.detail = "xgpsx target: no usable Xenogears PSF was found in the local library cache or XGPSX "
+                    "folder, so the Xenogears sound library cannot be built" +
+                    (detail.empty() ? std::string() : " (" + detail + ")");
+    return choice;
+  }
+  choice.bank = bank;
+  choice.rowNames = bankRowNames(*bank);
+  choice.detail = detail;
+  choice.built = true;
+  choice.offerConvertOriginal = true;
   return choice;
 }
 
@@ -1234,6 +1327,8 @@ TargetLibraryChoice resolveTargetLibrary(std::string_view targetDriverId,
   else if (id == "smrpg") choice = suzukiLibrary(id, search, {"SMRPGSNES"});
   else if (id == "lufia1") choice = lufiaLibrary(id, search, {"Lufia1SNES"});
   else if (id == "lufia2") choice = lufiaLibrary(id, search, {"Lufia2SNES"});
+  else if (id == "capcomv3") choice = capcomv3Library(id, search, {"MMX1SNES", "MMX2SNES", "MMX3SNES"});
+  else if (id == "xgpsx") choice = xgpsxLibrary(search);
   else if (id == "n64") choice = n64Library(search);
   else if (id == "gc") choice = gcLibrary(search);
   else {

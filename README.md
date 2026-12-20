@@ -68,14 +68,14 @@ PS1, PS2, NDS and tracker format listed. Each family's own reference document is
 
 | | |
 |---|---|
-| **Read** | PSF1 container, `_lib` chain, overlay flattening, AKAO decode (PSX VERSION_1_0/2/3_1/3_2, SNES V1/V3/V4, NES FF1–FF3), PlayStation disc images (ISO9660 `.iso`/`.bin`/`.cue`/`.img`: FF7 AKAO and TOSE SNTp discs open, and AKAO V1_0/V3.x, Sony SEQ+VAB and SNTp streams are detected on any disc), N64 Audioseq/MML (`.n64` ROM, `.miniusf`/USF set), GameCube/Wii JAudio (GameCube discs: `.gcset`, extracted tree, ISO/GCM/RVZ), PSF2/SPU2 (FFX), 2SF/SDAT (NDS), SMD/WDS (Xenogears, Final Fantasy Tactics), MIDI, Impulse Tracker, byte-exact round-trip |
+| **Read** | PSF1 container, `_lib` chain, overlay flattening, AKAO decode (PSX VERSION_1_0/2/3_1/3_2, SNES V1/V3/V4, NES FF1–FF3), PlayStation disc images (ISO9660 `.iso`/`.bin`/`.cue`/`.img`: FF7 AKAO and TOSE SNTp discs open, and AKAO V1_0/V3.x, Sony SEQ+VAB and SNTp streams are detected on any disc), N64 Audioseq/MML (`.n64` ROM, `.miniusf`/USF set), GameCube/Wii JAudio (GameCube discs: `.gcset`, extracted tree, ISO/GCM/RVZ), PSF2/SPU2 (FFX), 2SF/SDAT (NDS), SMD/WDS (Xenogears, Final Fantasy Tactics), MIDI, Impulse Tracker, RSN/RAR/ZIP SPC archives, byte-exact round-trip |
 | **Import** | FF4–FF6 from an SNES ROM or `.spc`, FF1–FF3 from an NES ROM, FF8/FF9 from their PSF sets, N64 from a ROM or a USF set, GameCube/Wii from an extracted tree, a `.gcset` or a disc image, plus the formats under **Read** |
 | **Play** | The selected output driver's own engine — PS1 SPU, SNES S-DSP, NES 2A03, N64 RSP, GameCube DSP, PS2 SPU2, or the NDS/IT software mixer — with the real sample bank, per-song tempo map, counted loops, vibrato, tremolo, per-track echo and the sequence's own reverb preset, the file's own `length` and `fade` |
 | **Edit** | Drag a note to change pitch; drag its edge to change duration; transpose a track or the song; insert and delete notes; change the meter; set the tempo; unlimited undo/redo |
-| **Export** | PSF, byte-diffable against the original; SPC (FF4/5/6, RD, N-SPC, CT), PSF2 (FFX), N64 sequence file, IT module, WAV — each written by the selected target's own writer, through the path playback uses (a GameCube set has no writer yet and refuses by name) |
-| **Interface** | Two-pane arrangement and notation view, transport ribbon, seek ruler, scrollbars, side-rail tabs (hidden until a song loads), Song List modal & sidebar pane with preview-on-highlight, and Preferences (audio device/backend, MCP server, VST) |
+| **Export** | PSF, byte-diffable against the original; SPC (FF4/5/6, RD, N-SPC, CT), PSF2 (FFX), N64 sequence file, IT module, WAV (>24-channel export supported) — each written by the selected target's own writer, through the path playback uses (a GameCube set has no writer yet and refuses by name) |
+| **Interface** | Two-pane arrangement and notation view, pop-out Piano Roll and Effect Rack window with synced playhead, transport ribbon, seek ruler, scrollbars, side-rail tabs (hidden until a song loads), Song List modal & sidebar pane with preview-on-highlight, and Preferences (audio device/backend, MCP server, VST) |
 | **Language** | English and Japanese, complete — switch with F2 |
-| **Settings** | Window geometry, language, code page, audio device and last song persist to `%APPDATA%\AkaoSequencer\settings.txt` (Windows) or `~/Library/Application Support/AkaoSequencer/settings.txt` (macOS) |
+| **Settings** | Window geometry, language, code page, audio device and last song persist to `%APPDATA%\8Cetra\settings.txt` (Windows) or `~/Library/Application Support/8Cetra/settings.txt` (macOS) |
 
 ## What does not work yet
 

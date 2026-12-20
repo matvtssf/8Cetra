@@ -22,12 +22,12 @@ NDS/Nitro 2SF、そして Impulse Tracker モジュールです。**8 はオク�
 
 ## ダウンロード
 
-**8Cetra 0.8.13** (2026-11-22 リリース)。リリースページから取得し、隣の `.sha256` で検証してください:
+**8Cetra 0.8.19** (2026-12-13 リリース)。リリースページから取得し、隣の `.sha256` で検証してください:
 
-- **Windows:** `8Cetra-0.8.13-win64.zip` (または `dist/8Cetra` のポータブルフォルダ) — 解凍して `8Cetra.exe` を実行してください (署名なしのため SmartScreen の警告が 1 回表示されます)。
-- **macOS (x86_64):** `8Cetra-0.8.13-macos-x86_64.zip` — 解凍して `8Cetra.app` を開いてください (未署名バンドルのため、初回は右クリック ▸ 開く)。
+- **Windows:** `8Cetra-0.8.19-win64.zip` (または `dist/8Cetra` のポータブルフォルダ) — 解凍して `8Cetra.exe` を実行してください (署名なしのため SmartScreen の警告が 1 回表示されます)。
+- **macOS (x86_64):** `8Cetra-0.8.19-macos-x86_64.zip` — 解凍して `8Cetra.app` を開いてください (未署名バンドルのため、初回は右クリック ▸ 開く)。
 
-リリースノート: [docs/releases/0.8.13.md](docs/releases/0.8.13.md)、自動更新 (Windows): ヘルプ ▸ Check for Updates (docs/146)。macOS 版にはこのリリースでは自動インストーラーがないため、更新は手動ダウンロードになります。
+リリースノート: [docs/releases/0.8.19.md](docs/releases/0.8.19.md)、自動更新 (Windows): ヘルプ ▸ Check for Updates (docs/146)。macOS 版には自動インストーラーがないため、更新は手動ダウンロードになります。
 
 ## バグ報告と機能リクエスト
 
@@ -56,14 +56,14 @@ SNES・NES・N64・GameCube/Wii・PS1・PS2・NDS・トラッカー形式。各�
 
 | | |
 |---|---|
-| **読み込み** | PSF1 コンテナ、`_lib` チェーン、オーバーレイの平坦化、AKAO のデコード (PSX VERSION_1_0/3_1/3_2、SNES V1/V3/V4、NES FF1–FF3)、N64 Audioseq/MML (`.n64` ROM、`.miniusf`/USF セット)、GameCube/Wii JAudio (GameCube ディスク: `.gcset`、展開済みツリー、ISO/GCM/RVZ)、PSF2/SPU2 (FFX)、2SF/SDAT (NDS)、SMD/WDS (Xenogears)、MIDI、Impulse Tracker、バイト単位で正確なラウンドトリップ |
+| **読み込み** | PSF1 コンテナ、`_lib` チェーン、オーバーレイの平坦化、AKAO のデコード (PSX VERSION_1_0/2/3_1/3_2、SNES V1/V3/V4、NES FF1–FF3)、PlayStation ディスクイメージ (ISO9660 `.iso`/`.bin`/`.cue`/`.img`)、N64 Audioseq/MML (`.n64` ROM、`.miniusf`/USF セット)、GameCube/Wii JAudio (GameCube ディスク: `.gcset`、展開済みツリー、ISO/GCM/RVZ)、PSF2/SPU2 (FFX)、2SF/SDAT (NDS)、SMD/WDS (Xenogears、Final Fantasy Tactics)、MIDI、Impulse Tracker、RSN/RAR/ZIP 形式 SPC アーカイブ、バイト単位で正確なラウンドトリップ |
 | **インポート** | FF4–FF6 は SNES ROM または `.spc` から、FF1–FF3 は NES ROM から、FF8/FF9 は各 PSF セットから、N64 は ROM または USF セットから、GameCube/Wii は展開済みツリー・`.gcset`・ディスクイメージから。さらに上記 **読み込み** の形式 |
 | **再生** | 選択中の出力ドライバ自身のエンジン — PS1 SPU、SNES S-DSP、NES 2A03、N64 RSP、GameCube DSP、PS2 SPU2、あるいは NDS/IT のソフトウェアミキサ — と実サンプルバンク、曲ごとのテンポマップ、回数指定ループ、ビブラート、トレモロ、トラックごとのエコーとシーケンス自身のリバーブプリセット、ファイル自身が持つ `length` と `fade` |
 | **編集** | ノートをドラッグして音高を変更、端をドラッグして長さを変更、トラックまたは曲単位の移調、ノートの挿入と削除、拍子の変更、テンポの設定、無制限の undo/redo |
-| **書き出し** | PSF (オリジナルとバイト比較可能)、SPC (FF4/5/6、RD、N-SPC、CT)、PSF2 (FFX)、N64 シーケンスファイル、IT モジュール、WAV — いずれも選択中のターゲット自身のライタが再生と同じ経路で書き出します (GameCube セットはライタが未実装で、名前付きの拒否になります) |
-| **インターフェース** | ツーペインのアレンジメント / 譜面ビュー、トランスポートリボン、シークルーラー、スクロールバー、サイドレールタブ (曲未読込時は非表示)、ハイライト再生対応の Song List モーダルとサイドバーペイン、環境設定 (オーディオデバイス/バックエンド、MCP サーバ、VST) |
+| **書き出し** | PSF (オリジナルとバイト比較可能)、SPC (FF4/5/6、RD、N-SPC、CT)、PSF2 (FFX)、N64 シーケンスファイル、IT モジュール、WAV (24チャンネル超の書き出し対応) — いずれも選択中のターゲット自身のライタが再生と同じ経路で書き出します (GameCube セットはライタが未実装で、名前付きの拒否になります) |
+| **インターフェース** | ツーペインのアレンジメント / 譜面ビュー、再生ヘッド同期のポップアウト Piano Roll / Effect Rack ウィンドウ、トランスポートリボン、シークルーラー、スクロールバー、サイドレールタブ (曲未読込時は非表示)、ハイライト再生対応の Song List モーダルとサイドバーペイン、環境設定 (オーディオデバイス/バックエンド、MCP サーバ、VST) |
 | **言語** | 英語と日本語に対応 (完全)。F2 で切り替え |
-| **設定** | ウィンドウ位置、言語、コードページ、オーディオデバイス、最後に開いた曲を `%APPDATA%\AkaoSequencer\settings.txt` (Windows) または `~/Library/Application Support/AkaoSequencer/settings.txt` (macOS) に保存 |
+| **設定** | ウィンドウ位置、言語、コードページ、オーディオデバイス、最後に開いた曲を `%APPDATA%\8Cetra\settings.txt` (Windows) または `~/Library/Application Support/8Cetra/settings.txt` (macOS) に保存 |
 
 ## まだ動作しないもの
 

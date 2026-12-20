@@ -271,6 +271,24 @@ std::string sampleName(std::size_t index) {
   return {};
 }
 
+[[nodiscard]] std::string ff4ContentKeyedName(std::span<const std::uint8_t> aram, std::uint32_t start) {
+  if (start == 0 || start == 0xFFFFu || start + 9u > aram.size()) return {};
+  std::uint32_t at = start;
+  bool ended = false;
+  while (at + 9u <= aram.size()) {
+    const bool end = (aram[at] & 1u) != 0;
+    at += 9u;
+    if (end) {
+      ended = true;
+      break;
+    }
+  }
+  if (!ended) return {};
+  const std::int32_t sampleId =
+      snes::ff4SampleIdForBrr(aram.subspan(start, static_cast<std::size_t>(at - start)));
+  return sampleId > 0 ? snes::ff4SampleName(sampleId) : std::string{};
+}
+
 // THE GAME'S OWN NAME FOR EACH SAMPLE IN A SNAPSHOT, keyed by ARAM start address.
 //
 // A snapshot's DSP directory tells the hardware WHICH BYTES play for each slot, but not what the sample IS.
@@ -316,6 +334,22 @@ std::map<std::uint32_t, std::string> snapshotSampleNames(std::span<const std::ui
   // FF5/SD2 probes. Only a native Final Fantasy VI image may use `kFf6SlotMap` / `kFf6SampleContentIds`.
   const snes::Ff6AramProbe v4 = snes::probeFf6SpcAram(aram);
   const bool ff6Image = v4.isFf6 && v4.variant == snes::Ff6Variant::FinalFantasy6;
+  const bool ff4Image = !v4.isFf6 && snes::ff4DriverImageInAram(aram);
+  if (ff4Image) {
+    // FF4's driver uploads the song's samples into DIR slots 0x40..0x4F (and keeps any resident SFX
+    // earlier in the table). Identify each slot's bytes by content (`ff4SampleIdForBrr`) so the auto bank
+    // carries the game's canonical instrument/percussion names without guessing on unknown snapshots.
+    for (int slot = 0; slot < 0x80; ++slot) {
+      const std::size_t entry = static_cast<std::size_t>(directoryBase) + 4u * static_cast<std::size_t>(slot);
+      if (entry + 2u > aram.size()) break;
+      const std::uint32_t start = static_cast<std::uint32_t>(
+          aram[entry] | (static_cast<std::uint16_t>(aram[entry + 1]) << 8));
+      if (start == 0 || start == 0xFFFFu) continue;
+      std::string contentName = ff4ContentKeyedName(aram, start);
+      if (!contentName.empty()) names.emplace(start, std::move(contentName));
+    }
+    return names;
+  }
   bool ff5Image = false;
   if (!v4.isFf6) {
     if (const auto file = snes::loadSpc(spc); file.ok()) {

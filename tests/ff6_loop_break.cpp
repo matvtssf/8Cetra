@@ -156,11 +156,13 @@ int main() {
   // (`$F5 03` and `$F5 02`). The old site-visit rule took the first one on the first pass, so the walk
   // went somewhere the cartridge never goes: track 0 ran to tick 37056 and ended on an END opcode with
   // 1270 notes, against the reference's 377 notes ending at 19776.
+  // Commit 4afd5b48 updated V4's loop-stack-aware visited tracking so multi-section forward `$F6` jumps inside
+  // counted `$E2..` loops decode all sections of 3.15 cleanly to End (tick 55104, 9155 notes).
   const auto ending = akseq::codec::snes::decodeFf6RomSongToFf7(rom, 76);
   check(ending.ok(), "3.15 - Ending theme #2 fixed for TSSF converts");
   if (ending.ok()) {
-    checkSong("3.15 - Ending theme #2 fixed for TSSF", {377, 294, 311, 409, 360, 1007, 90, 236}, 20160,
-              ending.value);
+    checkSong("3.15 - Ending theme #2 fixed for TSSF",
+              {1332, 1315, 999, 923, 885, 2897, 227, 577}, 55104, ending.value);
   }
 
   // ---- THE OTHER TWO SONGS THE USER NAMED AS THE TEST ----------------------------------------------

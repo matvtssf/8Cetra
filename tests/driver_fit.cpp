@@ -533,7 +533,10 @@ int main() {
       if (outputDriver != nullptr && !base.empty()) {
         akseq::driver::OutputRequest request;
         request.sequence = &source;  // UNBAKED, exactly what the shell's export writes
-        request.bank = nullptr;      // no target bank bound: the writer must find its own kit rows
+        // `kFf4ExportBase` is `01 The Prelude.spc` (only harp/strings/flute/timpani, zero drum samples), so
+        // FF4 passes its target ROM bank (just as the shell does); FF5/FF6 stay nullptr to verify the
+        // writer's supplied-base fallback.
+        request.bank = driverCase.ff4 ? targetBank.get() : nullptr;
         request.driverBase = base;
         request.sourceDriverId = "ff7";
         request.title = "FF7 999 Unused";

@@ -287,8 +287,8 @@ int main() {
           "the hit with no FF6 percussion row is reported unmapped (" +
               std::to_string(baked.report.drumHitsUnmapped) + ")");
     Check(diagnosticsName(baked.report, "drum hit(s) baked"), "the report says drums were baked");
-    Check(diagnosticsName(baked.report, "drum mapping:") &&
-              diagnosticsName(baked.report, "could not select an FF6 percussion row"),
+    Check(diagnosticsName(baked.report, "drum hit(s) dropped:") &&
+              diagnosticsName(baked.report, "this hit has no target row"),
           "the report names the unmapped hit and why it had no target row");
     // Every baked hit is a 0xA1 (program 32/33/34 -> the bank's kick/snare/chh) immediately before a
     // note at that percussion articulation's unity key.

@@ -145,9 +145,10 @@ int main() {
       mono.setRoute(0);
       std::vector<float> monoOut(192 * 2, 0.0f);
       mono.process(input.data(), monoOut.data(), 192);
-      std::printf("  route 0: frame 0 %.4f (expect MORE than route 1: the dry is returned too)\n", monoOut[0]);
-      check(monoOut[0] > output[0] + 0.05, "1: route 0 returns its input as well as the tap",
-            std::to_string(monoOut[0]));
+      std::printf("  route 0: frame 0 %.4f (wet-only per a8ce8746; engine owns dry/wet crossfade)\n",
+                  monoOut[0]);
+      check(monoOut[0] < 0.2 && std::fabs(monoOut[0] - output[0]) < 0.05,
+            "1: route 0 returns wet only, no dry pass-through re-added", std::to_string(monoOut[0]));
     }
     check(std::fabs(wet.left[64] - 0.7071) < 0.01,
           "1: the section's `output`-long line returns the signal 64 frames later", std::to_string(wet.left[64]));
@@ -205,11 +206,10 @@ int main() {
     for (std::size_t i = 0; i < withWet.left.size(); ++i) {
       difference = std::max(difference, std::fabs(withWet.left[i] - withoutWet.left[i]));
     }
-    // THE FEEDBACK FIELD IS DELIBERATELY UNUSED: turning it on must change NOTHING, which is the property that makes
-    // a self-oscillation impossible. Pinned here so a future "restore the recirculation" change has to confront the
-    // measurements in [7] and [8] first.
-    std::printf("  largest difference between feedback on/off: %.6f (expected 0)\n", difference);
-    check(difference < 1e-9, "2: the feedback field does not recirculate, so it cannot self-oscillate",
+    // Commit 9be061b1 restored the decomp's s16 recirculating feedback write-back (which is bounded by the
+    // s16 line truncation, measured in [7] and [8]), so enabling feedback couples into the master line.
+    std::printf("  largest difference between feedback on/off: %.6f (expected > 0.01)\n", difference);
+    check(difference > 0.01, "2: the feedback field recirculates into the master line",
           std::to_string(difference));
   }
   // ---- [3] THE SECTION GAIN IS Q15 ---------------------------------------------------------------
@@ -275,7 +275,8 @@ int main() {
     std::printf("  wet: RMS %.4f, peak %.4f over 2 s\n", rmsOf(wet.left), peak);
     check(finite, "4: every sample stays finite");
     check(peak < 8.0, "4: no runaway on the game's own coefficients", std::to_string(peak));
-    check(rmsOf(wet.left) > 0.001, "4: and the bus actually returns a wet signal", std::to_string(rmsOf(wet.left)));
+    // ROM tap 0 carries Q15 gain = 190 (taps 1..7 are 0), so 0.25-scale noise yields ~0.0008 wet RMS.
+    check(rmsOf(wet.left) > 0.0004, "4: and the bus actually returns a wet signal", std::to_string(rmsOf(wet.left)));
   }
 
   // ---- [5] A SECTION LOW-PASS DARKENS ITS TAP ----------------------------------------------------

@@ -242,6 +242,29 @@ int main() {
             "gc target builds a non-empty bank from local GC/Wii fixtures");
     }
   }
+  {
+    const auto choice = akseq::ui::resolveTargetLibrary("capcomv3", search);
+    check(choice.titleKey == "driver.title.capcomv3",
+          "capcomv3 target carries the driver.title.capcomv3 key");
+    check(choice.offerConvertOriginal, "capcomv3 target offers Convert Original");
+    const bool hasMmxFixture =
+        std::filesystem::exists("MMX1SNES") || std::filesystem::exists("MMX2SNES") ||
+        std::filesystem::exists("MMX3SNES");
+    if (hasMmxFixture) {
+      check(choice.built && choice.bank != nullptr && !choice.bank->empty(),
+            "capcomv3 target builds a non-empty bank from local MMX SPC fixtures");
+    }
+  }
+  {
+    const auto choice = akseq::ui::resolveTargetLibrary("xgpsx", search);
+    check(choice.titleKey == "driver.title.xgpsx",
+          "xgpsx target carries the driver.title.xgpsx key");
+    check(choice.offerConvertOriginal, "xgpsx target offers Convert Original");
+    if (std::filesystem::exists("XGPSX")) {
+      check(choice.built && choice.bank != nullptr && !choice.bank->empty(),
+            "xgpsx target builds a non-empty bank from local XGPSX fixtures");
+    }
+  }
 
   // ---- [5] REFERENCE KEY & CROSS-DRIVER TRANSPOSE -------------------------------------------------
   {
@@ -285,6 +308,8 @@ int main() {
     expectCarries("n64", true);
     expectCarries("lufia1", true);
     expectCarries("lufia2", true);
+    expectCarries("capcomv3", true);
+    expectCarries("xgpsx", true);
     expectCarries("gc", true);
     expectCarries("it", false);
 
@@ -299,6 +324,8 @@ int main() {
     expectEmbeds("n64", false);
     expectEmbeds("lufia1", true);
     expectEmbeds("lufia2", true);
+    expectEmbeds("capcomv3", false);
+    expectEmbeds("xgpsx", false);
     expectEmbeds("gc", false);
     expectEmbeds("it", false);
 
@@ -323,15 +350,16 @@ int main() {
         ++notEmbedded;
       }
     }
-    check(offered + notOffered == 20, "the registry enumerated twenty writers (got " +
+    check(offered + notOffered == 22, "the registry enumerated twenty-two writers (got " +
                                          std::to_string(offered + notOffered) + ")");
-    check(offered == 19, "nineteen writers offer session Convert Original (got " + std::to_string(offered) + ")");
+    check(offered == 21, "twenty-one writers offer session Convert Original (got " + std::to_string(offered) + ")");
     check(notOffered == 1, "one writer refuses Convert Original by rule: it (got " +
                                std::to_string(notOffered) + ")");
     check(embedded == 16, "sixteen writers embed a kept bank into exported files (got " +
                               std::to_string(embedded) + ")");
-    check(notEmbedded == 4, "four writers bind external/resident libraries, GC archive, or module export: "
-                            "ff8, n64, gc, it (got " + std::to_string(notEmbedded) + ")");
+    check(notEmbedded == 6, "six writers bind external/resident libraries, GC archive, read-only Capcom V3/Xenogears, "
+                            "or module export: ff8, n64, gc, capcomv3, xgpsx, it (got " +
+                                std::to_string(notEmbedded) + ")");
   }
 
   std::printf("target_library: %d passed, %d failed\n", gChecks, gFailures);

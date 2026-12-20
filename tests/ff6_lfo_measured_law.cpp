@@ -316,9 +316,10 @@ int main() {
       Check(smooth * 10 > sites * 9,
             "at least 90 % emit a smooth form (" + std::to_string(smooth) + " of " +
                 std::to_string(sites) + ")");
-      // THE ONSET RAMP: the delay operand is non-zero at 337 of 340 sites, and every one of them must
-      // select a ramped FF7 form; the 3 delay-0 sites must not.
-      Check(delayed == 337, "337 of the 340 corpus sites carry a non-zero delay operand (measured)");
+      // THE ONSET RAMP: post-4afd5b48 multi-section decode sees 360 vibrato sites (was 340); 357 carry a
+      // non-zero delay operand (still 3 delay-0 sites), and every delayed site must select a ramped FF7 form.
+      Check(delayed == 357, "corpus delayed vibrato sites == 357 (got " + std::to_string(delayed) +
+                                " of " + std::to_string(sites) + ")");
       Check(ramped == delayed, "every delayed site emits a ramped form (" + std::to_string(ramped) +
                                    " of " + std::to_string(delayed) + ")");
     }
