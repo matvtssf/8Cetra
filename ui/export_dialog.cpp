@@ -469,9 +469,26 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
 
   // ---- THE FORMAT TABS ----
   tabs_ = new QTabWidget(this);
-  tabs_->addTab(new QWidget(this), text("export.tab.psf"));
-  tabs_->addTab(new QWidget(this), text("export.tab.mid"));
-  tabs_->addTab(new QWidget(this), text("export.tab.wav"));
+  tabs_->setObjectName(QStringLiteral("exportFormatTabs"));
+  // THESE TABS ARE FORMAT SELECTORS, NOT PAGES. The chosen format's explanation is the header sentence
+  // (`note_`) and every option lives in the settings card below. An empty QTabWidget page still paints the
+  // stylesheet's pane (padding + border), and its height varied with the current tab — the user's "varying
+  // heights for the box under the tabs ... is text supposed to be there?". Collapse the pane completely:
+  // zero-height pages and no pane frame/surface, so the tab bar sits directly above the settings card.
+  tabs_->setStyleSheet(QStringLiteral(
+      "QTabWidget::pane { border: none; background: transparent; padding: 0; margin: 0; }"
+      "QTabWidget > QStackedWidget { background: transparent; }"
+      "QDialog QTabWidget > QStackedWidget > QWidget { background: transparent; }"));
+  const auto addFormatTab = [this](const char* key) {
+    auto* page = new QWidget(tabs_);
+    page->setFixedHeight(0);
+    page->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    tabs_->addTab(page, text(key));
+  };
+  addFormatTab("export.tab.psf");
+  addFormatTab("export.tab.mid");
+  addFormatTab("export.tab.wav");
+  tabs_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
   column->addWidget(tabs_);
 
   // ---- METADATA & SETTINGS CARD ----
