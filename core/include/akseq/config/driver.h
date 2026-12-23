@@ -1032,6 +1032,13 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // Current, `outputTargetForSource("n64")` resolves to "n64" instead of falling back to ff7.
     {"n64", "driver.title.n64", AkaoVersion::N64Mml, DriverStatus::Current,
      ChannelAllocation::LowestPriority, {16, 512u * 1024u, 16}, false, false},  // hardware first released 1996-06-23
+    // STAR WARS: ROGUE SQUADRON — Factor 5 MusyX. A source-only family: its canonical model targets
+    // the SAME registered N64 output driver (id "n64", MML writer), so there is no second output row.
+    // 32 SoundMacro channels, 20 synth voices in the Factor 5 RSP mixer, and no fixed sample-RAM
+    // ceiling (samples stream from the cartridge). The 2 MiB budget is the whole sound-asset pool,
+    // used only as the UI's informational source footprint.
+    {"n64musyx", "driver.title.n64musyx", AkaoVersion::N64Mml, DriverStatus::Current,
+     ChannelAllocation::LowestPriority, {32, 2u * 1024u * 1024u, 32}, false, false},  // 1998-12-02
 
     // =============================================================================================
     // PLAYSTATION 2
@@ -1493,6 +1500,7 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     // output drivers; this row keeps a table-only reader in agreement, so an N64 session can never fall
     // back to a PSX writer it was not imported for.
     {"n64", "n64"},
+    {"n64musyx", "n64"},
     // CAPCOM SNES V3 (MMX1/MMX2/MMX3): ONE target for the family. The registry's same-id rule cannot
     // answer for `mmx1`/`mmx2` once the per-game output stubs are gone, so these rows are how a Capcom
     // session reaches the single `capcomv3` row instead of the ff7 fallback.

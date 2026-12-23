@@ -91,7 +91,10 @@ void prependTargetLine(driver::OutputReport* report, MmlAbiId abi, bool programM
 // =============================================================================================================
 std::optional<MmlAbiId> resolveN64OutputAbi(std::string_view sourceDriverId) noexcept {
   if (sourceDriverId.empty()) return MmlAbiId::Sm64;  // documented default: the first ABI row
-  if (sourceDriverId == "n64" || sourceDriverId == "n64sm64" || sourceDriverId == "sm64") {
+  if (sourceDriverId == "n64" || sourceDriverId == "n64sm64" || sourceDriverId == "sm64" ||
+      sourceDriverId == "n64musyx") {
+    // Factor 5 MusyX is source-only and shares the existing N64 output driver: its imported
+    // canonical model is written to the SM64/MML N64 target, not to a second output row.
     return MmlAbiId::Sm64;
   }
   if (sourceDriverId == "n64oot" || sourceDriverId == "oot") return MmlAbiId::Oot;

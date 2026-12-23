@@ -525,6 +525,7 @@ driver.title.ff4ds = ファイナルファンタジー IV (ニンテンドーDS)
 driver.title.nds = ニンテンドーDS (2SF)
 #. ニンテンドー64 EAD Audioseq / Music Macro Language の行（2026-11-08、docs/165-170）
 driver.title.n64 = ニンテンドー64 (アウディオシーケンス)
+driver.title.n64musyx = ニンテンドー64 (Factor 5 MusyX — ローグ スコードロン)
 driver.title.gc = ニンテンドーゲームキューブ / Wii (JAUDIO)
 driver.title.ffx = ファイナルファンタジーX (プレイステーション2)
 #. N-SPC（任天堂 SPC700）の行（2026-10-22、docs/132）
@@ -2633,6 +2634,19 @@ effect.edit.n64OutputGain = ウェットゲイン (%)
 effect.edit.n64LeakLtr = リーク L->R (%)
 effect.edit.n64LeakRtl = リーク R->L (%)
 effect.edit.n64Lowpass = ローパス
+effect.edit.musyxReverbOn = MusyX リバーブ有効 (0/1)
+effect.edit.musyxReverbDelayMs = MusyX リバーブ タップ遅延 (ms)
+effect.edit.musyxReverbTapGain = MusyX リバーブ タップゲイン (Q15)
+effect.edit.musyxReverbFirGain = MusyX リバーブ FIR フィードバックゲイン (Q15)
+effect.edit.musyxLfoCount = MusyX LFO レコード数
+effect.edit.musyxVibratoOps = MusyX VIBRATO 命令 (0x1C)
+effect.edit.musyxPitchRampOps = MusyX PITCHSWEEP 命令 (0x1D/0x1E)
+effect.edit.musyxControllerSineOps = MusyX SETUP_LFO 命令 (0x50)
+effect.edit.musyxControllerPushOps = MusyX コントローラーレコード追加 (0x40-0x46)
+effect.edit.musyxPanSweeps = MusyX PANNING スイープ命令 (0x0E)
+effect.edit.musyxVolumeRamps = MusyX 音量ランプ命令 (0x0F)
+effect.edit.musyxBendEvents = MusyX ピッチベンドレーン デルタ数
+effect.edit.musyxModWheelEvents = MusyX モジュレーションホイールレーン数
 effect.edit.n64AuxBus0Sections = バス0 セクション数
 effect.edit.n64AuxBus0Length = バス0 長さ (smp)
 effect.edit.n64AuxBus1Sections = バス1 セクション数

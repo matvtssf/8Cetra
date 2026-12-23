@@ -36,6 +36,7 @@ using akseq::play::N64ReverbParameters;
 using akseq::play::N64ReverbPreset;
 using akseq::play::N64ReverbSystem;
 using akseq::play::N64ReverbZeldaSpec;
+using akseq::play::MusyXReverb;
 
 int gFailures = 0;
 
@@ -122,7 +123,7 @@ void testPresetCatalogue() {
         "presets: SM64 offers 17 usable session presets");
   check(akseq::play::n64ReverbPresetCount(N64ReverbSystem::Zelda64) == 13,
         "presets: Zelda64 offers the default unit + 12 scene units");
-  check(akseq::play::n64ReverbPresetCount(static_cast<N64ReverbSystem>(7)) == 0,
+  check(akseq::play::n64ReverbPresetCount(static_cast<N64ReverbSystem>(99)) == 0,
         "presets: an unknown system has no presets");
   check(std::strcmp(akseq::play::n64ReverbSystemName(N64ReverbSystem::Sm64), "sm64") == 0 &&
             std::strcmp(akseq::play::n64ReverbSystemName(N64ReverbSystem::Zelda64), "zelda64") == 0,
@@ -524,16 +525,54 @@ void testGameTemplates() {
         "templates: SM64/Zelda64 stay the EAD ring-buffer systems");
   // The 7 display names are distinct and non-empty (the combo the user sees).
   std::vector<std::string> names;
-  for (int i = 0; i <= static_cast<int>(N64ReverbSystem::BanjoTooie); ++i) {
+  for (int i = 0; i <= static_cast<int>(N64ReverbSystem::MusyX); ++i) {
     names.emplace_back(akseq::play::n64ReverbSystemDisplayName(static_cast<N64ReverbSystem>(i)));
   }
-  bool distinct = names.size() == 7;
+  bool distinct = names.size() == 8;
   for (std::size_t i = 0; i < names.size(); ++i) {
     for (std::size_t j = i + 1; j < names.size(); ++j) {
       if (names[i].empty() || names[i] == names[j]) distinct = false;
     }
   }
-  check(distinct, "templates: the Reverb tab catalogue names all 7 N64 game systems distinctly");
+  check(distinct, "templates: the Reverb tab catalogue names all 8 N64 game systems distinctly");
+}
+
+// FACTOR 5 MUSYX REE: its own delayed tap + FIR path, separate from the EAD ring model. The pinned
+// case is a unity tap with zero FIR gain, so the first wet sample must land exactly on the measured
+// delay grid and nowhere earlier.
+void testMusyXReverb() {
+  N64ReverbParameters p;
+  p.system = N64ReverbSystem::MusyX;
+  p.nativeSampleRate = 22050;
+  p.musyxLengthMs = 20;
+  p.musyxDelayMs = 10;
+  p.musyxTapGainQ15 = 32768;
+  p.musyxFirGainQ15 = 0;
+  p.musyxFir = {0, 0, 0, 0};
+  MusyXReverb r;
+  check(r.configure(p, 22050), "musyx: the REE configures at 22050 Hz");
+  std::vector<float> aux(2048, 0.0f);
+  std::vector<float> wet(2048, 0.0f);
+  aux[0] = 1.0f;
+  aux[1] = 1.0f;
+  r.process(aux.data(), wet.data(), 1024);
+  const int first = (static_cast<int>(std::floor(22050.0 * 10.0 / 1000.0)) + 3) & ~3;
+  bool beforeSilent = true;
+  for (int i = 0; i < first; ++i) {
+    beforeSilent = beforeSilent && wet[static_cast<std::size_t>(i) * 2] == 0.0f &&
+                   wet[static_cast<std::size_t>(i) * 2 + 1] == 0.0f;
+  }
+  check(beforeSilent, "musyx: no wet signal before delayMs");
+  check(std::abs(wet[static_cast<std::size_t>(first) * 2] - 1.0f) < 1e-4f &&
+            std::abs(wet[static_cast<std::size_t>(first) * 2 + 1] - 1.0f) < 1e-4f,
+        "musyx: unity tap returns at the 4-sample-aligned delay on both channels");
+  r.reset();
+  std::fill(wet.begin(), wet.end(), 0.0f);
+  std::fill(aux.begin(), aux.end(), 0.0f);
+  r.process(aux.data(), wet.data(), 1024);
+  const bool allZero = std::all_of(wet.begin(), wet.end(), [](float v) { return v == 0.0f; });
+  check(allZero, "musyx: reset clears the REE ring");
+  check(!r.configure(N64ReverbParameters{}, 22050), "musyx: a non-MusyX/zero-delay unit is refused");
 }
 
 }  // namespace
@@ -549,6 +588,7 @@ int main() {
   testInt16Path();
   testValidationAndDeterminism();
   testGameTemplates();
+  testMusyXReverb();
   if (gFailures == 0) {
     std::printf("n64_reverb: PASS (all checks)\n");
     return 0;

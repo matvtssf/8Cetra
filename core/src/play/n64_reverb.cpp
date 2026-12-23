@@ -211,6 +211,7 @@ constexpr int kMaxWindowSamples = 1 << 20;
     case N64ReverbSystem::BanjoKazooie:
     case N64ReverbSystem::Dk64:
     case N64ReverbSystem::BanjoTooie:
+    case N64ReverbSystem::MusyX:
       return true;
   }
   return false;
@@ -227,6 +228,7 @@ const char* n64ReverbSystemName(N64ReverbSystem system) noexcept {
     case N64ReverbSystem::BanjoKazooie: return "banjo-kazooie";
     case N64ReverbSystem::Dk64: return "dk64";
     case N64ReverbSystem::BanjoTooie: return "banjo-tooie";
+    case N64ReverbSystem::MusyX: return "musyx";
   }
   return "unknown";
 }
@@ -253,6 +255,7 @@ const char* n64ReverbSystemDisplayName(N64ReverbSystem system) noexcept {
     case N64ReverbSystem::BanjoKazooie: return "Banjo-Kazooie";
     case N64ReverbSystem::Dk64: return "Donkey Kong 64";
     case N64ReverbSystem::BanjoTooie: return "Banjo-Tooie";
+    case N64ReverbSystem::MusyX: return "Factor 5 MusyX REE";
   }
   return "Unknown";
 }
@@ -270,6 +273,7 @@ bool n64AuxBusParametersForSystem(N64ReverbSystem system, codec::n64::ConkerFxPa
 }
 
 int n64ReverbPresetCount(N64ReverbSystem system) noexcept {
+  if (system == N64ReverbSystem::MusyX) return 1;
   if (!isKnownSystem(system)) {
     return 0;
   }
@@ -277,6 +281,23 @@ int n64ReverbPresetCount(N64ReverbSystem system) noexcept {
 }
 
 const N64ReverbPreset* n64ReverbPreset(N64ReverbSystem system, int index) noexcept {
+  if (system == N64ReverbSystem::MusyX) {
+    if (index != 0) return nullptr;
+    static const N64ReverbPreset musyx{
+        N64ReverbSystem::MusyX, "MusyX REE (song preset)", "pool/proj _SNG: RogueSquadron64Recomp",
+        [] {
+          N64ReverbParameters p;
+          p.system = N64ReverbSystem::MusyX;
+          p.nativeSampleRate = 22050;
+          p.musyxLengthMs = 160;
+          p.musyxDelayMs = 155;
+          p.musyxTapGainQ15 = 0x7800;
+          p.musyxFirGainQ15 = 0x4100;
+          p.musyxFir = {0x051E, 0x0F5C, 0x1999, 0x0800};
+          return p;
+        }()};
+    return &musyx;
+  }
   if (!isKnownSystem(system)) {
     return nullptr;
   }
@@ -288,7 +309,10 @@ const N64ReverbPreset* n64ReverbPreset(N64ReverbSystem system, int index) noexce
 }
 
 int n64ReverbDefaultPresetIndex(N64ReverbSystem system) noexcept {
-  return (system == N64ReverbSystem::Sm64 || system == N64ReverbSystem::Zelda64) ? 0 : -1;
+  return (system == N64ReverbSystem::Sm64 || system == N64ReverbSystem::Zelda64 ||
+          system == N64ReverbSystem::MusyX)
+             ? 0
+             : -1;
 }
 
 int n64ReverbZeldaSpecCount() noexcept {
@@ -537,6 +561,68 @@ void N64Reverb::processInPlace(std::int16_t* stereo, std::size_t frames) noexcep
     const float clampedR = std::clamp(outR, -1.0f, 1.0f);
     stereo[index] = static_cast<std::int16_t>(std::lround(clampedL * 32767.0f));
     stereo[index + 1] = static_cast<std::int16_t>(std::lround(clampedR * 32767.0f));
+  }
+}
+
+bool MusyXReverb::configure(const N64ReverbParameters& parameters, int outputSampleRate) {
+  reset();
+  if (parameters.system != N64ReverbSystem::MusyX || outputSampleRate < 8000 ||
+      outputSampleRate > 192000 || parameters.musyxDelayMs <= 0 ||
+      parameters.musyxLengthMs < parameters.musyxDelayMs) {
+    return false;
+  }
+  const double rate = static_cast<double>(outputSampleRate);
+  const int bufferSamples =
+      static_cast<int>(std::floor(rate * parameters.musyxLengthMs / 1000.0 / 192.0)) * 192 + 192;
+  int delay = (static_cast<int>(std::floor(rate * parameters.musyxDelayMs / 1000.0)) + 3) & ~3;
+  if (bufferSamples <= 0 || delay <= 0) return false;
+  delay %= bufferSamples;
+  if (delay <= 0) delay += bufferSamples;
+  parameters_ = parameters;
+  outputSampleRate_ = outputSampleRate;
+  delaySamples_ = delay;
+  ring_.assign(static_cast<std::size_t>(bufferSamples), 0.0f);
+  writePos_ = 0;
+  history_.fill(0.0f);
+  for (std::size_t i = 0; i < fir_.size(); ++i) {
+    fir_[i] = static_cast<double>(parameters.musyxFir[i]) *
+              static_cast<double>(parameters.musyxFirGainQ15) / (32768.0 * 32768.0);
+  }
+  tapGain_ = static_cast<double>(parameters.musyxTapGainQ15) / 32768.0;
+  configured_ = true;
+  return true;
+}
+
+void MusyXReverb::reset() noexcept {
+  std::fill(ring_.begin(), ring_.end(), 0.0f);
+  writePos_ = 0;
+  history_.fill(0.0f);
+}
+
+void MusyXReverb::process(const float* auxInterleaved, float* stereoInterleaved,
+                          std::size_t frames) noexcept {
+  if (!configured_ || auxInterleaved == nullptr || stereoInterleaved == nullptr || frames == 0 ||
+      ring_.empty()) {
+    return;
+  }
+  const std::size_t size = ring_.size();
+  for (std::size_t frame = 0; frame < frames; ++frame) {
+    const std::size_t readPos = (writePos_ + size - static_cast<std::size_t>(delaySamples_)) % size;
+    const double delayed = static_cast<double>(ring_[readPos]) * tapGain_;
+    // The manual's FIR forms its echo/diffusion from the delayed tap; it is scaled by the FIR
+    // feedback gain and added to the new voice aux input stored at the ring write position.
+    const double firOut = fir_[0] * history_[0] + fir_[1] * history_[1] +
+                          fir_[2] * history_[2] + fir_[3] * history_[3];
+    history_[0] = history_[1];
+    history_[1] = history_[2];
+    history_[2] = history_[3];
+    history_[3] = static_cast<float>(delayed);
+    const double input = 0.5 * (static_cast<double>(auxInterleaved[frame * 2]) +
+                                static_cast<double>(auxInterleaved[frame * 2 + 1]));
+    ring_[writePos_] = static_cast<float>(std::clamp(input + firOut, -8.0, 8.0));
+    writePos_ = (writePos_ + 1) % size;
+    stereoInterleaved[frame * 2] += static_cast<float>(delayed);
+    stereoInterleaved[frame * 2 + 1] += static_cast<float>(delayed);
   }
 }
 

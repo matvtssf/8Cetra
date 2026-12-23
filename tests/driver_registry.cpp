@@ -457,7 +457,7 @@ int main() {
       "actraiser2", "supermetroid", "ff6", "mmx2", "mmx1", "capcomv3", "lufia2", "ct", "sd3", "rd",
       "smrpg", "ff7", "xgpsx", "fftpsx",
       "ff5psx", "pe", "ff8", "ff6psx",
-      "ctpsx", "ff9",  "ff1psx", "n64", "ffx", "gc", "ff3ds",  "ff4ds", "ctds", "nds",   "it",
+      "ctpsx", "ff9",  "ff1psx", "n64", "n64musyx", "ffx", "gc", "ff3ds",  "ff4ds", "ctds", "nds",   "it",
   };
   constexpr int kExpectedCount = static_cast<int>(sizeof(kExpectedOrder) / sizeof(kExpectedOrder[0]));
   Check(static_cast<int>(drivers().size()) == kExpectedCount,
@@ -488,6 +488,7 @@ int main() {
       {"ff7", "PSX"},       {"xgpsx", "PSX"},       {"fftpsx", "PSX"},    {"ff5psx", "PSX"},    {"pe", "PSX"},
       {"ff8", "PSX"},       {"ff6psx", "PSX"},    {"ctpsx", "PSX"},       {"ff9", "PSX"},       {"ff1psx", "PSX"},
       {"n64", "N64"},
+      {"n64musyx", "N64"},
       {"ffx", "PS2"},
       {"gc", "GC/Wii"},
       {"ff3ds", "NDS"},     {"ff4ds", "NDS"},       {"ctds", "NDS"},      {"nds", "NDS"},

@@ -595,6 +595,7 @@ driver.title.nds = NINTENDO DS (2SF)
 #. The Nintendo 64 EAD Audioseq / Music Macro Language rows (2026-11-08, docs/165-170): Super Mario 64
 #. and Ocarina of Time / Majora's Mask share one engine; the ABI is detected from the set/ROM tables.
 driver.title.n64 = NINTENDO 64 (AUDIOSEQ)
+driver.title.n64musyx = NINTENDO 64 (FACTOR 5 MUSYX â€” ROGUE SQUADRON)
 driver.title.gc = NINTENDO GAMECUBE / WII (JAUDIO)
 #. The Square PS2 / SPU2 source row (2026-10-21, docs/122/123): PSF2 containers with a Square
 #. BGM + WD bank. A source until the ffx PSF2 writer registers; its songs convert to FF9 today.
@@ -2873,6 +2874,19 @@ effect.edit.n64OutputGain = Wet Gain (%)
 effect.edit.n64LeakLtr = Leak L->R (%)
 effect.edit.n64LeakRtl = Leak R->L (%)
 effect.edit.n64Lowpass = Low-pass
+effect.edit.musyxReverbOn = MusyX reverb enabled (0/1)
+effect.edit.musyxReverbDelayMs = MusyX reverb tap delay (ms)
+effect.edit.musyxReverbTapGain = MusyX reverb tap gain (Q15)
+effect.edit.musyxReverbFirGain = MusyX reverb FIR feedback gain (Q15)
+effect.edit.musyxLfoCount = MusyX LFO records
+effect.edit.musyxVibratoOps = MusyX VIBRATO ops (0x1C)
+effect.edit.musyxPitchRampOps = MusyX PITCHSWEEP ops (0x1D/0x1E)
+effect.edit.musyxControllerSineOps = MusyX SETUP_LFO ops (0x50)
+effect.edit.musyxControllerPushOps = MusyX controller-record pushes (0x40-0x46)
+effect.edit.musyxPanSweeps = MusyX PANNING sweep ops (0x0E)
+effect.edit.musyxVolumeRamps = MusyX volume-ramp ops (0x0F)
+effect.edit.musyxBendEvents = MusyX pitch-bend lane delta events
+effect.edit.musyxModWheelEvents = MusyX mod-wheel lane events
 effect.edit.n64AuxBus0Sections = Bus 0 sections
 effect.edit.n64AuxBus0Length = Bus 0 length (smp)
 effect.edit.n64AuxBus1Sections = Bus 1 sections

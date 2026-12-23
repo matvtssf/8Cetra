@@ -914,6 +914,10 @@ class LaneCanvas : public QWidget {
     n64AuxBus_ = std::move(bus);
     if (page_ == 2 && kind_ == EffectKind::ReverbDepth) updateEditor();
   }
+  void setMusyxFx(std::shared_ptr<const akseq::codec::n64::MusyxEffects> fx) {
+    musyxFx_ = std::move(fx);
+    if (page_ == 2 && kind_ == EffectKind::ReverbDepth) updateEditor();
+  }
   void setLoopRegions(const std::vector<RackLoopRegion>& regions) {
     loopRegions_ = regions;
     if (selectedLoopRegion_ >= static_cast<int>(loopRegions_.size())) {
@@ -1554,6 +1558,7 @@ class LaneCanvas : public QWidget {
   akseq::play::N64ReverbParameters n64ReverbParams_{};
   bool hasN64ReverbParams_ = false;
   std::shared_ptr<const akseq::codec::n64::ConkerFxParameters> n64AuxBus_;
+  std::shared_ptr<const akseq::codec::n64::MusyxEffects> musyxFx_;
   bool pencilDrawing_ = false;
   bool lineDrawing_ = false;
   int lineStartTick_ = 0;
@@ -4116,13 +4121,46 @@ std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
       QStringList systemNames;
       std::vector<int> systemValues;
       for (int i = static_cast<int>(akseq::play::N64ReverbSystem::Sm64);
-           i <= static_cast<int>(akseq::play::N64ReverbSystem::BanjoTooie); ++i) {
+           i <= static_cast<int>(akseq::play::N64ReverbSystem::MusyX); ++i) {
         systemValues.push_back(i);
         systemNames << QString::fromLatin1(
             akseq::play::n64ReverbSystemDisplayName(static_cast<akseq::play::N64ReverbSystem>(i)));
       }
+      const auto addMusyxFields = [&]() {
+        if (musyxFx_ == nullptr) return;
+        addReadOnly("musyxReverbOn", "effect.edit.musyxReverbOn",
+                    musyxFx_->reverb.present ? 1 : 0, 0, 1);
+        addReadOnly("musyxReverbDelayMs", "effect.edit.musyxReverbDelayMs",
+                    musyxFx_->reverb.delayMs, 0, 1000);
+        addReadOnly("musyxReverbTapGain", "effect.edit.musyxReverbTapGain",
+                    musyxFx_->reverb.tapGainQ15, 0, 32768);
+        addReadOnly("musyxReverbFirGain", "effect.edit.musyxReverbFirGain",
+                    musyxFx_->reverb.firGainQ15, 0, 32768);
+        addReadOnly("musyxLfoCount", "effect.edit.musyxLfoCount",
+                    static_cast<int>(musyxFx_->lfos.size()), 0, 4096);
+        addReadOnly("musyxVibratoOps", "effect.edit.musyxVibratoOps",
+                    musyxFx_->vibratoOps, 0, 65535);
+        addReadOnly("musyxPitchRampOps", "effect.edit.musyxPitchRampOps",
+                    musyxFx_->pitchRampOps, 0, 65535);
+        addReadOnly("musyxControllerSineOps", "effect.edit.musyxControllerSineOps",
+                    musyxFx_->controllerSineOps, 0, 65535);
+        addReadOnly("musyxControllerPushOps", "effect.edit.musyxControllerPushOps",
+                    musyxFx_->controllerPushOps, 0, 65535);
+        addReadOnly("musyxPanSweeps", "effect.edit.musyxPanSweeps",
+                    musyxFx_->panSweepOps, 0, 65535);
+        addReadOnly("musyxVolumeRamps", "effect.edit.musyxVolumeRamps",
+                    musyxFx_->volumeRampOps, 0, 65535);
+        addReadOnly("musyxBendEvents", "effect.edit.musyxBendEvents",
+                    musyxFx_->bendEvents, 0, 1000000);
+        addReadOnly("musyxModWheelEvents", "effect.edit.musyxModWheelEvents",
+                    musyxFx_->modWheelEvents, 0, 1000000);
+      };
       addCombo("n64ReverbSystem", "effect.edit.n64System",
                static_cast<int>(p.system), std::move(systemValues), std::move(systemNames));
+      if (p.system == akseq::play::N64ReverbSystem::MusyX) {
+        addMusyxFields();
+        return fields;
+      }
       if (akseq::play::n64ReverbSystemUsesAuxBus(p.system)) {
         if (n64AuxBus_ != nullptr) {
           addReadOnly("n64AuxBus0Sections", "effect.edit.n64AuxBus0Sections",
@@ -4163,6 +4201,11 @@ std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
       addInt("n64ReverbLeakRtl", "effect.edit.n64LeakRtl",
              static_cast<int>(std::lround(p.leakRightToLeft * 100.0f)), -100, 100);
       addInt("n64ReverbLowpass", "effect.edit.n64Lowpass", std::clamp(p.lowpassCutoff, 0, 15), 0, 15);
+      if (musyxFx_ != nullptr) {
+        // FACTOR 5 MUSYX: when the song runs its own REE (system MusyX) the early return above
+        // shows only its fields; this branch keeps the same report available beside another unit.
+        addMusyxFields();
+      }
     } else if (family_ == akseq::edit::EffectNameFamily::PlayStation) {
       const int currentReverbType = (seq_ != nullptr) ? static_cast<int>(seq_->reverbType) : 0;
       QStringList presetNames = {
@@ -7861,6 +7904,7 @@ void EffectRackView::rebuildTabs() {
       page->setN64ReverbPreset(n64ReverbPreset_);
     }
     page->setN64AuxBusState(n64AuxBus_);
+    page->setMusyxFx(musyxFx_);
     page->setDriverTempoRange(driverTempoMin_, driverTempoMax_);
     // THE MODEL FIRST. `setKind` rebuilds the page's lanes immediately; doing that before the new track's
     // model is attached meant a PitchWheel page could rebuild against the previous track/sequence (the MM9
@@ -7890,6 +7934,7 @@ void EffectRackView::rebuildTabs() {
         page->setN64ReverbPreset(n64ReverbPreset_);
       }
       page->setN64AuxBusState(n64AuxBus_);
+      page->setMusyxFx(musyxFx_);
     }
   }
 
@@ -8023,6 +8068,14 @@ void EffectRackView::setN64AuxBusState(
   n64AuxBus_ = bus;
   for (LaneCanvas* page : pages_) {
     if (page != nullptr) page->setN64AuxBusState(bus);
+  }
+}
+
+void EffectRackView::setMusyxFx(
+    std::shared_ptr<const akseq::codec::n64::MusyxEffects> fx) {
+  musyxFx_ = std::move(fx);
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setMusyxFx(musyxFx_);
   }
 }
 

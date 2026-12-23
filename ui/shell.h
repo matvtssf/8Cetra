@@ -958,6 +958,11 @@ class MainWindow : public QMainWindow {
   void openN64Rom(const std::filesystem::path& romOrSetPath);
   bool openN64Song(int songIndex, QString* error = nullptr);
   bool openN64FileForCheck(const std::filesystem::path& path, int songIndex, QString* error);
+  // FACTOR 5 MUSYX (Rogue Squadron N64): a raw cartridge input sharing the N64 catalogue/transport.
+  // The source keeps the ROM bytes and the driver's two-tab catalogue; a row imports through the
+  // registered n64musyx driver, not the EAD set loader.
+  void openN64MusyxRom(std::vector<std::uint8_t>&& bytes, const std::filesystem::path& path);
+  bool openN64MusyxRow(int sourceSlot, bool soundEffect, int songIndex, int sfxRow, QString* error);
   // ---- GAMECUBE / WII JAUDIO (2026-11-14, docs/194/195) --------------------------------------------
   // The family's whole input is a loader-built `GCJ1` set image (the N64 SetImage precedent). The Open picker
   // accepts an extracted GameCube tree or a `.gcset` file; this route builds/serialises the set, lists the
@@ -2599,6 +2604,11 @@ class MainWindow : public QMainWindow {
   // handling and the open path all take the same index space (`decodeN64SoundEffect` takes a position in
   // `rows`; the EngineIoUnenumerable summary row is kept but refuses by name, it has no document).
   akseq::codec::n64::N64SfxCatalogue n64SfxCatalogue_;
+  bool n64MusyxOpen_ = false;
+  std::vector<std::uint8_t> n64MusyxRomBytes_;
+  std::vector<akseq::collection::CatalogSong> n64MusyxSfxRows_;
+  std::string n64MusyxSourceReport_;
+  std::shared_ptr<const akseq::codec::n64::MusyxEffects> musyxFx_;
   std::vector<std::string> n64ImportReport_;
   // THE HUB CARRIER'S OWN OUTCOME for the last N64 import (docs/189 item A): --selftest-n64 prints it and fails when
   // the carrier was not filled, so the contract point cannot silently regress.
@@ -2618,7 +2628,12 @@ class MainWindow : public QMainWindow {
   bool loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std::string displayTitle,
                            std::string provenance, int songIndex, int sfxRow, QString* error);
   [[nodiscard]] bool isN64SetOpen() const noexcept {
-    return driverId_ == "n64" && !n64Set_.bytes.empty() && !n64Songs_.empty();
+    return (driverId_ == "n64" && !n64Set_.bytes.empty() && !n64Songs_.empty()) ||
+           (driverId_ == "n64musyx" && n64MusyxOpen_ && !n64MusyxRomBytes_.empty() &&
+            !n64Songs_.empty());
+  }
+  [[nodiscard]] bool isN64MusyxOpen() const noexcept {
+    return driverId_ == "n64musyx" && n64MusyxOpen_ && !n64MusyxRomBytes_.empty();
   }
   // Install a loaded source's set state (the loader's offer) without importing anything: `openN64Rom` and the
   // headless entry point share this so the two cannot install different state. Returns false with a sentence

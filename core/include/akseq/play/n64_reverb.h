@@ -109,6 +109,7 @@ enum class N64ReverbSystem : std::uint8_t {
   BanjoKazooie = 4,
   Dk64 = 5,
   BanjoTooie = 6,
+  MusyX = 7,
 };
 
 [[nodiscard]] const char* n64ReverbSystemName(N64ReverbSystem system) noexcept;
@@ -134,6 +135,14 @@ struct N64ReverbParameters {
   float leakLeftToRight = 0.0f;
   float leakRightToLeft = 0.0f;
   int lowpassCutoff = 0;
+  // FACTOR 5 MUSYX REE (manual Appendix 5; measured by RogueSquadron64Recomp): one or more integer-ms
+  // delay-buffer taps, a 4-point FIR feedback path scaled by its own Q15 gain, and the delayed tap mixed
+  // to both output channels. These fields are read only when system == MusyX.
+  int musyxLengthMs = 0;
+  int musyxDelayMs = 0;
+  int musyxTapGainQ15 = 0;
+  int musyxFirGainQ15 = 0;
+  std::array<int, 4> musyxFir{};
 };
 
 struct N64ReverbPreset {
@@ -240,6 +249,30 @@ class N64Reverb {
   float masterSendGain_ = 1.0f;
   float feedbackGain_ = 0.0f;
   bool filterEnabled_ = false;
+  bool configured_ = false;
+};
+
+// THE FACTOR 5 MUSYX REVERB EFFECTS ENGINE (REE), for Rogue Squadron. The delay buffer is written with
+// the voice aux send plus the scaled 4-point FIR of the delayed tap; the delayed tap is then added to
+// both stereo channels. `process` shapes the already summed R channel in place (the N64 renderer's
+// stereo interleave), exactly as `n64Reverb` does for EAD. Distances are in ms at the output rate.
+class MusyXReverb {
+ public:
+  [[nodiscard]] bool configure(const N64ReverbParameters& parameters, int outputSampleRate);
+  void reset() noexcept;
+  [[nodiscard]] bool configured() const noexcept { return configured_; }
+  void process(const float* auxInterleaved, float* stereoInterleaved, std::size_t frames) noexcept;
+  [[nodiscard]] const N64ReverbParameters& parameters() const noexcept { return parameters_; }
+
+ private:
+  N64ReverbParameters parameters_{};
+  int outputSampleRate_ = 0;
+  int delaySamples_ = 0;
+  std::vector<float> ring_;
+  std::size_t writePos_ = 0;
+  std::array<float, 4> history_{};
+  std::array<double, 4> fir_{};
+  double tapGain_ = 0.0;
   bool configured_ = false;
 };
 

@@ -367,6 +367,7 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/n64/n64_usf.cpp
   src/codec/n64/n64_sfx.cpp
   src/codec/n64/n64_output.cpp
+  src/codec/n64/musyx.cpp
   src/codec/n64/conker_format.cpp
   src/codec/n64/conker_write.cpp
   src/codec/n64/conker_import.cpp

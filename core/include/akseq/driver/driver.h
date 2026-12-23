@@ -27,6 +27,7 @@
 #include "akseq/codec/n64/conker_import.h"
 #include "akseq/codec/n64/n64_bank.h"
 #include "akseq/codec/n64/n64_import.h"
+#include "akseq/codec/n64/musyx_info.h"
 #include "akseq/play/gc_material.h"
 #include "akseq/collection/song_catalog.h"
 #include "akseq/config/driver.h"
@@ -145,6 +146,10 @@ struct ImportedSong {
   // tab's Conker page shows (`conkerFxReport` renders the same data as text). Null for every other family,
   // whose effect state rides INSIDE the model as AKAO events.
   std::shared_ptr<const codec::n64::ConkerFxUsage> conkerFx;
+  // FACTOR 5 MUSYX (Rogue Squadron N64): the exact macro LFO/effect measurements and the song's DSP
+  // reverb preset. Null for every other family. The Effects rack reads this to list the source's
+  // oscillators and reverb taps; the hub lanes carry the editable musical effect values.
+  std::shared_ptr<const codec::n64::MusyxEffects> musyxFx;
   // THE COMPACT SEQUENCE'S LOOPS (GoldenEye 007, 2026-11-28): the song loop the expansion found and what it
   // unrolled or replaced to get there (`ConkerLoopFacts`, conker.h). Default-constructed for every family that
   // does not run the expansion, whose report then says so by its zeros.

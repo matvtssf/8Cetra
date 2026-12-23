@@ -22,6 +22,7 @@
 #include "akseq/codec/gc/gc_set.h"
 #include "akseq/codec/wii/wii_import.h"
 #include "akseq/codec/n64/n64_import.h"
+#include "akseq/codec/n64/musyx.h"
 #include "akseq/codec/n64/n64_set.h"
 #include "akseq/codec/n64/n64_sfx.h"
 #include "akseq/codec/psx/sntp_import.h"
@@ -653,6 +654,51 @@ class N64InputDriver final : public InputDriver {
 
 const N64InputDriver kN64;
 
+// FACTOR 5 MUSYX — STAR WARS: ROGUE SQUADRON (N64). A raw cartridge image, recognised from its own
+// MusyX sound assets (pool_SND/proj_SND/sdir_SND/samp_SND), not from the ROM title. Both lists are
+// browsable: the sequence table's _SNG names and the proj_SND SFX table. `read()` builds the hub
+// score, decoded native PCM (N64NativeBank) and the canonical display/export model.
+class N64MusyxInputDriver final : public InputDriver {
+ public:
+  [[nodiscard]] std::string_view id() const noexcept override {
+    return codec::n64::kMusyxSourceDriverId;
+  }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override {
+    return config::AkaoVersion::N64Mml;
+  }
+  [[nodiscard]] InputKind kind() const noexcept override { return InputKind::RomImage; }
+
+  [[nodiscard]] bool canRead(const InputBytes& bytes) const noexcept override {
+    return bytes.kind == InputKind::RomImage && codec::n64::looksLikeMusyxRom(bytes.image);
+  }
+
+  [[nodiscard]] bool hasCatalogue() const noexcept override { return true; }
+
+  [[nodiscard]] base::Result<collection::SongCatalog> list(
+      const InputBytes& bytes) const override {
+    if (bytes.kind != InputKind::RomImage) {
+      collection::SongCatalog cat;
+      return {.value = std::move(cat),
+              .error = {.code = base::Code::UnsupportedValue,
+                        .detail = "n64musyx: the catalogue needs a raw N64 ROM image"}};
+    }
+    return codec::n64::musyxRomCatalogue(bytes.image);
+  }
+
+  [[nodiscard]] base::Result<ImportedSong> read(const InputBytes& bytes,
+                                                const ImportOptions& options) const override {
+    if (bytes.kind != InputKind::RomImage) {
+      ImportedSong song;
+      return {.value = std::move(song),
+              .error = {.code = base::Code::UnsupportedValue,
+                        .detail = "n64musyx: this driver reads a raw N64 cartridge image"}};
+    }
+    return codec::n64::importMusyxRom(bytes.image, options);
+  }
+};
+
+const N64MusyxInputDriver kMusyx;
+
 // ---- GAMECUBE / WII JSYSTEM "JAUDIO" (2026-11-14, docs/194/195) --------------------------------
 //
 // THE WHOLE INPUT IS A LOADER-BUILT SET IMAGE, the N64 SetImage precedent (docs/167 §167.2.8): a `GCJ1`
@@ -1008,7 +1054,7 @@ std::span<const InputDriver* const> builtinInputDrivers() noexcept {
   // other structural predicates.
   static const InputDriver* const kInputs[] = {&kFf8,   &kFf9,   &kPe,     &kFf5Psx, &kFf1Psx,
                                                &kFf6Psx, &kCtPsx, &kXg,     &kFft,    &kCtDs,
-                                               &kFf3Ds, &kFf4Ds, &kNds,    &kN64,    &kGc,
+                                               &kFf3Ds, &kFf4Ds, &kNds,    &kN64,    &kMusyx, &kGc,
                                                &kFfx,   builtinItInputDriver(), &kFf7};
   return kInputs;
 }

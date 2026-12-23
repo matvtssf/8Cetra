@@ -623,6 +623,28 @@ constexpr DriverInstrumentProfile kN64 = makeProfile(
             nativeData("soundfont drum instrument envelope script (bank)"),
             nativeData("soundfont percussion instrument keys (bank)")});
 
+// FACTOR 5 MUSYX. The source states its effects in SoundMacro programs and the nine controller
+// records, not in AKAO bytes. The imported hub lanes carry volume/pan/reverb and static vibrato;
+// ADSR lives on the decoded native sample; the deeper macro VM remains a reported approximation.
+constexpr DriverInstrumentProfile kMusyx = makeProfile(
+    "n64musyx", false,
+    Methods{baked("MusyX macro volume + ADSR; hub volume lane"),
+            baked("MusyX pan (CC10 and keymap/layer offset) -> hub pan lane"),
+            baked("MusyX CC91 reverb send -> hub reverb lane and factors.5 reverb report"),
+            nativeData("pool_SND ADSR table -> N64 native sample envelope"),
+            nativeData("pool_SND ADSR table -> N64 native sample envelope"),
+            nativeData("pool_SND ADSR table -> N64 native sample envelope"),
+            nativeData("pool_SND ADSR table -> N64 native sample envelope"),
+            nativeData("pool_SND keymaps/layers -> resolved sample regions")},
+    Methods{baked("MusyX macro volume + ADSR; hub volume lane"),
+            baked("MusyX pan (CC10 and keymap/layer offset) -> hub pan lane"),
+            baked("MusyX CC91 reverb send -> hub reverb lane and factors.5 reverb report"),
+            nativeData("pool_SND ADSR table -> N64 native sample envelope"),
+            nativeData("pool_SND ADSR table -> N64 native sample envelope"),
+            nativeData("pool_SND ADSR table -> N64 native sample envelope"),
+            nativeData("pool_SND ADSR table -> N64 native sample envelope"),
+            nativeData("pool_SND keymaps/layers percussion records")});
+
 // The table, in the registry's own order (ff7, ff8, ff9, ff1..ff6, then the two PlayStation non-AKAO
 // systems and their per-game rows). Order is data so a caller that lists drivers and their profiles
 // cannot put them in two different orders.
@@ -650,7 +672,7 @@ constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf
                                                  kCt,
                                                  kRd,     kFf5Psx,  kFf1Psx, kFf6Psx, kCtPsx,
                                                  kXgPsx,  kFftPsx, kPe,     kFfx,    kCtDs,   kFf3Ds,  kFf4Ds,
-                                                 kNds,    kN64,     kActraiser, kActraiser2, kSmw,
+                                                 kNds,    kN64,     kMusyx,  kActraiser, kActraiser2, kSmw,
                                                  kSmas,   kSuperMetroid, kSd2, kSd3,    kSmrpg,  kLufia1, kLufia2, kIt,
                                                  kGc};
 

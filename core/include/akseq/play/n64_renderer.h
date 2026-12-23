@@ -128,6 +128,7 @@ class N64Renderer final : public Renderer {
   ConkerAuxBus auxBus_;            // Conker's own two buses, when the config names them
   SdspEngine engine_{};
   N64Reverb reverb_{};
+  MusyXReverb musyxReverb_{};
   std::atomic<bool> reverbBypassed_{false};
   std::atomic<bool> reverbSoloed_{false};
   std::vector<std::string> report_;

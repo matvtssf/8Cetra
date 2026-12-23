@@ -160,6 +160,7 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   // leaves the dry voice mix (the report says so) rather than pretending a bus exists.
   reverb_.reset();
   auxBus_.reset();
+  musyxReverb_.reset();
   const N64ReverbSystem requestedSystem = config_.customReverbParameters.has_value()
                                               ? config_.customReverbParameters->system
                                               : config_.reverbSystem;
@@ -168,12 +169,21 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   // negative index, so resolving it here is what makes the AL aux bus actually configure instead of falling back to dry.
   const int reverbPreset =
       config_.reverbPreset >= 0 ? config_.reverbPreset : n64ReverbDefaultPresetIndex(config_.reverbSystem);
+  bool musyxConfigured = false;
+  if (requestedSystem == N64ReverbSystem::MusyX) {
+    N64ReverbParameters params = config_.customReverbParameters.value_or(N64ReverbParameters{});
+    if (!config_.customReverbParameters.has_value()) {
+      if (const N64ReverbPreset* preset = n64ReverbPreset(requestedSystem, 0)) params = preset->parameters;
+    }
+    musyxConfigured = musyxReverb_.configure(params, static_cast<int>(config_.sampleRate));
+  }
   const bool reverbConfigured =
-      auxSystem ? false
-                : (config_.customReverbParameters.has_value()
-                       ? reverb_.configure(*config_.customReverbParameters, static_cast<int>(config_.sampleRate))
-                       : reverb_.configure(config_.reverbSystem, reverbPreset,
-                                           static_cast<int>(config_.sampleRate)));
+      auxSystem || requestedSystem == N64ReverbSystem::MusyX
+          ? false
+          : (config_.customReverbParameters.has_value()
+                 ? reverb_.configure(*config_.customReverbParameters, static_cast<int>(config_.sampleRate))
+                 : reverb_.configure(config_.reverbSystem, reverbPreset,
+                                     static_cast<int>(config_.sampleRate)));
   // CONKER'S OWN BUS REPLACES THE PRESET UNIT when the caller located one in the cartridge: the ROM's two
   // `n_alFxNew` blocks are the machine this music actually plays through, and the EAL preset catalogue describes a
   // different one. A refusal here leaves the preset path in place rather than silence.
@@ -232,7 +242,11 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
                     " track(s) carry the source's notePriority/releasePriority lane; the pool recycles "
                     "released voices first and steals an active voice only when its priority is lower "
                     "(OoT Audio_AllocNote law)");
-  if (auxConfigured) {
+  if (musyxConfigured) {
+    report_.push_back("reverb: Factor 5 MusyX REE, " + std::to_string(musyxReverb_.parameters().musyxDelayMs) +
+                      " ms tap, " + std::to_string(musyxReverb_.parameters().musyxLengthMs) +
+                      " ms delay buffer, 4-point FIR feedback");
+  } else if (auxConfigured) {
     report_.push_back("reverb: " + std::string(n64ReverbSystemDisplayName(requestedSystem)) +
                       " AL aux bus template");
   } else if (reverbConfigured) {
@@ -278,6 +292,7 @@ void N64Renderer::reset() noexcept {
   engine_.reset();
   reverb_.reset();
   auxBus_.reset();
+  musyxReverb_.reset();
 }
 
 void N64Renderer::releaseAll() noexcept { engine_.releaseAll(); }
@@ -289,7 +304,9 @@ void N64Renderer::render(float* left, float* right, std::size_t frames) noexcept
   const bool reverbSolo = reverbSoloed_.load(std::memory_order_relaxed);
   const bool reverbBypass = reverbBypassed_.load(std::memory_order_relaxed);
   const bool conkerBus = auxBus_.configured();
-  const bool auxRunning = (conkerBus || reverb_.configured()) && (reverbSolo || !reverbBypass);
+  const bool musyxBus = musyxReverb_.configured();
+  const bool auxRunning = (conkerBus || reverb_.configured() || musyxBus) &&
+                          (reverbSolo || !reverbBypass);
   if (dryLeft_.size() < frames) {
     dryLeft_.assign(frames, 0.0f);
     dryRight_.assign(frames, 0.0f);
@@ -319,6 +336,8 @@ void N64Renderer::render(float* left, float* right, std::size_t frames) noexcept
     // build's EAL preset unit, which describes a machine this music never plays on.
     if (conkerBus) {
       auxBus_.process(sendInterleaved_.data(), stereoInterleaved_.data(), frames);
+    } else if (musyxBus) {
+      musyxReverb_.process(sendInterleaved_.data(), stereoInterleaved_.data(), frames);
     } else {
       reverb_.process(sendInterleaved_.data(), stereoInterleaved_.data(), frames);
     }

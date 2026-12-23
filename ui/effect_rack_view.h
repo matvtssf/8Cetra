@@ -40,6 +40,7 @@
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/level_nodes.h"
 #include "akseq/play/n64_reverb.h"
+#include "akseq/codec/n64/musyx_info.h"
 
 #include <QPointer>
 #include <QString>
@@ -343,6 +344,7 @@ class EffectRackView : public QWidget {
   void setN64ReverbState(akseq::play::N64ReverbSystem system, int preset,
                          const akseq::play::N64ReverbParameters& params);
   void setN64AuxBusState(std::shared_ptr<const akseq::codec::n64::ConkerFxParameters> bus);
+  void setMusyxFx(std::shared_ptr<const akseq::codec::n64::MusyxEffects> fx);
   void setN64ReverbPresetRequested(int preset);
   void setN64ReverbParametersRequested(const akseq::play::N64ReverbParameters& params);
   void setSnesEchoRequested(const akseq::codec::akao::SnesEchoState& echo);
@@ -474,6 +476,7 @@ class EffectRackView : public QWidget {
   akseq::play::N64ReverbParameters n64ReverbParams_{};
   bool hasN64ReverbParams_ = false;
   std::shared_ptr<const akseq::codec::n64::ConkerFxParameters> n64AuxBus_;
+  std::shared_ptr<const akseq::codec::n64::MusyxEffects> musyxFx_;
   std::vector<RackLoopRegion> loopRegions_;
   // The last paint any page did, in milliseconds. Written by the page, read by the self-test: a widget
   // that paints in 40 ms is a widget that will feel broken long before anyone can measure it by eye.

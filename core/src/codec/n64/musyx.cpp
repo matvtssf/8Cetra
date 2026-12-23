@@ -1,0 +1,1667 @@
+// Akao Sequencer — Factor 5 MusyX reader for Rogue Squadron (N64).
+//
+// The container/asset walk, ADPCM decoder, SoundMacro/ADSR/keymap/layer reader and _SNG reader are a
+// clean-room C++ implementation of the format measurements published by
+// MikeSemicolonD/RogueSquadron64Recomp (GPL-3.0), used with credit. The executable carries no game
+// data and no reference code: it reads the user's own cartridge image.
+
+#include "akseq/codec/n64/musyx.h"
+
+#include "akseq/driver/driver.h"
+#include "akseq/play/akao_bank.h"
+
+#include <zlib.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace akseq::codec::n64 {
+namespace {
+
+using base::Code;
+using Bytes = std::span<const std::uint8_t>;
+
+template <class T>
+base::Result<T> fail(Code code, std::string detail) {
+  base::Result<T> result;
+  result.error.code = code;
+  result.error.detail = std::move(detail);
+  return result;
+}
+
+bool inRange(std::size_t size, std::size_t off, std::size_t len) noexcept {
+  return off <= size && len <= size - off;
+}
+
+std::uint16_t be16(Bytes b, std::size_t o) noexcept {
+  return inRange(b.size(), o, 2)
+             ? static_cast<std::uint16_t>((std::uint32_t(b[o]) << 8) | b[o + 1])
+             : 0;
+}
+
+std::uint32_t be32(Bytes b, std::size_t o) noexcept {
+  return inRange(b.size(), o, 4)
+             ? (std::uint32_t(b[o]) << 24) | (std::uint32_t(b[o + 1]) << 16) |
+                   (std::uint32_t(b[o + 2]) << 8) | b[o + 3]
+             : 0;
+}
+
+int s8(std::uint8_t v) noexcept { return static_cast<int>(static_cast<std::int8_t>(v)); }
+
+std::string name16(Bytes b, std::size_t o) {
+  std::string s;
+  for (std::size_t i = 0; i < 16 && o + i < b.size(); ++i) {
+    const std::uint8_t c = b[o + i];
+    if (c == 0) break;
+    s.push_back(static_cast<char>(c));
+  }
+  return s;
+}
+
+bool printableName(const std::string& s) {
+  if (s.empty() || s.size() > 80) return false;
+  for (const char c : s) {
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+          c == '_')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct Asset {
+  std::string path;
+  std::uint32_t offset = 0;
+  std::uint32_t size = 0;
+  std::uint32_t compressedSize = 0;
+};
+
+struct RomLayout {
+  std::uint32_t base = 0;
+  std::uint32_t manifest = 0;
+  std::uint32_t count = 0;
+  std::string segmentPrefix;
+};
+
+bool locateRomLayout(Bytes rom, RomLayout* out) noexcept {
+  if (rom.size() < 0x1000 || be32(rom, 0) != 0x80371240u) return false;
+  const std::size_t limit = std::min<std::size_t>(rom.size() - 0x20, 4u * 1024u * 1024u);
+  for (std::size_t o = 0; o + 0x40 <= limit; o += 4) {
+    if (rom[o] != 'd' || rom[o + 1] != 'a' || rom[o + 2] != 't' || rom[o + 3] != 'a') continue;
+    bool zeros = true;
+    for (std::size_t i = 4; i < 16; ++i) {
+      if (rom[o + i] != 0) {
+        zeros = false;
+        break;
+      }
+    }
+    if (!zeros) continue;
+    const std::array<std::uint64_t, 2> candidates{
+        static_cast<std::uint64_t>(o) + 0x1C,
+        static_cast<std::uint64_t>(o) + 0x40 + be32(rom, o + 0x1C),
+    };
+    for (const std::uint64_t candidate : candidates) {
+      if (candidate + 0x20 > rom.size()) continue;
+      const std::size_t base = static_cast<std::size_t>(candidate);
+      const std::uint32_t manifest = be32(rom, base);
+      const std::uint32_t count = be16(rom, base + 6) / 0x20u;
+      if (manifest == 0 || count == 0 || count > 8192) continue;
+      const std::size_t m = base + static_cast<std::size_t>(manifest);
+      if (!inRange(rom.size(), m, 32) || !printableName(name16(rom, m + 16))) continue;
+      out->base = static_cast<std::uint32_t>(base);
+      out->manifest = static_cast<std::uint32_t>(m);
+      out->count = count;
+      out->segmentPrefix = name16(rom, o) + "/";
+      return true;
+    }
+  }
+  return false;
+}
+
+void walkManifest(Bytes rom, const RomLayout& layout, const std::string& prefix,
+                  std::int32_t index, std::int32_t count, std::vector<Asset>* assets,
+                  int depth = 0) {
+  if (depth > 24) return;
+  while (count > 0) {
+    const std::size_t e = static_cast<std::size_t>(layout.manifest) +
+                          static_cast<std::size_t>(index) * 32u;
+    if (!inRange(rom.size(), e, 32)) return;
+    const std::uint8_t flags = rom[e + 0x0C];
+    const std::string nm = name16(rom, e + 0x10);
+    if (flags & 0x80u) {
+      const std::int32_t sub = static_cast<std::int32_t>(be16(rom, e + 0x0E) / 0x20u);
+      if (sub <= 0) return;
+      walkManifest(rom, layout, prefix + nm + "/", index + 1, sub - 1, assets, depth + 1);
+      index += sub;
+      count -= sub;
+    } else {
+      Asset a;
+      a.path = prefix + nm;
+      a.offset = be32(rom, e);
+      a.size = be32(rom, e + 4);
+      a.compressedSize = be32(rom, e + 8);
+      assets->push_back(std::move(a));
+      ++index;
+      --count;
+    }
+  }
+}
+
+struct RomAssets {
+  std::uint32_t base = 0;
+  std::vector<Asset> assets;
+  std::unordered_map<std::string, std::size_t> byPath;
+};
+
+base::Result<RomAssets> parseRomAssets(Bytes rom) {
+  RomLayout layout;
+  if (!locateRomLayout(rom, &layout)) {
+    return fail<RomAssets>(Code::UnsupportedValue,
+                           "MusyX: the ROM has no recognizable Rogue Squadron asset manifest");
+  }
+  RomAssets out;
+  out.base = layout.base;
+  walkManifest(rom, layout, layout.segmentPrefix, 0, static_cast<std::int32_t>(layout.count), &out.assets);
+  for (std::size_t i = 0; i < out.assets.size(); ++i) out.byPath.emplace(out.assets[i].path, i);
+  if (!out.byPath.count("data/sound/pool_SND") || !out.byPath.count("data/sound/proj_SND") ||
+      !out.byPath.count("data/sound/sdir_SND") || !out.byPath.count("data/sound/samp_SND")) {
+    return fail<RomAssets>(Code::UnsupportedValue,
+                           "MusyX: the ROM manifest has no pool/proj/sdir/samp sound assets");
+  }
+  return {.value = std::move(out), .error = {}};
+}
+
+base::Result<std::vector<std::uint8_t>> readAsset(Bytes rom, const RomAssets& ra, const Asset& a) {
+  const std::size_t off = static_cast<std::size_t>(ra.base) + a.offset;
+  if (a.size > 64u * 1024u * 1024u || !inRange(rom.size(), off, a.size)) {
+    return fail<std::vector<std::uint8_t>>(Code::CorruptHeader,
+                                           "MusyX: asset '" + a.path + "' is outside the ROM image");
+  }
+  if (a.compressedSize == 0xFFFFFFFFu) {
+    return {.value = std::vector<std::uint8_t>(rom.begin() + off, rom.begin() + off + a.size),
+            .error = {}};
+  }
+  if (a.compressedSize < 2 || !inRange(rom.size(), off, a.compressedSize)) {
+    return fail<std::vector<std::uint8_t>>(Code::CorruptHeader,
+                                           "MusyX: compressed asset '" + a.path + "' is truncated");
+  }
+  std::vector<std::uint8_t> out(a.size);
+  uLongf destLen = static_cast<uLongf>(a.size);
+  uLong srcLen = static_cast<uLong>(a.compressedSize);
+  const int rc = uncompress2(out.data(), &destLen, rom.data() + off, &srcLen);
+  if (rc != Z_OK || destLen != static_cast<uLongf>(a.size)) {
+    return fail<std::vector<std::uint8_t>>(
+        Code::CorruptHeader, "MusyX: asset '" + a.path + "' did not inflate to its declared size");
+  }
+  return {.value = std::move(out), .error = {}};
+}
+
+struct SdirEntry {
+  std::uint16_t id = 0;
+  std::uint32_t offset = 0;
+  std::uint8_t root = 60;
+  std::uint16_t rate = 22050;
+  std::uint32_t frames = 0;
+  std::uint32_t loopStart = 0;
+  std::uint32_t loopLength = 0;
+};
+
+std::vector<SdirEntry> parseSdir(Bytes sdir) {
+  std::vector<SdirEntry> out;
+  for (std::size_t o = 0; o + 0x18 <= sdir.size() && be16(sdir, o) != 0xFFFF; o += 0x18) {
+    SdirEntry e;
+    e.id = be16(sdir, o);
+    e.offset = be32(sdir, o + 4);
+    e.root = sdir[o + 8];
+    e.rate = be16(sdir, o + 10);
+    e.frames = be32(sdir, o + 12) & 0xFFFFFFu;
+    e.loopStart = be32(sdir, o + 16);
+    e.loopLength = be32(sdir, o + 20);
+    if (e.rate == 0) e.rate = 22050;
+    out.push_back(e);
+  }
+  return out;
+}
+
+struct AdsrEntry {
+  std::uint16_t attack = 0;
+  std::uint16_t decay = 0;
+  std::uint16_t sustain = 4096;
+  std::uint16_t release = 20;
+};
+
+struct Pool {
+  std::unordered_map<std::uint16_t, std::vector<std::uint8_t>> macros;
+  std::unordered_map<std::uint16_t, AdsrEntry> adsrs;
+  std::unordered_map<std::uint16_t, std::vector<std::uint8_t>> keymaps;
+  std::unordered_map<std::uint16_t, std::vector<std::uint8_t>> layers;
+};
+
+void parsePoolSection(Bytes pool, std::size_t sectionOffset,
+                      std::unordered_map<std::uint16_t, std::vector<std::uint8_t>>* out) {
+  if (sectionOffset >= pool.size()) return;
+  for (std::size_t o = sectionOffset; o + 8 <= pool.size();) {
+    const std::uint32_t size = be32(pool, o);
+    if (size == 0 || size == 0xFFFFFFFFu) break;
+    if (size < 8 || !inRange(pool.size(), o, size)) break;
+    const std::uint16_t id = be16(pool, o + 4);
+    std::vector<std::uint8_t> data(pool.begin() + static_cast<std::ptrdiff_t>(o + 8),
+                                   pool.begin() + static_cast<std::ptrdiff_t>(o + size));
+    if (!out->count(id)) out->emplace(id, std::move(data));
+    o += size;
+  }
+}
+
+Pool parsePool(Bytes pool) {
+  Pool out;
+  parsePoolSection(pool, be32(pool, 0), &out.macros);
+  std::unordered_map<std::uint16_t, std::vector<std::uint8_t>> adsrRaw;
+  parsePoolSection(pool, be32(pool, 4), &adsrRaw);
+  for (const auto& [id, data] : adsrRaw) {
+    if (data.size() < 8) continue;
+    AdsrEntry e;
+    e.attack = static_cast<std::uint16_t>(data[0] | (data[1] << 8));
+    e.decay = static_cast<std::uint16_t>(data[2] | (data[3] << 8));
+    e.sustain = static_cast<std::uint16_t>(data[4] | (data[5] << 8));
+    e.release = static_cast<std::uint16_t>(data[6] | (data[7] << 8));
+    out.adsrs.emplace(id, e);
+  }
+  parsePoolSection(pool, be32(pool, 8), &out.keymaps);
+  parsePoolSection(pool, be32(pool, 12), &out.layers);
+  return out;
+}
+
+struct Target {
+  std::uint16_t target = 0xFFFF;
+  int prio = 0;
+  int x3 = 0;
+  int defaultChannel = 0;
+};
+
+struct Setup {
+  std::uint8_t program = 0;
+  std::uint8_t volume = 127;
+  std::uint8_t pan = 64;
+  std::uint8_t reverb = 0;
+  std::uint8_t chorus = 0;
+};
+
+struct Group {
+  std::unordered_map<int, Target> programs;
+  std::unordered_map<int, Target> drums;
+  std::array<Setup, 16> setup{};
+};
+
+struct SfxEntry {
+  std::uint16_t id = 0;
+  std::uint16_t macro = 0;
+  std::uint8_t velocity = 127;
+  std::uint8_t pan = 64;
+  std::uint8_t key = 60;
+};
+
+void parseProgramTable(Bytes proj, std::size_t p, std::unordered_map<int, Target>* out) {
+  for (int guard = 0; guard < 512 && inRange(proj.size(), p, 8); ++guard, p += 8) {
+    if (proj[p + 5] == 0xFF) break;
+    Target t;
+    t.target = be16(proj, p);
+    t.prio = proj[p + 2];
+    t.x3 = proj[p + 3];
+    t.defaultChannel = proj[p + 4];
+    out->emplace(proj[p + 5], t);
+  }
+}
+
+struct Project {
+  std::unordered_map<std::uint16_t, Group> groups;  // by song id
+  std::vector<SfxEntry> sfx;
+};
+
+Project parseProject(Bytes proj) {
+  Project out;
+  for (std::size_t off = 0; off + 8 <= proj.size();) {
+    const std::uint32_t size = be32(proj, off);
+    if (size == 0 || size == 0xFFFFFFFFu) break;
+    if (size < 8 || !inRange(proj.size(), off, size)) break;
+    const std::uint16_t type = be16(proj, off + 6);
+    if (type == 1) {
+      const std::size_t p = off + 8 + be32(proj, off + 8 + 20);
+      if (inRange(proj.size(), p, 4)) {
+        const int n = be16(proj, p);
+        for (int i = 0; i < n && inRange(proj.size(), p + 4 + static_cast<std::size_t>(i) * 12, 12);
+             ++i) {
+          const std::size_t e = p + 4 + static_cast<std::size_t>(i) * 12;
+          SfxEntry s;
+          s.id = be16(proj, e);
+          s.macro = be16(proj, e + 2);
+          s.velocity = proj[e + 6];
+          s.pan = proj[e + 7];
+          s.key = proj[e + 8];
+          out.sfx.push_back(s);
+        }
+      }
+    } else if (type == 0) {
+      Group group;
+      parseProgramTable(proj, off + 8 + be32(proj, off + 0x1C), &group.programs);
+      parseProgramTable(proj, off + 8 + be32(proj, off + 0x20), &group.drums);
+      const std::size_t p = off + 8 + be32(proj, off + 0x24);
+      for (int guard = 0; guard < 512 && inRange(proj.size(), p + static_cast<std::size_t>(guard) * 0x84,
+                                                  0x84);
+           ++guard) {
+        const std::size_t r =
+            p + static_cast<std::size_t>(guard) * 0x84;
+        const std::uint16_t songId = be16(proj, r);
+        if (songId == 0xFFFF) break;
+        Group forSong = group;
+        for (int c = 0; c < 16; ++c) {
+          const std::size_t e = r + 4 + static_cast<std::size_t>(c) * 8;
+          Setup& s = forSong.setup[static_cast<std::size_t>(c)];
+          s.program = proj[e];
+          s.volume = proj[e + 1];
+          s.pan = proj[e + 2];
+          s.reverb = proj[e + 3];
+          s.chorus = proj[e + 4];
+        }
+        out.groups.emplace(songId, std::move(forSong));
+      }
+    }
+    off += size;
+  }
+  return out;
+}
+
+struct LanePoint {
+  std::uint32_t dt = 0;
+  int dv = 0;
+};
+
+std::vector<LanePoint> parseLane(Bytes song, std::size_t o) {
+  std::vector<LanePoint> out;
+  if (o == 0) return out;
+  for (int guard = 0; guard < 200000 && o + 2 <= song.size(); ++guard) {
+    const std::uint8_t b0 = song[o];
+    if (b0 == 0x80 && song[o + 1] == 0) break;
+    std::uint32_t dt = b0 & 0x80u
+                           ? ((static_cast<std::uint32_t>(b0 & 0x7Fu) << 8) | song[o + 1])
+                           : b0;
+    o += (b0 & 0x80u) ? 2 : 1;
+    if (o + 1 > song.size()) break;
+    const std::uint8_t v0 = song[o];
+    int dv = 0;
+    if (v0 & 0x80u) {
+      if (o + 2 > song.size()) break;
+      const int v = (int(v0 & 0x7F) << 8) | song[o + 1];
+      dv = (v << 17) >> 17;
+      o += 2;
+    } else {
+      dv = s8(static_cast<std::uint8_t>(v0 << 1));
+      o += 1;
+    }
+    out.push_back({dt, dv});
+  }
+  return out;
+}
+
+struct Event8 {
+  std::uint32_t tick = 0;
+  std::uint16_t duration = 0;
+  std::uint8_t a = 0;
+  std::uint8_t b = 0;
+};
+
+struct Region {
+  std::vector<Event8> events;
+  std::vector<LanePoint> bend;
+  std::vector<LanePoint> mod;
+};
+
+struct RegionUse {
+  std::uint32_t start = 0;
+  std::uint8_t program = 0xFF;
+  std::uint8_t volume = 0xFF;
+  std::uint16_t region = 0xFFFF;
+  int transpose = 0;
+  int velocityAdd = 0;
+  bool loopMarker = false;
+  std::uint16_t loopTo = 0;
+};
+
+struct Track {
+  int index = 0;
+  int channel = 0;
+  std::vector<RegionUse> regions;
+};
+
+struct Song {
+  std::uint32_t bpm = 120;
+  std::uint32_t loopTick = 0;
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> tempos;
+  std::vector<Track> tracks;
+  std::unordered_map<int, Region> regions;
+  bool hasLoopMarker = false;
+  std::uint32_t loopEnd = 0;
+};
+
+base::Result<Song> parseSong(Bytes song) {
+  Song out;
+  if (song.size() < 0x20) return fail<Song>(Code::CorruptHeader, "MusyX: the _SNG file is too short");
+  const std::size_t trackTbl = be32(song, 0);
+  const std::size_t regionTbl = be32(song, 4);
+  const std::size_t chanMap = be32(song, 8);
+  const std::size_t tempoTbl = be32(song, 12);
+  out.bpm = be32(song, 0x10);
+  if (out.bpm == 0) out.bpm = 120;
+  out.loopTick = be32(song, 0x14);
+  if (tempoTbl != 0 && inRange(song.size(), tempoTbl, 8)) {
+    for (std::size_t o = tempoTbl; o + 8 <= song.size() && be32(song, o) != 0xFFFFFFFFu; o += 8) {
+      out.tempos.emplace_back(be32(song, o), be32(song, o + 4));
+    }
+  }
+  const auto parseRegion = [&](std::uint16_t idx) {
+    if (idx == 0xFFFF || out.regions.count(idx)) return;
+    Region r;
+    if (inRange(song.size(), regionTbl + idx * 4u, 4)) {
+      const std::size_t ro = be32(song, regionTbl + idx * 4u);
+      if (ro + 0x0C <= song.size()) {
+        r.bend = parseLane(song, be32(song, ro + 4));
+        r.mod = parseLane(song, be32(song, ro + 8));
+        // MEASURED ON RETAIL: the event list starts at +0x0E and each record is SIX bytes:
+        // u16 tick, u16 duration, u8 key/controller, u8 velocity/value; tick 0xFFFF ends the list.
+        // The recomp explorer's initial 8-byte/+0x0C guess produced impossible ticks (e.g. 0xFFFF0005)
+        // for every region after the first few; the 6-byte layout parses all 3,275 regions with no
+        // overrun and 56,776 events (54,564 note events) over the 97 Rev 1 _SNG assets.
+        for (std::size_t e = ro + 0x0E; e + 6 <= song.size(); e += 6) {
+          Event8 ev;
+          ev.tick = be16(song, e);
+          if (ev.tick == 0xFFFF) break;
+          ev.duration = be16(song, e + 2);
+          ev.a = song[e + 4];
+          ev.b = song[e + 5];
+          r.events.push_back(ev);
+        }
+      }
+    }
+    out.regions.emplace(idx, std::move(r));
+  };
+  for (int t = 0; t < 64 && inRange(song.size(), trackTbl + static_cast<std::size_t>(t) * 4, 4);
+       ++t) {
+    const std::size_t to = be32(song, trackTbl + static_cast<std::size_t>(t) * 4);
+    if (to == 0) continue;
+    Track tr;
+    tr.index = t;
+    tr.channel = (chanMap != 0 && chanMap + t < song.size()) ? song[chanMap + t] : t;
+    for (std::size_t r = to; r + 12 <= song.size(); r += 12) {
+      const std::uint16_t idx = be16(song, r + 8);
+      if (idx == 0xFFFF) break;
+      RegionUse u;
+      u.start = be32(song, r);
+      if (idx == 0xFFFE) {
+        u.loopMarker = true;
+        u.loopTo = be16(song, r + 10);
+        tr.regions.push_back(u);
+        out.hasLoopMarker = true;
+        if (out.loopEnd == 0 || u.start < out.loopEnd) out.loopEnd = u.start;
+        break;
+      }
+      u.program = song[r + 4];
+      u.volume = song[r + 5];
+      u.region = idx;
+      u.transpose = s8(song[r + 10]);
+      u.velocityAdd = s8(song[r + 11]);
+      tr.regions.push_back(u);
+      parseRegion(idx);
+    }
+    out.tracks.push_back(std::move(tr));
+  }
+  return {.value = std::move(out), .error = {}};
+}
+
+struct SongRow {
+  std::uint32_t id = 0;
+  std::string name;
+  std::string assetPath;
+};
+
+std::vector<SongRow> songRows(Bytes rom, const RomAssets& ra) {
+  std::vector<SongRow> out;
+  std::set<std::uint32_t> seenIds;
+  std::set<std::string> seenNames;
+  const std::size_t limit =
+      std::min<std::size_t>(rom.size() - 8, 4u * 1024u * 1024u);
+  for (std::size_t o = 0; o + 8 <= limit; o += 4) {
+    const std::uint32_t ptr = be32(rom, o);
+    const std::uint32_t id = be32(rom, o + 4);
+    if (ptr < 0x80000400u || id >= 0x10000u || seenIds.count(id)) continue;
+    const std::uint64_t fileOffset =
+        static_cast<std::uint64_t>(ptr) - 0x80000400u + 0x1000u;
+    if (fileOffset >= rom.size()) continue;
+    std::string name;
+    for (std::size_t i = 0; i < 80 && fileOffset + i < rom.size(); ++i) {
+      const std::uint8_t c = rom[static_cast<std::size_t>(fileOffset + i)];
+      if (c == 0) break;
+      if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '_')) {
+        name.clear();
+        break;
+      }
+      name.push_back(static_cast<char>(c));
+    }
+    if (name.empty() || name.size() > 79 || seenNames.count(name)) continue;
+    const std::string path = "data/sound/" + name + "_SNG";
+    if (!ra.byPath.count(path)) continue;
+    seenIds.insert(id);
+    seenNames.insert(name);
+    out.push_back({id, name, path});
+  }
+  std::sort(out.begin(), out.end(), [](const SongRow& a, const SongRow& b) {
+    if (a.id != b.id) return a.id < b.id;
+    return a.name < b.name;
+  });
+  if (out.empty()) {
+    // Honest fallback for a revision whose song table moved outside the scan window: the _SNG
+    // assets themselves remain the catalogue, ordered by name, with no invented source song id.
+    for (const Asset& a : ra.assets) {
+      if (a.path.rfind("data/sound/", 0) != 0 || a.path.size() < 4 ||
+          a.path.compare(a.path.size() - 4, 4, "_SNG") != 0) {
+        continue;
+      }
+      const std::string base = a.path.substr(11);
+      out.push_back({0, base.substr(0, base.size() - 4), a.path});
+    }
+    std::sort(out.begin(), out.end(),
+              [](const SongRow& a, const SongRow& b) { return a.name < b.name; });
+  }
+  return out;
+}
+
+struct MacroOp {
+  std::size_t index = 0;
+  std::uint8_t b0 = 0, b1 = 0, b2 = 0, op = 0;
+  std::uint32_t w1 = 0;
+};
+
+std::vector<MacroOp> macroOps(const std::vector<std::uint8_t>& data) {
+  std::vector<MacroOp> out;
+  for (std::size_t p = 0; p + 8 <= data.size(); p += 8) {
+    MacroOp o;
+    o.index = p / 8;
+    o.b0 = data[p];
+    o.b1 = data[p + 1];
+    o.b2 = data[p + 2];
+    o.op = data[p + 3] & 0x7F;
+    o.w1 = be32(data, p + 4);
+    out.push_back(o);
+  }
+  return out;
+}
+
+int macroFirstSample(const std::vector<std::uint8_t>& data) {
+  for (const MacroOp& o : macroOps(data)) {
+    if (o.op == 0x10) return (static_cast<int>(o.b1) << 8) | o.b2;
+  }
+  return -1;
+}
+
+int macroAdsr(const std::vector<std::uint8_t>& data) {
+  for (const MacroOp& o : macroOps(data)) {
+    if (o.op == 0x0C) return (static_cast<int>(o.b1) << 8) | o.b2;
+  }
+  return -1;
+}
+
+struct MacroVibrato {
+  bool present = false;
+  double rateHz = 0.0;
+  double depthSemitones = 0.0;
+};
+
+MacroVibrato macroVibrato(const std::vector<std::uint8_t>& data, double tickRate) {
+  MacroVibrato out;
+  for (const MacroOp& o : macroOps(data)) {
+    if (o.op != 0x1C) continue;
+    const std::uint16_t n = static_cast<std::uint16_t>(o.w1 >> 16);
+    const bool ms = ((o.w1 >> 8) & 1u) != 0;
+    const double periodMs = ms ? static_cast<double>(n)
+                               : (tickRate > 0.0 ? static_cast<double>(n) * 1000.0 / tickRate : 0.0);
+    if (periodMs > 0.0) out.rateHz = 1000.0 / periodMs;
+    // Manual Appendix 1 ($1C VIBRATO Level levelfine ...): the signed level is in semitones
+    // (b2), and levelfine is in cents (b1), added to the key-step displacement.
+    out.depthSemitones = std::abs(s8(o.b2)) + static_cast<double>(o.b1) / 100.0;
+    out.present = true;
+    break;
+  }
+  return out;
+}
+
+bool knownMacroOp(std::uint8_t op) noexcept {
+  switch (op) {
+    case 0x00: case 0x01: case 0x03: case 0x04: case 0x06: case 0x07: case 0x0C: case 0x0D:
+    case 0x0E: case 0x0F: case 0x10: case 0x11: case 0x12: case 0x17: case 0x18: case 0x19:
+    case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F: case 0x30: case 0x31:
+    case 0x33: case 0x36: case 0x37: case 0x38: case 0x40: case 0x41: case 0x42: case 0x43:
+    case 0x44: case 0x45: case 0x46: case 0x50:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void scanMacroEffects(int macroId, const std::vector<std::uint8_t>& data, double bpm,
+                      double tickRate, MusyxEffects* fx) {
+  if (fx == nullptr) return;
+  ++fx->macrosScanned;
+  for (const MacroOp& o : macroOps(data)) {
+    switch (o.op) {
+      case 0x1C: {
+        ++fx->vibratoOps;
+        MusyxLfoMeasurement m;
+        m.kind = MusyxLfoKind::PitchVibratoSine;
+        m.macroId = macroId;
+        m.opIndex = static_cast<int>(o.index);
+        const std::uint16_t n = static_cast<std::uint16_t>(o.w1 >> 16);
+        const bool ms = ((o.w1 >> 8) & 1u) != 0;
+        m.periodMs = ms ? static_cast<double>(n)
+                        : (tickRate > 0.0 ? static_cast<double>(n) * 1000.0 / tickRate : 0.0);
+        m.periodTicks = ms ? 0 : n;
+        m.rateHz = m.periodMs > 0.0 ? 1000.0 / m.periodMs : 0.0;
+        const int depth = s8(o.b2);
+        m.depthSemitones = std::abs(depth) + static_cast<double>(o.b1) / 100.0;
+        m.depthCentsPp = 2.0 * m.depthSemitones * 100.0;
+        m.fineCents = o.b1;
+        m.wheelScaled = (o.b0 & 3u) != 0;
+        m.startsHalfCycle = depth < 0;
+        m.target = "pitch";
+        m.shape = "sine (measured recomp table; manual Appendix 1 calls the wave triangular)";
+        m.evidence =
+            "op 0x1C: sine table ±4096; period from w1 high u16 (ms when w1 bit8, otherwise ticks), "
+            "depth |s8(b2)| semitones + b1 cents (manual VIBRATO Level/Levelfine); engine maps rate "
+            "through pitch tables A/B";
+        fx->lfos.push_back(std::move(m));
+        break;
+      }
+      case 0x1D:
+      case 0x1E: {
+        ++fx->pitchRampOps;
+        MusyxLfoMeasurement m;
+        m.kind = o.op == 0x1D ? MusyxLfoKind::PitchRampA : MusyxLfoKind::PitchRampB;
+        m.macroId = macroId;
+        m.opIndex = static_cast<int>(o.index);
+        m.periodTicks = (be16(data, static_cast<std::size_t>(o.index) * 8) >> 8) & 0xFFFF;
+        m.stepHz = static_cast<double>((be32(data, static_cast<std::size_t>(o.index) * 8) >> 16) & 0xFFFF);
+        m.rateHz = m.periodTicks > 0 ? tickRate / m.periodTicks : 0.0;
+        m.target = "playback rate";
+        m.shape = "rising sawtooth";
+        m.evidence =
+            "op 0x1D/0x1E: accumulator adds the step each tick, resets after period ticks; amplitude "
+            "is step*period in 16.16 playback-rate units (positive excursion)";
+        fx->lfos.push_back(std::move(m));
+        break;
+      }
+      case 0x50: {
+        ++fx->controllerSineOps;
+        MusyxLfoMeasurement m;
+        m.kind = (o.b2 & 1) ? MusyxLfoKind::GeneralSineB : MusyxLfoKind::GeneralSineA;
+        m.macroId = macroId;
+        m.opIndex = static_cast<int>(o.index);
+        const std::uint16_t n = static_cast<std::uint16_t>(be32(data, static_cast<std::size_t>(o.index) * 8) >> 16);
+        m.periodMs = static_cast<double>(n);
+        m.rateHz = n > 0 ? 1000.0 / n : 0.0;
+        m.peakRate = 4096.0;
+        m.target = (o.b2 & 1) ? "controller source 0xA1 (record evaluator)" : "controller source 0xA0";
+        m.shape = "sine";
+        m.evidence =
+            "op 0x50: period = operand high u16 × 256 dt units (1 unit = 1/256 ms); ±4096 quarter-wave "
+            "sine drives the controller sources as ±0x2000 around centre";
+        fx->lfos.push_back(std::move(m));
+        break;
+      }
+      case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46: {
+        ++fx->controllerPushOps;
+        int src = o.b2;
+        if (src == 0x81) src = 0x82;
+        else if (src == 0x82) src = 0xA0;
+        else if (src == 0x83) src = 0xA1;
+        else if (src == 0x84) src = 0x83;
+        else if (src == 0x85) src = 0x84;
+        static constexpr int kRecords[7] = {0, 1, 3, 5, 6, 7, 8};
+        const int rec = kRecords[o.op - 0x40];
+        std::string route = "record " + std::to_string(rec) + " <- ";
+        if (src == 0xA0) route += "LFO A";
+        else if (src == 0xA1) route += "LFO B";
+        else route += "CC 0x" + std::to_string(src);
+        route += (o.w1 >> 24) == 0 ? " set" : ((o.w1 >> 24) == 1 ? " add" : " multiply");
+        fx->notes.push_back("macro " + std::to_string(macroId) + ": " + route + " (op 0x" +
+                            [&] {
+                              char buf[8];
+                              std::snprintf(buf, sizeof(buf), "%02X", o.op);
+                              return std::string(buf);
+                            }() + ")");
+        break;
+      }
+      case 0x0E: ++fx->panSweepOps; break;
+      case 0x0F: ++fx->volumeRampOps; break;
+      case 0x0C: ++fx->adsrOps; break;
+      case 0x1B: ++fx->portamentoOps; break;
+      case 0x1F: ++fx->pitchTargetOps; break;
+      case 0x17: ++fx->randomNoteOps; break;
+      default:
+        if (!knownMacroOp(o.op)) ++fx->unresolvedOps;
+        break;
+    }
+  }
+  (void)bpm;
+}
+
+struct ResolvedVoice {
+  int macro = 0;
+  int note = 60;
+  int velocity = 100;
+  int pan = 64;
+  int priority = 0;
+};
+
+std::vector<ResolvedVoice> resolveVoice(const Pool& pool, std::uint16_t target, int note,
+                                        int velocity, int pan, int priority) {
+  std::vector<ResolvedVoice> out;
+  const auto clamp127 = [](int v) { return std::max(0, std::min(127, v)); };
+  const auto layer = [&](std::uint16_t id, int n, int v, int p, int pr) {
+    std::vector<ResolvedVoice> result;
+    const auto it = pool.layers.find(id);
+    if (it == pool.layers.end() || it->second.size() < 4) return result;
+    const auto& L = it->second;
+    const std::uint32_t count = be32(L, 0);
+    for (std::uint32_t i = 0; i < count && 4 + static_cast<std::size_t>(i) * 12 + 12 <= L.size(); ++i) {
+      const std::size_t e = 4 + static_cast<std::size_t>(i) * 12;
+      const std::uint16_t macro = be16(L, e);
+      if (macro & 0xC000u) continue;
+      if (n < L[e + 2] || n > L[e + 3]) continue;
+      ResolvedVoice rv;
+      rv.macro = macro;
+      rv.note = clamp127(n + s8(L[e + 4]));
+      rv.velocity = (v * static_cast<int>(L[e + 5])) / 127;
+      rv.pan = (L[e + 8] & 0x80u) ? 0x80 : clamp127(p + static_cast<int>(L[e + 8]) - 0x40);
+      rv.priority = std::min(255, pr + s8(L[e + 6]));
+      result.push_back(rv);
+    }
+    return result;
+  };
+  const auto panOf = [&](int p) {
+    return (p & 0x80) ? 0x80 : clamp127(pan + p - 0x40);
+  };
+  const std::uint16_t kind = target & 0xC000u;
+  if (kind == 0) {
+    out.push_back({target, note, velocity, pan, priority});
+    return out;
+  }
+  if (kind == 0x8000) return layer(target, note, velocity, pan, priority);
+  if (kind != 0x4000) return out;
+  const auto it = pool.keymaps.find(target);
+  if (it == pool.keymaps.end() || it->second.size() < 1024) return out;
+  const auto& K = it->second;
+  const std::size_t e = static_cast<std::size_t>(note & 0x7F) * 8;
+  const std::uint16_t t = be16(K, e);
+  if (t == 0xFFFF) return out;
+  const int n2 = clamp127(note + s8(K[e + 2]));
+  const int p2 = panOf(K[e + 3]);
+  const int pr2 = std::min(255, priority + s8(K[e + 4]));
+  if ((t & 0xC000u) == 0) {
+    out.push_back({t, n2, velocity, p2, pr2});
+    return out;
+  }
+  return (t & 0xC000u) == 0x8000 ? layer(t, n2, velocity, p2, pr2) : out;
+}
+
+std::string hex2(unsigned v) {
+  char buf[8];
+  std::snprintf(buf, sizeof(buf), "%02X", v);
+  return std::string(buf);
+}
+
+std::string humanSongName(const std::string& n) { return n; }
+
+bool knownReverb(int songId, MusyxReverbState* out) {
+  // The menu/attract reverb table measured in RogueSquadron64Recomp's lib/audio.js. The screen
+  // callers set these presets; other songs run dry.
+  if (songId == 1 || songId == 0x3B) {
+    out->present = true;
+    out->presetName = "menu A/B";
+    out->songId = songId;
+    out->lengthMs = 160;
+    out->tapCount = 1;
+    out->delayMs = 155;
+    out->tapGainQ15 = 0x7800;
+    out->firGainQ15 = 0x4100;
+    out->fir = {0x051E, 0x0F5C, 0x1999, 0x0800};
+    out->filterEnabled = true;
+    out->path = "aux send -> 192-sample circular delay -> 4-tap FIR -> wet L/R";
+    return true;
+  }
+  if (songId == 0x5E || songId == 2) {
+    out->present = true;
+    out->presetName = "menu C / model viewer";
+    out->songId = songId;
+    out->lengthMs = 160;
+    out->tapCount = 1;
+    out->delayMs = 160;
+    out->tapGainQ15 = 0x7800;
+    out->firGainQ15 = 0x3200;
+    out->fir = {0x051E, 0x0F5C, 0x1999, 0x0800};
+    out->filterEnabled = true;
+    out->path = "aux send -> 192-sample circular delay -> 4-tap FIR -> wet L/R";
+    return true;
+  }
+  return false;
+}
+
+struct NoteBuild {
+  std::uint32_t tick = 0;
+  std::uint32_t duration = 0;
+  int originalKey = 60;
+  int velocity = 100;
+  int sourceProgram = 0;
+  std::vector<ResolvedVoice> voices;
+};
+
+struct ControlBuild {
+  std::uint32_t tick = 0;
+  int kind = 0;  // 0 program, 1 volume, 2 pan, 3 reverb, 4 bend, 5 mod
+  int value = 0;
+};
+
+struct TrackBuild {
+  int index = 0;
+  int channel = 0;
+  std::vector<NoteBuild> notes;
+  std::vector<ControlBuild> controls;
+};
+
+struct ReverbTapDebug {};
+
+}  // namespace
+
+const char* musyxLfoKindName(MusyxLfoKind kind) noexcept {
+  switch (kind) {
+    case MusyxLfoKind::PitchVibratoSine: return "vibrato-sine";
+    case MusyxLfoKind::PitchRampA: return "pitch-ramp-A";
+    case MusyxLfoKind::PitchRampB: return "pitch-ramp-B";
+    case MusyxLfoKind::GeneralSineA: return "general-sine-A";
+    case MusyxLfoKind::GeneralSineB: return "general-sine-B";
+    case MusyxLfoKind::ModWheelLane: return "mod-wheel-lane";
+  }
+  return "unknown";
+}
+
+std::vector<std::int16_t> decodeMusyxAdpcm(Bytes samp, std::uint32_t offset,
+                                           std::uint32_t frameCount) {
+  std::vector<std::int16_t> out;
+  if (frameCount == 0 || !inRange(samp.size(), offset, 256)) return out;
+  out.reserve(frameCount);
+  std::array<std::array<int, 8>, 16> book{};
+  for (int k = 0; k < 16; ++k) {
+    for (int j = 0; j < 8; ++j) {
+      book[static_cast<std::size_t>(k)][static_cast<std::size_t>(j)] =
+          static_cast<std::int16_t>((static_cast<std::uint16_t>(samp[offset + k * 16 + j * 2]) << 8) |
+                                    samp[offset + k * 16 + j * 2 + 1]);
+    }
+  }
+  const auto clamp16 = [](int v) { return static_cast<std::int16_t>(std::max(-32768, std::min(32767, v))); };
+  for (std::size_t fp = offset + 256; out.size() < frameCount && fp + 0x28 <= samp.size(); fp += 0x28) {
+    for (const auto& half : {std::array<std::size_t, 2>{0, 8}, std::array<std::size_t, 2>{4, 0x18}}) {
+      const std::size_t rawo = half[0];
+      const std::size_t nibo = half[1];
+      const std::uint8_t c2 = samp[fp + nibo] & 0x7F;
+      const int bi = (c2 & 0xF0) >> 4;
+      const int rshift = c2 & 0x0F;
+      if (bi >= 8) continue;
+      const auto& b1 = book[static_cast<std::size_t>(bi * 2)];
+      const auto& b2 = book[static_cast<std::size_t>(bi * 2 + 1)];
+      std::array<int, 32> f{};
+      f[0] = static_cast<std::int16_t>((samp[fp + rawo] << 8) | samp[fp + rawo + 1]);
+      f[1] = static_cast<std::int16_t>((samp[fp + rawo + 2] << 8) | samp[fp + rawo + 3]);
+      for (int i = 1; i < 16; ++i) {
+        const std::uint8_t b = samp[fp + nibo + static_cast<std::size_t>(i)];
+        f[static_cast<std::size_t>(2 * i)] =
+            static_cast<std::int16_t>((b & 0xF0) << 8) >> rshift;
+        f[static_cast<std::size_t>(2 * i + 1)] =
+            static_cast<std::int16_t>((b & 0x0F) << 12) >> rshift;
+      }
+      const std::size_t base = out.size();
+      for (int k = 0; k < 2 && out.size() < frameCount; ++k) out.push_back(clamp16(f[static_cast<std::size_t>(k)]));
+      const std::array<std::array<int, 3>, 4> groups{{{{2, 0, 6}}, {{8, 6, 8}}, {{16, 14, 8}}, {{24, 22, 8}}}};
+      for (const auto& g : groups) {
+        const int l1 = base + static_cast<std::size_t>(g[1]) < out.size()
+                           ? out[base + static_cast<std::size_t>(g[1])]
+                           : 0;
+        const int l2 = base + static_cast<std::size_t>(g[1] + 1) < out.size()
+                           ? out[base + static_cast<std::size_t>(g[1] + 1)]
+                           : 0;
+        for (int i = 0; i < g[2] && out.size() < frameCount; ++i) {
+          int acc = f[static_cast<std::size_t>(g[0] + i)] * 2048 + b1[static_cast<std::size_t>(i)] * l1 +
+                    b2[static_cast<std::size_t>(i)] * l2;
+          for (int k = 0; k < i; ++k) {
+            acc += b2[static_cast<std::size_t>(k)] *
+                   f[static_cast<std::size_t>(g[0] + i - 1 - k)];
+          }
+          out.push_back(clamp16(acc / 2048));
+        }
+      }
+    }
+  }
+  return out;
+}
+
+bool looksLikeMusyxRom(Bytes rom) noexcept {
+  RomLayout layout;
+  if (!locateRomLayout(rom, &layout)) return false;
+  bool pool = false, sdir = false, proj = false, samp = false;
+  for (std::size_t i = 0; i + 8 <= rom.size(); ++i) {
+    if (rom[i] == 'p' && rom[i + 1] == 'o' && rom[i + 2] == 'o' && rom[i + 3] == 'l' &&
+        rom[i + 4] == '_' && rom[i + 5] == 'S' && rom[i + 6] == 'N' && rom[i + 7] == 'D') pool = true;
+    if (rom[i] == 's' && rom[i + 1] == 'd' && rom[i + 2] == 'i' && rom[i + 3] == 'r' &&
+        rom[i + 4] == '_' && rom[i + 5] == 'S' && rom[i + 6] == 'N' && rom[i + 7] == 'D') sdir = true;
+    if (rom[i] == 'p' && rom[i + 1] == 'r' && rom[i + 2] == 'o' && rom[i + 3] == 'j' &&
+        rom[i + 4] == '_' && rom[i + 5] == 'S' && rom[i + 6] == 'N' && rom[i + 7] == 'D') proj = true;
+    if (rom[i] == 's' && rom[i + 1] == 'a' && rom[i + 2] == 'm' && rom[i + 3] == 'p' &&
+        rom[i + 4] == '_' && rom[i + 5] == 'S' && rom[i + 6] == 'N' && rom[i + 7] == 'D') samp = true;
+    if (pool && sdir && proj && samp) return true;
+  }
+  return false;
+}
+
+base::Result<MusyxRomSummary> summarizeMusyxRom(Bytes rom) {
+  auto ra = parseRomAssets(rom);
+  if (!ra.ok()) return fail<MusyxRomSummary>(ra.error.code, ra.error.detail);
+  auto song = readAsset(rom, ra.value, ra.value.assets[ra.value.byPath.at("data/sound/proj_SND")]);
+  if (!song.ok()) return fail<MusyxRomSummary>(song.error.code, song.error.detail);
+  auto poolBytes = readAsset(rom, ra.value, ra.value.assets[ra.value.byPath.at("data/sound/pool_SND")]);
+  if (!poolBytes.ok()) return fail<MusyxRomSummary>(poolBytes.error.code, poolBytes.error.detail);
+  auto sdirBytes = readAsset(rom, ra.value, ra.value.assets[ra.value.byPath.at("data/sound/sdir_SND")]);
+  if (!sdirBytes.ok()) return fail<MusyxRomSummary>(sdirBytes.error.code, sdirBytes.error.detail);
+  const Project project = parseProject(song.value);
+  MusyxRomSummary out;
+  out.songCount = static_cast<int>(songRows(rom, ra.value).size());
+  out.sfxCount = static_cast<int>(project.sfx.size());
+  out.sampleCount = static_cast<int>(parseSdir(sdirBytes.value).size());
+  out.macroCount = static_cast<int>(parsePool(poolBytes.value).macros.size());
+  out.groupCount = static_cast<int>(project.groups.size());
+  return {.value = std::move(out), .error = {}};
+}
+
+base::Result<collection::SongCatalog> musyxRomCatalogue(Bytes rom) {
+  collection::SongCatalog cat;
+  cat.driverId = std::string(kMusyxSourceDriverId);
+  auto ra = parseRomAssets(rom);
+  if (!ra.ok()) return fail<collection::SongCatalog>(ra.error.code, ra.error.detail);
+  auto projectBytes = readAsset(rom, ra.value, ra.value.assets[ra.value.byPath.at("data/sound/proj_SND")]);
+  if (!projectBytes.ok()) return fail<collection::SongCatalog>(projectBytes.error.code, projectBytes.error.detail);
+  const Project project = parseProject(projectBytes.value);
+  const auto rows = songRows(rom, ra.value);
+  cat.report.push_back("MusyX: " + std::to_string(rows.size()) + " song(s), " +
+                       std::to_string(project.sfx.size()) + " sound effect(s); format findings credited to "
+                       "MikeSemicolonD/RogueSquadron64Recomp (GPL-3.0)");
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    collection::CatalogSong row;
+    row.kind = collection::SongKind::Music;
+    row.title = humanSongName(rows[i].name);
+    row.sourceIndex = static_cast<int>(i);
+    const Asset& a = ra.value.assets[ra.value.byPath.at(rows[i].assetPath)];
+    row.address = ra.value.base + a.offset;
+    row.length = a.size;
+    cat.music.push_back(std::move(row));
+  }
+  for (std::size_t i = 0; i < project.sfx.size(); ++i) {
+    collection::CatalogSong row;
+    row.kind = collection::SongKind::SoundEffect;
+    row.title = "SFX 0x" + hex2(project.sfx[i].id) + " (macro " +
+                std::to_string(project.sfx[i].macro) + ")";
+    row.sourceIndex = static_cast<int>(i);
+    row.address = 0;
+    row.length = 0;
+    cat.soundEffects.push_back(std::move(row));
+  }
+  return {.value = std::move(cat), .error = {}};
+}
+
+namespace {
+
+std::uint32_t macroNominalDurationTicks(const std::vector<std::uint8_t>& macro) {
+  double ms = 0.0;
+  constexpr double kTickRate = 768.0;  // renderSfx's fixed 120 BPM-equivalent tick rate (384 PPQ)
+  for (const MacroOp& o : macroOps(macro)) {
+    if (o.op == 0x00) break;
+    if (o.op != 0x04 && o.op != 0x07) continue;
+    const std::uint32_t w1 = o.op == 0x07 ? (o.w1 | 0x100u) : o.w1;
+    const std::uint32_t n = (w1 >> 16) & 0xFFFFu;
+    if (n == 0xFFFFu) {
+      ms += 2000.0;
+      break;
+    }
+    ms += ((w1 >> 8) & 1u) ? static_cast<double>(n) : static_cast<double>(n) * 1000.0 / kTickRate;
+    if (ms > 3000.0) break;
+  }
+  if (ms < 20.0) ms = 20.0;
+  return static_cast<std::uint32_t>(std::lround(ms * kTickRate / 1000.0));
+}
+
+const SdirEntry* findSample(const std::vector<SdirEntry>& samples, int id) {
+  for (const SdirEntry& s : samples) {
+    if (s.id == id) return &s;
+  }
+  return nullptr;
+}
+
+void addControl(std::vector<ControlBuild>* controls, std::uint32_t tick, int kind, int value) {
+  controls->push_back({tick, kind, value});
+}
+
+void normalizeControls(std::vector<ControlBuild>* controls) {
+  std::stable_sort(controls->begin(), controls->end(), [](const ControlBuild& a, const ControlBuild& b) {
+    return a.tick < b.tick;
+  });
+}
+
+}  // namespace
+
+base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::ImportOptions& options,
+                                           MusyxEffects* effectsOut) {
+  using driver::ImportedSong;
+  ImportedSong result;
+  result.sourceDriverId = std::string(kMusyxSourceDriverId);
+  result.versionText = "Factor 5 MusyX (Rogue Squadron N64)";
+  result.bankLabel = "MusyX pool_SND / samp_SND";
+
+  auto raResult = parseRomAssets(rom);
+  if (!raResult.ok()) return fail<ImportedSong>(raResult.error.code, raResult.error.detail);
+  const RomAssets& ra = raResult.value;
+  const auto assetBytes = [&](const std::string& path, std::vector<std::uint8_t>* out) -> bool {
+    const auto found = ra.byPath.find(path);
+    if (found == ra.byPath.end()) return false;
+    auto bytes = readAsset(rom, ra, ra.assets[found->second]);
+    if (!bytes.ok()) return false;
+    *out = std::move(bytes.value);
+    return true;
+  };
+  std::vector<std::uint8_t> poolBytes, projBytes, sdirBytes, sampBytes;
+  if (!assetBytes("data/sound/pool_SND", &poolBytes) ||
+      !assetBytes("data/sound/proj_SND", &projBytes) ||
+      !assetBytes("data/sound/sdir_SND", &sdirBytes) ||
+      !assetBytes("data/sound/samp_SND", &sampBytes)) {
+    return fail<ImportedSong>(Code::CorruptHeader,
+                              "MusyX: one of pool_SND/proj_SND/sdir_SND/samp_SND failed to decode");
+  }
+  const std::vector<SdirEntry> sdir = parseSdir(sdirBytes);
+  const Pool pool = parsePool(poolBytes);
+  const Project project = parseProject(projBytes);
+  MusyxEffects fx;
+
+  const bool sfx = options.sourceSlotKind == collection::SongKind::SoundEffect;
+  std::vector<TrackBuild> builds;
+  std::string songName;
+  std::uint32_t sourceSongId = 0;
+  Song song;
+  const Group* group = nullptr;
+  if (sfx) {
+    if (options.sourceSlot < 0 || static_cast<std::size_t>(options.sourceSlot) >= project.sfx.size()) {
+      return fail<ImportedSong>(Code::UnsupportedValue,
+                                "MusyX: sound effect slot " + std::to_string(options.sourceSlot) +
+                                    " is outside the " + std::to_string(project.sfx.size()) +
+                                    " enumerated rows");
+    }
+    const SfxEntry& se = project.sfx[static_cast<std::size_t>(options.sourceSlot)];
+    songName = "SFX 0x" + hex2(se.id);
+    TrackBuild tb;
+    tb.index = 0;
+    tb.channel = 0;
+    NoteBuild nb;
+    nb.tick = 0;
+    nb.originalKey = se.key;
+    nb.velocity = se.velocity;
+    nb.sourceProgram = se.macro;
+    std::uint32_t duration = 1536;
+    std::vector<std::pair<int, ResolvedVoice>> resolved;
+    if (se.macro & 0x8000u) {
+      for (ResolvedVoice v : resolveVoice(pool, se.macro, se.key, se.velocity, se.pan, 0)) {
+        resolved.emplace_back(v.macro, v);
+      }
+    } else {
+      resolved.emplace_back(se.macro, ResolvedVoice{se.macro, se.key, se.velocity, se.pan, 0});
+    }
+    for (const auto& [macroId, v] : resolved) {
+      const auto m = pool.macros.find(static_cast<std::uint16_t>(macroId));
+      if (m == pool.macros.end()) continue;
+      nb.voices.push_back(v);
+      duration = std::max(duration, macroNominalDurationTicks(m->second));
+    }
+    nb.duration = duration;
+    tb.notes.push_back(std::move(nb));
+    addControl(&tb.controls, 0, 1, 127);
+    addControl(&tb.controls, 0, 2, 64);
+    addControl(&tb.controls, 0, 3, 0);
+    builds.push_back(std::move(tb));
+    // SFX have no sequence file: use a default tempo.
+    song.bpm = 120;
+  } else {
+    const std::vector<SongRow> rows = songRows(rom, ra);
+    if (options.sourceSlot < 0 || static_cast<std::size_t>(options.sourceSlot) >= rows.size()) {
+      return fail<ImportedSong>(Code::UnsupportedValue,
+                                "MusyX: song slot " + std::to_string(options.sourceSlot) +
+                                    " is outside the " + std::to_string(rows.size()) + " song rows");
+    }
+    const SongRow& row = rows[static_cast<std::size_t>(options.sourceSlot)];
+    songName = row.name;
+    sourceSongId = row.id;
+    std::vector<std::uint8_t> songBytes;
+    if (!assetBytes(row.assetPath, &songBytes)) {
+      return fail<ImportedSong>(Code::CorruptHeader,
+                                "MusyX: song asset '" + row.assetPath + "' failed to decode");
+    }
+    auto parsed = parseSong(songBytes);
+    if (!parsed.ok()) return fail<ImportedSong>(parsed.error.code, parsed.error.detail);
+    song = std::move(parsed.value);
+    const auto groupIt = project.groups.find(static_cast<std::uint16_t>(sourceSongId));
+    if (groupIt != project.groups.end()) group = &groupIt->second;
+    if (group == nullptr) {
+      fx.notes.push_back("song id " + std::to_string(sourceSongId) +
+                         " has no proj_SND group; all channels use program 0 with default controllers");
+    }
+    int silentNotes = 0;
+    for (const Track& src : song.tracks) {
+      TrackBuild tb;
+      tb.index = src.index;
+      tb.channel = src.channel;
+      const int ch = std::clamp(src.channel, 0, 15);
+      Setup state;
+      if (group != nullptr) state = group->setup[static_cast<std::size_t>(ch)];
+      int program = state.program;
+      int volume = state.volume;
+      int pan = state.pan;
+      int reverb = state.reverb;
+      addControl(&tb.controls, 0, 0, program);
+      addControl(&tb.controls, 0, 1, volume);
+      addControl(&tb.controls, 0, 2, pan);
+      addControl(&tb.controls, 0, 3, reverb);
+      for (const RegionUse& use : src.regions) {
+        if (use.loopMarker) continue;
+        if (use.program != 0xFF) addControl(&tb.controls, use.start, 0, use.program & 0x7F);
+        if (use.volume != 0xFF) addControl(&tb.controls, use.start, 1, use.volume);
+        const auto regionIt = song.regions.find(use.region);
+        if (regionIt == song.regions.end()) continue;
+        const Region& reg = regionIt->second;
+        std::uint32_t laneTick = use.start;
+        int bend = 0x2000;
+        addControl(&tb.controls, laneTick, 4, bend);
+        for (const LanePoint& x : reg.bend) {
+          laneTick += x.dt;
+          bend += x.dv;
+          addControl(&tb.controls, laneTick, 4, bend);
+          if (x.dv != 0) ++fx.bendEvents;
+        }
+        laneTick = use.start;
+        int mod = 0;
+        bool modPushed = false;
+        for (const LanePoint& x : reg.mod) {
+          laneTick += x.dt;
+          mod += x.dv;
+          addControl(&tb.controls, laneTick, 5, std::clamp(mod >> 7, 0, 127));
+          if (x.dv != 0) {
+            ++fx.modWheelEvents;
+            modPushed = true;
+          }
+        }
+        if (modPushed) {
+          MusyxLfoMeasurement m;
+          m.kind = MusyxLfoKind::ModWheelLane;
+          m.track = src.index;
+          m.target = "CC1 / mod wheel";
+          m.shape = "accumulated 14-bit lane (not a fixed-rate oscillator)";
+          m.evidence = "_SNG region lane: dt/dv varints accumulate into CC1; value = clamp(acc>>7,0,127)";
+          fx.lfos.push_back(std::move(m));
+        }
+        for (const Event8& ev : reg.events) {
+          const std::uint32_t tick = use.start + ev.tick;
+          if (ev.a < 0x80) {
+            NoteBuild nb;
+            nb.tick = tick;
+            nb.duration = ev.duration;
+            nb.originalKey = std::clamp(static_cast<int>(ev.a) + use.transpose, 0, 127);
+            nb.velocity = std::clamp(static_cast<int>(ev.b) + use.velocityAdd, 0, 127);
+            nb.voices = {};
+            nb.sourceProgram = -1;
+            // Resolve after the sorted controls give the program in force at this tick. Stored in a
+            // temporary pseudo-note with the original program; replaced below.
+            tb.notes.push_back(std::move(nb));
+          } else if (ev.b == 0) {
+            addControl(&tb.controls, tick, 0, ev.a & 0x7F);
+          } else if (ev.b >= 0x80) {
+            ++fx.ccEvents;
+            const int cc = ev.b & 0x7F;
+            const int value = ev.a & 0x7F;
+            if (cc == 7) addControl(&tb.controls, tick, 1, value);
+            else if (cc == 10) addControl(&tb.controls, tick, 2, value);
+            else if (cc == 91) addControl(&tb.controls, tick, 3, value);
+            else if (cc == 1) addControl(&tb.controls, tick, 5, value);
+          }
+          // ev.b == 1 is the sequence's other control path; the reference song renderer treats it
+          // as a controller event on the modulation lane. It is counted, not silently mapped to CC.
+          else {
+            ++fx.ccEvents;
+          }
+        }
+      }
+      normalizeControls(&tb.controls);
+      std::stable_sort(tb.notes.begin(), tb.notes.end(), [](const NoteBuild& a, const NoteBuild& b) {
+        return a.tick < b.tick;
+      });
+      std::size_t c = 0;
+      for (NoteBuild& nb : tb.notes) {
+        while (c < tb.controls.size() && tb.controls[c].tick <= nb.tick) {
+          const ControlBuild& cb = tb.controls[c++];
+          if (cb.kind == 0) program = cb.value;
+          else if (cb.kind == 1) volume = cb.value;
+          else if (cb.kind == 2) pan = cb.value;
+          else if (cb.kind == 3) reverb = cb.value;
+        }
+        nb.sourceProgram = program;
+        if (group == nullptr) {
+          // No instrument table: make one direct macro voice at program 0 only if that macro exists.
+          const auto m = pool.macros.find(0);
+          if (m != pool.macros.end()) nb.voices.push_back({0, nb.originalKey, nb.velocity, 0x40, 0});
+        } else {
+          const auto& table = (ch == 9) ? group->drums : group->programs;
+          const auto entry = table.find(program);
+          if (entry != table.end()) {
+            nb.voices = resolveVoice(pool, entry->second.target, nb.originalKey, nb.velocity, 0x40,
+                                     entry->second.prio);
+          }
+        }
+        if (nb.voices.empty()) ++silentNotes;
+      }
+      (void)volume;
+      (void)pan;
+      (void)reverb;
+      builds.push_back(std::move(tb));
+    }
+    if (silentNotes > 0) {
+      result.report.push_back("MusyX: " + std::to_string(silentNotes) +
+                              " note(s) resolve through a silent keymap entry or an unknown macro");
+      fx.notes.push_back(std::to_string(silentNotes) + " silently unresolved sequencer note(s)");
+    }
+  }
+
+  // ---- the instruments are the SoundMacros the selected song/SFX resolves to ---------------
+  std::map<int, int> macroToArt;
+  std::vector<int> artToMacro;
+  for (const TrackBuild& tb : builds) {
+    for (const NoteBuild& nb : tb.notes) {
+      for (const ResolvedVoice& v : nb.voices) {
+        const auto m = pool.macros.find(static_cast<std::uint16_t>(v.macro));
+        if (m == pool.macros.end()) continue;
+        if (macroFirstSample(m->second) < 0) continue;
+        if (!macroToArt.count(v.macro)) {
+          const int index = static_cast<int>(artToMacro.size());
+          macroToArt.emplace(v.macro, index);
+          artToMacro.push_back(v.macro);
+        }
+      }
+    }
+  }
+  if (artToMacro.empty() && !builds.empty()) {
+    return fail<ImportedSong>(Code::UnsupportedValue,
+                              "MusyX: no selected note resolves to a SoundMacro with a sample");
+  }
+
+  result.bank.sourceDriverId = result.sourceDriverId;
+  result.instrumentModel = {};
+  auto native = std::make_shared<N64NativeBank>();
+  std::unordered_map<int, std::vector<std::int16_t>> pcmCache;
+  std::unordered_map<int, MacroVibrato> vibratoCache;
+  std::vector<std::optional<AdsrEntry>> artAdsr;
+  artAdsr.resize(artToMacro.size());
+  double defaultTickRate = std::floor(static_cast<double>(song.bpm) * 6.4);
+  if (defaultTickRate <= 0.0) defaultTickRate = 768.0;
+  for (std::size_t a = 0; a < artToMacro.size(); ++a) {
+    const int macroId = artToMacro[a];
+    const auto& macroData = pool.macros.at(static_cast<std::uint16_t>(macroId));
+    const SdirEntry* sd = findSample(sdir, macroFirstSample(macroData));
+    if (sd == nullptr) {
+      return fail<ImportedSong>(Code::UnsupportedValue,
+                                "MusyX: macro " + std::to_string(macroId) + " starts an unknown sample");
+    }
+    auto pcmIt = pcmCache.find(sd->id);
+    if (pcmIt == pcmCache.end()) {
+      pcmIt = pcmCache.emplace(sd->id, decodeMusyxAdpcm(sampBytes, sd->offset, sd->frames)).first;
+    }
+    const std::vector<std::int16_t>& pcm = pcmIt->second;
+    N64NativeSample ns;
+    ns.pcm = pcm;
+    ns.sourceRateHz = sd->rate;
+    ns.rootKey = sd->root;
+    ns.rootKeyFull = sd->root;
+    ns.looped = sd->loopLength > 1 && sd->loopStart < pcm.size() &&
+                sd->loopStart + sd->loopLength <= pcm.size();
+    ns.loopStartSamples = ns.looped ? sd->loopStart : 0;
+    ns.loopEndSamples = ns.looped ? sd->loopStart + sd->loopLength : 0;
+    AdsrEntry adsr;
+    bool hasAdsr = false;
+    const int adsrId = macroAdsr(macroData);
+    if (adsrId >= 0) {
+      const auto ad = pool.adsrs.find(static_cast<std::uint16_t>(adsrId));
+      if (ad != pool.adsrs.end()) {
+        adsr = ad->second;
+        hasAdsr = true;
+      }
+    }
+    ns.hasNativeEnvelope = hasAdsr;
+    ns.attackSeconds = adsr.attack / 1000.0;
+    ns.decaySeconds = adsr.decay / 1000.0;
+    ns.sustainLevel = std::clamp(adsr.sustain / 4096.0, 0.0, 1.0);
+    ns.releaseSeconds = (adsr.release >= 0x8000 ? 20 : adsr.release) / 1000.0;
+    ns.releaseHolds = adsr.release >= 0x8000;
+    native->samples.push_back(std::move(ns));
+    artAdsr[a] = hasAdsr ? std::optional<AdsrEntry>(adsr) : std::nullopt;
+
+    play::AkaoArticulation art;
+    art.unityKey = sd->root;
+    art.storedRateHz = sd->rate;
+    art.sourceSampleId = static_cast<std::int16_t>(sd->id);
+    art.sourceVolume = 127;
+    result.bank.articulations.push_back(art);
+    result.bank.articulationNames.push_back("MusyX macro " + std::to_string(macroId));
+    result.bank.articulationSources.push_back("pool_SND SoundMacro " + std::to_string(macroId));
+    result.bank.programMap.push_back(static_cast<std::int32_t>(a));
+
+    hub::HubSample hs;
+    hs.id = "n64musyx:smp:" + std::to_string(a);
+    hs.name = "MusyX sample " + std::to_string(sd->id);
+    hs.encoding = "pcm_s16";
+    hs.sampleRate = sd->rate;
+    hs.rootKey = sd->root;
+    hs.encodedBytes = sd->frames;
+    hs.loop.start = ns.loopStartSamples;
+    hs.loop.end = ns.loopEndSamples;
+    hs.loop.repeat = ns.looped;
+    hs.dataRef = "embedded:musyx";
+    result.hubScore.samples.push_back(std::move(hs));
+
+    hub::HubInstrument hi;
+    hi.id = "musyx:macro:" + std::to_string(macroId);
+    hi.name = "MusyX macro " + std::to_string(macroId) + " / sample " + std::to_string(sd->id);
+    hi.regions.push_back(hub::HubRegion{.lowKey = 0, .highKey = 127,
+                                        .sample = "n64musyx:smp:" + std::to_string(a),
+                                        .volume = 1.0, .pitchRatio = 1.0});
+    result.hubScore.instruments.push_back(std::move(hi));
+
+    config::Sample cs;
+    cs.id = static_cast<int>(a);
+    cs.name = "MusyX sample " + std::to_string(sd->id);
+    cs.source = "Rogue Squadron sdir_SND";
+    cs.unityKey = sd->root;
+    result.instrumentModel.samples.push_back(std::move(cs));
+    config::Instrument ci;
+    ci.program = static_cast<int>(a);
+    ci.name = "MusyX macro " + std::to_string(macroId);
+    ci.source = "Rogue Squadron pool_SND";
+    ci.samples.push_back(static_cast<int>(a));
+    config::InstrumentRegion reg;
+    reg.lowKey = 0;
+    reg.highKey = 127;
+    reg.sample = static_cast<int>(a);
+    reg.volume = 127;
+    ci.regions.push_back(reg);
+    result.instrumentModel.instruments.push_back(std::move(ci));
+
+    const MacroVibrato mv = macroVibrato(macroData, defaultTickRate);
+    vibratoCache.emplace(macroId, mv);
+    scanMacroEffects(macroId, macroData, static_cast<double>(song.bpm), defaultTickRate, &fx);
+  }
+  native->mixHeadroom = 1.0;
+
+  // ---- hub score ---------------------------------------------------------------------------------
+  auto& hub = result.hubScore;
+  hub.schemaVersion = hub::kHubSchemaVersion;
+  hub.provenance.sourceDriver = result.sourceDriverId;
+  hub.provenance.sourceName = songName;
+  hub.provenance.sourceContainer = "Star Wars: Rogue Squadron (N64) cartridge";
+  hub.provenance.nativeAnchor = false;
+  hub.timing.ticksPerQuarter = 384;
+  hub.timing.meterMap.push_back({.tick = 0, .numerator = 4, .denominator = 4});
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> tempos;
+  tempos.emplace_back(0, song.bpm);
+  for (const auto& t : song.tempos) tempos.push_back(t);
+  std::stable_sort(tempos.begin(), tempos.end(),
+                   [](const auto& a, const auto& b) { return a.first < b.first; });
+  for (std::size_t i = 0; i < tempos.size(); ++i) {
+    if (tempos[i].second == 0) continue;
+    const double ticksPerSecond = std::floor(static_cast<double>(tempos[i].second) * 6.4);
+    if (i + 1 < tempos.size() && tempos[i + 1].first == tempos[i].first) continue;  // last wins
+    hub::HubTempoPoint tp;
+    tp.tick = static_cast<std::int32_t>(tempos[i].first);
+    tp.bpm = ticksPerSecond > 0.0 ? ticksPerSecond / 6.4 : 120.0;
+    if (!hub.timing.tempoMap.empty() && hub.timing.tempoMap.back().tick == tp.tick) {
+      hub.timing.tempoMap.back() = tp;
+    } else {
+      hub.timing.tempoMap.push_back(tp);
+    }
+  }
+  if (hub.timing.tempoMap.empty()) hub.timing.tempoMap.push_back({.tick = 0, .bpm = 120.0});
+
+  std::int32_t lengthTicks = 1;
+  for (const TrackBuild& tb : builds) {
+    hub::HubTrack ht;
+    ht.id = static_cast<int>(hub.tracks.size());
+    ht.name = "MusyX track " + std::to_string(tb.index) + " (channel " + std::to_string(tb.channel) + ")";
+    ht.voiceKind = "melodic";
+    std::int32_t trackEnd = 0;
+    std::set<std::tuple<int, int, int>> vibratoSeen;
+    for (const NoteBuild& nb : tb.notes) {
+      for (const ResolvedVoice& v : nb.voices) {
+        const auto found = macroToArt.find(v.macro);
+        if (found == macroToArt.end()) continue;
+        hub::HubNote hn;
+        hn.startTick = static_cast<std::int32_t>(nb.tick);
+        hn.durationTicks = static_cast<std::int32_t>(nb.duration);
+        hn.pitch = static_cast<double>(v.note);
+        hn.velocity = std::clamp(v.velocity / 127.0, 0.0, 1.0);
+        ht.notes.push_back(hn);
+        hub::HubProgramChange hp;
+        hp.tick = hn.startTick;
+        hp.program = found->second;
+        hp.instrumentId = "musyx:macro:" + std::to_string(v.macro);
+        ht.programs.push_back(std::move(hp));
+        const auto vib = vibratoCache.find(v.macro);
+        if (vib != vibratoCache.end() && vib->second.present && vib->second.rateHz > 0.0 &&
+            vib->second.depthSemitones > 0.0) {
+          if (vibratoSeen.emplace(hn.startTick, static_cast<int>(std::lround(vib->second.rateHz * 100)),
+                                  static_cast<int>(std::lround(vib->second.depthSemitones * 100)))
+                  .second) {
+            hub::HubVibrato hv;
+            hv.tick = hn.startTick;
+            hv.delayTicks = 0;
+            hv.rateHz = vib->second.rateHz;
+            hv.depthCents = vib->second.depthSemitones * 200.0;
+            hv.shape = 0;
+            hv.freeRunning = false;
+            ht.vibratos.push_back(hv);
+          }
+        }
+        trackEnd = std::max<std::int32_t>(trackEnd, hn.startTick + hn.durationTicks);
+      }
+    }
+    std::stable_sort(ht.notes.begin(), ht.notes.end(), [](const hub::HubNote& a, const hub::HubNote& b) {
+      return a.startTick < b.startTick;
+    });
+    std::unordered_map<int, std::pair<int, double>> lastLevel;
+    for (const ControlBuild& cb : tb.controls) {
+      if (cb.kind == 1 || cb.kind == 2 || cb.kind == 3) {
+        hub::HubLevelParam param = cb.kind == 1 ? hub::HubLevelParam::Volume
+                                  : cb.kind == 2 ? hub::HubLevelParam::Pan
+                                                 : hub::HubLevelParam::ReverbSend;
+        const double value = cb.kind == 2 ? std::clamp(cb.value / 63.5 - 1.0, -1.0, 1.0)
+                                          : std::clamp(cb.value / 127.0, 0.0, 1.0);
+        auto& prev = lastLevel[static_cast<int>(param)];
+        if (prev.first == static_cast<int>(std::lround(value * 10000.0)) &&
+            prev.second == value) {
+          continue;
+        }
+        prev = {static_cast<int>(std::lround(value * 10000.0)), value};
+        hub::HubControlPoint cp;
+        cp.tick = static_cast<std::int32_t>(cb.tick);
+        cp.param = param;
+        cp.value = value;
+        cp.fadeTicks = 0;
+        ht.controls.push_back(cp);
+        trackEnd = std::max<std::int32_t>(trackEnd, cp.tick);
+      }
+    }
+    std::stable_sort(ht.controls.begin(), ht.controls.end(),
+                     [](const hub::HubControlPoint& a, const hub::HubControlPoint& b) {
+                       return a.tick < b.tick;
+                     });
+    ht.endTick = trackEnd;
+    lengthTicks = std::max(lengthTicks, trackEnd);
+    hub.tracks.push_back(std::move(ht));
+  }
+  hub.timing.lengthTicks = lengthTicks;
+  if (song.hasLoopMarker && song.loopEnd > song.loopTick) {
+    hub.timing.loop.kind = hub::HubLoopKind::Infinite;
+    hub.timing.loop.startTick = static_cast<std::int32_t>(song.loopTick);
+    hub.timing.loop.endTick = static_cast<std::int32_t>(song.loopEnd);
+  }
+  hub.fidelity.push_back({.target = "*", .family = "n64musyx", .field = "sample/envelope",
+                          .support = "translated", .reason =
+                              "SoundMacro chain resolved to the first StartSample and first SetAdsr; "
+                              "multi-start/time-varying macro flow is reported, not executed"});
+  hub.fidelity.push_back({.target = "*", .family = "n64musyx", .field = "pitch bend",
+                          .support = "dropped", .reason =
+                              "region 14-bit bend lanes are measured in the MusyX effect report; "
+                              "the hub pitch lane is not yet driven by them"});
+  hub.fidelity.push_back({.target = "*", .family = "n64musyx", .field = "controller records",
+                          .support = "approximated", .reason =
+                              "CC7/CC10/CC91 and the macro's static sine vibrato feed typed hub lanes; "
+                              "the full nine-record evaluator is not run"});
+
+  if (!sfx && knownReverb(static_cast<int>(sourceSongId), &fx.reverb)) {
+    fx.notes.push_back("reverb: " + fx.reverb.presetName + ", " +
+                       std::to_string(fx.reverb.delayMs) + " ms tap, tap gain 0x" +
+                       hex2((fx.reverb.tapGainQ15 >> 8) & 0xFF) + ", 4-tap FIR");
+  } else {
+    fx.notes.push_back("reverb: this song is not one of the measured menu/model-viewer presets; dry aux");
+  }
+  fx.notes.push_back("Macro VM limit: the import resolves sample, ADSR and static LFOs, not a full "
+                     "per-tick SoundMacro execution");
+
+  // ---- canonical AKAO-shaped display/export model ----------------------------------------------
+  auto& seq = result.sequence;
+  seq.ppqn = 384;
+  seq.trackBits = hub.tracks.size() >= 64 ? ~0ull : ((1ull << hub.tracks.size()) - 1ull);
+  for (std::size_t ti = 0; ti < hub.tracks.size(); ++ti) {
+    const hub::HubTrack& ht = hub.tracks[ti];
+    codec::akao::Track tr;
+    tr.offset = static_cast<std::uint32_t>(ti);
+    struct Item {
+      std::int32_t tick = 0;
+      int order = 0;
+      codec::akao::Event event;
+    };
+    std::vector<Item> items;
+    for (std::size_t i = 0; i < ht.notes.size() && i < ht.programs.size(); ++i) {
+      const auto& hn = ht.notes[i];
+      const auto& hp = ht.programs[i];
+      codec::akao::Event pe;
+      pe.opcode = 0xA1;
+      pe.operandBytes = 1;
+      pe.raw[0] = static_cast<std::uint8_t>(std::clamp(hp.program, 0, 255));
+      pe.category = codec::akao::Category::Control;
+      pe.mnemonic = "ProgramChange";
+      pe.tick = hp.tick;
+      pe.operand = hp.program;
+      items.push_back({hp.tick, 0, pe});
+      codec::akao::Event ne;
+      ne.opcode = 0x80;
+      ne.category = codec::akao::Category::Note;
+      ne.mnemonic = "Note";
+      ne.tick = hn.startTick;
+      ne.deltaTime = hn.durationTicks;
+      ne.duration = hn.durationTicks;
+      ne.key = static_cast<int>(std::lround(hn.pitch));
+      ne.operand = ne.key;
+      ne.velocity = std::clamp(static_cast<int>(std::lround(hn.velocity * 127.0)), 1, 127);
+      items.push_back({hn.startTick, 1, ne});
+    }
+    for (const auto& cp : ht.controls) {
+      codec::akao::Event ce;
+      ce.category = codec::akao::Category::Control;
+      ce.tick = cp.tick;
+      ce.operandBytes = 1;
+      if (cp.param == hub::HubLevelParam::Volume) {
+        ce.opcode = 0xA3;
+        ce.mnemonic = "Volume";
+        ce.raw[0] = static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround(cp.value * 127.0)), 0, 127));
+      } else if (cp.param == hub::HubLevelParam::Pan) {
+        ce.opcode = 0xAA;
+        ce.mnemonic = "Pan";
+        ce.raw[0] = static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround((cp.value + 1.0) * 63.5)), 0, 127));
+      } else {
+        continue;  // Reverb is carried in HubScore::controls and the MusyX effect report.
+      }
+      ce.operand = ce.raw[0];
+      items.push_back({cp.tick, 2, ce});
+    }
+    std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+      if (a.tick != b.tick) return a.tick < b.tick;
+      return a.order < b.order;
+    });
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      items[i].event.offset = static_cast<std::uint32_t>(i);
+      tr.events.push_back(std::move(items[i].event));
+    }
+    tr.endTick = ht.endTick;
+    tr.reachedEnd = true;
+    seq.tracks.push_back(std::move(tr));
+  }
+  if (seq.tracks.empty() && !builds.empty()) {
+    seq.tracks.emplace_back();
+    seq.tracks.front().reachedEnd = true;
+  }
+  seq.length = static_cast<std::uint32_t>(std::min<std::uint64_t>(seq.tracks.size() * 64ull + 16ull, 0xFFFFFFFFull));
+  seq.size = 0;  // this is a synthesized canonical model, not a byte-backed AKAO stream
+
+  result.bankLabel += " (" + std::to_string(artToMacro.size()) + " used SoundMacros)";
+  result.songName = songName;
+  result.n64NativeBank = native;
+  result.n64NotePoolSize = 32;
+  result.n64VelocitySquared = false;
+  result.hubProjectionProvided = true;
+  result.hubProjectionAttempted = true;
+  result.hubReport.push_back("MusyX hub: " + std::to_string(hub.tracks.size()) + " track(s), " +
+                             std::to_string(hub.instruments.size()) + " instrument(s), " +
+                             std::to_string(hub.samples.size()) + " decoded native sample row(s)");
+  result.report.push_back("MusyX: " + songName + " — " + std::to_string(hub.tracks.size()) +
+                          " track(s), " + std::to_string(artToMacro.size()) + " SoundMacro(s)");
+  result.report.push_back("MusyX: " + std::to_string(fx.lfos.size()) + " LFO measure(s), " +
+                          std::to_string(fx.vibratoOps) + " sine vibrato, " +
+                          std::to_string(fx.pitchRampOps) + " sawtooth pitch ramp, " +
+                          std::to_string(fx.controllerSineOps) + " controller sine, " +
+                          std::to_string(fx.modWheelEvents) + " mod-wheel updates");
+  result.report.push_back("MusyX: " + std::to_string(fx.bendEvents) + " bend delta(s); bend lanes are "
+                          "reported as a named approximation and are not replayed in the hub yet");
+  result.report.push_back("MusyX: sample chain and static LFOs are imported; the full SoundMacro VM, "
+                          "multi-layer notes and per-tick controller records are not executed");
+  result.musyxFx = std::make_shared<MusyxEffects>(std::move(fx));
+  if (effectsOut != nullptr) *effectsOut = *result.musyxFx;
+  return {.value = std::move(result), .error = {}};
+}
+
+}  // namespace akseq::codec::n64

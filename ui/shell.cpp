@@ -35,6 +35,7 @@
 #include "akseq/sf2/sf2_export.h"  // exportSf2FromSamples/exportSf2: the check seam's SF2 half
 #include "it_preview.h"  // importItModuleBytes/describe: the `.it` folder row's ONE import route (docs/148)
 #include "n64_preview.h"
+#include "akseq/codec/n64/musyx.h"
 #include "akseq/codec/gc/gc_container.h"  // readRarc: the Wii AudioRes tree's JaiSeq.arc cue names
 #include "akseq/codec/gc/gc_set.h"  // loadN64SetFromPath/importN64SetSong: the N64 loader-built set route (docs/165-170)
 #include "akseq/codec/gc/gc_audio_archive.h"  // decodeAdpcm4 for the GC preview material
@@ -352,6 +353,7 @@ std::vector<std::filesystem::path> settingsCandidates() {
 // GoldenEye / Banjo-Kazooie / DK64 / Banjo-Tooie. The Reverb tab lists all of them instead of only the
 // first two.
 akseq::play::N64ReverbSystem n64ReverbSystemForAbi(const std::string& abi) {
+  if (abi == "musyx") return akseq::play::N64ReverbSystem::MusyX;
   if (abi == "sm64") return akseq::play::N64ReverbSystem::Sm64;
   if (abi == "conker") return akseq::play::N64ReverbSystem::Conker;
   if (abi == "goldeneye") return akseq::play::N64ReverbSystem::GoldenEye;
@@ -2923,6 +2925,7 @@ void MainWindow::buildUi() {
     rack_->setN64ReverbState(static_cast<akseq::play::N64ReverbSystem>(resolvedSys),
                              playback_.n64ReverbPreset(), playback_.effectiveN64ReverbParameters());
     rack_->setN64AuxBusState(playback_.conkerAuxBus());
+    rack_->setMusyxFx(musyxFx_);
     refreshSongPanel();
     refreshAramPane();
   });
@@ -2968,6 +2971,7 @@ void MainWindow::buildUi() {
             rack_->setN64ReverbState(params.system, playback_.n64ReverbPreset(),
                                      playback_.effectiveN64ReverbParameters());
             rack_->setN64AuxBusState(playback_.conkerAuxBus());
+            rack_->setMusyxFx(musyxFx_);
             refreshSongPanel();
             refreshAramPane();
           });
@@ -8296,6 +8300,7 @@ std::shared_ptr<const akseq::codec::n64::ConkerFxParameters> MainWindow::conkerA
 }
 
 int MainWindow::n64SfxRowCountForCheck() const noexcept {
+  if (n64MusyxOpen_) return static_cast<int>(n64MusyxSfxRows_.size());
   return static_cast<int>(n64SfxCatalogue_.rows.size());
 }
 
@@ -19241,6 +19246,18 @@ akseq::collection::SongCatalog MainWindow::nesCollectionCatalog() const {
 // never a reason to invent one.
 akseq::collection::SongCatalog MainWindow::n64CollectionCatalog() const {
   akseq::collection::SongCatalog catalog;
+  if (n64MusyxOpen_) {
+    catalog.driverId = "n64musyx";
+    catalog.sourceName = n64SourceName_;
+    for (std::size_t i = 0; i < n64Songs_.size(); ++i) {
+      const akseq::ui::N64SongEntry& song = n64Songs_[i];
+      catalog.music.push_back(catalogRow(akseq::collection::SongKind::Music, song.title,
+                                         static_cast<int>(i), 0, song.bytes, false, true));
+    }
+    catalog.soundEffects = n64MusyxSfxRows_;
+    if (!n64MusyxSourceReport_.empty()) catalog.report.push_back(n64MusyxSourceReport_);
+    return catalog;
+  }
   catalog.driverId = "n64";
   catalog.sourceName = n64SourceName_.empty() ? std::string("Nintendo 64") : n64SourceName_;
   catalog.music.reserve(n64Songs_.size());
@@ -19931,6 +19948,17 @@ bool MainWindow::startN64PreviewEngine(const akseq::driver::ImportedSong& import
         config.sampleRate = sampleRate;
         config.material = imported.n64NativeBank;
         config.reverbSystem = system;
+        if (imported.musyxFx != nullptr) {
+          akseq::play::N64ReverbParameters params;
+          params.system = akseq::play::N64ReverbSystem::MusyX;
+          params.nativeSampleRate = 22050;
+          params.musyxLengthMs = imported.musyxFx->reverb.lengthMs;
+          params.musyxDelayMs = imported.musyxFx->reverb.delayMs;
+          params.musyxTapGainQ15 = imported.musyxFx->reverb.tapGainQ15;
+          params.musyxFirGainQ15 = imported.musyxFx->reverb.firGainQ15;
+          params.musyxFir = imported.musyxFx->reverb.fir;
+          config.customReverbParameters = params;
+        }
         // THE PREVIEW AUDITIONS THE SAME EFFECTS THE SESSION PLAYS (2026-11-28, the rule the comment above the
         // aux-bus selection states for the room): a Conker song drives a per-voice low-pass and runs the game's own
         // two buses, and the preview used to have neither - clicking the row played a different, drier instrument
@@ -19952,7 +19980,8 @@ bool MainWindow::startN64PreviewEngine(const akseq::driver::ImportedSong& import
         config.maxVoices = imported.n64NotePoolSize > 0 ? imported.n64NotePoolSize : 16;
         return std::make_unique<akseq::play::N64Renderer>(config);
       },
-      sampleRate, nullptr,
+      sampleRate,
+      imported.sourceDriverId == "n64musyx" ? &imported.hubScore : nullptr,
       imported.velocities.empty() ? nullptr : &imported.velocities);
 }
 
@@ -20852,7 +20881,25 @@ void MainWindow::previewPlaySongImpl(int row) {
         picked != nullptr && picked->kind == akseq::collection::SongKind::SoundEffect;
     if (n64Index < 0) return;
     akseq::driver::ImportedSong imported;
-    if (n64Effect) {
+    if (n64MusyxOpen_) {
+      if (n64Effect) {
+        if (n64Index >= static_cast<int>(n64MusyxSfxRows_.size())) return;
+      } else if (n64Index >= static_cast<int>(n64Songs_.size())) {
+        return;
+      }
+      akseq::driver::ImportOptions options;
+      options.sourceSlotKind = n64Effect ? akseq::collection::SongKind::SoundEffect
+                                         : akseq::collection::SongKind::Music;
+      options.sourceSlot = n64Effect
+                               ? n64MusyxSfxRows_[static_cast<std::size_t>(n64Index)].sourceIndex
+                               : n64Songs_[static_cast<std::size_t>(n64Index)].sequenceIndex;
+      auto result = akseq::codec::n64::importMusyxRom(n64MusyxRomBytes_, options);
+      if (!result.ok()) {
+        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+        return;
+      }
+      imported = std::move(result.value);
+    } else if (n64Effect) {
       if (n64Index >= static_cast<int>(n64SfxCatalogue_.rows.size())) return;
       auto decoded = akseq::codec::n64::decodeN64SoundEffect(
           n64Set_, n64SfxCatalogue_.rows[static_cast<std::size_t>(n64Index)]);
@@ -26771,6 +26818,11 @@ void MainWindow::clearN64SourceState() {
   n64SourcePath_.clear();
   n64SourceName_.clear();
   n64AbiName_.clear();
+  n64MusyxOpen_ = false;
+  n64MusyxRomBytes_.clear();
+  n64MusyxSfxRows_.clear();
+  n64MusyxSourceReport_.clear();
+  musyxFx_.reset();
   activeN64SongIndex_ = -1;
   activeN64SfxRow_ = -1;
   n64ImportReport_.clear();
@@ -26898,6 +26950,16 @@ void MainWindow::openN64Rom(const std::filesystem::path& romOrSetPath) {
     playback_.pause();
     transport_->setPlaying(false);
   }
+  // FACTOR 5 MUSYX shares the N64 open route, catalogue surface and output target. It has its own
+  // asset format (not an N64S set), so recognise the raw cartridge before the EAD set loader runs.
+  {
+    std::vector<std::uint8_t> musyxProbe;
+    if (akseq::play::readFileBytes(romOrSetPath, musyxProbe) &&
+        akseq::codec::n64::looksLikeMusyxRom(musyxProbe)) {
+      openN64MusyxRom(std::move(musyxProbe), romOrSetPath);
+      return;
+    }
+  }
   struct N64LoadOutcome {
     akseq::base::Result<akseq::ui::N64LoadedSet> loaded;
     std::optional<akseq::codec::n64::N64SfxCatalogue> sfxCatalogue;
@@ -26985,6 +27047,92 @@ void MainWindow::openN64Rom(const std::filesystem::path& romOrSetPath) {
   // a row lands on the Sequencer the way every other source's first load does — the no-song body is replaced
   // through `updateLoadedState` — and the Songs tab is there when the user visits it (`previewPlaySong`'s N64
   // branch makes every row audible).
+}
+
+void MainWindow::openN64MusyxRom(std::vector<std::uint8_t>&& bytes,
+                                 const std::filesystem::path& path) {
+  if (playback_.isPlaying()) {
+    playback_.pause();
+    transport_->setPlaying(false);
+  }
+  romBytes_.clear();
+  romPath_.clear();
+  nesRomProbe_ = {};
+  activeNesSongIndex_ = -1;
+  activeNesSfxRow_ = -1;
+  snesSongs_.clear();
+  activeSnesSongIndex_ = -1;
+  activeSnesSfxRow_ = -1;
+  romInfo_ = {};
+  clearIsoSourceState();
+  clearN64SourceState();
+  auto catalog = akseq::codec::n64::musyxRomCatalogue(bytes);
+  if (!catalog.ok()) {
+    statusBar()->showMessage(uiText("status.load.failed",
+                                    {{"detail", std::string(akseq::base::codeName(catalog.error.code)) +
+                                                    ": " + catalog.error.detail}}));
+    return;
+  }
+  n64MusyxOpen_ = true;
+  n64MusyxRomBytes_ = std::move(bytes);
+  n64SourcePath_ = path;
+  n64SourceName_ = "Star Wars: Rogue Squadron (N64 MusyX)";
+  n64AbiName_ = "musyx";
+  driverId_ = "n64musyx";
+  n64MusyxSourceReport_ = catalog.value.report.empty() ? std::string() : catalog.value.report.front();
+  n64MusyxSfxRows_ = std::move(catalog.value.soundEffects);
+  n64Songs_.clear();
+  for (const akseq::collection::CatalogSong& row : catalog.value.music) {
+    akseq::ui::N64SongEntry e;
+    e.sequenceIndex = row.sourceIndex;
+    e.title = row.title;
+    e.sequenceName = row.title;
+    e.bytes = row.length;
+    n64Songs_.push_back(std::move(e));
+  }
+  setLoadedDocument(n64MusyxRomBytes_, akseq::ui::pathText(path.filename()), "N64 ROM (MusyX)");
+  hexSequenceMatchesImage_ = false;
+  statusBar()->showMessage(uiText("status.n64.loaded",
+                                  {{"title", n64SourceName_},
+                                   {"songs", std::to_string(n64Songs_.size())},
+                                   {"file", akseq::ui::pathUtf8(path.filename())}}),
+                           8000);
+  ++n64SongListModalRequests_;
+  if (!suppressModals_) showSongListDialog(SongListDialog::Mode::N64);
+}
+
+bool MainWindow::openN64MusyxRow(int sourceSlot, bool soundEffect, int songIndex, int sfxRow,
+                                 QString* error) {
+  if (error != nullptr) error->clear();
+  if (!n64MusyxOpen_ || n64MusyxRomBytes_.empty()) {
+    if (error != nullptr) *error = QStringLiteral("no MusyX cartridge source is open");
+    return false;
+  }
+  akseq::driver::ImportOptions options;
+  options.sourceSlot = sourceSlot;
+  options.sourceSlotKind = soundEffect ? akseq::collection::SongKind::SoundEffect
+                                       : akseq::collection::SongKind::Music;
+  auto imported = akseq::codec::n64::importMusyxRom(n64MusyxRomBytes_, options);
+  if (!imported.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("MusyX import: %1: %2")
+                   .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                        QString::fromStdString(imported.error.detail));
+    }
+    return false;
+  }
+  const std::string title =
+      soundEffect && sfxRow >= 0 && static_cast<std::size_t>(sfxRow) < n64MusyxSfxRows_.size()
+          ? n64MusyxSfxRows_[static_cast<std::size_t>(sfxRow)].title
+          : (songIndex >= 0 && static_cast<std::size_t>(songIndex) < n64Songs_.size()
+                 ? n64Songs_[static_cast<std::size_t>(songIndex)].title
+                 : imported.value.songName);
+  std::string provenance = n64SourceName_ + " (n64musyx, " +
+                           (soundEffect ? "sound effect row " + std::to_string(sourceSlot)
+                                        : "song \"" + title + "\"") +
+                           ", ROM " + akseq::ui::pathUtf8(n64SourcePath_) + ")";
+  return loadN64ImportedSong(std::move(imported.value), title, std::move(provenance), songIndex,
+                             sfxRow, error);
 }
 
 bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSong, QString* error,
@@ -27790,7 +27938,19 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
   std::vector<std::uint8_t> noImage;
   std::string loadError;
   const bool hasGcNativeMaterial = imported.gcNativeMaterial != nullptr;
-  playback_.setN64ReverbParameters(std::nullopt);
+  if (imported.musyxFx != nullptr) {
+    akseq::play::N64ReverbParameters params;
+    params.system = akseq::play::N64ReverbSystem::MusyX;
+    params.nativeSampleRate = 22050;
+    params.musyxLengthMs = imported.musyxFx->reverb.lengthMs;
+    params.musyxDelayMs = imported.musyxFx->reverb.delayMs;
+    params.musyxTapGainQ15 = imported.musyxFx->reverb.tapGainQ15;
+    params.musyxFirGainQ15 = imported.musyxFx->reverb.firGainQ15;
+    params.musyxFir = imported.musyxFx->reverb.fir;
+    playback_.setN64ReverbParameters(params);
+  } else {
+    playback_.setN64ReverbParameters(std::nullopt);
+  }
   if (!playback_.load(seq_, noImage, 0.0, 0.0, &loadError, bank, bankLabel,
                       /*carrySoundingState=*/false, /*allowPreviewBankWhenNoBank=*/!builtBank,
                       /*n64ReverbSystem=*/-1, /*n64ReverbPreset=*/-1, /*n64NativeBank=*/nullptr,
@@ -28035,6 +28195,7 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   // own aux-bus parameters are located in the ROM the session was opened from (one 256 KiB scan, cached here
   // because the Song Info pane is rebuilt on every refresh).
   conkerFx_ = imported.conkerFx;
+  musyxFx_ = imported.musyxFx;
   // THE FILTER AUTOMATION THE AUDIO PLAYS (2026-11-28): Conker's CC34 is a KEY-TRACKED cutoff offset (64 = the
   // note itself) and CC33 is both the enable and the resonance amount (the engine's Q is amount/10), so the move
   // list carries the offset and a normalized resonance; one channel's move is repeated on every model track that
@@ -28167,13 +28328,25 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   // the picker modal now raises the same catalogue, so switching the rail as well showed it twice. The
   // pane is refreshed above so the tab is complete when the user visits it, like every other source's open.
   if (songIndex >= 0 && !n64SourcePath_.empty()) {
-    recordRecentSong({"n64", songIndex, akseq::ui::pathUtf8(n64SourcePath_), currentSongLabel()});
+    recordRecentSong({driverId_, songIndex, akseq::ui::pathUtf8(n64SourcePath_), currentSongLabel()});
   }
   return true;
 }
 
 bool MainWindow::openN64Song(int songIndex, QString* error) {
   if (error != nullptr) error->clear();
+  if (n64MusyxOpen_) {
+    if (songIndex < 0 || static_cast<std::size_t>(songIndex) >= n64Songs_.size()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("no such MusyX song: %1 (the cartridge offers %2)")
+                     .arg(songIndex)
+                     .arg(static_cast<int>(n64Songs_.size()));
+      }
+      return false;
+    }
+    return openN64MusyxRow(n64Songs_[static_cast<std::size_t>(songIndex)].sequenceIndex, false,
+                           songIndex, -1, error);
+  }
   if (n64Set_.bytes.empty() || n64Songs_.empty() || songIndex < 0 ||
       songIndex >= static_cast<int>(n64Songs_.size())) {
     if (error != nullptr) {
@@ -28214,6 +28387,23 @@ bool MainWindow::openN64Song(int songIndex, QString* error) {
 
 bool MainWindow::openN64FileForCheck(const std::filesystem::path& path, int songIndex, QString* error) {
   if (error != nullptr) error->clear();
+  {
+    std::vector<std::uint8_t> probe;
+    if (akseq::play::readFileBytes(path, probe) && akseq::codec::n64::looksLikeMusyxRom(probe)) {
+      const bool previous = suppressModals_;
+      setSuppressModals(true);
+      openN64MusyxRom(std::move(probe), path);
+      setSuppressModals(previous);
+      if (songIndex < 0 || static_cast<std::size_t>(songIndex) >= n64Songs_.size()) {
+        if (error != nullptr) {
+          *error = QStringLiteral("no such MusyX song row: %1").arg(songIndex);
+        }
+        return false;
+      }
+      return openN64MusyxRow(n64Songs_[static_cast<std::size_t>(songIndex)].sequenceIndex, false,
+                             songIndex, -1, error);
+    }
+  }
   // THE OPEN'S STAGES, MEASURED (user report 2026-11-12: "loading songs is very slow too"). `--n64-rom` is the
   // shipping route, so a user-visible slowness has to be attributable to a STAGE rather than to "the open".
   // Gated on an environment variable so a normal run prints nothing; a check run sets AKSEQ_N64_TIMING=1 and
@@ -28326,6 +28516,18 @@ bool MainWindow::openN64SoundEffect(int sfxIndex, QString* error) {
 
 bool MainWindow::openN64SoundEffectImpl(int sfxIndex, QString* error) {
   if (error != nullptr) error->clear();
+  if (n64MusyxOpen_) {
+    if (sfxIndex < 0 || static_cast<std::size_t>(sfxIndex) >= n64MusyxSfxRows_.size()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("no such MusyX sound effect: %1 (the cartridge offers %2)")
+                     .arg(sfxIndex)
+                     .arg(static_cast<int>(n64MusyxSfxRows_.size()));
+      }
+      return false;
+    }
+    return openN64MusyxRow(n64MusyxSfxRows_[static_cast<std::size_t>(sfxIndex)].sourceIndex, true,
+                           -1, sfxIndex, error);
+  }
   if (n64Set_.bytes.empty() || sfxIndex < 0 ||
       sfxIndex >= static_cast<int>(n64SfxCatalogue_.rows.size())) {
     if (error != nullptr) {
@@ -40838,6 +41040,7 @@ void MainWindow::refreshExpandedForViews() {
       rack_->setN64ReverbState(static_cast<akseq::play::N64ReverbSystem>(sys), playback_.n64ReverbPreset(),
                                playback_.effectiveN64ReverbParameters());
       rack_->setN64AuxBusState(playback_.conkerAuxBus());
+      rack_->setMusyxFx(musyxFx_);
     } else {
       rack_->setN64ReverbPreset(playback_.n64ReverbPreset());
     }
@@ -41690,6 +41893,7 @@ void MainWindow::applyEffectNamesToUi() {
       rack_->setN64ReverbState(static_cast<akseq::play::N64ReverbSystem>(sys), playback_.n64ReverbPreset(),
                                playback_.effectiveN64ReverbParameters());
       rack_->setN64AuxBusState(playback_.conkerAuxBus());
+      rack_->setMusyxFx(musyxFx_);
     }
     // AND THE SLIDE OPCODE: V3 (FF5) slides with $D6; a V4 driver (FF6/CT) decodes $D6 as an absolute
     // octave and slides with $C8, so the lane insert must follow the running driver, not the family.
