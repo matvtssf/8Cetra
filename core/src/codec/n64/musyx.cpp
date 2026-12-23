@@ -845,6 +845,8 @@ struct ResolvedVoice {
   AdsrEntry vmAdsr;
   bool vmFirst = true;
   double vmAttack = 0.0, vmDecay = 0.0, vmSustain = 1.0, vmPeak = 1.0;
+  double vmRelease = 0.020;
+  int vmHoldTicks = -1;
 };
 
 std::vector<ResolvedVoice> resolveVoice(const Pool& pool, std::uint16_t target, int note,
@@ -1156,6 +1158,9 @@ struct MusyxVmStart {
   // the N64 native envelope after the VM finishes.
   std::vector<std::pair<double, double>> envelope;
   double fitAttack = 0.0, fitDecay = 0.0, fitSustain = 1.0, fitPeak = 1.0;
+  // For a ramped sample the VM envelope is held through fitHold seconds and then released linearly
+  // over fitRelease seconds. fitHold < 0 keeps the trace segment duration (raw-ADSR non-ramped case).
+  double fitHold = -1.0, fitRelease = 0.020;
   bool hadRamp = false;
 };
 
@@ -1492,7 +1497,8 @@ MusyxVmTrace runMusyxMacroVm(const Pool& pool, const std::vector<SdirEntry>& sdi
     out.endSec = tNow + static_cast<double>(kTickSamples) / kMixRate;
   }
   if (out.endSec == 0.0) out.endSec = std::min(options.maxSec, keyOffAt + 0.05);
-  for (MusyxVmStart& st : out.starts) {
+  for (std::size_t si = 0; si < out.starts.size(); ++si) {
+    MusyxVmStart& st = out.starts[si];
     if (!st.hadRamp) {
       // No $0F volume ramp while this sample is live: the raw ADSR table is the exact envelope.
       if (st.hasAdsr) {
@@ -1502,11 +1508,13 @@ MusyxVmTrace runMusyxMacroVm(const Pool& pool, const std::vector<SdirEntry>& sdi
       }
       continue;
     }
+    const double totalEnd = (si + 1 < out.starts.size() ? out.starts[si + 1].timeSec : out.endSec) -
+                            st.timeSec;
     if (st.envelope.empty()) {
       if (st.hasAdsr) {
-        st.fitAttack = st.adsr.attack / 1000.0;
-        st.fitDecay = st.adsr.decay / 1000.0;
-        st.fitSustain = std::clamp(st.adsr.sustain / 4096.0, 0.0, 1.0);
+        st.fitAttack = std::max(0.0, totalEnd - 0.02);
+        st.fitDecay = 0.0;
+        st.fitSustain = 0.0;
       }
       continue;
     }
@@ -1516,14 +1524,47 @@ MusyxVmTrace runMusyxMacroVm(const Pool& pool, const std::vector<SdirEntry>& sdi
       if (st.envelope[i].second > peak) { peak = st.envelope[i].second; peakAt = i; }
     }
     if (peak <= 1e-9) {
+      st.fitAttack = 0.0;
       st.fitSustain = 0.0;
-      st.fitDecay = st.envelope.back().first;
+      st.fitDecay = std::max(0.001, totalEnd);
       continue;
     }
     st.fitPeak = peak;
-    st.fitAttack = st.envelope[peakAt].first;
-    st.fitSustain = std::clamp(st.envelope.back().second, 0.0, 1.0);
-    st.fitDecay = std::max(0.0, st.envelope.back().first - st.fitAttack);
+    // The measured envelope may hold (ADSR sustain, or no ADSR) and only later descend through the
+    // macro's volume ramps/key-off. Collapse that into ADSR attack/decay/sustain up to the last
+    // plateau point, then use the engine's linear RELEASE for the final descent. Fitting a single
+    // decay across the whole trace made a 4.5 s string/pad note fade from tick 0 instead of holding
+    // for its 2.7 s key-off wait and then releasing for 1.8 s.
+    const auto norm = [&](std::size_t i) { return st.envelope[i].second / peak; };
+    std::size_t holdAt = st.envelope.size() - 1;
+    // Skip a silent tail after the ramp reaches zero (macro209 holds its last 20 ms at zero).
+    const bool zeroTail = norm(st.envelope.size() - 1) <= 0.01;
+    while (zeroTail && holdAt > peakAt + 1 &&
+           std::abs(norm(holdAt - 1) - norm(holdAt)) <= 0.002) {
+      --holdAt;
+    }
+    // Then walk back up the final descent to the plateau that preceded it.
+    while (holdAt > peakAt) {
+      if (norm(holdAt - 1) > norm(holdAt) + 0.002) {
+        --holdAt;
+      } else {
+        break;
+      }
+    }
+    st.fitAttack = st.hasAdsr ? st.adsr.attack / 1000.0 : 0.0;
+    st.fitHold = st.envelope[holdAt].first;
+    if (st.fitHold < st.fitAttack) st.fitAttack = st.fitHold;
+    st.fitSustain = std::clamp(st.envelope[holdAt].second / peak, 0.0, 1.0);
+    st.fitDecay = std::max(0.0, st.fitHold - st.fitAttack);
+    if (st.hasAdsr) {
+      const double rawSustain = std::clamp(st.adsr.sustain / 4096.0, 0.0, 1.0);
+      if (std::abs(rawSustain - st.fitSustain) <= 0.02) {
+        // The ADSR table's own decay reaches the measured sustain plateau; keep its duration
+        // instead of stretching the decay across the hold (macro209: 1000 ms, not 2540 ms).
+        st.fitDecay = std::max(0.0, st.adsr.decay / 1000.0);
+      }
+    }
+    st.fitRelease = std::max(0.020, totalEnd - st.fitHold);
   }
   (void)vib; (void)priority; (void)bendRangeDown; (void)bendRangeUp; (void)age; (void)ageSpeed; (void)unresolved;
   return out;
@@ -1830,6 +1871,10 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
           nv.vmDecay = st.fitDecay;
           nv.vmSustain = st.fitSustain;
           nv.vmPeak = st.fitPeak;
+          nv.vmRelease = st.fitRelease;
+          nv.vmHoldTicks = st.fitHold >= 0.0
+                               ? static_cast<int>(std::max(1L, std::lround(st.fitHold * tickRate)))
+                               : -1;
           nv.velocity = sn.velocity;
           sn.voices.push_back(std::move(nv));
           stb.notes.push_back(std::move(sn));
@@ -1846,12 +1891,13 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
                      " voice(s) with more than one StartSample, " + std::to_string(vmSilentVoices) +
                      " silent path(s)");
 
-  using ArtKey = std::tuple<int, int, int, int, int, int>;
+  using ArtKey = std::tuple<int, int, int, int, int, int, int>;
   std::map<ArtKey, int> artMap;
   std::vector<int> artToMacro;
   struct ArtVariant {
     int macro = 0, sample = -1;
     double attack = 0.0, decay = 0.0, sustain = 1.0, peak = 1.0;
+    double release = 0.020;
   };
   std::vector<ArtVariant> artVariant;
   for (const TrackBuild& tb : builds) {
@@ -1862,12 +1908,14 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
         const int d = static_cast<int>(std::lround(v.vmDecay * 1000.0));
         const int s = static_cast<int>(std::lround(v.vmSustain * 10000.0));
         const int pk = static_cast<int>(std::lround(v.vmPeak * 1000.0));
-        const ArtKey key{v.macro, v.vmSample, a, d, s, pk};
+        const int rel = static_cast<int>(std::lround(v.vmRelease * 20.0));  // 50 ms bucket
+        const ArtKey key{v.macro, v.vmSample, a, d, s, pk, rel};
         if (!artMap.count(key)) {
           const int index = static_cast<int>(artToMacro.size());
           artMap.emplace(key, index);
           artToMacro.push_back(v.macro);
-          artVariant.push_back({v.macro, v.vmSample, v.vmAttack, v.vmDecay, v.vmSustain, v.vmPeak});
+          artVariant.push_back({v.macro, v.vmSample, v.vmAttack, v.vmDecay, v.vmSustain, v.vmPeak,
+                                v.vmRelease});
         }
       }
     }
@@ -1915,12 +1963,13 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
     ns.loopEndSamples = ns.looped ? sd->loopStart + sd->loopLength : 0;
     // Effective envelope measured by the VM (ADSR x macro volume ramp fit), not the raw ADSR alone:
     // e.g. macro 112's second sample starts with attack 100 ms and then its $0F ramp fades the
-    // voice to zero over 1500 ms. releaseSeconds is the measured fixed 20 ms opcode-$11 fade.
+    // voice to zero over 1500 ms. The final ramp becomes the native release; key-off $11 alone is
+    // the measured fixed 20 ms fade. A held pad keeps its plateau before that release.
     ns.hasNativeEnvelope = true;
     ns.attackSeconds = std::max(0.0, av.attack);
     ns.decaySeconds = std::max(0.0, av.decay);
     ns.sustainLevel = std::clamp(av.sustain, 0.0, 1.0);
-    ns.releaseSeconds = 0.020;
+    ns.releaseSeconds = std::max(0.020, av.release);
     ns.releaseHolds = false;
     // The canonical bank also gets a real PSX-ADPCM copy for the generic Player and the bank-driven
     // tools. The native N64 path continues to sound ns.pcm directly (N64NativeBank below), so this
@@ -2068,12 +2117,15 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
                          static_cast<int>(std::lround(v.vmAttack * 1000.0)),
                          static_cast<int>(std::lround(v.vmDecay * 1000.0)),
                          static_cast<int>(std::lround(v.vmSustain * 10000.0)),
-                         static_cast<int>(std::lround(v.vmPeak * 1000.0))};
+                         static_cast<int>(std::lround(v.vmPeak * 1000.0)),
+                         static_cast<int>(std::lround(v.vmRelease * 20.0))};
         const auto found = artMap.find(key);
         if (found == artMap.end()) continue;
         hub::HubNote hn;
         hn.startTick = static_cast<std::int32_t>(nb.tick);
-        hn.durationTicks = static_cast<std::int32_t>(std::max<std::uint32_t>(1, nb.duration));
+        hn.durationTicks = static_cast<std::int32_t>(
+            v.vmHoldTicks >= 0 ? static_cast<std::uint32_t>(std::max(1, v.vmHoldTicks))
+                               : std::max<std::uint32_t>(1, nb.duration));
         hn.pitch = v.vmPitch;
         // The hub's squared-velocity engine law is calibrated so that velocity^2 matches the
         // MusyX C[vol] curve (~x^2.2): store the 1.1 power of the macro's effective 16.16 volume.
@@ -2104,7 +2156,10 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
             }
           }
         }
-        trackEnd = std::max<std::int32_t>(trackEnd, hn.startTick + hn.durationTicks);
+        const double tailTicks = v.vmHoldTicks >= 0 ? v.vmRelease * vmTickRateAt(nb.tick) : 0.0;
+        trackEnd = std::max<std::int32_t>(
+            trackEnd, hn.startTick + hn.durationTicks +
+                          static_cast<std::int32_t>(std::lround(tailTicks)));
       }
     }
     std::stable_sort(ht.notes.begin(), ht.notes.end(), [](const hub::HubNote& a, const hub::HubNote& b) {

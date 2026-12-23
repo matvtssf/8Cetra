@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -250,10 +251,17 @@ int main() {
             "synthetic: second StartSample becomes its own later hub note segment");
       check(!synthNotes.empty() && std::abs(synthNotes[0].pitch - 62.5) < 1e-6,
             "synthetic: $18 ADDNOTE +2 semitones / +50 cents reaches the hub pitch");
-      check(song.value.n64NativeBank != nullptr && song.value.n64NativeBank->samples.size() >= 2 &&
-                song.value.n64NativeBank->samples[1].hasNativeEnvelope &&
-                song.value.n64NativeBank->samples[1].sustainLevel < 0.5,
-            "synthetic: $0F fade becomes a native sustain envelope on the second sample variant");
+      bool rampVariant = false;
+      if (song.value.n64NativeBank != nullptr) {
+        for (const auto& native : song.value.n64NativeBank->samples) {
+          if (native.hasNativeEnvelope && native.releaseSeconds > 0.05 &&
+              native.sustainLevel > 0.9) {
+            rampVariant = true;
+          }
+        }
+      }
+      check(rampVariant,
+            "synthetic: $0F fade keeps a held level and becomes a native release tail");
       check(song.value.n64NativeBank != nullptr &&
                 !song.value.n64NativeBank->samples.empty() &&
                 song.value.n64NativeBank->samples[0].pcm.size() == 64,
@@ -335,6 +343,13 @@ int main() {
         akseq::codec::n64::MusyxEffects fx;
         auto s = akseq::codec::n64::importMusyxRom(rom, opt, &fx);
         if (s.ok()) {
+          if (const char* solo = std::getenv("AKSEQ_MUSYX_SOLO")) {
+            const int wanted = std::atoi(solo);
+            auto& tracks = s.value.hubScore.tracks;
+            tracks.erase(std::remove_if(tracks.begin(), tracks.end(),
+                                        [wanted](const akseq::hub::HubTrack& t) { return t.id != wanted; }),
+                         tracks.end());
+          }
           if (std::getenv("AKSEQ_MUSYX_DEBUG_ALL") != nullptr) {
             for (const auto& t : s.value.hubScore.tracks) {
               for (std::size_t ni = 0; ni < t.notes.size(); ++ni) {
@@ -362,6 +377,16 @@ int main() {
                                              : "";
                 std::printf("vmseg track=%d tick=%d dur=%d pitch=%.2f vel=%.4f instr=%s\n",
                             t.id, n.startTick, n.durationTicks, n.pitch, n.velocity, instrument);
+                if (const char* envText = std::strstr(instrument, ":env:")) {
+                  const int envIndex = std::atoi(envText + 5);
+                  if (envIndex >= 0 &&
+                      static_cast<std::size_t>(envIndex) < s.value.n64NativeBank->samples.size()) {
+                    const auto& native = s.value.n64NativeBank->samples[envIndex];
+                    std::printf("  env[%d] a=%.4f d=%.4f s=%.4f r=%.4f\n", envIndex,
+                                native.attackSeconds, native.decaySeconds, native.sustainLevel,
+                                native.releaseSeconds);
+                  }
+                }
               }
             }
             for (const auto& line : s.value.report) {
@@ -578,13 +603,26 @@ int main() {
           for (std::size_t ni = 0; ni < t.notes.size(); ++ni) {
             if (t.notes[ni].startTick == 216) { sustain = ni; break; }
           }
-          check(sustain < t.notes.size() && t.notes[sustain].durationTicks == 1324 &&
+          check(sustain < t.notes.size() && t.notes[sustain].durationTicks == 75 &&
                     std::abs(t.notes[sustain].pitch - 54.98) < 0.001,
-                "logo1 track 13 switches to its 34 sample sustain at tick 216");
+                "logo1 track 13 switches to its 34 sample at tick216 and holds only 75 ticks");
           check(sustain < t.programs.size() &&
                     t.programs[0].instrumentId.find(":smp:77:") != std::string::npos &&
                     t.programs[sustain].instrumentId.find(":smp:34:") != std::string::npos,
                 "logo1 track 13 segments carry distinct sample-77/34 instrument variants");
+          if (sustain < t.programs.size()) {
+            const auto at = t.programs[sustain].instrumentId.rfind(":env:");
+            const int envIndex = at == std::string::npos
+                                     ? -1
+                                     : std::atoi(t.programs[sustain].instrumentId.c_str() + at + 5);
+            const auto* native = envIndex >= 0
+                                     ? &song.value.n64NativeBank->samples[static_cast<std::size_t>(envIndex)]
+                                     : nullptr;
+            check(native != nullptr && native->releaseSeconds > 1.0 &&
+                      std::abs(native->attackSeconds - 0.0871) < 0.002 &&
+                      native->sustainLevel > 0.99,
+                  "logo1 sample34 holds at full level then releases over ~1.45 s (not a decay from tick 0)");
+          }
         }
       }
     }

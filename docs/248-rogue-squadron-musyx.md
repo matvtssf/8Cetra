@@ -65,7 +65,7 @@ layout all 3,275 referenced regions parse within their regions with no overrun; 
 recomp explorer's own event count reports. This is a correction to the reusable published notes.
 
 `c1l1_theme` (Rev 1 song id 7; header 120 BPM, loop tick 384, loop end 35,712) resolves 12 hub
-tracks, 349 hub notes/sample segments, 69 instrument variants (from 17 unique SoundMacros) and 7
+tracks, 349 hub notes/sample segments, 131 instrument variants (from 17 unique SoundMacros) and 7
 vibrato macro measurements after the SoundMacro VM pass. A 20 s native render is non-silent; the
 retail-gated test checks planned == planned-with-sample == 349.
 
@@ -153,11 +153,16 @@ reverb-send and the static macro vibrato so the editor's effect tabs can represe
   hub score states the same instrument regions and native sample ids (`n64musyx:smp:<row>`), so the
   N64 renderer sounds the central score, not a second decode of the sequence.
 * **Volume/ADSR:** raw ADSR tables are used when no `$0F` volume ramp is active. For a ramped
-  sample the VM measures the effective envelope (`ADSR × C[macro volume]/C[start volume]`) and
-  fits attack/decay/sustain for the N64 native envelope; the release is the measured fixed 20 ms
-  from opcode `$11` (the raw ADSR release word is a high-bit mode, not a 56-second fade). Segment
-  velocity is `(volume/0x7F0000)^1.1`, so the hub's squared-velocity law matches the engine's
-  `C[vol]` curve (~x^2.2). This is why low-velocity harp layers no longer drown the string layer.
+  sample the VM measures the effective envelope (`ADSR × C[macro volume]/C[start volume]`). The
+  initial attack/decay/sustain stays on the native ADSR; the **last hold plateau** before the
+  final ramp becomes the note's hold duration and the ramp itself becomes a native linear release.
+  The measured key-off fade is a fixed 20 ms (`$11`; the raw ADSR release word is a high-bit mode,
+  not a 56-second fade), while a macro `$0F` fade can be longer (e.g. 1.45 s for sample 34).
+  Fitting one decay across the whole trace was the "far too much release" bug: a 4.5 s string/pad
+  note faded from tick 0 instead of holding for its 2.7 s key-off wait and releasing for 1.8 s.
+  Segment velocity is `(volume/0x7F0000)^1.1`, so the hub's squared-velocity law matches the
+  engine's `C[vol]` curve (~x^2.2). This is why low-velocity harp layers no longer drown the
+  string layer.
 * The canonical AKAO-shaped model carries notes, programs, volume and pan for display and the
   registered N64 MML output. It is not byte-faithful to `_SNG`.
 * **Named limits, in the import report:** the VM runs control flow, sample starts, pitch and the
@@ -198,19 +203,21 @@ sample really ends while a looped sample keeps its voice alive.
 
 Measured against the recomp JS VM for `logo1` (same parsed 534 voices, correct per-tick tempo):
 the two implementations' `(track, sample-start tick, sample id)` multisets agree on **all 778**
-events — **0 missing, 0 extra**. The C++ release follows the measured driver's fixed 20 ms fade
-while the public JS renderer uses the raw release word; the sample-start agreement is independent
-of that envelope difference. The retail test pins the concrete beat:
+events — **0 missing, 0 extra**. The public JS renderer uses the raw ADSR release word for its
+tail, while the C++ renderer maps the measured hold plateau plus the fixed 20 ms key-off fade /
+macro volume-ramp release; the sample-start agreement is independent of that envelope difference.
+The retail test pins the concrete beat:
 
 ```
-logo1 track 13, first voice: sample 77 at tick 96 (120 ticks),
-                              sample 34 at tick 216 (1324 ticks), pitch 54.98
+logo1 track 13, first voice: sample 77 at tick 96 (120 ticks, raw ADSR),
+                              sample 34 at tick 216 (75 tick hold, 1.445 s release), pitch 54.98
 ```
 
 The test also checks `logo1` total 534 -> 778 segments and `fx.unresolvedOps == 0`. On the
 fixture-free synthetic cartridge the macro explicitly executes ADDNOTE +2 semitones/+50 cents,
 two StartSample calls around a 20 ms wait, a `$0F` ramp to zero over 100 ms and a `$11` release;
-the expected 4 hub segments and the second variant's native sustain envelope are asserted.
+the expected 4 hub segments and the second variant's held-level plus release-tail envelope are
+asserted.
 
 ### External logos-theme cross-check (not a gate)
 
@@ -219,8 +226,9 @@ track). It was decoded locally to WAV only for measurement and is not committed 
 oracle. The first-start-sample-only render scored high on coarse chroma (**0.930 at zero offset**,
 0.963 at +0.2 s) but used the wrong instruments (the attack sample repeated over the sustain).
 That is a warning not to use a coarse aggregate as the decision. After the VM flattening, the
-render has **RMS 0.097 vs 0.124** for the compressed YouTube file, aligned envelope correlation
-**0.580**, and 12-bin chroma **0.935 at zero offset / 0.952 at +0.2 s** (the YouTube file has a
+render after the corrected hold/release shape has **RMS 0.122 vs 0.124** for the compressed
+YouTube file, aligned envelope correlation **0.632**, and 12-bin chroma **0.958 at zero offset /
+0.975 at +0.2 s** (the YouTube file has a
 ~0.25 s lead-in). The sample start events now agree with the reference VM as recorded above;
 remaining perceptual differences are in the approximated per-voice volume/pan curves and
 controller records, not in which sample starts when.
@@ -237,7 +245,7 @@ build-ui\tests\n64_musyx.exe
 `tests/n64_musyx` always runs its fixture-free synthetic cartridge (envelope detection,
 `pool_SND`/`sdir_SND`/ADPCM, variable-length `_SNG` events, group program, SFX table, VIBRATO
 fine-cents law, the two-StartSample plus `$0F` ramp macro). With `AKSEQ_ROGUE_ROM` it additionally
-checks the retail counts above (15 fixture-free checks; 54 with the retail logo1 VM beats), that
+checks the retail counts above (15 fixture-free checks; 55 with the retail logo1 VM beats), that
 every planned MusyX note has a native sample, and renders 20 s through the real `N64Renderer`.
 `tests/n64_reverb` adds the Factor 5 REE impulse test (no wet before the 4-sample-aligned delay,
 unity tap on both channels, reset clears the ring).
