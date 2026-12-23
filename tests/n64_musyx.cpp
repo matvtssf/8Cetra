@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -252,16 +253,23 @@ int main() {
       check(!synthNotes.empty() && std::abs(synthNotes[0].pitch - 62.5) < 1e-6,
             "synthetic: $18 ADDNOTE +2 semitones / +50 cents reaches the hub pitch");
       bool rampVariant = false;
+      bool energyMatchedRelease = false;
       if (song.value.n64NativeBank != nullptr) {
         for (const auto& native : song.value.n64NativeBank->samples) {
           if (native.hasNativeEnvelope && native.releaseSeconds > 0.05 &&
               native.sustainLevel > 0.9) {
             rampVariant = true;
           }
+          if (native.hasNativeEnvelope && native.releaseSeconds > 0.035 &&
+              native.releaseSeconds < 0.08 && native.sustainLevel > 0.9) {
+            energyMatchedRelease = true;
+          }
         }
       }
       check(rampVariant,
             "synthetic: $0F fade keeps a held level and becomes a native release tail");
+      check(energyMatchedRelease,
+            "synthetic: $0F 100 ms ramp uses energy-matched release (~0.056 s, not full 0.10 s)");
       check(song.value.n64NativeBank != nullptr &&
                 !song.value.n64NativeBank->samples.empty() &&
                 song.value.n64NativeBank->samples[0].pcm.size() == 64,
@@ -290,6 +298,79 @@ int main() {
     check(!akseq::codec::n64::decodeMusyxAdpcm(std::vector<std::uint8_t>(256, 0), 0,
                                                0).size(),
           "synthetic: zero declared frames decode to no PCM");
+  }
+  // Synthetic check for STARTSAMPLE offsets (b0=0 fixed, b0=1 velocity-scaled) and SCALEVOLUME vol2.
+  {
+    auto rom2 = syntheticRom();
+    // Locate pool_SND and sdir_SND/samp_SND inside syntheticRom() (base = 0x200, cursor starts at 0x400).
+    // manifest entries: 0=dir, 1=test_SNG, 2=proj_SND, 3=pool_SND, 4=sdir_SND, 5=samp_SND
+    const std::size_t base = 0x200;
+    const std::size_t manifest = 0x300;
+    auto entryOffset = [&](int idx) -> std::size_t {
+      const std::size_t e = manifest + static_cast<std::size_t>(idx) * 32;
+      return base + ((std::uint32_t(rom2[e]) << 24) | (std::uint32_t(rom2[e + 1]) << 16) |
+                     (std::uint32_t(rom2[e + 2]) << 8) | rom2[e + 3]);
+    };
+    const std::size_t poolOff = entryOffset(3);
+    const std::size_t sdirOff = entryOffset(4);
+    const std::size_t sampOff = entryOffset(5);
+    // Grow samp_SND to hold 1024 frames (256-byte book + 16 * 0x28 bytes) and update sdir/manifest.
+    const std::uint32_t frames = 1024;
+    const std::uint32_t newSampSize = 256 + 16 * 0x28;
+    const std::uint32_t oldSampOff = static_cast<std::uint32_t>(sampOff - base);
+    if (rom2.size() < sampOff + newSampSize) rom2.resize(sampOff + newSampSize, 0);
+    // Manifest entry 5 size
+    put32(rom2, manifest + 5 * 32 + 4, newSampSize);
+    (void)oldSampOff;
+    // Update sdir entry 0: non-looped, 1024 frames
+    put32(rom2, sdirOff + 12, frames);
+    put32(rom2, sdirOff + 16, 0);
+    put32(rom2, sdirOff + 20, 0);
+    // Rewrite macro 1 commands:
+    //   0: SCALEVOLUME vol = 32 (b2=0, b1=32)
+    //   1: SCALEVOLUME vol = vol2 * 127/127 (b2=127, b1=0, vol2 flag = 1) -> restores 100
+    //   2: STARTSAMPLE smp 1, b0=0, off=100 (fixed -> 1024 - 100 = 924 frames)
+    //   3: WAIT 20 ms
+    //   4: STARTSAMPLE smp 1, b0=1, off=1024 (at vol=100: 27*1024/127=217 -> bucket 256 -> 768 frames)
+    //   5: WAIT 20 ms
+    //   6: END
+    const std::array<std::array<std::uint8_t, 8>, 11> cmds{{
+        {0, 32, 0, 0x0D, 0, 0, 0, 0},
+        {0, 0, 127, 0x0D, 0, 0, 1, 0},
+        {0, 0, 1, 0x10, 0, 0, 0, 100},
+        {0, 0, 0, 0x07, 0, 20, 1, 0},
+        {1, 0, 1, 0x10, 0, 0, 0x04, 0x00},
+        {0, 0, 0, 0x07, 0, 20, 1, 0},
+        {0, 0, 0, 0x00, 0, 0, 0, 0},
+        {0, 0, 0, 0x00, 0, 0, 0, 0},
+        {0, 0, 0, 0x00, 0, 0, 0, 0},
+        {0, 0, 0, 0x00, 0, 0, 0, 0},
+        {0, 0, 0, 0x00, 0, 0, 0, 0},
+    }};
+    for (std::size_t i = 0; i < cmds.size(); ++i) {
+      for (std::size_t j = 0; j < 8; ++j) rom2[poolOff + 24 + i * 8 + j] = cmds[i][j];
+    }
+    akseq::driver::ImportOptions opt;
+    opt.sourceSlot = 0;
+    opt.sourceSlotKind = akseq::collection::SongKind::Music;
+    auto res = akseq::codec::n64::importMusyxRom(rom2, opt);
+    check(res.ok(), "synthetic offsets/vol2: imports");
+    if (res.ok() && res.value.n64NativeBank != nullptr && !res.value.hubScore.tracks.empty()) {
+      const auto& t = res.value.hubScore.tracks[0];
+      check(t.notes.size() == 4, "synthetic offsets/vol2: 4 segments");
+      // First note starts with vel=100 restored via vol2 flag -> velocity = (100/127)^1.1 ≈ 0.768
+      const double expectedVel = std::pow(100.0 / 127.0, 1.1);
+      check(!t.notes.empty() && std::abs(t.notes[0].velocity - expectedVel) < 0.02,
+            "synthetic offsets/vol2: SCALEVOLUME vol2 restores incoming velocity");
+      bool sawFixedSlice = false;
+      bool sawVarSlice = false;
+      for (const auto& ns : res.value.n64NativeBank->samples) {
+        if (ns.pcm.size() == 924) sawFixedSlice = true;
+        if (ns.pcm.size() == 768) sawVarSlice = true;
+      }
+      check(sawFixedSlice, "synthetic offsets/vol2: STARTSAMPLE b0=0 slices exact offset (1024-100=924)");
+      check(sawVarSlice, "synthetic offsets/vol2: STARTSAMPLE b0=1 slices bucketed offset (1024-256=768)");
+    }
   }
   const char* env = std::getenv("AKSEQ_ROGUE_ROM");
   std::vector<std::uint8_t> rom = env != nullptr ? readFile(env) : readFile(
@@ -583,7 +664,15 @@ int main() {
       opt.sourceSlot = logo;
       opt.sourceSlotKind = akseq::collection::SongKind::Music;
       akseq::codec::n64::MusyxEffects fx;
+      const auto t0 = std::chrono::steady_clock::now();
       auto song = akseq::codec::n64::importMusyxRom(rom, opt, &fx);
+      const auto t1 = std::chrono::steady_clock::now();
+      auto songRepeat = akseq::codec::n64::importMusyxRom(rom, opt);
+      const auto t2 = std::chrono::steady_clock::now();
+      const double firstMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+      const double repeatMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+      std::printf("logo1 timing: import=%.1f ms, repeat=%.1f ms, arts=%zu\n",
+                  firstMs, repeatMs, song.ok() ? song.value.bank.articulations.size() : 0);
       check(song.ok(), "logo1 imports");
       if (song.ok()) {
         std::size_t total = 0;
@@ -618,10 +707,11 @@ int main() {
             const auto* native = envIndex >= 0
                                      ? &song.value.n64NativeBank->samples[static_cast<std::size_t>(envIndex)]
                                      : nullptr;
-            check(native != nullptr && native->releaseSeconds > 1.0 &&
+            check(native != nullptr && native->releaseSeconds > 0.65 &&
+                      native->releaseSeconds < 1.05 &&
                       std::abs(native->attackSeconds - 0.0871) < 0.002 &&
                       native->sustainLevel > 0.99,
-                  "logo1 sample34 holds at full level then releases over ~1.45 s (not a decay from tick 0)");
+                  "logo1 sample34 holds at full level then uses energy-matched release (~0.80 s)");
           }
         }
       }

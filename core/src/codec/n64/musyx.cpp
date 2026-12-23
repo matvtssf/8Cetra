@@ -9,6 +9,7 @@
 
 #include "akseq/driver/driver.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/loop_alignment.h"
 
 #include <zlib.h>
 
@@ -20,6 +21,8 @@
 #include <cstdio>
 #include <limits>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -704,7 +707,7 @@ MacroInitialPitch macroInitialPitch(const std::vector<std::uint8_t>& data, int e
     if (op.op == 0x00 || op.op == 0x04 || op.op == 0x07) break;
     if (op.op != 0x18 && op.op != 0x19 && op.op != 0x1A) continue;
     const int base = op.op == 0x19 ? 0 : (op.op == 0x18 && op.b0 == 0 ? current : entryNote);
-    current = std::clamp((base + s8(op.b2)) & 0xFF, 0, 127);
+    current = std::clamp(base + s8(op.b2), 0, 127);
     out.detuneCents = s8(op.b1);
   }
   out.semitoneOffset = current - entryNote;
@@ -847,6 +850,7 @@ struct ResolvedVoice {
   double vmAttack = 0.0, vmDecay = 0.0, vmSustain = 1.0, vmPeak = 1.0;
   double vmRelease = 0.020;
   int vmHoldTicks = -1;
+  std::uint32_t vmStartOffset = 0;
 };
 
 std::vector<ResolvedVoice> resolveVoice(const Pool& pool, std::uint16_t target, int note,
@@ -964,6 +968,192 @@ struct TrackBuild {
   std::vector<ControlBuild> controls;
 };
 
+struct CachedMusyxRom {
+  std::uint64_t size = 0;
+  std::uint64_t fingerprint = 0;
+  RomAssets ra;
+  std::vector<std::uint8_t> poolBytes;
+  std::vector<std::uint8_t> projBytes;
+  std::vector<std::uint8_t> sdirBytes;
+  std::vector<std::uint8_t> sampBytes;
+  std::vector<SdirEntry> sdir;
+  Pool pool;
+  Project project;
+  std::vector<SongRow> rows;
+
+  struct EncodedSpu {
+    std::vector<std::uint8_t> blocks;
+    std::uint32_t loopBlock = 0;
+    std::uint32_t storedRateHz = 44100;
+    int semitoneShift = 0;
+    int centsShift = 0;
+  };
+
+  std::mutex mtx;
+  std::unordered_map<std::string, std::vector<std::uint8_t>> songAssets;
+  std::unordered_map<int, std::vector<std::int16_t>> decodedPcm;
+  std::unordered_map<std::uint64_t, EncodedSpu> encodedSpu;
+};
+
+std::uint64_t romFingerprint(Bytes rom) noexcept {
+  std::uint64_t h = 14695981039346656037ull;
+  auto mix = [&](std::uint8_t b) {
+    h ^= b;
+    h *= 1099511628211ull;
+  };
+  const std::uint64_t sz = static_cast<std::uint64_t>(rom.size());
+  for (int i = 0; i < 8; ++i) mix(static_cast<std::uint8_t>((sz >> (i * 8)) & 0xFFu));
+  const std::size_t edge = std::min<std::size_t>(4096, rom.size());
+  for (std::size_t i = 0; i < edge; ++i) mix(rom[i]);
+  if (rom.size() > edge) {
+    const std::size_t step = std::max<std::size_t>(1, rom.size() / 64);
+    for (std::size_t p = 0; p < rom.size(); p += step) {
+      const std::size_t chunk = std::min<std::size_t>(16, rom.size() - p);
+      for (std::size_t i = 0; i < chunk; ++i) mix(rom[p + i]);
+    }
+    const std::size_t tail = rom.size() - edge;
+    for (std::size_t i = 0; i < edge; ++i) mix(rom[tail + i]);
+  }
+  return h;
+}
+
+std::uint64_t sampleSpuKey(int sampleId, std::uint32_t startOffset) noexcept {
+  return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(sampleId)) << 32) | startOffset;
+}
+
+struct SlicedPcm {
+  std::vector<std::int16_t> pcm;
+  bool looped = false;
+  std::uint32_t loopStart = 0;
+  std::uint32_t loopEnd = 0;
+};
+
+SlicedPcm sliceSamplePcm(const std::vector<std::int16_t>& pcm, const SdirEntry& sd,
+                         std::uint32_t startOffset) {
+  SlicedPcm out;
+  const bool looped = sd.loopLength > 1 && sd.loopStart < pcm.size() &&
+                      sd.loopStart + sd.loopLength <= pcm.size();
+  const std::uint32_t loopStart = looped ? sd.loopStart : 0;
+  const std::uint32_t loopEnd = looped ? sd.loopStart + sd.loopLength : 0;
+  if (startOffset == 0 || pcm.empty()) {
+    out.pcm = pcm;
+    out.looped = looped;
+    out.loopStart = loopStart;
+    out.loopEnd = loopEnd;
+    return out;
+  }
+  const std::size_t off = std::min<std::size_t>(startOffset, pcm.size() - 1);
+  if (!looped) {
+    out.pcm.assign(pcm.begin() + static_cast<std::ptrdiff_t>(off), pcm.end());
+    out.looped = false;
+    out.loopStart = 0;
+    out.loopEnd = 0;
+    return out;
+  }
+  if (off < loopStart) {
+    out.pcm.assign(pcm.begin() + static_cast<std::ptrdiff_t>(off), pcm.end());
+    out.looped = true;
+    out.loopStart = static_cast<std::uint32_t>(loopStart - off);
+    out.loopEnd = static_cast<std::uint32_t>(loopEnd - off);
+    return out;
+  }
+  const std::size_t loopLen = static_cast<std::size_t>(loopEnd - loopStart);
+  const std::size_t pos = static_cast<std::size_t>(loopStart) +
+                          ((off - static_cast<std::size_t>(loopStart)) % loopLen);
+  out.pcm.reserve(loopLen);
+  out.pcm.insert(out.pcm.end(), pcm.begin() + static_cast<std::ptrdiff_t>(pos),
+                 pcm.begin() + static_cast<std::ptrdiff_t>(loopEnd));
+  out.pcm.insert(out.pcm.end(), pcm.begin() + static_cast<std::ptrdiff_t>(loopStart),
+                 pcm.begin() + static_cast<std::ptrdiff_t>(pos));
+  out.looped = true;
+  out.loopStart = 0;
+  out.loopEnd = static_cast<std::uint32_t>(out.pcm.size());
+  return out;
+}
+
+base::Result<std::shared_ptr<CachedMusyxRom>> loadOrGetCachedRom(Bytes rom) {
+  static std::mutex cacheMutex;
+  static std::shared_ptr<CachedMusyxRom> cached;
+  const std::uint64_t fp = romFingerprint(rom);
+  const std::uint64_t sz = static_cast<std::uint64_t>(rom.size());
+  {
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    if (cached != nullptr && cached->size == sz && cached->fingerprint == fp) {
+      return {.value = cached, .error = {}};
+    }
+  }
+  auto ra = parseRomAssets(rom);
+  if (!ra.ok()) return fail<std::shared_ptr<CachedMusyxRom>>(ra.error.code, ra.error.detail);
+  auto entry = std::make_shared<CachedMusyxRom>();
+  entry->size = sz;
+  entry->fingerprint = fp;
+  entry->ra = std::move(ra.value);
+  auto poolRes = readAsset(rom, entry->ra, entry->ra.assets[entry->ra.byPath.at("data/sound/pool_SND")]);
+  if (!poolRes.ok()) return fail<std::shared_ptr<CachedMusyxRom>>(poolRes.error.code, poolRes.error.detail);
+  auto projRes = readAsset(rom, entry->ra, entry->ra.assets[entry->ra.byPath.at("data/sound/proj_SND")]);
+  if (!projRes.ok()) return fail<std::shared_ptr<CachedMusyxRom>>(projRes.error.code, projRes.error.detail);
+  auto sdirRes = readAsset(rom, entry->ra, entry->ra.assets[entry->ra.byPath.at("data/sound/sdir_SND")]);
+  if (!sdirRes.ok()) return fail<std::shared_ptr<CachedMusyxRom>>(sdirRes.error.code, sdirRes.error.detail);
+  auto sampRes = readAsset(rom, entry->ra, entry->ra.assets[entry->ra.byPath.at("data/sound/samp_SND")]);
+  if (!sampRes.ok()) return fail<std::shared_ptr<CachedMusyxRom>>(sampRes.error.code, sampRes.error.detail);
+  entry->poolBytes = std::move(poolRes.value);
+  entry->projBytes = std::move(projRes.value);
+  entry->sdirBytes = std::move(sdirRes.value);
+  entry->sampBytes = std::move(sampRes.value);
+  entry->sdir = parseSdir(entry->sdirBytes);
+  entry->pool = parsePool(entry->poolBytes);
+  entry->project = parseProject(entry->projBytes);
+  entry->rows = songRows(rom, entry->ra);
+  {
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    cached = entry;
+  }
+  return {.value = std::move(entry), .error = {}};
+}
+
+std::vector<std::int16_t> getDecodedPcm(const std::shared_ptr<CachedMusyxRom>& cache,
+                                        const SdirEntry& sd) {
+  {
+    std::lock_guard<std::mutex> lock(cache->mtx);
+    if (const auto it = cache->decodedPcm.find(sd.id); it != cache->decodedPcm.end()) {
+      return it->second;
+    }
+  }
+  std::vector<std::int16_t> pcm = decodeMusyxAdpcm(cache->sampBytes, sd.offset, sd.frames);
+  {
+    std::lock_guard<std::mutex> lock(cache->mtx);
+    auto [it, inserted] = cache->decodedPcm.emplace(sd.id, std::move(pcm));
+    return it->second;
+  }
+}
+
+CachedMusyxRom::EncodedSpu getEncodedSpu(const std::shared_ptr<CachedMusyxRom>& cache,
+                                         const SdirEntry& sd, std::uint32_t startOffset,
+                                         const SlicedPcm& sliced) {
+  const std::uint64_t key = sampleSpuKey(sd.id, startOffset);
+  {
+    std::lock_guard<std::mutex> lock(cache->mtx);
+    if (const auto it = cache->encodedSpu.find(key); it != cache->encodedSpu.end()) {
+      return it->second;
+    }
+  }
+  const std::int64_t loop =
+      sliced.looped ? static_cast<std::int64_t>(sliced.loopStart) : -1;
+  const play::AdpcmStream encoded = play::encodeSpuAdpcm(sliced.pcm, loop);
+  const play::RateTuningShift rateShift = play::rateTuningShift(static_cast<double>(sd.rate));
+  CachedMusyxRom::EncodedSpu out;
+  out.blocks = encoded.blocks;
+  out.loopBlock = static_cast<std::uint32_t>(encoded.loopBlock);
+  out.storedRateHz = sd.rate;
+  out.semitoneShift = rateShift.semitones;
+  out.centsShift = rateShift.cents;
+  {
+    std::lock_guard<std::mutex> lock(cache->mtx);
+    auto [it, inserted] = cache->encodedSpu.emplace(key, std::move(out));
+    return it->second;
+  }
+}
+
 struct ReverbTapDebug {};
 
 }  // namespace
@@ -1058,33 +1248,26 @@ bool looksLikeMusyxRom(Bytes rom) noexcept {
 }
 
 base::Result<MusyxRomSummary> summarizeMusyxRom(Bytes rom) {
-  auto ra = parseRomAssets(rom);
-  if (!ra.ok()) return fail<MusyxRomSummary>(ra.error.code, ra.error.detail);
-  auto song = readAsset(rom, ra.value, ra.value.assets[ra.value.byPath.at("data/sound/proj_SND")]);
-  if (!song.ok()) return fail<MusyxRomSummary>(song.error.code, song.error.detail);
-  auto poolBytes = readAsset(rom, ra.value, ra.value.assets[ra.value.byPath.at("data/sound/pool_SND")]);
-  if (!poolBytes.ok()) return fail<MusyxRomSummary>(poolBytes.error.code, poolBytes.error.detail);
-  auto sdirBytes = readAsset(rom, ra.value, ra.value.assets[ra.value.byPath.at("data/sound/sdir_SND")]);
-  if (!sdirBytes.ok()) return fail<MusyxRomSummary>(sdirBytes.error.code, sdirBytes.error.detail);
-  const Project project = parseProject(song.value);
+  auto cached = loadOrGetCachedRom(rom);
+  if (!cached.ok()) return fail<MusyxRomSummary>(cached.error.code, cached.error.detail);
+  const CachedMusyxRom& c = *cached.value;
   MusyxRomSummary out;
-  out.songCount = static_cast<int>(songRows(rom, ra.value).size());
-  out.sfxCount = static_cast<int>(project.sfx.size());
-  out.sampleCount = static_cast<int>(parseSdir(sdirBytes.value).size());
-  out.macroCount = static_cast<int>(parsePool(poolBytes.value).macros.size());
-  out.groupCount = static_cast<int>(project.groups.size());
+  out.songCount = static_cast<int>(c.rows.size());
+  out.sfxCount = static_cast<int>(c.project.sfx.size());
+  out.sampleCount = static_cast<int>(c.sdir.size());
+  out.macroCount = static_cast<int>(c.pool.macros.size());
+  out.groupCount = static_cast<int>(c.project.groups.size());
   return {.value = std::move(out), .error = {}};
 }
 
 base::Result<collection::SongCatalog> musyxRomCatalogue(Bytes rom) {
   collection::SongCatalog cat;
   cat.driverId = std::string(kMusyxSourceDriverId);
-  auto ra = parseRomAssets(rom);
-  if (!ra.ok()) return fail<collection::SongCatalog>(ra.error.code, ra.error.detail);
-  auto projectBytes = readAsset(rom, ra.value, ra.value.assets[ra.value.byPath.at("data/sound/proj_SND")]);
-  if (!projectBytes.ok()) return fail<collection::SongCatalog>(projectBytes.error.code, projectBytes.error.detail);
-  const Project project = parseProject(projectBytes.value);
-  const auto rows = songRows(rom, ra.value);
+  auto cached = loadOrGetCachedRom(rom);
+  if (!cached.ok()) return fail<collection::SongCatalog>(cached.error.code, cached.error.detail);
+  const CachedMusyxRom& c = *cached.value;
+  const Project& project = c.project;
+  const auto& rows = c.rows;
   cat.report.push_back("MusyX: " + std::to_string(rows.size()) + " song(s), " +
                        std::to_string(project.sfx.size()) + " sound effect(s); format findings credited to "
                        "MikeSemicolonD/RogueSquadron64Recomp (GPL-3.0)");
@@ -1093,8 +1276,8 @@ base::Result<collection::SongCatalog> musyxRomCatalogue(Bytes rom) {
     row.kind = collection::SongKind::Music;
     row.title = humanSongName(rows[i].name);
     row.sourceIndex = static_cast<int>(i);
-    const Asset& a = ra.value.assets[ra.value.byPath.at(rows[i].assetPath)];
-    row.address = ra.value.base + a.offset;
+    const Asset& a = c.ra.assets[c.ra.byPath.at(rows[i].assetPath)];
+    row.address = c.ra.base + a.offset;
     row.length = a.size;
     cat.music.push_back(std::move(row));
   }
@@ -1148,6 +1331,8 @@ const SdirEntry* findSample(const std::vector<SdirEntry>& samples, int id) {
 struct MusyxVmStart {
   double timeSec = 0.0;
   int sampleId = -1;
+  std::uint32_t startOffset = 0;
+  bool startOffsetVariable = false;
   double pitch = 60.0;
   int volume = 0;  // 16.16, 0..0x7F0000 (before the engine's C[] curve)
   int pan = 64;
@@ -1242,7 +1427,8 @@ MusyxVmTrace runMusyxMacroVm(const Pool& pool, const std::vector<SdirEntry>& sdi
   std::optional<AdsrEntry> adsr;
   { const auto m = pool.macros.find(static_cast<std::uint16_t>(options.macro)); if (m == pool.macros.end()) return out; }
 
-  int vol = options.velocity << 16;
+  const int vol2 = options.velocity << 16;
+  int vol = vol2;
   int pan = (options.pan & 0x80 ? 0x80 : options.pan) << 16;
   int note = options.note;
   int detune = 0;
@@ -1324,7 +1510,16 @@ MusyxVmTrace runMusyxMacroVm(const Pool& pool, const std::vector<SdirEntry>& sdi
             pcMacro = static_cast<int>(w0 >> 16); pcStep = static_cast<int>(w1 & 0xFFFFu);
           } break;
         case 0x0C: loadAdsr(static_cast<int>((w0 >> 8) & 0xFFFFu), &adsr); break;
-        case 0x0D: vol = clamp64((static_cast<std::int64_t>(vol) * b2 >> 7) + (static_cast<std::int64_t>(b1) << 16), 0x7F0000); break;
+        case 0x0D: {
+          const int baseVol = ((w1 >> 8) & 0xFFu) != 0 ? vol2 : vol;
+          vol = clamp64((static_cast<std::int64_t>(baseVol) * b2 >> 7) +
+                            (static_cast<std::int64_t>(b1) << 16),
+                        0x7F0000);
+          if (!out.starts.empty() && out.starts.back().timeSec == tNow) {
+            out.starts.back().volume = vol;
+          }
+          break;
+        }
         case 0x0E: {
           const int t = static_cast<int>(((w0 >> 16) & 0xFFFFu) * 256u);
           const int a = b2 << 16;
@@ -1346,19 +1541,32 @@ MusyxVmTrace runMusyxMacroVm(const Pool& pool, const std::vector<SdirEntry>& sdi
           const int id = static_cast<int>((w0 >> 8) & 0xFFFFu);
           const SdirEntry* sd = findSample(sdir, id);
           if (sd != nullptr) {
-            int off = static_cast<int>(w1 < sd->frames ? w1 : 0u);
-            if (b0) off = std::min<int>(static_cast<int>(sd->frames > 0 ? sd->frames - 1 : 0),
-                                         static_cast<int>((static_cast<std::int64_t>(127 - (vol >> 16)) * w1) / 127));
+            const int maxFrame = sd->frames > 0 ? static_cast<int>(sd->frames - 1) : 0;
+            std::int64_t rawOff = 0;
+            if (b0 == 0) {
+              rawOff = static_cast<std::int64_t>(w1);
+            } else if (b0 == 1) {
+              rawOff = (static_cast<std::int64_t>(127 - (vol >> 16)) *
+                        static_cast<std::int64_t>(w1)) /
+                       127;
+            } else if (b0 == 2) {
+              rawOff = (static_cast<std::int64_t>(vol >> 16) * static_cast<std::int64_t>(w1)) / 127;
+            } else {
+              rawOff = static_cast<std::int64_t>(w1);
+            }
+            const int off = static_cast<int>(std::clamp<std::int64_t>(rawOff, 0, maxFrame));
             sample = sd;
             sampleEver = true;
             sampleAlive = true;
-            samplePos = std::max(0, off);
+            samplePos = off;
             stage = adsr.has_value() ? Stage::Attack : Stage::Sustain;
             env = adsr.has_value() ? 0.0 : 1.0;
             envT = 0.0;
             MusyxVmStart st;
             st.timeSec = tNow;
             st.sampleId = id;
+            st.startOffset = static_cast<std::uint32_t>(off);
+            st.startOffsetVariable = (b0 != 0);
             st.pitch = static_cast<double>(note) + detune / 100.0;
             st.volume = vol;
             st.pan = pan >> 16;
@@ -1373,7 +1581,7 @@ MusyxVmTrace runMusyxMacroVm(const Pool& pool, const std::vector<SdirEntry>& sdi
         case 0x12: stopReq = true; break;
         case 0x18: case 0x19: case 0x1A: {
           const int base = op == 0x19 ? 0 : (op == 0x18 && b0 == 0 ? note : options.note);
-          note = std::clamp((base + b2) & 0xFF, 0, 127);
+          note = std::clamp(base + sq(b2), 0, 127);
           detune = sq(b1);
           startWait(0, w1);
           break;
@@ -1564,7 +1772,18 @@ MusyxVmTrace runMusyxMacroVm(const Pool& pool, const std::vector<SdirEntry>& sdi
         st.fitDecay = std::max(0.0, st.adsr.decay / 1000.0);
       }
     }
-    st.fitRelease = std::max(0.020, totalEnd - st.fitHold);
+    const double rawRelease = std::max(0.020, totalEnd - st.fitHold);
+    double energy = 0.0;
+    for (std::size_t i = holdAt; i + 1 < st.envelope.size(); ++i) {
+      const double dt = st.envelope[i + 1].first - st.envelope[i].first;
+      if (dt <= 0.0) continue;
+      const double y1 = st.envelope[i].second;
+      const double y2 = st.envelope[i + 1].second;
+      energy += 0.5 * (y1 * y1 + y2 * y2) * dt;
+    }
+    const double y0 = st.envelope[holdAt].second;
+    const double effectiveRelease = (y0 > 1e-9) ? (3.0 * energy / (y0 * y0)) : 0.020;
+    st.fitRelease = std::clamp(effectiveRelease, 0.020, rawRelease);
   }
   (void)vib; (void)priority; (void)bendRangeDown; (void)bendRangeUp; (void)age; (void)ageSpeed; (void)unresolved;
   return out;
@@ -1590,28 +1809,34 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
   result.versionText = "Factor 5 MusyX (Rogue Squadron N64)";
   result.bankLabel = "MusyX pool_SND / samp_SND";
 
-  auto raResult = parseRomAssets(rom);
-  if (!raResult.ok()) return fail<ImportedSong>(raResult.error.code, raResult.error.detail);
-  const RomAssets& ra = raResult.value;
+  auto cachedResult = loadOrGetCachedRom(rom);
+  if (!cachedResult.ok()) {
+    return fail<ImportedSong>(cachedResult.error.code, cachedResult.error.detail);
+  }
+  const std::shared_ptr<CachedMusyxRom>& cache = cachedResult.value;
+  const RomAssets& ra = cache->ra;
   const auto assetBytes = [&](const std::string& path, std::vector<std::uint8_t>* out) -> bool {
+    {
+      std::lock_guard<std::mutex> lock(cache->mtx);
+      if (const auto it = cache->songAssets.find(path); it != cache->songAssets.end()) {
+        *out = it->second;
+        return true;
+      }
+    }
     const auto found = ra.byPath.find(path);
     if (found == ra.byPath.end()) return false;
     auto bytes = readAsset(rom, ra, ra.assets[found->second]);
     if (!bytes.ok()) return false;
-    *out = std::move(bytes.value);
+    *out = bytes.value;
+    {
+      std::lock_guard<std::mutex> lock(cache->mtx);
+      cache->songAssets.emplace(path, std::move(bytes.value));
+    }
     return true;
   };
-  std::vector<std::uint8_t> poolBytes, projBytes, sdirBytes, sampBytes;
-  if (!assetBytes("data/sound/pool_SND", &poolBytes) ||
-      !assetBytes("data/sound/proj_SND", &projBytes) ||
-      !assetBytes("data/sound/sdir_SND", &sdirBytes) ||
-      !assetBytes("data/sound/samp_SND", &sampBytes)) {
-    return fail<ImportedSong>(Code::CorruptHeader,
-                              "MusyX: one of pool_SND/proj_SND/sdir_SND/samp_SND failed to decode");
-  }
-  const std::vector<SdirEntry> sdir = parseSdir(sdirBytes);
-  const Pool pool = parsePool(poolBytes);
-  const Project project = parseProject(projBytes);
+  const std::vector<SdirEntry>& sdir = cache->sdir;
+  const Pool& pool = cache->pool;
+  const Project& project = cache->project;
   MusyxEffects fx;
 
   const bool sfx = options.sourceSlotKind == collection::SongKind::SoundEffect;
@@ -1661,7 +1886,7 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
     // SFX have no sequence file: use a default tempo.
     song.bpm = 120;
   } else {
-    const std::vector<SongRow> rows = songRows(rom, ra);
+    const std::vector<SongRow>& rows = cache->rows;
     if (options.sourceSlot < 0 || static_cast<std::size_t>(options.sourceSlot) >= rows.size()) {
       return fail<ImportedSong>(Code::UnsupportedValue,
                                 "MusyX: song slot " + std::to_string(options.sourceSlot) +
@@ -1851,7 +2076,12 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
         if (trace.starts.size() > 1) ++vmExtraVoices;
         for (std::size_t i = 0; i < trace.starts.size(); ++i) {
           const MusyxVmStart& st = trace.starts[i];
-          if (st.sampleId < 0 || findSample(sdir, st.sampleId) == nullptr) continue;
+          const SdirEntry* sd = findSample(sdir, st.sampleId);
+          if (st.sampleId < 0 || sd == nullptr) continue;
+          std::uint32_t segOffset = st.startOffset;
+          if (st.startOffsetVariable && sd->frames > 0) {
+            segOffset = std::min<std::uint32_t>((segOffset + 128u) & ~255u, sd->frames - 1);
+          }
           NoteBuild sn;
           sn.tick = nb.tick + static_cast<std::uint32_t>(std::max(0L, std::lround(st.timeSec * tickRate)));
           const double endSec = i + 1 < trace.starts.size() ? trace.starts[i + 1].timeSec : trace.endSec;
@@ -1875,6 +2105,7 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
           nv.vmHoldTicks = st.fitHold >= 0.0
                                ? static_cast<int>(std::max(1L, std::lround(st.fitHold * tickRate)))
                                : -1;
+          nv.vmStartOffset = segOffset;
           nv.velocity = sn.velocity;
           sn.voices.push_back(std::move(nv));
           stb.notes.push_back(std::move(sn));
@@ -1891,31 +2122,31 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
                      " voice(s) with more than one StartSample, " + std::to_string(vmSilentVoices) +
                      " silent path(s)");
 
-  using ArtKey = std::tuple<int, int, int, int, int, int, int>;
+  using ArtKey = std::tuple<int, int, int, int, int, int, std::uint32_t>;
   std::map<ArtKey, int> artMap;
   std::vector<int> artToMacro;
   struct ArtVariant {
     int macro = 0, sample = -1;
-    double attack = 0.0, decay = 0.0, sustain = 1.0, peak = 1.0;
+    double attack = 0.0, decay = 0.0, sustain = 1.0;
     double release = 0.020;
+    std::uint32_t startOffset = 0;
   };
   std::vector<ArtVariant> artVariant;
   for (const TrackBuild& tb : builds) {
     for (const NoteBuild& nb : tb.notes) {
       for (const ResolvedVoice& v : nb.voices) {
         if (!v.vm) continue;
-        const int a = static_cast<int>(std::lround(v.vmAttack * 1000.0));
-        const int d = static_cast<int>(std::lround(v.vmDecay * 1000.0));
-        const int s = static_cast<int>(std::lround(v.vmSustain * 10000.0));
-        const int pk = static_cast<int>(std::lround(v.vmPeak * 1000.0));
+        const int a = static_cast<int>(std::lround(v.vmAttack * 200.0));   // 5 ms bucket
+        const int d = static_cast<int>(std::lround(v.vmDecay * 200.0));    // 5 ms bucket
+        const int s = static_cast<int>(std::lround(v.vmSustain * 100.0));  // 1% bucket
         const int rel = static_cast<int>(std::lround(v.vmRelease * 20.0));  // 50 ms bucket
-        const ArtKey key{v.macro, v.vmSample, a, d, s, pk, rel};
+        const ArtKey key{v.macro, v.vmSample, a, d, s, rel, v.vmStartOffset};
         if (!artMap.count(key)) {
           const int index = static_cast<int>(artToMacro.size());
           artMap.emplace(key, index);
           artToMacro.push_back(v.macro);
-          artVariant.push_back({v.macro, v.vmSample, v.vmAttack, v.vmDecay, v.vmSustain, v.vmPeak,
-                                v.vmRelease});
+          artVariant.push_back({v.macro, v.vmSample, v.vmAttack, v.vmDecay, v.vmSustain,
+                                v.vmRelease, v.vmStartOffset});
         }
       }
     }
@@ -1928,7 +2159,6 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
   result.bank.sourceDriverId = result.sourceDriverId;
   result.instrumentModel = {};
   auto native = std::make_shared<N64NativeBank>();
-  std::unordered_map<int, std::vector<std::int16_t>> pcmCache;
   std::unordered_map<int, MacroVibrato> vibratoCache;
   std::unordered_map<int, std::uint32_t> naturalTicksCache;
   std::vector<std::optional<AdsrEntry>> artAdsr;
@@ -1936,8 +2166,13 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
   double defaultTickRate = std::floor(static_cast<double>(song.bpm) * 6.4);
   if (defaultTickRate <= 0.0) defaultTickRate = 768.0;
   std::set<int> scannedMacros;
-  struct EncodedSampleRow { std::uint32_t spuStart = 0, spuLoop = 0; };
-  std::unordered_map<int, EncodedSampleRow> encodedCache;
+  struct EncodedSampleRow {
+    std::uint32_t spuStart = 0, spuLoop = 0;
+    std::uint32_t storedRateHz = 44100;
+    int semitoneShift = 0;
+    int centsShift = 0;
+  };
+  std::unordered_map<std::uint64_t, EncodedSampleRow> encodedCache;
   for (std::size_t a = 0; a < artVariant.size(); ++a) {
     const ArtVariant& av = artVariant[a];
     const int macroId = av.macro;
@@ -1947,20 +2182,16 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
       return fail<ImportedSong>(Code::UnsupportedValue,
                                 "MusyX: macro " + std::to_string(macroId) + " starts an unknown sample");
     }
-    auto pcmIt = pcmCache.find(sd->id);
-    if (pcmIt == pcmCache.end()) {
-      pcmIt = pcmCache.emplace(sd->id, decodeMusyxAdpcm(sampBytes, sd->offset, sd->frames)).first;
-    }
-    const std::vector<std::int16_t>& pcm = pcmIt->second;
+    const std::vector<std::int16_t> basePcm = getDecodedPcm(cache, *sd);
+    const SlicedPcm sliced = sliceSamplePcm(basePcm, *sd, av.startOffset);
     N64NativeSample ns;
-    ns.pcm = pcm;
+    ns.pcm = sliced.pcm;
     ns.sourceRateHz = sd->rate;
     ns.rootKey = sd->root;
     ns.rootKeyFull = sd->root;
-    ns.looped = sd->loopLength > 1 && sd->loopStart < pcm.size() &&
-                sd->loopStart + sd->loopLength <= pcm.size();
-    ns.loopStartSamples = ns.looped ? sd->loopStart : 0;
-    ns.loopEndSamples = ns.looped ? sd->loopStart + sd->loopLength : 0;
+    ns.looped = sliced.looped;
+    ns.loopStartSamples = sliced.loopStart;
+    ns.loopEndSamples = sliced.loopEnd;
     // Effective envelope measured by the VM (ADSR x macro volume ramp fit), not the raw ADSR alone:
     // e.g. macro 112's second sample starts with attack 100 ms and then its $0F ramp fades the
     // voice to zero over 1500 ms. The final ramp becomes the native release; key-off $11 alone is
@@ -1972,31 +2203,26 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
     ns.releaseSeconds = std::max(0.020, av.release);
     ns.releaseHolds = false;
     // The canonical bank also gets a real PSX-ADPCM copy for the generic Player and the bank-driven
-    // tools. The native N64 path continues to sound ns.pcm directly (N64NativeBank below), so this
-    // copy never becomes a second source for N64Renderer.
-    // Envelope variants of the same source sample share one encoded SPU row and one native PCM
-    // copy. Without this cache a fitted envelope per note re-encoded the same sample dozens of
-    // times and made the import test take tens of seconds.
-    std::uint32_t spuStart = 0, spuLoop = 0;
-    if (const auto cached = encodedCache.find(sd->id); cached != encodedCache.end()) {
-      spuStart = cached->second.spuStart;
-      spuLoop = cached->second.spuLoop;
+    // tools. Encode at the sample's native rate with rateTuningShift so no 44.1 kHz resample is
+    // needed, and cache the encoded blocks in CachedMusyxRom across imports.
+    const std::uint64_t spuKey = sampleSpuKey(sd->id, av.startOffset);
+    EncodedSampleRow spuRow;
+    if (const auto cached = encodedCache.find(spuKey); cached != encodedCache.end()) {
+      spuRow = cached->second;
     } else {
-      const auto resampled = play::resamplePcm(
-          ns.pcm, static_cast<double>(sd->rate), 44100.0,
-          ns.looped ? static_cast<std::int64_t>(ns.loopStartSamples) : -1, ns.looped);
-      const std::int64_t psxLoop =
-          ns.looped ? static_cast<std::int64_t>(std::llround(
-                          static_cast<double>(ns.loopStartSamples) * 44100.0 / sd->rate))
-                    : -1;
-      const play::AdpcmStream encoded = play::encodeSpuAdpcm(resampled, psxLoop);
-      spuStart = static_cast<std::uint32_t>(result.bank.samples.size());
-      result.bank.samples.insert(result.bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
-      spuLoop = spuStart + static_cast<std::uint32_t>(encoded.loopBlock * 16u);
-      encodedCache.emplace(sd->id, EncodedSampleRow{spuStart, spuLoop});
+      const CachedMusyxRom::EncodedSpu encoded =
+          getEncodedSpu(cache, *sd, av.startOffset, sliced);
+      spuRow.spuStart = static_cast<std::uint32_t>(result.bank.samples.size());
+      result.bank.samples.insert(result.bank.samples.end(), encoded.blocks.begin(),
+                                 encoded.blocks.end());
+      spuRow.spuLoop = spuRow.spuStart + encoded.loopBlock * 16u;
+      spuRow.storedRateHz = encoded.storedRateHz;
+      spuRow.semitoneShift = encoded.semitoneShift;
+      spuRow.centsShift = encoded.centsShift;
+      encodedCache.emplace(spuKey, spuRow);
     }
     play::AkaoBank::SourcePcm sourcePcm;
-    sourcePcm.pcm = pcm;
+    sourcePcm.pcm = ns.pcm;
     sourcePcm.loopStart = ns.looped ? ns.loopStartSamples : 0;
     sourcePcm.loopEnd = ns.looped ? ns.loopEndSamples : 0;
     sourcePcm.looped = ns.looped;
@@ -2006,10 +2232,11 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
     native->samples.push_back(std::move(ns));
 
     play::AkaoArticulation art;
-    art.unityKey = sd->root;
-    art.storedRateHz = 44100;
-    art.spuStart = spuStart;
-    art.spuLoop = spuLoop;
+    art.unityKey = sd->root - spuRow.semitoneShift;
+    art.fineTuneCents = spuRow.centsShift;
+    art.storedRateHz = spuRow.storedRateHz;
+    art.spuStart = spuRow.spuStart;
+    art.spuLoop = spuRow.spuLoop;
     art.sourceSampleId = static_cast<std::int16_t>(sd->id);
     art.sourceVolume = 127;
     result.bank.articulations.push_back(art);
@@ -2114,11 +2341,11 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
       for (const ResolvedVoice& v : nb.voices) {
         if (!v.vm) continue;
         const ArtKey key{v.macro, v.vmSample,
-                         static_cast<int>(std::lround(v.vmAttack * 1000.0)),
-                         static_cast<int>(std::lround(v.vmDecay * 1000.0)),
-                         static_cast<int>(std::lround(v.vmSustain * 10000.0)),
-                         static_cast<int>(std::lround(v.vmPeak * 1000.0)),
-                         static_cast<int>(std::lround(v.vmRelease * 20.0))};
+                         static_cast<int>(std::lround(v.vmAttack * 200.0)),
+                         static_cast<int>(std::lround(v.vmDecay * 200.0)),
+                         static_cast<int>(std::lround(v.vmSustain * 100.0)),
+                         static_cast<int>(std::lround(v.vmRelease * 20.0)),
+                         v.vmStartOffset};
         const auto found = artMap.find(key);
         if (found == artMap.end()) continue;
         hub::HubNote hn;
@@ -2175,8 +2402,10 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
         hub::HubLevelParam param = cb.kind == 1 ? hub::HubLevelParam::Volume
                                   : cb.kind == 2 ? hub::HubLevelParam::Pan
                                                  : hub::HubLevelParam::ReverbSend;
-        const double value = cb.kind == 2 ? std::clamp(cb.value / 63.5 - 1.0, -1.0, 1.0)
-                                          : std::clamp(cb.value / 127.0, 0.0, 1.0);
+        const double value =
+            cb.kind == 1 ? std::pow(std::clamp(cb.value / 127.0, 0.0, 1.0), 2.2)
+            : cb.kind == 2 ? std::clamp(cb.value / 63.5 - 1.0, -1.0, 1.0)
+                           : std::clamp(cb.value / 127.0, 0.0, 1.0);
         auto& prev = lastLevel[static_cast<int>(param)];
         if (prev.first == static_cast<int>(std::lround(value * 10000.0)) &&
             prev.second == value) {

@@ -210,7 +210,7 @@ The retail test pins the concrete beat:
 
 ```
 logo1 track 13, first voice: sample 77 at tick 96 (120 ticks, raw ADSR),
-                              sample 34 at tick 216 (75 tick hold, 1.445 s release), pitch 54.98
+                              sample 34 at tick 216 (75 tick hold, 0.775 s energy-matched release), pitch 54.98
 ```
 
 The test also checks `logo1` total 534 -> 778 segments and `fx.unresolvedOps == 0`. On the
@@ -233,6 +233,33 @@ YouTube file, aligned envelope correlation **0.632**, and 12-bin chroma **0.958 
 remaining perceptual differences are in the approximated per-voice volume/pan curves and
 controller records, not in which sample starts when.
 
+## Fixes (2026-12-22): offsets, vol2, CC7, energy-matched release, reverb wiring, caching
+
+* **`$10 STARTSAMPLE` offsets:** all three modes (`b0=0` fixed, `b0=1` `(127 - vol>>16) * w1 / 127`,
+  `b0=2` `(vol>>16) * w1 / 127`, clamped to `[0, frames - 1]`) are now preserved on `MusyxVmStart`,
+  `ResolvedVoice` and `ArtVariant`, and sliced in `N64NativeSample::pcm` / `sourcePcm` (handling
+  non-looped, pre-loop and in-loop rotation). Variable (`b0 != 0`) offsets are bucketed to 256
+  samples to limit variant proliferation.
+* **`$0D SCALEVOLUME` `vol2` flag:** when `(w1 >> 8) & 0xFF != 0`, base volume is the incoming
+  `vol2` (`options.velocity << 16`), matching Rev 1 ROM `0x8008c2f8..0x8008c318`. Same-tick
+  post-`STARTSAMPLE` scaling also updates the start segment volume.
+* **`$18/$19/$1A ADDNOTE` signed clamping:** uses `std::clamp(base + sq(b2), 0, 127)` without
+  unsigned `& 0xFF` wrapping.
+* **`CC7` volume curve:** emitted into `ht.controls` through `pow(cb.value / 127.0, 2.2)` instead
+  of linearly.
+* **Energy-matched `$0F` release:** replaces raw full ramp duration (`totalEnd - fitHold`) with
+  trapezoid-integrated energy over the post-hold envelope (`3 * E / y0^2`, clamped to
+  `[0.020, totalEnd - fitHold]`), matching linear release energy to MusyX's `C[vol]` ramp decay.
+  This shortens `logo1` sample 34 from `1.445 s` to `0.7754 s`.
+* **Menu C reverb wiring:** moved `playback_.setN64ReverbParameters(params)` from the dead
+  `loadGcImportedSong` block into `loadN64ImportedSong` in `ui/shell.cpp` (guarded by
+  `imported.musyxFx != nullptr && imported.musyxFx->reverb.present`).
+* **Startup latency:** added `CachedMusyxRom` (keyed by size + sampled FNV-1a fingerprint) caching
+  the parsed manifest, inflated assets, `_SNG` bytes, decoded PCM and native-rate SPU ADPCM blocks
+  (via `play::rateTuningShift(sd->rate)` instead of 44.1 kHz resampling). Removed `vmPeak` from
+  `ArtKey` and bucketed attack/decay to 5 ms, sustain to 1%, release to 50 ms. `c1l1_theme` dropped
+  from 131 to 50 instrument rows; `logo1` has 111 rows and imports in **10.7 ms** once cached.
+
 ## Verification
 
 ```
@@ -244,8 +271,9 @@ build-ui\tests\n64_musyx.exe
 
 `tests/n64_musyx` always runs its fixture-free synthetic cartridge (envelope detection,
 `pool_SND`/`sdir_SND`/ADPCM, variable-length `_SNG` events, group program, SFX table, VIBRATO
-fine-cents law, the two-StartSample plus `$0F` ramp macro). With `AKSEQ_ROGUE_ROM` it additionally
-checks the retail counts above (15 fixture-free checks; 55 with the retail logo1 VM beats), that
+fine-cents law, the two-StartSample plus `$0F` ramp macro with energy-matched release, and
+`STARTSAMPLE` fixed/variable offset slicing + `SCALEVOLUME vol2`). With `AKSEQ_ROGUE_ROM` it
+additionally checks the retail counts above (**61 checks, 0 failures**), that
 every planned MusyX note has a native sample, and renders 20 s through the real `N64Renderer`.
 `tests/n64_reverb` adds the Factor 5 REE impulse test (no wet before the 4-sample-aligned delay,
 unity tap on both channels, reset clears the ring).

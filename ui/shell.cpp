@@ -27951,19 +27951,7 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
   std::vector<std::uint8_t> noImage;
   std::string loadError;
   const bool hasGcNativeMaterial = imported.gcNativeMaterial != nullptr;
-  if (imported.musyxFx != nullptr) {
-    akseq::play::N64ReverbParameters params;
-    params.system = akseq::play::N64ReverbSystem::MusyX;
-    params.nativeSampleRate = 22050;
-    params.musyxLengthMs = imported.musyxFx->reverb.lengthMs;
-    params.musyxDelayMs = imported.musyxFx->reverb.delayMs;
-    params.musyxTapGainQ15 = imported.musyxFx->reverb.tapGainQ15;
-    params.musyxFirGainQ15 = imported.musyxFx->reverb.firGainQ15;
-    params.musyxFir = imported.musyxFx->reverb.fir;
-    playback_.setN64ReverbParameters(params);
-  } else {
-    playback_.setN64ReverbParameters(std::nullopt);
-  }
+  playback_.setN64ReverbParameters(std::nullopt);
   if (!playback_.load(seq_, noImage, 0.0, 0.0, &loadError, bank, bankLabel,
                       /*carrySoundingState=*/false, /*allowPreviewBankWhenNoBank=*/!builtBank,
                       /*n64ReverbSystem=*/-1, /*n64ReverbPreset=*/-1, /*n64NativeBank=*/nullptr,
@@ -28274,7 +28262,19 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   // soundfont transcode refuses still imports a complete canonical model, so the session must accept it as a
   // document while the transport's bank line says the heard bank is the preview fallback — the "a song that
   // opens with a stated caveat is more useful than one that is withheld" rule.
-  playback_.setN64ReverbParameters(std::nullopt);
+  if (imported.musyxFx != nullptr && imported.musyxFx->reverb.present) {
+    akseq::play::N64ReverbParameters params;
+    params.system = akseq::play::N64ReverbSystem::MusyX;
+    params.nativeSampleRate = 22050;
+    params.musyxLengthMs = imported.musyxFx->reverb.lengthMs;
+    params.musyxDelayMs = imported.musyxFx->reverb.delayMs;
+    params.musyxTapGainQ15 = imported.musyxFx->reverb.tapGainQ15;
+    params.musyxFirGainQ15 = imported.musyxFx->reverb.firGainQ15;
+    params.musyxFir = imported.musyxFx->reverb.fir;
+    playback_.setN64ReverbParameters(params);
+  } else {
+    playback_.setN64ReverbParameters(std::nullopt);
+  }
   if (!playback_.load(seq_, noImage, 0.0, 0.0, &loadError, bank, bankLabel,
                       /*carrySoundingState=*/false, /*allowPreviewBankWhenNoBank=*/!builtBank,
                       /*n64ReverbSystem=*/static_cast<int>(n64ReverbSystemForAbi(n64AbiName_)),
