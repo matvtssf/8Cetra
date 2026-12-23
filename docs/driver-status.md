@@ -9,6 +9,7 @@ To edit, `## Name` starts a group and `### Game — ゲーム名` starts an entr
 
 Updated 2026-12-19: condensed the status text and moved Mega Man X, X2 and X3 into their own Capcom V3 SNES group.
 Updated 2026-12-20: Parasite Eve targets FF9 and Xenogears targets its own xgpsx playback driver (capability audit, docs/247).
+Updated 2026-12-22: added Star Wars: Rogue Squadron (Factor 5 MusyX) under Nintendo 64.
 
 ## Nintendo GameCube / Wii
 
@@ -120,7 +121,7 @@ ja: 動作します。同じカプコン V3 エンジンで、32/32 スナップ
 en: working. Opens through the same Capcom V3 reader, tabs and capcomv3 output: the SPC set (31 snapshots) and ROM open, with a 45-row instrument bank (Introduction: 8 tracks / 278 notes). Open: full cartridge audit and X3-specific laws not yet measured.
 ja: 動作します。同じ Capcom V3 リーダー・タブ・capcomv3 出力で開け、SPC セット（31 本）と ROM をデコードします（楽器バンク 45 行、Introduction は 8 トラック / 278 ノート）。残項目: カートリッジとの全曲監査と X3 固有の法則は未実測。
 
-## Nintendo 64 (Audioseq / USF)
+## Nintendo 64 (Audioseq / USF / MusyX)
 
 ### Super Mario 64 — スーパーマリオ64
 en: supported. ROM and miniUSF rips import and play via the byte-exact VADPCM decoder and Audioseq MML engine, with a cleanroom reverb on the wet bus. Open: drum attack/release tails, the -12 dB volume defect, full-set listening audit.
@@ -149,6 +150,10 @@ ja: 対応済み。ROM のアセットテーブル（5,575 件）から 173 曲�
 ### Donkey Kong 64 — ドンキーコング64
 en: supported. Opens via Master Pointer Table -> Table 0: 174 GZIP compact sequences (165,562 notes) and two LZB-compressed B1 banks import; oracle A/B verified. Open: runtime channel-mute layers, full 174-song listening audit.
 ja: 対応済み。Master Pointer Table -> Table 0 から 174 曲の GZIP コンパクトシーケンス（165,562 ノート）と LZB 圧縮の B1 バンク 2 つを取り込みます。オラクル A/B でも検証済み。残項目: 実行時のチャンネルミュート層、全 174 曲の聴き比べ監査。
+
+### Star Wars: Rogue Squadron (Factor 5 MusyX) — スター・ウォーズ 出撃! ローグ中隊
+en: supported (not perfect yet; will be improved further later). Raw N64 cartridge imports 95 songs, 128 SFX and 165 samples through the SoundMacro VM and Factor 5 REE reverb, targeting the N64 output driver. Open: full listening audit, remaining envelope/sample balance edges, pitch-bend and controller-record lanes, native _SNG writer.
+ja: 対応済み（まだ完全ではなく、今後さらに改善予定です）。N64 カートリッジから 95 曲・効果音 128 件・165 サンプルを SoundMacro VM と Factor 5 REE リバーブ付きで取り込み、N64 出力ドライバーを対象とします。残項目: 全曲の聴き比べ監査、残るエンベロープ/サンプルのバランス調整、ピッチベンドとコントローラーレコードのレーン、ネイティブ _SNG 書き出し。
 
 ## NES 2A03
 
