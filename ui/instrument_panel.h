@@ -361,6 +361,9 @@ class InstrumentPanel : public QWidget {
   [[nodiscard]] QString applicationName() const;
   // Open the EFFECT DESTINATIONS modal for the currently selected kind.
   void openDestinationsDialog();
+  // false = whole bank; true = the selected instrument.  The panel owns the edited model and the decoded
+  // bank handle, so it opens the export modal and hands both to the core instrument writer.
+  void openInstrumentExportDialog(bool individual);
 
   Theme theme_ = Theme::dark();
   akseq::config::InstrumentModel model_;
@@ -419,6 +422,7 @@ class InstrumentPanel : public QWidget {
   QToolButton* kindMelodic_ = nullptr;
   QToolButton* kindDrum_ = nullptr;
   QToolButton* exportButton_ = nullptr;
+  QToolButton* fullBankExportButton_ = nullptr;
   QToolButton* destinationsButton_ = nullptr;
   EnvelopePreview* envelopePreview_ = nullptr;
   KeyboardPane* keyboard_ = nullptr;

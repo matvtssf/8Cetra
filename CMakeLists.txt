@@ -307,6 +307,9 @@ set(AKSEQ_UI_SOURCES
   instrument_envelope_curve.cpp
   instrument_panel.h
   instrument_panel.cpp
+  # THE INSTRUMENT-BANK / INDIVIDUAL EXPORT MODAL.
+  instrument_export_dialog.h
+  instrument_export_dialog.cpp
   # THE EFFECT DESTINATIONS MODAL. Moved out of the instrument pane's body at the user's request ("it's
   # making the instrument pane messy"); it is read-only capability information.
   instrument_destinations_dialog.h

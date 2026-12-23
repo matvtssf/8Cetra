@@ -1,0 +1,315 @@
+#include "akseq/export/instrument_export.h"
+#include "akseq/hub/envelope_matrix.h"
+#include "akseq/sf2/sf2_import.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using akseq::exporter::InstrumentExportFormat;
+using akseq::exporter::InstrumentExportOptions;
+
+namespace {
+
+int failures = 0;
+void check(bool condition, const std::string& message) {
+  if (condition) return;
+  std::cerr << "FAIL: " << message << "\n";
+  ++failures;
+}
+
+std::string readText(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+std::uint32_t u32At(const std::vector<std::uint8_t>& bytes, std::size_t at) {
+  return static_cast<std::uint32_t>(bytes[at]) | (static_cast<std::uint32_t>(bytes[at + 1]) << 8) |
+         (static_cast<std::uint32_t>(bytes[at + 2]) << 16) | (static_cast<std::uint32_t>(bytes[at + 3]) << 24);
+}
+
+std::vector<std::uint8_t> readHexAttribute(const std::string& text, const std::string& needle) {
+  const std::size_t name = text.find(needle);
+  if (name == std::string::npos) return {};
+  const std::size_t data = text.find("data=\"", name);
+  if (data == std::string::npos) return {};
+  const std::size_t start = data + 6;
+  const std::size_t end = text.find('"', start);
+  const std::string hex = text.substr(start, end - start);
+  auto nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+  };
+  std::vector<std::uint8_t> bytes;
+  for (std::size_t i = 0; i + 1 < hex.size(); i += 2) {
+    const int hi = nibble(hex[i]);
+    const int lo = nibble(hex[i + 1]);
+    if (hi < 0 || lo < 0) return {};
+    bytes.push_back(static_cast<std::uint8_t>((hi << 4) | lo));
+  }
+  return bytes;
+}
+
+std::vector<std::pair<int, int>> sf2Presets(const std::vector<std::uint8_t>& bytes) {
+  std::vector<std::pair<int, int>> out;
+  for (std::size_t i = 0; i + 8 <= bytes.size(); ++i) {
+    if (bytes[i] != 'p' || bytes[i + 1] != 'h' || bytes[i + 2] != 'd' || bytes[i + 3] != 'r') continue;
+    const std::uint32_t size = u32At(bytes, i + 4);
+    const std::size_t records = size / 38;
+    for (std::size_t r = 0; r + 1 < records; ++r) {
+      const std::size_t at = i + 8 + r * 38;
+      const int program = bytes[at + 20] | (bytes[at + 21] << 8);
+      const int bank = bytes[at + 22] | (bytes[at + 23] << 8);
+      out.emplace_back(bank, program);
+    }
+    break;
+  }
+  return out;
+}
+
+int countOccurrences(const std::string& text, const std::string& needle) {
+  int count = 0;
+  for (std::size_t at = 0; (at = text.find(needle, at)) != std::string::npos; at += needle.size()) ++count;
+  return count;
+}
+
+std::string sfcParam(const std::string& xml, int id) {
+  const std::string idNeedle = "id=\"" + std::to_string(id) + "\"";
+  const std::size_t idAt = xml.find(idNeedle);
+  if (idAt == std::string::npos) return {};
+  const std::size_t valueAt = xml.find("value=\"", idAt);
+  if (valueAt == std::string::npos) return {};
+  const std::size_t start = valueAt + 7;
+  return xml.substr(start, xml.find('"', start) - start);
+}
+
+akseq::config::InstrumentModel makeModel() {
+  using namespace akseq::config;
+  InstrumentModel model;
+  model.samples.resize(2);
+  for (int i = 0; i < 2; ++i) {
+    model.samples[static_cast<std::size_t>(i)].id = i;
+    model.samples[static_cast<std::size_t>(i)].name = i == 0 ? "Piano Wave" : "String Wave";
+    model.samples[static_cast<std::size_t>(i)].unityKey = 60;
+  }
+  auto add = [&](int program, const char* name, int patch, int bank, InstrumentKind kind) {
+    Instrument instrument;
+    instrument.program = program;
+    instrument.name = name;
+    instrument.generalMidiPatch = patch;
+    instrument.generalMidiBank = bank;
+    instrument.kind = kind;
+    instrument.samples = {0};
+    model.instruments.push_back(instrument);
+  };
+  add(0, "Grand Piano", 40, 0, InstrumentKind::Melodic);
+  add(1, "Warm Strings", 40, 0, InstrumentKind::Melodic);
+  add(5, "Hard Lead", -1, 0, InstrumentKind::Melodic);
+  add(8, "Kit", -1, 0, InstrumentKind::Drum);
+  // The second sample is a different key-split region with its own envelope override and tuning.
+  model.instruments[1].samples.clear();
+  InstrumentRegion low;
+  low.lowKey = 0;
+  low.highKey = 59;
+  low.sample = 0;
+  low.pan = 32;
+  low.coarseTune = -12;
+  low.envelope = {5, 20, 4, 10};
+  InstrumentRegion high;
+  high.lowKey = 60;
+  high.highKey = 127;
+  high.sample = 1;
+  high.pan = 96;
+  high.fineTune = 17;
+  high.envelope = {8, 16, 6, 20};
+  model.instruments[1].regions = {low, high};
+  return model;
+}
+
+akseq::play::AkaoBank makeBank() {
+  using namespace akseq::play;
+  AkaoBank bank;
+  bank.articulations.resize(2);
+  bank.sourcePcm.resize(2);
+  for (int i = 0; i < 2; ++i) {
+    auto& art = bank.articulations[static_cast<std::size_t>(i)];
+    art.unityKey = 60;
+    art.fineTuneCents = i == 0 ? 0 : -7;
+    art.instrumentVibratoRateHz = i == 0 ? 6.0 : 5.5;
+    art.instrumentVibratoDepthCents = i == 0 ? 40.0 : 80.0;
+    art.instrumentVibratoDelaySeconds = i == 0 ? 0.050 : 0.100;
+    art.adsrFields = {20, 9, 8, 34, 12, 0, 0, 0};
+    auto& pcm = bank.sourcePcm[static_cast<std::size_t>(i)];
+    pcm.sampleRate = 44100;
+    pcm.rootKey = 60;
+    pcm.tuneCents = 0;
+    pcm.looped = true;
+    pcm.loopStart = 4;
+    pcm.loopEnd = 60;
+    for (int frame = 0; frame < 64; ++frame) {
+      const double phase = 2.0 * 3.14159265358979323846 * frame / 64.0;
+      pcm.pcm.push_back(static_cast<std::int16_t>(std::lround(std::sin(phase + i) * 12000.0)));
+    }
+  }
+  return bank;
+}
+
+}  // namespace
+
+int main() {
+  const auto model = makeModel();
+  const auto bank = makeBank();
+  const auto placements = akseq::exporter::instrumentGmPlacements(model);
+  check(placements.size() == 4, "one placement per instrument");
+  check(placements[0].bank == 0 && placements[0].program == 40 && placements[0].explicitMetadata,
+        "saved GM bank/program is honoured");
+  check(placements[1].bank == 1 && placements[1].program == 40 && placements[1].movedForDuplicate,
+        "duplicate saved GM placement keeps its program and moves to a free bank");
+  check(placements[2].bank == 0 && placements[2].program == 5 && !placements[2].explicitMetadata,
+        "unassigned instrument keeps its program placement");
+  check(placements[3].bank == 128 && placements[3].drum, "drums use the SF2 percussion bank");
+
+  const fs::path base = fs::path(AKSEQ_SOURCE_DIR) / "scratch" / "instrument_export" / "gate_output";
+  fs::create_directories(base);
+  const std::string templatePath =
+      (fs::path(AKSEQ_SOURCE_DIR) / "library" / "export_templates" / "chipsynth_sfc_template.fermatax").string();
+
+  {
+    InstrumentExportOptions options;
+    options.format = InstrumentExportFormat::Sf2;
+    const fs::path out = base / "bank.sf2";
+    const auto result = akseq::exporter::exportInstruments(out.string(), model, &bank, options);
+    check(result.ok, "whole-bank SF2 export succeeds: " + result.error);
+    const std::string bytes = readText(out);
+    check(bytes.rfind("RIFF", 0) == 0 && bytes.substr(8, 4) == "sfbk" && bytes.find("smpl") != std::string::npos,
+          "SF2 has RIFF/sfbk, sample data and pdta");
+    const auto presets = sf2Presets(std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
+    const std::set<std::pair<int, int>> got(presets.begin(), presets.end());
+    check(presets.size() == 4 && got.count({0, 40}) && got.count({1, 40}) && got.count({0, 5}) &&
+              got.count({128, 0}),
+          "SF2 preset table carries all four unique placements");
+    check(bytes.find("vibLfoToPitch") == std::string::npos, "binary SF2 uses numeric generator ids");
+    std::string parseError;
+    const std::vector<std::uint8_t> sf2Bytes(bytes.begin(), bytes.end());
+    const auto reparsed = akseq::sf2::parseSf2Bytes(sf2Bytes, &parseError);
+    check(reparsed.has_value() && reparsed->file.presets.size() == 4 && reparsed->file.samples.size() == 2,
+          "the repository's own strict SF2 reader accepts the bank: " + parseError);
+
+    options.instrumentIndex = 0;
+    const auto single = akseq::exporter::exportInstruments((base / "single.sf2").string(), model, &bank, options);
+    check(single.ok, "individual SF2 export succeeds");
+    const std::string one = readText(base / "single.sf2");
+    check(sf2Presets(std::vector<std::uint8_t>(one.begin(), one.end())).size() == 1,
+          "individual SF2 contains only the selected preset");
+  }
+
+  {
+    InstrumentExportOptions options;
+    options.format = InstrumentExportFormat::Sfz;
+    const fs::path dir = base / "sfz-bank";
+    const auto result = akseq::exporter::exportInstruments(dir.string(), model, &bank, options);
+    check(result.ok, "bulk SFZ export succeeds: " + result.error);
+    int sfz = 0;
+    int wav = 0;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      if (entry.path().extension() == ".sfz") {
+        ++sfz;
+        const std::string text = readText(entry.path());
+        check(text.find("ampeg_attack=") != std::string::npos && text.find("ampeg_sustain=") != std::string::npos,
+              "SFZ carries the envelope lane");
+      } else if (entry.is_directory() && entry.path().filename() == "samples") {
+        for (const auto& sample : fs::directory_iterator(entry.path())) {
+          if (sample.path().extension() == ".wav") {
+            ++wav;
+            const std::string w = readText(sample.path());
+            check(w.rfind("RIFF", 0) == 0 && w.substr(8, 4) == "WAVE" && w.find("smpl") != std::string::npos,
+                  "SFZ sample is a WAV with a loop block");
+          }
+        }
+      }
+    }
+    check(sfz == 4, "bulk SFZ writes one file per instrument");
+    check(wav == 2, "bulk SFZ writes shared sample assets once");
+    const std::string strings = readText(base / "sfz-bank" / "040_001_001_Warm_Strings.sfz");
+    check(strings.find("pitchlfo_freq=6") != std::string::npos &&
+              strings.find("pitchlfo_depth=20") != std::string::npos &&
+              strings.find("hikey=59") != std::string::npos && strings.find("hikey=127") != std::string::npos,
+          "individual zones and oscillator are written into the SFZ");
+    check(strings.find("moved to this free bank") != std::string::npos,
+          "duplicate GM movement is disclosed in the SFZ");
+
+    options.instrumentIndex = 1;
+    const fs::path fn = base / "warm-strings.sfz";
+    const auto single = akseq::exporter::exportInstruments(fn.string(), model, &bank, options);
+    check(single.ok && fs::exists(fn) && fs::is_directory(base / "warm-strings.samples"),
+          "individual SFZ has its own sample directory");
+  }
+
+  {
+    InstrumentExportOptions options;
+    options.format = InstrumentExportFormat::ChipsynthSfc;
+    options.templatePath = templatePath;
+    const fs::path dir = base / "sfc-bank";
+    const auto result = akseq::exporter::exportInstruments(dir.string(), model, &bank, options);
+    check(result.ok, "bulk chipsynth SFC export succeeds: " + result.error);
+    int count = 0;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      if (entry.path().extension() != ".fermatax") continue;
+      ++count;
+      const std::string xml = readText(entry.path());
+      check(xml.find("<!--AKSEQ_SFC_SLOT-->") == std::string::npos &&
+                xml.find("__AKSEQ_SFC_ROUTING__") == std::string::npos,
+            "chipsynth template markers are replaced");
+      check(countOccurrences(xml, "|BA73|") <= 16, "chipsynth preset never exceeds 16 sample slots");
+      check(countOccurrences(xml, "|BA73|") <= 8, "chipsynth preset never exceeds its 8 active channel slots");
+    }
+    check(count == 4, "bulk chipsynth SFC writes one preset per instrument");
+
+    const std::string piano = readText(dir / "000_Grand_Piano.fermatax");
+    const auto header = readHexAttribute(piano, "|BA73|00");
+    check(header.size() > 0x2a0 && u32At(header, 0) == 64 && u32At(header, 0x58) == 1,
+          "chipsynth BA73 payload has the PCM frame count and loop flag");
+    const auto lane = akseq::hub::hubEnvelopeFromPsxAdsr({20, 9, 8, 34, 12, 0, 0, 0});
+    const auto sdsp = akseq::hub::sdspAdsrFromHubEnvelope(lane);
+    check(u32At(header, 0x30) == static_cast<std::uint32_t>(sdsp.ar) &&
+              u32At(header, 0x34) == static_cast<std::uint32_t>(sdsp.dr) &&
+              u32At(header, 0x38) == static_cast<std::uint32_t>(sdsp.sl) &&
+              u32At(header, 0x3c) == static_cast<std::uint32_t>(sdsp.sr),
+          "chipsynth ADSR bytes are the SNES matrix quantization of the source envelope");
+    check(piano.find("SOURCE=STEP3;DESTINATION=Voice Detune") != std::string::npos &&
+              piano.find("|575A|03") != std::string::npos && piano.find("AMOUNT=0.2") != std::string::npos,
+          "chipsynth hard-coded vibrato is baked into a step-sequencer pitch route");
+    check(sfcParam(piano, 773) == "0", "chipsynth channel 1 selects sample slot A");
+    const double stepsPerSecond = (125.0 / 60.0) * std::stod(sfcParam(piano, 1336)) /
+                                  std::stod(sfcParam(piano, 1335)) / 4.0 * std::stod(sfcParam(piano, 1334));
+    check(std::abs(stepsPerSecond / std::stod(sfcParam(piano, 1333)) - 6.0) < 0.001 &&
+              sfcParam(piano, 1339) == "50",
+          "chipsynth LFO step rate and delay encode the source oscillator's Hz and seconds");
+
+    options.instrumentIndex = 0;
+    options.includeEnvelope = false;
+    options.includeVibrato = false;
+    const fs::path single = base / "piano.fermatax";
+    const auto one = akseq::exporter::exportInstruments(single.string(), model, &bank, options);
+    check(one.ok, "individual chipsynth SFC export succeeds: " + one.error);
+    const std::string simple = readText(single);
+    check(countOccurrences(simple, "|BA73|") == 1, "individual chipsynth SFC contains only its sample slots");
+    check(simple.find("id=\"768\"") == std::string::npos && simple.find("SOURCE=STEP3") == std::string::npos,
+          "unchecked envelope and vibrato options are omitted");
+  }
+
+  if (failures != 0) {
+    std::cerr << failures << " instrument export check(s) failed\n";
+    return 1;
+  }
+  std::cout << "instrument_export: PASS\n";
+  return 0;
+}

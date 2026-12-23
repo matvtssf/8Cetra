@@ -2770,6 +2770,15 @@ target_compile_options(music_editing_bughunt PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /p
 add_test(NAME gate_music_editing_bughunt COMMAND music_editing_bughunt)
 
 find_package(Qt6 QUIET COMPONENTS Core Gui Widgets Svg)
+# INSTRUMENT-BANK EXPORT: saved GM placements + duplicate-safe bank moves, SF2 preset table, SFZ split
+# files + WAV loops, and chipsynth SFC sample/channel/ADSR/LFO structure. Fixture-free synthetic PCM.
+add_executable(instrument_export instrument_export.cpp)
+target_link_libraries(instrument_export PRIVATE akseq_core)
+target_compile_options(instrument_export PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive- /utf-8,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(instrument_export PRIVATE "AKSEQ_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+add_test(NAME instrument_export COMMAND instrument_export)
+set_tests_properties(instrument_export PROPERTIES TIMEOUT 60)
+
 if(Qt6_FOUND AND TARGET akseq-qt)
   add_executable(gate_ui_hscroll
     gate_ui_hscroll.cpp
@@ -2865,4 +2874,21 @@ if(Qt6_FOUND AND TARGET akseq-qt)
   add_test(NAME gate_export_dialog COMMAND gate_export_dialog)
   set_tests_properties(gate_export_dialog PROPERTIES TIMEOUT 30)
   akseq_deploy_qt_runtime(gate_export_dialog)
+
+  # The instrument export modal: fixed frame and every control's geometry across all formats, plus
+  # visual screenshots for bank/individual and the Japanese catalog.  No file picker or export side effect.
+  add_executable(gate_instrument_export_dialog
+    gate_instrument_export_dialog.cpp
+    ${CMAKE_SOURCE_DIR}/ui/instrument_export_dialog.h
+    ${CMAKE_SOURCE_DIR}/ui/instrument_export_dialog.cpp
+    ${CMAKE_SOURCE_DIR}/ui/theme.h
+    ${CMAKE_SOURCE_DIR}/ui/theme.cpp)
+  set_target_properties(gate_instrument_export_dialog PROPERTIES AUTOMOC ON)
+  target_include_directories(gate_instrument_export_dialog PRIVATE ${CMAKE_SOURCE_DIR}/ui)
+  target_link_libraries(gate_instrument_export_dialog PRIVATE akseq_core Qt6::Core Qt6::Gui Qt6::Widgets)
+  target_compile_definitions(gate_instrument_export_dialog PRIVATE "AKSEQ_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+  target_compile_options(gate_instrument_export_dialog PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive- /utf-8 /bigobj,-Wall -Wextra -Wpedantic>)
+  add_test(NAME gate_instrument_export_dialog COMMAND gate_instrument_export_dialog)
+  set_tests_properties(gate_instrument_export_dialog PROPERTIES TIMEOUT 40)
+  akseq_deploy_qt_runtime(gate_instrument_export_dialog)
 endif()

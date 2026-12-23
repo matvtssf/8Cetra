@@ -1,6 +1,7 @@
 #include "instrument_panel.h"
 
 #include "instrument_destinations_dialog.h"
+#include "instrument_export_dialog.h"
 #include "knob.h"
 
 #include "envelope_preview.h"
@@ -11,12 +12,18 @@
 #include "akseq/config/instrument_standard.h"  // instrumentEffectApplication: the pane's own verdict word
 #include "akseq/config/driver.h"                    // the destination modal lists every registered driver
 #include "akseq/config/instrument_catalog.h"        // the session driver's own source definition
+#include "akseq/export/instrument_export.h"
 #include "akseq/loc/loc.h"  // akseq::loc::tr — every user-visible word in this pane comes from the catalog
 
+#include <QApplication>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QDir>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QFontMetrics>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -27,6 +34,7 @@
 #include <QListWidgetItem>
 #include <QMessageBox>
 #include <QMouseEvent>
+#include <QRegularExpression>
 #include <QPainter>
 #include <QPolygon>
 #include <QScrollArea>
@@ -255,6 +263,25 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   list_->setFrameShape(QFrame::NoFrame);
   list_->setMinimumHeight(90);
   listColumn->addWidget(list_, 1);
+
+  // THE WHOLE-BANK EXPORT VERB lives at the foot of the instrument list, below the last row.  The
+  // per-instrument verb is the header's Export button; both open the same modal with a different scope.
+  auto* bankFooter = new QWidget(listColumn_);
+  bankFooter->setObjectName(QStringLiteral("instrumentBankExportFooter"));
+  auto* bankFooterLayout = new QHBoxLayout(bankFooter);
+  bankFooterLayout->setContentsMargins(8, 8, 8, 8);
+  bankFooterLayout->setSpacing(0);
+  fullBankExportButton_ = new QToolButton(bankFooter);
+  fullBankExportButton_->setObjectName(QStringLiteral("instrumentBankExportButton"));
+  fullBankExportButton_->setText(QString::fromStdString(akseq::loc::tr("instrument.export.bank")));
+  fullBankExportButton_->setToolTip(
+      QString::fromStdString(akseq::loc::tr("instrument.export.bank.hint")));
+  fullBankExportButton_->setCursor(Qt::PointingHandCursor);
+  fullBankExportButton_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+  bankFooterLayout->addWidget(fullBankExportButton_);
+  listColumn->addWidget(bankFooter);
+  connect(fullBankExportButton_, &QToolButton::clicked, this,
+          [this]() { openInstrumentExportDialog(false); });
   listColumn_->setFixedWidth(kListColumnWidth);
   bodyRow->addWidget(listColumn_);
 
@@ -499,23 +526,15 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   switchRow->addWidget(kindDrum_);
   typeColumn->addLayout(switchRow);
 
-  // THE EXPORT VERB (the user, 2026-11-21). It opens a modal that names the instrument formats this pane is
-  // headed for; nothing is written yet, and a modal that says so is honest where a file picker would produce
-  // an empty file or a refusal. It sits with TYPE because it exports what that switch describes: instruments.
+  // THE INDIVIDUAL EXPORT VERB.  It sits with TYPE because it exports what that switch describes: this
+  // instrument, with its own envelope and oscillator settings, through the shared export modal.
   exportButton_ = new QToolButton(typeBlock_);
   exportButton_->setObjectName(QStringLiteral("instrumentExportButton"));
   exportButton_->setText(QString::fromStdString(akseq::loc::tr("instrument.export")));
   exportButton_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.export.hint")));
   exportButton_->setCursor(Qt::PointingHandCursor);
   typeColumn->addWidget(exportButton_);
-  connect(exportButton_, &QToolButton::clicked, this, [this]() {
-    QMessageBox box(this);
-    box.setWindowTitle(QString::fromStdString(akseq::loc::tr("instrument.export.title")));
-    box.setIcon(QMessageBox::Information);
-    box.setText(QString::fromStdString(akseq::loc::tr("instrument.export.body")));
-    box.setInformativeText(QString::fromStdString(akseq::loc::tr("instrument.export.detail")));
-    box.exec();
-  });
+  connect(exportButton_, &QToolButton::clicked, this, [this]() { openInstrumentExportDialog(true); });
   fieldRowLayout->addWidget(typeBlock_, 0, Qt::AlignTop);
 
   detailColumn->addWidget(fieldRow);
@@ -3110,6 +3129,125 @@ void InstrumentPanel::openDestinationsDialog() {
   dialog.exec();
 }
 
+void InstrumentPanel::openInstrumentExportDialog(bool individual) {
+  if (!loaded_ || model_.instruments.empty()) {
+    QMessageBox::information(this, QString::fromStdString(akseq::loc::tr("instrument.export.title")),
+                             QString::fromStdString(akseq::loc::tr("instrument.export.noBank")));
+    return;
+  }
+  int instrumentIndex = -1;
+  QString instrumentName;
+  if (individual) {
+    if (instrumentRow_ < 0 || instrumentRow_ >= static_cast<int>(model_.instruments.size())) {
+      QMessageBox::information(this, QString::fromStdString(akseq::loc::tr("instrument.export.title")),
+                               QString::fromStdString(akseq::loc::tr("instrument.export.noBank")));
+      return;
+    }
+    instrumentIndex = instrumentRow_;
+    instrumentName = QString::fromStdString(model_.instruments[static_cast<std::size_t>(instrumentRow_)].name);
+    if (instrumentName.isEmpty()) instrumentName = tr("Program %1").arg(instrumentRow_);
+  }
+
+  InstrumentExportDialog dialog(theme_, individual, instrumentName, instrumentCount(), sampleCount(), this);
+  if (dialog.exec() != QDialog::Accepted) return;
+  akseq::exporter::InstrumentExportOptions options;
+  options.format = dialog.format();
+  options.instrumentIndex = instrumentIndex;
+  options.includeEnvelope = dialog.includeEnvelope();
+  options.includeVibrato = dialog.includeVibrato();
+
+  const auto text = [](const char* key, std::initializer_list<akseq::loc::Substitution> vars = {}) {
+    return QString::fromStdString(akseq::loc::tr(key, vars));
+  };
+  const auto safeStem = [](QString value) {
+    value.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_-]+")), QStringLiteral("_"));
+    while (value.startsWith('_')) value.remove(0, 1);
+    while (value.endsWith('_')) value.chop(1);
+    if (value.isEmpty()) value = QStringLiteral("instrument_bank");
+    return value.left(64);
+  };
+  const QString stem = safeStem(individual ? instrumentName : QStringLiteral("instrument_bank"));
+  const QString startDir = QDir::homePath();
+  const bool bulk = !individual && options.format != akseq::exporter::InstrumentExportFormat::Sf2;
+  QString destination;
+  if (bulk) {
+    const char* titleKey = options.format == akseq::exporter::InstrumentExportFormat::Sfz
+                               ? "instrument.export.chooseSfzFolder"
+                               : "instrument.export.chooseSfcFolder";
+    destination = QFileDialog::getExistingDirectory(this, text(titleKey), startDir);
+    if (destination.isEmpty()) return;
+    const QString pattern = options.format == akseq::exporter::InstrumentExportFormat::Sfz
+                                ? QStringLiteral("*.sfz")
+                                : QStringLiteral("*.fermatax");
+    if (!QDir(destination).entryList({pattern}, QDir::Files).isEmpty()) {
+      if (QMessageBox::question(this, text("instrument.export.overwrite.title"),
+                                text("instrument.export.overwrite"),
+                                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+        return;
+      }
+    }
+  } else {
+    QString filter;
+    QString extension;
+    const char* titleKey = "instrument.export.chooseSf2";
+    if (options.format == akseq::exporter::InstrumentExportFormat::Sfz) {
+      filter = text("instrument.export.filter.sfz");
+      extension = QStringLiteral("sfz");
+      titleKey = "instrument.export.chooseSfzFile";
+    } else if (options.format == akseq::exporter::InstrumentExportFormat::ChipsynthSfc) {
+      filter = text("instrument.export.filter.sfc");
+      extension = QStringLiteral("fermatax");
+      titleKey = "instrument.export.chooseSfcFile";
+    } else {
+      filter = text("instrument.export.filter.sf2");
+      extension = QStringLiteral("sf2");
+    }
+    destination = QFileDialog::getSaveFileName(this, text(titleKey),
+                                               QDir(startDir).filePath(stem + QStringLiteral(".") + extension),
+                                               filter);
+    if (destination.isEmpty()) return;
+    if (QFileInfo(destination).suffix().isEmpty()) destination += QStringLiteral(".") + extension;
+  }
+
+  // The template is data, next to the application's portable library (or the repo during development).
+  const QStringList templateCandidates = {
+      QCoreApplication::applicationDirPath() + QStringLiteral("/library/export_templates/chipsynth_sfc_template.fermatax"),
+      QCoreApplication::applicationDirPath() + QStringLiteral("/../library/export_templates/chipsynth_sfc_template.fermatax"),
+      QDir::currentPath() + QStringLiteral("/library/export_templates/chipsynth_sfc_template.fermatax"),
+  };
+  for (const QString& candidate : templateCandidates) {
+    if (QFileInfo::exists(candidate)) {
+      options.templatePath = QFile::encodeName(candidate).toStdString();
+      break;
+    }
+  }
+
+  QApplication::setOverrideCursor(Qt::WaitCursor);
+  const akseq::exporter::InstrumentExportResult result =
+      akseq::exporter::exportInstruments(QFile::encodeName(destination).toStdString(), model_, bank_,
+                                         options);
+  QApplication::restoreOverrideCursor();
+  if (!result.ok) {
+    QMessageBox::warning(this, text("instrument.export.failed.title"),
+                         text("instrument.export.failed", {{"error", result.error}}));
+    emit statusMessage(QString::fromStdString("Instrument export failed: " + result.error));
+    return;
+  }
+  QStringList report;
+  constexpr std::size_t kReportLimit = 16;
+  for (std::size_t i = 0; i < result.report.size() && i < kReportLimit; ++i) {
+    report << QString::fromStdString(result.report[i]);
+  }
+  if (result.report.size() > kReportLimit) {
+    report << tr("%n more line(s)", "", static_cast<int>(result.report.size() - kReportLimit));
+  }
+  const QString done = text("instrument.export.done", {{"count", std::to_string(result.files.size())},
+                                                       {"destination", QFileInfo(destination).absoluteFilePath().toStdString()}});
+  const QString detail = report.isEmpty() ? done : done + QStringLiteral("\n\n") + report.join(QStringLiteral("\n"));
+  emit statusMessage(done);
+  QMessageBox::information(this, text("instrument.export.done.title"), detail);
+}
+
 // =====================================================================================================
 // THE HEADLESS READBACK: the key map, the preview, the driver standard, and the layout order
 // =====================================================================================================
@@ -3218,6 +3356,11 @@ void InstrumentPanel::retranslate() {
   if (exportButton_ != nullptr) {
     exportButton_->setText(QString::fromStdString(akseq::loc::tr("instrument.export")));
     exportButton_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.export.hint")));
+  }
+  if (fullBankExportButton_ != nullptr) {
+    fullBankExportButton_->setText(QString::fromStdString(akseq::loc::tr("instrument.export.bank")));
+    fullBankExportButton_->setToolTip(
+        QString::fromStdString(akseq::loc::tr("instrument.export.bank.hint")));
   }
   if (gainReadoutLabel_ != nullptr) {
     gainReadoutLabel_->setToolTip(
