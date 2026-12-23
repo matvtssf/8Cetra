@@ -655,6 +655,38 @@ MacroVibrato macroVibrato(const std::vector<std::uint8_t>& data, double tickRate
   return out;
 }
 
+// How long a macro voice naturally sounds when the sequencer sends key-off early: MusyX keeps
+// running the macro's waits/volume ramp until its own `$11` release, `$12` stop, or end, and an
+// early key-off only interrupts a wait marked with the key-off flag. `$04/$07` waits carry the
+// ms flag in w1 bit 8 and the duration in w1 high u16 (0xFFFF = forever); `$18/$19/$1A` can also
+// carry a final wait. A linear walk is enough for the common one-shot macros here; branches and
+// key-off traps are named by the import report and fall back to the sequencer's event duration.
+std::uint32_t macroNaturalDurationTicks(const std::vector<std::uint8_t>& data, double tickRate) {
+  if (tickRate <= 0.0) return 0;
+  double ms = 0.0;
+  for (const MacroOp& op : macroOps(data)) {
+    if (op.op == 0x00 || op.op == 0x11 || op.op == 0x12) break;
+    if (op.op == 0x03 || op.op == 0x01) break;  // branch/return: not a straight-line duration
+    if (op.op != 0x04 && op.op != 0x07 && op.op != 0x18 && op.op != 0x19 && op.op != 0x1A) {
+      continue;
+    }
+    const std::uint32_t n = (op.w1 >> 16) & 0xFFFFu;
+    const bool keyoffWait = (op.op == 0x04 || op.op == 0x07) && (op.b2 & 1u) != 0;
+    const bool milliseconds = op.op == 0x07 || ((op.w1 >> 8) & 1u) != 0;
+    if (keyoffWait) return 0;  // the event duration ends this wait/trap
+    if (op.op == 0x07) {
+      if (n == 0xFFFFu) return 0;
+      ms += milliseconds ? n : static_cast<double>(n) * 1000.0 / tickRate;
+      continue;
+    }
+    if (n == 0) continue;
+    if (n == 0xFFFFu) return 0;
+    ms += milliseconds ? n : static_cast<double>(n) * 1000.0 / tickRate;
+    if (ms > 30000.0) return 0;
+  }
+  return static_cast<std::uint32_t>(std::llround(ms * tickRate / 1000.0));
+}
+
 struct MacroInitialPitch {
   int semitoneOffset = 0;
   int detuneCents = 0;
@@ -1361,6 +1393,7 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
   auto native = std::make_shared<N64NativeBank>();
   std::unordered_map<int, std::vector<std::int16_t>> pcmCache;
   std::unordered_map<int, MacroVibrato> vibratoCache;
+  std::unordered_map<int, std::uint32_t> naturalTicksCache;
   std::vector<std::optional<AdsrEntry>> artAdsr;
   artAdsr.resize(artToMacro.size());
   double defaultTickRate = std::floor(static_cast<double>(song.bpm) * 6.4);
@@ -1481,6 +1514,7 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
 
     const MacroVibrato mv = macroVibrato(macroData, defaultTickRate);
     vibratoCache.emplace(macroId, mv);
+    naturalTicksCache.emplace(macroId, macroNaturalDurationTicks(macroData, defaultTickRate));
     scanMacroEffects(macroId, macroData, static_cast<double>(song.bpm), defaultTickRate, &fx);
   }
   native->mixHeadroom = 1.0;
@@ -1528,7 +1562,11 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
         if (found == macroToArt.end()) continue;
         hub::HubNote hn;
         hn.startTick = static_cast<std::int32_t>(nb.tick);
-        hn.durationTicks = static_cast<std::int32_t>(nb.duration);
+        std::uint32_t soundingTicks = nb.duration;
+        if (const auto nt = naturalTicksCache.find(v.macro); nt != naturalTicksCache.end()) {
+          soundingTicks = std::max(soundingTicks, nt->second);
+        }
+        hn.durationTicks = static_cast<std::int32_t>(soundingTicks);
         int pitchDelta = 0;
         int detuneCents = 0;
         if (const auto m = pool.macros.find(static_cast<std::uint16_t>(v.macro)); m != pool.macros.end()) {

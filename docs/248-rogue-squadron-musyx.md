@@ -135,6 +135,12 @@ reverb-send and the static macro vibrato so the editor's effect tabs can represe
   and cents, original-key flag), `$19 SETNOTE` and `$1A LASTNOTE`. These are part of the pitch;
   for example, logo1 macro 150 opens with `$18 1 0 -19`, a 19-semitone drop that the first pass
   ignored. The note's `HubNote::pitch` is therefore final-key + cent detune, not the raw MIDI key.
+* Keeps the macro's natural voice duration when the sequencer's key-off arrives earlier: MusyX
+  runs its waits/volume ramp to `$11` release, `$12` stop, or End unless the wait carries the
+  key-off flag. The importer models the straight-line waits/durations (event duration is a
+  fallback for key-off traps/branches). This made logo1's sustained pad notes last through their
+  macro ramps instead of being cut at the 64-tick event length; aligned envelope correlation rose
+  from 0.381 to 0.495 and RMS from 0.107 to 0.111.
 * The SoundMacro is represented by its first `StartSample` and first `SetAdsr`; the decoded
   MusyX ADPCM sample is stored in `N64NativeBank` (source rate and root intact) and its ADSR is
   the sample's native envelope. The hub score states the same instrument regions and native
@@ -157,7 +163,7 @@ fixes (variable event stream, cumulative tick, macro `$18/$19/$1A` pitch):
 * 12-bin chroma correlation is **0.921 at zero offset**, rising to **0.955 at a +0.2 s offset**
   (the YouTube file has a ~0.25 s lead-in; the ROM's tick-0 note starts immediately);
 * four-second magnitude-spectrum correlations are 0.88 / 0.97 / 0.96 / 0.94 / 0.96 through 0–20 s;
-  RMS is 0.113 for our render vs 0.133 for the compressed YouTube file. Later sections (20–28 s)
+  RMS is 0.111 for our render vs 0.133 for the compressed YouTube file. Later sections (20–28 s)
   fall to ~0.62 before rising again, which is the audible cost of the still-unimplemented macro
   volume/pan ramps and controller records, not evidence for the raw key/tick mapping the comparisons
   above now pin.
