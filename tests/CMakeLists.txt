@@ -2800,4 +2800,45 @@ if(Qt6_FOUND AND TARGET akseq-qt)
   add_test(NAME gate_ui_hscroll COMMAND gate_ui_hscroll)
   set_tests_properties(gate_ui_hscroll PROPERTIES TIMEOUT 30)
   akseq_deploy_qt_runtime(gate_ui_hscroll)
+
+  add_executable(gate_song_list_sort
+    gate_song_list_sort.cpp
+    ${CMAKE_SOURCE_DIR}/ui/song_list_sort.h
+    ${CMAKE_SOURCE_DIR}/ui/song_list_dialog.h
+    ${CMAKE_SOURCE_DIR}/ui/song_list_dialog.cpp
+    ${CMAKE_SOURCE_DIR}/ui/song_list_pane.h
+    ${CMAKE_SOURCE_DIR}/ui/song_list_pane.cpp
+    ${CMAKE_SOURCE_DIR}/ui/io_dialogs.h
+    ${CMAKE_SOURCE_DIR}/ui/io_dialogs.cpp
+    ${CMAKE_SOURCE_DIR}/ui/midi_import_dialog.h
+    ${CMAKE_SOURCE_DIR}/ui/midi_import_dialog.cpp
+    ${CMAKE_SOURCE_DIR}/ui/library_cache_prompt.h
+    ${CMAKE_SOURCE_DIR}/ui/library_cache_prompt.cpp
+    ${CMAKE_SOURCE_DIR}/ui/loading_progress.h
+    ${CMAKE_SOURCE_DIR}/ui/loading_progress.cpp
+    ${CMAKE_SOURCE_DIR}/ui/playback.h
+    ${CMAKE_SOURCE_DIR}/ui/playback.cpp
+    ${CMAKE_SOURCE_DIR}/ui/metronome.h
+    ${CMAKE_SOURCE_DIR}/ui/svg_icons.h
+    ${CMAKE_SOURCE_DIR}/ui/svg_icons.cpp
+    ${CMAKE_SOURCE_DIR}/ui/icons.h
+    ${CMAKE_SOURCE_DIR}/ui/icons.cpp
+    ${CMAKE_SOURCE_DIR}/ui/theme.h
+    ${CMAKE_SOURCE_DIR}/ui/theme.cpp
+    ${CMAKE_SOURCE_DIR}/ui/transport_button.h)
+  set_target_properties(gate_song_list_sort PROPERTIES AUTOMOC ON)
+  target_include_directories(gate_song_list_sort PRIVATE ${CMAKE_SOURCE_DIR}/ui)
+  target_link_libraries(gate_song_list_sort PRIVATE akseq_core Qt6::Core Qt6::Gui Qt6::Widgets)
+  if(TARGET akseq_audio)
+    target_link_libraries(gate_song_list_sort PRIVATE akseq_audio)
+    target_compile_definitions(gate_song_list_sort PRIVATE AKSEQ_HAS_AUDIO=1)
+  endif()
+  if(TARGET Qt6::Svg)
+    target_link_libraries(gate_song_list_sort PRIVATE Qt6::Svg)
+    target_compile_definitions(gate_song_list_sort PRIVATE AKSEQ_HAS_QT_SVG=1)
+  endif()
+  target_compile_options(gate_song_list_sort PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive- /utf-8 /bigobj,-Wall -Wextra -Wpedantic>)
+  add_test(NAME gate_song_list_sort COMMAND gate_song_list_sort)
+  set_tests_properties(gate_song_list_sort PROPERTIES TIMEOUT 30)
+  akseq_deploy_qt_runtime(gate_song_list_sort)
 endif()

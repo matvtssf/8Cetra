@@ -1256,6 +1256,10 @@ song.nothing.hint = リボンの「開く」から曲を読み込んでくださ
 # ---- The SongListDialog modal: the picker the Songs tab's file list became ----
 songlist.title = 曲一覧
 songlist.filter.placeholder = 曲を絞り込む...
+songlist.sort.placeholder = 並び替え
+songlist.sort.byName = 名前で並び替え
+songlist.sort.byFilename = ファイル名で並び替え
+songlist.sort.hint = 曲一覧を並び替えます。選択中の項目をもう一度選ぶと昇順と降順が切り替わります。
 songlist.autoPreview = プレビュー
 songlist.autoPreview.hint = チェックすると、曲を選んだときに短いプレビューを再生します。オフにすると静かに曲を探せます。プレビューボタンは常に選択中の曲を再生します。
 songlist.hint = 曲を選ぶと詳細が表示されます

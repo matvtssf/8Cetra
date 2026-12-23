@@ -181,9 +181,20 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   countLabel_->setObjectName(QStringLiteral("songListHeroSub"));
   countLabel_->setVisible(false);
   listColumn->addWidget(countLabel_);
-  filter_ = makeSongListFilterBox(this, list_);
-  filter_->setFixedWidth(340);
-  listColumn->addWidget(filter_);
+  filterBar_ = new QWidget(this);
+  filterBar_->setObjectName(QStringLiteral("songListFilterBar"));
+  filterBar_->setFixedWidth(340);
+  auto* filterRow = new QHBoxLayout(filterBar_);
+  filterRow->setContentsMargins(0, 0, 0, 0);
+  filterRow->setSpacing(6);
+  filter_ = makeSongListFilterBox(filterBar_, list_);
+  filter_->setMinimumWidth(0);
+  filterRow->addWidget(filter_, 1);
+  sortCombo_ = makeSongListSortCombo(filterBar_);
+  filterRow->addWidget(sortCombo_, 0);
+  listColumn->addWidget(filterBar_);
+  connect(sortCombo_, QOverload<int>::of(&QComboBox::activated), this,
+          &SongListDialog::onSortActivated);
   listColumn->addWidget(list_);
   // THE EMPTY SOUND-EFFECT TAB'S SENTENCE (docs/124 §124.1): it replaces the list when the active tab
   // has no rows, because a bare empty list beside blank detail fields reads as a broken list.
@@ -236,7 +247,7 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   playPreviewBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("transport.play.hint")));
   playPreviewBtn_->setCursor(Qt::PointingHandCursor);
   connect(playPreviewBtn_, &QToolButton::clicked, this, [this]() {
-    const int row = list_->currentRow();
+    const int row = songListCurrentLogicalRow(list_);
     if (row >= 0) emit previewPlayRequested(row);
   });
   buttons->addWidget(playPreviewBtn_);
@@ -288,18 +299,21 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   buttons->addWidget(acceptButton);
   column->addLayout(buttons);
 
-  connect(list_, &QListWidget::currentRowChanged, this, &SongListDialog::onRowChanged);
+  connect(list_, &QListWidget::currentRowChanged, this, [this](int visualRow) {
+    onRowChanged(songListLogicalRow(list_, visualRow));
+  });
   // THE HIGHLIGHT IS THE PREVIEW, the sidebar pane's rule (the user, 2026-11-21: "the song play when
   // scrolling up and down the song list"). The keyboard only ever changes the row, with no mouse button down;
   // a mouse press also changes the row, and `itemClicked` owns that case so a click still previews once. The
   // focus test keeps a list rebuild or a filter reselect from sounding a song by itself.
-  connect(list_, &QListWidget::currentRowChanged, this, [this](int row) {
+  connect(list_, &QListWidget::currentRowChanged, this, [this](int visualRow) {
+    const int row = songListLogicalRow(list_, visualRow);
     if (row < 0 || !autoPreview_ || !list_->hasFocus()) return;
     if (QApplication::mouseButtons() != Qt::NoButton) return;
     emit songSelected(row);
   });
   connect(list_, &QListWidget::itemClicked, this, [this](QListWidgetItem*) {
-    const int row = list_->currentRow();
+    const int row = songListCurrentLogicalRow(list_);
     if (autoPreview_ && row >= 0) emit songSelected(row);
   });
   connect(list_, &QListWidget::itemActivated, this, [this](QListWidgetItem*) { accept(); });
@@ -337,6 +351,7 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   // The tab strip is themed by its OWN stylesheet (song_list_tabs.h): the pane's root stylesheet is a
   // different one, so a selector here would be the wrong fix.
   applySongListTabsTheme(tabBar_, theme_);
+  applySongListSortTheme(sortCombo_, theme_);
 
   // THE SELF-PHOTOGRAPH HOOK, the AKSEQ_MAP_POPUP_SHOT idiom: with AKSEQ_SONGLIST_SHOT set, the
   // filter box is typed the variable's value once the event loop runs (the caller fills the list
@@ -485,6 +500,7 @@ void SongListDialog::enterLegacyMode(Mode mode) {
   if (tabBar_ != nullptr) tabBar_->setVisible(false);
   if (countLabel_ != nullptr) countLabel_->setVisible(false);
   if (emptyLabel_ != nullptr) emptyLabel_->setVisible(false);
+  if (filterBar_ != nullptr) filterBar_->setVisible(true);
   if (filter_ != nullptr) filter_->setVisible(true);
   list_->setVisible(true);
 }
@@ -495,10 +511,14 @@ void SongListDialog::setFolderSongs(const std::vector<std::filesystem::path>& pa
   folderPaths_ = paths;
   folderSourceDisplay_ = sourceDisplay;
   folderAlbumTitle_ = albumTitle;
+  list_->blockSignals(true);
   list_->clear();
-  for (const auto& p : paths) {
+  for (std::size_t i = 0; i < paths.size(); ++i) {
+    const auto& p = paths[i];
     const QString stem = akseq::ui::pathText(p.stem());
-    QString label = stem;
+    const QString filename = akseq::ui::pathText(p.filename());
+    QString nameLabel = stem;
+    QString nameSortKey = stem;
     std::string ext = akseq::ui::pathUtf8(p.extension());
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -506,14 +526,18 @@ void SongListDialog::setFolderSongs(const std::vector<std::filesystem::path>& pa
       const akseq::archive::SpcTagInfo tag = akseq::archive::readSpcTagInfo(p);
       if (!tag.songTitle.empty()) {
         const QString title = QString::fromStdString(tag.songTitle);
+        nameSortKey = title;
         if (!stem.contains(title, Qt::CaseInsensitive)) {
-          label = QStringLiteral("%1 — %2").arg(stem, title);
+          nameLabel = QStringLiteral("%1 — %2").arg(stem, title);
         }
       }
     }
-    auto* item = new QListWidgetItem(label, list_);
-    item->setToolTip(akseq::ui::pathText(p.filename()));
+    auto* item = new QListWidgetItem(nameLabel, list_);
+    item->setToolTip(filename);
+    setSongListItemSortData(item, static_cast<int>(i), nameLabel, nameSortKey, filename, filename,
+                            false);
   }
+  applySongListSort(list_, sortState_);
   // FOLDER MODE hides what a file on disk has no answer for, and shows what a ROM song has none for.
   setRowVisible(Field::Game, false);
   setRowVisible(Field::Channels, false);
@@ -529,7 +553,13 @@ void SongListDialog::setFolderSongs(const std::vector<std::filesystem::path>& pa
   // own facts and starts the parse debounce. Clearing afterwards would wipe them and re-show the hint —
   // the dialog would open with a selected row and an empty column.
   clearInfo();
-  if (row >= 0) list_->setCurrentRow(row);
+  list_->blockSignals(false);
+  const int visualRow = songListVisualRowForLogical(list_, row);
+  if (visualRow >= 0) {
+    list_->setCurrentRow(visualRow);
+  } else {
+    onRowChanged(-1);
+  }
   // A REFILL KEEPS THE FILTER HONEST: the box still holds its text, and new rows are visible by
   // default, so the filter is reapplied rather than silently dropped.
   applySongListFilter(list_, filter_ != nullptr ? filter_->text() : QString());
@@ -542,14 +572,17 @@ void SongListDialog::setRomSongs(const std::vector<akseq::codec::snes::SnesSongE
   romSongs_ = songs;
   rom_ = rom;
   romDriverId_ = driverId;
+  list_->blockSignals(true);
   list_->clear();
-  for (const auto& song : songs) {
-    const QString label = QStringLiteral("%1: %2")
-                              .arg(song.index, 2, 10, QChar('0'))
-                              .arg(QString::fromStdString(song.title));
+  for (std::size_t i = 0; i < songs.size(); ++i) {
+    const auto& song = songs[i];
+    const QString title = QString::fromStdString(song.title);
+    const QString label = QStringLiteral("%1: %2").arg(song.index, 2, 10, QChar('0')).arg(title);
     auto* item = new QListWidgetItem(label, list_);
     item->setData(Qt::UserRole, song.index);
+    setSongListItemSortData(item, static_cast<int>(i), label, title, title, title, false);
   }
+  applySongListSort(list_, sortState_);
   // ROM MODE hides what a song inside a ROM has no answer for: a folder path, a tag length and a tempo
   // are facts of a file on disk.
   setRowVisible(Field::Folder, false);
@@ -564,11 +597,17 @@ void SongListDialog::setRomSongs(const std::vector<akseq::codec::snes::SnesSongE
       (currentRow >= 0 && currentRow < list_->count()) ? currentRow : (list_->count() > 0 ? 0 : -1);
   // CLEAR BEFORE the selection — the same order the folder setter uses (see the comment there).
   clearInfo();
-  if (row >= 0) list_->setCurrentRow(row);
+  list_->blockSignals(false);
+  const int visualRow = songListVisualRowForLogical(list_, row);
+  if (visualRow >= 0) {
+    list_->setCurrentRow(visualRow);
+  } else {
+    onRowChanged(-1);
+  }
   applySongListFilter(list_, filter_ != nullptr ? filter_->text() : QString());
 }
 
-int SongListDialog::selectedRow() const { return list_ == nullptr ? -1 : list_->currentRow(); }
+int SongListDialog::selectedRow() const { return songListCurrentLogicalRow(list_); }
 
 QString SongListDialog::gameLabelForCheck() const {
   const InfoRow& row = rows_[static_cast<std::size_t>(Field::Game)];
@@ -593,6 +632,7 @@ void SongListDialog::setNesSongs(const std::vector<std::string>& titles, const s
   enterLegacyMode(Mode::Nes);
   nesTitles_ = titles;
   nesDriverId_ = driverId;
+  list_->blockSignals(true);
   list_->clear();
   for (std::size_t i = 0; i < titles.size(); ++i) {
     // A row the research table does not reach says so: an unnamed row is honest, an invented title is
@@ -604,7 +644,9 @@ void SongListDialog::setNesSongs(const std::vector<std::string>& titles, const s
     const QString label = QStringLiteral("%1: %2").arg(static_cast<int>(i), 2, 10, QChar('0')).arg(title);
     auto* item = new QListWidgetItem(label, list_);
     item->setData(Qt::UserRole, static_cast<int>(i));
+    setSongListItemSortData(item, static_cast<int>(i), label, title, title, title, false);
   }
+  applySongListSort(list_, sortState_);
   // A song inside a card has no folder, no tag length, no tempo in BPM and no file offset: the rows
   // that answer those are hidden rather than left blank.
   setRowVisible(Field::Folder, false);
@@ -619,7 +661,13 @@ void SongListDialog::setNesSongs(const std::vector<std::string>& titles, const s
       (currentRow >= 0 && currentRow < list_->count()) ? currentRow : (list_->count() > 0 ? 0 : -1);
   // CLEAR BEFORE the selection — the same order the other two setters use.
   clearInfo();
-  if (row >= 0) list_->setCurrentRow(row);
+  list_->blockSignals(false);
+  const int visualRow = songListVisualRowForLogical(list_, row);
+  if (visualRow >= 0) {
+    list_->setCurrentRow(visualRow);
+  } else {
+    onRowChanged(-1);
+  }
   applySongListFilter(list_, filter_ != nullptr ? filter_->text() : QString());
 }
 
@@ -671,6 +719,13 @@ void SongListDialog::onTabChanged(int index) {
   rebuildCatalogTab();
 }
 
+void SongListDialog::onSortActivated(int index) {
+  sortState_.activateOption(index);
+  syncSongListSortCombo(sortCombo_, sortState_);
+  applySongListSort(list_, sortState_);
+  if (filter_ != nullptr) applySongListFilter(list_, filter_->text());
+}
+
 void SongListDialog::syncCatalogChrome() {
   const std::size_t tab = static_cast<std::size_t>(songListTabIndex(activeKind_));
   const auto& rows = catalog_.rows(activeKind_);
@@ -693,6 +748,7 @@ void SongListDialog::syncCatalogChrome() {
       empty && activeKind_ == akseq::collection::SongKind::SoundEffect;
   if (emptyLabel_ != nullptr) emptyLabel_->setVisible(emptySoundEffect);
   if (list_ != nullptr) list_->setVisible(!emptySoundEffect);
+  if (filterBar_ != nullptr) filterBar_->setVisible(!empty);
   if (filter_ != nullptr) filter_->setVisible(!empty);
   if (empty) hideCatalogFields();
 }
@@ -702,18 +758,25 @@ void SongListDialog::rebuildCatalogTab() {
   const auto& rows = catalog_.rows(activeKind_);
   list_->blockSignals(true);
   list_->clear();
-  for (const akseq::collection::CatalogSong& song : rows) {
+  for (std::size_t rowIndex = 0; rowIndex < rows.size(); ++rowIndex) {
+    const akseq::collection::CatalogSong& song = rows[rowIndex];
     // The LIST SHOWS THE TITLE the catalogue supplies; `sourceIndex` is the family's handle and is
     // never displayed (song_catalog.h). The address goes in the tooltip - the info column already shows
     // the selected row's numbers - and each answer appears only when the catalogue has it. The byte count
     // is a catalog sentence with the number as a placeholder, so Japanese can order the unit its own way.
-    auto* item = new QListWidgetItem(QString::fromStdString(song.title), list_);
+    const QString nameLabel = QString::fromStdString(song.title);
+    const bool hasSubtitle = activeKind_ == akseq::collection::SongKind::Music &&
+                             rowIndex < musicSubtitles_.size() &&
+                             !musicSubtitles_[rowIndex].empty();
+    const QString filenameLabel =
+        hasSubtitle ? QString::fromStdString(musicSubtitles_[rowIndex]) : nameLabel;
+    auto* item = new QListWidgetItem(nameLabel, list_);
+    setSongListItemSortData(item, static_cast<int>(rowIndex), nameLabel, nameLabel, filenameLabel,
+                            filenameLabel, false);
     QString tip = song.address != 0 ? QStringLiteral("0x%1").arg(song.address, 0, 16) : QString();
     // THE ROW'S SECONDARY TEXT (the sequence's own name/id under a companion-rip song title): tooltip here,
     // info column beside it, list stays a list of names.
-    const std::size_t rowIndex = static_cast<std::size_t>(&song - rows.data());
-    if (activeKind_ == akseq::collection::SongKind::Music && rowIndex < musicSubtitles_.size() &&
-        !musicSubtitles_[rowIndex].empty()) {
+    if (hasSubtitle) {
       if (!tip.isEmpty()) tip += QStringLiteral("  ");
       tip += QString::fromStdString(musicSubtitles_[rowIndex]);
     }
@@ -724,9 +787,11 @@ void SongListDialog::rebuildCatalogTab() {
     }
     if (!tip.isEmpty()) item->setToolTip(tip);
   }
+  applySongListSort(list_, sortState_);
   int row = tabRow_[tab];
   if (row < 0 || row >= static_cast<int>(rows.size())) row = rows.empty() ? -1 : 0;
-  if (row >= 0) list_->setCurrentRow(row);
+  const int visualRow = songListVisualRowForLogical(list_, row);
+  if (visualRow >= 0) list_->setCurrentRow(visualRow);
   list_->blockSignals(false);
   tabRow_[tab] = row;
 
@@ -849,7 +914,7 @@ void SongListDialog::hideCatalogFields() {
 akseq::collection::CatalogSong const* SongListDialog::selectedSong() const {
   if (!hasCatalog_) return nullptr;
   const auto& rows = catalog_.rows(activeKind_);
-  const int row = list_ == nullptr ? -1 : list_->currentRow();
+  const int row = songListCurrentLogicalRow(list_);
   if (row < 0 || row >= static_cast<int>(rows.size())) return nullptr;
   return &rows[static_cast<std::size_t>(row)];
 }
@@ -1312,7 +1377,7 @@ bool SongListDialog::psxPreferredOutputTarget(const std::filesystem::path& path,
 }
 
 void SongListDialog::parseSelectedFile() {
-  const int row = list_->currentRow();
+  const int row = songListCurrentLogicalRow(list_);
   if (row < 0 || row >= static_cast<int>(folderPaths_.size()) || row == lastParsedRow_) return;
   lastParsedRow_ = row;
   const std::filesystem::path& path = folderPaths_[static_cast<std::size_t>(row)];
@@ -1672,7 +1737,7 @@ void SongListDialog::refreshCacheStatus() {
   std::string activeId;
   if (hasCatalog_) {
     const auto& rows = catalog_.rows(activeKind_);
-    const int row = list_ != nullptr ? list_->currentRow() : -1;
+    const int row = songListCurrentLogicalRow(list_);
     const std::string rowDriver =
         (row >= 0 && row < static_cast<int>(rows.size()))
             ? rows[static_cast<std::size_t>(row)].sourceDriverId
@@ -1685,7 +1750,7 @@ void SongListDialog::refreshCacheStatus() {
   } else if (mode_ == Mode::Nes) {
     activeId = nesDriverId_;
   } else if (mode_ == Mode::Folder) {
-    const int row = list_ != nullptr ? list_->currentRow() : -1;
+    const int row = songListCurrentLogicalRow(list_);
     if (row >= 0 && row < static_cast<int>(folderPaths_.size())) {
       std::string targetId;
       std::string sourceId;
@@ -1722,7 +1787,7 @@ void SongListDialog::onClearCacheClicked() {
   std::string activeId;
   if (hasCatalog_) {
     const auto& rows = catalog_.rows(activeKind_);
-    const int row = list_ != nullptr ? list_->currentRow() : -1;
+    const int row = songListCurrentLogicalRow(list_);
     const std::string rowDriver =
         (row >= 0 && row < static_cast<int>(rows.size()))
             ? rows[static_cast<std::size_t>(row)].sourceDriverId
@@ -1735,7 +1800,7 @@ void SongListDialog::onClearCacheClicked() {
   } else if (mode_ == Mode::Nes) {
     activeId = nesDriverId_;
   } else if (mode_ == Mode::Folder) {
-    const int row = list_ != nullptr ? list_->currentRow() : -1;
+    const int row = songListCurrentLogicalRow(list_);
     if (row >= 0 && row < static_cast<int>(folderPaths_.size())) {
       std::string targetId;
       std::string sourceId;

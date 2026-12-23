@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include "song_list_sort.h"
 #include "theme.h"
 #include "transport_button.h"
 #include "akseq/codec/snes/akao_snes_v1.h"  // SnesSongEntry / SnesRomInfo: the ROM mode's data, by value
@@ -182,6 +183,7 @@ class SongListDialog : public QDialog {
   [[nodiscard]] InfoRow& infoRow(Field field) { return rows_[static_cast<std::size_t>(field)]; }
   void setRowVisible(Field field, bool visible);
   void onRowChanged(int row);
+  void onSortActivated(int index);
   void parseSelectedFile();
   void clearInfo();
   // THE "OPEN GROUP" BUTTON'S VISIBILITY, from the shell's answer for `row` (see `setGroupQuery`).
@@ -205,7 +207,10 @@ class SongListDialog : public QDialog {
   QLabel* countLabel_ = nullptr;
   QLabel* emptyLabel_ = nullptr;
   QListWidget* list_ = nullptr;
+  QWidget* filterBar_ = nullptr;
   QLineEdit* filter_ = nullptr;
+  QComboBox* sortCombo_ = nullptr;
+  SongListSortState sortState_{};
   QCheckBox* autoPreviewBox_ = nullptr;
   bool autoPreview_ = true;
   TransportButton* playPreviewBtn_ = nullptr;
