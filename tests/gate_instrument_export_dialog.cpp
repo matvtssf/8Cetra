@@ -8,10 +8,12 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
+#include <QFileDialog>
 #include <QFontMetrics>
 #include <QImage>
 #include <QLabel>
 #include <QPushButton>
+#include <QTimer>
 #include <QWidget>
 
 #include <filesystem>
@@ -124,6 +126,32 @@ int main(int argc, char** argv) {
     }
   }
   akseq::loc::setLocale(akseq::loc::Locale::English);
+
+#ifdef Q_OS_WIN
+  // Regression for the reported "You don't have permission to save in this location" shell dialog.
+  // Instrument export must use Qt's own picker; choosing a path under C:\temp must return that path
+  // unchanged instead of asking Windows to relocate it to the home folder.
+  if (QDir(QStringLiteral("C:/temp")).exists()) {
+    QString picked;
+    QTimer::singleShot(0, []() {
+      for (QWidget* widget : QApplication::topLevelWidgets()) {
+        auto* chooser = qobject_cast<QFileDialog*>(widget);
+        if (chooser == nullptr) continue;
+        chooser->setDirectory(QStringLiteral("C:/temp"));
+        chooser->selectFile(QStringLiteral("8cetra_picker_probe.fermatax"));
+        static_cast<QDialog*>(chooser)->accept();
+        return;
+      }
+    });
+    picked = QFileDialog::getSaveFileName(
+        nullptr, QStringLiteral("Export chipsynth SFC Preset"),
+        QStringLiteral("C:/temp/8cetra_picker_probe.fermatax"),
+        QStringLiteral("chipsynth SFC preset (*.fermatax)"), nullptr, QFileDialog::DontUseNativeDialog);
+    const QString normalized = QDir::fromNativeSeparators(picked);
+    check(normalized == QStringLiteral("C:/temp/8cetra_picker_probe.fermatax"),
+          "Qt picker accepts a C:/temp save path without the Windows relocation prompt");
+  }
+#endif
 
   if (failures != 0) {
     std::cerr << failures << " instrument export dialog check(s) failed\n";

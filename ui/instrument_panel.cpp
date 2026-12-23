@@ -3174,7 +3174,12 @@ void InstrumentPanel::openInstrumentExportDialog(bool individual) {
     const char* titleKey = options.format == akseq::exporter::InstrumentExportFormat::Sfz
                                ? "instrument.export.chooseSfzFolder"
                                : "instrument.export.chooseSfcFolder";
-    destination = QFileDialog::getExistingDirectory(this, text(titleKey), startDir);
+    // Qt's own picker, not the Windows shell Save dialog: the latter rejects some perfectly writable
+    // folders (measured with C:\temp) with its "You don't have permission to save in this location"
+    // relocation prompt before the app ever receives a path.  The Qt picker returns the chosen path;
+    // the exporter below is the one that actually opens and writes the file.
+    destination = QFileDialog::getExistingDirectory(
+        this, text(titleKey), startDir, QFileDialog::ShowDirsOnly | QFileDialog::DontUseNativeDialog);
     if (destination.isEmpty()) return;
     const QString pattern = options.format == akseq::exporter::InstrumentExportFormat::Sfz
                                 ? QStringLiteral("*.sfz")
@@ -3202,9 +3207,12 @@ void InstrumentPanel::openInstrumentExportDialog(bool individual) {
       filter = text("instrument.export.filter.sf2");
       extension = QStringLiteral("sf2");
     }
-    destination = QFileDialog::getSaveFileName(this, text(titleKey),
-                                               QDir(startDir).filePath(stem + QStringLiteral(".") + extension),
-                                               filter);
+    // See the directory picker above.  In particular, do not hand "C:\temp\name.fermatax" to the
+    // Windows shell Save dialog: its folder-permission check redirects it to the home directory even
+    // though the app's own file write succeeds there.
+    destination = QFileDialog::getSaveFileName(
+        this, text(titleKey), QDir(startDir).filePath(stem + QStringLiteral(".") + extension), filter,
+        nullptr, QFileDialog::DontUseNativeDialog);
     if (destination.isEmpty()) return;
     if (QFileInfo(destination).suffix().isEmpty()) destination += QStringLiteral(".") + extension;
   }

@@ -12,7 +12,11 @@
 Formats: SoundFont 2 (`.sf2`), split SFZ 2 with WAV samples (`.sfz`), and chipsynth SFC (`.fermatax`).
 Bulk chipsynth and bulk SFZ ask for an output directory and write one file per instrument. A single SFZ
 writes its samples to a sibling `<name>.samples/` directory. Existing same-named bulk outputs trigger a
-confirmation before writing.
+confirmation before writing. The file and folder pickers for these exports use Qt's own dialog
+(`DontUseNativeDialog`): the Windows shell Save dialog can raise its "You don't have permission to save in
+this location" relocation prompt for an ordinary writable folder such as `C:\temp` before Qt receives any
+path. The Qt picker returns the chosen path unchanged and the instrument exporter then performs the actual
+write.
 
 ## What the source carries
 
@@ -84,7 +88,8 @@ preset or a release/LFO amount needs finer calibration.
   quantization, sample/channel limits, computed LFO Hz/delay, and option omissions.
 - `gate_instrument_export_dialog` (Qt rendered): fixed 560x438 dialog frame and identical control geometry
   across all three formats in bank and individual scopes; English and Japanese text fits and localizes;
-  writes PNGs under `scratch/instrument_export/shots/` for visual review.
+  writes PNGs under `scratch/instrument_export/shots/` for visual review; also pins that the non-native
+  save picker returns a `C:\temp\...fermatax` path unchanged on Windows.
 - The development UI was also linked as `build-ui/ui/akseq-qt-exportcheck.exe` while another session held
   `akseq-qt.exe` open, then captured the loaded FF7 Instrument tab with the new footer button and header
   Export button.
