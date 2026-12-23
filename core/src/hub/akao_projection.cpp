@@ -899,7 +899,12 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               double rateHz =
                   akaoLfoRateHzForProjection(event.raw[1] <= 0 ? 1 : event.raw[1], event.raw[2]);
               double delayTicks = static_cast<double>(event.raw[0]);
-              if (sourceDriver == "n64") {
+              if (sourceDriver == "n64musyx") {
+                // The MusyX input carries its measured native rate in hundredths of a Hz and its
+                // peak-to-peak cents in a 0..127 display code (the same 0xB4/0xB5 vocabulary the
+                // Effect Rack edits). Keep that direct law instead of the AKAO table divisor.
+                rateHz = static_cast<double>(event.raw[1] | (event.raw[2] << 8)) * 0.01;
+              } else if (sourceDriver == "n64") {
                 rateHz = n64VibratoRateHz(event.raw[1], event.raw[2]);
                 double bpm = 120.0;
                 std::int32_t bestTick = -1;
@@ -934,7 +939,9 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
             case 0xB5: {
               // For an n64 source the byte is the vibdepth operand: the N64 law turns it into cents.
               const double depthCents =
-                  sourceDriver == "n64"
+                  sourceDriver == "n64musyx"
+                      ? static_cast<double>(event.raw[0])
+                  : sourceDriver == "n64"
                       ? n64VibratoDepthCents(event.raw[0],
                                              !track.vibratos.empty() && track.vibratos.back().shape == 1 ? 1 : 0)
                       : static_cast<double>(event.raw[0]);

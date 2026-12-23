@@ -477,18 +477,28 @@ base::Result<Song> parseSong(Bytes song) {
       if (ro + 0x0C <= song.size()) {
         r.bend = parseLane(song, be32(song, ro + 4));
         r.mod = parseLane(song, be32(song, ro + 8));
-        // MEASURED ON RETAIL: the event list starts at +0x0E and each record is SIX bytes:
-        // u16 tick, u16 duration, u8 key/controller, u8 velocity/value; tick 0xFFFF ends the list.
-        // The recomp explorer's initial 8-byte/+0x0C guess produced impossible ticks (e.g. 0xFFFF0005)
-        // for every region after the first few; the 6-byte layout parses all 3,275 regions with no
-        // overrun and 56,776 events (54,564 note events) over the 97 Rev 1 _SNG assets.
-        for (std::size_t e = ro + 0x0E; e + 6 <= song.size(); e += 6) {
+        // MEASURED ON RETAIL (not the recomp explorer's fixed 8-byte guess): the event stream at
+        // region + 0x0C is variable length. Every event starts with `{u16 deltaTicks, u8 a, u8 b}`;
+        // a note (a < 0x80) is followed by `u16 duration`, while program/controller events
+        // (a >= 0x80) have no duration field. `a==b==0xFF` terminates. The tick is the CUMULATIVE
+        // sum of deltaTicks, region-relative. This is proven by the boundaries and the song tails:
+        // logo1 region 0 is four CC events (a=200/203/205/207, b=135) at ticks 1920, 2016, 2112,
+        // 2208, while region 2 is a stream of notes at 96-tick deltas with durations `{96,...}`.
+        std::uint32_t regionTick = 0;
+        for (std::size_t e = ro + 0x0C; e + 4 <= song.size();) {
           Event8 ev;
-          ev.tick = be16(song, e);
-          if (ev.tick == 0xFFFF) break;
-          ev.duration = be16(song, e + 2);
-          ev.a = song[e + 4];
-          ev.b = song[e + 5];
+          const std::uint16_t dt = be16(song, e);
+          ev.a = song[e + 2];
+          ev.b = song[e + 3];
+          e += 4;
+          if (ev.a == 0xFF && ev.b == 0xFF) break;
+          regionTick += dt;
+          if (ev.a < 0x80) {
+            if (e + 2 > song.size()) break;
+            ev.duration = be16(song, e);
+            e += 2;
+          }
+          ev.tick = regionTick;
           r.events.push_back(ev);
         }
       }
@@ -642,6 +652,30 @@ MacroVibrato macroVibrato(const std::vector<std::uint8_t>& data, double tickRate
     out.present = true;
     break;
   }
+  return out;
+}
+
+struct MacroInitialPitch {
+  int semitoneOffset = 0;
+  int detuneCents = 0;
+};
+
+// The first commands of many MusyX macro voices adjust the key before StartSample: `$18` adds
+// b2 relative to the incoming note (or to the current note when b0 is zero), `$19` sets the key
+// absolutely, `$1A` adds relative to the incoming note, and b1 is a signed cent detune. This is
+// the pitch the sample starts at; ignoring it detunes every note using such a macro (e.g. logo1
+// macro 150 starts with `$18 1 0 -19`, a 19-semitone drop).
+MacroInitialPitch macroInitialPitch(const std::vector<std::uint8_t>& data, int entryNote) {
+  MacroInitialPitch out;
+  int current = entryNote;
+  for (const MacroOp& op : macroOps(data)) {
+    if (op.op == 0x00 || op.op == 0x04 || op.op == 0x07) break;
+    if (op.op != 0x18 && op.op != 0x19 && op.op != 0x1A) continue;
+    const int base = op.op == 0x19 ? 0 : (op.op == 0x18 && op.b0 == 0 ? current : entryNote);
+    current = std::clamp((base + s8(op.b2)) & 0xFF, 0, 127);
+    out.detuneCents = s8(op.b1);
+  }
+  out.semitoneOffset = current - entryNote;
   return out;
 }
 
@@ -1369,12 +1403,35 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
     ns.sustainLevel = std::clamp(adsr.sustain / 4096.0, 0.0, 1.0);
     ns.releaseSeconds = (adsr.release >= 0x8000 ? 20 : adsr.release) / 1000.0;
     ns.releaseHolds = adsr.release >= 0x8000;
+    // The canonical bank also gets a real PSX-ADPCM copy for the generic Player and the bank-driven
+    // tools. The native N64 path continues to sound ns.pcm directly (N64NativeBank below), so this
+    // copy never becomes a second source for N64Renderer.
+    const auto resampled = play::resamplePcm(
+        ns.pcm, static_cast<double>(sd->rate), 44100.0,
+        ns.looped ? static_cast<std::int64_t>(ns.loopStartSamples) : -1, ns.looped);
+    const std::int64_t psxLoop =
+        ns.looped ? static_cast<std::int64_t>(std::llround(
+                        static_cast<double>(ns.loopStartSamples) * 44100.0 / sd->rate))
+                  : -1;
+    const play::AdpcmStream encoded = play::encodeSpuAdpcm(resampled, psxLoop);
+    const std::uint32_t spuStart = static_cast<std::uint32_t>(result.bank.samples.size());
+    result.bank.samples.insert(result.bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
+    play::AkaoBank::SourcePcm sourcePcm;
+    sourcePcm.pcm = pcm;
+    sourcePcm.loopStart = ns.looped ? ns.loopStartSamples : 0;
+    sourcePcm.loopEnd = ns.looped ? ns.loopEndSamples : 0;
+    sourcePcm.looped = ns.looped;
+    sourcePcm.sampleRate = sd->rate;
+    sourcePcm.rootKey = sd->root;
+    result.bank.sourcePcm.push_back(std::move(sourcePcm));
     native->samples.push_back(std::move(ns));
     artAdsr[a] = hasAdsr ? std::optional<AdsrEntry>(adsr) : std::nullopt;
 
     play::AkaoArticulation art;
     art.unityKey = sd->root;
-    art.storedRateHz = sd->rate;
+    art.storedRateHz = 44100;
+    art.spuStart = spuStart;
+    art.spuLoop = spuStart + static_cast<std::uint32_t>(encoded.loopBlock * 16u);
     art.sourceSampleId = static_cast<std::int16_t>(sd->id);
     art.sourceVolume = 127;
     result.bank.articulations.push_back(art);
@@ -1472,7 +1529,14 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
         hub::HubNote hn;
         hn.startTick = static_cast<std::int32_t>(nb.tick);
         hn.durationTicks = static_cast<std::int32_t>(nb.duration);
-        hn.pitch = static_cast<double>(v.note);
+        int pitchDelta = 0;
+        int detuneCents = 0;
+        if (const auto m = pool.macros.find(static_cast<std::uint16_t>(v.macro)); m != pool.macros.end()) {
+          const MacroInitialPitch ip = macroInitialPitch(m->second, v.note);
+          pitchDelta = ip.semitoneOffset;
+          detuneCents = ip.detuneCents;
+        }
+        hn.pitch = static_cast<double>(v.note + pitchDelta) + detuneCents / 100.0;
         hn.velocity = std::clamp(v.velocity / 127.0, 0.0, 1.0);
         ht.notes.push_back(hn);
         hub::HubProgramChange hp;
@@ -1613,11 +1677,57 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
         ce.opcode = 0xAA;
         ce.mnemonic = "Pan";
         ce.raw[0] = static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround((cp.value + 1.0) * 63.5)), 0, 127));
+      } else if (cp.param == hub::HubLevelParam::ReverbSend) {
+        // The canonical rack vocabulary draws Reverb as the per-track send switch (0xC2 on / 0xC3
+        // off). It also needs the depth event so the row is marked as used:
+        // 0xEA carries the 16-bit depth on the 0..10240 scale the projection uses.
+        const int depth = static_cast<int>(std::lround(std::clamp(cp.value, 0.0, 1.0) * 10240.0));
+        codec::akao::Event de;
+        de.category = codec::akao::Category::Control;
+        de.tick = cp.tick;
+        de.opcode = 0xEA;
+        de.mnemonic = "ReverbDepth";
+        de.operandBytes = 2;
+        de.raw[0] = static_cast<std::uint8_t>(depth & 0xFF);
+        de.raw[1] = static_cast<std::uint8_t>((depth >> 8) & 0xFF);
+        de.operand = depth;
+        items.push_back({cp.tick, 2, de});
+        ce.opcode = cp.value > 0.0 ? 0xC2 : 0xC3;
+        ce.mnemonic = cp.value > 0.0 ? "ReverbOn" : "ReverbOff";
+        ce.operandBytes = 0;
+        ce.raw[0] = 0;
       } else {
-        continue;  // Reverb is carried in HubScore::controls and the MusyX effect report.
+        continue;
       }
       ce.operand = ce.raw[0];
       items.push_back({cp.tick, 2, ce});
+    }
+    for (const auto& hv : ht.vibratos) {
+      // Canonical vibrato arm/depth events give the Effect Rack a real Vibrato tab and editable
+      // lane. For the n64musyx source the projection reads these two operands back as hundredths
+      // of a Hz and a depth code (1 code = 1 cent), rather than an AKAO table index.
+      const int rate100 = std::clamp(static_cast<int>(std::lround(hv.rateHz * 100.0)), 0, 65535);
+      codec::akao::Event ve;
+      ve.category = codec::akao::Category::Control;
+      ve.opcode = 0xB4;
+      ve.mnemonic = "VibratoOn";
+      ve.operandBytes = 3;
+      ve.tick = hv.tick;
+      ve.raw[0] = static_cast<std::uint8_t>(std::clamp(hv.delayTicks, 0, 255));
+      ve.raw[1] = static_cast<std::uint8_t>(rate100 & 0xFF);
+      ve.raw[2] = static_cast<std::uint8_t>((rate100 >> 8) & 0xFF);
+      ve.operand = rate100;
+      items.push_back({hv.tick, 3, ve});
+      codec::akao::Event vd;
+      vd.category = codec::akao::Category::Control;
+      vd.opcode = 0xB5;
+      vd.mnemonic = "VibratoDepth";
+      vd.operandBytes = 1;
+      vd.tick = hv.tick;
+      vd.raw[0] = static_cast<std::uint8_t>(
+          std::clamp(static_cast<int>(std::lround(hv.depthCents)), 0, 127));
+      vd.operand = vd.raw[0];
+      items.push_back({hv.tick, 3, vd});
     }
     std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
       if (a.tick != b.tick) return a.tick < b.tick;

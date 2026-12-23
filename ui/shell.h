@@ -1024,6 +1024,7 @@ class MainWindow : public QMainWindow {
   // WHAT THE LAST N64 IMPORT ACTUALLY LOADED, as printable lines (the `snesImportReport`/`nesImportReport`
   // shape): the driver's own report, the set/bank identity and the model counts.
   [[nodiscard]] std::vector<std::string> n64ImportReport() const { return n64ImportReport_; }
+  [[nodiscard]] std::string n64DriverIdForCheck() const { return driverId_; }
   // THE N64 OPEN ROUTE, HEADLESS. Drives the SAME `openN64FileForCheck` the Open picker's route reaches, on
   // whatever the `AKSEQ_N64_DIR` fixture root names (an SM64 `.z64`, an extracted OoT set directory, or a
   // Zelda64 ROM whose locator this build may or may not have yet), and reports the numbers a screenshot

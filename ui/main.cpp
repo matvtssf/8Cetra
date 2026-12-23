@@ -495,8 +495,9 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "--n64-rom: %s\n", n64Error.toUtf8().constData());
       return 1;
     }
-    std::printf("n64-rom: %s -> driver n64, member %d of %zu\n",
-                parser.value(opts.n64RomOption).toUtf8().constData(), window.n64ActiveSongIndex(),
+    std::printf("n64-rom: %s -> driver %s, member %d of %zu\n",
+                parser.value(opts.n64RomOption).toUtf8().constData(),
+                window.n64DriverIdForCheck().c_str(), window.n64ActiveSongIndex(),
                 window.n64SongCount());
     // EVERY MEMBER'S NAME AND BYTE LENGTH, so the located offer is visible without a screenshot — the same
     // half the NES/SNES checks print (titles/counts) and the number the Song List rows are built from.

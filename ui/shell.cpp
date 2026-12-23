@@ -5821,6 +5821,19 @@ std::vector<std::string> MainWindow::geometryReport() const {
                   rack_->tabCount(), rack_->currentTab(), rack_->laneCount(), rack_->tabCount(),
                   selectedTrack() + 1);
     out.push_back(rbuf);
+    if (driverId_ == "n64musyx") {
+      std::size_t hubVibrato = 0;
+      for (const akseq::hub::HubTrack& t : sessionHubScore_.tracks) {
+        if (t.id == selectedTrack()) hubVibrato = t.vibratos.size();
+      }
+      out.push_back("rack hub: driver=" + driverId_ + " selectedTrack=" +
+                    std::to_string(selectedTrack()) + " vibratoPoints=" +
+                    std::to_string(hubVibrato) + " attempted=" +
+                    (sessionHubAttempted_ ? std::string("1") : std::string("0")) +
+                    " signatureCurrent=" +
+                    (sessionHubSignature_ == sessionHubDocumentSignature() ? std::string("1")
+                                                                           : std::string("0")));
+    }
   }
   if (roll_ != nullptr) out.push_back(roll_->noteOrderReport());
 
@@ -28275,6 +28288,11 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
     return false;
   }
   undo_.reset(seq_, *velocities_);
+  // THE DRIVER'S HUB IS AUTHORITATIVE FOR MUSYX, exactly as for the GC JAS load. Without stamping
+  // this signature, the first refreshFromModel() re-projected the canonical display model and
+  // dropped the hub-only vibrato/controller lanes. Later edits still re-project/adapt through the
+  // normal session hub path (including the stored N64 priority lane).
+  sessionHubSignature_ = sessionHubDocumentSignature();
 
   isNewSong_ = false;
   selectedEditTrack_ = -1;
@@ -28394,14 +28412,15 @@ bool MainWindow::openN64FileForCheck(const std::filesystem::path& path, int song
       setSuppressModals(true);
       openN64MusyxRom(std::move(probe), path);
       setSuppressModals(previous);
-      if (songIndex < 0 || static_cast<std::size_t>(songIndex) >= n64Songs_.size()) {
+      const int row = songIndex < 0 ? 0 : songIndex;
+      if (static_cast<std::size_t>(row) >= n64Songs_.size()) {
         if (error != nullptr) {
-          *error = QStringLiteral("no such MusyX song row: %1").arg(songIndex);
+          *error = QStringLiteral("no such MusyX song row: %1").arg(row);
         }
         return false;
       }
-      return openN64MusyxRow(n64Songs_[static_cast<std::size_t>(songIndex)].sequenceIndex, false,
-                             songIndex, -1, error);
+      return openN64MusyxRow(n64Songs_[static_cast<std::size_t>(row)].sequenceIndex, false,
+                             row, -1, error);
     }
   }
   // THE OPEN'S STAGES, MEASURED (user report 2026-11-12: "loading songs is very slow too"). `--n64-rom` is the
@@ -35493,6 +35512,11 @@ void MainWindow::maybeOfferTargetAdaptation(const char* reason) {
   }
 
   const std::string target = currentDriverId_;
+  if (driverId_ == "n64musyx" && target == "n64") {
+    lastAdaptationModalDecision_ =
+        "skipped: n64musyx shares the n64 output family and its driver hub is authoritative (PASS)";
+    return;
+  }
   std::shared_ptr<const akseq::play::AkaoBank> bank =
       (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_
                                                                    : playback_.sharedBank();
@@ -35894,6 +35918,11 @@ void MainWindow::maybeOfferTargetLibraryMapping(const char* reason, bool legacyI
     }
     const std::string source = driverId_;
     const std::string target = currentDriverId_;
+    if (source == "n64musyx" && target == "n64") {
+      lastMappingModalDecision_ =
+          "skipped: n64musyx and n64 share the N64 output family; no target-library mapping (PASS)";
+      break;
+    }
     if (target == source) {
       lastMappingModalDecision_ =
           "skipped: " + source + " -> " + target + " is the same music system (PASS)";
@@ -41359,7 +41388,8 @@ void MainWindow::refreshEffectRack() {
   // so hand the rack the track whenever the running driver is the GameCube one; every other driver keeps its
   // AKAO/SNES/PSX reading.
   const akseq::hub::HubTrack* hubTrack = nullptr;
-  if (runningDriver().id == "gc" && !sessionHubScore_.tracks.empty()) {
+  if ((runningDriver().id == "gc" || driverId_ == "n64musyx") &&
+      !sessionHubScore_.tracks.empty()) {
     for (const akseq::hub::HubTrack& candidate : sessionHubScore_.tracks) {
       if (candidate.id == track) { hubTrack = &candidate; break; }
     }

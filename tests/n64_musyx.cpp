@@ -4,6 +4,7 @@
 // AKSEQ_ROGUE_ROM and is the only place the full 97-song / 128-SFX / 165-sample corpus is measured.
 #include "akseq/codec/n64/musyx.h"
 #include "akseq/driver/driver.h"
+#include "akseq/edit/effect_lanes.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/n64_renderer.h"
@@ -32,6 +33,36 @@ std::vector<std::uint8_t> readFile(const char* path) {
   std::ifstream f(path, std::ios::binary);
   if (!f) return {};
   return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(f), {});
+}
+
+void writeWavStereo16(const char* path, const std::vector<float>& left,
+                      const std::vector<float>& right, unsigned rate) {
+  std::ofstream f(path, std::ios::binary);
+  if (!f) return;
+  const std::uint32_t dataBytes = static_cast<std::uint32_t>(left.size() * 4);
+  std::uint8_t h[44] = {};
+  auto put32 = [&](int o, std::uint32_t v) {
+    h[o] = v & 255; h[o + 1] = (v >> 8) & 255; h[o + 2] = (v >> 16) & 255; h[o + 3] = (v >> 24) & 255;
+  };
+  auto put16 = [&](int o, std::uint32_t v) {
+    h[o] = v & 255; h[o + 1] = (v >> 8) & 255;
+  };
+  h[0] = 'R'; h[1] = 'I'; h[2] = 'F'; h[3] = 'F';
+  put32(4, 36 + dataBytes); h[8] = 'W'; h[9] = 'A'; h[10] = 'V'; h[11] = 'E';
+  h[12] = 'f'; h[13] = 'm'; h[14] = 't'; h[15] = ' ';
+  put32(16, 16); put16(20, 1); put16(22, 2); put32(24, rate);
+  put32(28, rate * 4); put16(32, 4); put16(34, 16);
+  h[36] = 'd'; h[37] = 'a'; h[38] = 't'; h[39] = 'a'; put32(40, dataBytes);
+  f.write(reinterpret_cast<const char*>(h), 44);
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    auto s16 = [](float v) -> std::int16_t {
+      v = std::clamp(v, -1.0f, 1.0f);
+      return static_cast<std::int16_t>(std::lrint(v * 32767.0f));
+    };
+    const std::int16_t l = s16(left[i]), r = s16(right[i]);
+    f.write(reinterpret_cast<const char*>(&l), 2);
+    f.write(reinterpret_cast<const char*>(&r), 2);
+  }
 }
 
 void put32(std::vector<std::uint8_t>& b, std::size_t o, std::uint32_t v) {
@@ -70,10 +101,10 @@ std::vector<std::uint8_t> syntheticRom() {
   put16(song, 0x136, 0);               // loop to tick 0
   put32(song, 0x140, 0x160);
   {
-    const std::size_t e = 0x160 + 0x0E;
-    put16(song, e, 0); put16(song, e + 2, 192); song[e + 4] = 60; song[e + 5] = 100;
-    put16(song, e + 6, 192); put16(song, e + 8, 192); song[e + 10] = 62; song[e + 11] = 100;
-    put16(song, e + 12, 0xFFFF);
+    const std::size_t e = 0x160 + 0x0C;
+    put16(song, e, 0); song[e + 2] = 60; song[e + 3] = 100; put16(song, e + 4, 192);
+    put16(song, e + 6, 192); song[e + 8] = 62; song[e + 9] = 100; put16(song, e + 10, 192);
+    put16(song, e + 12, 0); song[e + 14] = 0xFF; song[e + 15] = 0xFF;
   }
   auto sdir = std::vector<std::uint8_t>(0x30, 0);
   put16(sdir, 0, 1);
@@ -87,15 +118,16 @@ std::vector<std::uint8_t> syntheticRom() {
   samp[256 + 9] = 0x10;
   samp[256 + 0x18] = 0;
   samp[256 + 0x19] = 0x10;
-  auto pool = std::vector<std::uint8_t>(80, 0);
+  auto pool = std::vector<std::uint8_t>(88, 0);
   put32(pool, 0, 16);
-  put32(pool, 4, 64);
-  put32(pool, 8, 80);
-  put32(pool, 12, 80);
-  put32(pool, 16, 48);
+  put32(pool, 4, 72);
+  put32(pool, 8, 88);
+  put32(pool, 12, 88);
+  put32(pool, 16, 56);
   put16(pool, 20, 1);
   {
-    const std::array<std::array<std::uint8_t, 8>, 5> cmds{{
+    const std::array<std::array<std::uint8_t, 8>, 6> cmds{{
+        {1, 50, 2, 0x18, 0, 0, 0, 0},  // ADDNOTE: +2 semitones, +50 cents, original key
         {0, 0, 1, 0x10, 0, 0, 0, 0},
         {0, 0, 1, 0x0C, 0, 0, 0, 0},
         {1, 15, 0, 0x1C, 0, 0xC8, 1, 0},
@@ -106,10 +138,10 @@ std::vector<std::uint8_t> syntheticRom() {
       for (std::size_t j = 0; j < 8; ++j) pool[24 + i * 8 + j] = cmds[i][j];
     }
   }
-  put32(pool, 64, 16);
-  put16(pool, 68, 1);
+  put32(pool, 72, 16);
+  put16(pool, 76, 1);
   const std::uint8_t adsr[8] = {12, 0, 232, 3, 0, 16, 20, 0};
-  for (std::size_t i = 0; i < 8; ++i) pool[72 + i] = adsr[i];
+  for (std::size_t i = 0; i < 8; ++i) pool[80 + i] = adsr[i];
 
   auto proj = std::vector<std::uint8_t>(0x160, 0);
   put32(proj, 0, 0x100);
@@ -206,6 +238,9 @@ int main() {
       check(song.value.hubScore.tracks[0].notes.size() == 2 &&
                 song.value.hubScore.tracks[0].notes[1].startTick == 192,
             "synthetic: second note is at tick 192");
+      check(song.value.hubScore.tracks[0].notes.size() == 2 &&
+                std::abs(song.value.hubScore.tracks[0].notes[0].pitch - 62.5) < 1e-6,
+            "synthetic: $18 ADDNOTE +2 semitones / +50 cents reaches the hub pitch");
       check(song.value.n64NativeBank != nullptr &&
                 !song.value.n64NativeBank->samples.empty() &&
                 song.value.n64NativeBank->samples[0].pcm.size() == 64,
@@ -217,6 +252,14 @@ int main() {
       check(!song.value.hubScore.tracks[0].vibratos.empty() &&
                 song.value.hubScore.tracks[0].vibratos.front().rateHz > 4.99,
             "synthetic: the vibrato reaches the central track lane");
+      const auto lanes = akseq::edit::hubEffectLanes(song.value.hubScore.tracks[0]);
+      bool rackHasVibrato = false;
+      for (const auto& lane : lanes) {
+        rackHasVibrato = rackHasVibrato ||
+                         (lane.kind == akseq::edit::EffectKind::VibratoDepth &&
+                          !lane.points.empty());
+      }
+      check(rackHasVibrato, "synthetic: the hub-driven Effects Rack has a Vibrato lane");
       opt.sourceSlotKind = akseq::collection::SongKind::SoundEffect;
       auto sfx = akseq::codec::n64::importMusyxRom(synthetic, opt);
       check(sfx.ok() && sfx.value.hubScore.tracks.size() == 1 &&
@@ -257,6 +300,68 @@ int main() {
                                            std::string::npos,
           "catalogue carries the recomp credit");
   }
+  // OPTIONAL WAV DUMP for oracle work: AKSEQ_MUSYX_WAV=<file> renders the selected row through
+  // the same N64Renderer the app builds. AKSEQ_MUSYX_TITLE defaults to logo1 (the YouTube
+  // soundtrack's "Logos" track).
+  if (cat.ok()) {
+    const char* wav = std::getenv("AKSEQ_MUSYX_WAV");
+    if (wav != nullptr && wav[0] != 0) {
+      const char* titleEnv = std::getenv("AKSEQ_MUSYX_TITLE");
+      const std::string wanted = titleEnv != nullptr ? titleEnv : "logo1";
+      int row = -1;
+      for (std::size_t i = 0; i < cat.value.music.size(); ++i) {
+        if (cat.value.music[i].title == wanted) {
+          row = static_cast<int>(i);
+          break;
+        }
+      }
+      if (row >= 0) {
+        akseq::driver::ImportOptions opt;
+        opt.sourceSlot = row;
+        opt.sourceSlotKind = akseq::collection::SongKind::Music;
+        akseq::codec::n64::MusyxEffects fx;
+        auto s = akseq::codec::n64::importMusyxRom(rom, opt, &fx);
+        if (s.ok()) {
+          akseq::play::N64RendererConfig config;
+          config.sampleRate = 44100;
+          config.maxVoices = 32;
+          config.material = s.value.n64NativeBank;
+          config.reverbSystem = akseq::play::N64ReverbSystem::MusyX;
+          akseq::play::N64ReverbParameters rp;
+          rp.system = akseq::play::N64ReverbSystem::MusyX;
+          rp.nativeSampleRate = 22050;
+          if (fx.reverb.present) {
+            rp.musyxLengthMs = fx.reverb.lengthMs;
+            rp.musyxDelayMs = fx.reverb.delayMs;
+            rp.musyxTapGainQ15 = fx.reverb.tapGainQ15;
+            rp.musyxFirGainQ15 = fx.reverb.firGainQ15;
+            rp.musyxFir = fx.reverb.fir;
+          }
+          config.customReverbParameters = rp;
+          akseq::play::N64Renderer renderer(config);
+          auto schedule = akseq::play::scheduleFromHub(s.value.hubScore);
+          std::string err;
+          if (renderer.configureFromPlan(schedule, &err)) {
+            const std::size_t frames = 36u * 44100u;
+            std::vector<float> left(frames), right(frames);
+            renderer.render(left.data(), right.data(), frames);
+            writeWavStereo16(wav, left, right, 44100);
+            double ss = 0.0;
+            float peak = 0.0f;
+            for (std::size_t i = 0; i < frames; ++i) {
+              peak = std::max(peak, std::max(std::abs(left[i]), std::abs(right[i])));
+              ss += double(left[i]) * left[i] + double(right[i]) * right[i];
+            }
+            std::printf("wav: %s <- %s, peak %.4f rms %.5f planned %zu\n", wav,
+                        s.value.songName.c_str(), peak, std::sqrt(ss / (frames * 2)),
+                        renderer.plannedNotes());
+          } else {
+            std::printf("wav: renderer refused: %s\n", err.c_str());
+          }
+        }
+      }
+    }
+  }
   int firstMusic = -1;
   std::string firstName;
   if (cat.ok()) {
@@ -294,6 +399,22 @@ int main() {
       std::printf("import %s: %zu hub tracks, %zu hub notes, %zu sequence notes, %zu instruments\n",
                   firstName.c_str(), s.hubScore.tracks.size(), notes, withSamples,
                   s.bank.articulations.size());
+      std::size_t hubVibratos = 0, hubReverbControls = 0;
+      for (const auto& t : s.hubScore.tracks) {
+        hubVibratos += t.vibratos.size();
+        for (const auto& c : t.controls) {
+          hubReverbControls += c.param == akseq::hub::HubLevelParam::ReverbSend ? 1 : 0;
+        }
+      }
+      std::printf("hub lanes: %zu vibrato point(s), %zu reverb-send control(s)\n",
+                  hubVibratos, hubReverbControls);
+      for (std::size_t ti = 0; ti < s.hubScore.tracks.size(); ++ti) {
+        if (!s.hubScore.tracks[ti].vibratos.empty()) {
+          std::printf("  vibrato on hub track id %d (row %zu): %zu point(s)\n",
+                      s.hubScore.tracks[ti].id, ti,
+                      s.hubScore.tracks[ti].vibratos.size());
+        }
+      }
       check(notes > 0, "music resolves at least one note");
       check(withSamples > 0, "canonical display notes exist");
       check(s.n64NativeBank->samples.size() == s.bank.articulations.size(),
@@ -317,6 +438,11 @@ int main() {
       std::printf("effects: %zu lfo records, vibrato=%d ramps=%d ctl-sine=%d mod=%d bend=%d\n",
                   fx.lfos.size(), fx.vibratoOps, fx.pitchRampOps, fx.controllerSineOps,
                   fx.modWheelEvents, fx.bendEvents);
+      for (std::size_t i = 0; i < fx.lfos.size() && i < 4; ++i) {
+        std::printf("  lfo[%zu]: %s macro=%d rate=%.6f Hz depth=%.2f cents-pp\n", i,
+                    akseq::codec::n64::musyxLfoKindName(fx.lfos[i].kind), fx.lfos[i].macroId,
+                    fx.lfos[i].rateHz, fx.lfos[i].depthCentsPp);
+      }
       // The imported hub is the score the N64 renderer receives. Configure the same engine the app
       // builds, sound one second, and verify the native sample chain resolved and produced audio.
       auto schedule = akseq::play::scheduleFromHub(s.hubScore);
@@ -374,6 +500,60 @@ int main() {
       std::printf("render: peak=%.4f rms=%.5f planned=%zu withSample=%zu\n", peak, rms,
                   renderer.plannedNotes(), renderer.plannedNotesWithSample());
       check(peak > 0.001f && rms > 0.0001, "the native renderer produces audible PCM for the MusyX song");
+    }
+  }
+  if (cat.ok()) {
+    int roguetheme = -1;
+    for (std::size_t i = 0; i < cat.value.music.size(); ++i) {
+      if (cat.value.music[i].title == "roguetheme") {
+        roguetheme = static_cast<int>(i);
+        break;
+      }
+    }
+    if (roguetheme >= 0) {
+      akseq::driver::ImportOptions opt;
+      opt.sourceSlot = roguetheme;
+      opt.sourceSlotKind = akseq::collection::SongKind::Music;
+      akseq::codec::n64::MusyxEffects fx;
+      auto song = akseq::codec::n64::importMusyxRom(rom, opt, &fx);
+      check(song.ok(), "roguetheme imports");
+      if (song.ok()) {
+        check(fx.reverb.present && fx.reverb.delayMs == 155 &&
+                  fx.reverb.tapGainQ15 == 0x7800 && fx.reverb.firGainQ15 == 0x4100,
+              "roguetheme carries the measured menu A/B REE preset");
+        akseq::play::N64RendererConfig config;
+        config.sampleRate = 22050;
+        config.material = song.value.n64NativeBank;
+        config.reverbSystem = akseq::play::N64ReverbSystem::MusyX;
+        akseq::play::N64ReverbParameters rp;
+        rp.system = akseq::play::N64ReverbSystem::MusyX;
+        rp.nativeSampleRate = 22050;
+        rp.musyxLengthMs = fx.reverb.lengthMs;
+        rp.musyxDelayMs = fx.reverb.delayMs;
+        rp.musyxTapGainQ15 = fx.reverb.tapGainQ15;
+        rp.musyxFirGainQ15 = fx.reverb.firGainQ15;
+        rp.musyxFir = fx.reverb.fir;
+        config.customReverbParameters = rp;
+        akseq::play::N64Renderer renderer(config);
+        std::string err;
+        const auto schedule = akseq::play::scheduleFromHub(song.value.hubScore);
+        const bool configured = renderer.configureFromPlan(schedule, &err);
+        bool reverbReport = false;
+        for (const auto& line : renderer.report()) {
+          reverbReport = reverbReport ||
+                         line.find("Factor 5 MusyX REE, 155 ms tap") != std::string::npos;
+        }
+        check(configured && reverbReport,
+              "the N64 renderer configures the MusyX REE for roguetheme" +
+                  (configured ? std::string() : " (" + err + ")"));
+        std::vector<float> left(22050), right(22050);
+        renderer.render(left.data(), right.data(), left.size());
+        bool audible = false;
+        for (std::size_t i = 0; i < left.size(); ++i) {
+          audible = audible || std::abs(left[i]) > 1e-4f || std::abs(right[i]) > 1e-4f;
+        }
+        check(audible, "roguetheme sounds through the N64 renderer with its MusyX REE");
+      }
     }
   }
   if (cat.ok() && !cat.value.soundEffects.empty()) {
