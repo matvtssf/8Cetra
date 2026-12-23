@@ -711,6 +711,32 @@ void mapperTests() {
     }
     checkEq(triangleRows, 16, "all sixteen triangle programs map to triS");
   }
+  // THE OCTAVE COPIES A REPLACE IMPORT BAKES INTO THE SEQUENCE. Program 97..106 live in the kick voice's
+  // spare slots, so the instrument contract calls them kick; a mapper must read them back as the melodic
+  // voice they were copied from, or an FF1/2/3 song arranged to FF7 sends its high notes to the kick row.
+  {
+    checkEq(static_cast<int>(akseq::codec::nes::nesMappedVoiceOfProgram(
+                akseq::codec::nes::nesProgramNumber(NesVoiceIndex::Pulse12, 5))),
+            static_cast<int>(NesVoiceIndex::Pulse12), "pulse12's program names pulse12");
+    checkEq(static_cast<int>(akseq::codec::nes::nesMappedVoiceOfProgram(
+                akseq::codec::nes::nesProgramNumber(NesVoiceIndex::Pulse25, 0))),
+            static_cast<int>(NesVoiceIndex::Pulse25), "pulse25's program names pulse25");
+    checkEq(static_cast<int>(akseq::codec::nes::nesMappedVoiceOfProgram(
+                akseq::codec::nes::nesHighProgramNumber(NesVoiceIndex::Pulse12, 1))),
+            static_cast<int>(NesVoiceIndex::Pulse12), "+1 pulse12 copy names pulse12, not kick");
+    checkEq(static_cast<int>(akseq::codec::nes::nesMappedVoiceOfProgram(
+                akseq::codec::nes::nesHighProgramNumber(NesVoiceIndex::Pulse25, 1))),
+            static_cast<int>(NesVoiceIndex::Pulse25), "+1 pulse25 copy names pulse25, not kick");
+    checkEq(static_cast<int>(akseq::codec::nes::nesMappedVoiceOfProgram(
+                akseq::codec::nes::nesHighProgramNumber(NesVoiceIndex::Triangle, 2))),
+            static_cast<int>(NesVoiceIndex::Triangle), "+2 triangle copy names triangle");
+    checkEq(static_cast<int>(akseq::codec::nes::nesMappedVoiceOfProgram(
+                akseq::codec::nes::nesProgramNumber(NesVoiceIndex::Kick, 0))),
+            static_cast<int>(NesVoiceIndex::Kick), "the kick's own program still names kick");
+    checkEq(static_cast<int>(akseq::codec::nes::nesMappedVoiceOfProgram(
+                akseq::codec::nes::nesProgramNumber(NesVoiceIndex::NoisePeriodic, 15))),
+            static_cast<int>(NesVoiceIndex::NoisePeriodic), "the periodic-noise block still names noiseperiodic");
+  }
   // THE ROWS THE MAPPER IS BUILT FROM, and the two that carry the "noise" checkbox: eight voices are asked
   // about and exactly the two noise entries are flagged, so the checkbox appears on the right rows and nowhere
   // else. The shell builds its dialog from these lists rather than from one of its own.

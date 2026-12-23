@@ -35236,17 +35236,40 @@ std::unique_ptr<akseq::ui::InstrumentMappingDialog> MainWindow::buildTargetBankM
   }
   // THE DEFAULTED ARGUMENTS, NAMED: `std::make_unique` cannot deduce a type from a braced-init-list, and this
   // call passes more than the modal's first eight parameters.
-  const std::map<int, int> noPreferredPrograms;
+  std::map<int, int> preferredPrograms;
   const std::set<int> noNoiseRows;
   std::map<int, int> preferredTranspose;
   const int defaultSemi = akseq::ui::defaultCrossDriverTranspose(driverId_, currentDriverId_);
   if (defaultSemi != 0) {
     for (const int row : rows) preferredTranspose[row] = defaultSemi;
   }
+  // THE NES SOURCE'S OWN PER-VOICE DEFAULTS, the same table the NES mapper modal offers at import time:
+  // pulse 12.5 -> moog, pulse 25/75 -> prophet, pulse 50 -> Bsine, triangle -> triS, kick -> kick, noise ->
+  // Sine Wave Mid, with the table's transpose (-12 pulses, -24 triangle, +24 kick). Without this the generic
+  // mapping dialog fell back to the NAME scorer, which on an FF1 song suggested pulse_arp for pulse12 and
+  // cnoise for pulse25 and prefilled no transpose at all - the user's "the wrong samples play ... the FF7
+  // samples aren't playing when I arrange". The dialog's target-bank values are ARTICULATION INDEXES, so
+  // the table's target program is resolved through the same bank the dialog lists.
+  if (driverId_ == "ff1" || driverId_ == "ff2" || driverId_ == "ff3") {
+    for (const akseq::codec::nes::NesDefaultTarget* nesRow :
+         akseq::codec::nes::nesMapperRows(currentDriverId_)) {
+      if (nesRow == nullptr) continue;
+      const std::size_t articulation = choice.bank->articulationForProgram(nesRow->program);
+      if (articulation >= choice.bank->articulationCount()) continue;
+      for (const int program : rows) {
+        if (static_cast<int>(akseq::codec::nes::nesMappedVoiceOfProgram(program)) !=
+            static_cast<int>(nesRow->voice)) {
+          continue;
+        }
+        preferredPrograms[program] = static_cast<int>(articulation);
+        if (nesRow->transpose != 0) preferredTranspose[program] = nesRow->transpose;
+      }
+    }
+  }
   const int previewBaseKey = akseq::ui::driverReferenceKey(driverId_);
   const std::map<int, int> noInputPrograms;
   return std::make_unique<akseq::ui::InstrumentMappingDialog>(
-      theme_, rows, names, gmPatches, targetModel, this, kinds, preview, noPreferredPrograms, noNoiseRows,
+      theme_, rows, names, gmPatches, targetModel, this, kinds, preview, preferredPrograms, noNoiseRows,
       preferredTranspose, noInputPrograms,
       /*reverbChoice=*/-1,
       /*offerMergeTracks=*/false,
@@ -35830,6 +35853,17 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
         }
       }
     }
+  }
+  // NAME THE MAPPED TARGET ARTICULATIONS. An FF7 host bank carries no articulation names of its own, so a
+  // track row after Arrange fell through to the FF7 catalogue's name for the SOURCE program number and read
+  // "tamb" (program 16) or "Sine Wave Mid" (program 0) while the mapped sample was moog/prophet. The modal's
+  // OUTPUT column already listed the right names (`choice.rowNames`, joined per articulation by the target
+  // library resolver), so the playback bank takes them from there - the same words the dialog showed.
+  if (playbackBank->articulationNames.size() < playbackBank->articulationCount()) {
+    playbackBank->articulationNames.resize(playbackBank->articulationCount());
+  }
+  for (std::size_t art = 0; art < playbackBank->articulationNames.size() && art < choice.rowNames.size(); ++art) {
+    if (playbackBank->articulationNames[art].empty()) playbackBank->articulationNames[art] = choice.rowNames[art];
   }
   const std::size_t notesTransposed =
       applyProgramTransposeToSequence(seq_, transpose, playback_.playbackSequence());

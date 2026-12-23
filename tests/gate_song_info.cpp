@@ -1434,6 +1434,92 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ---- [N1] FF1/2/3 -> FF7 ARRANGE: the FF7 voices come from the NES table, not the name scorer ---------
+  // REPORT: "Final Fantasy 1 / 2 / 3 driver to FF7 conversion ... the wrong samples play (arrangements are
+  // when you take the input of one game and adapt them to the other, the FF7 samples aren't playing when I
+  // arrange)". Keeping the FF1 2A03 bank, moving the output driver to ff7 and accepting the generic mapping
+  // modal used to suggest pulse_arp for pulse12, cnoise for pulse25, and nothing at all for transpose: the
+  // name scorer had never been told the NES voice table. Arrange must take the per-voice FF7 defaults from
+  // nes_mapping.h (moog / prophet / ...) with their transpose, and the track rows must name the mapped FF7
+  // instrument, not the FF7 catalogue's word for the old NES program number (tamb for program 16).
+  {
+    const std::filesystem::path nesRom = "FF123NES/Final Fantasy (USA).nes";
+    if (std::filesystem::exists(nesRom, ec)) {
+      akseq::ui::MainWindow window;
+      window.setSuppressModals(true);
+      QString nesError;
+      const bool nesOpened = window.openNesRomForCheck(nesRom, 0, &nesError, /*askAboutMapping=*/false);
+      check(nesOpened, "N1: the FF1 Prelude opens through the NES import (the 2A03 bank kept)",
+            nesError.toStdString());
+      if (nesOpened) {
+        struct NoteStep {
+          int program;
+          int key;
+        };
+        const auto collectNoteSteps = [](const akseq::codec::akao::Sequence& sequence) {
+          std::vector<NoteStep> steps;
+          for (const auto& track : sequence.tracks) {
+            int program = -1;
+            for (const auto& event : track.events) {
+              if (event.opcode == 0xA1 && event.operandBytes >= 1) {
+                program = static_cast<int>(event.raw[0]);
+                continue;
+              }
+              if (event.category == akseq::codec::akao::Category::Note && event.key >= 0) {
+                steps.push_back(NoteStep{program, static_cast<int>(event.key)});
+              }
+            }
+          }
+          return steps;
+        };
+        const std::vector<NoteStep> before = collectNoteSteps(window.exportSequence());
+        check(window.nesDriverId() == "ff1", "N1: the loaded source driver is ff1", window.nesDriverId());
+        check(!before.empty(), "N1: the FF1 source model has notes to transpose");
+
+        std::vector<std::string> arrangeReport;
+        const bool arranged = window.applyArrangeForCheck(&arrangeReport);
+        check(arranged, "N1: Arrange to Driver applies for ff1 -> ff7");
+        std::printf("  N1 arrange report:\n");
+        for (const std::string& line : arrangeReport) std::printf("    %s\n", line.c_str());
+
+        bool prophetRow = false;
+        bool moogRow = false;
+        bool tambRow = false;
+        for (const std::string& line : window.trackNameReport()) {
+          std::printf("  N1 track row: %s\n", line.c_str());
+          if (line.find("name=prophet") != std::string::npos) prophetRow = true;
+          if (line.find("name=moog") != std::string::npos) moogRow = true;
+          if (line.find("name=tamb") != std::string::npos) tambRow = true;
+        }
+        check(prophetRow && moogRow,
+              "N1: the arranged rows name the FF7 instruments the FF7 defaults chose (prophet / moog)");
+        check(!tambRow,
+              "N1: no track row falls back to the FF7 catalogue's name for the old NES program number");
+
+        const std::vector<NoteStep> after = collectNoteSteps(window.exportSequence());
+        bool sameCount = after.size() == before.size();
+        bool shiftOk = sameCount;
+        int shifted = 0;
+        if (sameCount) {
+          for (std::size_t i = 0; i < before.size(); ++i) {
+            const bool pulse25 = before[i].program == 16 || before[i].program == 98;
+            const int want = pulse25 ? (before[i].key >= 12 ? before[i].key - 12 : 0) : before[i].key;
+            if (after[i].key != want) {
+              shiftOk = false;
+              break;
+            }
+            if (pulse25) ++shifted;
+          }
+        }
+        check(shiftOk && shifted > 0,
+              "N1: the default transpose moves the Pulse25 track (-12) and leaves Pulse12 at its pitch");
+        std::printf("  N1 transposed Pulse25 notes: %d of %zu\n", shifted, before.size());
+      }
+    } else {
+      std::printf("  N1 NES ARRANGE SKIP: no FF1 fixture at %s\n", nesRom.string().c_str());
+    }
+  }
+
   std::printf("\n");
   if (g_failures == 0) {
     std::printf("gate_song_info: PASS (%d checks)\n", g_checks);

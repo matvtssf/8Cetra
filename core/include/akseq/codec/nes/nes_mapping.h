@@ -42,6 +42,21 @@
 
 namespace akseq::codec::nes {
 
+// THE VOICE A SEQUENCER PROGRAM BELONGS TO, INCLUDING THE OCTAVE COPIES.
+//
+// `nesVoiceOfProgram` is the INSTRUMENT CONTRACT's answer (program / 16) and calls 97..106 "Kick" because
+// that is the block the copies borrow. A mapper that trusts that answer sends a pulse track's high notes to
+// the kick row. The copy's own number says which voice it was built from (`nesHighProgramNumber`), so the
+// mapper reads the copies back here and gets Pulse12..Triangle for them, and leaves the contract's answer
+// alone for every other slot (0..95, the kick's own 96, and the noise-periodic block 112..127).
+[[nodiscard]] constexpr NesVoiceIndex nesMappedVoiceOfProgram(std::int32_t program) noexcept {
+  const int high = program - kNesHighProgramBase;
+  if (high >= 0 && high < kNesHighProgramCount) {
+    return static_cast<NesVoiceIndex>(high % kNesHighProgramOctaveStep);
+  }
+  return nesVoiceOfProgram(program);
+}
+
 // One default: which NES voice, which program of the OUTPUT driver, and the name it had when it was chosen so
 // a reviewer can check the number against the manifest.
 struct NesDefaultTarget {
