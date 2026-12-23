@@ -21,6 +21,7 @@
 #include <QLineEdit>
 #include <QMouseEvent>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QComboBox>
 #include <QTabBar>
@@ -487,6 +488,7 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   // source file; see `syncFormatLabels`). Held as a member because it changes with the output driver.
   note_ = new QLabel(text("export.note"), headerFrame);
   note_->setWordWrap(true);
+  note_->setAlignment(Qt::AlignLeft | Qt::AlignTop);
   note_->setObjectName(QStringLiteral("openCardDesc"));
   headerLayout->addWidget(note_);
 
@@ -621,7 +623,8 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   // THE FORM ITSELF MUST REACH THE CARD. This line sat after the removed driver-base label; without it the
   // layout has no rows at all, which the screenshot check caught as a modal with only the fade row visible.
   formCardLayout->addLayout(form_);
-  column->addWidget(formCard);
+  formCardLayout->addStretch(1);
+  column->addWidget(formCard, 1);
 
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
   auto* okBtn = buttons->button(QDialogButtonBox::Ok);
@@ -639,6 +642,78 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
     syncTabRows();
   });
   syncTabRows();
+
+  // Compute one fixed width, header height, card height, and dialog height across all tabs so
+  // switching formats never resizes the modal or shifts the tab bar / OK-Cancel strip by even 1 px.
+  ensurePolished();
+  headerFrame->ensurePolished();
+  note_->ensurePolished();
+  tabs_->ensurePolished();
+  formCard->ensurePolished();
+  buttons->ensurePolished();
+  int fixedW = 560;
+  int maxNoteH = 0;
+  int maxHeaderH = 0;
+  int maxFormH = 0;
+  {
+    const QSignalBlocker blocker(tabs_);
+    for (int i = 0; i < tabs_->count(); ++i) {
+      tabs_->setCurrentIndex(i);
+      syncFormatLabels();
+      syncTabRows();
+      form_->invalidate();
+      formCardLayout->invalidate();
+      column->invalidate();
+      column->activate();
+      fixedW = std::max(fixedW, sizeHint().width());
+    }
+    const QMargins dlgMargins = column->contentsMargins();
+    const QMargins hdrMargins = headerLayout->contentsMargins();
+    const int noteWidth =
+        std::max(200, fixedW - dlgMargins.left() - dlgMargins.right() - hdrMargins.left() -
+                          hdrMargins.right());
+    for (int i = 0; i < tabs_->count(); ++i) {
+      tabs_->setCurrentIndex(i);
+      syncFormatLabels();
+      const int h = note_->hasHeightForWidth() ? note_->heightForWidth(noteWidth)
+                                               : note_->sizeHint().height();
+      maxNoteH = std::max(maxNoteH, h);
+    }
+    note_->setFixedHeight(maxNoteH);
+    for (int i = 0; i < tabs_->count(); ++i) {
+      tabs_->setCurrentIndex(i);
+      syncFormatLabels();
+      headerLayout->invalidate();
+      headerLayout->activate();
+      maxHeaderH = std::max(maxHeaderH, headerFrame->sizeHint().height());
+    }
+    headerFrame->setFixedHeight(maxHeaderH);
+    tabs_->setFixedHeight(tabs_->sizeHint().height());
+    buttons->setFixedHeight(buttons->sizeHint().height());
+    for (int i = 0; i < tabs_->count(); ++i) {
+      tabs_->setCurrentIndex(i);
+      syncFormatLabels();
+      syncTabRows();
+      form_->invalidate();
+      formCardLayout->invalidate();
+      form_->activate();
+      formCardLayout->activate();
+      const int cardH = std::max({formCard->sizeHint().height(),
+                                  formCardLayout->sizeHint().height(),
+                                  formCardLayout->minimumSize().height()});
+      maxFormH = std::max(maxFormH, cardH);
+    }
+    formCard->setFixedHeight(maxFormH);
+    tabs_->setCurrentIndex(0);
+    syncFormatLabels();
+    syncTabRows();
+    column->invalidate();
+    column->activate();
+    const int fixedH =
+        dlgMargins.top() + dlgMargins.bottom() + maxHeaderH + tabs_->height() + maxFormH +
+        buttons->height() + (column->spacing() * 3);
+    setFixedSize(fixedW, fixedH);
+  }
 }
 
 void ExportDialog::syncTabRows() {
@@ -671,9 +746,6 @@ void ExportDialog::syncTabRows() {
     okButton_->setEnabled(!native || unlocked);
   }
   refreshMidiWrapWarning();
-  if (isVisible()) {
-    adjustSize();
-  }
 }
 
 void ExportDialog::refreshMidiWrapWarning() {

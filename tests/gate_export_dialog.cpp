@@ -7,6 +7,7 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QFormLayout>
 #include <QLabel>
@@ -183,10 +184,26 @@ void testDriver(const akseq::ui::Theme& theme, const char* driverId, bool expect
   Controls c = findControls(dlg);
   check(c.tabs != nullptr && c.form != nullptr, id + " has tabs and form");
 
+  const QSize initialSize = dlg.size();
+  const QRect initialTabsRect = c.tabs != nullptr ? c.tabs->geometry() : QRect();
+  auto* buttons = dlg.findChild<QDialogButtonBox*>();
+  const QRect initialButtonsRect = buttons != nullptr ? buttons->geometry() : QRect();
+
+  const auto rectStr = [](const QRect& r) {
+    return std::to_string(r.x()) + "," + std::to_string(r.y()) + " " + std::to_string(r.width()) +
+           "x" + std::to_string(r.height());
+  };
+  const auto checkGeom = [&](const std::string& label, const QRect& got, const QRect& want) {
+    check(got == want, label, "got=" + rectStr(got) + " want=" + rectStr(want));
+  };
+
   const bool hasNative = selectTab(c, akseq::ui::ExportFormat::Psf);
   check(hasNative == expectNativeTab, id + (expectNativeTab ? " has native tab" : " omits native tab"));
   if (expectNativeTab && hasNative) {
     verifyRows(id + "/native", c, nativeExpected);
+    check(dlg.size() == initialSize, id + "/native keeps fixed size");
+    if (c.tabs != nullptr) checkGeom(id + "/native keeps tab bar pinned", c.tabs->geometry(), initialTabsRect);
+    if (buttons != nullptr) checkGeom(id + "/native keeps buttons pinned", buttons->geometry(), initialButtonsRect);
     if (!nativeShot.isEmpty()) maybeSaveShot(dlg, shotDir, nativeShot);
   }
 
@@ -195,6 +212,9 @@ void testDriver(const akseq::ui::Theme& theme, const char* driverId, bool expect
   midExpected.includeSf2 = true;
   midExpected.midiOptions = true;
   verifyRows(id + "/mid", c, midExpected);
+  check(dlg.size() == initialSize, id + "/mid keeps fixed size");
+  if (c.tabs != nullptr) checkGeom(id + "/mid keeps tab bar pinned", c.tabs->geometry(), initialTabsRect);
+  if (buttons != nullptr) checkGeom(id + "/mid keeps buttons pinned", buttons->geometry(), initialButtonsRect);
   if (!midShot.isEmpty()) maybeSaveShot(dlg, shotDir, midShot);
 
   check(selectTab(c, akseq::ui::ExportFormat::Wav), id + " has WAV tab");
@@ -202,6 +222,9 @@ void testDriver(const akseq::ui::Theme& theme, const char* driverId, bool expect
   wavExpected.length = true;
   wavExpected.fade = true;
   verifyRows(id + "/wav", c, wavExpected);
+  check(dlg.size() == initialSize, id + "/wav keeps fixed size");
+  if (c.tabs != nullptr) checkGeom(id + "/wav keeps tab bar pinned", c.tabs->geometry(), initialTabsRect);
+  if (buttons != nullptr) checkGeom(id + "/wav keeps buttons pinned", buttons->geometry(), initialButtonsRect);
   if (!wavShot.isEmpty()) maybeSaveShot(dlg, shotDir, wavShot);
 }
 
