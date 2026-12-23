@@ -101,6 +101,15 @@ bool driverWritesN64Sequence(const QString& driverId) {
   return driver != nullptr && driver->id() == "n64";
 }
 
+// Only OutputForm::Overlay writers (FF8) actually choose between a _lib MiniPSF and a standalone
+// self-contained PSF; FF9 is always self-contained, FF7 decides automatically from bank rewrites,
+// and SPC/IT/PSF2/N64/MID/WAV never read the checkbox.
+bool driverSupportsSelfContainedToggle(const QString& driverId) {
+  if (driverId.isEmpty()) return false;
+  const akseq::driver::OutputDriver* driver = akseq::driver::outputDriverById(driverId.toStdString());
+  return driver != nullptr && driver->id() == "ff8";
+}
+
 }  // namespace
 
 // =============================================================================================
@@ -517,40 +526,42 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   formCardLayout->setContentsMargins(16, 14, 16, 14);
   formCardLayout->setSpacing(8);
 
-  auto* form = new QFormLayout();
-  form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
-  form->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
-  form->setSpacing(8);
+  form_ = new QFormLayout();
+  form_->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+  form_->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
+  form_->setSpacing(8);
 
   title_ = new QLineEdit(songTitle, formCard);
   title_->setObjectName(QStringLiteral("exportTitle"));
-  form->addRow(text("export.meta.title"), title_);
+  form_->addRow(text("export.meta.title"), title_);
 
   artist_ = new QLineEdit(formCard);
   artist_->setObjectName(QStringLiteral("exportArtist"));
   artist_->setPlaceholderText(text("export.meta.artistPlaceholder"));
-  form->addRow(text("export.meta.artist"), artist_);
+  form_->addRow(text("export.meta.artist"), artist_);
 
   comment_ = new QLineEdit(formCard);
   comment_->setObjectName(QStringLiteral("exportComment"));
-  form->addRow(text("export.meta.comment"), comment_);
+  form_->addRow(text("export.meta.comment"), comment_);
 
   system_ = new QLabel(songSystem, formCard);
   system_->setObjectName(QStringLiteral("openCardBadge"));
-  form->addRow(text("export.meta.system"), system_);
+  form_->addRow(text("export.meta.system"), system_);
 
   selfContainedCheck_ = new QCheckBox(QStringLiteral("Export as self-contained standalone file"), formCard);
+  selfContainedCheck_->setObjectName(QStringLiteral("exportSelfContained"));
   selfContainedCheck_->setChecked(true);
   selfContainedCheck_->setToolTip(QStringLiteral(
       "Embeds driver and custom instruments into a single playable file (no missing _lib errors)"));
-  form->addRow(QString(), selfContainedCheck_);
+  form_->addRow(QString(), selfContainedCheck_);
 
   lockWarning_ = new QLabel(formCard);
   lockWarning_->setObjectName(QStringLiteral("exportLockWarning"));
   lockWarning_->setWordWrap(true);
-  lockWarning_->setStyleSheet(QStringLiteral("color: #E5A030; font-size: 11px; margin-top: 4px;"));
+  lockWarning_->setStyleSheet(
+      QStringLiteral("color: %1; font-size: " AKSEQ_QSS_PX_11 "; margin-top: 4px;").arg(theme_.caution.name()));
   lockWarning_->setVisible(false);
-  form->addRow(QString(), lockWarning_);
+  form_->addRow(QString(), lockWarning_);
 
   // NO OUTPUT-DRIVER PICKER. The user's 2026-10-19 report: "in the export window 'Final Fantasy IV' has a
   // drop down. Why is Music System and Output driver listed? that is an artifact I don't want there. The
@@ -560,13 +571,16 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   syncFormatLabels();
 
   length_ = makeSeconds(formCard, lengthSeconds, 3600);
-  form->addRow(text("export.length"), length_);
+  length_->setObjectName(QStringLiteral("exportLength"));
+  form_->addRow(text("export.length"), length_);
   fade_ = makeSeconds(formCard, defaultFadeFor(lengthSeconds), 600);
-  form->addRow(text("export.fadeout"), fade_);
+  fade_->setObjectName(QStringLiteral("exportFadeout"));
+  form_->addRow(text("export.fadeout"), fade_);
 
   includeSf2_ = new QCheckBox(text("export.includeSf2"), formCard);
+  includeSf2_->setObjectName(QStringLiteral("exportIncludeSf2"));
   includeSf2_->setChecked(true);
-  form->addRow(QString(), includeSf2_);
+  form_->addRow(QString(), includeSf2_);
 
   // THE ADVANCED OPTIONS LIVE IN THEIR OWN POPUP (docs/205). The user: "I don't want a scrolling modal so if it
   // makes more sense to add these extra options to another popup modal, feel free." One button and one summary
@@ -575,12 +589,12 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   midiOptionsButton_->setObjectName(QStringLiteral("exportMidiOptions"));
   midiOptionsSummary_ = new QLabel(MidiSf2OptionsDialog::summaryFor(midiSf2Options_), formCard);
   midiOptionsSummary_->setObjectName(QStringLiteral("openCardDesc"));
-  auto* midiOptionsRow = new QHBoxLayout();
-  midiOptionsRow->setContentsMargins(0, 0, 0, 0);
-  midiOptionsRow->setSpacing(10);
-  midiOptionsRow->addWidget(midiOptionsButton_);
-  midiOptionsRow->addWidget(midiOptionsSummary_, 1);
-  form->addRow(QString(), midiOptionsRow);
+  midiOptionsRow_ = new QHBoxLayout();
+  midiOptionsRow_->setContentsMargins(0, 0, 0, 0);
+  midiOptionsRow_->setSpacing(10);
+  midiOptionsRow_->addWidget(midiOptionsButton_);
+  midiOptionsRow_->addWidget(midiOptionsSummary_, 1);
+  form_->addRow(QString(), midiOptionsRow_);
 
   // THE CHANNEL-LIMIT SENTENCE, shown only while the MID/SF2 tab is open and the chosen options really wrap the
   // song's parts past MIDI's fifteen melodic channels. It lives with the form rather than inside the tab body
@@ -591,9 +605,9 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   midiWrapWarning_->setObjectName(QStringLiteral("exportMidiWrapWarning"));
   midiWrapWarning_->setWordWrap(true);
   midiWrapWarning_->setStyleSheet(
-      QStringLiteral("color: %1; font-size: 11px; margin-top: 4px;").arg(theme_.caution.name()));
+      QStringLiteral("color: %1; font-size: " AKSEQ_QSS_PX_11 "; margin-top: 4px;").arg(theme_.caution.name()));
   midiWrapWarning_->setVisible(false);
-  form->addRow(QString(), midiWrapWarning_);
+  form_->addRow(QString(), midiWrapWarning_);
   connect(midiOptionsButton_, &QPushButton::clicked, this, [this]() {
     MidiSf2OptionsDialog optionsDialog(theme_, midiSf2Options_, this);
     if (optionsDialog.exec() != QDialog::Accepted) return;
@@ -606,7 +620,7 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
 
   // THE FORM ITSELF MUST REACH THE CARD. This line sat after the removed driver-base label; without it the
   // layout has no rows at all, which the screenshot check caught as a modal with only the fade row visible.
-  formCardLayout->addLayout(form);
+  formCardLayout->addLayout(form_);
   column->addWidget(formCard);
 
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
@@ -620,44 +634,66 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
   column->addWidget(buttons);
 
-  // The SF2 sibling only exists for the MID/SF2 tab — it is the samples half of that pair and means nothing on
-  // the other two. Hidden rather than greyed, so the dialog does not offer a control that does nothing.
-  const auto syncSf2 = [this]() {
-    const bool midi = format() == ExportFormat::MidiSf2;
-    includeSf2_->setVisible(midi);
-    if (midiOptionsButton_ != nullptr) midiOptionsButton_->setVisible(midi);
-    if (midiOptionsSummary_ != nullptr) midiOptionsSummary_->setVisible(midi);
-    // Fadeout applies to rendered audio only: a PSF is a container and a MIDI is notes, so neither has a tail to
-    // fade. Disabled rather than hidden, because the value is still worth SEEING — it is what a WAV would use.
-    fade_->setEnabled(format() == ExportFormat::Wav);
-    if (okButton_ != nullptr) {
-      okButton_->setEnabled(format() != ExportFormat::Psf || isDriverUnlocked());
-    }
-    refreshMidiWrapWarning();
-  };
-  connect(tabs_, &QTabWidget::currentChanged, this, [this, syncSf2](int) {
+  connect(tabs_, &QTabWidget::currentChanged, this, [this](int) {
     syncFormatLabels();
-    syncSf2();
+    syncTabRows();
   });
-  syncSf2();
+  syncTabRows();
+}
+
+void ExportDialog::syncTabRows() {
+  if (form_ == nullptr) return;
+  const ExportFormat active = format();
+  const bool native = active == ExportFormat::Psf;
+  const bool midi = active == ExportFormat::MidiSf2;
+  const bool wav = active == ExportFormat::Wav;
+  const bool spc = selectedDriverIsSnes();
+  const bool module = driverWritesModule(outputDriverId_);
+  const bool psf2 = driverWritesPsf2(outputDriverId_);
+  const bool n64 = driverWritesN64Sequence(outputDriverId_);
+  const bool psf1 = native && !spc && !module && !psf2 && !n64;
+  const bool unlocked = isDriverUnlocked();
+
+  form_->setRowVisible(title_, psf1 || (native && spc));
+  form_->setRowVisible(artist_, psf1);
+  form_->setRowVisible(comment_, psf1);
+  form_->setRowVisible(system_, native);
+  form_->setRowVisible(selfContainedCheck_,
+                       psf1 && driverSupportsSelfContainedToggle(outputDriverId_));
+  form_->setRowVisible(lockWarning_, native && !unlocked);
+  form_->setRowVisible(length_, psf1 || wav);
+  form_->setRowVisible(fade_, psf1 || wav);
+  if (fade_ != nullptr) fade_->setEnabled(psf1 || wav);
+  form_->setRowVisible(includeSf2_, midi);
+  form_->setRowVisible(midiOptionsRow_, midi);
+
+  if (okButton_ != nullptr) {
+    okButton_->setEnabled(!native || unlocked);
+  }
+  refreshMidiWrapWarning();
+  if (isVisible()) {
+    adjustSize();
+  }
 }
 
 void ExportDialog::refreshMidiWrapWarning() {
   if (midiWrapWarning_ == nullptr) return;
-  if (hubScore_ == nullptr || format() != ExportFormat::MidiSf2) {
-    midiWrapWarning_->setVisible(false);
-    return;
+  bool show = false;
+  if (hubScore_ != nullptr && format() == ExportFormat::MidiSf2) {
+    const akseq::exporter::MidiChannelWrapSummary wrap =
+        akseq::exporter::summarizeMidiChannelWrap(*hubScore_, midiSf2Options_);
+    if (wrap.wrapped) {
+      midiWrapWarning_->setText(
+          text("export.midi.wrapWarning", {{"parts", std::to_string(wrap.totalMelodicParts)},
+                                           {"channels", std::to_string(wrap.availableChannels)}}));
+      show = true;
+    }
   }
-  const akseq::exporter::MidiChannelWrapSummary wrap =
-      akseq::exporter::summarizeMidiChannelWrap(*hubScore_, midiSf2Options_);
-  if (!wrap.wrapped) {
-    midiWrapWarning_->setVisible(false);
-    return;
+  if (form_ != nullptr) {
+    form_->setRowVisible(midiWrapWarning_, show);
+  } else {
+    midiWrapWarning_->setVisible(show);
   }
-  midiWrapWarning_->setText(
-      text("export.midi.wrapWarning", {{"parts", std::to_string(wrap.totalMelodicParts)},
-                                      {"channels", std::to_string(wrap.availableChannels)}}));
-  midiWrapWarning_->setVisible(true);
 }
 
 QString ExportDialog::outputDriverId() const { return outputDriverId_; }
@@ -720,12 +756,14 @@ void ExportDialog::syncFormatLabels() {
   // read-only driver has no native tab at all, so the warning only belongs on the native PSF/SPC/IT tab.
   const bool nativeLocked = format() == ExportFormat::Psf && !unlocked;
   if (lockWarning_ != nullptr) {
-    if (!nativeLocked) {
-      lockWarning_->setVisible(false);
-    } else {
+    if (nativeLocked) {
       const std::string req = akseq::driver::driverRequirementDescription(outputDriverId_.toStdString());
       lockWarning_->setText(QString::fromStdString(req));
-      lockWarning_->setVisible(true);
+    }
+    if (form_ != nullptr) {
+      form_->setRowVisible(lockWarning_, nativeLocked);
+    } else {
+      lockWarning_->setVisible(nativeLocked);
     }
   }
   if (okButton_ != nullptr && format() == ExportFormat::Psf) {

@@ -31,6 +31,8 @@
 class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
+class QFormLayout;
+class QHBoxLayout;
 class QLabel;
 class QLineEdit;
 class QPushButton;
@@ -252,6 +254,8 @@ class ExportDialog : public QDialog {
   [[nodiscard]] bool selectedDriverIsSnes() const;
   // The header sentence and the first tab's title, re-applied when the selected writer changes.
   void syncFormatLabels();
+  // Show only the form rows that apply to the active tab and native format.
+  void syncTabRows();
   // THE CHANNEL-WRAP WARNING. Re-read whenever the MID/SF2 tab is shown or the advanced options change, so the
   // sentence describes the file the OK button would write right now. It is hidden on the other tabs and when the
   // song's melodic parts fit MIDI's fifteen channels.
@@ -260,6 +264,7 @@ class ExportDialog : public QDialog {
   Theme theme_;
   QTabWidget* tabs_ = nullptr;
   QLabel* note_ = nullptr;
+  QFormLayout* form_ = nullptr;
   QLineEdit* title_ = nullptr;
   QLineEdit* artist_ = nullptr;
   QLineEdit* comment_ = nullptr;
@@ -276,6 +281,7 @@ class ExportDialog : public QDialog {
   QCheckBox* includeSf2_ = nullptr;
   QPushButton* midiOptionsButton_ = nullptr;
   QLabel* midiOptionsSummary_ = nullptr;
+  QHBoxLayout* midiOptionsRow_ = nullptr;
   QLabel* midiWrapWarning_ = nullptr;
   const akseq::hub::HubScore* hubScore_ = nullptr;
   akseq::exporter::MidiSf2ExportOptions midiSf2Options_;

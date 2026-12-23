@@ -2841,4 +2841,28 @@ if(Qt6_FOUND AND TARGET akseq-qt)
   add_test(NAME gate_song_list_sort COMMAND gate_song_list_sort)
   set_tests_properties(gate_song_list_sort PROPERTIES TIMEOUT 30)
   akseq_deploy_qt_runtime(gate_song_list_sort)
+
+  add_executable(gate_export_dialog
+    gate_export_dialog.cpp
+    ${CMAKE_SOURCE_DIR}/ui/export_dialog.h
+    ${CMAKE_SOURCE_DIR}/ui/export_dialog.cpp
+    ${CMAKE_SOURCE_DIR}/ui/aram_pane.h
+    ${CMAKE_SOURCE_DIR}/ui/aram_pane.cpp
+    ${CMAKE_SOURCE_DIR}/ui/icons.h
+    ${CMAKE_SOURCE_DIR}/ui/icons.cpp
+    ${CMAKE_SOURCE_DIR}/ui/svg_icons.h
+    ${CMAKE_SOURCE_DIR}/ui/svg_icons.cpp
+    ${CMAKE_SOURCE_DIR}/ui/theme.h
+    ${CMAKE_SOURCE_DIR}/ui/theme.cpp)
+  set_target_properties(gate_export_dialog PROPERTIES AUTOMOC ON)
+  target_include_directories(gate_export_dialog PRIVATE ${CMAKE_SOURCE_DIR}/ui)
+  target_link_libraries(gate_export_dialog PRIVATE akseq_core Qt6::Core Qt6::Gui Qt6::Widgets)
+  if(TARGET Qt6::Svg)
+    target_link_libraries(gate_export_dialog PRIVATE Qt6::Svg)
+    target_compile_definitions(gate_export_dialog PRIVATE AKSEQ_HAS_QT_SVG=1)
+  endif()
+  target_compile_options(gate_export_dialog PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive- /utf-8 /bigobj,-Wall -Wextra -Wpedantic>)
+  add_test(NAME gate_export_dialog COMMAND gate_export_dialog)
+  set_tests_properties(gate_export_dialog PROPERTIES TIMEOUT 30)
+  akseq_deploy_qt_runtime(gate_export_dialog)
 endif()
