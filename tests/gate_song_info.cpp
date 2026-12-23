@@ -1475,6 +1475,11 @@ int main(int argc, char** argv) {
         const std::vector<NoteStep> before = collectNoteSteps(window.exportSequence());
         check(window.nesDriverId() == "ff1", "N1: the loaded source driver is ff1", window.nesDriverId());
         check(!before.empty(), "N1: the FF1 source model has notes to transpose");
+        const QString apuBeforeArrange = window.nesApuEngineReportForCheck();
+        std::printf("  N1 engine before Arrange: %s\n", qPrintable(apuBeforeArrange));
+        check(contains(apuBeforeArrange, "declared=\"NES 2A03 APU\"") &&
+                  contains(apuBeforeArrange, "active=1"),
+              "N1: the Replace import (NES bank kept) really does play on the 2A03 renderer");
 
         std::vector<std::string> arrangeReport;
         const bool arranged = window.applyArrangeForCheck(&arrangeReport);
@@ -1495,6 +1500,17 @@ int main(int argc, char** argv) {
               "N1: the arranged rows name the FF7 instruments the FF7 defaults chose (prophet / moog)");
         check(!tambRow,
               "N1: no track row falls back to the FF7 catalogue's name for the old NES program number");
+        const QString apuAfterArrange = window.nesApuEngineReportForCheck();
+        std::printf("  N1 engine after Arrange: %s\n", qPrintable(apuAfterArrange));
+        // THE SOUND THE USER HEARS. Until 2026-12-22 the arranged session still declared the NES source
+        // family's own 2A03 renderer (`sessionPlaybackProfileFor`: an NES source has no writer of its own, so
+        // its ff7 export target keeps the 2A03 engine), which synthesizes the ORIGINAL NES voices from the
+        // plan while the mapped FF7 programme numbers in the bank are never what sounds: "it sounds like the
+        // original samples are still being used". After Arrange the played bank is the TARGET's, so the
+        // target's engine (the PS1 SPU Player for ff7) must be the one in force.
+        check(contains(apuAfterArrange, "does not declare the NES APU engine"),
+              "N1: after Arrange the NES 2A03 renderer is not declared - the FF7 target bank plays on the "
+              "FF7 target's Player, not the synthesized NES voices");
 
         const std::vector<NoteStep> after = collectNoteSteps(window.exportSequence());
         bool sameCount = after.size() == before.size();
@@ -1515,6 +1531,38 @@ int main(int argc, char** argv) {
               "N1: the default transpose moves the Pulse25 track (-12) and leaves Pulse12 at its pitch");
         std::printf("  N1 transposed Pulse25 notes: %d of %zu\n", shifted, before.size());
       }
+      // THE OTHER ARRANGE ENTRY, and the one the 2026-12-22 report names: the NES mapper modal's own
+      // "Arrange to Driver" answer at import time (AKSEQ_NES_MAP is that same answer without a click -
+      // openNesSong's branches are the modal's Accepted result and this env). The mapped import writes the
+      // FF7 program numbers into the sequence and loads the FF7 host bank, but it inherited the same
+      // source-family 2A03 playback profile: the rendered sound was still the synthesized NES voices.
+      qputenv("AKSEQ_NES_MAP", "1");
+      {
+        akseq::ui::MainWindow arrangedWindow;
+        arrangedWindow.setSuppressModals(true);
+        QString arrangedError;
+        const bool arrangedOpened =
+            arrangedWindow.openNesRomForCheck(nesRom, 0, &arrangedError, /*askAboutMapping=*/false);
+        check(arrangedOpened, "N1: the mapped import (NES mapper answered Arrange to Driver) opens",
+              arrangedError.toStdString());
+        if (arrangedOpened) {
+          bool prophetRow = false;
+          bool moogRow = false;
+          for (const std::string& line : arrangedWindow.trackNameReport()) {
+            std::printf("  N1 mapped import row: %s\n", line.c_str());
+            if (line.find("name=prophet") != std::string::npos) prophetRow = true;
+            if (line.find("name=moog") != std::string::npos) moogRow = true;
+          }
+          check(prophetRow && moogRow,
+                "N1: the import-time Arrange maps pulse25 to prophet and pulse12 to moog");
+          const QString apuAfterImportArrange = arrangedWindow.nesApuEngineReportForCheck();
+          std::printf("  N1 engine after import-time Arrange: %s\n", qPrintable(apuAfterImportArrange));
+          check(contains(apuAfterImportArrange, "does not declare the NES APU engine"),
+                "N1: the import-time Arrange plays the FF7 target bank on the target's engine, not the "
+                "synthesized NES APU renderer");
+        }
+      }
+      qunsetenv("AKSEQ_NES_MAP");
     } else {
       std::printf("  N1 NES ARRANGE SKIP: no FF1 fixture at %s\n", nesRom.string().c_str());
     }

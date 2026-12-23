@@ -31362,6 +31362,17 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
   // THE OUTPUT TARGET: an NES import has no 2A03 writer, so the lowest target (ff7) plays it — the user's
   // "no FF1 to 6 output driver ... lowest target by default". An explicit Song List / CLI choice wins.
   applyOutputTarget(outputTargetForLoadedSong(driverId_));
+  // THE "ARRANGE TO DRIVER" ANSWER AT IMPORT IS A TARGET-BANK SESSION, NOT A 2A03 ONE. `applyOutputTarget`
+  // just wrote `setPlaybackTarget(target, driverId_)`, which keeps the NES source family on its own 2A03
+  // renderer (`sessionPlaybackProfileFor`: an NES source has no writer of its own). That is right when the
+  // Replace answer keeps the synthesized NES bank, but when the mapper's Arrange answer mapped the song onto
+  // the target's bank (`replaceNesBank == false`) the NES APU renderer kept synthesizing the original voices
+  // while the mapped FF7 numbers were never what sounded - the user's "it sounds like the original samples
+  // are still being used". The arranged session plays the TARGET bank: its playback source is the target, so
+  // the declared engine and pitch policy are the target's (the PS1 SPU Player for ff7).
+  if (!replaceNesBank) {
+    playback_.setPlaybackTarget(currentDriverId_, currentDriverId_);
+  }
 
   std::string playError;
   seq_ = song.sequence;
@@ -35853,6 +35864,19 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
         }
       }
     }
+  }
+  // THE ARRANGED SESSION PLAYS THE TARGET BANK, SO IT USES THE TARGET'S ENGINE AND PITCH POLICY.
+  // `sessionPlaybackProfileFor` gives an NES source family its own 2A03 renderer while the target is ff7 (the
+  // "no 2A03 writer exists" exception). That is right for the Replace import, which sounds the synthesized NES
+  // bank - and wrong after Arrange mapped the song onto the FF7 bank: the 2A03 renderer kept synthesizing the
+  // original voices from the plan and the mapped FF7 programme numbers in the bank were never what sounded.
+  // That is the user's "it sounds like the original samples are still being used". The played bank is the
+  // target's, so the playback source is the target: the load then declares the target's engine (the PS1 SPU
+  // Player for ff7) and its pitch policy. Sources whose target profile already equals the session profile
+  // (every family except NES) are left exactly as they were.
+  if (akseq::config::sessionPlaybackProfileFor(target, source).engine !=
+      akseq::config::playbackProfileForDriver(target).engine) {
+    playback_.setPlaybackTarget(target, target);
   }
   // NAME THE MAPPED TARGET ARTICULATIONS. An FF7 host bank carries no articulation names of its own, so a
   // track row after Arrange fell through to the FF7 catalogue's name for the SOURCE program number and read
