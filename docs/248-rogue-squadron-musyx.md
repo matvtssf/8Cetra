@@ -65,8 +65,9 @@ layout all 3,275 referenced regions parse within their regions with no overrun; 
 recomp explorer's own event count reports. This is a correction to the reusable published notes.
 
 `c1l1_theme` (Rev 1 song id 7; header 120 BPM, loop tick 384, loop end 35,712) resolves 12 hub
-tracks, 348 hub notes, 17 instruments and 7 vibrato macro measurements after the fix. A 20 s
-native render is non-silent; the retail-gated test checks planned == planned-with-sample == 348.
+tracks, 349 hub notes/sample segments, 69 instrument variants (from 17 unique SoundMacros) and 7
+vibrato macro measurements after the SoundMacro VM pass. A 20 s native render is non-silent; the
+retail-gated test checks planned == planned-with-sample == 349.
 
 ## LFO and modulation measurements (all 330 macros / all 97 `_SNG`)
 
@@ -135,38 +136,94 @@ reverb-send and the static macro vibrato so the editor's effect tabs can represe
   and cents, original-key flag), `$19 SETNOTE` and `$1A LASTNOTE`. These are part of the pitch;
   for example, logo1 macro 150 opens with `$18 1 0 -19`, a 19-semitone drop that the first pass
   ignored. The note's `HubNote::pitch` is therefore final-key + cent detune, not the raw MIDI key.
-* Keeps the macro's natural voice duration when the sequencer's key-off arrives earlier: MusyX
-  runs its waits/volume ramp to `$11` release, `$12` stop, or End unless the wait carries the
-  key-off flag. The importer models the straight-line waits/durations (event duration is a
-  fallback for key-off traps/branches). This made logo1's sustained pad notes last through their
-  macro ramps instead of being cut at the 64-tick event length; aligned envelope correlation rose
-  from 0.381 to 0.495 and RMS from 0.107 to 0.111.
-* The SoundMacro is represented by its first `StartSample` and first `SetAdsr`; the decoded
-  MusyX ADPCM sample is stored in `N64NativeBank` (source rate and root intact) and its ADSR is
-  the sample's native envelope. The hub score states the same instrument regions and native
-  sample ids (`n64musyx:smp:<row>`), so the N64 renderer sounds the central score, not a second
-  decode of the sequence.
+* **Executes the SoundMacro VM** (see below): waits with tick/ms/keyoff/sample-end flags,
+  call/return, conditional jumps, key-off traps, StartSample, ADSR/volume/pan ramps, note
+  changes, vibrato/setup-LFO setup, age/priority and controller-record pushes. The straight-line
+  helper remains as a conservative fallback, but the actual note path comes from the per-tick VM.
+  This fixes, for example, logo1 track 13: its first note plays sample 77 for 120 ticks and then
+  sample 34 for the sustained part, where the first importer repeated sample 77 for the whole
+  note and sounded like a plucked instrument.
+* **Flattens every StartSample into its own hub note segment.** A voice is not one HubNote: each
+  sample start gets the VM's pitch/detune, start volume and a fitted native envelope; the
+  following sample start closes the previous segment. `logo1` resolves 534 voices into **778**
+  segments; 244 voices change sample (macros 37,112,173,212,213,216,218,221). Each
+  `(macro, sample, envelope)` gets an instrument variant, and the hub program lane points at it;
+  identical source samples share the cached encoded row but keep their own native envelope row.
+* The decoded MusyX ADPCM sample is stored in `N64NativeBank` (source rate and root intact). The
+  hub score states the same instrument regions and native sample ids (`n64musyx:smp:<row>`), so the
+  N64 renderer sounds the central score, not a second decode of the sequence.
+* **Volume/ADSR:** raw ADSR tables are used when no `$0F` volume ramp is active. For a ramped
+  sample the VM measures the effective envelope (`ADSR × C[macro volume]/C[start volume]`) and
+  fits attack/decay/sustain for the N64 native envelope; the release is the measured fixed 20 ms
+  from opcode `$11` (the raw ADSR release word is a high-bit mode, not a 56-second fade). Segment
+  velocity is `(volume/0x7F0000)^1.1`, so the hub's squared-velocity law matches the engine's
+  `C[vol]` curve (~x^2.2). This is why low-velocity harp layers no longer drown the string layer.
 * The canonical AKAO-shaped model carries notes, programs, volume and pan for display and the
   registered N64 MML output. It is not byte-faithful to `_SNG`.
-* **Named limits, in the import report:** the full SoundMacro VM is not executed (waits,
-  conditional/random branches, multi-start samples, time-varying controller records), region
-  pitch-bend lanes are measured and reported but not yet applied as a hub pitch trajectory, and
-  the native MusyX `_SNG` writer is not present — output goes through the existing N64 MML writer.
+* **Named limits, in the import report:** the VM runs control flow, sample starts, pitch and the
+  effective volume envelope; controller-record values and LFO phases are tracked in VM state but
+  are still not turned into time-varying per-voice hub lanes (only the static vibrato and
+  CC7/10/91 lanes reach the rack). Region pitch-bend lanes are measured and reported but not yet
+  applied as a hub pitch trajectory. The manual's unused opcodes (PIANOPAN, PITCHSWEEP1/2,
+  SETPITCH, SENDFLAG, REV_LEVEL, AGE_CNTVEL, variable arithmetic and the other setup selectors)
+  are flagged unsupported; none occurs in the 330 Rogue macros. The native MusyX `_SNG` writer is
+  not present — output goes through the existing N64 MML writer.
+
+## The SoundMacro VM (2026-12-22 continuation)
+
+`runMusyxMacroVm` in `core/src/codec/n64/musyx.cpp` is a clean C++ reimplementation of the command
+interpreter described by the manual and the recomp `musyx-voice-mixing.md`. It runs one voice at
+the engine's 384-sample audio tick (22,050 Hz), with the song's tempo-map rate per tick (logo1 is
+**not** a constant 104 BPM: its tempo entries are 135 at tick 0, 145 at 2304, 140 at 11520, 122 at
+17664, 125 at 23808, which changes note and wait lengths).
+
+All **28** opcodes that occur in Rogue's 330 SoundMacros are executed:
+
+* flow/control: `$00` END/return, `$01` conditional return, `$03` conditional jump, `$04` WAIT_TICKS,
+  `$06` PLAYMACRO/call, `$07` WAIT_MS, `$28` TRAP_KEYOFF;
+* samples: `$10` STARTSAMPLE, `$11` KEYOFF/release, `$12` STOPSAMPLE;
+* volume/pan/timing: `$0C` SETADSR, `$0D` SCALEVOLUME, `$0E` PANNING (with sweep), `$0F` ENVELOPE
+  / volume ramp, `$30` ADDAGECOUNT, `$31` SETAGECOUNT, `$36` SETPRIORITY, `$37` ADDPRIORITY,
+  `$38` AGECNTSPEED;
+* pitch/note: `$17` RNDNOTE, `$18` ADDNOTE, `$19` SETNOTE, `$1A` LASTNOTE, `$1C` VIBRATO,
+  `$33` PITCHWHEELR;
+* controllers/LFO: `$40`/`$42` controller-record pushes, `$50` SETUP_LFO.
+
+The VM implements the `startWait` flags from the engine: finite ticks/MS waits, infinite waits,
+key-off release waits, sample-end waits, random waits with the per-voice seed, and key-off traps.
+It resolves `SETADSR` from the pool's byte-swapped u16 table, `$0D` volume scaling, `$0E`/`$0F`
+ramps, note/detune changes, vibrato state, age/priority state, controller records and the two
+general LFO periods. A sample-end/loop tracker uses the sdir root/rate/loop fields so a one-shot
+sample really ends while a looped sample keeps its voice alive.
+
+Measured against the recomp JS VM for `logo1` (same parsed 534 voices, correct per-tick tempo):
+the two implementations' `(track, sample-start tick, sample id)` multisets agree on **all 778**
+events — **0 missing, 0 extra**. The C++ release follows the measured driver's fixed 20 ms fade
+while the public JS renderer uses the raw release word; the sample-start agreement is independent
+of that envelope difference. The retail test pins the concrete beat:
+
+```
+logo1 track 13, first voice: sample 77 at tick 96 (120 ticks),
+                              sample 34 at tick 216 (1324 ticks), pitch 54.98
+```
+
+The test also checks `logo1` total 534 -> 778 segments and `fx.unresolvedOps == 0`. On the
+fixture-free synthetic cartridge the macro explicitly executes ADDNOTE +2 semitones/+50 cents,
+two StartSample calls around a 20 ms wait, a `$0F` ramp to zero over 100 ms and a `$11` release;
+the expected 4 hub segments and the second variant's native sustain envelope are asserted.
 
 ### External logos-theme cross-check (not a gate)
 
 The user supplied <https://www.youtube.com/watch?v=4BYYPLDouKI> (the 35.56 s *Logos* soundtrack
 track). It was decoded locally to WAV only for measurement and is not committed and not an
-oracle. Comparing the imported `logo1` row (`N64Renderer`, 44.1 kHz, 36 s) after the three sequence
-fixes (variable event stream, cumulative tick, macro `$18/$19/$1A` pitch):
-
-* 12-bin chroma correlation is **0.921 at zero offset**, rising to **0.955 at a +0.2 s offset**
-  (the YouTube file has a ~0.25 s lead-in; the ROM's tick-0 note starts immediately);
-* four-second magnitude-spectrum correlations are 0.88 / 0.97 / 0.96 / 0.94 / 0.96 through 0–20 s;
-  RMS is 0.111 for our render vs 0.133 for the compressed YouTube file. Later sections (20–28 s)
-  fall to ~0.62 before rising again, which is the audible cost of the still-unimplemented macro
-  volume/pan ramps and controller records, not evidence for the raw key/tick mapping the comparisons
-  above now pin.
+oracle. The first-start-sample-only render scored high on coarse chroma (**0.930 at zero offset**,
+0.963 at +0.2 s) but used the wrong instruments (the attack sample repeated over the sustain).
+That is a warning not to use a coarse aggregate as the decision. After the VM flattening, the
+render has **RMS 0.097 vs 0.124** for the compressed YouTube file, aligned envelope correlation
+**0.580**, and 12-bin chroma **0.935 at zero offset / 0.952 at +0.2 s** (the YouTube file has a
+~0.25 s lead-in). The sample start events now agree with the reference VM as recorded above;
+remaining perceptual differences are in the approximated per-voice volume/pan curves and
+controller records, not in which sample starts when.
 
 ## Verification
 
@@ -178,8 +235,9 @@ build-ui\tests\n64_musyx.exe
 ```
 
 `tests/n64_musyx` always runs its fixture-free synthetic cartridge (envelope detection,
-`pool_SND`/`sdir_SND`/ADPCM, 6-byte `_SNG` notes, group program, SFX table, VIBRATO fine-cents
-law). With `AKSEQ_ROGUE_ROM` it additionally checks the retail counts above, that every planned
-MusyX note has a native sample, and renders 20 s through the real `N64Renderer`.
+`pool_SND`/`sdir_SND`/ADPCM, variable-length `_SNG` events, group program, SFX table, VIBRATO
+fine-cents law, the two-StartSample plus `$0F` ramp macro). With `AKSEQ_ROGUE_ROM` it additionally
+checks the retail counts above (15 fixture-free checks; 54 with the retail logo1 VM beats), that
+every planned MusyX note has a native sample, and renders 20 s through the real `N64Renderer`.
 `tests/n64_reverb` adds the Factor 5 REE impulse test (no wet before the 4-sample-aligned delay,
 unity tap on both channels, reset clears the ring).

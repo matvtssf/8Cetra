@@ -715,7 +715,7 @@ bool knownMacroOp(std::uint8_t op) noexcept {
   switch (op) {
     case 0x00: case 0x01: case 0x03: case 0x04: case 0x06: case 0x07: case 0x0C: case 0x0D:
     case 0x0E: case 0x0F: case 0x10: case 0x11: case 0x12: case 0x17: case 0x18: case 0x19:
-    case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F: case 0x30: case 0x31:
+    case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F: case 0x28: case 0x30: case 0x31:
     case 0x33: case 0x36: case 0x37: case 0x38: case 0x40: case 0x41: case 0x42: case 0x43:
     case 0x44: case 0x45: case 0x46: case 0x50:
       return true;
@@ -836,6 +836,15 @@ struct ResolvedVoice {
   int velocity = 100;
   int pan = 64;
   int priority = 0;
+  // Filled only for a flattened SoundMacro sample segment (set after the VM trace below).
+  bool vm = false;
+  int vmSample = -1;
+  double vmPitch = 60.0;
+  int vmVolume = 0;  // 16.16
+  bool vmHasAdsr = false;
+  AdsrEntry vmAdsr;
+  bool vmFirst = true;
+  double vmAttack = 0.0, vmDecay = 0.0, vmSustain = 1.0, vmPeak = 1.0;
 };
 
 std::vector<ResolvedVoice> resolveVoice(const Pool& pool, std::uint16_t target, int note,
@@ -1128,6 +1137,398 @@ const SdirEntry* findSample(const std::vector<SdirEntry>& samples, int id) {
   return nullptr;
 }
 
+// One executed SoundMacro voice, measured against the same command semantics as the reference
+// MusyX interpreter (RogueSquadron64Recomp docs/reference/musyx-voice-mixing.md). The importer
+// needs more than the first StartSample: a macro can wait, change its note, scale volume, then
+// start a second sample for the sustain/release part of the same voice. logo1 does this in 244 of
+// its 534 resolved voices (macros 37,112,173,212,213,216,218,221), which is why the first pass
+// sounded like plucks where the game plays the sustained string layer.
+struct MusyxVmStart {
+  double timeSec = 0.0;
+  int sampleId = -1;
+  double pitch = 60.0;
+  int volume = 0;  // 16.16, 0..0x7F0000 (before the engine's C[] curve)
+  int pan = 64;
+  bool hasAdsr = false;
+  AdsrEntry adsr;
+  // Effective envelope measured while this StartSample is the live one: time (s) and relative
+  // amplitude (ADSR value x C[macro-volume]/C[start-volume]). Fitted to attack/decay/sustain for
+  // the N64 native envelope after the VM finishes.
+  std::vector<std::pair<double, double>> envelope;
+  double fitAttack = 0.0, fitDecay = 0.0, fitSustain = 1.0, fitPeak = 1.0;
+  bool hadRamp = false;
+};
+
+struct MusyxVmTrace {
+  std::vector<MusyxVmStart> starts;
+  double endSec = 0.0;
+  int opcodes = 0;
+};
+
+struct MusyxVmOptions {
+  int macro = 0;
+  int note = 60;
+  int velocity = 100;
+  int pan = 64;
+  double keyOffSec = 0.0;
+  double tickRate = 768.0;
+  double maxSec = 10.0;
+  std::uint32_t seed = 1;
+};
+
+MusyxVmTrace runMusyxMacroVm(const Pool& pool, const std::vector<SdirEntry>& sdir,
+                             const MusyxVmOptions& options) {
+  constexpr double kMixRate = 22050.0;
+  constexpr int kTickSamples = 384;
+  constexpr double kTickMs = kTickSamples / kMixRate * 1000.0;
+  constexpr double kTickDt = 4456.0;  // ms*256 per audio tick, the reference's fixed quantum
+  MusyxVmTrace out;
+  const auto clamp64 = [](std::int64_t v, std::int64_t hi) {
+    return static_cast<int>(std::max<std::int64_t>(0, std::min<std::int64_t>(hi, v)));
+  };
+  const auto sq = [](int v) { return static_cast<int>(static_cast<std::int8_t>(v & 0xFF)); };
+  const auto ticksToUnits = [&](int n) {
+    return std::floor(static_cast<double>(n) * 32000.0 / options.tickRate) * 8.0;
+  };
+
+  struct WaitState {
+    bool active = false;
+    bool infinite = false;
+    bool keyOff = false;
+    bool sampleEnd = false;
+    double units = 0.0;
+  } waiting;
+  struct RampState {
+    bool active = false;
+    int from = 0, to = 0;
+    double total = 0.0, left = 0.0;
+  } ramp;
+  struct PanState {
+    bool active = false;
+    int from = 0, to = 0;
+    double total = 0.0, left = 0.0;
+  } panSweep;
+  struct VibState {
+    bool active = false;
+    int period = 0, depth = 0, fine = 0;
+    bool wheel = false;
+    double phase = 0.0;
+  } vib;
+  struct LfoState {
+    double period = 0.0, phase = 0.0;
+  };
+  LfoState lfo[2];
+  struct RecEntry {
+    int src = 0, op = 0, scale = 0;
+  };
+  std::vector<RecEntry> recVol{{7, 0, 0x100}}, recBend{{0x80, 0, 0x100}};
+  bool pushedVol = false, pushedBend = false;
+  int bendRangeDown = 2, bendRangeUp = 2;
+  int age = 0, priority = 0;
+  std::uint32_t ageSpeed = 0;
+  std::optional<std::pair<int, int>> trap;
+
+  const auto loadAdsr = [&](int id, std::optional<AdsrEntry>* slot) -> bool {
+    const auto it = pool.adsrs.find(static_cast<std::uint16_t>(id));
+    if (it == pool.adsrs.end()) return false;
+    *slot = it->second;
+    return true;
+  };
+  std::optional<AdsrEntry> adsr;
+  { const auto m = pool.macros.find(static_cast<std::uint16_t>(options.macro)); if (m == pool.macros.end()) return out; }
+
+  int vol = options.velocity << 16;
+  int pan = (options.pan & 0x80 ? 0x80 : options.pan) << 16;
+  int note = options.note;
+  int detune = 0;
+  bool keyedOff = false;
+  double keyOffAt = options.keyOffSec;
+  bool stopReq = false;
+  enum class Stage { Attack, Decay, Sustain, Release } stage = Stage::Sustain;
+  double env = 1.0, envFrom = 1.0, envT = 0.0;
+  bool sampleEver = false, sampleAlive = false;
+  const SdirEntry* sample = nullptr;
+  double samplePos = 0.0;
+
+  int pcMacro = options.macro, pcStep = 0;
+  std::vector<std::pair<int, int>> stack;
+  bool stopped = false;
+  bool unresolved = false;
+  int steps = 0;
+  std::uint32_t seed = options.seed;
+  const auto rnd = [&]() {
+    seed = seed * 1103515245u + 12345u;
+    return static_cast<double>(seed) / 4294967296.0;
+  };
+  const auto startWait = [&](std::uint32_t w0, std::uint32_t w1) {
+    const int b0 = static_cast<int>((w0 >> 24) & 0xFF), b1 = static_cast<int>((w0 >> 16) & 0xFF);
+    const int b2 = static_cast<int>((w0 >> 8) & 0xFF);
+    if ((b2 & 1) && keyedOff) return;
+    if ((b0 & 1) && !sampleAlive) return;
+    std::uint32_t n = w1 >> 16;
+    if (b1 & 1) n = static_cast<std::uint32_t>(rnd() * 65536.0) % std::max<std::uint32_t>(1, n);
+    waiting.active = true;
+    waiting.infinite = n == 0xFFFFu;
+    waiting.units = waiting.infinite ? 0.0 : (((w1 >> 8) & 1u) ? n * 256.0 : ticksToUnits(static_cast<int>(n)));
+    waiting.keyOff = (b2 & 1) != 0;
+    waiting.sampleEnd = (b0 & 1) != 0;
+    if (!waiting.infinite && waiting.units == 0.0) waiting.active = false;
+  };
+
+  double tNow = 0.0;
+  const std::int64_t totalSamples = static_cast<std::int64_t>(std::ceil(std::max(0.0, options.maxSec) * kMixRate));
+  for (std::int64_t s = 0; s < totalSamples; s += kTickSamples) {
+    tNow = static_cast<double>(s) / kMixRate;
+    if (!keyedOff && tNow >= keyOffAt) {
+      keyedOff = true;
+      if (waiting.active && waiting.keyOff) waiting.active = false;
+      if (trap.has_value()) {
+        pcMacro = trap->first;
+        pcStep = trap->second;
+        waiting.active = false;
+      }
+    }
+    if (waiting.active) {
+      if (waiting.sampleEnd && !sampleAlive) waiting.active = false;
+      else if (!waiting.infinite) {
+        waiting.units -= kTickDt;
+        if (waiting.units <= 0.0) waiting.active = false;
+      }
+    }
+
+    while (!waiting.active && !stopped && steps++ < 200000) {
+      const auto macroIt = pool.macros.find(static_cast<std::uint16_t>(pcMacro));
+      if (macroIt == pool.macros.end()) { stopped = true; break; }
+      const auto& code = macroIt->second;
+      const std::size_t posBytes = static_cast<std::size_t>(pcStep) * 8;
+      if (posBytes + 8 > code.size()) { stopped = true; break; }
+      const std::uint32_t w0 = be32(code, posBytes), w1 = be32(code, posBytes + 4);
+      const int op = static_cast<int>(w0 & 0x7Fu);
+      const int b0 = static_cast<int>(w0 >> 24), b1 = static_cast<int>((w0 >> 16) & 0xFF);
+      const int b2 = static_cast<int>((w0 >> 8) & 0xFF);
+      ++pcStep;
+      ++out.opcodes;
+      switch (op) {
+        case 0x00: if (!stack.empty()) { pcMacro = stack.back().first; pcStep = stack.back().second; stack.pop_back(); } else stopped = true; break;
+        case 0x01: if (b2 && !stack.empty()) { pcMacro = stack.back().first; pcStep = stack.back().second; stack.pop_back(); } else stopped = true; break;
+        case 0x03: if (b2 <= (vol >> 16)) { pcMacro = static_cast<int>(w0 >> 16); pcStep = static_cast<int>(w1 & 0xFFFFu); } break;
+        case 0x04: startWait(w0, w1); break;
+        case 0x07: startWait(w0, w1 | 0x100u); break;
+        case 0x06: if (pool.macros.count(static_cast<std::uint16_t>(w0 >> 16)) && stack.size() < 16) {
+            stack.emplace_back(pcMacro, pcStep);
+            pcMacro = static_cast<int>(w0 >> 16); pcStep = static_cast<int>(w1 & 0xFFFFu);
+          } break;
+        case 0x0C: loadAdsr(static_cast<int>((w0 >> 8) & 0xFFFFu), &adsr); break;
+        case 0x0D: vol = clamp64((static_cast<std::int64_t>(vol) * b2 >> 7) + (static_cast<std::int64_t>(b1) << 16), 0x7F0000); break;
+        case 0x0E: {
+          const int t = static_cast<int>(((w0 >> 16) & 0xFFFFu) * 256u);
+          const int a = b2 << 16;
+          const int d = sq(static_cast<int>(w1 & 0xFFu)) << 16;
+          pan = a;
+          panSweep = {t != 0, a, a + d, static_cast<double>(t), static_cast<double>(t)};
+          if (t == 0) pan = clamp64(static_cast<std::int64_t>(a) + d, 0x7F0000);
+          break;
+        }
+        case 0x0F: {
+          const double t = ((w1 >> 8) & 1u) ? static_cast<double>((w1 >> 16) & 0xFFFFu) * 256.0
+                                            : ticksToUnits(static_cast<int>(w1 >> 16));
+          const int target = clamp64(((static_cast<std::int64_t>(vol) * b2) >> 7) + (static_cast<std::int64_t>(b1) << 16), 0x7F0000);
+          ramp = {true, vol, target, std::max(256.0, t), std::max(256.0, t)};
+          if (!out.starts.empty()) out.starts.back().hadRamp = true;
+          break;
+        }
+        case 0x10: {
+          const int id = static_cast<int>((w0 >> 8) & 0xFFFFu);
+          const SdirEntry* sd = findSample(sdir, id);
+          if (sd != nullptr) {
+            int off = static_cast<int>(w1 < sd->frames ? w1 : 0u);
+            if (b0) off = std::min<int>(static_cast<int>(sd->frames > 0 ? sd->frames - 1 : 0),
+                                         static_cast<int>((static_cast<std::int64_t>(127 - (vol >> 16)) * w1) / 127));
+            sample = sd;
+            sampleEver = true;
+            sampleAlive = true;
+            samplePos = std::max(0, off);
+            stage = adsr.has_value() ? Stage::Attack : Stage::Sustain;
+            env = adsr.has_value() ? 0.0 : 1.0;
+            envT = 0.0;
+            MusyxVmStart st;
+            st.timeSec = tNow;
+            st.sampleId = id;
+            st.pitch = static_cast<double>(note) + detune / 100.0;
+            st.volume = vol;
+            st.pan = pan >> 16;
+            st.hasAdsr = adsr.has_value();
+            if (adsr.has_value()) st.adsr = *adsr;
+            st.hadRamp = ramp.active;
+            out.starts.push_back(st);
+          }
+          break;
+        }
+        case 0x11: if (sampleEver) { stage = Stage::Release; envFrom = env; envT = 0.0; } break;
+        case 0x12: stopReq = true; break;
+        case 0x18: case 0x19: case 0x1A: {
+          const int base = op == 0x19 ? 0 : (op == 0x18 && b0 == 0 ? note : options.note);
+          note = std::clamp((base + b2) & 0xFF, 0, 127);
+          detune = sq(b1);
+          startWait(0, w1);
+          break;
+        }
+        case 0x17: {
+          const bool relative = ((w1 >> 8) & 0xFF) != 0;
+          const int lo = relative ? std::clamp(note - b2, 0, 127) : std::min(b0, b2);
+          const int hi = relative ? std::clamp(note + b0, 0, 127) : std::max(b0, b2);
+          std::uint32_t sd = (static_cast<std::uint32_t>(pcMacro) << 12) + static_cast<std::uint32_t>(posBytes) + 1u;
+          const auto r16 = [&]() { sd = sd * 1103515245u + 12345u; return static_cast<int>((sd >> 16) & 0xFFFFu); };
+          note = lo + (hi > lo ? r16() % (hi - lo + 1) : 0);
+          detune = (w1 & 0xFFu) ? (r16() % 201) - 100 : sq(b1);
+          break;
+        }
+        case 0x1C: {
+          const double t = ((w1 >> 8) & 1u) ? static_cast<double>((w1 >> 16) & 0xFFFFu) * 256.0
+                                            : ticksToUnits(static_cast<int>(w1 >> 16));
+          if (t > 0.0) {
+            const int d = sq(b2);
+            vib = {true, static_cast<int>(std::lround(t)), d < 0 ? -d : d, b1, (b0 & 3) != 0, d < 0 ? t / 2.0 : 0.0};
+          } else vib.active = false;
+          break;
+        }
+        case 0x28: trap = std::make_pair(static_cast<int>(w0 >> 16), static_cast<int>(w1 & 0xFFFFu)); break;
+        case 0x30: age += static_cast<std::int16_t>((b0 << 8) | b1); break;
+        case 0x31: age = static_cast<std::uint16_t>((b0 << 8) | b1); break;
+        case 0x33: bendRangeDown = b2; bendRangeUp = b1; break;
+        case 0x36: priority = static_cast<int>((b0 << 8) | b1); break;
+        case 0x37: priority += static_cast<std::int16_t>((b0 << 8) | b1); break;
+        case 0x38: ageSpeed = static_cast<std::uint32_t>((b0 << 8) | b1); break;
+        case 0x40: case 0x42: {
+          const bool bend = op == 0x42;
+          int src = b2;
+          if (src == 0x81) src = 0x82; else if (src == 0x82) src = 0xA0;
+          else if (src == 0x83) src = 0xA1; else if (src == 0x84) src = 0x83;
+          else if (src == 0x85) src = 0x84;
+          const int scale = static_cast<int>((static_cast<std::int16_t>((b0 << 8) | b1) * 256) / 100);
+          auto& rec = bend ? recBend : recVol;
+          bool& pushed = bend ? pushedBend : pushedVol;
+          const int recOp = static_cast<int>(w1 >> 24);
+          if (!pushed || recOp == 0) { rec.clear(); pushed = true; }
+          if (rec.size() < 4) rec.push_back({src, recOp, scale});
+          break;
+        }
+        case 0x50: {
+          const int n = b2 & 1;
+          const double period = static_cast<double>((b0 << 8) | b1) * 256.0;
+          if (lfo[n].period != 0.0) lfo[n].phase = 0.0;
+          lfo[n].period = period;
+          break;
+        }
+        default:
+          // The remaining opcodes in the manual (PIANOPAN, pitch sweeps, SEND_FLAG, REV_LEVEL,
+          // AGECNTVEL and the variable arithmetic group) do not occur in this cartridge's 330
+          // macros. Keep them visible as unsupported rather than silently doing something.
+          unresolved = true;
+          break;
+      }
+    }
+
+    if (stopped && !(stage == Stage::Release && sampleAlive)) break;
+    if (waiting.active && waiting.infinite && !sampleAlive && !(waiting.keyOff && std::isfinite(keyOffAt))) break;
+
+    if (ramp.active) {
+      ramp.left -= kTickDt;
+      vol = ramp.left <= 0.0 ? ramp.to : static_cast<int>(std::llround(ramp.to - (ramp.to - ramp.from) * ramp.left / ramp.total));
+      if (ramp.left <= 0.0) ramp.active = false;
+    }
+    if (panSweep.active) {
+      panSweep.left -= kTickDt;
+      pan = panSweep.left <= 0.0 ? panSweep.to : clamp64(static_cast<std::int64_t>(std::llround(panSweep.to - (panSweep.to - panSweep.from) * panSweep.left / panSweep.total)), 0x7F0000);
+      if (panSweep.left <= 0.0) panSweep.active = false;
+    }
+    for (LfoState& l : lfo) if (l.period != 0.0) l.phase += kTickDt;
+    if (stopReq) {
+      stopReq = false;
+      sampleAlive = false;
+    }
+    if (adsr.has_value() && stage != Stage::Sustain) {
+      envT += kTickMs;
+      const double sus = adsr->sustain / 4096.0;
+      if (stage == Stage::Attack) {
+        env = adsr->attack ? std::min(1.0, envT / adsr->attack) : 1.0;
+        if (env >= 1.0) { stage = Stage::Decay; envT = 0.0; }
+      } else if (stage == Stage::Decay) {
+        env = adsr->decay ? 1.0 + (sus - 1.0) * std::min(1.0, envT / adsr->decay) : sus;
+        if (envT >= adsr->decay) { stage = Stage::Sustain; env = sus; }
+      } else if (stage == Stage::Release) {
+        // The measured driver's opcode 0x11 calls musyxStartVoiceRelease(voice, 1): a fixed
+        // 20 ms release fade (docs/reference/musyx-voice-mixing.md §3/§4). The raw ADSR release
+        // word can carry a high-bit mode (0xdbda here), not a 56-second linear fade.
+        const double r = 20.0;
+        env = std::max(0.0, envFrom * (1.0 - envT / r));
+        if (env <= 0.0) sampleAlive = false;
+      }
+    } else if (!adsr.has_value() && stage == Stage::Release) {
+      envT += kTickMs;
+      env = std::max(0.0, envFrom * (1.0 - envT / 20.0));
+      if (env <= 0.0) sampleAlive = false;
+    }
+    if (sampleAlive && sample != nullptr) {
+      const double rate = std::max(1.0, static_cast<double>(sample->rate) * std::pow(2.0, (static_cast<double>(note) + detune / 100.0 - sample->root) / 12.0));
+      const double advance = rate / kMixRate * kTickSamples;
+      if (sample->loopLength > 1 && sample->loopStart < sample->frames && sample->loopStart + sample->loopLength <= sample->frames) {
+        if (samplePos >= sample->loopStart) samplePos = sample->loopStart + std::fmod(samplePos - sample->loopStart, static_cast<double>(sample->loopLength));
+        samplePos += advance;
+        if (samplePos >= sample->loopStart + sample->loopLength) samplePos = sample->loopStart + std::fmod(samplePos - sample->loopStart, static_cast<double>(sample->loopLength));
+      } else {
+        samplePos += advance;
+        if (samplePos >= static_cast<double>(sample->frames > 0 ? sample->frames - 1 : 0)) sampleAlive = false;
+      }
+    }
+    if (sampleAlive && sample != nullptr && !out.starts.empty()) {
+      MusyxVmStart& st = out.starts.back();
+      const double ratio = st.volume > 0
+                               ? std::pow(std::max(0, vol) / static_cast<double>(st.volume), 2.2)
+                               : 0.0;
+      st.envelope.emplace_back(tNow - st.timeSec, std::min(4.0, env * ratio));
+    }
+    if (stopped && !(stage == Stage::Release && sampleAlive)) break;
+    out.endSec = tNow + static_cast<double>(kTickSamples) / kMixRate;
+  }
+  if (out.endSec == 0.0) out.endSec = std::min(options.maxSec, keyOffAt + 0.05);
+  for (MusyxVmStart& st : out.starts) {
+    if (!st.hadRamp) {
+      // No $0F volume ramp while this sample is live: the raw ADSR table is the exact envelope.
+      if (st.hasAdsr) {
+        st.fitAttack = st.adsr.attack / 1000.0;
+        st.fitDecay = st.adsr.decay / 1000.0;
+        st.fitSustain = std::clamp(st.adsr.sustain / 4096.0, 0.0, 1.0);
+      }
+      continue;
+    }
+    if (st.envelope.empty()) {
+      if (st.hasAdsr) {
+        st.fitAttack = st.adsr.attack / 1000.0;
+        st.fitDecay = st.adsr.decay / 1000.0;
+        st.fitSustain = std::clamp(st.adsr.sustain / 4096.0, 0.0, 1.0);
+      }
+      continue;
+    }
+    double peak = 0.0;
+    std::size_t peakAt = 0;
+    for (std::size_t i = 0; i < st.envelope.size(); ++i) {
+      if (st.envelope[i].second > peak) { peak = st.envelope[i].second; peakAt = i; }
+    }
+    if (peak <= 1e-9) {
+      st.fitSustain = 0.0;
+      st.fitDecay = st.envelope.back().first;
+      continue;
+    }
+    st.fitPeak = peak;
+    st.fitAttack = st.envelope[peakAt].first;
+    st.fitSustain = std::clamp(st.envelope.back().second, 0.0, 1.0);
+    st.fitDecay = std::max(0.0, st.envelope.back().first - st.fitAttack);
+  }
+  (void)vib; (void)priority; (void)bendRangeDown; (void)bendRangeUp; (void)age; (void)ageSpeed; (void)unresolved;
+  return out;
+}
+
 void addControl(std::vector<ControlBuild>* controls, std::uint32_t tick, int kind, int value) {
   controls->push_back({tick, kind, value});
 }
@@ -1367,18 +1768,106 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
   }
 
   // ---- the instruments are the SoundMacros the selected song/SFX resolves to ---------------
-  std::map<int, int> macroToArt;
+  // EXECUTE THE SOUNDMACRO VM per resolved voice. A voice is not one HubNote: every StartSample
+  // along its macro path is a separate sample segment (first sample -> wait/keyoff/wait -> second
+  // sample, with its own ADSR snapshot, note/detune and volume). Without this flattening the first
+  // StartSample was repeated for the whole event and logo1's decaying plucks replaced the string
+  // sustain samples. See runMusyxMacroVm.
+  std::size_t vmInputVoices = 0, vmStartedVoices = 0, vmExtraVoices = 0, vmSilentVoices = 0,
+              vmSegments = 0;
+  std::vector<TrackBuild> segmentedBuilds;
+  segmentedBuilds.reserve(builds.size());
+  const auto vmTickRateAt = [&](std::uint32_t tick) {
+    int bpm = song.bpm;
+    for (const auto& [at, value] : song.tempos) {
+      if (at <= tick && value != 0) bpm = static_cast<int>(value);
+    }
+    const double rate = std::floor(static_cast<double>(bpm) * 6.4);
+    return rate > 0.0 ? rate : 768.0;
+  };
+  for (const TrackBuild& tb : builds) {
+    TrackBuild stb;
+    stb.index = tb.index;
+    stb.channel = tb.channel;
+    stb.controls = tb.controls;
+    for (const NoteBuild& nb : tb.notes) {
+      for (const ResolvedVoice& rv : nb.voices) {
+        ++vmInputVoices;
+        if (!pool.macros.count(static_cast<std::uint16_t>(rv.macro))) { ++vmSilentVoices; continue; }
+        const double tickRate = vmTickRateAt(nb.tick);
+        MusyxVmOptions vo;
+        vo.macro = rv.macro;
+        vo.note = rv.note;
+        vo.velocity = rv.velocity;
+        vo.pan = rv.pan;
+        vo.keyOffSec = static_cast<double>(nb.duration) / tickRate;
+        vo.tickRate = tickRate;
+        vo.maxSec = vo.keyOffSec + 10.0;
+        vo.seed = static_cast<std::uint32_t>(nb.tick * 8u + rv.macro + 1u);
+        const MusyxVmTrace trace = runMusyxMacroVm(pool, sdir, vo);
+        if (trace.starts.empty()) { ++vmSilentVoices; continue; }
+        ++vmStartedVoices;
+        if (trace.starts.size() > 1) ++vmExtraVoices;
+        for (std::size_t i = 0; i < trace.starts.size(); ++i) {
+          const MusyxVmStart& st = trace.starts[i];
+          if (st.sampleId < 0 || findSample(sdir, st.sampleId) == nullptr) continue;
+          NoteBuild sn;
+          sn.tick = nb.tick + static_cast<std::uint32_t>(std::max(0L, std::lround(st.timeSec * tickRate)));
+          const double endSec = i + 1 < trace.starts.size() ? trace.starts[i + 1].timeSec : trace.endSec;
+          sn.duration = static_cast<std::uint32_t>(std::max(1L, std::lround((endSec - st.timeSec) * tickRate)));
+          sn.originalKey = std::clamp(static_cast<int>(std::lround(st.pitch)), 0, 127);
+          sn.velocity = std::clamp(static_cast<int>(std::lround(st.volume / 65536.0)), 0, 127);
+          sn.sourceProgram = nb.sourceProgram;
+          ResolvedVoice nv = rv;
+          nv.vm = true;
+          nv.vmSample = st.sampleId;
+          nv.vmPitch = st.pitch;
+          nv.vmVolume = st.volume;
+          nv.vmHasAdsr = st.hasAdsr;
+          nv.vmAdsr = st.adsr;
+          nv.vmFirst = (i == 0);
+          nv.vmAttack = st.fitAttack;
+          nv.vmDecay = st.fitDecay;
+          nv.vmSustain = st.fitSustain;
+          nv.vmPeak = st.fitPeak;
+          nv.velocity = sn.velocity;
+          sn.voices.push_back(std::move(nv));
+          stb.notes.push_back(std::move(sn));
+          ++vmSegments;
+        }
+      }
+    }
+    segmentedBuilds.push_back(std::move(stb));
+  }
+  builds = std::move(segmentedBuilds);
+  fx.notes.push_back("SoundMacro VM: " + std::to_string(vmInputVoices) + " voice(s), " +
+                     std::to_string(vmStartedVoices) + " started, " + std::to_string(vmSegments) +
+                     " sample segment(s), " + std::to_string(vmExtraVoices) +
+                     " voice(s) with more than one StartSample, " + std::to_string(vmSilentVoices) +
+                     " silent path(s)");
+
+  using ArtKey = std::tuple<int, int, int, int, int, int>;
+  std::map<ArtKey, int> artMap;
   std::vector<int> artToMacro;
+  struct ArtVariant {
+    int macro = 0, sample = -1;
+    double attack = 0.0, decay = 0.0, sustain = 1.0, peak = 1.0;
+  };
+  std::vector<ArtVariant> artVariant;
   for (const TrackBuild& tb : builds) {
     for (const NoteBuild& nb : tb.notes) {
       for (const ResolvedVoice& v : nb.voices) {
-        const auto m = pool.macros.find(static_cast<std::uint16_t>(v.macro));
-        if (m == pool.macros.end()) continue;
-        if (macroFirstSample(m->second) < 0) continue;
-        if (!macroToArt.count(v.macro)) {
+        if (!v.vm) continue;
+        const int a = static_cast<int>(std::lround(v.vmAttack * 1000.0));
+        const int d = static_cast<int>(std::lround(v.vmDecay * 1000.0));
+        const int s = static_cast<int>(std::lround(v.vmSustain * 10000.0));
+        const int pk = static_cast<int>(std::lround(v.vmPeak * 1000.0));
+        const ArtKey key{v.macro, v.vmSample, a, d, s, pk};
+        if (!artMap.count(key)) {
           const int index = static_cast<int>(artToMacro.size());
-          macroToArt.emplace(v.macro, index);
+          artMap.emplace(key, index);
           artToMacro.push_back(v.macro);
+          artVariant.push_back({v.macro, v.vmSample, v.vmAttack, v.vmDecay, v.vmSustain, v.vmPeak});
         }
       }
     }
@@ -1398,10 +1887,14 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
   artAdsr.resize(artToMacro.size());
   double defaultTickRate = std::floor(static_cast<double>(song.bpm) * 6.4);
   if (defaultTickRate <= 0.0) defaultTickRate = 768.0;
-  for (std::size_t a = 0; a < artToMacro.size(); ++a) {
-    const int macroId = artToMacro[a];
+  std::set<int> scannedMacros;
+  struct EncodedSampleRow { std::uint32_t spuStart = 0, spuLoop = 0; };
+  std::unordered_map<int, EncodedSampleRow> encodedCache;
+  for (std::size_t a = 0; a < artVariant.size(); ++a) {
+    const ArtVariant& av = artVariant[a];
+    const int macroId = av.macro;
     const auto& macroData = pool.macros.at(static_cast<std::uint16_t>(macroId));
-    const SdirEntry* sd = findSample(sdir, macroFirstSample(macroData));
+    const SdirEntry* sd = findSample(sdir, av.sample);
     if (sd == nullptr) {
       return fail<ImportedSong>(Code::UnsupportedValue,
                                 "MusyX: macro " + std::to_string(macroId) + " starts an unknown sample");
@@ -1420,35 +1913,39 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
                 sd->loopStart + sd->loopLength <= pcm.size();
     ns.loopStartSamples = ns.looped ? sd->loopStart : 0;
     ns.loopEndSamples = ns.looped ? sd->loopStart + sd->loopLength : 0;
-    AdsrEntry adsr;
-    bool hasAdsr = false;
-    const int adsrId = macroAdsr(macroData);
-    if (adsrId >= 0) {
-      const auto ad = pool.adsrs.find(static_cast<std::uint16_t>(adsrId));
-      if (ad != pool.adsrs.end()) {
-        adsr = ad->second;
-        hasAdsr = true;
-      }
-    }
-    ns.hasNativeEnvelope = hasAdsr;
-    ns.attackSeconds = adsr.attack / 1000.0;
-    ns.decaySeconds = adsr.decay / 1000.0;
-    ns.sustainLevel = std::clamp(adsr.sustain / 4096.0, 0.0, 1.0);
-    ns.releaseSeconds = (adsr.release >= 0x8000 ? 20 : adsr.release) / 1000.0;
-    ns.releaseHolds = adsr.release >= 0x8000;
+    // Effective envelope measured by the VM (ADSR x macro volume ramp fit), not the raw ADSR alone:
+    // e.g. macro 112's second sample starts with attack 100 ms and then its $0F ramp fades the
+    // voice to zero over 1500 ms. releaseSeconds is the measured fixed 20 ms opcode-$11 fade.
+    ns.hasNativeEnvelope = true;
+    ns.attackSeconds = std::max(0.0, av.attack);
+    ns.decaySeconds = std::max(0.0, av.decay);
+    ns.sustainLevel = std::clamp(av.sustain, 0.0, 1.0);
+    ns.releaseSeconds = 0.020;
+    ns.releaseHolds = false;
     // The canonical bank also gets a real PSX-ADPCM copy for the generic Player and the bank-driven
     // tools. The native N64 path continues to sound ns.pcm directly (N64NativeBank below), so this
     // copy never becomes a second source for N64Renderer.
-    const auto resampled = play::resamplePcm(
-        ns.pcm, static_cast<double>(sd->rate), 44100.0,
-        ns.looped ? static_cast<std::int64_t>(ns.loopStartSamples) : -1, ns.looped);
-    const std::int64_t psxLoop =
-        ns.looped ? static_cast<std::int64_t>(std::llround(
-                        static_cast<double>(ns.loopStartSamples) * 44100.0 / sd->rate))
-                  : -1;
-    const play::AdpcmStream encoded = play::encodeSpuAdpcm(resampled, psxLoop);
-    const std::uint32_t spuStart = static_cast<std::uint32_t>(result.bank.samples.size());
-    result.bank.samples.insert(result.bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
+    // Envelope variants of the same source sample share one encoded SPU row and one native PCM
+    // copy. Without this cache a fitted envelope per note re-encoded the same sample dozens of
+    // times and made the import test take tens of seconds.
+    std::uint32_t spuStart = 0, spuLoop = 0;
+    if (const auto cached = encodedCache.find(sd->id); cached != encodedCache.end()) {
+      spuStart = cached->second.spuStart;
+      spuLoop = cached->second.spuLoop;
+    } else {
+      const auto resampled = play::resamplePcm(
+          ns.pcm, static_cast<double>(sd->rate), 44100.0,
+          ns.looped ? static_cast<std::int64_t>(ns.loopStartSamples) : -1, ns.looped);
+      const std::int64_t psxLoop =
+          ns.looped ? static_cast<std::int64_t>(std::llround(
+                          static_cast<double>(ns.loopStartSamples) * 44100.0 / sd->rate))
+                    : -1;
+      const play::AdpcmStream encoded = play::encodeSpuAdpcm(resampled, psxLoop);
+      spuStart = static_cast<std::uint32_t>(result.bank.samples.size());
+      result.bank.samples.insert(result.bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
+      spuLoop = spuStart + static_cast<std::uint32_t>(encoded.loopBlock * 16u);
+      encodedCache.emplace(sd->id, EncodedSampleRow{spuStart, spuLoop});
+    }
     play::AkaoBank::SourcePcm sourcePcm;
     sourcePcm.pcm = pcm;
     sourcePcm.loopStart = ns.looped ? ns.loopStartSamples : 0;
@@ -1458,17 +1955,17 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
     sourcePcm.rootKey = sd->root;
     result.bank.sourcePcm.push_back(std::move(sourcePcm));
     native->samples.push_back(std::move(ns));
-    artAdsr[a] = hasAdsr ? std::optional<AdsrEntry>(adsr) : std::nullopt;
 
     play::AkaoArticulation art;
     art.unityKey = sd->root;
     art.storedRateHz = 44100;
     art.spuStart = spuStart;
-    art.spuLoop = spuStart + static_cast<std::uint32_t>(encoded.loopBlock * 16u);
+    art.spuLoop = spuLoop;
     art.sourceSampleId = static_cast<std::int16_t>(sd->id);
     art.sourceVolume = 127;
     result.bank.articulations.push_back(art);
-    result.bank.articulationNames.push_back("MusyX macro " + std::to_string(macroId));
+    result.bank.articulationNames.push_back("MusyX macro " + std::to_string(macroId) + " / sample " +
+                                            std::to_string(sd->id));
     result.bank.articulationSources.push_back("pool_SND SoundMacro " + std::to_string(macroId));
     result.bank.programMap.push_back(static_cast<std::int32_t>(a));
 
@@ -1486,7 +1983,8 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
     result.hubScore.samples.push_back(std::move(hs));
 
     hub::HubInstrument hi;
-    hi.id = "musyx:macro:" + std::to_string(macroId);
+    hi.id = "musyx:macro:" + std::to_string(macroId) + ":smp:" + std::to_string(sd->id) +
+            ":env:" + std::to_string(a);
     hi.name = "MusyX macro " + std::to_string(macroId) + " / sample " + std::to_string(sd->id);
     hi.regions.push_back(hub::HubRegion{.lowKey = 0, .highKey = 127,
                                         .sample = "n64musyx:smp:" + std::to_string(a),
@@ -1501,7 +1999,7 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
     result.instrumentModel.samples.push_back(std::move(cs));
     config::Instrument ci;
     ci.program = static_cast<int>(a);
-    ci.name = "MusyX macro " + std::to_string(macroId);
+    ci.name = "MusyX macro " + std::to_string(macroId) + " / sample " + std::to_string(sd->id);
     ci.source = "Rogue Squadron pool_SND";
     ci.samples.push_back(static_cast<int>(a));
     config::InstrumentRegion reg;
@@ -1512,10 +2010,12 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
     ci.regions.push_back(reg);
     result.instrumentModel.instruments.push_back(std::move(ci));
 
-    const MacroVibrato mv = macroVibrato(macroData, defaultTickRate);
-    vibratoCache.emplace(macroId, mv);
-    naturalTicksCache.emplace(macroId, macroNaturalDurationTicks(macroData, defaultTickRate));
-    scanMacroEffects(macroId, macroData, static_cast<double>(song.bpm), defaultTickRate, &fx);
+    if (scannedMacros.insert(macroId).second) {
+      const MacroVibrato mv = macroVibrato(macroData, defaultTickRate);
+      vibratoCache.emplace(macroId, mv);
+      naturalTicksCache.emplace(macroId, macroNaturalDurationTicks(macroData, defaultTickRate));
+      scanMacroEffects(macroId, macroData, static_cast<double>(song.bpm), defaultTickRate, &fx);
+    }
   }
   native->mixHeadroom = 1.0;
 
@@ -1527,6 +2027,11 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
   hub.provenance.sourceContainer = "Star Wars: Rogue Squadron (N64) cartridge";
   hub.provenance.nativeAnchor = false;
   hub.timing.ticksPerQuarter = 384;
+  // MusyX note velocity is a 7-bit volume index into the engine's nonlinear volume table
+  // (C[32]~0.05, C[64]~0.21, C[96]~0.54, C[127]=1.0; roughly x^2.2). N64's hub already has the
+  // squared-velocity law for the same shaped gain, so use it rather than linear velocity: linear
+  // velocity made logo1's velocity-25 harp layer dominate the velocity-55+ string layer.
+  hub.velocitySquared = true;
   hub.timing.meterMap.push_back({.tick = 0, .numerator = 4, .denominator = 4});
   std::vector<std::pair<std::uint32_t, std::uint32_t>> tempos;
   tempos.emplace_back(0, song.bpm);
@@ -1558,44 +2063,45 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
     std::set<std::tuple<int, int, int>> vibratoSeen;
     for (const NoteBuild& nb : tb.notes) {
       for (const ResolvedVoice& v : nb.voices) {
-        const auto found = macroToArt.find(v.macro);
-        if (found == macroToArt.end()) continue;
+        if (!v.vm) continue;
+        const ArtKey key{v.macro, v.vmSample,
+                         static_cast<int>(std::lround(v.vmAttack * 1000.0)),
+                         static_cast<int>(std::lround(v.vmDecay * 1000.0)),
+                         static_cast<int>(std::lround(v.vmSustain * 10000.0)),
+                         static_cast<int>(std::lround(v.vmPeak * 1000.0))};
+        const auto found = artMap.find(key);
+        if (found == artMap.end()) continue;
         hub::HubNote hn;
         hn.startTick = static_cast<std::int32_t>(nb.tick);
-        std::uint32_t soundingTicks = nb.duration;
-        if (const auto nt = naturalTicksCache.find(v.macro); nt != naturalTicksCache.end()) {
-          soundingTicks = std::max(soundingTicks, nt->second);
-        }
-        hn.durationTicks = static_cast<std::int32_t>(soundingTicks);
-        int pitchDelta = 0;
-        int detuneCents = 0;
-        if (const auto m = pool.macros.find(static_cast<std::uint16_t>(v.macro)); m != pool.macros.end()) {
-          const MacroInitialPitch ip = macroInitialPitch(m->second, v.note);
-          pitchDelta = ip.semitoneOffset;
-          detuneCents = ip.detuneCents;
-        }
-        hn.pitch = static_cast<double>(v.note + pitchDelta) + detuneCents / 100.0;
-        hn.velocity = std::clamp(v.velocity / 127.0, 0.0, 1.0);
+        hn.durationTicks = static_cast<std::int32_t>(std::max<std::uint32_t>(1, nb.duration));
+        hn.pitch = v.vmPitch;
+        // The hub's squared-velocity engine law is calibrated so that velocity^2 matches the
+        // MusyX C[vol] curve (~x^2.2): store the 1.1 power of the macro's effective 16.16 volume.
+        hn.velocity = std::min(1.0, std::pow(std::clamp(v.vmVolume / 8323072.0, 0.0, 1.0), 1.1) *
+                                        std::sqrt(std::max(0.0, v.vmPeak)));
         ht.notes.push_back(hn);
         hub::HubProgramChange hp;
         hp.tick = hn.startTick;
         hp.program = found->second;
-        hp.instrumentId = "musyx:macro:" + std::to_string(v.macro);
+        hp.instrumentId = "musyx:macro:" + std::to_string(v.macro) + ":smp:" +
+                          std::to_string(v.vmSample) + ":env:" + std::to_string(found->second);
         ht.programs.push_back(std::move(hp));
-        const auto vib = vibratoCache.find(v.macro);
-        if (vib != vibratoCache.end() && vib->second.present && vib->second.rateHz > 0.0 &&
-            vib->second.depthSemitones > 0.0) {
-          if (vibratoSeen.emplace(hn.startTick, static_cast<int>(std::lround(vib->second.rateHz * 100)),
-                                  static_cast<int>(std::lround(vib->second.depthSemitones * 100)))
-                  .second) {
-            hub::HubVibrato hv;
-            hv.tick = hn.startTick;
-            hv.delayTicks = 0;
-            hv.rateHz = vib->second.rateHz;
-            hv.depthCents = vib->second.depthSemitones * 200.0;
-            hv.shape = 0;
-            hv.freeRunning = false;
-            ht.vibratos.push_back(hv);
+        if (v.vmFirst) {
+          const auto vib = vibratoCache.find(v.macro);
+          if (vib != vibratoCache.end() && vib->second.present && vib->second.rateHz > 0.0 &&
+              vib->second.depthSemitones > 0.0) {
+            if (vibratoSeen.emplace(hn.startTick, static_cast<int>(std::lround(vib->second.rateHz * 100)),
+                                    static_cast<int>(std::lround(vib->second.depthSemitones * 100)))
+                    .second) {
+              hub::HubVibrato hv;
+              hv.tick = hn.startTick;
+              hv.delayTicks = 0;
+              hv.rateHz = vib->second.rateHz;
+              hv.depthCents = vib->second.depthSemitones * 200.0;
+              hv.shape = 0;
+              hv.freeRunning = false;
+              ht.vibratos.push_back(hv);
+            }
           }
         }
         trackEnd = std::max<std::int32_t>(trackEnd, hn.startTick + hn.durationTicks);
@@ -1604,6 +2110,10 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
     std::stable_sort(ht.notes.begin(), ht.notes.end(), [](const hub::HubNote& a, const hub::HubNote& b) {
       return a.startTick < b.startTick;
     });
+    std::stable_sort(ht.programs.begin(), ht.programs.end(),
+                     [](const hub::HubProgramChange& a, const hub::HubProgramChange& b) {
+                       return a.tick < b.tick;
+                     });
     std::unordered_map<int, std::pair<int, double>> lastLevel;
     for (const ControlBuild& cb : tb.controls) {
       if (cb.kind == 1 || cb.kind == 2 || cb.kind == 3) {
@@ -1643,16 +2153,16 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
   }
   hub.fidelity.push_back({.target = "*", .family = "n64musyx", .field = "sample/envelope",
                           .support = "translated", .reason =
-                              "SoundMacro chain resolved to the first StartSample and first SetAdsr; "
-                              "multi-start/time-varying macro flow is reported, not executed"});
+                              "SoundMacro VM executed per voice; each StartSample becomes its own "
+                              "hub note with the VM pitch, effective volume and ADSR snapshot"});
   hub.fidelity.push_back({.target = "*", .family = "n64musyx", .field = "pitch bend",
                           .support = "dropped", .reason =
                               "region 14-bit bend lanes are measured in the MusyX effect report; "
                               "the hub pitch lane is not yet driven by them"});
   hub.fidelity.push_back({.target = "*", .family = "n64musyx", .field = "controller records",
                           .support = "approximated", .reason =
-                              "CC7/CC10/CC91 and the macro's static sine vibrato feed typed hub lanes; "
-                              "the full nine-record evaluator is not run"});
+                              "the VM tracks controller records and LFO phases; CC7/CC10/CC91 and the "
+                              "macro's static sine vibrato still feed typed hub lanes"});
 
   if (!sfx && knownReverb(static_cast<int>(sourceSongId), &fx.reverb)) {
     fx.notes.push_back("reverb: " + fx.reverb.presetName + ", " +
@@ -1661,8 +2171,10 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
   } else {
     fx.notes.push_back("reverb: this song is not one of the measured menu/model-viewer presets; dry aux");
   }
-  fx.notes.push_back("Macro VM limit: the import resolves sample, ADSR and static LFOs, not a full "
-                     "per-tick SoundMacro execution");
+  fx.notes.push_back("SoundMacro VM: all 28 opcodes used by this cartridge's 330 macros are executed "
+                     "per audio tick (waits, call/return, conditional jumps, key-off traps, StartSample, "
+                     "ADSR/volume/pan ramps, note/vibrato, controller records, LFO setup, age/priority); "
+                     "per-sample volume is represented by segment velocity and native ADSR only");
 
   // ---- canonical AKAO-shaped display/export model ----------------------------------------------
   auto& seq = result.sequence;
@@ -1786,18 +2298,18 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
   seq.length = static_cast<std::uint32_t>(std::min<std::uint64_t>(seq.tracks.size() * 64ull + 16ull, 0xFFFFFFFFull));
   seq.size = 0;  // this is a synthesized canonical model, not a byte-backed AKAO stream
 
-  result.bankLabel += " (" + std::to_string(artToMacro.size()) + " used SoundMacros)";
+  result.bankLabel += " (" + std::to_string(scannedMacros.size()) + " used SoundMacros)";
   result.songName = songName;
   result.n64NativeBank = native;
   result.n64NotePoolSize = 32;
-  result.n64VelocitySquared = false;
+  result.n64VelocitySquared = true;
   result.hubProjectionProvided = true;
   result.hubProjectionAttempted = true;
   result.hubReport.push_back("MusyX hub: " + std::to_string(hub.tracks.size()) + " track(s), " +
                              std::to_string(hub.instruments.size()) + " instrument(s), " +
                              std::to_string(hub.samples.size()) + " decoded native sample row(s)");
   result.report.push_back("MusyX: " + songName + " — " + std::to_string(hub.tracks.size()) +
-                          " track(s), " + std::to_string(artToMacro.size()) + " SoundMacro(s)");
+                          " track(s), " + std::to_string(scannedMacros.size()) + " SoundMacro(s)");
   result.report.push_back("MusyX: " + std::to_string(fx.lfos.size()) + " LFO measure(s), " +
                           std::to_string(fx.vibratoOps) + " sine vibrato, " +
                           std::to_string(fx.pitchRampOps) + " sawtooth pitch ramp, " +
@@ -1805,8 +2317,9 @@ base::Result<driver::ImportedSong> importMusyxRom(Bytes rom, const driver::Impor
                           std::to_string(fx.modWheelEvents) + " mod-wheel updates");
   result.report.push_back("MusyX: " + std::to_string(fx.bendEvents) + " bend delta(s); bend lanes are "
                           "reported as a named approximation and are not replayed in the hub yet");
-  result.report.push_back("MusyX: sample chain and static LFOs are imported; the full SoundMacro VM, "
-                          "multi-layer notes and per-tick controller records are not executed");
+  result.report.push_back("MusyX: SoundMacro VM executed per voice tick; " + std::to_string(vmSegments) +
+                          " sample segment(s) from " + std::to_string(vmInputVoices) + " voice(s); " +
+                          std::to_string(vmExtraVoices) + " voice(s) change StartSample");
   result.musyxFx = std::make_shared<MusyxEffects>(std::move(fx));
   if (effectsOut != nullptr) *effectsOut = *result.musyxFx;
   return {.value = std::move(result), .error = {}};

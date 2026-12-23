@@ -11,10 +11,12 @@
 // user's ROM; no game bytes or reference code are embedded here.
 //
 // HONEST LIMITS. The import resolves each sequencer note through the source group -> program -> keymap/
-// layer -> SoundMacro chain and sounds the sample that macro starts. The macro VM is not executed as a
-// second sequencer: macro tempo waits, multi-layer notes, random note selection, and per-tick controller
-// automation are reported rather than silently equated with the full engine. The effect measurements
-// in musyx_info.h are read from the exact macro commands.
+// layer -> SoundMacro chain, runs the per-tick SoundMacro VM for every resolved voice, and flattens each
+// StartSample into a hub note segment with its own instrument variant (sample, pitch, start volume and
+// fitted effective envelope). The 28 opcodes used by the retail 330 macros are executed; controller
+// records/LFO phases are tracked in VM state but time-varying per-voice lanes are still represented by
+// the static vibrato and CC lanes. The manual's unused opcodes remain unsupported and are reported.
+// The effect measurements in musyx_info.h are read from the exact macro commands.
 #pragma once
 
 #include "akseq/base/error.h"

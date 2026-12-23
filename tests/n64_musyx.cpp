@@ -112,36 +112,43 @@ std::vector<std::uint8_t> syntheticRom() {
   sdir[8] = 60;
   put16(sdir, 10, 22050);
   put32(sdir, 12, 64);
+  put32(sdir, 16, 0);       // loop 64 frames: the VM's second StartSample/envelope lasts
+  put32(sdir, 20, 64);
   put16(sdir, 0x18, 0xFFFF);
   auto samp = std::vector<std::uint8_t>(256 + 0x28, 0);
   samp[256 + 8] = 0;
   samp[256 + 9] = 0x10;
   samp[256 + 0x18] = 0;
   samp[256 + 0x19] = 0x10;
-  auto pool = std::vector<std::uint8_t>(88, 0);
+  auto pool = std::vector<std::uint8_t>(128, 0);
   put32(pool, 0, 16);
-  put32(pool, 4, 72);
-  put32(pool, 8, 88);
-  put32(pool, 12, 88);
-  put32(pool, 16, 56);
+  put32(pool, 4, 112);
+  put32(pool, 8, 128);
+  put32(pool, 12, 128);
+  put32(pool, 16, 96);
   put16(pool, 20, 1);
   {
-    const std::array<std::array<std::uint8_t, 8>, 6> cmds{{
+    const std::array<std::array<std::uint8_t, 8>, 11> cmds{{
         {1, 50, 2, 0x18, 0, 0, 0, 0},  // ADDNOTE: +2 semitones, +50 cents, original key
         {0, 0, 1, 0x10, 0, 0, 0, 0},
         {0, 0, 1, 0x0C, 0, 0, 0, 0},
         {1, 15, 0, 0x1C, 0, 0xC8, 1, 0},
-        {0, 0, 0, 0x04, 0xFF, 0xFF, 0, 0},
+        {0, 0, 0, 0x07, 0x00, 0x14, 0x01, 0x00},  // wait 20 ms
+        {25, 0, 0, 0x0F, 0x00, 0x64, 0x01, 0x00}, // $0F volume ramp to zero over 100 ms
+        {0, 0, 0, 0x07, 0x00, 0x32, 0x01, 0x00},  // wait 50 ms
+        {0, 0, 1, 0x10, 0, 0, 0, 0},              // second StartSample of the same voice
+        {0, 0, 0, 0x07, 0x00, 0x1E, 0x01, 0x00},  // wait 30 ms
+        {0, 0, 0, 0x11, 0, 0, 0, 0},              // $11 release
         {0, 0, 0, 0x00, 0, 0, 0, 0},
     }};
     for (std::size_t i = 0; i < cmds.size(); ++i) {
       for (std::size_t j = 0; j < 8; ++j) pool[24 + i * 8 + j] = cmds[i][j];
     }
   }
-  put32(pool, 72, 16);
-  put16(pool, 76, 1);
+  put32(pool, 112, 16);
+  put16(pool, 116, 1);
   const std::uint8_t adsr[8] = {12, 0, 232, 3, 0, 16, 20, 0};
-  for (std::size_t i = 0; i < 8; ++i) pool[80 + i] = adsr[i];
+  for (std::size_t i = 0; i < 8; ++i) pool[120 + i] = adsr[i];
 
   auto proj = std::vector<std::uint8_t>(0x160, 0);
   put32(proj, 0, 0x100);
@@ -232,15 +239,21 @@ int main() {
     check(song.ok(), "synthetic: song imports" +
                           (song.ok() ? std::string() : " (" + song.error.detail + ")"));
     if (song.ok()) {
-      check(song.value.hubScore.tracks.size() == 1 &&
-                song.value.hubScore.tracks[0].notes.size() == 2,
-            "synthetic: two notes, one track (the 6-byte event records)");
-      check(song.value.hubScore.tracks[0].notes.size() == 2 &&
-                song.value.hubScore.tracks[0].notes[1].startTick == 192,
-            "synthetic: second note is at tick 192");
-      check(song.value.hubScore.tracks[0].notes.size() == 2 &&
-                std::abs(song.value.hubScore.tracks[0].notes[0].pitch - 62.5) < 1e-6,
+      const auto& synthNotes = song.value.hubScore.tracks.empty()
+                                   ? std::vector<akseq::hub::HubNote>{}
+                                   : song.value.hubScore.tracks[0].notes;
+      check(song.value.hubScore.tracks.size() == 1 && synthNotes.size() == 4,
+            "synthetic: VM flattens the two StartSample calls for each of two notes");
+      check(synthNotes.size() == 4 && synthNotes[0].startTick == 0 &&
+                synthNotes[1].startTick > 0 && synthNotes[1].startTick < 192 &&
+                synthNotes[2].startTick == 192 && synthNotes[3].startTick > 192,
+            "synthetic: second StartSample becomes its own later hub note segment");
+      check(!synthNotes.empty() && std::abs(synthNotes[0].pitch - 62.5) < 1e-6,
             "synthetic: $18 ADDNOTE +2 semitones / +50 cents reaches the hub pitch");
+      check(song.value.n64NativeBank != nullptr && song.value.n64NativeBank->samples.size() >= 2 &&
+                song.value.n64NativeBank->samples[1].hasNativeEnvelope &&
+                song.value.n64NativeBank->samples[1].sustainLevel < 0.5,
+            "synthetic: $0F fade becomes a native sustain envelope on the second sample variant");
       check(song.value.n64NativeBank != nullptr &&
                 !song.value.n64NativeBank->samples.empty() &&
                 song.value.n64NativeBank->samples[0].pcm.size() == 64,
@@ -322,6 +335,39 @@ int main() {
         akseq::codec::n64::MusyxEffects fx;
         auto s = akseq::codec::n64::importMusyxRom(rom, opt, &fx);
         if (s.ok()) {
+          if (std::getenv("AKSEQ_MUSYX_DEBUG_ALL") != nullptr) {
+            for (const auto& t : s.value.hubScore.tracks) {
+              for (std::size_t ni = 0; ni < t.notes.size(); ++ni) {
+                const auto& n = t.notes[ni];
+                const char* instrument = ni < t.programs.size()
+                                             ? t.programs[ni].instrumentId.c_str()
+                                             : "";
+                std::printf("vmall %d %d %d %.4f %.6f %s\n", t.id, n.startTick,
+                            n.durationTicks, n.pitch, n.velocity, instrument);
+              }
+            }
+          }
+          if (std::getenv("AKSEQ_MUSYX_DEBUG_VM") != nullptr) {
+            const int wantedTrack = std::getenv("AKSEQ_MUSYX_DEBUG_TRACK") != nullptr
+                                        ? std::atoi(std::getenv("AKSEQ_MUSYX_DEBUG_TRACK"))
+                                        : 13;
+            for (const auto& t : s.value.hubScore.tracks) {
+              if (t.id != wantedTrack) continue;
+              std::size_t shown = 0;
+              for (std::size_t ni = 0; ni < t.notes.size(); ++ni) {
+                const auto& n = t.notes[ni];
+                if (shown++ >= 12) break;
+                const char* instrument = ni < t.programs.size()
+                                             ? t.programs[ni].instrumentId.c_str()
+                                             : "";
+                std::printf("vmseg track=%d tick=%d dur=%d pitch=%.2f vel=%.4f instr=%s\n",
+                            t.id, n.startTick, n.durationTicks, n.pitch, n.velocity, instrument);
+              }
+            }
+            for (const auto& line : s.value.report) {
+              if (line.find("SoundMacro VM") != std::string::npos) std::printf("%s\n", line.c_str());
+            }
+          }
           akseq::play::N64RendererConfig config;
           config.sampleRate = 44100;
           config.maxVoices = 32;
@@ -500,6 +546,47 @@ int main() {
       std::printf("render: peak=%.4f rms=%.5f planned=%zu withSample=%zu\n", peak, rms,
                   renderer.plannedNotes(), renderer.plannedNotesWithSample());
       check(peak > 0.001f && rms > 0.0001, "the native renderer produces audible PCM for the MusyX song");
+    }
+  }
+  if (cat.ok()) {
+    int logo = -1;
+    for (std::size_t i = 0; i < cat.value.music.size(); ++i) {
+      if (cat.value.music[i].title == "logo1") { logo = static_cast<int>(i); break; }
+    }
+    if (logo >= 0) {
+      akseq::driver::ImportOptions opt;
+      opt.sourceSlot = logo;
+      opt.sourceSlotKind = akseq::collection::SongKind::Music;
+      akseq::codec::n64::MusyxEffects fx;
+      auto song = akseq::codec::n64::importMusyxRom(rom, opt, &fx);
+      check(song.ok(), "logo1 imports");
+      if (song.ok()) {
+        std::size_t total = 0;
+        for (const auto& t : song.value.hubScore.tracks) total += t.notes.size();
+        check(total == 778, "logo1 VM flattens 534 voices to 778 sample segments");
+        check(fx.unresolvedOps == 0, "every SoundMacro opcode used by logo1 is executed");
+        bool vmNote = false;
+        for (const auto& line : fx.notes) vmNote = vmNote || line.find("SoundMacro VM:") != std::string::npos;
+        check(vmNote, "the import reports its SoundMacro VM execution counts");
+        for (const auto& t : song.value.hubScore.tracks) {
+          if (t.id != 13) continue;
+          check(t.notes.size() >= 2 && t.notes[0].startTick == 96 &&
+                    t.notes[0].durationTicks == 120 &&
+                    std::abs(t.notes[0].pitch - 54.98) < 0.001,
+                "logo1 track 13 opens with the 77 sample attack (tick 96, 120 ticks)");
+          std::size_t sustain = t.notes.size();
+          for (std::size_t ni = 0; ni < t.notes.size(); ++ni) {
+            if (t.notes[ni].startTick == 216) { sustain = ni; break; }
+          }
+          check(sustain < t.notes.size() && t.notes[sustain].durationTicks == 1324 &&
+                    std::abs(t.notes[sustain].pitch - 54.98) < 0.001,
+                "logo1 track 13 switches to its 34 sample sustain at tick 216");
+          check(sustain < t.programs.size() &&
+                    t.programs[0].instrumentId.find(":smp:77:") != std::string::npos &&
+                    t.programs[sustain].instrumentId.find(":smp:34:") != std::string::npos,
+                "logo1 track 13 segments carry distinct sample-77/34 instrument variants");
+        }
+      }
     }
   }
   if (cat.ok()) {
