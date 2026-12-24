@@ -55,6 +55,7 @@ TargetBankBudget targetBankBudget(std::string_view targetDriverId) {
   if (targetDriverId == "ff4" || targetDriverId == "ff5" || targetDriverId == "ff6" ||
       targetDriverId == "ct" || targetDriverId == "rd" || targetDriverId == "lufia1" ||
       targetDriverId == "lufia2" || targetDriverId == "smw" || targetDriverId == "smas" ||
+      targetDriverId == "alttp" ||
       targetDriverId == "actraiser" || targetDriverId == "actraiser2" || targetDriverId == "sd2" ||
       targetDriverId == "sd3" || targetDriverId == "smrpg") {
     budget.known = true;

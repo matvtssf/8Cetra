@@ -8397,7 +8397,8 @@ QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
   const QStringList sdspDrivers = {QStringLiteral("ff4"),   QStringLiteral("ff5"),
                                    QStringLiteral("ff6"),   QStringLiteral("ct"),
                                    QStringLiteral("rd"),    QStringLiteral("smw"),
-                                   QStringLiteral("smas"),  QStringLiteral("actraiser"),
+                                   QStringLiteral("smas"),  QStringLiteral("alttp"),
+                                   QStringLiteral("actraiser"),
                                    QStringLiteral("actraiser2"), QStringLiteral("sd2"),
                                    QStringLiteral("sd3"),   QStringLiteral("smrpg"),
                                    QStringLiteral("lufia1"), QStringLiteral("lufia2")};

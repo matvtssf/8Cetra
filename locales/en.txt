@@ -652,6 +652,7 @@ driver.title.capcomv3 = CAPCOM SNES V3 (MEGA MAN X SERIES)
 driver.title.lufia1 = LUFIA & THE FORTRESS OF DOOM
 driver.title.lufia2 = LUFIA II: RISE OF THE SINISTRALS
 driver.title.smw = SUPER MARIO WORLD (N-SPC)
+driver.title.alttp = THE LEGEND OF ZELDA: A LINK TO THE PAST (N-SPC)
 #. SUPER MARIO ALL-STARS (2026-10-25 audit round): the other Nintendo N-SPC cartridge of the same
 #. family (the SnesLab prototype variant's SMAS copy). Same Earlier dialect, its own cartridge
 #. reader; its default output target is the `smw` Earlier writer (the family's writer for that

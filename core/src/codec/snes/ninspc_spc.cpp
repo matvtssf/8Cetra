@@ -142,6 +142,13 @@ constexpr Pattern kPtnSongLoader{
     "\xc4\x00\x1c\x5d\xf5\x00\x00\xfd\xf5\x00\x00\xda\x40",
     "x?xxx??x" "x??xx", 13, "song-number loader"};
 
+// A LINK TO THE PAST'S RESIDENT 9-BYTE SFX INSTRUMENT LOADER (`ARAM $1751`):
+// `mov y,#$09; mul ya; mov x,a; movw ya,$03c2; mov $12,#$08; mov a,$3e00+x`.
+// Identifies the ALttP Standard-base driver cleanly without confusing it with SMAS or Quintet.
+constexpr Pattern kPtnSfxInstrLoadAlttp{
+    "\x8d\x09\xcf\x5d\xec\xc2\x03\x8f\x08\x12\xf5\x00\x3e",
+    "xxxxxxxxxxxxx", 13, "ALttP SFX instrument loader"};
+
 // THE EARLIER DIALECT'S PERCUSSION RECORD POINTER (2026-10-25 follow-up): the driver's percussion
 // path sets the SAME dp $14/$15 pointer pair to a constant and indexes 6-byte records by slot.
 // SPC700 `MOV dp,#imm` is encoded imm-first (`8F imm dp`), so the pointer build is
@@ -203,6 +210,7 @@ const char* ninSpcProfileId(NinSpcProfile profile) noexcept {
         case NinSpcProfile::QuintetActR2: return "actraiser2";
         case NinSpcProfile::Smas: return "smas";
         case NinSpcProfile::SuperMetroid: return "supermetroid";
+        case NinSpcProfile::Alttp: return "alttp";
         case NinSpcProfile::Unknown: break;
     }
     return "ninspc";
@@ -215,6 +223,7 @@ const char* ninSpcProfileName(NinSpcProfile profile) noexcept {
         case NinSpcProfile::QuintetActR2: return "ActRaiser 2 (Quintet N-SPC)";
         case NinSpcProfile::Smas: return "Super Mario All-Stars (N-SPC Standard)";
         case NinSpcProfile::SuperMetroid: return "Super Metroid (Nintendo RD1 N-SPC)";
+        case NinSpcProfile::Alttp: return "A Link to the Past (N-SPC Standard)";
         case NinSpcProfile::Unknown: break;
     }
     return "N-SPC (unknown profile)";
@@ -278,6 +287,48 @@ NinSpcProbe probeNinSpcSpc(std::span<const std::uint8_t> aram) {
                 probe.percussionBaseZp = 0x5F;
                 probe.percussionBase = aram[0x5F];
                 probe.sfxPercussionBase = aram[0x39];
+            } else if (findPattern(aram, kPtnSfxInstrLoadAlttp) >= 0) {
+                // A LINK TO THE PAST (USA): canonical 27-entry Standard N-SPC with the driver's own
+                // quantize/volume tables ($3D96/$3D9E) and song loader ($CFFE, cell $04).
+                const std::int32_t notes = findPattern(aram, kPtnDispatchNoteTables);
+                const std::int32_t loader = findPattern(aram, kPtnSongLoader);
+                if (notes < 0 || loader < 0) {
+                    probe.reason =
+                        "an ALttP N-SPC driver whose note-table dispatch or song loader was not "
+                        "found";
+                    return probe;
+                }
+                const std::uint16_t quantizeTable =
+                    rd16(aram, static_cast<std::uint32_t>(notes) + 6);
+                const std::uint16_t volumeTable =
+                    rd16(aram, static_cast<std::uint32_t>(notes) + 16);
+                if (quantizeTable + 8 > kAramSize || volumeTable + 16 > kAramSize) {
+                    probe.reason = "an ALttP N-SPC driver whose note tables lie outside ARAM";
+                    return probe;
+                }
+                const std::uint16_t tableLow = rd16(aram, static_cast<std::uint32_t>(loader) + 9);
+                const std::uint16_t tableHigh = rd16(aram, static_cast<std::uint32_t>(loader) + 5);
+                if (tableHigh != tableLow + 1 || tableLow + 2 > kAramSize) {
+                    probe.reason =
+                        "an ALttP N-SPC driver whose song-table address pair is not consecutive";
+                    return probe;
+                }
+                probe.profile = NinSpcProfile::Alttp;
+                probe.percussionBaseZp = 0x5F;
+                probe.percussionBase = aram[0x5F];
+                probe.sfxPercussionBase = aram[0x39];
+                for (std::size_t i = 0; i < probe.durRateTable.size(); ++i) {
+                    probe.durRateTable[i] = aram[quantizeTable + i];
+                }
+                for (std::size_t i = 0; i < probe.volumeTable.size(); ++i) {
+                    probe.volumeTable[i] = aram[volumeTable + i];
+                }
+                probe.noteTablesFromAram = true;
+                probe.songNumberZp = aram[static_cast<std::uint32_t>(loader) + 1];
+                probe.songTableAram = tableLow;
+                // Do NOT set initialTempoOperand here: source_byte_projection replaces tick-0
+                // stream tempos with headTempoPeriod, which would override every ALttP song's
+                // own $E7 tempo with a constant rate. All 33 ALttP songs carry $E7.
             } else {
                 // SUPER MARIO ALL-STARS: the Standard dispatch shape (jump table at the canonical
                 // layout, the canonical 27-entry length table) with NEITHER Quintet instrument
@@ -1665,9 +1716,9 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
     // exactly the two snapshots that carry no `$E7` at all).
     if (probe.profile == NinSpcProfile::SuperMetroid) {
         seq.ninspcNoteCurve = 1;
-        if (probe.initialTempoOperand != 0) {
-            seq.headTempoPeriod = ninSpcTempoPeriodFor(probe.initialTempoOperand);
-        }
+    }
+    if (probe.initialTempoOperand != 0) {
+        seq.headTempoPeriod = ninSpcTempoPeriodFor(probe.initialTempoOperand);
     }
     for (int slot = 0; slot < 8; ++slot) {
         auto& track = seq.tracks[static_cast<std::size_t>(slot)];
@@ -1847,7 +1898,7 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
         std::to_string(song.playlist.items.size()) + " playlist entr(ies), instrument table $" +
         std::to_string(probe.instrTableAram) + ", DIR page $" +
         std::to_string(probe.dirPage));
-    if (probe.profile == NinSpcProfile::SuperMetroid) {
+    if (probe.profile == NinSpcProfile::SuperMetroid || probe.profile == NinSpcProfile::Alttp) {
         // WHAT THE LOCATOR USED, because this profile's answer is the engine's own and not the
         // cursor walk every other N-SPC profile uses.
         song.diagnostics.push_back(
@@ -1855,8 +1906,8 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
             std::to_string(probe.songNumberZp) + " = " +
             std::to_string(aram[probe.songNumberZp]) + ", table $" +
             std::to_string(probe.songTableAram) + "); the note quantize/volume tables were read "
-            "from the driver's own addresses, and the engine's per-note pitch curve and initial "
-            "tempo ($" + std::to_string(probe.initialTempoOperand) + ") ride on the document");
+            "from the driver's own addresses, and the initial tempo ($" +
+            std::to_string(probe.initialTempoOperand) + ") rides on the document");
         if (song.playlist.usedSongListFallback) {
             song.diagnostics.push_back(
                 "no song was playing in this capture (the song-number cell is 0): the block's "

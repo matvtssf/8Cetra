@@ -769,6 +769,11 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"ff4", "driver.title.ff4", AkaoVersion::SnesV1, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1991-07-19
 
+    // THE LEGEND OF ZELDA: A LINK TO THE PAST (USA) — canonical 27-entry Standard N-SPC, 33 songs
+    // across three IPL upload banks and 148 resident sound effects (`ninspc_alttp_rom`).
+    {"alttp", "driver.title.alttp", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1991-11-21
+
     // FF5 IS `Current` NOW, and the entry's own numbers were already right.
     //
     // The three numbers are FACTS ABOUT THE HARDWARE rather than claims about our code: the SPC700 has eight
@@ -1477,6 +1482,7 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     {"actraiser", "actraiser"},
     {"actraiser2", "actraiser2"},
     {"smw", "smw"},
+    {"alttp", "alttp"},
     // All-Stars is the same Earlier dialect as Super Mario World, so the family's Earlier writer is
     // its target; it has no writer of its own (2026-10-25 audit round). Stated as data so an All-Stars
     // session can never silently fall back to ff7.

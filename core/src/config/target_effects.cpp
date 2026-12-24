@@ -296,8 +296,8 @@ constexpr TargetEffectCapabilities makeN64Row() noexcept {
   return capabilities;
 }
 
-constexpr std::array<TargetEffectCapabilities, 22> makeTargetEffects() noexcept {
-  std::array<TargetEffectCapabilities, 22> table{};
+constexpr std::array<TargetEffectCapabilities, 23> makeTargetEffects() noexcept {
+  std::array<TargetEffectCapabilities, 23> table{};
   std::size_t index = 0;
 
   table[index] = makePs1Row("ff7", "docs/77 §1-2; docs/143 §3-8; docs/153 §153.3");
@@ -333,6 +333,7 @@ constexpr std::array<TargetEffectCapabilities, 22> makeTargetEffects() noexcept 
   table[index++] = makeGcRow();
   table[index++] = makeNSpcRow("actraiser2", "docs/132");
   table[index++] = makeNSpcRow("smw", "docs/132");
+  table[index++] = makeNSpcRow("alttp", "docs/132");
   table[index++] = makeFfxRow();
   table[index++] = makeItRow();
   table[index++] = makeN64Row();
@@ -341,7 +342,7 @@ constexpr std::array<TargetEffectCapabilities, 22> makeTargetEffects() noexcept 
   return table;
 }
 
-constexpr std::array<TargetEffectCapabilities, 22> kTargetEffects = makeTargetEffects();
+constexpr std::array<TargetEffectCapabilities, 23> kTargetEffects = makeTargetEffects();
 
 }  // namespace
 

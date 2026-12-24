@@ -76,6 +76,7 @@ base::Result<SpcExportResult> exportNinSpcSpc(std::string_view driverId,
     const NinSpcProfile wanted = driverId == "actraiser"   ? NinSpcProfile::QuintetActR
                                  : driverId == "actraiser2" ? NinSpcProfile::QuintetActR2
                                  : driverId == "smw"        ? NinSpcProfile::Earlier
+                                 : driverId == "alttp"      ? NinSpcProfile::Alttp
                                                             : NinSpcProfile::Unknown;
     if (wanted == NinSpcProfile::Unknown) {
         base::Result<SpcExportResult> r;

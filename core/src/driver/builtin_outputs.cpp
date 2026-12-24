@@ -1106,6 +1106,7 @@ const RdOutputDriver kRdOutput;
 const NinSpcOutputDriver kActraiserOutput{"actraiser", config::AkaoVersion::NinSpcSpc700};
 const NinSpcOutputDriver kActraiser2Output{"actraiser2", config::AkaoVersion::NinSpcSpc700};
 const NinSpcOutputDriver kSmwOutput{"smw", config::AkaoVersion::NinSpcSpc700};
+const NinSpcOutputDriver kAlttpOutput{"alttp", config::AkaoVersion::NinSpcSpc700};
 
 // =============================================================================
 // FFX (Square PS2 / SPU2) — a complete .minipsf2, `_lib=ffx.psf2lib` (docs/122 §122.2.8)
@@ -1547,7 +1548,7 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
   static const OutputDriver* const kOutputs[] = {&kFf7Output, &kFf8Output,  &kFf9Output, &kFf4Output,
                                                  &kFf5Output, &kFf6Output,  &kCtOutput, &kRdOutput,
                                                  &kFfxOutput, &kActraiserOutput, &kActraiser2Output,
-                                                 &kSmwOutput, &kSd2Output, &kSd3Output,
+                                                 &kSmwOutput, &kAlttpOutput, &kSd2Output, &kSd3Output,
                                                  &kSmrpgOutput, &kLufia1Output, &kLufia2Output,
                                                  &kCapcomV3Output,
                                                  builtinItOutputDriver(),

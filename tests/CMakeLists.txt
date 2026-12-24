@@ -2426,6 +2426,16 @@ target_compile_definitions(ninspc_smw_sfx PRIVATE
 add_test(NAME ninspc_smw_sfx COMMAND ninspc_smw_sfx)
 set_tests_properties(ninspc_smw_sfx PROPERTIES SKIP_RETURN_CODE 3)
 
+# The Legend of Zelda: A Link to the Past MUSIC (33 songs) and SOUND EFFECTS (148 streams) from
+# the cartridge through the shared N-SPC façade, plus S-DSP bank and .spc export roundtrip checks.
+add_executable(ninspc_alttp_rom ninspc_alttp_rom.cpp)
+target_link_libraries(ninspc_alttp_rom PRIVATE akseq_core)
+target_compile_options(ninspc_alttp_rom PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ninspc_alttp_rom PRIVATE
+  "AKSEQ_ALTTP_ROM=\"${CMAKE_SOURCE_DIR}/ZeldaLTTPSNES/Legend of Zelda, The - A Link to the Past (USA).sfc\"")
+add_test(NAME ninspc_alttp_rom COMMAND ninspc_alttp_rom)
+set_tests_properties(ninspc_alttp_rom PROPERTIES SKIP_RETURN_CODE 3)
+
 # ActRaiser / ActRaiser 2 SOUND EFFECTS from the cartridge: each image's own collection, walked
 # lengths, every effect assembled and decoded, and the truncated-image refusal.
 add_executable(ninspc_actr_sfx ninspc_actr_sfx.cpp)

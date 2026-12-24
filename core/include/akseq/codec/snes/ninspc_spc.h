@@ -57,6 +57,11 @@ enum class NinSpcProfile : std::uint8_t {
     // The tracker (playlist) is located from the engine's OWN song number rather than by walking the
     // cursor backwards, because the driver's song table and its trackers share one ARAM region.
     SuperMetroid,
+    // THE LEGEND OF ZELDA: A LINK TO THE PAST (USA). Canonical 27-entry Standard N-SPC ($E0..$FA)
+    // with the "Intelli" note quantize/volume tables ($3D96/$3D9E), the $CFFE song table (song 1
+    // at $D000, cell $04), 6-byte Standard music instruments at $3D00, and the 9-byte resident SFX
+    // instrument loader at $3E00.
+    Alttp,
 };
 
 [[nodiscard]] const char* ninSpcProfileId(NinSpcProfile profile) noexcept;   // "actraiser" ...

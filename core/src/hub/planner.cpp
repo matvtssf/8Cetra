@@ -24,7 +24,7 @@ struct Decision {
 bool isSnesTarget(std::string_view driverId) {
   return driverId == "ff4" || driverId == "ff5" || driverId == "ff6" || driverId == "ct" ||
          driverId == "rd" || driverId == "lufia1" || driverId == "lufia2" || driverId == "smw" ||
-         driverId == "smas" || driverId == "actraiser" || driverId == "actraiser2" ||
+         driverId == "smas" || driverId == "alttp" || driverId == "actraiser" || driverId == "actraiser2" ||
          driverId == "sd2" || driverId == "sd3" || driverId == "smrpg";
 }
 

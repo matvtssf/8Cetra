@@ -579,6 +579,7 @@ driver.title.capcomv3 = カプコンSNES V3 (ロックマンXシリーズ)
 driver.title.lufia1 = エストポリス伝記
 driver.title.lufia2 = エストポリス伝記II
 driver.title.smw = スーパーマリオワールド (N-SPC)
+driver.title.alttp = ゼルダの伝説 神々のトライフォース (N-SPC)
 #. スーパーマリオコレクション（2026-10-25 監査ラウンド）: 同じ N-SPC ファミリーのもう一つの
 #. カートリッジ（SnesLab の Prototype 版 SMAS コピー）。Earlier 方言で、独自のカートリッジ
 #. リーダーを持ちます。既定の出力先は `smw` の Earlier ライターです。

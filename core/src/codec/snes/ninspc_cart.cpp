@@ -62,6 +62,13 @@ NinSpcCartProbe probeNinSpcCart(std::span<const std::uint8_t> rom) {
         probe.smw = std::move(smw);
         return probe;
     }
+    NinSpcAlttpRomProbe alttp = probeNinSpcAlttpRom(rom);
+    if (alttp.isAlttpRom) {
+        probe.game = NinSpcCartGame::Alttp;
+        probe.profile = NinSpcProfile::Alttp;
+        probe.alttp = std::move(alttp);
+        return probe;
+    }
     if (rom.size() < 0x8000) {
         probe.reason = "the image is smaller than a Super Famicom cartridge";
     } else if (!actr.reason.empty()) {
@@ -79,6 +86,7 @@ const char* ninSpcCartDriverId(NinSpcCartGame game) noexcept {
         case NinSpcCartGame::ActRaiser: return "actraiser";
         case NinSpcCartGame::ActRaiser2: return "actraiser2";
         case NinSpcCartGame::Smw: return "smw";
+        case NinSpcCartGame::Alttp: return "alttp";
         case NinSpcCartGame::None: break;
     }
     return "";
@@ -89,6 +97,7 @@ const char* ninSpcCartGameName(NinSpcCartGame game) noexcept {
         case NinSpcCartGame::ActRaiser: return "ActRaiser";
         case NinSpcCartGame::ActRaiser2: return "ActRaiser 2";
         case NinSpcCartGame::Smw: return "Super Mario World";
+        case NinSpcCartGame::Alttp: return "The Legend of Zelda: A Link to the Past";
         case NinSpcCartGame::None: break;
     }
     return "";
@@ -111,6 +120,14 @@ std::vector<SnesImportSong> listNinSpcCartSongs(std::span<const std::uint8_t> ro
         }
         return rows;
     }
+    if (probe.game == NinSpcCartGame::Alttp) {
+        for (std::size_t i = 0; i < ninSpcAlttpRomSongCount(); ++i) {
+            const NinSpcAlttpRomSong& song = ninSpcAlttpRomSong(i);
+            rows.push_back(musicRow(static_cast<int>(i), song.title, driverId, song.playlistAram,
+                                    0, true));
+        }
+        return rows;
+    }
     // THE QUINTET GAMES: a song is a BLOCK the CPU uploads from the cartridge, so its source offset
     // and byte length are real ROM facts (the address is not an ARAM fact here — the block's
     // destination is the upload's, and the playlist pointer inside it is what the builder reads).
@@ -130,6 +147,20 @@ std::vector<SnesImportSong> listNinSpcCartSoundEffects(std::span<const std::uint
     if (probe.game == NinSpcCartGame::None) return rows;
     if (probe.game == NinSpcCartGame::Smw) {
         for (const NinSpcSmwRomSfx& effect : listNinSpcSmwRomSoundEffects(rom)) {
+            SnesImportSong row;
+            row.index = effect.index;
+            row.title = effectTitle(effect.setId, effect.sfxId);
+            row.driverId = driverId;
+            row.verified = true;
+            row.address = effect.romOffset;
+            row.length = effect.length;
+            row.addressIsAram = effect.addressIsAram;
+            rows.push_back(std::move(row));
+        }
+        return rows;
+    }
+    if (probe.game == NinSpcCartGame::Alttp) {
+        for (const NinSpcAlttpRomSfx& effect : listNinSpcAlttpRomSoundEffects(rom)) {
             SnesImportSong row;
             row.index = effect.index;
             row.title = effectTitle(effect.setId, effect.sfxId);
@@ -185,6 +216,14 @@ base::Result<std::vector<std::uint8_t>> buildNinSpcCartSongSpc(std::span<const s
                 return result;
             }
             return buildNinSpcActrRomSpc(rom, probe.actr, index);
+        case NinSpcCartGame::Alttp:
+            if (index >= ninSpcAlttpRomSongCount()) {
+                result.error = {base::Code::NoSequence,
+                                "N-SPC cartridge: song " + std::to_string(songIndex) +
+                                    " is outside the A Link to the Past table"};
+                return result;
+            }
+            return buildNinSpcAlttpRomSpc(rom, probe.alttp, index);
         case NinSpcCartGame::None: break;
     }
     result.error = {base::Code::UnsupportedVersion,
@@ -204,6 +243,8 @@ base::Result<std::vector<std::uint8_t>> buildNinSpcCartSfxSpc(std::span<const st
     switch (probe.game) {
         case NinSpcCartGame::Smw:
             return buildNinSpcSmwRomSfxSpc(rom, sfxIndex);
+        case NinSpcCartGame::Alttp:
+            return buildNinSpcAlttpRomSfxSpc(rom, sfxIndex);
         case NinSpcCartGame::ActRaiser:
         case NinSpcCartGame::ActRaiser2:
             return buildNinSpcActrRomSfxSpc(rom, probe.profile, sfxIndex);
