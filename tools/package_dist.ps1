@@ -1,4 +1,4 @@
-# package_dist.ps1 - build 8Cetra from the CURRENT tree and produce a self-contained,
+﻿# package_dist.ps1 - build 8Cetra from the CURRENT tree and produce a self-contained,
 # portable Windows folder + zip that a user can run with no Qt, no MSVC and no build tools.
 #
 # WHY THIS EXISTS. The repository ships source. A tester who is handed a checkout cannot run it:
@@ -338,6 +338,8 @@ if (Test-Path -LiteralPath $librarySrc) {
     $pkgCatalogueFiles = @(Get-ChildItem -LiteralPath (Join-Path $pkg 'library\banks') -Filter *.json -File -ErrorAction SilentlyContinue)
     Write-Host "  $($pkgCatalogueFiles.Count) catalogue file(s) in library/banks/; $($sampleFiles.Count) centralized sample(s) in library/samples/: $(($sampleFiles | ForEach-Object { $_.Name }) -join ', ')"
     if ($pkgCatalogueFiles.Count -lt 5) { Fail "only $($pkgCatalogueFiles.Count) catalogue file(s) reached the package's library/banks/" }
+    $sfcTemplate = Join-Path $pkg 'library\samples\chipsynth_sfc_template.fermatax'
+    if (-not (Test-Path -LiteralPath $sfcTemplate)) { Fail 'chipsynth_sfc_template.fermatax missing from package library/samples/' }
 } else {
     Fail 'no library/ folder in the source tree - the package would have no instrument definitions'
 }

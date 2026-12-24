@@ -12,11 +12,9 @@
 Formats: SoundFont 2 (`.sf2`), split SFZ 2 with WAV samples (`.sfz`), and chipsynth SFC (`.fermatax`).
 Bulk chipsynth and bulk SFZ ask for an output directory and write one file per instrument. A single SFZ
 writes its samples to a sibling `<name>.samples/` directory. Existing same-named bulk outputs trigger a
-confirmation before writing. The file and folder pickers for these exports use Qt's own dialog
-(`DontUseNativeDialog`): the Windows shell Save dialog can raise its "You don't have permission to save in
-this location" relocation prompt for an ordinary writable folder such as `C:\temp` before Qt receives any
-path. The Qt picker returns the chosen path unchanged and the instrument exporter then performs the actual
-write.
+confirmation before writing. The file and folder pickers use the platform's native OS shell dialogs
+(matching `io_dialogs.cpp` and `shell.cpp`), and the exporter converts UTF-8 paths losslessly, refuses to
+overwrite the template itself, and reports the destination path and OS error if a write fails.
 
 ## What the source carries
 
@@ -56,7 +54,7 @@ it at that sibling directory.
 ### chipsynth SFC
 
 The user-supplied root template was reduced, without its factory sample audio, to
-`library/export_templates/chipsynth_sfc_template.fermatax`. It carries the Save/Slot/GUI version fields and
+`library/samples/chipsynth_sfc_template.fermatax`. It carries the Save/Slot/GUI version fields and
 default modulation routing; marker comments identify the Slot body and where an added vibrato route goes.
 The writer fills:
 
@@ -88,8 +86,7 @@ preset or a release/LFO amount needs finer calibration.
   quantization, sample/channel limits, computed LFO Hz/delay, and option omissions.
 - `gate_instrument_export_dialog` (Qt rendered): fixed 560x438 dialog frame and identical control geometry
   across all three formats in bank and individual scopes; English and Japanese text fits and localizes;
-  writes PNGs under `scratch/instrument_export/shots/` for visual review; also pins that the non-native
-  save picker returns a `C:\temp\...fermatax` path unchanged on Windows.
+  writes PNGs under `scratch/instrument_export/shots/` for visual review.
 - The development UI was also linked as `build-ui/ui/akseq-qt-exportcheck.exe` while another session held
   `akseq-qt.exe` open, then captured the loaded FF7 Instrument tab with the new footer button and header
   Export button.

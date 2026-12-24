@@ -180,7 +180,7 @@ int main() {
   const fs::path base = fs::path(AKSEQ_SOURCE_DIR) / "scratch" / "instrument_export" / "gate_output";
   fs::create_directories(base);
   const std::string templatePath =
-      (fs::path(AKSEQ_SOURCE_DIR) / "library" / "export_templates" / "chipsynth_sfc_template.fermatax").string();
+      (fs::path(AKSEQ_SOURCE_DIR) / "library" / "samples" / "chipsynth_sfc_template.fermatax").string();
 
   {
     InstrumentExportOptions options;
@@ -304,6 +304,41 @@ int main() {
     check(countOccurrences(simple, "|BA73|") == 1, "individual chipsynth SFC contains only its sample slots");
     check(simple.find("id=\"768\"") == std::string::npos && simple.find("SOURCE=STEP3") == std::string::npos,
           "unchecked envelope and vibrato options are omitted");
+
+    // 1. Auto-discovery finds library/samples/chipsynth_sfc_template.fermatax with an empty templatePath.
+    options.templatePath.clear();
+    const fs::path autoOut = base / "piano_autodiscover.fermatax";
+    const auto autoRes = akseq::exporter::exportInstruments(autoOut.string(), model, &bank, options);
+    check(autoRes.ok && fs::is_regular_file(autoOut),
+          "chipsynth SFC template auto-discovery succeeds: " + autoRes.error);
+
+    // 2. UTF-8 non-ASCII output path succeeds and produces a valid preset.
+    const fs::path unicodeOut = base / fs::path(u8"caf\u00e9_\u97f3\u8272.fermatax");
+    const std::u8string unicodeU8 = unicodeOut.u8string();
+    const std::string unicodeUtf8(reinterpret_cast<const char*>(unicodeU8.data()), unicodeU8.size());
+    const auto unicodeRes = akseq::exporter::exportInstruments(unicodeUtf8, model, &bank, options);
+    check(unicodeRes.ok && fs::is_regular_file(unicodeOut),
+          "UTF-8 non-ASCII chipsynth SFC export succeeds: " + unicodeRes.error);
+
+    // 3. Refusing to overwrite the template file itself leaves the template intact.
+    const fs::path tempTemplate = base / "temp_template.fermatax";
+    std::error_code copyEc;
+    fs::copy_file(fs::path(templatePath), tempTemplate, fs::copy_options::overwrite_existing, copyEc);
+    const std::string originalTemplate = readText(tempTemplate);
+    options.templatePath = tempTemplate.string();
+    const auto overwriteRes =
+        akseq::exporter::exportInstruments(tempTemplate.string(), model, &bank, options);
+    check(!overwriteRes.ok && overwriteRes.error.find("template") != std::string::npos,
+          "export refuses to overwrite the chipsynth SFC template file");
+    check(readText(tempTemplate) == originalTemplate,
+          "refused template overwrite leaves the template unchanged");
+
+    // 4. Passing an existing directory as a single-file destination fails with a message naming the path.
+    const fs::path dirAsFile = base / "existing_dir_dest";
+    fs::create_directories(dirAsFile);
+    const auto dirRes = akseq::exporter::exportInstruments(dirAsFile.string(), model, &bank, options);
+    check(!dirRes.ok && dirRes.error.find("existing_dir_dest") != std::string::npos,
+          "single-file export rejects a directory destination and names the path");
   }
 
   if (failures != 0) {

@@ -3167,19 +3167,13 @@ void InstrumentPanel::openInstrumentExportDialog(bool individual) {
     return value.left(64);
   };
   const QString stem = safeStem(individual ? instrumentName : QStringLiteral("instrument_bank"));
-  const QString startDir = QDir::homePath();
   const bool bulk = !individual && options.format != akseq::exporter::InstrumentExportFormat::Sf2;
   QString destination;
   if (bulk) {
     const char* titleKey = options.format == akseq::exporter::InstrumentExportFormat::Sfz
                                ? "instrument.export.chooseSfzFolder"
                                : "instrument.export.chooseSfcFolder";
-    // Qt's own picker, not the Windows shell Save dialog: the latter rejects some perfectly writable
-    // folders (measured with C:\temp) with its "You don't have permission to save in this location"
-    // relocation prompt before the app ever receives a path.  The Qt picker returns the chosen path;
-    // the exporter below is the one that actually opens and writes the file.
-    destination = QFileDialog::getExistingDirectory(
-        this, text(titleKey), startDir, QFileDialog::ShowDirsOnly | QFileDialog::DontUseNativeDialog);
+    destination = QFileDialog::getExistingDirectory(this, text(titleKey), QString());
     if (destination.isEmpty()) return;
     const QString pattern = options.format == akseq::exporter::InstrumentExportFormat::Sfz
                                 ? QStringLiteral("*.sfz")
@@ -3207,32 +3201,42 @@ void InstrumentPanel::openInstrumentExportDialog(bool individual) {
       filter = text("instrument.export.filter.sf2");
       extension = QStringLiteral("sf2");
     }
-    // See the directory picker above.  In particular, do not hand "C:\temp\name.fermatax" to the
-    // Windows shell Save dialog: its folder-permission check redirects it to the home directory even
-    // though the app's own file write succeeds there.
-    destination = QFileDialog::getSaveFileName(
-        this, text(titleKey), QDir(startDir).filePath(stem + QStringLiteral(".") + extension), filter,
-        nullptr, QFileDialog::DontUseNativeDialog);
-    if (destination.isEmpty()) return;
-    if (QFileInfo(destination).suffix().isEmpty()) destination += QStringLiteral(".") + extension;
+    // Use the platform's native Save dialog (matching io_dialogs.cpp's chooseSaveFile).
+    QFileDialog saveDialog(this, text(titleKey));
+    saveDialog.setAcceptMode(QFileDialog::AcceptSave);
+    saveDialog.setFileMode(QFileDialog::AnyFile);
+    saveDialog.setNameFilter(QStringLiteral("%1;;%2").arg(filter, text("io.filter.allFiles")));
+    saveDialog.setDefaultSuffix(extension);
+    saveDialog.selectFile(stem + QStringLiteral(".") + extension);
+    saveDialog.setOption(QFileDialog::DontConfirmOverwrite, false);
+    if (saveDialog.exec() != QDialog::Accepted) return;
+    const QStringList selected = saveDialog.selectedFiles();
+    if (selected.isEmpty() || selected.first().isEmpty()) return;
+    destination = selected.first();
+    const QString suffix = QStringLiteral(".") + extension;
+    if (!destination.endsWith(suffix, Qt::CaseInsensitive)) destination += suffix;
   }
 
-  // The template is data, next to the application's portable library (or the repo during development).
-  const QStringList templateCandidates = {
-      QCoreApplication::applicationDirPath() + QStringLiteral("/library/export_templates/chipsynth_sfc_template.fermatax"),
-      QCoreApplication::applicationDirPath() + QStringLiteral("/../library/export_templates/chipsynth_sfc_template.fermatax"),
-      QDir::currentPath() + QStringLiteral("/library/export_templates/chipsynth_sfc_template.fermatax"),
-  };
-  for (const QString& candidate : templateCandidates) {
-    if (QFileInfo::exists(candidate)) {
-      options.templatePath = QFile::encodeName(candidate).toStdString();
-      break;
+  // The template is data, stored under library/samples/ alongside kick.wav and other assets.
+  if (options.format == akseq::exporter::InstrumentExportFormat::ChipsynthSfc) {
+    QStringList templateCandidates;
+    QDir appDir(QCoreApplication::applicationDirPath());
+    for (int depth = 0; depth <= 3; ++depth) {
+      templateCandidates << appDir.filePath(QStringLiteral("library/samples/chipsynth_sfc_template.fermatax"));
+      if (!appDir.cdUp()) break;
+    }
+    templateCandidates << QDir::current().filePath(QStringLiteral("library/samples/chipsynth_sfc_template.fermatax"));
+    for (const QString& candidate : templateCandidates) {
+      if (QFileInfo::exists(candidate)) {
+        options.templatePath = candidate.toUtf8().toStdString();
+        break;
+      }
     }
   }
 
   QApplication::setOverrideCursor(Qt::WaitCursor);
   const akseq::exporter::InstrumentExportResult result =
-      akseq::exporter::exportInstruments(QFile::encodeName(destination).toStdString(), model_, bank_,
+      akseq::exporter::exportInstruments(destination.toUtf8().toStdString(), model_, bank_,
                                          options);
   QApplication::restoreOverrideCursor();
   if (!result.ok) {

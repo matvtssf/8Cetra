@@ -1,11 +1,14 @@
 #include "akseq/export/instrument_export.h"
 
+#include "akseq/base/path_text.h"
 #include "akseq/config/instrument_standard.h"
+#include "akseq/driver/driver_repository.h"
 #include "akseq/hub/envelope_matrix.h"
 #include "akseq/sf2/sf2_export.h"
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -18,6 +21,8 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -25,6 +30,19 @@ namespace akseq::exporter {
 namespace {
 
 namespace fs = std::filesystem;
+
+fs::path pathFromUtf8(std::string_view text) {
+  std::u8string u8;
+  u8.reserve(text.size());
+  for (const char ch : text) u8.push_back(static_cast<char8_t>(static_cast<unsigned char>(ch)));
+  return fs::path(u8);
+}
+
+std::string openWriteError(const char* what, const fs::path& path, int err) {
+  const std::string reason = err != 0 ? std::generic_category().message(err) : std::string();
+  return "Could not create " + std::string(what) + " '" + base::pathText(path) + "'" +
+         (reason.empty() ? "." : " (" + reason + ").");
+}
 
 std::string hexBytes(const std::uint8_t* data, std::size_t size) {
   static constexpr char kHex[] = "0123456789abcdef";
@@ -634,9 +652,11 @@ bool writeSf2File(const fs::path& path, const PreparedBank& prepared, const Inst
   writeU32(file, static_cast<std::uint32_t>(4 + body.size()));
   file.insert(file.end(), {'s', 'f', 'b', 'k'});
   file.insert(file.end(), body.begin(), body.end());
+  errno = 0;
   std::ofstream out(path, std::ios::binary);
   if (!out) {
-    if (error != nullptr) *error = "Could not open SF2 output file for writing.";
+    const int openErr = errno;
+    if (error != nullptr) *error = openWriteError("SF2 output file", path, openErr);
     return false;
   }
   out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
@@ -696,9 +716,11 @@ bool writeWav(const fs::path& path, const sf2::Sf2PcmSample& sample, std::string
   std::vector<std::uint8_t> file = {'R', 'I', 'F', 'F'};
   writeU32(file, static_cast<std::uint32_t>(body.size()));
   file.insert(file.end(), body.begin(), body.end());
+  errno = 0;
   std::ofstream out(path, std::ios::binary);
   if (!out) {
-    if (error != nullptr) *error = "Could not open WAV output file for writing.";
+    const int openErr = errno;
+    if (error != nullptr) *error = openWriteError("WAV output file", path, openErr);
     return false;
   }
   out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
@@ -744,9 +766,11 @@ std::string sfzZoneText(const PreparedZone& zone, const PreparedInstrument& inst
 bool writeSfzFile(const fs::path& path, const PreparedInstrument& instrument, const PreparedBank& prepared,
                   const std::string& relativeSampleDir, const InstrumentExportOptions& options,
                   std::string* error) {
+  errno = 0;
   std::ofstream out(path, std::ios::binary);
   if (!out) {
-    if (error != nullptr) *error = "Could not open SFZ output file for writing.";
+    const int openErr = errno;
+    if (error != nullptr) *error = openWriteError("SFZ output file", path, openErr);
     return false;
   }
   out << "// 8Cetra instrument export\n";
@@ -861,7 +885,16 @@ std::string chipsynthSampleTarget(int slot, const PreparedSample& asset, const P
 bool writeChipsynthPreset(const fs::path& path, const PreparedBank& prepared,
                           const PreparedInstrument& instrument, const InstrumentExportOptions& options,
                           std::vector<std::string>* reportNotes, std::string* error) {
-  std::ifstream templateIn(fs::path(options.templatePath), std::ios::binary);
+  const fs::path templatePath = pathFromUtf8(options.templatePath);
+  std::error_code eqEc;
+  if (fs::exists(path, eqEc) && fs::equivalent(path, templatePath, eqEc) && !eqEc) {
+    if (error != nullptr) {
+      *error = "Refusing to overwrite the chipsynth SFC template file ('" + base::pathText(path) +
+               "'). Choose a different output path.";
+    }
+    return false;
+  }
+  std::ifstream templateIn(templatePath, std::ios::binary);
   if (!templateIn) {
     if (error != nullptr) *error = "Could not read the chipsynth SFC template at '" + options.templatePath + "'.";
     return false;
@@ -1028,9 +1061,11 @@ bool writeChipsynthPreset(const fs::path& path, const PreparedBank& prepared,
   xml.replace(xml.find(routingMarker), routingMarker.size(),
               routing.empty() ? std::string() : "&#x0A;" + routing);
   xml.erase(0, xml.find_first_not_of("\xEF\xBB\xBF"));
+  errno = 0;
   std::ofstream out(path, std::ios::binary);
   if (!out) {
-    if (error != nullptr) *error = "Could not open chipsynth SFC preset for writing.";
+    const int openErr = errno;
+    if (error != nullptr) *error = openWriteError("chipsynth SFC output file", path, openErr);
     return false;
   }
   out.write(xml.data(), static_cast<std::streamsize>(xml.size()));
@@ -1044,11 +1079,20 @@ bool writeChipsynthPreset(const fs::path& path, const PreparedBank& prepared,
 
 std::string findTemplate(const std::string& configured) {
   if (!configured.empty()) return configured;
+  const fs::path repoSample = driver::samplePath("chipsynth_sfc_template.fermatax");
+  if (!repoSample.empty()) return base::pathText(repoSample);
   std::error_code ec;
+  const fs::path legacyRepo = driver::libraryRootPath() / "export_templates" / "chipsynth_sfc_template.fermatax";
+  if (fs::is_regular_file(legacyRepo, ec)) return base::pathText(legacyRepo);
+  ec.clear();
   fs::path here = fs::current_path(ec);
   for (int depth = 0; depth < 8 && !ec && !here.empty(); ++depth) {
-    const fs::path candidate = here / "library" / "export_templates" / "chipsynth_sfc_template.fermatax";
-    if (fs::is_regular_file(candidate, ec)) return candidate.string();
+    const fs::path sampleCandidate = here / "library" / "samples" / "chipsynth_sfc_template.fermatax";
+    if (fs::is_regular_file(sampleCandidate, ec)) return base::pathText(sampleCandidate);
+    ec.clear();
+    const fs::path legacyCandidate = here / "library" / "export_templates" / "chipsynth_sfc_template.fermatax";
+    if (fs::is_regular_file(legacyCandidate, ec)) return base::pathText(legacyCandidate);
+    ec.clear();
     const fs::path parent = here.parent_path();
     if (parent == here) break;
     here = parent;
@@ -1148,7 +1192,7 @@ InstrumentExportResult exportInstruments(const std::string& destination, const c
   if (effective.format == InstrumentExportFormat::ChipsynthSfc) {
     effective.templatePath = findTemplate(options.templatePath);
     if (effective.templatePath.empty()) {
-      result.error = "The chipsynth SFC template could not be found (expected library/export_templates/chipsynth_sfc_template.fermatax).";
+      result.error = "The chipsynth SFC template could not be found (expected library/samples/chipsynth_sfc_template.fermatax).";
       return result;
     }
   }
@@ -1160,11 +1204,30 @@ InstrumentExportResult exportInstruments(const std::string& destination, const c
   }
 
   std::error_code ec;
+  const fs::path destPath = pathFromUtf8(destination);
+  const auto ensureSingleFileDestination = [&](const fs::path& filePath) -> bool {
+    std::error_code dirEc;
+    if (fs::is_directory(filePath, dirEc)) {
+      result.error = "The export destination '" + base::pathText(filePath) + "' is a folder, not a file.";
+      return false;
+    }
+    const fs::path parent = filePath.parent_path();
+    if (!parent.empty()) {
+      dirEc.clear();
+      fs::create_directories(parent, dirEc);
+      if (dirEc) {
+        result.error = "Could not create the export output directory '" + base::pathText(parent) + "' (" +
+                       dirEc.message() + ").";
+        return false;
+      }
+    }
+    return true;
+  };
   if (effective.format == InstrumentExportFormat::Sf2) {
-    const fs::path file(destination);
-    if (writeSf2File(file, prepared, effective, &result.error)) {
+    if (!ensureSingleFileDestination(destPath)) return result;
+    if (writeSf2File(destPath, prepared, effective, &result.error)) {
       result.ok = true;
-      result.files.push_back(file.string());
+      result.files.push_back(base::pathText(destPath));
     }
   } else if (effective.format == InstrumentExportFormat::Sfz) {
     const bool individual = effective.instrumentIndex >= 0;
@@ -1172,32 +1235,33 @@ InstrumentExportResult exportInstruments(const std::string& destination, const c
     fs::path sampleDirectory;
     std::string relativeSampleDirectory;
     if (individual) {
-      const fs::path file(destination);
-      sfzDirectory = file.parent_path();
-      const fs::path sampleDir = sfzDirectory / (file.stem().string() + ".samples");
+      if (!ensureSingleFileDestination(destPath)) return result;
+      sfzDirectory = destPath.parent_path();
+      const fs::path sampleDir = sfzDirectory / (base::pathText(destPath.stem()) + ".samples");
       sampleDirectory = sampleDir;
-      relativeSampleDirectory = sampleDir.filename().string();
+      relativeSampleDirectory = base::pathText(sampleDir.filename());
       fs::create_directories(sampleDirectory, ec);
     } else {
-      sfzDirectory = destination;
+      sfzDirectory = destPath;
       sampleDirectory = sfzDirectory / "samples";
       relativeSampleDirectory = "samples";
       fs::create_directories(sampleDirectory, ec);
     }
     if (ec) {
-      result.error = "Could not create the SFZ sample directory.";
+      result.error = "Could not create the SFZ sample directory '" + base::pathText(sampleDirectory) + "' (" +
+                     ec.message() + ").";
       return result;
     }
     for (const PreparedSample& asset : prepared.samples) {
       const fs::path wav = sampleDirectory / (asset.fileStem + ".wav");
       if (!writeWav(wav, asset.pcm, &result.error)) return result;
-      result.files.push_back(wav.string());
+      result.files.push_back(base::pathText(wav));
     }
     for (std::size_t i = 0; i < prepared.instruments.size(); ++i) {
       const PreparedInstrument& instrument = prepared.instruments[i];
       fs::path file;
       if (individual) {
-        file = destination;
+        file = destPath;
       } else {
         const std::string name = formatProgram(instrument.placement.program) + "_" +
                                  formatProgram(instrument.placement.bank) + "_" +
@@ -1205,8 +1269,8 @@ InstrumentExportResult exportInstruments(const std::string& destination, const c
         file = sfzDirectory / (name + ".sfz");
       }
       if (!writeSfzFile(file, instrument, prepared, relativeSampleDirectory, effective, &result.error)) return result;
-      result.files.push_back(file.string());
-      result.report.push_back("SFZ " + file.filename().string() + ": " + instrument.name + " (" +
+      result.files.push_back(base::pathText(file));
+      result.report.push_back("SFZ " + base::pathText(file.filename()) + ": " + instrument.name + " (" +
                               std::to_string(instrument.zones.size()) + " zone(s), GM bank " +
                               std::to_string(instrument.placement.bank) + ", program " +
                               std::to_string(instrument.placement.program) + ")");
@@ -1216,16 +1280,14 @@ InstrumentExportResult exportInstruments(const std::string& destination, const c
     const bool individual = effective.instrumentIndex >= 0;
     fs::path directory;
     if (individual) {
-      directory = fs::path(destination).parent_path();
-      if (ec) {
-        result.error = "Could not prepare the chipsynth SFC destination directory.";
-        return result;
-      }
+      if (!ensureSingleFileDestination(destPath)) return result;
+      directory = destPath.parent_path();
     } else {
-      directory = destination;
+      directory = destPath;
       fs::create_directories(directory, ec);
       if (ec) {
-        result.error = "Could not create the chipsynth SFC output directory.";
+        result.error = "Could not create the chipsynth SFC output directory '" + base::pathText(directory) +
+                       "' (" + ec.message() + ").";
         return result;
       }
     }
@@ -1233,15 +1295,15 @@ InstrumentExportResult exportInstruments(const std::string& destination, const c
       const PreparedInstrument& instrument = prepared.instruments[i];
       fs::path file;
       if (individual) {
-        file = destination;
+        file = destPath;
       } else {
         const std::string name = formatProgram(instrument.modelIndex) + "_" + slug(instrument.name);
         file = directory / (name + ".fermatax");
       }
       std::vector<std::string> sfcNotes;
       if (!writeChipsynthPreset(file, prepared, instrument, effective, &sfcNotes, &result.error)) return result;
-      result.files.push_back(file.string());
-      result.report.push_back("chipsynth SFC " + file.filename().string() + ": " + instrument.name + " (" +
+      result.files.push_back(base::pathText(file));
+      result.report.push_back("chipsynth SFC " + base::pathText(file.filename()) + ": " + instrument.name + " (" +
                               std::to_string(std::min<int>(static_cast<int>(instrument.zones.size()), 8)) +
                               " channel(s))");
       result.report.insert(result.report.end(), sfcNotes.begin(), sfcNotes.end());

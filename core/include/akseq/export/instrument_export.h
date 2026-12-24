@@ -29,7 +29,7 @@ struct InstrumentExportOptions {
   bool includeEnvelope = true;
   // "Vibrato/LFO": write the hard-coded instrument oscillator where the target can express it.
   bool includeVibrato = true;
-  // Optional path to the chipsynth SFC template.  Empty = discover library/export_templates/ from cwd.
+  // Optional path to the chipsynth SFC template.  Empty = discover library/samples/chipsynth_sfc_template.fermatax.
   std::string templatePath;
 };
 
