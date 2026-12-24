@@ -321,11 +321,20 @@ int main() {
           "redundant Param id=0 is omitted alongside Main id=0");
     const auto lane = akseq::hub::hubEnvelopeFromPsxAdsr({20, 9, 8, 34, 12, 0, 0, 0});
     const auto sdsp = akseq::hub::sdspAdsrFromHubEnvelope(lane);
-    check(ba73Tag(header, 0xF0, &ar) && ar == static_cast<std::uint32_t>(sdsp.ar) &&
-              ba73Tag(header, 0xF1, &dr) && dr == static_cast<std::uint32_t>(sdsp.dr) &&
-              ba73Tag(header, 0xF2, &sl) && sl == static_cast<std::uint32_t>(sdsp.sl) &&
-              ba73Tag(header, 0xF3, &sr) && sr == static_cast<std::uint32_t>(sdsp.sr),
-          "chipsynth ADSR TLV tags (0xF0..0xF3) match SNES matrix quantization");
+    const int expectedA = 15 - std::clamp(sdsp.ar, 0, 15);
+    const int expectedD = 7 - std::clamp(sdsp.dr, 0, 7);
+    const int expectedS = std::clamp(sdsp.sl, 0, 7);
+    const int expectedD2 = 31 - std::clamp(sdsp.sr, 0, 31);
+    check(ba73Tag(header, 0xF0, &ar) && ar == static_cast<std::uint32_t>(expectedA) &&
+              ba73Tag(header, 0xF1, &dr) && dr == static_cast<std::uint32_t>(expectedD) &&
+              ba73Tag(header, 0xF2, &sl) && sl == static_cast<std::uint32_t>(expectedS) &&
+              ba73Tag(header, 0xF3, &sr) && sr == static_cast<std::uint32_t>(expectedD2),
+          "chipsynth ADSR TLV tags (0xF0..0xF3) invert A/D/D2 from SNES rates and keep S");
+    check(sfcParam(piano, 768) == std::to_string(expectedA) &&
+              sfcParam(piano, 769) == std::to_string(expectedD) &&
+              sfcParam(piano, 770) == std::to_string(expectedS) &&
+              sfcParam(piano, 771) == std::to_string(expectedD2),
+          "chipsynth channel ADSR params (768..771) match inverted A/D/D2 and kept S");
     check(piano.find("SOURCE=STEP3;DESTINATION=Voice Detune") != std::string::npos &&
               piano.find("|575A|03") != std::string::npos && piano.find("AMOUNT=0.2") != std::string::npos,
           "chipsynth hard-coded vibrato is baked into a step-sequencer pitch route");
@@ -348,6 +357,13 @@ int main() {
           "individual chipsynth SFC populates only its sample slot and leaves 15 empty slots");
     check(simple.find("id=\"768\"") == std::string::npos && simple.find("SOURCE=STEP3") == std::string::npos,
           "unchecked envelope and vibrato options are omitted");
+    const auto simpleHdr = readHexAttribute(simple, "|BA73|00");
+    std::uint32_t defA = 99, defD = 99, defS = 99, defD2 = 99;
+    check(ba73Tag(simpleHdr, 0xF0, &defA) && defA == 0 &&
+              ba73Tag(simpleHdr, 0xF1, &defD) && defD == 7 &&
+              ba73Tag(simpleHdr, 0xF2, &defS) && defS == 7 &&
+              ba73Tag(simpleHdr, 0xF3, &defD2) && defD2 == 31,
+          "unchecked envelope writes neutral chipsynth ADSR defaults (A=0, D=7, S=7, D2=31)");
 
     // Large unlooped sample (>= 32768 bytes -> <CustomDataLarge>) and Echo param 777 (not 521).
     {

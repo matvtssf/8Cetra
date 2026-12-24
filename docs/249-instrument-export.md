@@ -70,10 +70,12 @@ The writer emits uppercase hex matching Plogue's own presets and fills:
 - up to 8 active channels (`512 + 16*i` on, `768 + 16*i` A/D/S/D2/R, `773 + 16*i` sample selector,
   `514/515` key range, `517/518` coarse/fine, `519` volume, `776` pan, `777 + 16*i` echo). Extra key zones
   beyond the eight hardware channel layers are omitted and reported;
-- A/D/S/D2 directly from `hub::sdspAdsrFromHubEnvelope`, i.e. the project's established SNES matrix:
-  A 0..15, D 0..7, S 0..7, D2 0..31. These are chipsynth's raw rate controls, not milliseconds. The
-  extended R control (0..32, slower as it rises) is derived from the lane's release seconds at 16 ms per
-  unit and clamped; this is the closest approximation to that non-SNES control;
+- A/D/S/D2 from `hub::sdspAdsrFromHubEnvelope`, inverted where chipsynth SFC turns S-DSP hardware
+  rates into time controls: `A = 15 - ar` (0 = instant, 15 = slowest), `D = 7 - dr` (0 = fastest,
+  7 = slowest), `S = sl` (0 = 1/8, 7 = full sustain, unchanged), and `D2 = 31 - sr` (0 = fastest,
+  31 = infinite hold). The extended R control (0..32, slower as it rises) is derived from the lane's
+  release seconds at 16 ms per unit and clamped; this is the closest approximation to that non-SNES
+  control. Neutral defaults (when envelope export is off) are `A=0, D=7, S=7, D2=31, R=0`;
 - vibrato as a 64-step sine on step sequencer STEP3 routed to Voice Detune, with Loop Always, per-note
   reset, internal 125 BPM clock, computed Num/Den/Speed for the source Hz, delay in ms (capped at 255) and
   amount capped to chipsynth's roughly +/-100 cents detune range. The route is appended to the template's

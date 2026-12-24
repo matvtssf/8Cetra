@@ -818,6 +818,25 @@ int chipsynthReleaseValue(double seconds) {
   return std::clamp(static_cast<int>(std::lround(seconds * 1000.0 / 16.0)), 0, 32);
 }
 
+struct ChipsynthAdsr {
+  int a = 0;    // 0..15 (0 = instant, 15 = slowest; inverted from S-DSP AR)
+  int d = 7;    // 0..7  (0 = fastest, 7 = slowest; inverted from S-DSP DR)
+  int s = 7;    // 0..7  (0 = 1/8, 7 = full sustain; same as S-DSP SL)
+  int d2 = 31;  // 0..31 (0 = fastest, 31 = infinite hold; inverted from S-DSP SR)
+  int r = 0;    // 0..32 (0 = instant, 32 = slowest)
+};
+
+ChipsynthAdsr chipsynthAdsrFromHubEnvelope(const hub::HubAdsrLane& lane) {
+  const hub::SdspAdsrParams sdsp = hub::sdspAdsrFromHubEnvelope(lane);
+  ChipsynthAdsr out;
+  out.a = 15 - std::clamp(sdsp.ar, 0, 15);
+  out.d = 7 - std::clamp(sdsp.dr, 0, 7);
+  out.s = std::clamp(sdsp.sl, 0, 7);
+  out.d2 = 31 - std::clamp(sdsp.sr, 0, 31);
+  out.r = chipsynthReleaseValue(lane.releaseSeconds);
+  return out;
+}
+
 std::string chipsynthWaveTarget(int index, int points) {
   std::vector<std::uint8_t> wave(32, 0);
   const std::int16_t minimum = points >= 64 ? -128 : (points == 32 ? -100 : 0);
@@ -878,17 +897,15 @@ std::string chipsynthSampleTarget(int slot, const PreparedSample& asset, const P
   pushTag(0x01, 0);
   pushTag(0x02, frames > 0 ? frames - 1 : 0);
 
-  hub::SdspAdsrParams adsr;
-  std::uint32_t releaseVal = 0;
+  ChipsynthAdsr adsr;
   if (options.includeEnvelope && firstZone.hasEnvelope) {
-    adsr = hub::sdspAdsrFromHubEnvelope(firstZone.envelope);
-    releaseVal = static_cast<std::uint32_t>(chipsynthReleaseValue(firstZone.envelope.releaseSeconds));
+    adsr = chipsynthAdsrFromHubEnvelope(firstZone.envelope);
   }
-  pushTag(0xF0, static_cast<std::uint32_t>(adsr.ar));   // A: 0..15
-  pushTag(0xF1, static_cast<std::uint32_t>(adsr.dr));   // D: 0..7
-  pushTag(0xF2, static_cast<std::uint32_t>(adsr.sl));   // S: 0..7
-  pushTag(0xF3, static_cast<std::uint32_t>(adsr.sr));   // D2: 0..31
-  pushTag(0xF4, releaseVal);                            // R: 0..32
+  pushTag(0xF0, static_cast<std::uint32_t>(adsr.a));   // A: 0=instant..15=slowest
+  pushTag(0xF1, static_cast<std::uint32_t>(adsr.d));   // D: 0=fastest..7=slowest
+  pushTag(0xF2, static_cast<std::uint32_t>(adsr.s));   // S: 0=1/8..7=8/8
+  pushTag(0xF3, static_cast<std::uint32_t>(adsr.d2));  // D2: 0=fastest..31=hold
+  pushTag(0xF4, static_cast<std::uint32_t>(adsr.r));   // R: 0=instant..32=slowest
   pushTag(0xF5, 0);                                     // Pre-emphasis
   pushTag(0xF6, 100);                                   // Decim = 100%
   pushTag(0xF7, 100);                                   // Gain = 100%
@@ -1001,13 +1018,13 @@ bool writeChipsynthPreset(const fs::path& path, const PreparedBank& prepared,
     if (zone.echo != 0) setInt(777 + 16 * c, 1);  // sub_layer.xml: Echo = 777 + 16*c
     if (zone.pan != 64) setInt(776 + 16 * c, (zone.pan - 64) * 2);
     if (options.includeEnvelope && zone.hasEnvelope) {
-      const hub::SdspAdsrParams adsr = hub::sdspAdsrFromHubEnvelope(zone.envelope);
+      const ChipsynthAdsr adsr = chipsynthAdsrFromHubEnvelope(zone.envelope);
       const int envBase = 768 + 16 * c;
-      setInt(envBase + 0, adsr.ar);
-      setInt(envBase + 1, adsr.dr);
-      setInt(envBase + 2, adsr.sl);
-      setInt(envBase + 3, adsr.sr);
-      setInt(envBase + 4, chipsynthReleaseValue(zone.envelope.releaseSeconds));
+      setInt(envBase + 0, adsr.a);
+      setInt(envBase + 1, adsr.d);
+      setInt(envBase + 2, adsr.s);
+      setInt(envBase + 3, adsr.d2);
+      setInt(envBase + 4, adsr.r);
     }
   }
 
