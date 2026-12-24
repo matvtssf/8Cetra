@@ -3155,6 +3155,7 @@ void InstrumentPanel::openInstrumentExportDialog(bool individual) {
   options.instrumentIndex = instrumentIndex;
   options.includeEnvelope = dialog.includeEnvelope();
   options.includeVibrato = dialog.includeVibrato();
+  options.includeChipsynthCcMatrix = dialog.includeChipsynthCcMatrix();
 
   const auto text = [](const char* key, std::initializer_list<akseq::loc::Substitution> vars = {}) {
     return QString::fromStdString(akseq::loc::tr(key, vars));

@@ -56,7 +56,7 @@ int main(int argc, char** argv) {
   const fs::path shots = fs::path(AKSEQ_SOURCE_DIR) / "scratch" / "instrument_export" / "shots";
   fs::create_directories(shots);
 
-  const QSize expected(560, 438);
+  const QSize expected(560, 468);
   for (const bool individual : {false, true}) {
     akseq::ui::InstrumentExportDialog dialog(theme, individual, QStringLiteral("Warm Strings"), 128, 93);
     dialog.show();
@@ -66,8 +66,9 @@ int main(int argc, char** argv) {
     const QStringList targets = {
         QStringLiteral("instrumentExportScope"), QStringLiteral("instrumentExportFormat"),
         QStringLiteral("instrumentExportDescription"), QStringLiteral("instrumentExportEnvelope"),
-        QStringLiteral("instrumentExportVibrato"), QStringLiteral("instrumentExportLimitNote"),
-        QStringLiteral("primaryButton"), QStringLiteral("modalCloseButton")};
+        QStringLiteral("instrumentExportVibrato"), QStringLiteral("instrumentExportCcMatrix"),
+        QStringLiteral("instrumentExportLimitNote"), QStringLiteral("primaryButton"),
+        QStringLiteral("modalCloseButton")};
     std::map<QString, QRect> baseline;
     for (const QString& name : targets) {
       QWidget* widget = dialog.findChild<QWidget*>(name);
@@ -94,14 +95,20 @@ int main(int argc, char** argv) {
             "format description is localized");
       check(dialog.summary().contains(f == 0 ? "sf2" : f == 1 ? "sfz" : "sfc"),
             "summary follows the selected format");
+      const auto* ccBox = dialog.findChild<QCheckBox*>(QStringLiteral("instrumentExportCcMatrix"));
+      check(ccBox != nullptr && ccBox->isEnabled() == (f == 2),
+            "full CC matrix checkbox is enabled only for chipsynth SFC");
+      check(!dialog.includeChipsynthCcMatrix(),
+            "full CC matrix checkbox defaults to unchecked");
       const QString shot = QString::fromStdString((shots / ((individual ? "individual_" : "bank_") +
                                                              std::to_string(f) + ".png")).string());
       check(dialog.grab().save(shot), "dialog screenshot could be saved");
     }
 
-    dialog.setSettingsForCheck(false, true);
-    check(!dialog.includeEnvelope() && dialog.includeVibrato(), "envelope/vibrato checkboxes are real options");
-    dialog.setSettingsForCheck(true, true);
+    dialog.setSettingsForCheck(false, true, true);
+    check(!dialog.includeEnvelope() && dialog.includeVibrato() && dialog.includeChipsynthCcMatrix(),
+          "envelope/vibrato/CC-matrix checkboxes are real options");
+    dialog.setSettingsForCheck(true, true, false);
   }
 
   akseq::loc::setLocale(akseq::loc::Locale::Japanese);

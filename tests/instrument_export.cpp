@@ -291,7 +291,8 @@ int main() {
       const std::string xml = readText(entry.path());
       check(xml.find("<!--AKSEQ_SFC_PARAMS-->") == std::string::npos &&
                 xml.find("<!--AKSEQ_SFC_TARGETS-->") == std::string::npos &&
-                xml.find("__AKSEQ_SFC_ROUTING__") == std::string::npos,
+                xml.find("__AKSEQ_SFC_ROUTING__") == std::string::npos &&
+                xml.find("__AKSEQ_SFC_CC_") == std::string::npos,
             "chipsynth template markers are replaced");
       check(countOccurrences(xml, "|BA73|") == 16, "chipsynth preset emits all 16 BA73 sample slots");
       check(countOccurrences(xml, "|575A|") == 15, "chipsynth preset emits all 15 575A wave slots");
@@ -338,6 +339,11 @@ int main() {
     check(piano.find("SOURCE=STEP3;DESTINATION=Voice Detune") != std::string::npos &&
               piano.find("|575A|03") != std::string::npos && piano.find("AMOUNT=0.2") != std::string::npos,
           "chipsynth hard-coded vibrato is baked into a step-sequencer pitch route");
+    check(piano.find("SOURCE=STEP0;CONTROL=CC1") != std::string::npos &&
+              piano.find("SOURCE=CC7;") == std::string::npos &&
+              piano.find("SOURCE=CC11;") == std::string::npos &&
+              sfcParam(piano, 1280) == "1",
+          "default chipsynth SFC export keeps STEP0/CC1 and omits CC7/CC11 scale routes");
     check(sfcParam(piano, 773) == "0", "chipsynth channel 1 selects sample slot A");
     const double stepsPerSecond = (125.0 / 60.0) * std::stod(sfcParam(piano, 1336)) /
                                   std::stod(sfcParam(piano, 1335)) / 4.0 * std::stod(sfcParam(piano, 1334));
@@ -364,6 +370,28 @@ int main() {
               ba73Tag(simpleHdr, 0xF2, &defS) && defS == 7 &&
               ba73Tag(simpleHdr, 0xF3, &defD2) && defD2 == 31,
           "unchecked envelope writes neutral chipsynth ADSR defaults (A=0, D=7, S=7, D2=31)");
+
+    // Opt-in full Poly-Timbral CC modulation matrix.
+    {
+      InstrumentExportOptions ccOpts;
+      ccOpts.format = InstrumentExportFormat::ChipsynthSfc;
+      ccOpts.templatePath = templatePath;
+      ccOpts.instrumentIndex = 0;
+      ccOpts.includeChipsynthCcMatrix = true;
+      const fs::path ccOut = base / "piano_cc_matrix.fermatax";
+      const auto ccRes = akseq::exporter::exportInstruments(ccOut.string(), model, &bank, ccOpts);
+      check(ccRes.ok, "chipsynth SFC export with full CC matrix succeeds: " + ccRes.error);
+      const std::string ccXml = readText(ccOut);
+      check(ccXml.find("__AKSEQ_SFC_CC_") == std::string::npos &&
+                ccXml.find("SOURCE=CC7;") != std::string::npos &&
+                ccXml.find("SOURCE=CC11;") != std::string::npos &&
+                ccXml.find("SOURCE=CC73;") != std::string::npos &&
+                ccXml.find("SOURCE=CC91;") != std::string::npos &&
+                ccXml.find("SOURCE=STEP1;") != std::string::npos &&
+                ccXml.find("SOURCE=STEP2;") != std::string::npos &&
+                sfcParam(ccXml, 1296) == "1" && sfcParam(ccXml, 1312) == "1",
+            "opt-in CC matrix preserves CC7/CC11/CC73/CC91/STEP1/STEP2 routes and params");
+    }
 
     // Large unlooped sample (>= 32768 bytes -> <CustomDataLarge>) and Echo param 777 (not 521).
     {

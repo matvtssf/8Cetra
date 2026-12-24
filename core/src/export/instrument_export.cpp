@@ -949,8 +949,13 @@ bool writeChipsynthPreset(const fs::path& path, const PreparedBank& prepared,
   const std::string paramsMarker = "<!--AKSEQ_SFC_PARAMS-->";
   const std::string targetsMarker = "<!--AKSEQ_SFC_TARGETS-->";
   const std::string routingMarker = "__AKSEQ_SFC_ROUTING__";
+  const std::string ccBeginMarker = "__AKSEQ_SFC_CC_BEGIN__";
+  const std::string ccEndMarker = "__AKSEQ_SFC_CC_END__";
+  const std::size_t ccBeginPos = xml.find(ccBeginMarker);
+  const std::size_t ccEndPos = xml.find(ccEndMarker);
   if (xml.find(paramsMarker) == std::string::npos || xml.find(targetsMarker) == std::string::npos ||
-      xml.find(routingMarker) == std::string::npos) {
+      xml.find(routingMarker) == std::string::npos || ccBeginPos == std::string::npos ||
+      ccEndPos == std::string::npos || ccBeginPos >= ccEndPos) {
     if (error != nullptr) *error = "The chipsynth SFC template is missing its export markers.";
     return false;
   }
@@ -960,6 +965,32 @@ bool writeChipsynthPreset(const fs::path& path, const PreparedBank& prepared,
   const auto setFloat = [&](int id, double value, int precision) {
     params[id] = formatDouble(value, precision);
   };
+  if (options.includeChipsynthCcMatrix) {
+    // STEP0/STEP1/STEP2 defaults matching the full Poly-Timbral CC modulation matrix template.
+    setInt(1280, 1);
+    setInt(1282, 2);
+    setFloat(1286, 1.5, 6);
+    setInt(1288, 256);
+    setInt(1291, 96);
+    setInt(1293, 96);
+    setInt(1296, 1);
+    setInt(1298, 2);
+    setFloat(1302, 1.5, 6);
+    setInt(1304, 256);
+    setInt(1312, 1);
+    setInt(1314, 2);
+    setInt(1317, 64);
+    setFloat(1318, 1.5, 6);
+    setInt(1320, 256);
+    setInt(1322, 63);
+  } else {
+    // STEP0 default matching Plogue's default.fermatax so CC1 mod-wheel vibrato works out of the box.
+    setInt(1280, 1);
+    setInt(1282, 2);
+    setInt(1284, 1);
+    setFloat(1286, 1.6325, 6);
+    setInt(1288, 256);
+  }
 
   const int zoneCount = static_cast<int>(instrument.zones.size());
   const int channelCount = std::min(zoneCount, 8);
@@ -1171,6 +1202,12 @@ bool writeChipsynthPreset(const fs::path& path, const PreparedBank& prepared,
                   std::string(kDefaultCurve) + "\" />\n        </Target>\n";
   }
 
+  if (options.includeChipsynthCcMatrix) {
+    xml.erase(ccEndPos, ccEndMarker.size());
+    xml.erase(ccBeginPos, ccBeginMarker.size());
+  } else {
+    xml.erase(ccBeginPos, ccEndPos + ccEndMarker.size() - ccBeginPos);
+  }
   xml.replace(xml.find(paramsMarker), paramsMarker.size(), paramsXml);
   xml.replace(xml.find(targetsMarker), targetsMarker.size(), targetsXml);
   xml.replace(xml.find(routingMarker), routingMarker.size(),

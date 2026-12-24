@@ -25,11 +25,12 @@ class InstrumentExportDialog : public QDialog {
   [[nodiscard]] akseq::exporter::InstrumentExportFormat format() const;
   [[nodiscard]] bool includeEnvelope() const;
   [[nodiscard]] bool includeVibrato() const;
+  [[nodiscard]] bool includeChipsynthCcMatrix() const;
   [[nodiscard]] QString summary() const;
 
   // Stable seams for the rendered-layout gate; they use the same controls a user changes.
   void setFormatForCheck(akseq::exporter::InstrumentExportFormat format);
-  void setSettingsForCheck(bool envelope, bool vibrato);
+  void setSettingsForCheck(bool envelope, bool vibrato, bool ccMatrix = false);
 
  protected:
   void mousePressEvent(QMouseEvent* event) override;
@@ -45,6 +46,7 @@ class InstrumentExportDialog : public QDialog {
   QComboBox* format_ = nullptr;
   QCheckBox* envelope_ = nullptr;
   QCheckBox* vibrato_ = nullptr;
+  QCheckBox* ccMatrix_ = nullptr;
   QLabel* description_ = nullptr;
   QLabel* limitNote_ = nullptr;
   QPushButton* exportButton_ = nullptr;

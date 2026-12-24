@@ -79,7 +79,13 @@ The writer emits uppercase hex matching Plogue's own presets and fills:
 - vibrato as a 64-step sine on step sequencer STEP3 routed to Voice Detune, with Loop Always, per-note
   reset, internal 125 BPM clock, computed Num/Den/Speed for the source Hz, delay in ms (capped at 255) and
   amount capped to chipsynth's roughly +/-100 cents detune range. The route is appended to the template's
-  `30D3` modulation matrix. No route or step parameters are emitted when vibrato is unavailable/disabled.
+  `30D3` modulation matrix. No route or step parameters are emitted when vibrato is unavailable/disabled;
+- **Include full MIDI CC matrix (CC7/CC11/CC72-93)** (default **off**): when unchecked, only
+  `STEP0 + CC1 -> Voice Detune` (matching Plogue's `default.fermatax`) is written so presets play
+  immediately at full volume while native `CC7`/`CC10` still work via `chipsynth SFC.bank.xml`. When
+  checked, the template's full Poly-Timbral `CC7`/`CC11`/`CC10`/`CC72-93`/`CC110` routes and
+  `STEP0`/`STEP1`/`STEP2` parameters are preserved between `__AKSEQ_SFC_CC_BEGIN__` and
+  `__AKSEQ_SFC_CC_END__` (requires MIDI `CC7` and `CC11` > 0 to sound).
 
 The chipsynth `.fermatax` schema is proprietary. Its field offsets and parameter ids here come from the
 supplied template and the official product GUI schema; generation is covered structurally (XML parses,
@@ -92,8 +98,9 @@ preset or a release/LFO amount needs finer calibration.
 - `instrument_export` (fixture-free): GM metadata preservation and duplicate bank moves, whole/individual
   SF2 preset table, split SFZ/WAV loop structure and contents, chipsynth BA73 header bytes, SNES ADSR
   quantization, sample/channel limits, computed LFO Hz/delay, and option omissions.
-- `gate_instrument_export_dialog` (Qt rendered): fixed 560x438 dialog frame and identical control geometry
-  across all three formats in bank and individual scopes; English and Japanese text fits and localizes;
+- `gate_instrument_export_dialog` (Qt rendered): fixed 560x468 dialog frame and identical control geometry
+  across all three formats in bank and individual scopes (CC-matrix checkbox enabled only for SFC, default
+  off); English and Japanese text fits and localizes;
   writes PNGs under `scratch/instrument_export/shots/` for visual review.
 - The development UI was also linked as `build-ui/ui/akseq-qt-exportcheck.exe` while another session held
   `akseq-qt.exe` open, then captured the loaded FF7 Instrument tab with the new footer button and header

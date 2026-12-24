@@ -29,6 +29,9 @@ struct InstrumentExportOptions {
   bool includeEnvelope = true;
   // "Vibrato/LFO": write the hard-coded instrument oscillator where the target can express it.
   bool includeVibrato = true;
+  // chipsynth SFC only: include the full Poly-Timbral MIDI CC modulation matrix (CC7/CC11/CC10/CC72-93/CC110).
+  // False (default) keeps only STEP0+CC1 -> Voice Detune so presets play immediately (native CC7/CC10 still work).
+  bool includeChipsynthCcMatrix = false;
   // Optional path to the chipsynth SFC template.  Empty = discover library/samples/chipsynth_sfc_template.fermatax.
   std::string templatePath;
 };

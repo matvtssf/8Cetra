@@ -117,6 +117,12 @@ InstrumentExportDialog::InstrumentExportDialog(const Theme& theme, bool individu
   vibrato_->setToolTip(trText("instrument.export.matchVibrato.tip"));
   cardLayout->addWidget(vibrato_);
 
+  ccMatrix_ = new QCheckBox(trText("instrument.export.sfcCcMatrix"), card);
+  ccMatrix_->setObjectName(QStringLiteral("instrumentExportCcMatrix"));
+  ccMatrix_->setChecked(false);
+  ccMatrix_->setToolTip(trText("instrument.export.sfcCcMatrix.tip"));
+  cardLayout->addWidget(ccMatrix_);
+
   limitNote_ = new QLabel(card);
   limitNote_->setObjectName(QStringLiteral("instrumentExportLimitNote"));
   limitNote_->setWordWrap(true);
@@ -140,7 +146,7 @@ InstrumentExportDialog::InstrumentExportDialog(const Theme& theme, bool individu
 
   // One size for every scope and every format.  The text is inside fixed-height reserves above, so a
   // longer format explanation does not push a single button, checkbox or frame edge.
-  setFixedSize(560, 438);
+  setFixedSize(560, 468);
 }
 
 void InstrumentExportDialog::syncText() {
@@ -158,6 +164,9 @@ void InstrumentExportDialog::syncText() {
   }
   description_->setText(trText(descriptionKey));
   limitNote_->setText(trText(limitKey));
+  if (ccMatrix_ != nullptr) {
+    ccMatrix_->setEnabled(format == akseq::exporter::InstrumentExportFormat::ChipsynthSfc);
+  }
   exportButton_->setToolTip(summary());
 }
 
@@ -177,24 +186,30 @@ bool InstrumentExportDialog::includeVibrato() const {
   return vibrato_ != nullptr && vibrato_->isChecked();
 }
 
+bool InstrumentExportDialog::includeChipsynthCcMatrix() const {
+  return ccMatrix_ != nullptr && ccMatrix_->isChecked();
+}
+
 QString InstrumentExportDialog::summary() const {
   const char* format = "sf2";
   if (this->format() == akseq::exporter::InstrumentExportFormat::Sfz) format = "sfz";
   if (this->format() == akseq::exporter::InstrumentExportFormat::ChipsynthSfc) format = "sfc";
-  return QStringLiteral("instrument export %1  scope=%2  envelope=%3  vibrato=%4")
+  return QStringLiteral("instrument export %1  scope=%2  envelope=%3  vibrato=%4  ccMatrix=%5")
       .arg(QString::fromLatin1(format))
       .arg(individual_ ? instrumentName_ : QStringLiteral("bank"))
       .arg(includeEnvelope() ? 1 : 0)
-      .arg(includeVibrato() ? 1 : 0);
+      .arg(includeVibrato() ? 1 : 0)
+      .arg(includeChipsynthCcMatrix() ? 1 : 0);
 }
 
 void InstrumentExportDialog::setFormatForCheck(akseq::exporter::InstrumentExportFormat format) {
   if (format_ != nullptr) format_->setCurrentIndex(static_cast<int>(format));
 }
 
-void InstrumentExportDialog::setSettingsForCheck(bool envelope, bool vibrato) {
+void InstrumentExportDialog::setSettingsForCheck(bool envelope, bool vibrato, bool ccMatrix) {
   if (envelope_ != nullptr) envelope_->setChecked(envelope);
   if (vibrato_ != nullptr) vibrato_->setChecked(vibrato);
+  if (ccMatrix_ != nullptr) ccMatrix_->setChecked(ccMatrix);
 }
 
 void InstrumentExportDialog::mousePressEvent(QMouseEvent* event) {
