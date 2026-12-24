@@ -13,9 +13,11 @@
 #include "akseq/codec/snes/ninspc_to_akao.h"
 #include "akseq/config/instrument_model.h"
 #include "akseq/driver/registry.h"
+#include "akseq/hub/source_byte_projection.h"
 #include "akseq/play/akao_bank.h"
 
 #include <algorithm>
+#include <cmath>
 #include <set>
 #include <cstdio>
 #include <cstdlib>
@@ -171,6 +173,8 @@ int runSuperMetroidPhase() {
     std::size_t probed = 0;
     std::size_t decoded = 0;
     std::size_t fallbackSongs = 0;
+    std::size_t tickZeroPreserved = 0;
+    std::size_t tickZeroFallback = 0;
     for (const fs::path& path : spcs) {
         const std::string name = path.filename().string();
         const std::vector<std::uint8_t> bytes = readBytes(path);
@@ -203,6 +207,40 @@ int runSuperMetroidPhase() {
         check(song.value.sequence.ninspcNoteCurve == 1, name + " carries the driver's pitch curve");
         check(song.value.sequence.headTempoPeriod.value_or(0) == codec::snes::ninSpcTempoPeriodFor(0x20),
               name + " carries the engine's initial tempo as its head tempo");
+        check(!song.value.sequence.headTempoOverridesStream,
+              name + " keeps headTempoPeriod as a fallback, not an override");
+        const auto projected = hub::projectSourceByteSequence(song.value.sequence, nullptr);
+        const auto* tickZeroStreamTempo = [&]() -> const codec::akao::Event* {
+            const codec::akao::Event* found = nullptr;
+            for (const auto& track : song.value.sequence.tracks) {
+                for (const auto& e : track.events) {
+                    if (e.category == codec::akao::Category::Tempo && e.mnemonic != nullptr &&
+                        std::string_view(e.mnemonic) == "Tempo" && e.tick == 0) {
+                        found = &e;
+                    }
+                }
+            }
+            return found;
+        }();
+        double projectedTickZeroBpm = 0.0;
+        for (const auto& tp : projected.score.timing.tempoMap) {
+            if (tp.tick == 0) projectedTickZeroBpm = tp.bpm;
+        }
+        if (tickZeroStreamTempo != nullptr) {
+            const std::uint8_t op = static_cast<std::uint8_t>(tickZeroStreamTempo->raw[0]);
+            const double expectedBpm = 625.0 * static_cast<double>(op) / 256.0;
+            check(std::abs(projectedTickZeroBpm - expectedBpm) < 0.1,
+                  name + " preserves tick-0 $E7 tempo (" + std::to_string(projectedTickZeroBpm) +
+                      " vs " + std::to_string(expectedBpm) + " BPM)");
+            if (op != 0x20) ++tickZeroPreserved;
+        } else {
+            const double fallbackBpm = 625.0 * 0x20 / 256.0;
+            check(std::abs(projectedTickZeroBpm - fallbackBpm) < 0.1,
+                  name + " falls back to $20 initial tempo (" +
+                      std::to_string(projectedTickZeroBpm) + " vs " + std::to_string(fallbackBpm) +
+                      " BPM)");
+            ++tickZeroFallback;
+        }
         check(song.value.playlist.items.size() >= 2, name + " has a playlist");
         if (song.value.playlist.usedSongListFallback) {
             ++fallbackSongs;
@@ -235,8 +273,11 @@ int runSuperMetroidPhase() {
     }
     logLine("supermetroid: " + std::to_string(decoded) + " of " + std::to_string(probed) +
             " probed snapshot(s) decoded, " + std::to_string(fallbackSongs) +
-            " from the song-table fallback");
+            " from the song-table fallback, " + std::to_string(tickZeroPreserved) +
+            " tick-0 $E7 != $20 preserved, " + std::to_string(tickZeroFallback) +
+            " using $20 fallback");
     check(probed > 0 && decoded == probed, "every probed Super Metroid snapshot decodes");
+    check(tickZeroPreserved > 0, "at least one Super Metroid snapshot kept a tick-0 $E7 != $20");
     return failures > 0 ? 1 : 0;
 }
 

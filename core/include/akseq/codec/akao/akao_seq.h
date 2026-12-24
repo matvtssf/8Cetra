@@ -410,6 +410,10 @@ struct Sequence {
   // here. `headTempoPeriod` is the bridge's AKAO period form (the initial tempo); `percussionMapping` is the table with
   // `articulation` already resolved to a BANK ROW index (the projection's identity) and the entry's pan.
   std::optional<std::uint16_t> headTempoPeriod;
+  // Default false: `headTempoPeriod` is a boot/initial fallback used only when no tick-0 tempo
+  // exists in the stream (e.g. Super Metroid's $20 default). True: authoritative override that
+  // replaces tick-0 stream tempos (e.g. Quintet ActRaiser/ActRaiser 2 SFX clock).
+  bool headTempoOverridesStream = false;
   struct PercussionMapping {
     std::uint8_t note = 0;
     std::int16_t articulation = -1;  // bank row, -1 = the table has no row for this note

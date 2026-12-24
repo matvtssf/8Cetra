@@ -10,6 +10,7 @@ To edit, `## Name` starts a group and `### Game — ゲーム名` starts an entr
 Updated 2026-12-19: condensed the status text and moved Mega Man X, X2 and X3 into their own Capcom V3 SNES group.
 Updated 2026-12-20: Parasite Eve targets FF9 and Xenogears targets its own xgpsx playback driver (capability audit, docs/247).
 Updated 2026-12-22: added Star Wars: Rogue Squadron (Factor 5 MusyX) under Nintendo 64.
+Updated 2026-12-23: added The Legend of Zelda: A Link to the Past (N-SPC ROM + 116 multi-voice SFX) and fixed Super Metroid / ALttP / SMW N-SPC tempo laws.
 
 ## Nintendo GameCube / Wii
 
@@ -81,17 +82,21 @@ ja: ほぼ完成です。ピッチスライドと SD2/SD3 の精度修正を適�
 
 ## N-SPC
 
+### The Legend of Zelda: A Link to the Past — ゼルダの伝説 神々のトライフォース
+en: working. Raw USA ROM opens 33 unique songs across Banks 1–3 and 116 primary multi-voice SFX chains (up to 5 simultaneous voices) with S-DSP playback, .spc export roundtrip and hardware $38 (136.72 BPM) SFX preview tempo. Open: full listening audit.
+ja: 動作します。米国版 ROM からバンク 1〜3 の 33 曲と 116 件のマルチボイス効果音チェーン（最大 5 音同時）を開き、S-DSP 再生・.spc 書き出し往復・実機 $38（136.72 BPM）の効果音プレビューテンポに対応。残項目: 全曲の聴き比べ監査。
+
 ### Super Mario World SNES — スーパーマリオワールド SNES
-en: beta. All 36 stock songs decode from the ROM alone; loop region and 256-pass unroll fixed. Open: rough sequences, pitch-law boundary words, SFX.
-ja: ベータ版です。ROM だけから全 36 曲を解析し、ループ領域と 256 パス展開を修正済み。残項目: シーケンスの乱れ、ピッチ法則の境界語、効果音。
+en: beta. All 36 stock songs decode from the ROM alone; loop region, 256-pass unroll and Song List SFX preview tempo ($38 / 136.72 BPM) fixed. Open: rough sequences, pitch-law boundary words, SFX.
+ja: ベータ版です。ROM だけから全 36 曲を解析し、ループ領域・256 パス展開・ソングリスト効果音プレビューテンポ（$38 / 136.72 BPM）を修正済み。残項目: シーケンスの乱れ、ピッチ法則の境界語、効果音。
 
 ### Super Mario All-Stars SNES — スーパーマリオコレクション SNES
 en: beta. Same dialect and fixes as Super Mario World, targeting the SMW writer.
 ja: ベータ版です。スーパーマリオワールドと同じ系統・修正で、書き出し先は SMW ライターです。
 
 ### Super Metroid SNES — スーパーメトロイド SNES
-en: working. Existing N-SPC reader with an R&D1 profile: vcmd table 31 entries apart, own note/volume tables, $F4 per-track subtranspose, tracker found from the song number. All 36 snapshots decode and bridge to S-DSP. Open: no .spc writer (exports use the fallback target), listening audit.
-ja: 動作します。既存 N-SPC リーダーの RD1 プロファイルで読みます（vcmd テーブル間隔 31、独自のノート/音量テーブル、$F4 トラック内トランスポーズ、曲番号からトラッカーを特定）。36 本すべてがデコードされ S-DSP へブリッジ。残項目: .spc 書き出しなし（フォールバック対象を使用）、聴き比べ監査。
+en: working. Existing N-SPC reader with an R&D1 profile: vcmd table 31 entries apart, own note/volume tables, $F4 per-track subtranspose, tracker found from the song number. All 36 snapshots decode and bridge to S-DSP; tick-0 $E7 tempos are preserved (the $20 boot default is now a fallback only). Open: no .spc writer (exports use the fallback target), listening audit.
+ja: 動作します。既存 N-SPC リーダーの RD1 プロファイルで読みます（vcmd テーブル間隔 31、独自のノート/音量テーブル、$F4 トラック内トランスポーズ、曲番号からトラッカーを特定）。36 本すべてがデコードされ S-DSP へブリッジされ、tick 0 の $E7 テンポを保持します（$20 初期値は未指定時のフォールバック）。残項目: .spc 書き出しなし（フォールバック対象を使用）、聴き比べ監査。
 
 ### ActRaiser 1 and 2 — アクトレイザー 1・2
 en: beta. Loop-region fix applies. Open: sequences and tuning still off; no cartridge capture harness for this family.

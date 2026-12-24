@@ -1339,10 +1339,9 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
 
   std::stable_sort(score.timing.tempoMap.begin(), score.timing.tempoMap.end(),
                    [](const HubTempoPoint& a, const HubTempoPoint& b) { return a.tick < b.tick; });
-  // THE MODEL'S HEAD TEMPO (docs/189 189.24): the N-SPC sound-effect route advances on the driver's own SFX timer and its
-  // `$E7` is SFX-gated, so the fixed period the bridge gives the Player is AUTHORITATIVE - it REPLACES a tick-0 stream tempo
-  // (the SFX-gated composer default) and fills the gap when the stream has none. `headTempoPeriod` is that period in the
-  // AKAO form; projecting it keeps the native plan at the same rate the Player preview/transport uses.
+  // THE MODEL'S HEAD TEMPO (docs/189 189.24): `headTempoPeriod` carries either a boot/initial fallback
+  // (used only when the stream has no tick-0 tempo, e.g. Super Metroid's $20 default) or an authoritative
+  // override (`headTempoOverridesStream = true`, e.g. Quintet ActRaiser SFX whose `$E7` is SFX-gated).
   if (sequence.headTempoPeriod.has_value() && *sequence.headTempoPeriod > 0) {
     constexpr double kFreqV1 = 0x43D1;
     constexpr double kClockPer8 = 33868800.0 / 8.0;
@@ -1350,23 +1349,24 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     const double bpm = static_cast<double>(*sequence.headTempoPeriod) * 60.0 /
                        (static_cast<double>(ppqn) * 65536.0 * (kFreqV1 / kClockPer8));
     if (bpm > 0.0) {
-      bool replacedTickZero = false;
+      bool hasTickZero = false;
       for (HubTempoPoint& point : score.timing.tempoMap) {
         if (point.tick == 0) {
-          point.bpm = bpm;
-          replacedTickZero = true;
+          if (sequence.headTempoOverridesStream) {
+            point.bpm = bpm;
+          }
+          hasTickZero = true;
         }
       }
-      if (!replacedTickZero) score.timing.tempoMap.push_back(HubTempoPoint{0, bpm});
-      ++tempoPoints;
-      // THE HEAD POINT MUST NOT BE APPENDED AFTER THE SORT. A family whose first stream tempo lands
-      // after tick 0 (MMX2's `$05` sits a few ticks into the track) gets its tick-0 head point pushed
-      // on to the END here, so the map reads [tick N ... tick 0] and the plan validator refuses the
-      // whole schedule - which silently drops the native engine to the PS1 SPU fallback on every
-      // MMX2 ROM song (measured: "hub schedule: tempo points are out of tick order"). Re-sort after
-      // the insert so the one authoritative ordering holds for every family.
-      std::stable_sort(score.timing.tempoMap.begin(), score.timing.tempoMap.end(),
-                       [](const HubTempoPoint& a, const HubTempoPoint& b) { return a.tick < b.tick; });
+      if (!hasTickZero) {
+        score.timing.tempoMap.push_back(HubTempoPoint{0, bpm});
+        ++tempoPoints;
+        // Re-sort after inserting tick 0 so streams whose first tempo lands after tick 0 stay monotonic.
+        std::stable_sort(score.timing.tempoMap.begin(), score.timing.tempoMap.end(),
+                         [](const HubTempoPoint& a, const HubTempoPoint& b) { return a.tick < b.tick; });
+      } else if (sequence.headTempoOverridesStream) {
+        ++tempoPoints;
+      }
     }
   }
   score.timing.lengthTicks = lengthTicks;

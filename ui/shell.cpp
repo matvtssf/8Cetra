@@ -20155,7 +20155,10 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
       // effect carries the driver's FIXED SFX period on the model (the bridge gives the Player the same fact), so the engine
       // preview now runs at the transport's rate instead of refusing it (docs/189 189.24).
       akseq::codec::akao::Sequence ninspcPreviewModel = song.sequence;
-      if (useQuintetSfxClock) ninspcPreviewModel.headTempoPeriod = snes::ninSpcSfxFixedTempoPeriod();
+      if (useQuintetSfxClock) {
+        ninspcPreviewModel.headTempoPeriod = snes::ninSpcSfxFixedTempoPeriod();
+        ninspcPreviewModel.headTempoOverridesStream = true;
+      }
       if (startSdspPreviewEngine(ninspcPreviewModel, bank, snes::ninSpcProfileId(ninspc.profile), bytes, sampleRate)) {
         return true;
       }
@@ -30756,6 +30759,7 @@ bool MainWindow::openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error,
     // model, and an effect's stream carries the SFX-gated composer default instead of the driver's tick. Carrying the
     // period on the model makes the native session and the engine preview run the rate the transport reports.
     seq_.headTempoPeriod = bridge.fixedTempoPeriod;
+    seq_.headTempoOverridesStream = true;
     // THE SONG INFO KPI MUST AGREE WITH THE TRANSPORT (the user's "why don't SFX show tempos?"): the
     // document's own tempo is the composer default the driver ignores, so the card would print 83.01
     // while the effect played 157.04. Hand the played rate to the facts fill instead.
