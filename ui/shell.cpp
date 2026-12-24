@@ -20123,7 +20123,10 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
       // the Quintet driver ignores the stream's `$E7` and advances on its own SFX tick, so without
       // this option the audition honoured 126.95 BPM and played ~16% slow. Music rows get the same
       // earliest-Tempo-in-time head period the open path sets.
-      if (standaloneSfx) {
+      const bool useQuintetSfxClock =
+          standaloneSfx && (ninspc.profile == snes::NinSpcProfile::QuintetActR ||
+                            ninspc.profile == snes::NinSpcProfile::QuintetActR2);
+      if (useQuintetSfxClock) {
         bridge.fixedTempoPeriod = snes::ninSpcSfxFixedTempoPeriod();
       } else {
         const akseq::codec::akao::Event* head = nullptr;
@@ -20152,7 +20155,7 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
       // effect carries the driver's FIXED SFX period on the model (the bridge gives the Player the same fact), so the engine
       // preview now runs at the transport's rate instead of refusing it (docs/189 189.24).
       akseq::codec::akao::Sequence ninspcPreviewModel = song.sequence;
-      if (standaloneSfx) ninspcPreviewModel.headTempoPeriod = snes::ninSpcSfxFixedTempoPeriod();
+      if (useQuintetSfxClock) ninspcPreviewModel.headTempoPeriod = snes::ninSpcSfxFixedTempoPeriod();
       if (startSdspPreviewEngine(ninspcPreviewModel, bank, snes::ninSpcProfileId(ninspc.profile), bytes, sampleRate)) {
         return true;
       }
@@ -21023,8 +21026,11 @@ void MainWindow::previewPlaySongImpl(int row) {
       auto image = snesEffect
                        ? akseq::codec::snes::buildNinSpcCartSfxSpc(romBytes_, ninspcCart_, snesIndex)
                        : akseq::codec::snes::buildNinSpcCartSongSpc(romBytes_, ninspcCart_, snesIndex);
+      const bool quintetStandaloneSfx =
+          snesEffect && (ninspcCart_.game == akseq::codec::snes::NinSpcCartGame::ActRaiser ||
+                         ninspcCart_.game == akseq::codec::snes::NinSpcCartGame::ActRaiser2);
       if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate, previewTargetDriver,
-                                               snesEffect)) {
+                                               quintetStandaloneSfx)) {
         return;
       }
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
@@ -23226,6 +23232,39 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                     okBpm ? "PASS: the effect row previews at the driver's SFX tick"
                           : "FAIL: the effect row previews at the wrong rate (the bridge's fixed SFX "
                             "period is missing from the preview)");
+      out.push_back(sfxLine);
+      stopSongListPreview();
+    }
+  }
+
+  // ---- ALTTP SFX PREVIEW RATE (must NOT receive Quintet's 157.04 BPM override) --------------------
+  //
+  // ALttP's SPC700 SFX accumulator advances on $38 per Timer 0 tick (500 * 0x38 / 256 = 109.375 Hz =
+  // 136.71875 BPM at 48 PPQN), written as $E7 0x38 in the synthetic stream. Passing `standaloneSfx=true`
+  // proves the profile guard inside `previewSpcBytesCore` keeps ALttP at its stream rate rather than
+  // overwriting it with Quintet ActRaiser's 157.04 BPM fixed SFX period.
+  if (std::filesystem::exists("ZeldaLTTPSNES/Legend of Zelda, The - A Link to the Past (USA).sfc")) {
+    namespace snes = akseq::codec::snes;
+    std::ifstream alttpRomFile("ZeldaLTTPSNES/Legend of Zelda, The - A Link to the Past (USA).sfc",
+                               std::ios::binary);
+    std::vector<std::uint8_t> alttpRom((std::istreambuf_iterator<char>(alttpRomFile)),
+                                       std::istreambuf_iterator<char>());
+    const auto cartProbe = snes::probeNinSpcCart(alttpRom);
+    const auto* alttpDriver = akseq::config::driverById("alttp");
+    const auto sfxRows = snes::listNinSpcCartSoundEffects(alttpRom, cartProbe);
+    if (alttpDriver != nullptr && !sfxRows.empty()) {
+      auto image = snes::buildNinSpcCartSfxSpc(alttpRom, cartProbe, sfxRows.front().index);
+      const bool started = image.ok() && previewSpcBytesCore(std::move(*image), engineRate,
+                                                             alttpDriver, /*standaloneSfx=*/true);
+      const double bpm = started ? playback_.debugSandboxBpm() : 0.0;
+      const double expected = akseq::edit::bpmForPeriod(snes::ninSpcTempoPeriodFor(0x38), 48);
+      const bool okBpm = bpm > expected * 0.98 && bpm < expected * 1.02;
+      char sfxLine[320];
+      std::snprintf(sfxLine, sizeof(sfxLine),
+                    "songlist preview alttp-sfx: started=%d bpm=%.3f expected=%.3f %s", started ? 1 : 0,
+                    bpm, expected,
+                    okBpm ? "PASS: the ALttP effect row previews at $E7 0x38 (136.72 BPM)"
+                          : "FAIL: the ALttP effect row previews at the wrong rate");
       out.push_back(sfxLine);
       stopSongListPreview();
     }
