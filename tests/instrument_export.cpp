@@ -46,6 +46,7 @@ std::vector<std::uint8_t> readHexAttribute(const std::string& text, const std::s
   auto nibble = [](char c) -> int {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
   };
   std::vector<std::uint8_t> bytes;
@@ -56,6 +57,29 @@ std::vector<std::uint8_t> readHexAttribute(const std::string& text, const std::s
     bytes.push_back(static_cast<std::uint8_t>((hi << 4) | lo));
   }
   return bytes;
+}
+
+bool ba73Tag(const std::vector<std::uint8_t>& bytes, std::uint8_t tag, std::uint32_t* out) {
+  if (bytes.size() < 0x2A0) return false;
+  for (std::size_t i = 0; i < 128; ++i) {
+    const std::uint8_t id = bytes[0x220 + i];
+    if (id == 0) break;
+    if (id == tag) {
+      if (out != nullptr) *out = u32At(bytes, 0x20 + i * 4);
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string rawDataAttribute(const std::string& text, const std::string& needle) {
+  const std::size_t name = text.find(needle);
+  if (name == std::string::npos) return {};
+  const std::size_t data = text.find("data=\"", name);
+  if (data == std::string::npos) return {};
+  const std::size_t start = data + 6;
+  const std::size_t end = text.find('"', start);
+  return end == std::string::npos ? std::string() : text.substr(start, end - start);
 }
 
 std::vector<std::pair<int, int>> sf2Presets(const std::vector<std::uint8_t>& bytes) {
@@ -265,25 +289,43 @@ int main() {
       if (entry.path().extension() != ".fermatax") continue;
       ++count;
       const std::string xml = readText(entry.path());
-      check(xml.find("<!--AKSEQ_SFC_SLOT-->") == std::string::npos &&
+      check(xml.find("<!--AKSEQ_SFC_PARAMS-->") == std::string::npos &&
+                xml.find("<!--AKSEQ_SFC_TARGETS-->") == std::string::npos &&
                 xml.find("__AKSEQ_SFC_ROUTING__") == std::string::npos,
             "chipsynth template markers are replaced");
-      check(countOccurrences(xml, "|BA73|") <= 16, "chipsynth preset never exceeds 16 sample slots");
-      check(countOccurrences(xml, "|BA73|") <= 8, "chipsynth preset never exceeds its 8 active channel slots");
+      check(countOccurrences(xml, "|BA73|") == 16, "chipsynth preset emits all 16 BA73 sample slots");
+      check(countOccurrences(xml, "|575A|") == 15, "chipsynth preset emits all 15 575A wave slots");
+      check(countOccurrences(xml, "|C665|") == 4, "chipsynth preset emits all 4 C665 curve slots");
+      check(xml.find("|7E87|00") != std::string::npos && xml.find("|7E87|02") != std::string::npos,
+            "chipsynth preset emits ARAM and sample-list metadata targets");
     }
     check(count == 4, "bulk chipsynth SFC writes one preset per instrument");
 
     const std::string piano = readText(dir / "000_Grand_Piano.fermatax");
+    const std::string rawBa73 = rawDataAttribute(piano, "|BA73|00");
+    check(!rawBa73.empty() &&
+              std::none_of(rawBa73.begin(), rawBa73.end(), [](char c) { return c >= 'a' && c <= 'f'; }),
+          "chipsynth BA73 hex payload is uppercase");
     const auto header = readHexAttribute(piano, "|BA73|00");
-    check(header.size() > 0x2a0 && u32At(header, 0) == 64 && u32At(header, 0x58) == 1,
-          "chipsynth BA73 payload has the PCM frame count and loop flag");
+    std::uint32_t loopStart = 0, loopEnd = 0, c4Mode = 0, c4Rate = 0;
+    std::uint32_t ar = 0, dr = 0, sl = 0, sr = 0;
+    check(header.size() == 0x2A0 + 64 * 2 && u32At(header, 0) == 64 &&
+              ba73Tag(header, 0x03, &loopStart) && loopStart == 4 &&
+              ba73Tag(header, 0x04, &loopEnd) && loopEnd == 59 &&
+              ba73Tag(header, 0xFA, &c4Mode) && c4Mode == 2 &&
+              ba73Tag(header, 0xFC, &c4Rate) && c4Rate == 44100,
+          "chipsynth BA73 TLV header carries frame count, loop tags 0x03/0x04, and custom C4 rate 0xFA/0xFC");
+    check(piano.find("<CustomData htype=\"BA73\" version=\"0\" size=\"800\"") != std::string::npos,
+          "small BA73 payload (< 32768 bytes) uses <CustomData>");
+    check(piano.find("<Param id=\"0\"") == std::string::npos,
+          "redundant Param id=0 is omitted alongside Main id=0");
     const auto lane = akseq::hub::hubEnvelopeFromPsxAdsr({20, 9, 8, 34, 12, 0, 0, 0});
     const auto sdsp = akseq::hub::sdspAdsrFromHubEnvelope(lane);
-    check(u32At(header, 0x30) == static_cast<std::uint32_t>(sdsp.ar) &&
-              u32At(header, 0x34) == static_cast<std::uint32_t>(sdsp.dr) &&
-              u32At(header, 0x38) == static_cast<std::uint32_t>(sdsp.sl) &&
-              u32At(header, 0x3c) == static_cast<std::uint32_t>(sdsp.sr),
-          "chipsynth ADSR bytes are the SNES matrix quantization of the source envelope");
+    check(ba73Tag(header, 0xF0, &ar) && ar == static_cast<std::uint32_t>(sdsp.ar) &&
+              ba73Tag(header, 0xF1, &dr) && dr == static_cast<std::uint32_t>(sdsp.dr) &&
+              ba73Tag(header, 0xF2, &sl) && sl == static_cast<std::uint32_t>(sdsp.sl) &&
+              ba73Tag(header, 0xF3, &sr) && sr == static_cast<std::uint32_t>(sdsp.sr),
+          "chipsynth ADSR TLV tags (0xF0..0xF3) match SNES matrix quantization");
     check(piano.find("SOURCE=STEP3;DESTINATION=Voice Detune") != std::string::npos &&
               piano.find("|575A|03") != std::string::npos && piano.find("AMOUNT=0.2") != std::string::npos,
           "chipsynth hard-coded vibrato is baked into a step-sequencer pitch route");
@@ -301,9 +343,49 @@ int main() {
     const auto one = akseq::exporter::exportInstruments(single.string(), model, &bank, options);
     check(one.ok, "individual chipsynth SFC export succeeds: " + one.error);
     const std::string simple = readText(single);
-    check(countOccurrences(simple, "|BA73|") == 1, "individual chipsynth SFC contains only its sample slots");
+    check(countOccurrences(simple, "|BA73|") == 16 &&
+              countOccurrences(simple, "htype=\"BA73\" version=\"0\" size=\"0\"") == 15,
+          "individual chipsynth SFC populates only its sample slot and leaves 15 empty slots");
     check(simple.find("id=\"768\"") == std::string::npos && simple.find("SOURCE=STEP3") == std::string::npos,
           "unchecked envelope and vibrato options are omitted");
+
+    // Large unlooped sample (>= 32768 bytes -> <CustomDataLarge>) and Echo param 777 (not 521).
+    {
+      auto largeModel = model;
+      auto largeBank = bank;
+      largeModel.instruments[0].samples.clear();
+      akseq::config::InstrumentRegion echoRegion;
+      echoRegion.lowKey = 0;
+      echoRegion.highKey = 127;
+      echoRegion.sample = 0;
+      echoRegion.reverb = 1;
+      largeModel.instruments[0].regions = {echoRegion};
+      largeBank.sourcePcm[0].looped = false;
+      largeBank.sourcePcm[0].pcm.assign(40000, 1234);
+      InstrumentExportOptions largeOpts;
+      largeOpts.format = InstrumentExportFormat::ChipsynthSfc;
+      largeOpts.templatePath = templatePath;
+      largeOpts.instrumentIndex = 0;
+      const fs::path largeOut = base / "large_sample.fermatax";
+      const auto largeRes = akseq::exporter::exportInstruments(largeOut.string(), largeModel, &largeBank, largeOpts);
+      check(largeRes.ok, "large chipsynth SFC export succeeds: " + largeRes.error);
+      const std::string largeXml = readText(largeOut);
+      const std::size_t expectedSize = 0x2A0 + 40000 * 2;
+      check(largeXml.find("<CustomDataLarge htype=\"BA73\" version=\"0\" size=\"" +
+                          std::to_string(expectedSize) + "\"") != std::string::npos,
+            "large BA73 payload (>= 32768 bytes) uses <CustomDataLarge>");
+      check(largeXml.find("<CustomData htype=\"BA73\" version=\"0\" size=\"" +
+                          std::to_string(expectedSize) + "\"") == std::string::npos,
+            "large BA73 payload never uses <CustomData>");
+      const auto largeHdr = readHexAttribute(largeXml, "|BA73|00");
+      check(!ba73Tag(largeHdr, 0x03, nullptr) && !ba73Tag(largeHdr, 0x04, nullptr),
+            "unlooped chipsynth sample omits loop tags 0x03/0x04");
+      check(sfcParam(largeXml, 777) == "1" && sfcParam(largeXml, 521).empty(),
+            "chipsynth Echo uses param 777, not 521");
+      check(largeXml.find("ARAM: ") != std::string::npos &&
+                largeXml.find("size=22500&#x0A;") != std::string::npos,
+            "chipsynth 7E87 metadata reports BRR size and trailing LF");
+    }
 
     // 1. Auto-discovery finds library/samples/chipsynth_sfc_template.fermatax with an empty templatePath.
     options.templatePath.clear();

@@ -54,16 +54,22 @@ it at that sibling directory.
 ### chipsynth SFC
 
 The user-supplied root template was reduced, without its factory sample audio, to
-`library/samples/chipsynth_sfc_template.fermatax`. It carries the Save/Slot/GUI version fields and
-default modulation routing; marker comments identify the Slot body and where an added vibrato route goes.
-The writer fills:
+`library/samples/chipsynth_sfc_template.fermatax` (configured with `midi_mode="1" poly="8"` so key-split
+layers play polyphonically). Marker comments identify the Slot parameters (`<!--AKSEQ_SFC_PARAMS-->`),
+targets (`<!--AKSEQ_SFC_TARGETS-->`), and where an added vibrato route goes (`__AKSEQ_SFC_ROUTING__`).
+The writer emits uppercase hex matching Plogue's own presets and fills:
 
-- up to 16 `BA73` sample slots, each with the template's 0x2a0-byte metadata header plus little-endian
-  signed 16-bit PCM. Frame count, C4 rate from root key/tuning, loop points, loop flag, original rate and
-  the sample envelope fields are patched;
+- all 16 `BA73|00..15` sample slots (empty `size="0"` placeholders for unused slots). Each populated
+  slot has a `0x2A0`-byte TLV header (`u32 values[128]` at `0x20`, parallel `u8 tagIds[128]` at `0x220`)
+  plus little-endian signed 16-bit PCM. Payloads `>= 32768` bytes use `<CustomDataLarge>` (chipsynth SFC
+  crashes with heap corruption if a large sample is placed in `<CustomData>`). Loop enable is controlled
+  by the presence of tags `0x03`/`0x04` (omitted for unlooped samples); tag `0xFA = 2` selects custom C4
+  rate mode using tag `0xFC` (`1024..999999` Hz per `gui_sample.xml`); tags `0xF0..0xF4` carry A/D/S/D2/R;
+- all 15 `575A|00..14` wave slots, 4 `C665|00..03` curve slots, `7E87|00` (`ARAM: XX%`), and `7E87|02`
+  (one `filename=...;loaded=1;size=<brrBytes>&#x0A;` line per populated sample slot);
 - up to 8 active channels (`512 + 16*i` on, `768 + 16*i` A/D/S/D2/R, `773 + 16*i` sample selector,
-  `514/515` key range, `517/518` coarse/fine, `519` volume, `776` pan, `777` echo). Extra key zones beyond
-  the eight hardware channel layers are omitted and reported;
+  `514/515` key range, `517/518` coarse/fine, `519` volume, `776` pan, `777 + 16*i` echo). Extra key zones
+  beyond the eight hardware channel layers are omitted and reported;
 - A/D/S/D2 directly from `hub::sdspAdsrFromHubEnvelope`, i.e. the project's established SNES matrix:
   A 0..15, D 0..7, S 0..7, D2 0..31. These are chipsynth's raw rate controls, not milliseconds. The
   extended R control (0..32, slower as it rises) is derived from the lane's release seconds at 16 ms per

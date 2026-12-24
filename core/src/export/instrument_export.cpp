@@ -45,7 +45,7 @@ std::string openWriteError(const char* what, const fs::path& path, int err) {
 }
 
 std::string hexBytes(const std::uint8_t* data, std::size_t size) {
-  static constexpr char kHex[] = "0123456789abcdef";
+  static constexpr char kHex[] = "0123456789ABCDEF";
   std::string out;
   out.resize(size * 2);
   for (std::size_t i = 0; i < size; ++i) {
@@ -794,14 +794,12 @@ bool writeSfzFile(const fs::path& path, const PreparedInstrument& instrument, co
 
 // ---------------------------------------------------------------------------------------------------
 // chipsynth SFC .fermatax.  The supplied template is the schema/version authority.  We replace its
-// dynamic Slot contents, write up to eight channel layers, use its established SNES ADSR values directly
-// (A 0..15, D 0..7, S 0..7, D2 0..31 - rates, not seconds), and use one of its step-sequencer shapes for
-// a baked pitch LFO.  Up to sixteen sample slots exist; a preset only has eight active channels.
+// dynamic Slot params and targets, write up to eight channel layers, use the established SNES ADSR
+// values directly (A 0..15, D 0..7, S 0..7, D2 0..31 - rates, not seconds), and use STEP3 for a baked
+// pitch LFO.  BA73 payloads >= 32768 bytes must use <CustomDataLarge> (chipsynth SFC crashes with heap
+// corruption if a larger sample is placed in <CustomData>).  Up to sixteen sample slots exist; a preset
+// only has eight active channel layers.
 // ---------------------------------------------------------------------------------------------------
-
-const std::uint8_t kSfcSampleHeader[0x2a0] = {
-#include "chipsynth_sample_header.inc"
-};
 
 void putU32Le(std::uint8_t* out, std::size_t offset, std::uint32_t value) {
   for (int i = 0; i < 4; ++i) out[offset + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>((value >> (8 * i)) & 0xFF);
@@ -835,51 +833,82 @@ std::string chipsynthWaveTarget(int index, int points) {
     wave.push_back(static_cast<std::uint8_t>(static_cast<std::int8_t>(
         std::clamp(static_cast<int>(std::lround(value)), -128, 127))));
   }
-  return "    <Target name=\"com.Plogue.Emulator.SFC|0|575A|" + formatSlot(index) + "\">\n"
-         "      <CustomData htype=\"575A\" version=\"0\" size=\"" + std::to_string(wave.size()) +
+  return "        <Target name=\"com.Plogue.Emulator.SFC|0|575A|" + formatSlot(index) + "\">\n"
+         "            <CustomData htype=\"575A\" version=\"0\" size=\"" + std::to_string(wave.size()) +
          "\" endian=\"0\" data=\"" + hexBytes(wave.data(), wave.size()) + "\" />\n"
-         "    </Target>\n";
+         "        </Target>\n";
 }
 
 std::string chipsynthSampleTarget(int slot, const PreparedSample& asset, const PreparedZone& firstZone,
                                   const InstrumentExportOptions& options) {
-  std::vector<std::uint8_t> bytes(std::begin(kSfcSampleHeader), std::end(kSfcSampleHeader));
+  // BA73 format:
+  //   0x00..0x03: u32 frame count
+  //   0x04..0x07: u32 C4 sample rate (Hz, gui_sample.xml range 1024..999999)
+  //   0x08..0x0B: u32 0
+  //   0x0C..0x0D: u16 bytes per sample (2 = 16-bit PCM)
+  //   0x0E..0x0F: u16 channels (1 = mono)
+  //   0x20..0x21F: u32 values[128]
+  //   0x220..0x29F: u8 tagIds[128] (parallel TLV tags; 0 terminates)
+  //   0x2A0..: little-endian signed 16-bit PCM
+  std::vector<std::uint8_t> bytes(0x2A0, 0);
   const std::uint32_t frames = static_cast<std::uint32_t>(asset.pcm.pcm.size());
-  const double c4Rate = static_cast<double>(asset.pcm.sampleRate) *
-                        std::pow(2.0, (60.0 - asset.pcm.unityKey - asset.pcm.fineTuneCents / 100.0) / 12.0);
+  const double c4RateDouble =
+      static_cast<double>(asset.pcm.sampleRate) *
+      std::pow(2.0, (60.0 - asset.pcm.unityKey - asset.pcm.fineTuneCents / 100.0) / 12.0);
+  const std::uint32_t c4Rate = static_cast<std::uint32_t>(std::clamp(std::lround(c4RateDouble), 1024L, 999999L));
   putU32Le(bytes.data(), 0x00, frames);
-  putU32Le(bytes.data(), 0x04, static_cast<std::uint32_t>(std::clamp(std::lround(c4Rate), 1L, 256000L)));
-  std::uint32_t loopStart = 0;
-  std::uint32_t loopEnd = frames;
-  if (asset.pcm.loopRepeat && asset.pcm.loopEnd > asset.pcm.loopStart) {
-    loopStart = std::min<std::uint32_t>(asset.pcm.loopStart, frames > 0 ? frames - 1 : 0);
-    loopEnd = std::clamp<std::uint32_t>(asset.pcm.loopEnd, loopStart + 1, frames);
+  putU32Le(bytes.data(), 0x04, c4Rate);
+  putU16Le(bytes.data(), 0x0C, 2);
+  putU16Le(bytes.data(), 0x0E, 1);
+
+  std::size_t tagIndex = 0;
+  const auto pushTag = [&](std::uint8_t tag, std::uint32_t value) {
+    if (tagIndex >= 128) return;
+    putU32Le(bytes.data(), 0x20 + tagIndex * 4, value);
+    bytes[0x220 + tagIndex] = tag;
+    ++tagIndex;
+  };
+
+  if (asset.pcm.loopRepeat && asset.pcm.loopEnd > asset.pcm.loopStart && frames > 0) {
+    const std::uint32_t loopStart = std::min<std::uint32_t>(asset.pcm.loopStart, frames - 1);
+    const std::uint32_t loopEnd = std::clamp<std::uint32_t>(asset.pcm.loopEnd, loopStart + 1, frames);
+    pushTag(0x03, loopStart);
+    pushTag(0x04, loopEnd - 1);
   }
-  putU32Le(bytes.data(), 0x20, loopStart);
-  putU32Le(bytes.data(), 0x24, frames > 0 ? loopEnd - 1 : 0);
-  putU32Le(bytes.data(), 0x28, 0);
-  putU32Le(bytes.data(), 0x2c, frames > 0 ? frames - 1 : 0);
+  pushTag(0x01, 0);
+  pushTag(0x02, frames > 0 ? frames - 1 : 0);
+
   hub::SdspAdsrParams adsr;
-  if (options.includeEnvelope && firstZone.hasEnvelope) adsr = hub::sdspAdsrFromHubEnvelope(firstZone.envelope);
-  putU32Le(bytes.data(), 0x30, static_cast<std::uint32_t>(adsr.ar));
-  putU32Le(bytes.data(), 0x34, static_cast<std::uint32_t>(adsr.dr));
-  putU32Le(bytes.data(), 0x38, static_cast<std::uint32_t>(adsr.sl));
-  putU32Le(bytes.data(), 0x3c, static_cast<std::uint32_t>(adsr.sr));
-  putU32Le(bytes.data(), 0x40, static_cast<std::uint32_t>(
-                                       options.includeEnvelope && firstZone.hasEnvelope
-                                           ? chipsynthReleaseValue(firstZone.envelope.releaseSeconds)
-                                           : 0));
-  putU32Le(bytes.data(), 0x58, asset.pcm.loopRepeat ? 1u : 0u);
-  putU32Le(bytes.data(), 0x64, static_cast<std::uint32_t>(std::clamp(asset.pcm.sampleRate, 1, 256000)));
-  // The remaining bytes are the current template version's zero defaults plus its fixed 0x220 lookup table.
+  std::uint32_t releaseVal = 0;
+  if (options.includeEnvelope && firstZone.hasEnvelope) {
+    adsr = hub::sdspAdsrFromHubEnvelope(firstZone.envelope);
+    releaseVal = static_cast<std::uint32_t>(chipsynthReleaseValue(firstZone.envelope.releaseSeconds));
+  }
+  pushTag(0xF0, static_cast<std::uint32_t>(adsr.ar));   // A: 0..15
+  pushTag(0xF1, static_cast<std::uint32_t>(adsr.dr));   // D: 0..7
+  pushTag(0xF2, static_cast<std::uint32_t>(adsr.sl));   // S: 0..7
+  pushTag(0xF3, static_cast<std::uint32_t>(adsr.sr));   // D2: 0..31
+  pushTag(0xF4, releaseVal);                            // R: 0..32
+  pushTag(0xF5, 0);                                     // Pre-emphasis
+  pushTag(0xF6, 100);                                   // Decim = 100%
+  pushTag(0xF7, 100);                                   // Gain = 100%
+  pushTag(0xF8, 0);                                     // Adjust detune = 0
+  pushTag(0xF9, 0);                                     // Normalize = 0
+  pushTag(0xFA, 2);                                     // C4 Rate Mode = Custom (uses 0xFC)
+  pushTag(0xFB, 0);                                     // Loop Crossfade = 0
+  pushTag(0xFD, 0);
+  pushTag(0xFC, c4Rate);                                // Custom C4 Rate (Hz)
+
   for (const std::int16_t value : asset.pcm.pcm) {
     bytes.push_back(static_cast<std::uint8_t>(static_cast<std::uint16_t>(value) & 0xFF));
     bytes.push_back(static_cast<std::uint8_t>((static_cast<std::uint16_t>(value) >> 8) & 0xFF));
   }
-  return "    <Target name=\"com.Plogue.Emulator.SFC|0|BA73|" + formatSlot(slot) + "\">\n"
-         "      <CustomData htype=\"BA73\" version=\"0\" size=\"" + std::to_string(bytes.size()) +
+  // Plogue stores BA73 payloads >= 32768 bytes in <CustomDataLarge>; <CustomData> crashes on load.
+  const char* dataTag = bytes.size() >= 32768 ? "CustomDataLarge" : "CustomData";
+  return "        <Target name=\"com.Plogue.Emulator.SFC|0|BA73|" + formatSlot(slot) + "\">\n"
+         "            <" + dataTag + " htype=\"BA73\" version=\"0\" size=\"" + std::to_string(bytes.size()) +
          "\" endian=\"0\" data=\"" + hexBytes(bytes.data(), bytes.size()) + "\" />\n"
-         "    </Target>\n";
+         "        </Target>\n";
 }
 
 bool writeChipsynthPreset(const fs::path& path, const PreparedBank& prepared,
@@ -900,20 +929,20 @@ bool writeChipsynthPreset(const fs::path& path, const PreparedBank& prepared,
     return false;
   }
   std::string xml((std::istreambuf_iterator<char>(templateIn)), std::istreambuf_iterator<char>());
-  const std::string slotMarker = "<!--AKSEQ_SFC_SLOT-->";
+  const std::string paramsMarker = "<!--AKSEQ_SFC_PARAMS-->";
+  const std::string targetsMarker = "<!--AKSEQ_SFC_TARGETS-->";
   const std::string routingMarker = "__AKSEQ_SFC_ROUTING__";
-  if (xml.find(slotMarker) == std::string::npos || xml.find(routingMarker) == std::string::npos) {
+  if (xml.find(paramsMarker) == std::string::npos || xml.find(targetsMarker) == std::string::npos ||
+      xml.find(routingMarker) == std::string::npos) {
     if (error != nullptr) *error = "The chipsynth SFC template is missing its export markers.";
     return false;
   }
 
   std::map<int, std::string> params;
-  params[0] = "1";
   const auto setInt = [&](int id, int value) { params[id] = std::to_string(value); };
   const auto setFloat = [&](int id, double value, int precision) {
     params[id] = formatDouble(value, precision);
   };
-  setInt(0, 1);  // Slot Main: channel 1 is on.
 
   const int zoneCount = static_cast<int>(instrument.zones.size());
   const int channelCount = std::min(zoneCount, 8);
@@ -969,7 +998,7 @@ bool writeChipsynthPreset(const fs::path& path, const PreparedBank& prepared,
     if (channelFine != 0) setInt(base + 6, std::clamp(channelFine, -100, 100));
     if (zone.gain < 0.999) setFloat(base + 7, zone.gain, 6);
     setInt(773 + 16 * c, channelAsset[static_cast<std::size_t>(c)]);
-    if (zone.echo != 0) setInt(base + 9, 1);  // parameter 777 of channel 1: ECHO
+    if (zone.echo != 0) setInt(777 + 16 * c, 1);  // sub_layer.xml: Echo = 777 + 16*c
     if (zone.pan != 64) setInt(776 + 16 * c, (zone.pan - 64) * 2);
     if (options.includeEnvelope && zone.hasEnvelope) {
       const hub::SdspAdsrParams adsr = hub::sdspAdsrFromHubEnvelope(zone.envelope);
@@ -983,7 +1012,7 @@ bool writeChipsynthPreset(const fs::path& path, const PreparedBank& prepared,
   }
 
   std::string routing;
-  std::string extraShapes = chipsynthWaveTarget(0, 32);
+  bool hasVibratoStep = false;
   if (options.includeVibrato && instrument.vibrato.present()) {
     const PreparedVibrato& vib = instrument.vibrato;
     const double stepsPerSecond = std::max(0.01, vib.rateHz * 64.0);
@@ -1021,7 +1050,7 @@ bool writeChipsynthPreset(const fs::path& path, const PreparedBank& prepared,
     const double amount = std::clamp((vib.depthCents / 2.0) / 100.0, 0.0, 1.0);
     routing = "SOURCE=STEP3;DESTINATION=Voice Detune;MATH=OFFSET;AMOUNT=" + formatDouble(amount, 6) +
               ";OFFSET=0.0";
-    extraShapes += chipsynthWaveTarget(3, 64);
+    hasVibratoStep = true;
     if (vib.depthCents > 200.0) {
       notes.push_back("chipsynth SFC detune modulation is capped at about +/-100 cents; vibrato depth was clamped.");
     }
@@ -1030,36 +1059,105 @@ bool writeChipsynthPreset(const fs::path& path, const PreparedBank& prepared,
     }
   }
 
-  std::string slot;
-  slot += "    <Main id=\"0\" value=\"1\" />\n";
+  std::string paramsXml;
+  paramsXml += "<Main id=\"0\" value=\"1\" />\n";
   for (const auto& [id, value] : params) {
-    slot += "    <Param id=\"" + std::to_string(id) + "\" value=\"" + value + "\" />\n";
+    paramsXml += "        <Param id=\"" + std::to_string(id) + "\" value=\"" + value + "\" />\n";
   }
+
+  static constexpr const char* kWave00 =
+      "9CFF640020001F00000000000000000000000000000000000000000000000000"
+      "000C1C242E33383C3F3C38322C22170C01F2EADDD3CFC8C4C0C4C7CDD5DFEAF3";
+  static constexpr const char* kWave01 =
+      "00007F0020001F00000000000000000000000000000000000000000000000000"
+      "3F4C58636D757B7E7E7C7871685E5245392C20160D060200000309111B26323F";
+  static constexpr const char* kWave02 =
+      "80FF800040003F00000000000000000000000000000000000000000000000000"
+      "00081119222A333B444C555D666E777F7F7670685F574F473E362E261D150D05"
+      "FCF4ECE4DBD3CBC3BAB2AAA29991898080889199A2AAB3BBC4CCD5DDE6EEF700";
+  static constexpr const char* kEmptyWave =
+      "00007F0020000000000000000000000000000000000000000000000000000000";
+  static constexpr const char* kDefaultCurve =
+      "05000000000000000000000000000000FE000000CDCCCC3E0000803F00000000"
+      "FF0000009A99993E9A99193F1DC925C10A0000009A99993E9A99193F00000000"
+      "FE0000000000803F000000001DC925C10A000000";
+
+  std::string targetsXml;
+  // 1. Step-sequencer waveforms 575A|00..14.
+  targetsXml += "        <Target name=\"com.Plogue.Emulator.SFC|0|575A|00\">\n"
+                "            <CustomData htype=\"575A\" version=\"0\" size=\"64\" endian=\"0\" data=\"" +
+                std::string(kWave00) + "\" />\n        </Target>\n";
+  targetsXml += "        <Target name=\"com.Plogue.Emulator.SFC|0|575A|01\">\n"
+                "            <CustomData htype=\"575A\" version=\"0\" size=\"64\" endian=\"0\" data=\"" +
+                std::string(kWave01) + "\" />\n        </Target>\n";
+  targetsXml += "        <Target name=\"com.Plogue.Emulator.SFC|0|575A|02\">\n"
+                "            <CustomData htype=\"575A\" version=\"0\" size=\"96\" endian=\"0\" data=\"" +
+                std::string(kWave02) + "\" />\n        </Target>\n";
+  for (int w = 3; w < 15; ++w) {
+    if (w == 3 && hasVibratoStep) {
+      targetsXml += chipsynthWaveTarget(3, 64);
+    } else {
+      targetsXml += "        <Target name=\"com.Plogue.Emulator.SFC|0|575A|" + formatSlot(w) + "\">\n"
+                    "            <CustomData htype=\"575A\" version=\"0\" size=\"32\" endian=\"0\" data=\"" +
+                    std::string(kEmptyWave) + "\" />\n        </Target>\n";
+    }
+  }
+
+  // 2. ARAM usage and sample list metadata (7E87|00 and 7E87|02).
+  std::uint64_t totalBrrBytes = 0;
+  std::string sampleListMeta;
   for (std::size_t slotIndex = 0; slotIndex < slotAssets.size(); ++slotIndex) {
     const int assetIndex = slotAssets[slotIndex];
     if (assetIndex < 0 || static_cast<std::size_t>(assetIndex) >= prepared.samples.size()) continue;
-    // The sample header defaults should agree with the first channel that uses this slot.
-    const PreparedZone* first = &instrument.zones.front();
-    for (int c = 0; c < channelCount; ++c) {
-      if (channelAsset[static_cast<std::size_t>(c)] == static_cast<int>(slotIndex)) {
-        first = &instrument.zones[static_cast<std::size_t>(c)];
-        break;
+    const sf2::Sf2PcmSample& pcm = prepared.samples[static_cast<std::size_t>(assetIndex)].pcm;
+    const std::uint64_t brrBytes = ((static_cast<std::uint64_t>(pcm.pcm.size()) + 15u) / 16u) * 9u;
+    totalBrrBytes += brrBytes;
+    sampleListMeta += "filename=" + xmlEscape(pcm.name) + ";loaded=1;size=" + std::to_string(brrBytes) + "&#x0A;";
+  }
+  const long aramPct = std::lround(static_cast<double>(totalBrrBytes) * 100.0 / 65536.0);
+  std::ostringstream aramText;
+  aramText << "ARAM: " << std::setw(3) << aramPct << "%";
+  targetsXml += "        <Target name=\"com.Plogue.Emulator.SFC|0|7E87|00\">\n"
+                "            <CustomData htype=\"7E87\" version=\"1818\" adata=\"" +
+                aramText.str() + "\" />\n        </Target>\n";
+  targetsXml += "        <Target name=\"com.Plogue.Emulator.SFC|0|7E87|02\">\n"
+                "            <CustomData htype=\"7E87\" version=\"0\" adata=\"" +
+                sampleListMeta + "\" />\n        </Target>\n";
+
+  // 3. All 16 sample slots BA73|00..15 (empty placeholders for unused slots).
+  for (std::size_t slotIndex = 0; slotIndex < 16; ++slotIndex) {
+    if (slotIndex < slotAssets.size()) {
+      const int assetIndex = slotAssets[slotIndex];
+      if (assetIndex >= 0 && static_cast<std::size_t>(assetIndex) < prepared.samples.size()) {
+        // The sample header defaults should agree with the first channel that uses this slot.
+        const PreparedZone* first = &instrument.zones.front();
+        for (int c = 0; c < channelCount; ++c) {
+          if (channelAsset[static_cast<std::size_t>(c)] == static_cast<int>(slotIndex)) {
+            first = &instrument.zones[static_cast<std::size_t>(c)];
+            break;
+          }
+        }
+        targetsXml += chipsynthSampleTarget(static_cast<int>(slotIndex),
+                                            prepared.samples[static_cast<std::size_t>(assetIndex)], *first, options);
+        continue;
       }
     }
-    slot += chipsynthSampleTarget(static_cast<int>(slotIndex),
-                                  prepared.samples[static_cast<std::size_t>(assetIndex)], *first, options);
+    targetsXml += "        <Target name=\"com.Plogue.Emulator.SFC|0|BA73|" + formatSlot(static_cast<int>(slotIndex)) +
+                  "\">\n            <CustomData htype=\"BA73\" version=\"0\" size=\"0\" endian=\"0\" data=\"\" />\n"
+                  "        </Target>\n";
   }
-  slot += extraShapes;
-  const std::string firstFileName =
-      prepared.samples[static_cast<std::size_t>(slotAssets.front())].pcm.name;
-  slot += "    <Target name=\"com.Plogue.Emulator.SFC|0|7E87|02\">\n"
-          "      <CustomData htype=\"7E87\" version=\"0\" adata=\"filename=" +
-          xmlEscape(firstFileName) + ";loaded=1;size=" +
-          std::to_string(prepared.samples[static_cast<std::size_t>(slotAssets.front())].pcm.pcm.size()) +
-          "\" />\n    </Target>\n";
-  xml.replace(xml.find(slotMarker), slotMarker.size(), slot);
+
+  // 4. Default envelope/curve slots C665|00..03.
+  for (int curve = 0; curve < 4; ++curve) {
+    targetsXml += "        <Target name=\"com.Plogue.Emulator.SFC|0|C665|" + formatSlot(curve) + "\">\n"
+                  "            <CustomData htype=\"C665\" version=\"1\" size=\"84\" endian=\"0\" data=\"" +
+                  std::string(kDefaultCurve) + "\" />\n        </Target>\n";
+  }
+
+  xml.replace(xml.find(paramsMarker), paramsMarker.size(), paramsXml);
+  xml.replace(xml.find(targetsMarker), targetsMarker.size(), targetsXml);
   xml.replace(xml.find(routingMarker), routingMarker.size(),
-              routing.empty() ? std::string() : "&#x0A;" + routing);
+              routing.empty() ? std::string() : routing + "&#x0A;");
   xml.erase(0, xml.find_first_not_of("\xEF\xBB\xBF"));
   errno = 0;
   std::ofstream out(path, std::ios::binary);
