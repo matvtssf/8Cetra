@@ -6,8 +6,9 @@
 //   * All 33 unique music songs (Banks 1..3) assemble, decode as `NinSpcProfile::Alttp` with notes,
 //     build non-empty S-DSP banks, and representative songs from all 3 banks roundtrip via
 //     `exportNinSpcSpc("alttp", ...)`.
-//   * All 148 resident sound effects (22 Set 1 + 63 Set 2 + 63 Set 3) list with real cartridge
-//     offsets and assemble/decode as `NinSpcProfile::Alttp` with notes.
+//   * All 116 primary resident sound effects (11 Set 1 + 54 Set 2 + 51 Set 3) list with real
+//     cartridge offsets and assemble/decode as `NinSpcProfile::Alttp` with companion-voice chains
+//     merged into multi-track songs and silent vol=0 delays preserved as rests.
 //
 // FIXTURE-GATED: exits 3 (CTest SKIP) when the ROM is absent.
 
@@ -185,9 +186,28 @@ int main() {
     check(songsDecoded == 33, "all 33 songs decoded");
     check(banksBuilt == 33, "all 33 songs built non-empty S-DSP banks");
 
-    // 4. All 148 resident sound effects.
+    // 4. All 116 primary resident sound effects (companion sub-voices merged into multi-track songs).
+    auto activeTrackCount = [](const codec::akao::Sequence& seq) {
+        int count = 0;
+        for (const auto& t : seq.tracks) {
+            for (const auto& e : t.events) {
+                if (e.category == codec::akao::Category::Note) {
+                    ++count;
+                    break;
+                }
+            }
+        }
+        return count;
+    };
+    auto firstNoteTick = [](const codec::akao::Track& t) -> int {
+        for (const auto& e : t.events) {
+            if (e.category == codec::akao::Category::Note) return e.tick;
+        }
+        return -1;
+    };
+
     const auto sfxRows = listNinSpcCartSoundEffects(rom, probe);
-    check(sfxRows.size() == 148, "148 playable ALttP SFX listed (got " +
+    check(sfxRows.size() == 116, "116 primary ALttP SFX listed (got " +
                                      std::to_string(sfxRows.size()) + ")");
     std::set<int> seenIds;
     int sfxPerSet[4] = {0, 0, 0, 0};
@@ -219,28 +239,50 @@ int main() {
         check(sfxTempo == 0x38, "SFX " + std::to_string(row.index) +
                                     " tempo operand is 0x38 (got " + std::to_string(sfxTempo) +
                                     ")");
-        if (row.index == 0x0202) {
-            const int endTick =
-                decoded.value.sequence.tracks.empty() ? -1 : decoded.value.sequence.tracks[0].endTick;
-            check(endTick == 13, "SFX Set 2 #02 endTick == 13 (got " + std::to_string(endTick) +
-                                     ")");
+        const int active = activeTrackCount(decoded.value.sequence);
+        const int endTick =
+            decoded.value.sequence.tracks.empty() ? -1 : decoded.value.sequence.tracks[0].endTick;
+        const bool loops =
+            !decoded.value.sequence.tracks.empty() && decoded.value.sequence.tracks[0].loops;
+        if (row.index == 0x0101) {
+            check(active == 2, "SFX 1:01 has 2 active tracks (got " + std::to_string(active) + ")");
+            check(endTick == 291, "SFX 1:01 endTick == 291 (got " + std::to_string(endTick) + ")");
+            check(loops, "SFX 1:01 loops");
         } else if (row.index == 0x0109) {
-            const bool loops =
-                !decoded.value.sequence.tracks.empty() && decoded.value.sequence.tracks[0].loops;
-            const int endTick =
-                decoded.value.sequence.tracks.empty() ? -1 : decoded.value.sequence.tracks[0].endTick;
-            check(endTick == 579, "SFX Set 1 #09 endTick == 579 (got " +
-                                      std::to_string(endTick) + ")");
-            check(loops, "SFX Set 1 #09 loops");
+            check(active == 2, "SFX 1:09 has 2 active tracks (got " + std::to_string(active) + ")");
+            check(endTick == 579, "SFX 1:09 endTick == 579 (got " + std::to_string(endTick) + ")");
+            check(loops, "SFX 1:09 loops");
+        } else if (row.index == 0x0202) {
+            check(active == 1, "SFX 2:02 has 1 active track (got " + std::to_string(active) + ")");
+            check(endTick == 13, "SFX 2:02 endTick == 13 (got " + std::to_string(endTick) + ")");
+        } else if (row.index == 0x020D) {
+            check(active == 2, "SFX 2:0D has 2 active tracks (got " + std::to_string(active) + ")");
+            check(endTick == 51, "SFX 2:0D endTick == 51 (got " + std::to_string(endTick) + ")");
+        } else if (row.index == 0x030F) {
+            check(active == 5, "SFX 3:0F has 5 active tracks (got " + std::to_string(active) + ")");
+            check(endTick == 162, "SFX 3:0F endTick == 162 (got " + std::to_string(endTick) + ")");
+        } else if (row.index == 0x031B) {
+            check(active == 2, "SFX 3:1B (with 3:3A) has 2 active tracks (got " +
+                                   std::to_string(active) + ")");
+            check(endTick == 134, "SFX 3:1B endTick == 134 (got " + std::to_string(endTick) + ")");
+            const int v2Start = decoded.value.sequence.tracks.size() > 1
+                                    ? firstNoteTick(decoded.value.sequence.tracks[1])
+                                    : -1;
+            check(v2Start == 14, "SFX 3:3A companion first note at tick 14 (got " +
+                                     std::to_string(v2Start) + ")");
+        } else if (row.index == 0x032E) {
+            check(active == 3, "SFX 3:2E (with 3:35/3:34) has 3 active tracks (got " +
+                                   std::to_string(active) + ")");
+            check(endTick == 192, "SFX 3:2E endTick == 192 (got " + std::to_string(endTick) + ")");
         }
         ++sfxDecoded;
     }
-    check(sfxPerSet[1] == 22, "Set 1 has 22 playable SFX (got " + std::to_string(sfxPerSet[1]) + ")");
-    check(sfxPerSet[2] == 63, "Set 2 has 63 playable SFX (got " + std::to_string(sfxPerSet[2]) + ")");
-    check(sfxPerSet[3] == 63, "Set 3 has 63 playable SFX (got " + std::to_string(sfxPerSet[3]) + ")");
-    check(sfxDecoded == 148, "all 148 SFX decoded");
+    check(sfxPerSet[1] == 11, "Set 1 has 11 primary SFX (got " + std::to_string(sfxPerSet[1]) + ")");
+    check(sfxPerSet[2] == 54, "Set 2 has 54 primary SFX (got " + std::to_string(sfxPerSet[2]) + ")");
+    check(sfxPerSet[3] == 51, "Set 3 has 51 primary SFX (got " + std::to_string(sfxPerSet[3]) + ")");
+    check(sfxDecoded == 116, "all 116 primary SFX decoded");
 
-    std::printf("ALttP gate: %d/33 songs (%d banks), %d/148 SFX (sets %d/%d/%d), %d failure(s)\n",
+    std::printf("ALttP gate: %d/33 songs (%d banks), %d/116 SFX (sets %d/%d/%d), %d failure(s)\n",
                 songsDecoded, banksBuilt, sfxDecoded, sfxPerSet[1], sfxPerSet[2], sfxPerSet[3],
                 g_failures);
     return g_failures == 0 ? 0 : 1;

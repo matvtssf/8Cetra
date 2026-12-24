@@ -1,8 +1,9 @@
 // Akao Sequencer — The Legend of Zelda: A Link to the Past (USA) cartridge reader.
 //
-// Music (33 unique songs across the three IPL upload banks) and sound effects (148 playable
-// streams across the driver's three resident tables) assembled straight from the cartridge into
-// synthetic `.spc` snapshots consumed by the single shared N-SPC reader (`decodeNinSpcSpc`).
+// Music (33 unique songs across the three IPL upload banks) and sound effects (116 primary
+// effects across the driver's three resident tables, with companion-voice chains merged into
+// multi-track songs) assembled straight from the cartridge into synthetic `.spc` snapshots consumed
+// by the single shared N-SPC reader (`decodeNinSpcSpc`).
 
 #pragma once
 
@@ -54,7 +55,8 @@ struct NinSpcAlttpRomSfx {
 [[nodiscard]] base::Result<std::vector<std::uint8_t>> buildNinSpcAlttpRomSpc(
     std::span<const std::uint8_t> rom, const NinSpcAlttpRomProbe& probe, std::size_t songIndex);
 
-// List the 148 playable resident sound effects across the three SFX tables.
+// List the 116 primary resident sound effects across the three SFX tables (companion sub-voices
+// spawned via the driver's $17FF/$189D/$1999 chaining tables are merged into their primary SFX).
 [[nodiscard]] std::vector<NinSpcAlttpRomSfx> listNinSpcAlttpRomSoundEffects(
     std::span<const std::uint8_t> rom);
 

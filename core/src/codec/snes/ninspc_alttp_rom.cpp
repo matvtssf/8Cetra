@@ -7,8 +7,10 @@
 //     ($D000, 0x2DAE), songs 13/14 ($2B00, 0x688).
 //   * Bank 2 (Dungeon) IPL chain (2 blocks): overlays $D000 (0x2CBF) and $2B00 (0x50C).
 //   * Bank 3 (Ending/Credits) IPL chain (2 blocks): overlays $D000 (0x1060) and $2900 (0x1038).
-//   * Three resident SFX pointer tables inside the $17C0 block: Set 1 ($17C0, 24 ids, 22 playable;
-//     ids 5/6 point to silent $284F), Set 2 ($1820, 63 ids), Set 3 ($191C, 63 ids).
+//   * Three resident SFX pointer tables inside the $17C0 block: Set 1 ($17C0, 24 ids, companion
+//     table $17FF -> 11 primary 2-voice pairs), Set 2 ($1820, 63 ids, companion table $189D ->
+//     54 primary), Set 3 ($191C, 63 ids, companion table $1999 -> 51 primary). Total: 116 primary
+//     SFX (multi-voice chains up to 5 simultaneous tracks, e.g. 3:0F -> 3:3C..3:3F, 3:1B -> 3:3A).
 
 #include "akseq/codec/snes/ninspc_alttp_rom.h"
 
@@ -62,11 +64,12 @@ struct SfxTableSpec {
     int setId;
     std::uint16_t baseAram;
     int count;
+    std::uint16_t companionBaseAram;  // 1-indexed companion ID table ($17FF/$189D/$1999)
 };
 constexpr std::array<SfxTableSpec, 3> kSfxTables = {{
-    {1, 0x17C0, 24},
-    {2, 0x1820, 63},
-    {3, 0x191C, 63},
+    {1, 0x17C0, 24, 0x17FF},
+    {2, 0x1820, 63, 0x189D},
+    {3, 0x191C, 63, 0x1999},
 }};
 
 // Synthetic one-track song placement for SFX playback (replaces Bank 1 song region $D000..$DFFF).
@@ -310,6 +313,174 @@ void initSpcHeaderAndDsp(std::vector<std::uint8_t>& spc) {
     return bestIdx;
 }
 
+[[nodiscard]] std::vector<int> collectSfxChain(std::span<const std::uint8_t> aram,
+                                               const SfxTableSpec& spec, int startId) {
+    std::vector<int> chain;
+    int cur = startId;
+    for (int guard = 0; guard < 8 && cur >= 1 && cur <= spec.count; ++guard) {
+        if (std::find(chain.begin(), chain.end(), cur) != chain.end()) break;
+        const std::uint16_t ptr =
+            rd16(aram, spec.baseAram + static_cast<std::size_t>(cur - 1) * 2);
+        std::size_t walkedLen = 0;
+        int walkedNotes = 0;
+        if (!walkSfxStream(aram, ptr, &walkedLen, &walkedNotes)) break;
+        chain.push_back(cur);
+        const std::size_t compAddr = spec.companionBaseAram + static_cast<std::size_t>(cur);
+        if (compAddr >= aram.size()) break;
+        const int next = aram[compAddr];
+        if (next == 0 || next > spec.count) break;
+        cur = next;
+    }
+    return chain;
+}
+
+struct TranslatedSfxVoice {
+    std::vector<std::uint8_t> body;
+    int ticks = 0;
+    bool looped = false;
+};
+
+[[nodiscard]] TranslatedSfxVoice translateSfxVoice(
+    std::span<const std::uint8_t> aram, std::uint16_t start,
+    const std::array<std::uint8_t, 16>& volTable,
+    const std::array<std::pair<int, int>, kSfxInstrCount>& sfxInstrVols) {
+    TranslatedSfxVoice out;
+    out.body.reserve(192);
+    int curDur = 0;
+    int curVolL = 0x70;
+    int curVolR = 0x70;
+    std::uint8_t curPan = kCentrePanIndex;
+    bool emittedNoteParam = false;
+    std::size_t pos = start;
+
+    for (std::size_t guard = 0; guard < 512 && pos < kSfxStreamHi; ++guard) {
+        const std::uint8_t b = aram[pos];
+        if (b == 0x00) break;
+        if (b == 0xFF) {
+            out.looped = true;
+            break;
+        }
+        if (b < 0x80) {
+            curDur = b;
+            ++pos;
+            std::vector<int> vols;
+            for (int v = 0; v < 2; ++v) {
+                if (pos < kSfxStreamHi && aram[pos] < 0x80) {
+                    vols.push_back(aram[pos++]);
+                } else {
+                    break;
+                }
+            }
+            if (vols.size() == 1) {
+                curVolL = vols[0];
+                curVolR = vols[0];
+            } else if (vols.size() == 2) {
+                curVolL = vols[0];
+                curVolR = vols[1];
+            }
+            const std::uint8_t newPan = nearestPanIndex(curVolL, curVolR);
+            if (newPan != curPan) {
+                out.body.push_back(0xE1);
+                out.body.push_back(newPan);
+                curPan = newPan;
+            }
+            out.body.push_back(static_cast<std::uint8_t>(curDur));
+            if (!vols.empty() || !emittedNoteParam) {
+                const int peak = std::max(curVolL, curVolR);
+                const std::uint8_t velIdx = nearestVolIndex(volTable, peak);
+                out.body.push_back(static_cast<std::uint8_t>(0x70 | (velIdx & 0x0F)));
+                emittedNoteParam = true;
+            }
+            continue;
+        }
+        if (b <= 0xC7) {
+            // Companion voices use vol == 0 as silent lead-in delays (e.g. 3:3A `0e 00 b7`).
+            out.body.push_back((curVolL == 0 && curVolR == 0) ? 0xC9 : b);
+            out.ticks += curDur;
+            ++pos;
+            continue;
+        }
+        if (b == 0xC8 || b == 0xC9) {
+            out.body.push_back(b);
+            out.ticks += curDur;
+            ++pos;
+            continue;
+        }
+        if (b == 0xE0) {
+            if (pos + 1 >= kSfxStreamHi) break;
+            std::uint8_t instByte = aram[pos + 1];
+            if ((instByte & 0x80) != 0) {
+                if (pos + 2 >= kSfxStreamHi) break;
+                instByte = aram[pos + 2];
+                pos += 3;
+            } else {
+                pos += 2;
+            }
+            out.body.push_back(0xE0);
+            out.body.push_back(instByte);
+            if (instByte < kSfxInstrCount) {
+                curVolL = sfxInstrVols[instByte].first;
+                curVolR = sfxInstrVols[instByte].second;
+                const std::uint8_t newPan = nearestPanIndex(curVolL, curVolR);
+                if (newPan != curPan) {
+                    out.body.push_back(0xE1);
+                    out.body.push_back(newPan);
+                    curPan = newPan;
+                }
+            }
+            continue;
+        }
+        if (b == 0xF9) {
+            if (pos + 4 >= kSfxStreamHi) break;
+            if (curVolL == 0 && curVolR == 0) {
+                out.body.push_back(0xC9);
+            } else {
+                const std::uint8_t startNote = aram[pos + 1];
+                const std::uint8_t delay = aram[pos + 2];
+                const std::uint8_t len = aram[pos + 3];
+                const std::uint8_t target = aram[pos + 4];
+                out.body.push_back(startNote);
+                out.body.push_back(0xF9);
+                out.body.push_back(delay);
+                out.body.push_back(len);
+                out.body.push_back(target);
+            }
+            out.ticks += curDur;
+            pos += 5;
+            continue;
+        }
+        if (b == 0xF1) {
+            if (pos + 3 >= kSfxStreamHi) break;
+            // ALttP's SFX $F1 calls $0EAB (Standard music $F9 target-note slide) and then JMP $16C0
+            // to advance one full duration step while holding/sliding the current note. Emit Tie
+            // (0xC8) BEFORE $F9 so source_byte_projection anchors the slide to that tie's start.
+            const std::uint8_t delay = aram[pos + 1];
+            const std::uint8_t len = aram[pos + 2];
+            const std::uint8_t target = aram[pos + 3];
+            out.body.push_back(0xC8);
+            out.body.push_back(0xF9);
+            out.body.push_back(delay);
+            out.body.push_back(len);
+            out.body.push_back(target);
+            out.ticks += curDur;
+            pos += 4;
+            continue;
+        }
+        ++pos;
+    }
+    return out;
+}
+
+void appendRestTicks(std::vector<std::uint8_t>& dst, int ticks) {
+    int rem = ticks;
+    while (rem > 0) {
+        const int chunk = std::min(rem, 127);
+        dst.push_back(static_cast<std::uint8_t>(chunk));
+        dst.push_back(0xC9);
+        rem -= chunk;
+    }
+}
+
 }  // namespace
 
 NinSpcAlttpRomProbe probeNinSpcAlttpRom(std::span<const std::uint8_t> rom) {
@@ -432,14 +603,26 @@ std::vector<NinSpcAlttpRomSfx> listNinSpcAlttpRomSoundEffects(std::span<const st
     applyChain(rom, aram, boot);
 
     for (const SfxTableSpec& spec : kSfxTables) {
+        std::vector<bool> isCompanion(static_cast<std::size_t>(spec.count) + 1, false);
+        for (int i = 1; i <= spec.count; ++i) {
+            const std::size_t compAddr = spec.companionBaseAram + static_cast<std::size_t>(i);
+            if (compAddr < aram.size()) {
+                const int target = aram[compAddr];
+                if (target >= 1 && target <= spec.count) {
+                    isCompanion[static_cast<std::size_t>(target)] = true;
+                }
+            }
+        }
         for (int i = 0; i < spec.count; ++i) {
+            const int id = i + 1;
+            if (isCompanion[static_cast<std::size_t>(id)]) continue;
             const std::uint16_t ptr = rd16(aram, spec.baseAram + static_cast<std::size_t>(i) * 2);
             std::size_t length = 0;
             int notes = 0;
             if (!walkSfxStream(aram, ptr, &length, &notes)) continue;
             NinSpcAlttpRomSfx row;
             row.setId = spec.setId;
-            row.sfxId = i + 1;
+            row.sfxId = id;
             row.index = spec.setId * 256 + row.sfxId;
             row.romOffset = sfxBlk->payloadRom + static_cast<std::uint32_t>(ptr - kSfxBlockAram);
             row.length = length;
@@ -483,10 +666,8 @@ base::Result<std::vector<std::uint8_t>> buildNinSpcAlttpRomSfxSpc(
     const std::span<std::uint8_t> aram(spc.data() + kSpcHeaderSize, kAramSize);
     applyChain(rom, aram, boot);
 
-    const std::uint16_t start = rd16(aram, spec->baseAram + static_cast<std::size_t>(sfxId - 1) * 2);
-    std::size_t walkedLen = 0;
-    int walkedNotes = 0;
-    if (!walkSfxStream(aram, start, &walkedLen, &walkedNotes)) {
+    const std::vector<int> chain = collectSfxChain(aram, *spec, sfxId);
+    if (chain.empty()) {
         return refuse("ALttP sound effect " + std::to_string(setId) + ":" +
                       std::to_string(sfxId) + " is silent or not a walkable stream");
     }
@@ -513,143 +694,68 @@ base::Result<std::vector<std::uint8_t>> buildNinSpcAlttpRomSfxSpc(
         aram[dst + 5] = 0x00;           // pitch_sub
     }
 
-    // Translate the SFX stream into a Standard N-SPC one-track song stream.
-    std::vector<std::uint8_t> stream;
-    stream.reserve(256);
-    // Master volume max ($E5 FF), ALttP hardware SFX clock ($E7 38 = 500*56/256 Hz = 136.72 BPM
-    // at 48 PPQN, matching $0838 Timer 0 = $10 and $0878 MUL A,#$38), track volume max ($ED FF).
-    stream.push_back(0xE5);
-    stream.push_back(0xFF);
-    stream.push_back(0xE7);
-    stream.push_back(0x38);
-    stream.push_back(0xED);
-    stream.push_back(0xFF);
-
-    int curVolL = 0x70;
-    int curVolR = 0x70;
-    std::uint8_t curPan = kCentrePanIndex;
-    bool emittedNoteParam = false;
-    bool looped = false;
-    std::size_t pos = start;
-    for (std::size_t guard = 0; guard < 512 && pos < kSfxStreamHi; ++guard) {
-        const std::uint8_t b = aram[pos];
-        if (b == 0x00) break;
-        if (b == 0xFF) {
-            looped = true;
-            break;
-        }
-        if (b < 0x80) {
-            const std::uint8_t dur = b;
-            ++pos;
-            std::vector<int> vols;
-            for (int v = 0; v < 2; ++v) {
-                if (pos < kSfxStreamHi && aram[pos] < 0x80) {
-                    vols.push_back(aram[pos++]);
-                } else {
-                    break;
-                }
-            }
-            if (vols.size() == 1) {
-                curVolL = vols[0];
-                curVolR = vols[0];
-            } else if (vols.size() == 2) {
-                curVolL = vols[0];
-                curVolR = vols[1];
-            }
-            const std::uint8_t newPan = nearestPanIndex(curVolL, curVolR);
-            if (newPan != curPan) {
-                stream.push_back(0xE1);
-                stream.push_back(newPan);
-                curPan = newPan;
-            }
-            stream.push_back(dur);
-            if (!vols.empty() || !emittedNoteParam) {
-                const int peak = std::max(curVolL, curVolR);
-                const std::uint8_t velIdx = nearestVolIndex(volTable, peak);
-                stream.push_back(static_cast<std::uint8_t>(0x70 | (velIdx & 0x0F)));
-                emittedNoteParam = true;
-            }
-            continue;
-        }
-        if (b <= 0xC9) {
-            stream.push_back(b);
-            ++pos;
-            continue;
-        }
-        if (b == 0xE0) {
-            if (pos + 1 >= kSfxStreamHi) break;
-            std::uint8_t instByte = aram[pos + 1];
-            if ((instByte & 0x80) != 0) {
-                if (pos + 2 >= kSfxStreamHi) break;
-                instByte = aram[pos + 2];
-                pos += 3;
-            } else {
-                pos += 2;
-            }
-            stream.push_back(0xE0);
-            stream.push_back(instByte);
-            if (instByte < kSfxInstrCount) {
-                curVolL = sfxInstrVols[instByte].first;
-                curVolR = sfxInstrVols[instByte].second;
-                const std::uint8_t newPan = nearestPanIndex(curVolL, curVolR);
-                if (newPan != curPan) {
-                    stream.push_back(0xE1);
-                    stream.push_back(newPan);
-                    curPan = newPan;
-                }
-            }
-            continue;
-        }
-        if (b == 0xF9) {
-            if (pos + 4 >= kSfxStreamHi) break;
-            const std::uint8_t startNote = aram[pos + 1];
-            const std::uint8_t delay = aram[pos + 2];
-            const std::uint8_t len = aram[pos + 3];
-            const std::uint8_t target = aram[pos + 4];
-            stream.push_back(startNote);
-            stream.push_back(0xF9);
-            stream.push_back(delay);
-            stream.push_back(len);
-            stream.push_back(target);
-            pos += 5;
-            continue;
-        }
-        if (b == 0xF1) {
-            if (pos + 3 >= kSfxStreamHi) break;
-            // ALttP's SFX $F1 calls $0EAB (Standard music $F9 target-note slide) and then JMP $16C0
-            // to advance one full duration step while holding/sliding the current note. Emit Tie
-            // (0xC8) BEFORE $F9 so source_byte_projection anchors the slide to that tie's start.
-            const std::uint8_t delay = aram[pos + 1];
-            const std::uint8_t len = aram[pos + 2];
-            const std::uint8_t target = aram[pos + 3];
-            stream.push_back(0xC8);
-            stream.push_back(0xF9);
-            stream.push_back(delay);
-            stream.push_back(len);
-            stream.push_back(target);
-            pos += 4;
-            continue;
-        }
-        ++pos;
-    }
-    stream.push_back(0x00);  // End of track
-
-    if (kSynthStreamAram + stream.size() > kSynthClearHi) {
-        return refuse("ALttP sound effect stream exceeds the synthetic ARAM window");
+    // Translate every voice in the companion chain into Standard N-SPC track streams.
+    std::vector<TranslatedSfxVoice> voices;
+    voices.reserve(chain.size());
+    int maxTicks = 0;
+    bool anyLooped = false;
+    for (int vid : chain) {
+        const std::uint16_t vStart =
+            rd16(aram, spec->baseAram + static_cast<std::size_t>(vid - 1) * 2);
+        TranslatedSfxVoice voice = translateSfxVoice(aram, vStart, volTable, sfxInstrVols);
+        maxTicks = std::max(maxTicks, voice.ticks);
+        anyLooped = anyLooped || voice.looped;
+        voices.push_back(std::move(voice));
     }
 
-    // Install synthetic playlist/section/stream in the overwritten Bank 1 song region ($D000..$DFFF).
+    // Install synthetic playlist/section/streams in the overwritten Bank 1 song region ($D000..$DFFF).
+    // Shorter voices are extended (looping bodies repeat while they fit) and padded with rests so
+    // N-SPC's shortest-track section termination never truncates longer companion voices.
     std::memset(aram.data() + kSynthClearLo, 0, kSynthClearHi - kSynthClearLo);
     wr16(aram, kSongTableAram, kSynthPlaylistAram);
     wr16(aram, kSynthPlaylistAram, kSynthSectionAram);
-    if (looped) {
+    if (anyLooped) {
         wr16(aram, kSynthPlaylistAram + 2, 0x00FF);
         wr16(aram, kSynthPlaylistAram + 4, kSynthPlaylistAram);
     } else {
         wr16(aram, kSynthPlaylistAram + 2, 0x0000);
     }
-    wr16(aram, kSynthSectionAram, kSynthStreamAram);
-    std::memcpy(aram.data() + kSynthStreamAram, stream.data(), stream.size());
+
+    std::size_t writeAram = kSynthStreamAram;
+    for (std::size_t v = 0; v < voices.size(); ++v) {
+        const TranslatedSfxVoice& voice = voices[v];
+        std::vector<std::uint8_t> track;
+        track.reserve(voice.body.size() + 32);
+        if (v == 0) {
+            // Master volume max ($E5 FF), ALttP hardware SFX clock ($E7 38 = 136.72 BPM at 48 PPQN).
+            track.push_back(0xE5);
+            track.push_back(0xFF);
+            track.push_back(0xE7);
+            track.push_back(0x38);
+        }
+        // Track volume max ($ED FF).
+        track.push_back(0xED);
+        track.push_back(0xFF);
+        track.insert(track.end(), voice.body.begin(), voice.body.end());
+        int curTicks = voice.ticks;
+        if (voice.looped && voice.ticks > 0) {
+            while (curTicks + voice.ticks <= maxTicks) {
+                track.insert(track.end(), voice.body.begin(), voice.body.end());
+                curTicks += voice.ticks;
+            }
+        }
+        if (curTicks < maxTicks) {
+            appendRestTicks(track, maxTicks - curTicks);
+        }
+        track.push_back(0x00);  // End of track
+
+        if (writeAram + track.size() > kSynthClearHi) {
+            return refuse("ALttP sound effect streams exceed the synthetic ARAM window");
+        }
+        wr16(aram, kSynthSectionAram + v * 2, static_cast<std::uint16_t>(writeAram));
+        std::memcpy(aram.data() + writeAram, track.data(), track.size());
+        writeAram += track.size();
+    }
 
     aram[0x04] = 1;
     wr16(aram, 0x40, kSynthPlaylistAram);
