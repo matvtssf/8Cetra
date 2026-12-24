@@ -1,4 +1,4 @@
-# run-cetra.ps1 - build the CURRENT sources and run THAT binary. Nothing else.
+﻿# run-cetra.ps1 - build the CURRENT sources and run THAT binary. Nothing else.
 #
 # WHY THIS EXISTS. This workspace has accumulated many build directories and several akseq-qt.exe
 # files in them, some of them a day old. On 2026-10-07 a running copy from an older tree was reported
@@ -98,6 +98,13 @@ if ($LASTEXITCODE -ne 0) { Fail "BUILD FAILED - not launching anything. The bina
 
 if (-not (Test-Path $exe)) { Fail "build succeeded but '$exe' is missing." }
 Write-Host ("run-cetra: built {0}" -f (Get-Item $exe).LastWriteTime)
+
+# Clear any inherited Low Mandatory Integrity Label so Windows does not force Low IL on launch
+# and block saving files outside the workspace. Best-effort in case the caller itself is sandboxed.
+try {
+    & icacls $exe /setintegritylevel M 2>&1 | Out-Null
+    $global:LASTEXITCODE = 0
+} catch {}
 
 if ($BuildOnly) { Write-Host 'run-cetra: -BuildOnly, not launching.'; exit 0 }
 

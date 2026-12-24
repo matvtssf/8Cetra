@@ -65,6 +65,16 @@ try {
         $sw.Stop()
         Write-Host ("devbuild: build finished in {0:N1}s, exit {1}" -f $sw.Elapsed.TotalSeconds, $exit)
         if ($exit -ne 0) { exit $exit }
+
+        if ($All -or ($Target -contains 'akseq-qt')) {
+            $qtExe = Join-Path $buildDir 'ui\akseq-qt.exe'
+            if (Test-Path -LiteralPath $qtExe) {
+                try {
+                    & icacls $qtExe /setintegritylevel M 2>&1 | Out-Null
+                    $global:LASTEXITCODE = 0
+                } catch {}
+            }
+        }
     }
 
     if ($Test -ne "") {

@@ -270,6 +270,41 @@ Step "Staging $pkg"
 if (Test-Path -LiteralPath $pkg) { Remove-Item -LiteralPath $pkg -Recurse -Force }
 New-Item -ItemType Directory -Path $pkg -Force | Out-Null
 Copy-Item -LiteralPath $srcExe -Destination (Join-Path $pkg $ExeName)
+$stagedExe = Join-Path $pkg $ExeName
+try {
+    & icacls $stagedExe /setintegritylevel M 2>&1 | Out-Null
+    $global:LASTEXITCODE = 0
+} catch {}
+$labelCheck = @'
+using System;
+using System.Runtime.InteropServices;
+public static class AkseqIntegrityLabel {
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+  static extern uint GetNamedSecurityInfoW(string name, int objType, uint secInfo,
+    out IntPtr o, out IntPtr g, out IntPtr d, out IntPtr s, out IntPtr sd);
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+  static extern bool ConvertSecurityDescriptorToStringSecurityDescriptorW(
+    IntPtr sd, uint rev, uint secInfo, out IntPtr str, out uint len);
+  [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr h);
+  public static string GetLabel(string path) {
+    IntPtr o, g, d, s, sd, str; uint len;
+    uint r = GetNamedSecurityInfoW(path, 1, 0x10 /*LABEL_SECURITY_INFORMATION*/, out o, out g, out d, out s, out sd);
+    if (r != 0) return "";
+    string res = "";
+    if (ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, 0x10, out str, out len) && str != IntPtr.Zero) {
+      res = Marshal.PtrToStringUni(str) ?? "";
+      LocalFree(str);
+    }
+    LocalFree(sd);
+    return res;
+  }
+}
+'@
+if (-not ('AkseqIntegrityLabel' -as [type])) { Add-Type -TypeDefinition $labelCheck }
+$exeLabel = [AkseqIntegrityLabel]::GetLabel($stagedExe)
+if ($exeLabel -match ';;;LW\b') {
+    Fail "$ExeName carries a Low Mandatory Integrity Label ($exeLabel) - Windows would block saving outside the app folder"
+}
 $iconSrc = Join-Path $repo 'ui\8Cetra.ico'
 if (Test-Path -LiteralPath $iconSrc) {
     Copy-Item -LiteralPath $iconSrc -Destination (Join-Path $pkg '8Cetra.ico')

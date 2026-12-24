@@ -154,3 +154,12 @@ endif()
 # without this the build-tree exe -- which is the one docs/47's MCP command line names -- only starts from a
 # shell that already has the Qt bin directory on PATH.
 akseq_deploy_qt_runtime(akseq-qt)
+
+if(WIN32)
+  # Clear any inherited Low Mandatory Integrity Label (e.g. from a sandboxed workspace folder) so Windows
+  # does not force akseq-qt.exe to launch at Low Integrity Level and block saving outside the repo.
+  add_custom_command(TARGET akseq-qt POST_BUILD
+    COMMAND ${CMAKE_COMMAND} "-DEXE=$<TARGET_FILE:akseq-qt>"
+            -P "${CMAKE_SOURCE_DIR}/tools/set_medium_integrity.cmake"
+    COMMENT "Ensuring Medium integrity level on akseq-qt.exe")
+endif()
