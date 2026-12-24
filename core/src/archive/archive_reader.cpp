@@ -1187,9 +1187,12 @@ ArchiveResult openOrExtractArchive(const std::filesystem::path& archivePath,
 
   const std::filesystem::path canonical = std::filesystem::weakly_canonical(archivePath, ec);
   const std::uintmax_t fileSize = std::filesystem::file_size(archivePath, ec);
-  const auto mtime = std::filesystem::last_write_time(archivePath, ec).time_since_epoch().count();
+  const auto mtime = std::chrono::duration_cast<std::chrono::microseconds>(
+                         std::filesystem::last_write_time(archivePath, ec).time_since_epoch())
+                         .count();
   const std::string cacheKey = pathToUtf8(canonical.empty() ? archivePath : canonical) + "|" +
-                               std::to_string(fileSize) + "|" + std::to_string(mtime);
+                               std::to_string(fileSize) + "|" +
+                               std::to_string(static_cast<long long>(mtime));
   const std::string keyHash = akseq::base::Sha256::hexOf(cacheKey).substr(0, 16);
 
   const std::filesystem::path stagingDir = cacheRoot / fromUtf8(keyHash);
