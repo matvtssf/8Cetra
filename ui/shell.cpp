@@ -10932,12 +10932,37 @@ bool MainWindow::exportMidiSf2Pair(const QString& midiPath, const QString& sf2Pa
       n64Bank != nullptr && !n64Bank->samples.empty()) {
     applyNativeSampleMetadata(&exportScore, *n64Bank);
   }
+  // THE N64 HUB PROJECTION PUBLISHES ONE `psx:art:N` PER ARTICULATION so the Player resolves every program through
+  // the bank. That drops the bank's declared instrument grouping (the guitar's pre-sampled phrases, the pitched
+  // kit rows) and makes MIDI/SF2 write a separate preset and program for every sample. Fold the source groups back
+  // into key-mapped export instruments before planning; outliers whose key lies outside the group's region stay
+  // on their own articulation, so the key can never pick the wrong sample. This edits only this local export copy.
+  std::size_t restoredSourceGroups = 0;
+  if (exportScore.provenance.sourceDriver == "n64" && playback_.bank() != nullptr) {
+    restoredSourceGroups =
+        akseq::exporter::applyBankInstrumentLayoutForExport(&exportScore, *playback_.bank(), report);
+  }
+  // N64 source-instrument grouping gives one instrument per bank group, but DK Rap still has 24 source tracks
+  // for MIDI's 15 melodic channels. `Off` would put 9 pairs on shared channels and the writer must then restate
+  // the program before nearly every note (1,651 Program Change events for 1,856 notes). The core policy picks
+  // PackIdle only for this grouped N64 export that would wrap: ten per-phrase channels, panning preserved, 60
+  // program points. Other sources and every explicit mode are untouched.
+  const akseq::exporter::MidiSf2ExportOptions effectiveOptions =
+      akseq::exporter::effectiveMidiSf2OptionsForGroupedSource(exportScore, options,
+                                                               restoredSourceGroups > 0);
+  if (effectiveOptions.consolidation != options.consolidation && report != nullptr) {
+    report->push_back(
+        "hub export grouping: N64 source tracks exceeded MIDI's 15 melodic channels; used pack_idle packs "
+        "(one track per phrase slot) instead of Off so the program is not restated before every shared-channel "
+        "note, and kept track panning (SameInstrument would drop it)");
+  }
   akseq::exporter::HubExportPlan plan;
-  if (!akseq::exporter::buildHubExportPlan(exportScore, options, &plan, error)) return false;
+  if (!akseq::exporter::buildHubExportPlan(exportScore, effectiveOptions, &plan, error)) return false;
   if (report != nullptr) {
     for (const std::string& line : plan.report) report->push_back(line);
   }
-  if (!akseq::exporter::exportMidiFromHub(akseq::ui::songPathString(midiPath), exportScore, plan, options,
+  if (!akseq::exporter::exportMidiFromHub(akseq::ui::songPathString(midiPath), exportScore, plan,
+                                          effectiveOptions,
                                           report, error)) {
     return false;
   }
@@ -10950,7 +10975,7 @@ bool MainWindow::exportMidiSf2Pair(const QString& midiPath, const QString& sf2Pa
     return false;
   }
   return akseq::exporter::exportSf2FromHub(akseq::ui::songPathString(sf2Path), exportScore, plan, pcm,
-                                           options, report, error);
+                                           effectiveOptions, report, error);
 }
 
 bool MainWindow::exportMidiSf2ForCheck(const QString& stem, std::vector<std::string>* report,

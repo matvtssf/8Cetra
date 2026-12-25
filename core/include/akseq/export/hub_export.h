@@ -44,6 +44,10 @@
 #include <string>
 #include <vector>
 
+namespace akseq::play {
+struct AkaoBank;
+}
+
 namespace akseq::exporter {
 
 // HOW THE SONG'S VIBRATO REACHES THE TARGET. The user named both: "the user can choose to have modulation be
@@ -220,6 +224,29 @@ struct MidiChannelWrapSummary {
 };
 [[nodiscard]] MidiChannelWrapSummary summarizeMidiChannelWrap(const hub::HubScore& score,
                                                               const MidiSf2ExportOptions& options);
+
+// REBUILD THE EXPORT'S INSTRUMENT GROUPING FROM THE BANK'S OWN INSTRUMENT LAYOUT.
+//
+// Some projections (the N64 one in particular) publish one `psx:art:<n>` per articulation with a full 0..127
+// region, because the playback engine resolves programs through the bank. That is correct for playback but loses
+// the source bank's declaration that several articulations are ONE key-mapped instrument (a guitar's pre-sampled
+// phrases, or a percussive kit). The IT writer already uses `bank.instrumentLayout`; the MIDI/SF2 export did not,
+// so every phrase became a separate preset and every program change in a phrase was repeated.
+//
+// This edits a LOCAL export copy: it appends one synthetic `psx:group:<entry>` instrument per group and remaps
+// the tracks' program changes to it. An articulation whose notes ever fall outside its layout key range stays
+// separate (the key must never select another phrase's sample); at least two playable regions are needed to group.
+// Returns the number of grouped instruments created; `report`, when given, receives one summary line.
+std::size_t applyBankInstrumentLayoutForExport(hub::HubScore* score, const play::AkaoBank& bank,
+                                               std::vector<std::string>* report = nullptr);
+
+// THE EFFECTIVE MIDI LAYOUT OPTIONS AFTER SOURCE GROUPING. When the bank grouping restored a real
+// source-instrument layout and the requested `Off` layout would put several of those instruments on one MIDI
+// channel, the writer has to restate the program before nearly every note. Use PackIdle in that one case: it
+// fits the phrases into distinct track/channel slots while keeping track panning. Every other requested option
+// (including an explicit PackIdle/MatchVolumePan/SameInstrument) is returned unchanged.
+[[nodiscard]] MidiSf2ExportOptions effectiveMidiSf2OptionsForGroupedSource(
+    const hub::HubScore& score, const MidiSf2ExportOptions& requested, bool restoredSourceGrouping);
 
 struct HubExportPlan {
   std::vector<HubExportVariant> variants;

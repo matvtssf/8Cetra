@@ -23,6 +23,8 @@
 #include "akseq/codec/n64/n64_import.h"
 #include "akseq/codec/n64/n64_set.h"
 #include "akseq/codec/n64/n64_sfx.h"
+#include "akseq/export/hub_export.h"
+#include "akseq/hub/psx_projection.h"
 #include "akseq/play/conker_aux_bus.h"
 #include "akseq/play/session_build.h"
 
@@ -578,6 +580,130 @@ void runRealRomSection(const std::filesystem::path& romPath) {
             }
           }
         }
+      }
+    }
+
+    // THE MIDI/SF2 SIDE OF THE SAME DK RAP REPORT. The N64 hub projection publishes one psx:art:N per
+    // articulation so the Player resolves programs through the bank. The MIDI/SF2 export then wrote one preset
+    // and program per sample and restated a program number inside each phrase, although the bank declares twelve
+    // source instruments (guitar phrases and pitched kit rows). Fold those groups back for the export: five
+    // groups own >=2 sample regions, the seven one-region layouts already are one instrument, and art 35 stays
+    // separate because two of its notes sit outside its layout key region.
+    {
+      n64::N64ImportOptions groupedImportOptions;
+      groupedImportOptions.sequenceIndex = 74;
+      auto dkRapForMidi = n64::importN64Set(*set, groupedImportOptions);
+      check(dkRapForMidi.ok() && dkRapForMidi->hasBank, "2: DK Rap re-imports for the MIDI/SF2 grouping gate");
+      if (!dkRapForMidi.ok()) return;
+      akseq::hub::PsxProjectionOptions hubOptions;
+      hubOptions.sourceDriver = "n64";
+      hubOptions.sourceName = "DK Rap";
+      akseq::hub::PsxProjectionResult hubProjection =
+          akseq::hub::projectPsxSequence(dkRapForMidi->sequence, &dkRapForMidi->bank, hubOptions);
+      checkEq(static_cast<long long>(hubProjection.score.instruments.size()), 115LL,
+              "2: DK Rap hub projection initially exposes 115 per-articulation instruments");
+      // Capture the sample the hub's own program selects for each note BEFORE grouping. The export plan must
+      // still resolve every one of the 1856 notes to the same sample id after the bank key-map fold.
+      std::vector<std::vector<std::string>> expectedSamples;
+      for (const akseq::hub::HubTrack& track : hubProjection.score.tracks) {
+        std::vector<const akseq::hub::HubProgramChange*> changes;
+        for (const auto& change : track.programs) changes.push_back(&change);
+        std::stable_sort(changes.begin(), changes.end(),
+                         [](const auto* a, const auto* b) { return a->tick < b->tick; });
+        std::vector<std::string> perNote;
+        for (const akseq::hub::HubNote& note : track.notes) {
+          const akseq::hub::HubProgramChange* inForce = nullptr;
+          for (const auto* change : changes) {
+            if (change->tick > note.startTick) break;
+            inForce = change;
+          }
+          if (inForce == nullptr && !changes.empty()) inForce = changes.front();
+          std::string sampleId;
+          if (inForce != nullptr) {
+            for (const auto& instrument : hubProjection.score.instruments) {
+              if (instrument.id == inForce->instrumentId && !instrument.regions.empty()) {
+                sampleId = instrument.regions.front().sample;
+                break;
+              }
+            }
+          }
+          perNote.push_back(std::move(sampleId));
+        }
+        expectedSamples.push_back(std::move(perNote));
+      }
+      std::vector<std::string> groupingReport;
+      const std::size_t groups = akseq::exporter::applyBankInstrumentLayoutForExport(
+          &hubProjection.score, dkRapForMidi->bank, &groupingReport);
+      checkEq(static_cast<long long>(groups), 5LL,
+              "2: five N64 bank layout groups fold multiple samples into one export instrument");
+      check(!groupingReport.empty(), "2: the export report names the restored bank instrument grouping");
+      akseq::exporter::MidiSf2ExportOptions midiOptions;
+      akseq::exporter::HubExportPlan midiPlan;
+      std::string planError;
+      check(akseq::exporter::buildHubExportPlan(hubProjection.score, midiOptions, &midiPlan, &planError),
+            "2: the grouped DK Rap MIDI/SF2 plan builds: " + planError);
+      std::size_t programPoints = 0;
+      for (const auto& points : midiPlan.programs) programPoints += points.size();
+      check(programPoints < 60,
+            "2: source grouping collapses 479 per-note program restatements to " +
+                std::to_string(programPoints) + " program point(s)");
+      std::size_t wrongSampleNotes = 0;
+      std::size_t noZoneNotes = 0;
+      for (std::size_t t = 0; t < midiPlan.notes.size() && t < expectedSamples.size(); ++t) {
+        for (std::size_t i = 0; i < midiPlan.notes[t].size() && i < expectedSamples[t].size(); ++i) {
+          const auto& note = midiPlan.notes[t][i];
+          if (expectedSamples[t][i].empty() || note.variant < 0 ||
+              static_cast<std::size_t>(note.variant) >= midiPlan.variants.size()) {
+            continue;
+          }
+          const int key = note.key >= 0 ? note.key
+                                        : std::clamp(static_cast<int>(std::lround(note.pitch)), 0, 127);
+          const auto& variant = midiPlan.variants[static_cast<std::size_t>(note.variant)];
+          const akseq::exporter::HubExportZone* zone = nullptr;
+          for (const auto& candidate : variant.zones) {
+            if (key >= candidate.lowKey && key <= candidate.highKey) {
+              zone = &candidate;
+              break;
+            }
+          }
+          if (zone == nullptr) {
+            ++noZoneNotes;
+          } else if (zone->sampleId != expectedSamples[t][i]) {
+            ++wrongSampleNotes;
+          }
+        }
+      }
+      checkEq(static_cast<long long>(wrongSampleNotes), 0LL,
+              "2: every DK Rap MIDI/SF2 note keeps the hub's sample after the bank grouping fold");
+      checkEq(static_cast<long long>(noZoneNotes), 0LL,
+              "2: every DK Rap MIDI/SF2 note finds its key-mapped export zone");
+      const akseq::exporter::MidiSf2ExportOptions effectiveOptions =
+          akseq::exporter::effectiveMidiSf2OptionsForGroupedSource(
+              hubProjection.score, midiOptions, groups > 0);
+      check(effectiveOptions.consolidation == akseq::exporter::ConsolidationMode::PackIdle,
+            "2: grouped N64 tracks use PackIdle instead of 1,651 shared-channel program restatements");
+      const akseq::exporter::MidiSf2ExportOptions explicitSame = [&]() {
+        akseq::exporter::MidiSf2ExportOptions o = midiOptions;
+        o.consolidation = akseq::exporter::ConsolidationMode::SameInstrument;
+        return akseq::exporter::effectiveMidiSf2OptionsForGroupedSource(hubProjection.score, o, groups > 0);
+      }();
+      check(explicitSame.consolidation == akseq::exporter::ConsolidationMode::SameInstrument,
+            "2: an explicitly chosen MIDI consolidation mode is left untouched");
+      int drumVariant = -1;
+      for (std::size_t v = 0; v < midiPlan.variants.size(); ++v) {
+        if (midiPlan.variants[v].drum) drumVariant = static_cast<int>(v);
+      }
+      check(drumVariant < 0,
+            "2: the pitched kit groups stay key-mapped melodic presets, not a truncated GM drum kit");
+      std::size_t widestVariant = 0;
+      for (const auto& variant : midiPlan.variants) {
+        widestVariant = std::max(widestVariant, variant.zones.size());
+      }
+      check(widestVariant >= 80,
+            "2: the exported kit holds >=80 key-mapped pieces in one preset (got " +
+                std::to_string(widestVariant) + ")");
+      for (const auto& variant : midiPlan.variants) {
+        check(variant.zones.size() < 128, "2: no export preset is truncated by the GM drum key ceiling");
       }
     }
 

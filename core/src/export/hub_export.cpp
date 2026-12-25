@@ -4,6 +4,7 @@
 
 #include "akseq/hub/articulation_envelope.h"
 #include "akseq/play/lfo_forms.h"
+#include "akseq/play/akao_bank.h"
 
 #include <algorithm>
 #include <array>
@@ -41,6 +42,20 @@ constexpr int kCcDataEntryLsb = 38;
 double clampValue(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 int clampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+std::optional<int> psxArticulationId(const std::string& id) {
+  static constexpr std::string_view kPrefix = "psx:art:";
+  if (id.size() <= kPrefix.size() || id.compare(0, kPrefix.size(), kPrefix) != 0) {
+    return std::nullopt;
+  }
+  int value = 0;
+  for (std::size_t i = kPrefix.size(); i < id.size(); ++i) {
+    if (id[i] < '0' || id[i] > '9') return std::nullopt;
+    value = value * 10 + static_cast<int>(id[i] - '0');
+    if (value > 100000) return std::nullopt;
+  }
+  return value;
+}
 
 // GM'S CC7/CC11 CURVE IS CONCAVE; THE N64 HUB'S GAIN IS LINEAR. A General MIDI synth applies roughly
 // gain = (cc/127)^2 to channel volume and expression, while a `sourceDriver == "n64"` HubScore states the
@@ -385,6 +400,168 @@ std::optional<ConsolidationMode> consolidationModeFromName(const std::string& na
   return std::nullopt;
 }
 
+std::size_t applyBankInstrumentLayoutForExport(hub::HubScore* score, const play::AkaoBank& bank,
+                                               std::vector<std::string>* report) {
+  if (score == nullptr || bank.instrumentLayout.empty() || bank.articulationCount() == 0) return 0;
+  const std::size_t articulations = bank.articulationCount();
+  struct LayoutSlot {
+    std::size_t entry = static_cast<std::size_t>(-1);
+    int low = 0;
+    int high = 127;
+    bool ambiguous = false;
+  };
+  std::vector<LayoutSlot> slots(articulations);
+  for (std::size_t entry = 0; entry < bank.instrumentLayout.size(); ++entry) {
+    for (const config::BankRegionLayout& region : bank.instrumentLayout[entry].regions) {
+      if (region.articulation < 0 || static_cast<std::size_t>(region.articulation) >= articulations) continue;
+      const std::size_t art = static_cast<std::size_t>(region.articulation);
+      const int low = clampInt(region.keyLow, 0, 127);
+      const int high = clampInt(region.keyHigh, low, 127);
+      LayoutSlot& slot = slots[art];
+      if (slot.entry == static_cast<std::size_t>(-1)) {
+        slot.entry = entry;
+        slot.low = low;
+        slot.high = high;
+      } else if (slot.entry != entry || slot.low != low || slot.high != high) {
+        slot.ambiguous = true;
+      }
+    }
+  }
+  std::map<int, std::size_t> instrumentOfArticulation;
+  for (std::size_t i = 0; i < score->instruments.size(); ++i) {
+    const std::optional<int> art = psxArticulationId(score->instruments[i].id);
+    if (!art.has_value() || *art < 0 || static_cast<std::size_t>(*art) >= articulations) continue;
+    instrumentOfArticulation.emplace(*art, i);
+  }
+  if (instrumentOfArticulation.empty()) return 0;
+
+  // A LAYOUT REGION IS ALSO A KEY SELECTOR. Keep an articulation out of its group if ANY of its played notes sits
+  // outside that region: folding it in would let the key select another phrase's sample for that note. The real
+  // DK Rap bank has exactly two such notes (one pitched kit row at keys 56/57 vs its 70 region); leaving that row
+  // separate preserves both the grouped source instrument and the two exceptional notes.
+  std::vector<int> outsideRegionNotes(articulations, 0);
+  for (const hub::HubTrack& track : score->tracks) {
+    std::vector<const hub::HubProgramChange*> programs;
+    programs.reserve(track.programs.size());
+    for (const hub::HubProgramChange& change : track.programs) programs.push_back(&change);
+    std::stable_sort(programs.begin(), programs.end(),
+                     [](const hub::HubProgramChange* a, const hub::HubProgramChange* b) {
+                       return a->tick < b->tick;
+                     });
+    if (programs.empty()) continue;
+    for (const hub::HubNote& note : track.notes) {
+      const hub::HubProgramChange* inForce = nullptr;
+      for (const hub::HubProgramChange* change : programs) {
+        if (change->tick > note.startTick) break;
+        inForce = change;
+      }
+      if (inForce == nullptr) inForce = programs.front();
+      const std::optional<int> art = psxArticulationId(inForce->instrumentId);
+      if (!art.has_value() || *art < 0 || static_cast<std::size_t>(*art) >= articulations) continue;
+      const LayoutSlot& slot = slots[static_cast<std::size_t>(*art)];
+      if (slot.entry == static_cast<std::size_t>(-1) || slot.ambiguous) continue;
+      const int key = clampInt(static_cast<int>(std::lround(note.pitch)), 0, 127);
+      if (key < slot.low || key > slot.high) ++outsideRegionNotes[static_cast<std::size_t>(*art)];
+    }
+  }
+
+  std::map<int, std::string> remap;
+  std::size_t groupedInstruments = 0;
+  std::size_t groupedArticulations = 0;
+  std::size_t isolatedArticulations = 0;
+  std::size_t isolatedNotes = 0;
+  for (std::size_t entry = 0; entry < bank.instrumentLayout.size(); ++entry) {
+    const config::BankInstrumentLayout& layout = bank.instrumentLayout[entry];
+    struct Candidate {
+      int articulation = -1;
+      int low = 0;
+      int high = 127;
+    };
+    std::vector<Candidate> candidates;
+    std::set<int> seenArticulations;
+    for (const config::BankRegionLayout& region : layout.regions) {
+      if (region.articulation < 0 || static_cast<std::size_t>(region.articulation) >= articulations) continue;
+      const std::size_t art = static_cast<std::size_t>(region.articulation);
+      if (!seenArticulations.insert(region.articulation).second) continue;
+      if (instrumentOfArticulation.count(region.articulation) == 0) continue;
+      if (slots[art].ambiguous || slots[art].entry != entry) continue;
+      if (outsideRegionNotes[art] > 0) {
+        ++isolatedArticulations;
+        isolatedNotes += static_cast<std::size_t>(outsideRegionNotes[art]);
+        continue;
+      }
+      const std::size_t sourceIndex = instrumentOfArticulation[region.articulation];
+      if (sourceIndex >= score->instruments.size() ||
+          score->instruments[sourceIndex].regions.size() != 1) {
+        continue;
+      }
+      const int low = clampInt(region.keyLow, 0, 127);
+      const int high = clampInt(region.keyHigh, low, 127);
+      candidates.push_back(Candidate{region.articulation, low, high});
+    }
+    if (candidates.size() < 2) continue;
+    hub::HubInstrument grouped;
+    grouped.id = "psx:group:" + std::to_string(entry);
+    grouped.name = layout.name.empty() ? ("Bank instrument " + std::to_string(entry)) : layout.name;
+    // ALWAYS A KEY-MAPPED MELODIC INSTRUMENT. The N64 layout's `drum` flag marks single-key kit slots, but the
+    // hub's single-region rows are key-tracked (the Player's `keySelectedDrum` is false), and the three DK Rap
+    // single-key groups together own 99 distinct pitched pieces - more than GM's 92 keys left from 36..127.
+    // Routing them to channel 10 merged them into one kit, dropped 55 pieces past key 127 and lost their pitch.
+    // A melodic multi-zone preset keeps every piece in one bank, with its key and root intact.
+    grouped.kind = hub::HubInstrument::Kind::Melodic;
+    grouped.gmBank = -1;
+    for (const Candidate& candidate : candidates) {
+      const std::size_t sourceIndex = instrumentOfArticulation[candidate.articulation];
+      const hub::HubInstrument& source = score->instruments[sourceIndex];
+      if (grouped.regions.empty()) {
+        // Preserve the source instrument's per-note vibrato oscillator; every articulation in a bank layout
+        // group comes from the same source instrument and states the same oscillator.
+        grouped.vibratoRateHz = source.vibratoRateHz;
+        grouped.vibratoDepthCents = source.vibratoDepthCents;
+        grouped.vibratoDelaySeconds = source.vibratoDelaySeconds;
+      }
+      hub::HubRegion region = source.regions.front();
+      region.lowKey = candidate.low;
+      region.highKey = candidate.high;
+      grouped.regions.push_back(region);
+      remap[candidate.articulation] = grouped.id;
+    }
+    score->instruments.push_back(std::move(grouped));
+    ++groupedInstruments;
+    groupedArticulations += candidates.size();
+  }
+  if (groupedInstruments == 0) return 0;
+  for (hub::HubTrack& track : score->tracks) {
+    for (hub::HubProgramChange& change : track.programs) {
+      const std::optional<int> art = psxArticulationId(change.instrumentId);
+      if (!art.has_value()) continue;
+      const auto found = remap.find(*art);
+      if (found != remap.end()) change.instrumentId = found->second;
+    }
+  }
+  if (report != nullptr) {
+    report->push_back(
+        "hub export grouping: restored " + std::to_string(groupedInstruments) +
+        " source instrument group(s) from the bank's instrument layout, folding " +
+        std::to_string(groupedArticulations) + " articulation sample(s) into " +
+        std::to_string(groupedInstruments) +
+        " key-mapped instrument(s); " + std::to_string(isolatedArticulations) + " articulation(s) / " +
+        std::to_string(isolatedNotes) +
+        " note(s) stay separate where a played key lies outside that articulation's layout region");
+  }
+  return groupedInstruments;
+}
+
+MidiSf2ExportOptions effectiveMidiSf2OptionsForGroupedSource(
+    const hub::HubScore& score, const MidiSf2ExportOptions& requested, bool restoredSourceGrouping) {
+  MidiSf2ExportOptions effective = requested;
+  if (restoredSourceGrouping && effective.consolidation == ConsolidationMode::Off &&
+      summarizeMidiChannelWrap(score, effective).wrapped) {
+    effective.consolidation = ConsolidationMode::PackIdle;
+  }
+  return effective;
+}
+
 bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& options, HubExportPlan* plan,
                         std::string* error) {
   if (plan == nullptr) {
@@ -486,8 +663,20 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
     // sounds. Without this the merged-kit zone locked every hit to the sample's root and lost the articulation's
     // own tuning (the "percussion is the wrong pitch" audit case). `soundingKey` is part of the piece signature
     // below, so two articulations that share a sample but state different pitches stay distinct pieces.
+    //
+    // THE SAME LAW AS `SdspEngine`'S `keySelectedDrum` (sdsp_engine.cpp): an instrument marked Drum is only a
+    // key-selected kit when it has a GM bank, several regions, a restricted key range, or a pitch ratio. A
+    // single full-range region with ratio 1.0 (the N64 bank's 28 DK Rap kit rows) is a PITCH-TRACKED drum row:
+    // the note's key is its sounding pitch relative to the sample root. Treating those rows as fixed-pitch kit
+    // pieces reset their `soundingKey` to the sample's root, so the SF2 keys played 22050 Hz instead of the hub's
+    // 16519 Hz and the MIDI's assigned keys lost the transposition. Write the note's own key as `soundingKey`
+    // there; the SF2 root generator then preserves `key - root = sourceKey - sampleRoot`.
+    const bool keySelectedDrum =
+        instrument->gmBank >= 0 || instrument->regions.size() > 1 ||
+        chosen->lowKey > 0 || chosen->highKey < 127 ||
+        std::fabs(chosen->pitchRatio - 1.0) > 1e-12;
     int soundingKey = sample.rootKey;
-    if (instrument->kind == hub::HubInstrument::Kind::Melodic) {
+    if (instrument->kind == hub::HubInstrument::Kind::Melodic || !keySelectedDrum) {
       soundingKey = sourceKey;
     } else {
       for (const hub::HubDrumRecord& record : instrument->drumRecords) {

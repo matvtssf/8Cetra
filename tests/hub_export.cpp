@@ -32,10 +32,13 @@ namespace fs = std::filesystem;
 using akseq::exporter::ConsolidationMode;
 using akseq::exporter::HubExportNote;
 using akseq::exporter::HubExportPlan;
+using akseq::exporter::HubExportVariant;
+using akseq::exporter::HubExportZone;
 using akseq::exporter::MidiSf2ExportOptions;
 using akseq::exporter::VibratoBake;
 using akseq::hub::HubAdsrLane;
 using akseq::hub::HubControlPoint;
+using akseq::hub::HubDrumRecord;
 using akseq::hub::HubInstrument;
 using akseq::hub::HubLevelParam;
 using akseq::hub::HubNote;
@@ -59,6 +62,11 @@ void check(bool condition, const std::string& what) {
     ++g_failures;
     std::printf("  FAIL: %s\n", what.c_str());
   }
+}
+
+void checkEq(long long actual, long long expected, const std::string& what) {
+  check(actual == expected, what + " (got " + std::to_string(actual) + ", expected " +
+                                std::to_string(expected) + ")");
 }
 
 fs::path scratchDir() {
@@ -1264,6 +1272,299 @@ void testFf8Ff9PercussionUsesDrumChannelAndKeepsPitch() {
   fs::remove(sf2Path, ec);
 }
 
+// N64 DK RAP (2026-12-25): a single-region Drum-kind row is NOT a key-selected GM kit. The N64 bank publishes
+// 28 pitched kit rows as `kind = Drum` with a 0..127 region, `pitchRatio = 1.0`, no GM bank, and one drum record
+// at the sample's root. `SdspEngine::keySelectedDrum` is false for that shape, so the source note's key still
+// transposes the sample. The export plan used to reset `soundingKey` to the sample root: all 33 DK Rap drum hits
+// then played their 22.05 kHz native samples at 22.05 kHz instead of the hub's 16.52 kHz (a +5-semitone shift),
+// and the SF2 root generator was the assigned MIDI key. Keep the source key as the sounding key; the SF2 writer
+// then derives the root that preserves `playedKey - root == sourceKey - sampleRoot`.
+void testN64SingleRegionDrumRowKeepsKeyTrackedPitch() {
+  HubScore hub = makeHub();
+  if (hub.tracks.size() < 2) return;
+  hub.provenance.sourceDriver = "n64";
+  for (HubSample& sample : hub.samples) {
+    if (sample.id == "test:mel") sample.sampleRate = 22050;
+  }
+
+  HubInstrument pitchedRow;
+  pitchedRow.id = "test:n64row";
+  pitchedRow.name = "N64 pitched kit row";
+  pitchedRow.kind = HubInstrument::Kind::Drum;
+  pitchedRow.gmBank = -1;
+  HubRegion region;
+  region.lowKey = 0;
+  region.highKey = 127;
+  region.sample = "test:mel";
+  region.volume = 1.0;
+  region.pitchRatio = 1.0;
+  pitchedRow.regions.push_back(region);
+  HubDrumRecord record;
+  record.key = 60;
+  record.sample = "test:mel";
+  record.relUnityKey = 60;
+  record.volume = 100;
+  pitchedRow.drumRecords.push_back(record);
+  hub.instruments.push_back(pitchedRow);
+
+  HubTrack& track = hub.tracks[1];
+  track.voiceKind = "melodic";
+  track.programs.clear();
+  track.notes.clear();
+  track.programs.push_back(HubProgramChange{0, 0, pitchedRow.id});
+  for (const int pitch : {36, 43}) {
+    HubNote hit;
+    hit.startTick = pitch == 36 ? 0 : 240;
+    hit.durationTicks = 60;
+    hit.pitch = static_cast<double>(pitch);
+    hit.velocity = 0.9;
+    track.notes.push_back(hit);
+  }
+  track.endTick = 480;
+
+  MidiSf2ExportOptions options;
+  HubExportPlan plan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error),
+        "the N64 pitched drum-row plan builds: " + error);
+  int drumVariant = -1;
+  for (std::size_t v = 0; v < plan.variants.size(); ++v) {
+    if (plan.variants[v].drum) drumVariant = static_cast<int>(v);
+  }
+  check(drumVariant >= 0, "the pitched row still routes to the merged bank-128 drum variant");
+  if (drumVariant < 0) return;
+  const HubExportVariant& kit = plan.variants[static_cast<std::size_t>(drumVariant)];
+  std::multiset<int> soundingKeys;
+  for (const HubExportZone& zone : kit.zones) soundingKeys.insert(zone.soundingKey);
+  check(soundingKeys.count(36) == 1 && soundingKeys.count(43) == 1,
+        "each single-region drum hit keeps its source key as its sounding key");
+  check(kit.zones.size() == 2,
+        "two pitches of the same sample become two kit pieces, not one fixed-pitch piece");
+
+  const fs::path mid = scratchDir() / "n64_pitched_drum_rows.mid";
+  std::vector<std::string> report;
+  check(akseq::exporter::exportMidiFromHub(mid.string(), hub, plan, options, &report, &error),
+        "the N64 pitched drum-row MIDI writes: " + error);
+  std::vector<std::vector<SmfEvent>> tracks;
+  int division = 0;
+  check(readSmf(mid, &tracks, &division), "the N64 pitched drum-row MIDI parses");
+  std::multiset<int> drumMidiKeys;
+  for (const auto& smfTrack : tracks) {
+    for (const SmfEvent& event : smfTrack) {
+      if (event.type == 0x90 && event.data2 > 0 && event.channel == 9) {
+        drumMidiKeys.insert(event.data1);
+      }
+    }
+  }
+  check(drumMidiKeys.size() == 2,
+        "both pitched drum-row notes reach MIDI channel 10 with assigned keys");
+  for (const HubExportNote& note : plan.notes[1]) {
+    if (note.variant == drumVariant && note.key >= 0) drumMidiKeys.erase(drumMidiKeys.find(note.key));
+  }
+  check(drumMidiKeys.empty(), "the MIDI channel-10 keys are the keys the plan assigned");
+
+  const fs::path sf2Path = scratchDir() / "n64_pitched_drum_rows.sf2";
+  std::vector<akseq::sf2::Sf2PcmSample> pcm;
+  pcm.push_back(makePcm("test:mel", "N64 pitched kit row", 60, 22050, 400));
+  check(akseq::exporter::exportSf2FromHub(sf2Path.string(), hub, plan, pcm, options, &report, &error),
+        "the N64 pitched drum-row SF2 writes: " + error);
+  const auto imported = akseq::sf2::importSf2File(sf2Path.string(), &error);
+  check(imported.has_value(), "the N64 pitched drum-row SF2 parses: " + error);
+  if (imported.has_value()) {
+    int checkedNotes = 0;
+    for (const auto& preset : imported->file.presets) {
+      if (preset.bank != 128) continue;
+      for (const auto& presetZone : preset.zones) {
+        if (presetZone.instrumentIndex < 0 ||
+            static_cast<std::size_t>(presetZone.instrumentIndex) >= imported->file.instruments.size()) {
+          continue;
+        }
+        const auto& instrument =
+            imported->file.instruments[static_cast<std::size_t>(presetZone.instrumentIndex)];
+        for (const auto& note : plan.notes[1]) {
+          if (note.variant != drumVariant || note.key < 0) continue;
+          for (const auto& zone : instrument.zones) {
+            if (note.key < zone.keyLow || note.key > zone.keyHigh) continue;
+            if (zone.sampleIndex < 0 ||
+                static_cast<std::size_t>(zone.sampleIndex) >= imported->file.samples.size()) {
+              continue;
+            }
+            const int sampleRoot =
+                imported->file.samples[static_cast<std::size_t>(zone.sampleIndex)].unityKey;
+            const int playedRoot = zone.rootKey >= 0 ? zone.rootKey : sampleRoot;
+            const int expectedSounding = static_cast<int>(std::lround(note.pitch));
+            check(note.key - playedRoot == expectedSounding - sampleRoot,
+                  "the SF2 root preserves the pitched row's key-relative playback rate");
+            ++checkedNotes;
+          }
+        }
+      }
+    }
+    check(checkedNotes == 2, "both N64 drum-row notes have a checked SF2 zone (found " +
+                                 std::to_string(checkedNotes) + ")");
+  }
+  std::error_code ec;
+  fs::remove(mid, ec);
+  fs::remove(sf2Path, ec);
+}
+
+// N64 DK RAP (2026-12-25): the N64 hub projection publishes one `psx:art:N` per articulation (full 0..127
+// region) because the Player resolves programs through the bank. That is right for playback, but it loses the
+// bank's instrumentLayout, so MIDI/SF2 wrote a preset and a program per sample and repeatedly restated program
+// numbers inside a phrase. `applyBankInstrumentLayoutForExport` folds the bank's group regions into one export
+// instrument and remaps the program timeline. These two notes are a guitar's pre-sampled phrases at keys 60/64:
+// they must share one preset with two key zones, not become two programs. A later note whose key lies outside
+// its region must stay separate so the key cannot select the wrong phrase.
+void testBankInstrumentLayoutGroupsMidiSf2Preset() {
+  auto makeGroupedHub = []() {
+    HubScore hub;
+    hub.provenance.sourceDriver = "n64";
+    hub.provenance.sourceName = "grouped guitar phrases";
+    hub.timing.ticksPerQuarter = 480;
+    hub.timing.lengthTicks = 480;
+    hub.timing.tempoMap.push_back({0, 120.0});
+    hub.timing.meterMap.push_back({0, 4, 4});
+    HubSample first;
+    first.id = "psx:smp:0";
+    first.name = "Guitar phrase C";
+    first.encoding = "pcm_s16";
+    first.sampleRate = 22050;
+    first.rootKey = 60;
+    HubSample second = first;
+    second.id = "psx:smp:1";
+    second.name = "Guitar phrase E";
+    second.rootKey = 64;
+    hub.samples = {first, second};
+    for (int i = 0; i < 2; ++i) {
+      HubInstrument instrument;
+      instrument.id = "psx:art:" + std::to_string(i);
+      instrument.name = i == 0 ? "Guitar phrase C" : "Guitar phrase E";
+      instrument.kind = HubInstrument::Kind::Melodic;
+      HubRegion region;
+      region.lowKey = 0;
+      region.highKey = 127;
+      region.sample = "psx:smp:" + std::to_string(i);
+      region.volume = 1.0;
+      region.pitchRatio = 1.0;
+      instrument.regions.push_back(region);
+      hub.instruments.push_back(std::move(instrument));
+    }
+    HubTrack track;
+    track.id = 0;
+    track.voiceKind = "melodic";
+    track.endTick = 480;
+    track.programs.push_back(HubProgramChange{0, 0, "psx:art:0"});
+    track.programs.push_back(HubProgramChange{240, 1, "psx:art:1"});
+    HubNote low;
+    low.startTick = 0;
+    low.durationTicks = 120;
+    low.pitch = 60;
+    low.velocity = 1.0;
+    track.notes.push_back(low);
+    HubNote high;
+    high.startTick = 240;
+    high.durationTicks = 120;
+    high.pitch = 64;
+    high.velocity = 1.0;
+    track.notes.push_back(high);
+    hub.tracks.push_back(std::move(track));
+    return hub;
+  };
+
+  akseq::play::AkaoBank bank;
+  bank.articulations.resize(2);
+  akseq::config::BankInstrumentLayout group;
+  group.name = "Guitar phrases";
+  group.drum = false;
+  akseq::config::BankRegionLayout a;
+  a.articulation = 0;
+  a.keyLow = 60;
+  a.keyHigh = 63;
+  akseq::config::BankRegionLayout b;
+  b.articulation = 1;
+  b.keyLow = 64;
+  b.keyHigh = 67;
+  group.regions = {a, b};
+  bank.instrumentLayout.push_back(group);
+
+  HubScore hub = makeGroupedHub();
+  std::vector<std::string> report;
+  checkEq(static_cast<long long>(akseq::exporter::applyBankInstrumentLayoutForExport(&hub, bank, &report)), 1LL,
+          "the bank layout restores one guitar-phrase instrument");
+  const HubInstrument* grouped = nullptr;
+  for (const HubInstrument& instrument : hub.instruments) {
+    if (instrument.id == "psx:group:0") grouped = &instrument;
+  }
+  check(grouped != nullptr, "the grouped export instrument exists");
+  if (grouped != nullptr) {
+    checkEq(static_cast<long long>(grouped->regions.size()), 2LL,
+            "the grouped instrument owns both pre-sampled phrase regions");
+    checkEq(grouped->regions[0].lowKey, 60, "the first phrase keeps its layout key range start");
+    checkEq(grouped->regions[0].highKey, 63, "the first phrase keeps its layout key range end");
+    checkEq(grouped->regions[1].lowKey, 64, "the second phrase keeps its layout key range start");
+    checkEq(grouped->regions[1].highKey, 67, "the second phrase keeps its layout key range end");
+  }
+  bool remapped = true;
+  for (const HubProgramChange& change : hub.tracks[0].programs) {
+    remapped = remapped && change.instrumentId == "psx:group:0";
+  }
+  check(remapped, "every phrase program change now selects the grouped instrument");
+  bool groupingReported = false;
+  for (const std::string& line : report) {
+    groupingReported = groupingReported || line.find("restored 1 source instrument group") != std::string::npos;
+  }
+  check(groupingReported, "the export report names the restored source-instrument grouping");
+
+  MidiSf2ExportOptions options;
+  HubExportPlan plan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error),
+        "the grouped guitar plan builds: " + error);
+  checkEq(static_cast<long long>(plan.variants.size()), 1LL,
+          "both phrases share one SF2 preset instead of one program per sample");
+  checkEq(static_cast<long long>(plan.variants[0].zones.size()), 2LL,
+          "the one preset carries both key-mapped phrase zones");
+  checkEq(static_cast<long long>(plan.programs[0].size()), 1LL,
+          "the track no longer restates a different program for each phrase");
+  checkEq(static_cast<long long>(plan.notes[0][0].key), -1LL,
+          "a melodic phrase note keeps its own source key instead of a kit-assigned key");
+
+  const fs::path mid = scratchDir() / "grouped_guitar_phrases.mid";
+  check(akseq::exporter::exportMidiFromHub(mid.string(), hub, plan, options, &report, &error),
+        "the grouped guitar MIDI writes: " + error);
+  std::vector<std::vector<SmfEvent>> smf;
+  int division = 0;
+  check(readSmf(mid, &smf, &division), "the grouped guitar MIDI parses");
+  int midiNotes = 0;
+  int programChanges = 0;
+  for (const auto& track : smf) {
+    for (const SmfEvent& event : track) {
+      if (event.type == 0x90 && event.data2 > 0) ++midiNotes;
+      if (event.type == 0xC0) ++programChanges;
+    }
+  }
+  checkEq(midiNotes, 2, "the grouped guitar MIDI still carries both notes");
+  checkEq(programChanges, 1, "the grouped guitar MIDI states its one program once");
+
+  // THE OUTLIER: move a third note into the second phrase's program at key 70, outside its 64..67 layout region.
+  // The helper must leave both articulations ungrouped rather than let key 70 select the wrong phrase.
+  HubScore outlier = makeGroupedHub();
+  HubNote stray;
+  stray.startTick = 360;
+  stray.durationTicks = 60;
+  stray.pitch = 70;
+  stray.velocity = 1.0;
+  outlier.tracks[0].notes.push_back(stray);
+  outlier.tracks[0].endTick = 480;
+  checkEq(static_cast<long long>(akseq::exporter::applyBankInstrumentLayoutForExport(&outlier, bank)), 0LL,
+          "a key outside its layout region prevents unsafe grouping");
+  check(outlier.tracks[0].programs[0].instrumentId == "psx:art:0" &&
+            outlier.tracks[0].programs[1].instrumentId == "psx:art:1",
+        "the outlier leaves the original program-to-sample route intact");
+  std::error_code ec;
+  fs::remove(mid, ec);
+}
+
 // A DIVE DEEPER THAN THE OPTION MUST STILL EXPORT AS ITSELF (2026-12-01, docs/229's defect class). The writer
 // used to scale every wheel value by the caller's fixed 12 semitones and clamp anything wider, so a source slide
 // of 19 semitones came out flattened — the same song reacting differently depending on an option that is not part
@@ -2178,6 +2479,8 @@ int main() {
   testMatchVolumePanMergesOnlyMatchingMixes();
   testVibratoResetsPerNoteAndHoldsTheDelay();
   testVibratoAkakaoRampAndPitchWheelReset();
+  testN64SingleRegionDrumRowKeepsKeyTrackedPitch();
+  testBankInstrumentLayoutGroupsMidiSf2Preset();
   testFf8Ff9PercussionUsesDrumChannelAndKeepsPitch();
   testWideSlideRaisesTheBendRangeInsteadOfBeingClamped();
   testVelocityLayersSurviveAsZones();
@@ -2188,4 +2491,3 @@ int main() {
   std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
-
