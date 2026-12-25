@@ -862,7 +862,7 @@ Result<BrsarSummary> parseBrsar(std::span<const std::uint8_t> bytes, std::size_t
                                        "the BRSAR section table does not name SYMB/INFO/FILE where it points",
                                        symbOffset));
   }
-  if (infoSize < 0x28 || fileSectionSize < 0x20) {
+  if (symbSize < 12 || infoSize < 0x28 || fileSectionSize < 0x20) {
     return failed<BrsarSummary>(refuse(Code::CorruptHeader, "a BRSAR section is smaller than its header",
                                        infoOffset));
   }

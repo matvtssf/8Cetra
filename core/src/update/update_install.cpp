@@ -248,14 +248,22 @@ bool isRunnable64BitExecutable(const std::filesystem::path& path) {
 
 }  // namespace
 
-std::filesystem::path stagingDirFor(const std::filesystem::path& appDir, std::string_view version) {
+std::string sanitizeVersionComponent(std::string_view version) {
   std::string safeVersion(version);
   for (char& c : safeVersion) {
-    const bool keep = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '_';
+    const bool keep = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      c == '.' || c == '-' || c == '_';
     if (!keep) c = '_';
   }
-  if (safeVersion.empty()) safeVersion = "next";
-  return appDir.parent_path() / (akseq::base::pathText(appDir.filename()) + ".update-" + safeVersion);
+  if (safeVersion.empty() || safeVersion == "." || safeVersion == ".." ||
+      safeVersion.find("..") != std::string::npos) {
+    safeVersion = "next";
+  }
+  return safeVersion;
+}
+
+std::filesystem::path stagingDirFor(const std::filesystem::path& appDir, std::string_view version) {
+  return appDir.parent_path() / (akseq::base::pathText(appDir.filename()) + ".update-" + sanitizeVersionComponent(version));
 }
 
 bool appDirIsWritable(const std::filesystem::path& appDir, std::string* why) {
@@ -472,14 +480,55 @@ bool validateStagedPayload(const std::filesystem::path& stagingDir, std::string_
     }
     return false;
   }
+  // BEFORE probing or executing anything, verify expectedVersion and all manifest file hashes so no
+  // tampered executable is ever launched.
+  Version expected;
+  if (!parseVersion(expectedVersion, &expected)) {
+    if (detail != nullptr) *detail = "cannot parse expected version '" + std::string(expectedVersion) + "'";
+    return false;
+  }
+  std::size_t verified = 0;
+  if (manifest != nullptr) {
+    if (!manifest->version.empty()) {
+      Version manifestVersion;
+      if (parseVersion(manifest->version, &manifestVersion)) {
+        if (manifestVersion.major != expected.major || manifestVersion.minor != expected.minor ||
+            manifestVersion.patch != expected.patch) {
+          if (detail != nullptr) {
+            *detail = "the package manifest is for version " + manifest->version + ", not " + std::string(expectedVersion);
+          }
+          return false;
+        }
+      }
+    }
+    for (const PackageManifest::File& file : manifest->files) {
+      const std::filesystem::path relative = std::filesystem::path(file.path);
+      if (relative.is_absolute() || pathHasTraversal(relative)) {
+        if (detail != nullptr) *detail = "the package manifest contains an unsafe path: " + file.path;
+        return false;
+      }
+      const std::filesystem::path staged = stagingDir / relative;
+      if (!std::filesystem::is_regular_file(staged, ec)) {
+        if (detail != nullptr) *detail = "the update package is missing " + file.path;
+        return false;
+      }
+      if (!file.sha256.empty()) {
+        std::string mismatch;
+        if (!verifyFileSha256(staged, file.sha256, &mismatch)) {
+          if (detail != nullptr) *detail = mismatch;
+          return false;
+        }
+      }
+      ++verified;
+    }
+  }
   const std::string probed = probeExeVersion(exe);
   if (probed.empty()) {
     if (detail != nullptr) *detail = "the updated 8Cetra.exe could not be run to confirm its version";
     return false;
   }
-  Version expected;
   Version actual;
-  if (!parseVersion(expectedVersion, &expected) || !parseVersion(probed, &actual)) {
+  if (!parseVersion(probed, &actual)) {
     if (detail != nullptr) *detail = "cannot compare versions: expected '" + std::string(expectedVersion) + "', probed '" + probed + "'";
     return false;
   }
@@ -492,39 +541,6 @@ bool validateStagedPayload(const std::filesystem::path& stagingDir, std::string_
   if (manifest == nullptr) {
     if (detail != nullptr) *detail = "no package manifest was published; the version check passed";
     return true;
-  }
-  if (!manifest->version.empty()) {
-    Version manifestVersion;
-    if (parseVersion(manifest->version, &manifestVersion)) {
-      if (manifestVersion.major != expected.major || manifestVersion.minor != expected.minor ||
-          manifestVersion.patch != expected.patch) {
-        if (detail != nullptr) {
-          *detail = "the package manifest is for version " + manifest->version + ", not " + std::string(expectedVersion);
-        }
-        return false;
-      }
-    }
-  }
-  std::size_t verified = 0;
-  for (const PackageManifest::File& file : manifest->files) {
-    const std::filesystem::path relative = std::filesystem::path(file.path);
-    if (relative.is_absolute() || pathHasTraversal(relative)) {
-      if (detail != nullptr) *detail = "the package manifest contains an unsafe path: " + file.path;
-      return false;
-    }
-    const std::filesystem::path staged = stagingDir / relative;
-    if (!std::filesystem::is_regular_file(staged, ec)) {
-      if (detail != nullptr) *detail = "the update package is missing " + file.path;
-      return false;
-    }
-    if (!file.sha256.empty()) {
-      std::string mismatch;
-      if (!verifyFileSha256(staged, file.sha256, &mismatch)) {
-        if (detail != nullptr) *detail = mismatch;
-        return false;
-      }
-    }
-    ++verified;
   }
   if (detail != nullptr) *detail = std::to_string(verified) + " packaged file(s) verified";
   return true;

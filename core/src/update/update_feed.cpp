@@ -80,6 +80,16 @@ bool isHex64(std::string_view text) {
   return isHex64(lowered) ? lowered : std::string();
 }
 
+[[nodiscard]] bool isSafeAssetName(std::string_view name) {
+  if (name.empty() || name == "." || name == "..") return false;
+  if (name.find("..") != std::string_view::npos) return false;
+  for (const char c : name) {
+    const auto byte = static_cast<unsigned char>(c);
+    if (byte < 0x20u || c == '/' || c == '\\' || c == ':') return false;
+  }
+  return true;
+}
+
 [[nodiscard]] std::string basenameOf(std::string_view url) {
   // BOTH SEPARATORS, because a static/local feed names a file and Windows paths use '\\'. Splitting only on '/'
   // made the "name" of a local package the whole absolute path -- and the installer then joined that name onto
@@ -159,9 +169,11 @@ bool parseVersion(std::string_view text, Version* out) {
     return false;  // e.g. "1.2.3.4" or "1.2.x" -- not a version this comparison can order
   }
   for (const char c : out->stage) {
-    const unsigned char byte = static_cast<unsigned char>(c);
-    if (byte < 0x20u) return false;
+    const bool safe = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      c == '.' || c == '-' || c == '_' || c == ' ';
+    if (!safe) return false;
   }
+  if (out->stage.find("..") != std::string::npos) return false;
   out->prerelease = !out->stage.empty() && out->stage != "release" && out->stage != "stable";
   return true;
 }
@@ -282,6 +294,10 @@ bool parseReleaseFeed(std::string_view body, ReleaseInfo* out, std::string* erro
         continue;  // an asset entry with no URL is not an asset
       }
       if (asset.name.empty()) asset.name = basenameOf(asset.url);
+      if (!isSafeAssetName(asset.name)) {
+        if (error != nullptr) *error = "feed: unsafe asset name '" + asset.name + "'";
+        return false;
+      }
       (void)element.findUint64("size", &asset.size);
       std::string digest;
       if (element.findString("sha256", &digest)) {
@@ -303,6 +319,10 @@ bool parseReleaseFeed(std::string_view body, ReleaseInfo* out, std::string* erro
       zip.url = zipUrl;
       zip.name = basenameOf(zipUrl);
       if (zip.name.empty()) zip.name = "8Cetra-" + out->version.string() + "-win64.zip";
+      if (!isSafeAssetName(zip.name)) {
+        if (error != nullptr) *error = "feed: unsafe package asset name '" + zip.name + "'";
+        return false;
+      }
       std::string hash;
       if (root.findString("zip_sha256", &hash) || root.findString("sha256", &hash)) {
         zip.sha256 = sha256FromDigest(hash);
@@ -315,6 +335,10 @@ bool parseReleaseFeed(std::string_view body, ReleaseInfo* out, std::string* erro
       checksum.url = checksumUrl;
       checksum.name = basenameOf(checksumUrl);
       if (checksum.name.empty()) checksum.name = "8Cetra-" + out->version.string() + "-win64.zip.sha256";
+      if (!isSafeAssetName(checksum.name)) {
+        if (error != nullptr) *error = "feed: unsafe checksum asset name '" + checksum.name + "'";
+        return false;
+      }
       out->assets.push_back(std::move(checksum));
     }
     std::string manifestUrl;

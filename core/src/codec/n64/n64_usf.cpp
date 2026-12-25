@@ -336,6 +336,15 @@ struct Payload {
   std::vector<Chunk> stateChunks;
 };
 
+bool isSafeSiblingLibName(std::string_view lib) noexcept {
+  if (lib.empty() || lib == "." || lib == "..") return false;
+  if (lib.find("..") != std::string_view::npos) return false;
+  for (const char c : lib) {
+    if (static_cast<unsigned char>(c) < 0x20u || c == '/' || c == '\\' || c == ':') return false;
+  }
+  return true;
+}
+
 Result<Container> readContainerChain(const std::filesystem::path& path, int maxDepth, int depth,
                                      std::vector<Container>* order) {
   if (depth > maxDepth)
@@ -345,8 +354,7 @@ Result<Container> readContainerChain(const std::filesystem::path& path, int maxD
   if (!container.ok()) return container;
   const std::string* lib = container.value.tags.find("_lib");
   if (lib != nullptr) {
-    if (lib->empty() || lib->find('/') != std::string::npos || lib->find('\\') != std::string::npos ||
-        lib->find("..") != std::string::npos || (*lib)[0] == ':')
+    if (!isSafeSiblingLibName(*lib))
       return fail<Container>(Code::BadSignature,
                              "USF: " + path.string() + " has _lib=" + *lib +
                                  "; a _lib value must be a bare sibling file name");
@@ -2834,7 +2842,7 @@ std::vector<std::filesystem::path> listSongFiles(const std::filesystem::path& fo
 // The library a miniUSF resolves to: its `_lib` sibling, or the file itself (a self-contained USF).
 std::filesystem::path resolvedLibraryPath(const Container& mini) {
   const std::string* lib = mini.tags.find("_lib");
-  if (lib == nullptr || lib->empty()) return mini.path;
+  if (lib == nullptr || !isSafeSiblingLibName(*lib)) return mini.path;
   return mini.path.parent_path() / *lib;
 }
 

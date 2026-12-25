@@ -9,6 +9,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <utility>
 #include <vector>
@@ -252,6 +253,9 @@ class RvzDiscImage final : public GcDiscImage {
       // The measured WIT/Dolphin quirk: the first raw range starts at 0x80 with a size that omits that
       // prefix; round the offset down instead of special-casing it (the Python extraction validated this).
       if (range.offset > 0 && range.offset < 0x8000) {
+        if (range.size > std::numeric_limits<std::uint64_t>::max() - range.offset) {
+          return fail(Code::CorruptHeader, "an RVZ raw-data range size overflows");
+        }
         range.size += range.offset;
         range.offset = 0;
       }
@@ -305,6 +309,9 @@ class RvzDiscImage final : public GcDiscImage {
       std::vector<std::uint8_t> stored(storedSize);
       if (!readAt(group.offset, stored)) return {.error = fail(Code::Io, "could not read an RVZ chunk")};
       if (compressed) {
+        if (group.packedSize > kRvzMaxChunkSize) {
+          return {.error = fail(Code::CorruptHeader, "RVZ chunk packed size exceeds limit")};
+        }
         const std::size_t cap = std::max<std::size_t>(group.packedSize, dataSize);
         auto inflated = zstdDecompress(stored, cap);
         if (!inflated.ok()) return {.error = inflated.error};
@@ -376,7 +383,7 @@ class RvzDiscImage final : public GcDiscImage {
         }
       }
       std::size_t produced = 0;
-      while (produced < size) {
+      while (produced < size && out.size() < outSize) {
         const std::uint32_t word = buf[position];
         const std::uint8_t bytes[4] = {static_cast<std::uint8_t>((word >> 24) & 0xFFu),
                                        static_cast<std::uint8_t>((word >> 18) & 0xFFu),

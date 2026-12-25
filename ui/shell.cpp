@@ -5092,9 +5092,7 @@ void MainWindow::buildUi() {
     reloadUiTheme();
   });
   const QStringList watchCandidates = {
-      QDir::current().filePath(QStringLiteral("theme.qss")),
-      QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("theme.qss")),
-      QDir::current().filePath(QStringLiteral("scratch/live_theme.qss"))
+      QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("theme.qss"))
   };
   for (const QString& path : watchCandidates) {
     if (QFile::exists(path)) {
@@ -5427,9 +5425,7 @@ void MainWindow::reloadUiTheme() {
   applyTheme();
 
   const QStringList candidates = {
-      QDir::current().filePath(QStringLiteral("theme.qss")),
-      QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("theme.qss")),
-      QDir::current().filePath(QStringLiteral("scratch/live_theme.qss"))
+      QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("theme.qss"))
   };
   for (const QString& path : candidates) {
     if (QFile::exists(path)) {
@@ -5457,7 +5453,9 @@ void MainWindow::reloadUiTheme() {
 }
 
 void MainWindow::restartApplication() {
-  const QString statePath = QDir::temp().filePath(QStringLiteral("8cetra_session_restore.txt"));
+  const QString appDataDir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+  QDir().mkpath(appDataDir);
+  const QString statePath = QDir(appDataDir).filePath(QStringLiteral("session_restore.txt"));
   QFile file(statePath);
   if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
     QTextStream out(&file);
@@ -5477,7 +5475,8 @@ void MainWindow::restartApplication() {
 }
 
 bool MainWindow::restoreRestartSession() {
-  const QString statePath = QDir::temp().filePath(QStringLiteral("8cetra_session_restore.txt"));
+  const QString appDataDir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+  const QString statePath = QDir(appDataDir).filePath(QStringLiteral("session_restore.txt"));
   if (!QFile::exists(statePath)) return false;
 
   QFile file(statePath);
@@ -46924,15 +46923,15 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
       std::error_code ec;
       const std::filesystem::path dir = outputDir("shots");
       std::filesystem::create_directories(dir, ec);
-      // THE DIRECTORY IS NOT CREATED BY `create_directories` ABOVE FOR THE DEFAULT: that call ran on a
-      // path that does not exist yet, and `ofstream`/`QPixmap::save` will not make one. MEASURED as
-      // "could not write the screenshot" for the default path while an explicit path worked.
-      std::filesystem::create_directories(dir, ec);
       if (ec) {
         *error = "cannot create the screenshot directory " + akseq::ui::pathUtf8(dir) + ": " + ec.message();
         return false;
       }
       path = akseq::ui::pathUtf8(dir / ("shot-" + std::to_string(QDateTime::currentMSecsSinceEpoch()) + ".png"));
+    } else {
+      std::filesystem::path resolved;
+      if (!validateMcpOutputPath(path, "shots", ".png", &resolved, error)) return false;
+      path = akseq::ui::pathUtf8(resolved);
     }
     QPixmap shot = w_->grab();
     double cropX = 0.0;
@@ -46948,7 +46947,7 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
     std::string o = "{";
     o += "\"saved\":";
     o += saved ? "true" : "false";
-    o += ",\"path\":\"" + path + "\",";
+    o += ",\"path\":\"" + jsonEscapeLocal(path) + "\",";
     o += "\"width\":" + std::to_string(shot.width()) + ",";
     o += "\"height\":" + std::to_string(shot.height()) + ",";
     o += "\"device_pixel_ratio\":" + std::to_string(w_->devicePixelRatioF());
@@ -47243,6 +47242,11 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
       *error = "give a WAV 'path'";
       return false;
     }
+    {
+      std::filesystem::path resolved;
+      if (!validateMcpOutputPath(path, "render", ".wav", &resolved, error)) return false;
+      path = akseq::ui::pathUtf8(resolved);
+    }
     double seconds = 5.0;
     (void)argNum2(args, "seconds", &seconds);
     seconds = std::clamp(seconds, 0.1, 60.0);
@@ -47517,12 +47521,15 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
       std::error_code ec;
       const std::filesystem::path dir = outputDir("render");
       std::filesystem::create_directories(dir, ec);
-      std::filesystem::create_directories(dir, ec);
       if (ec) {
         *error = "cannot create the render directory " + akseq::ui::pathUtf8(dir) + ": " + ec.message();
         return false;
       }
       path = akseq::ui::pathUtf8(dir / ("render-" + std::to_string(QDateTime::currentMSecsSinceEpoch()) + ".wav"));
+    } else {
+      std::filesystem::path resolved;
+      if (!validateMcpOutputPath(path, "render", ".wav", &resolved, error)) return false;
+      path = akseq::ui::pathUtf8(resolved);
     }
     // THE MUTE MASK, finally honoured: bit N = track N muted, so a caller can render one track's audio
     // alone. Absent stays 0 (nothing muted), which is every existing caller's behaviour unchanged.
@@ -47834,12 +47841,15 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
     std::error_code ec;
     std::filesystem::create_directories(outDir, ec);
     const std::filesystem::path jsonl = outDir / "oracle.jsonl";
-    const QString command = QStringLiteral("pwsh -NoProfile -File \"%1\" -Psf \"%2\" -Out \"%3\"")
-                                .arg(akseq::ui::pathText(script),
-                                     QString::fromStdString(path),
-                                     akseq::ui::pathText(jsonl));
     QProcess process;
-    process.start(command);
+    process.start(QStringLiteral("pwsh"),
+                  QStringList{QStringLiteral("-NoProfile"),
+                              QStringLiteral("-File"),
+                              akseq::ui::pathText(script),
+                              QStringLiteral("-Psf"),
+                              QString::fromStdString(path),
+                              QStringLiteral("-Out"),
+                              akseq::ui::pathText(jsonl)});
     if (!process.waitForStarted(10000)) {
       *error = "the oracle trace process could not start";
       return false;
@@ -47873,11 +47883,20 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
       *error = "give 'name': the ctest test name, e.g. gate_mcp_transport";
       return false;
     }
-    // AN ALLOW-LIST, because a tool that can run any process is not a debug seam. Only `gate_*` names are
-    // accepted, so this cannot be turned into an arbitrary command runner.
-    if (name.rfind("gate_", 0) != 0) {
-      *error = "'" + name + "' is not a gate: only names beginning with 'gate_' are accepted, so this tool "
-                             "cannot run arbitrary commands";
+    // AN ALLOW-LIST, because a tool that can run any process is not a debug seam. Only `gate_` names
+    // composed of safe identifier characters are accepted, so this cannot inject regex metacharacters or
+    // run arbitrary commands.
+    bool validGateName = name.rfind("gate_", 0) == 0 && name.size() > 5 && name.size() <= 128;
+    for (const char c : name) {
+      const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                      c == '_' || c == '-';
+      if (!ok) {
+        validGateName = false;
+        break;
+      }
+    }
+    if (!validGateName) {
+      *error = "'" + name + "' is not a valid gate name: only 'gate_' followed by [A-Za-z0-9_-] is accepted";
       return false;
     }
     // AUDIT UI-18: look for ctest instead of naming one machine's Visual Studio install. Search the
@@ -48062,6 +48081,58 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
     const std::filesystem::path dir = repoRoot() / "scratch" / "mcp" / leaf;
     std::filesystem::create_directories(dir, ec);
     return dir;
+  }
+
+  // Confine caller-supplied MCP output paths to scratch/mcp/<leaf>, scratch/, or %TEMP% with the expected
+  // file extension, so a loopback client cannot overwrite arbitrary files elsewhere on disk.
+  [[nodiscard]] bool validateMcpOutputPath(const std::string& requested, const char* leaf,
+                                           const std::string& requiredExt,
+                                           std::filesystem::path* resolved, std::string* error) const {
+    if (requested.empty()) {
+      *error = "output path must not be empty";
+      return false;
+    }
+    std::error_code ec;
+    const std::filesystem::path raw(requested);
+    std::string ext = akseq::ui::pathUtf8(raw.extension());
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (ext != requiredExt) {
+      *error = "output path must have extension " + requiredExt;
+      return false;
+    }
+    const std::filesystem::path canon = std::filesystem::weakly_canonical(raw, ec);
+    if (ec) {
+      *error = "could not resolve output path: " + requested;
+      return false;
+    }
+    const auto isUnder = [](const std::filesystem::path& candidate, const std::filesystem::path& root) {
+      std::error_code rEc;
+      const std::filesystem::path canonRoot = std::filesystem::weakly_canonical(root, rEc);
+      if (rEc || canonRoot.empty()) return false;
+      auto rIt = canonRoot.begin();
+      auto cIt = candidate.begin();
+      for (; rIt != canonRoot.end(); ++rIt, ++cIt) {
+        if (cIt == candidate.end()) return false;
+#ifdef _WIN32
+        std::string a = akseq::ui::pathUtf8(*rIt);
+        std::string b = akseq::ui::pathUtf8(*cIt);
+        for (char& ch : a) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        for (char& ch : b) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (a != b) return false;
+#else
+        if (*rIt != *cIt) return false;
+#endif
+      }
+      return true;
+    };
+    const std::filesystem::path tempDir = std::filesystem::temp_directory_path(ec);
+    if (isUnder(canon, outputDir(leaf)) || isUnder(canon, repoRoot() / "scratch") ||
+        (!ec && isUnder(canon, tempDir))) {
+      *resolved = canon;
+      return true;
+    }
+    *error = "refusing to write outside scratch/ or the system temp directory: " + requested;
+    return false;
   }
 
   // THE IMAGE THE LOADED SONG WAS DECODED FROM. `MainWindow::flattened_` is the editor's copy and is EMPTY

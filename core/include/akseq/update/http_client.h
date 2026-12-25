@@ -29,6 +29,7 @@ using ProgressFn = std::function<bool(std::uint64_t received, std::uint64_t tota
 // A feed source is either an https URL or a local filesystem path (also `file://`). The local form is what
 // makes the whole self-update path testable, and it is what `--update-source` points at while the release
 // repository is still private.
+[[nodiscard]] bool isUncOrNetworkPath(std::string_view source);
 [[nodiscard]] bool sourceIsLocal(std::string_view source);
 [[nodiscard]] std::string_view schemeOf(std::string_view source);
 

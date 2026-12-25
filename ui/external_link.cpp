@@ -30,6 +30,11 @@ bool processIsElevated() {
 #endif
 }
 
-bool openExternalUrl(const QUrl& url) { return QDesktopServices::openUrl(url); }
+bool openExternalUrl(const QUrl& url) {
+  if (!url.isValid()) return false;
+  const QString scheme = url.scheme().toLower();
+  if (scheme != QStringLiteral("https") && scheme != QStringLiteral("http")) return false;
+  return QDesktopServices::openUrl(url);
+}
 
 }  // namespace akseq::ui

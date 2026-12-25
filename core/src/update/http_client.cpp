@@ -117,6 +117,38 @@ ParsedUrl parseUrl(const std::wstring& url) {
   return parsed;
 }
 
+bool isAllowedRemoteUpdateHost(std::wstring_view host) {
+  std::wstring lowered(host);
+  for (wchar_t& c : lowered) {
+    if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+  }
+  while (!lowered.empty() && lowered.back() == L'.') lowered.pop_back();
+  if (lowered == L"api.github.com" || lowered == L"github.com" ||
+      lowered == L"objects.githubusercontent.com" ||
+      lowered == L"release-assets.githubusercontent.com") {
+    return true;
+  }
+  constexpr std::wstring_view kSuffix = L".githubusercontent.com";
+  return lowered.size() > kSuffix.size() &&
+         lowered.compare(lowered.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0;
+}
+
+bool queryFinalRequestUrl(HINTERNET request, std::wstring* outUrl) {
+  if (outUrl == nullptr) return false;
+  outUrl->clear();
+  DWORD byteLen = 0;
+  if (WinHttpQueryOption(request, WINHTTP_OPTION_URL, nullptr, &byteLen)) return false;
+  if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || byteLen < sizeof(wchar_t) || byteLen > 65536) {
+    return false;
+  }
+  std::wstring buf(byteLen / sizeof(wchar_t), L'\0');
+  if (!WinHttpQueryOption(request, WINHTTP_OPTION_URL, buf.data(), &byteLen)) return false;
+  const std::size_t nul = buf.find(L'\0');
+  if (nul != std::wstring::npos) buf.resize(nul);
+  *outUrl = std::move(buf);
+  return !outUrl->empty();
+}
+
 // The session and request half shared by fetchText/downloadUrl. On success the caller owns `request` and
 // must close it; on failure `error` names the stage.
 bool openRequest(std::string_view urlText, WinHttpHandle* session, WinHttpHandle* request, std::string* error) {
@@ -134,6 +166,10 @@ bool openRequest(std::string_view urlText, WinHttpHandle* session, WinHttpHandle
   // downgrading, because the payload is executable. (Local-file sources never reach this function.)
   if (!parsed.secure) {
     if (error != nullptr) *error = "refusing to download over plain http: " + std::string(urlText);
+    return false;
+  }
+  if (!isAllowedRemoteUpdateHost(parsed.host)) {
+    if (error != nullptr) *error = "refusing to contact untrusted update host: " + toUtf8(parsed.host);
     return false;
   }
 
@@ -167,6 +203,16 @@ bool openRequest(std::string_view urlText, WinHttpHandle* session, WinHttpHandle
   }
   if (!WinHttpReceiveResponse(opened.handle, nullptr)) {
     if (error != nullptr) *error = "the server did not answer: " + windowsErrorText(GetLastError());
+    return false;
+  }
+  std::wstring finalUrl;
+  if (!queryFinalRequestUrl(opened.handle, &finalUrl)) {
+    if (error != nullptr) *error = "could not verify the final update URL after redirects";
+    return false;
+  }
+  const ParsedUrl finalParsed = parseUrl(finalUrl);
+  if (!finalParsed.valid || !finalParsed.secure || !isAllowedRemoteUpdateHost(finalParsed.host)) {
+    if (error != nullptr) *error = "refusing redirect to untrusted update URL: " + toUtf8(finalUrl);
     return false;
   }
   DWORD status = 0;
@@ -258,7 +304,38 @@ std::string_view schemeOf(std::string_view source) {
   return source.substr(0, colon);
 }
 
+bool isUncOrNetworkPath(std::string_view source) {
+  if (source.size() >= 2 && ((source[0] == '\\' && source[1] == '\\') || (source[0] == '/' && source[1] == '/'))) {
+    return true;
+  }
+  // file://host/share or file:////server/share
+  if (source.size() >= 7) {
+    std::string prefix(source.substr(0, 7));
+    for (char& c : prefix) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (prefix == "file://") {
+      std::string_view rest = source.substr(7);
+      if (rest.empty()) return false;
+      if (rest.front() == '/') {
+        // file:///C:/... is local; file:////server/... is UNC.
+        if (rest.size() >= 2 && (rest[1] == '/' || rest[1] == '\\')) return true;
+        return false;
+      }
+      // file://host/... where host != localhost
+      const std::size_t slash = rest.find_first_of("/\\");
+      std::string host(slash == std::string_view::npos ? rest : rest.substr(0, slash));
+      for (char& c : host) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+      }
+      return host != "localhost";
+    }
+  }
+  return false;
+}
+
 bool sourceIsLocal(std::string_view source) {
+  if (isUncOrNetworkPath(source)) return false;
   const std::string_view scheme = schemeOf(source);
   if (scheme.empty()) return true;  // a bare path
   std::string lowered(scheme);
@@ -277,6 +354,10 @@ HttpOutcome fetchText(std::string_view source, std::size_t maxBytes, std::string
   body->clear();
   if (source.empty()) {
     if (error != nullptr) *error = "no update source";
+    return HttpOutcome::Failed;
+  }
+  if (isUncOrNetworkPath(source)) {
+    if (error != nullptr) *error = "refusing UNC/network path as update source";
     return HttpOutcome::Failed;
   }
   if (sourceIsLocal(source)) {

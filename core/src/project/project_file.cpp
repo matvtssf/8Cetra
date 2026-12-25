@@ -162,6 +162,11 @@ struct Reader {
     return out;
   }
   bool atEnd() const { return pos == bytes.size(); }
+  std::size_t remaining() const noexcept { return pos <= bytes.size() ? bytes.size() - pos : 0; }
+  bool canFit(std::uint64_t count, std::size_t minElementBytes) const noexcept {
+    if (!ok) return false;
+    return minElementBytes == 0 || count <= static_cast<std::uint64_t>(remaining() / minElementBytes);
+  }
 };
 
 std::uint32_t crc32(const std::uint8_t* data, std::size_t size) {
@@ -379,7 +384,7 @@ bool readSequence(Reader& in, codec::akao::Sequence& seq, std::uint32_t version)
   seq.snesEcho.source = in.str();
 
   const std::uint32_t slideCount = in.u32();
-  if (!in.ok || slideCount > 1'000'000) {
+  if (!in.ok || slideCount > 1'000'000 || !in.canFit(slideCount, 12)) {
     if (in.ok) in.error = "Malformed project: implausible pitch-slide count";
     in.ok = false;
     return false;
@@ -394,7 +399,7 @@ bool readSequence(Reader& in, codec::akao::Sequence& seq, std::uint32_t version)
     slide.to = in.u16();
   }
   const std::uint32_t decayCount = in.u32();
-  if (!in.ok || decayCount > 1'000'000) {
+  if (!in.ok || decayCount > 1'000'000 || !in.canFit(decayCount, 9)) {
     in.ok = false;
     return false;
   }
@@ -415,7 +420,7 @@ bool readSequence(Reader& in, codec::akao::Sequence& seq, std::uint32_t version)
     const std::uint16_t headTempoPeriod = in.u16();
     if (hasHeadTempo) seq.headTempoPeriod = headTempoPeriod;
     const std::uint32_t mappingCount = in.u32();
-    if (mappingCount > 256) {
+    if (!in.ok || mappingCount > 256 || !in.canFit(mappingCount, 4)) {
       in.error = "Malformed project: the Lufia percussion mapping is implausibly long";
       in.ok = false;
       return false;
@@ -429,7 +434,7 @@ bool readSequence(Reader& in, codec::akao::Sequence& seq, std::uint32_t version)
   }
 
   const std::uint32_t trackCount = in.u32();
-  if (!in.ok || trackCount > 256) {
+  if (!in.ok || trackCount > 256 || !in.canFit(trackCount, 31)) {
     in.ok = false;
     in.error = "Malformed project: implausible track count";
     return false;
@@ -448,7 +453,7 @@ bool readSequence(Reader& in, codec::akao::Sequence& seq, std::uint32_t version)
     track.loopEnd = in.u32();
     track.notesBeforeOctave = static_cast<std::size_t>(in.u64());
     const std::uint32_t eventCount = in.u32();
-    if (!in.ok || eventCount > 10'000'000) {
+    if (!in.ok || eventCount > 10'000'000 || !in.canFit(eventCount, 48)) {
       in.ok = false;
       in.error = "Malformed project: implausible event count";
       return false;
@@ -459,16 +464,19 @@ bool readSequence(Reader& in, codec::akao::Sequence& seq, std::uint32_t version)
     }
   }
   const std::uint32_t diagnosticCount = in.u32();
-  if (!in.ok || diagnosticCount > 100000) {
+  if (!in.ok || diagnosticCount > 100000 || !in.canFit(diagnosticCount, 4)) {
     in.ok = false;
     return false;
   }
   seq.diagnostics.clear();
   seq.diagnostics.reserve(diagnosticCount);
-  for (std::uint32_t i = 0; i < diagnosticCount; ++i) seq.diagnostics.push_back(in.str());
+  for (std::uint32_t i = 0; i < diagnosticCount; ++i) {
+    seq.diagnostics.push_back(in.str());
+    if (!in.ok) return false;
+  }
   seq.noteCount = static_cast<std::size_t>(in.u64());
   const std::uint32_t markerCount = in.u32();
-  if (!in.ok || markerCount > 100000) {
+  if (!in.ok || markerCount > 100000 || !in.canFit(markerCount, 12)) {
     in.ok = false;
     return false;
   }
@@ -477,6 +485,7 @@ bool readSequence(Reader& in, codec::akao::Sequence& seq, std::uint32_t version)
     marker.tick = in.i32();
     marker.name = in.str();
     marker.description = in.str();
+    if (!in.ok) return false;
   }
   return in.ok;
 }
@@ -636,7 +645,7 @@ bool readBank(Reader& in, play::AkaoBank& bank) {
   bank.samples = in.blob();
   bank.articulationTableOffsetInImage = in.u32();
   const std::uint32_t collectionCount = in.u32();
-  if (!in.ok || collectionCount > 4096) {
+  if (!in.ok || collectionCount > 4096 || !in.canFit(collectionCount, 28)) {
     in.ok = false;
     in.error = "Malformed project: implausible collection count";
     return false;
@@ -650,7 +659,7 @@ bool readBank(Reader& in, play::AkaoBank& bank) {
     collection.tableOffsetInImage = in.u32();
     collection.startingArtId = in.u32();
     const std::uint32_t artCount = in.u32();
-    if (!in.ok || artCount > 1000000) {
+    if (!in.ok || artCount > 1000000 || !in.canFit(artCount, 60)) {
       in.ok = false;
       in.error = "Malformed project: implausible articulation count";
       return false;
@@ -661,7 +670,7 @@ bool readBank(Reader& in, play::AkaoBank& bank) {
     }
   }
   const std::uint32_t artCount = in.u32();
-  if (!in.ok || artCount > 1000000) {
+  if (!in.ok || artCount > 1000000 || !in.canFit(artCount, 60)) {
     in.ok = false;
     in.error = "Malformed project: implausible articulation count";
     return false;
@@ -671,21 +680,24 @@ bool readBank(Reader& in, play::AkaoBank& bank) {
     if (!readArticulation(in, art)) return false;
   }
   const std::uint32_t programMapCount = in.u32();
-  if (!in.ok || programMapCount > 1000000) {
+  if (!in.ok || programMapCount > 1000000 || !in.canFit(programMapCount, 4)) {
     in.ok = false;
     return false;
   }
   bank.programMap.resize(programMapCount);
   for (std::int32_t& value : bank.programMap) value = in.i32();
   const std::uint32_t namesCount = in.u32();
-  if (!in.ok || namesCount > 1000000) {
+  if (!in.ok || namesCount > 1000000 || !in.canFit(namesCount, 4)) {
     in.ok = false;
     return false;
   }
   bank.articulationNames.resize(namesCount);
-  for (std::string& name : bank.articulationNames) name = in.str();
+  for (std::string& name : bank.articulationNames) {
+    name = in.str();
+    if (!in.ok) return false;
+  }
   const std::uint32_t layoutCount = in.u32();
-  if (!in.ok || layoutCount > 100000) {
+  if (!in.ok || layoutCount > 100000 || !in.canFit(layoutCount, 9)) {
     in.ok = false;
     return false;
   }
@@ -694,7 +706,7 @@ bool readBank(Reader& in, play::AkaoBank& bank) {
     layout.name = in.str();
     layout.drum = in.b();
     const std::uint32_t regionCount = in.u32();
-    if (!in.ok || regionCount > 1000000) {
+    if (!in.ok || regionCount > 1000000 || !in.canFit(regionCount, 20)) {
       in.ok = false;
       return false;
     }
@@ -718,16 +730,19 @@ bool readBank(Reader& in, play::AkaoBank& bank) {
     pulse.dutyMin = in.f64();
     pulse.dutyMax = in.f64();
     const std::uint32_t frameCount = in.u32();
-    if (!in.ok || frameCount > 100000) {
+    if (!in.ok || frameCount > 100000 || !in.canFit(frameCount, 4)) {
       in.ok = false;
       return false;
     }
     pulse.frames.resize(frameCount);
-    for (auto& frame : pulse.frames) frame = in.blob();
+    for (auto& frame : pulse.frames) {
+      frame = in.blob();
+      if (!in.ok) return false;
+    }
     bank.pwmPulse = std::move(pulse);
   }
   const std::uint32_t streamedCount = in.u32();
-  if (!in.ok || streamedCount > 100000) {
+  if (!in.ok || streamedCount > 100000 || !in.canFit(streamedCount, 36)) {
     in.ok = false;
     return false;
   }
@@ -739,12 +754,15 @@ bool readBank(Reader& in, play::AkaoBank& bank) {
     sample.updateHz = in.f64();
     sample.staticFrame = static_cast<std::size_t>(in.u64());
     const std::uint32_t frameCount = in.u32();
-    if (!in.ok || frameCount > 100000) {
+    if (!in.ok || frameCount > 100000 || !in.canFit(frameCount, 4)) {
       in.ok = false;
       return false;
     }
     sample.frames.resize(frameCount);
-    for (auto& frame : sample.frames) frame = in.blob();
+    for (auto& frame : sample.frames) {
+      frame = in.blob();
+      if (!in.ok) return false;
+    }
   }
   const bool hasCapture = in.b();
   if (hasCapture) {
@@ -828,7 +846,7 @@ void writeModel(Writer& out, const config::InstrumentModel& model) {
 
 bool readModel(Reader& in, config::InstrumentModel& model) {
   const std::uint32_t sampleCount = in.u32();
-  if (!in.ok || sampleCount > 1000000) {
+  if (!in.ok || sampleCount > 1000000 || !in.canFit(sampleCount, 40)) {
     in.ok = false;
     in.error = "Malformed project: implausible sample count";
     return false;
@@ -845,9 +863,10 @@ bool readModel(Reader& in, config::InstrumentModel& model) {
     sample.spuLoop = in.u32();
     sample.unityKey = in.i32();
     sample.fineTuneCents = in.i32();
+    if (!in.ok) return false;
   }
   const std::uint32_t instrumentCount = in.u32();
-  if (!in.ok || instrumentCount > 1000000) {
+  if (!in.ok || instrumentCount > 1000000 || !in.canFit(instrumentCount, 37)) {
     in.ok = false;
     in.error = "Malformed project: implausible instrument count";
     return false;
@@ -863,14 +882,14 @@ bool readModel(Reader& in, config::InstrumentModel& model) {
     const std::uint8_t kind = in.u8();
     instrument.kind = kind == 1 ? config::InstrumentKind::Drum : config::InstrumentKind::Melodic;
     const std::uint32_t sampleIds = in.u32();
-    if (!in.ok || sampleIds > 1000000) {
+    if (!in.ok || sampleIds > 1000000 || !in.canFit(sampleIds, 4)) {
       in.ok = false;
       return false;
     }
     instrument.samples.resize(sampleIds);
     for (int& id : instrument.samples) id = in.i32();
     const std::uint32_t regionCount = in.u32();
-    if (!in.ok || regionCount > 1000000) {
+    if (!in.ok || regionCount > 1000000 || !in.canFit(regionCount, 40)) {
       in.ok = false;
       return false;
     }
@@ -888,7 +907,7 @@ bool readModel(Reader& in, config::InstrumentModel& model) {
       region.reverb = in.i32();
     }
     const std::uint32_t recordCount = in.u32();
-    if (!in.ok || recordCount > 1000000) {
+    if (!in.ok || recordCount > 1000000 || !in.canFit(recordCount, 40)) {
       in.ok = false;
       return false;
     }
@@ -906,6 +925,7 @@ bool readModel(Reader& in, config::InstrumentModel& model) {
       record.envelope.releaseRate = in.i32();
     }
     instrument.observedDrumUse = in.b();
+    if (!in.ok) return false;
   }
   return in.ok;
 }
@@ -935,7 +955,7 @@ void writeVelocities(Writer& out, const codec::akao::Sequence& seq, const edit::
 
 bool readVelocities(Reader& in, const codec::akao::Sequence& seq, edit::NoteVelocities& table) {
   const std::uint32_t count = in.u32();
-  if (!in.ok || count > 10'000'000) {
+  if (!in.ok || count > 10'000'000 || !in.canFit(count, 6)) {
     in.ok = false;
     in.error = "Malformed project: implausible velocity count";
     return false;
@@ -977,14 +997,24 @@ struct ChunkData {
 };
 
 std::optional<std::vector<std::uint8_t>> readFileBytes(const std::string& path, std::string* error) {
+  constexpr std::uintmax_t kMaxProjectFileBytes = 512ull * 1024ull * 1024ull;
+  std::error_code ec;
+  const std::uintmax_t fileSize = std::filesystem::file_size(std::filesystem::path(path), ec);
+  if (ec) {
+    if (error != nullptr) *error = "Failed to open project: " + path;
+    return std::nullopt;
+  }
+  if (fileSize > kMaxProjectFileBytes) {
+    if (error != nullptr) *error = "Project file exceeds the 512 MiB size limit: " + path;
+    return std::nullopt;
+  }
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     if (error != nullptr) *error = "Failed to open project: " + path;
     return std::nullopt;
   }
-  std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
-                                  std::istreambuf_iterator<char>());
-  if (in.bad()) {
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(fileSize));
+  if (fileSize > 0 && !in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(fileSize))) {
     if (error != nullptr) *error = "Failed to read project: " + path;
     return std::nullopt;
   }
@@ -1025,7 +1055,7 @@ void writeGcMaterial(Writer& out, const play::GcNativeMaterial& mat, bool embedP
 
 bool readGcMaterial(Reader& in, play::GcNativeMaterial& mat) {
   const std::uint32_t count = in.u32();
-  if (!in.ok || count > 65536u) {
+  if (!in.ok || count > 65536u || !in.canFit(count, 25)) {
     in.ok = false;
     in.error = "Malformed project: implausible GC/Wii sample count";
     return false;
@@ -1041,7 +1071,7 @@ bool readGcMaterial(Reader& in, play::GcNativeMaterial& mat) {
     s.loopStart = in.u32();
     s.loopEnd = in.u32();
     const std::uint32_t pcmCount = in.u32();
-    if (!in.ok || pcmCount > (1u << 25)) {
+    if (!in.ok || pcmCount > (1u << 25) || !in.canFit(pcmCount, 2)) {
       in.ok = false;
       in.error = "Malformed project: implausible GC/Wii PCM length";
       return false;
@@ -1056,7 +1086,7 @@ bool readGcMaterial(Reader& in, play::GcNativeMaterial& mat) {
   mat.report.clear();
   if (in.pos < in.bytes.size()) {
     const std::uint32_t reportCount = in.u32();
-    if (!in.ok || reportCount > 65536u) {
+    if (!in.ok || reportCount > 65536u || !in.canFit(reportCount, 4)) {
       in.ok = false;
       in.error = "Malformed project: implausible GC/Wii report count";
       return false;
@@ -1089,7 +1119,7 @@ void writeN64NativeBank(Writer& out, const codec::n64::N64NativeBank& bank, bool
 
 bool readN64NativeBank(Reader& in, codec::n64::N64NativeBank& bank) {
   const std::uint32_t count = in.u32();
-  if (!in.ok || count > 65536u) {
+  if (!in.ok || count > 65536u || !in.canFit(count, 33)) {
     in.ok = false;
     in.error = "Malformed project: implausible N64 sample count";
     return false;
@@ -1105,7 +1135,7 @@ bool readN64NativeBank(Reader& in, codec::n64::N64NativeBank& bank) {
     s.rootKey = in.i32();
     s.rootKeyFull = in.f64();
     const std::uint32_t pcmCount = in.u32();
-    if (!in.ok || pcmCount > (1u << 25)) {
+    if (!in.ok || pcmCount > (1u << 25) || !in.canFit(pcmCount, 2)) {
       in.ok = false;
       in.error = "Malformed project: implausible N64 PCM length";
       return false;
@@ -1130,7 +1160,7 @@ void writeSessionState(Writer& out, const std::map<std::string, std::string>& st
 
 bool readSessionState(Reader& in, std::map<std::string, std::string>& state) {
   const std::uint32_t count = in.u32();
-  if (!in.ok || count > 8192u) {
+  if (!in.ok || count > 8192u || !in.canFit(count, 8)) {
     in.ok = false;
     in.error = "Malformed project: implausible SESS count";
     return false;

@@ -43,6 +43,16 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 
 // THE UPDATER'S OWN MODE (docs/146).
@@ -76,6 +86,10 @@ int runSwapperMode() {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+  // Never search the current working directory for DLLs (prevents CWD DLL hijacking).
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+#endif
   // BEFORE QApplication, deliberately. See runSwapperMode.
   if (hasApplyUpdateArgument(argc, argv)) return runSwapperMode();
 

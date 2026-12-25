@@ -276,8 +276,21 @@ base::Result<CueChoice> parseCue(const fs::path& cuePath) {
         const std::size_t space = rest.find(' ');
         name = (space == std::string::npos) ? rest : rest.substr(0, space);
       }
-      currentFile = fs::path(name);
-      if (currentFile.is_relative()) currentFile = cuePath.parent_path() / currentFile;
+      if (name.empty() || name == "." || name == ".." ||
+          name.find('/') != std::string::npos || name.find('\\') != std::string::npos ||
+          name.find(':') != std::string::npos || name.find("..") != std::string::npos) {
+        return fail<CueChoice>(base::Code::CorruptHeader,
+                               "unsafe FILE name in " + akseq::base::pathText(cuePath) +
+                                   " (must be a bare sibling filename)");
+      }
+      const fs::path candidateFile(name);
+      if (candidateFile.is_absolute() || candidateFile.has_root_name() ||
+          candidateFile.has_root_directory()) {
+        return fail<CueChoice>(base::Code::CorruptHeader,
+                               "unsafe FILE path in " + akseq::base::pathText(cuePath) +
+                                   " (must be a bare sibling filename)");
+      }
+      currentFile = cuePath.parent_path() / candidateFile;
       haveTrack = false;
     } else if (startsWith(upper, "TRACK ")) {
       if (choice.valid) continue;  // only the first data track matters

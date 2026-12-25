@@ -527,7 +527,7 @@ void Machine::hleCall(std::uint8_t vector) {
       case 0x13: break;  // SaveState — nothing to save in our implementation
       case 0x17: {       // strcmp
         std::size_t i = 0;
-        while (true) {
+        while (i < kRamSize) {
           const std::uint8_t x = read8(a0 + static_cast<std::uint32_t>(i));
           const std::uint8_t y = read8(a1 + static_cast<std::uint32_t>(i));
           if (x != y) { result = static_cast<std::uint32_t>(x) - y; break; }
@@ -537,8 +537,9 @@ void Machine::hleCall(std::uint8_t vector) {
         break;
       }
       case 0x18: {  // strncmp
+        const std::uint32_t limit = std::min<std::uint32_t>(a2, static_cast<std::uint32_t>(kRamSize));
         result = 0;
-        for (std::uint32_t i = 0; i < a2; ++i) {
+        for (std::uint32_t i = 0; i < limit; ++i) {
           const std::uint8_t x = read8(a0 + i);
           const std::uint8_t y = read8(a1 + i);
           if (x != y) { result = static_cast<std::uint32_t>(x) - y; break; }
@@ -548,27 +549,31 @@ void Machine::hleCall(std::uint8_t vector) {
       }
       case 0x1B: {  // strlen
         std::uint32_t i = 0;
-        while (read8(a0 + i) != 0) ++i;
+        while (i < static_cast<std::uint32_t>(kRamSize) && read8(a0 + i) != 0) ++i;
         result = i;
         break;
       }
       case 0x27: {  // bcopy(src, dst, len)
-        for (std::uint32_t i = 0; i < a2; ++i) write8(a1 + i, read8(a0 + i));
+        const std::uint32_t limit = std::min<std::uint32_t>(a2, static_cast<std::uint32_t>(kRamSize));
+        for (std::uint32_t i = 0; i < limit; ++i) write8(a1 + i, read8(a0 + i));
         break;
       }
       case 0x2A: {  // memcpy(dst, src, len)
-        for (std::uint32_t i = 0; i < a2; ++i) write8(a0 + i, read8(a1 + i));
+        const std::uint32_t limit = std::min<std::uint32_t>(a2, static_cast<std::uint32_t>(kRamSize));
+        for (std::uint32_t i = 0; i < limit; ++i) write8(a0 + i, read8(a1 + i));
         result = a0;
         break;
       }
       case 0x2B: {  // memset(dst, fill, len)
-        for (std::uint32_t i = 0; i < a2; ++i) write8(a0 + i, static_cast<std::uint8_t>(a1));
+        const std::uint32_t limit = std::min<std::uint32_t>(a2, static_cast<std::uint32_t>(kRamSize));
+        for (std::uint32_t i = 0; i < limit; ++i) write8(a0 + i, static_cast<std::uint8_t>(a1));
         result = a0;
         break;
       }
       case 0x2E: {  // memchr(src, scanbyte, len)
+        const std::uint32_t limit = std::min<std::uint32_t>(a2, static_cast<std::uint32_t>(kRamSize));
         result = 0;
-        for (std::uint32_t i = 0; i < a2; ++i) {
+        for (std::uint32_t i = 0; i < limit; ++i) {
           if (read8(a0 + i) == static_cast<std::uint8_t>(a1)) { result = a0 + i; break; }
         }
         break;

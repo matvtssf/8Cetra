@@ -71,8 +71,7 @@ else()
   set(SKIP_INSTALL_ALL ON CACHE BOOL "zlib is vendored; do not install it" FORCE)
   FetchContent_Declare(zlib
     GIT_REPOSITORY https://github.com/madler/zlib.git
-    GIT_TAG v1.3.1
-    GIT_SHALLOW TRUE
+    GIT_TAG 51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf
   )
   FetchContent_MakeAvailable(zlib)
   if(TARGET zlibstatic)

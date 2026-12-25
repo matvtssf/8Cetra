@@ -7,6 +7,7 @@
 // The archive tests live in zip_reader_tests.cpp (same executable) and are called at the end.
 
 #include "akseq/base/sha256.h"
+#include "akseq/update/http_client.h"
 #include "akseq/update/json.h"
 #include "akseq/update/update_feed.h"
 #include "akseq/update/update_install.h"
@@ -409,6 +410,62 @@ void testWrappedPayload() {
   fs::remove_all(root, ec);
 }
 
+void testSecurityGuards() {
+  // 1. Version stage traversal rejected.
+  akseq::update::Version v;
+  check(!akseq::update::parseVersion("1.2.3-../../evil", &v),
+        "security: version stage containing path traversal is rejected");
+  check(!akseq::update::parseVersion("1.2.3 (a/b)", &v),
+        "security: version stage containing slash is rejected");
+
+  // 2. Feed asset name traversal rejected.
+  akseq::update::ReleaseInfo rel;
+  std::string err;
+  check(!akseq::update::parseReleaseFeed(
+            R"({"tag_name":"v9.9.9","assets":[{"name":"../evil.zip","browser_download_url":"https://github.com/a/b/evil.zip"}]})",
+            &rel, &err),
+        "security: asset name containing ../ is rejected");
+  check(!akseq::update::parseReleaseFeed(
+            R"({"tag_name":"v9.9.9","assets":[{"name":"C:\\evil.zip","browser_download_url":"https://github.com/a/b/evil.zip"}]})",
+            &rel, &err),
+        "security: asset name containing drive letter is rejected");
+
+  // 3. UNC paths are never treated as local paths.
+  check(akseq::update::isUncOrNetworkPath(R"(\\server\share\pkg.zip)"),
+        "security: UNC path detected");
+  check(!akseq::update::sourceIsLocal(R"(\\server\share\pkg.zip)"),
+        "security: UNC path is not treated as local");
+  check(akseq::update::isUncOrNetworkPath("file://evil.example/share/pkg.zip"),
+        "security: file:// remote host detected as network path");
+  std::string body;
+  check(akseq::update::fetchText(R"(\\server\share\feed.json)", 1024, &body, &err) ==
+            akseq::update::HttpOutcome::Failed,
+        "security: fetchText refuses UNC path");
+
+  // 4. validateStagedPayload checks manifest SHA-256 BEFORE executing the exe.
+  const fs::path root = makeRoot("manifest-before-exec");
+  std::string peStub(128, '\0');
+  peStub[0] = 'M';
+  peStub[1] = 'Z';
+  peStub[0x3C] = 64;  // PE header offset = 64
+  peStub[64] = 'P';
+  peStub[65] = 'E';
+  peStub[66] = 0;
+  peStub[67] = 0;
+  peStub[68] = 0x64;  // IMAGE_FILE_MACHINE_AMD64 (0x8664)
+  peStub[69] = static_cast<char>(0x86);
+  writeText(root / "8Cetra.exe", peStub);
+  akseq::update::PackageManifest manifest;
+  manifest.version = "0.8.22";
+  manifest.files.push_back({"8Cetra.exe", std::string(64, '0')});
+  std::string detail;
+  const bool valid = akseq::update::validateStagedPayload(root, "0.8.22", &manifest, &detail);
+  check(!valid && detail.find("SHA-256 mismatch") != std::string::npos,
+        "security: validateStagedPayload verifies manifest SHA-256 before executing exe");
+  std::error_code ec;
+  fs::remove_all(root, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -419,6 +476,7 @@ int main() {
   testHashAndManifest();
   testInstall();
   testWrappedPayload();
+  testSecurityGuards();
 #ifdef AKSEQ_UPDATE_HAVE_ZIP_TESTS
   failures += runZipReaderTests();
 #endif

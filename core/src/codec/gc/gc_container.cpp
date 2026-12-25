@@ -298,8 +298,14 @@ Result<std::vector<ExtractedFile>> readRarc(std::span<const std::uint8_t> data, 
                 .size = readBe32(data, at + 12)};
   }
   std::vector<ExtractedFile> out;
-  std::vector<std::string> dirPaths(numDirs);
-  const auto visit = [&](const auto& self, std::uint32_t dirIndex, const std::string& prefix) -> void {
+  constexpr int kMaxRarcDepth = 32;
+  constexpr std::uint64_t kMaxRarcTotalBytes = 256ull * 1024ull * 1024ull;
+  std::vector<bool> visitedDirs(numDirs, false);
+  std::uint64_t totalExtractedBytes = 0;
+  const auto visit = [&](const auto& self, std::uint32_t dirIndex, const std::string& prefix,
+                         int depth) -> void {
+    if (dirIndex >= numDirs || depth > kMaxRarcDepth || visitedDirs[dirIndex]) return;
+    visitedDirs[dirIndex] = true;
     const DirRecord& dir = dirs[dirIndex];
     for (std::uint16_t i = 0; i < dir.entries; ++i) {
       const std::uint32_t childIndex = dir.first + i;
@@ -308,20 +314,23 @@ Result<std::vector<ExtractedFile>> readRarc(std::span<const std::uint8_t> data, 
       if (child.name == "." || child.name == "..") continue;
       const std::string path = prefix.empty() ? child.name : prefix + "/" + child.name;
       if (child.directory) {
-        if (child.offset < numDirs) self(self, child.offset, path);
+        if (child.offset < numDirs) self(self, child.offset, path, depth + 1);
         continue;
       }
-      if (childIndex >= numFiles || child.size > maxMemberBytes || !inBounds(data, dataStart + child.offset, child.size)) {
+      if (out.size() >= maxFiles || childIndex >= numFiles || child.size > maxMemberBytes ||
+          child.size > kMaxRarcTotalBytes - totalExtractedBytes ||
+          !inBounds(data, dataStart + child.offset, child.size)) {
         continue;
       }
       ExtractedFile member;
       member.path = path;
       member.bytes.assign(data.begin() + static_cast<std::ptrdiff_t>(dataStart + child.offset),
                           data.begin() + static_cast<std::ptrdiff_t>(dataStart + child.offset + child.size));
+      totalExtractedBytes += child.size;
       out.push_back(std::move(member));
     }
   };
-  if (!dirs.empty() && dirs[0].entries <= numFiles) visit(visit, 0, "");
+  if (!dirs.empty() && dirs[0].entries <= numFiles) visit(visit, 0, "", 0);
   return {.value = std::move(out)};
 }
 
@@ -350,7 +359,8 @@ Result<std::vector<ExtractedFile>> extractTgcFiles(std::span<const std::uint8_t>
   auto headerResult = parseTgcHeader(tgc);
   if (!headerResult.ok()) return {.error = headerResult.error};
   const TgcHeader& header = headerResult.value;
-  if (header.dataStart >= tgc.size() || header.fileSystemSize == 0 || !inBounds(tgc, header.fileSystemOffset, header.fileSystemSize)) {
+  if (header.fileSystemOffset < 0x8000 || header.dataStart >= tgc.size() || header.fileSystemSize == 0 ||
+      !inBounds(tgc, header.fileSystemOffset, header.fileSystemSize)) {
     return {.error = {.code = Code::CorruptHeader, .detail = "TGC filesystem/data offsets are outside the container"}};
   }
   // The embedded FST is a normal GameCube filesystem; parse it with an image span that starts at the

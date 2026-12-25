@@ -490,6 +490,27 @@ int main(int argc, char** argv) {
     check(std::abs(testHZoom - 1.0) < 1e-6, "horizontal Cakewalk zoom widget: zoom out cancels zoom in");
   }
 
+  // ---- [9] SECURITY HARDENING CHECKS ----
+  {
+    std::string deep(100, '[');
+    deep += std::string(100, ']');
+    const std::string deepResp = akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"name":"akseq_status","arguments":{"x":)" +
+        deep + "}}}");
+    check(deepResp.find("-32700") != std::string::npos || deepResp.find("nesting too deep") != std::string::npos,
+          "MCP JSON parser rejects deeply nested input");
+
+    const std::string regexGate = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"name":"akseq_run_gate","arguments":{"name":"gate_x|.*"}}})"));
+    check(regexGate.find("not a valid gate name") != std::string::npos,
+          "akseq_run_gate rejects regex metacharacters in gate name");
+
+    const std::string badShot = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":92,"method":"tools/call","params":{"name":"akseq_screenshot","arguments":{"path":"C:/Windows/8cetra_should_not_write.png"}}})"));
+    check(badShot.find("refusing to write outside") != std::string::npos,
+          "akseq_screenshot refuses writing outside scratch/ or temp");
+  }
+
   seam->setTraceEnabled(false);
   delete seam;
 

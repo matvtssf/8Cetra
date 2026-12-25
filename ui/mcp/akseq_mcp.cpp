@@ -279,6 +279,15 @@ class JsonParser {
     return number(&out->number) ? (out->type = Json::Type::Number, true) : false;
   }
   bool object(Json* out) {
+    if (depth_ >= kMaxDepth) {
+      fail("nesting too deep");
+      return false;
+    }
+    ++depth_;
+    struct DepthGuard {
+      int& d;
+      ~DepthGuard() { --d; }
+    } guard{depth_};
     out->type = Json::Type::Object;
     ++i_;  // '{'
     skipWs();
@@ -318,6 +327,15 @@ class JsonParser {
     }
   }
   bool array(Json* out) {
+    if (depth_ >= kMaxDepth) {
+      fail("nesting too deep");
+      return false;
+    }
+    ++depth_;
+    struct DepthGuard {
+      int& d;
+      ~DepthGuard() { --d; }
+    } guard{depth_};
     out->type = Json::Type::Array;
     ++i_;  // '['
     skipWs();
@@ -419,8 +437,10 @@ class JsonParser {
     return true;
   }
 
+  static constexpr int kMaxDepth = 64;
   const std::string& s_;
   std::size_t i_ = 0;
+  int depth_ = 0;
   std::string error_;
 };
 
@@ -1938,6 +1958,22 @@ bool httpReadRequest(SocketHandle s, std::string& method, std::string& target, s
   // `text/plain` request (no preflight) and read the answer, i.e. drive akseq_load_song/play/etc. on the
   // user's machine. No local tool sends Origin, so rejecting it costs nothing legitimate.
   if (lower.find("\norigin:") != std::string::npos) return false;
+  // DNS rebinding defense-in-depth: if Host is sent, require a loopback hostname.
+  if (const std::size_t hostPos = lower.find("\nhost:"); hostPos != std::string::npos) {
+    const std::size_t valStart = hostPos + 6;
+    const std::size_t lineEnd = lower.find('\r', valStart);
+    std::string host = lower.substr(valStart, lineEnd == std::string::npos ? std::string::npos : lineEnd - valStart);
+    while (!host.empty() && (host.front() == ' ' || host.front() == '\t')) host.erase(host.begin());
+    while (!host.empty() && (host.back() == ' ' || host.back() == '\t')) host.pop_back();
+    if (!host.empty() && host.front() == '[') {
+      const std::size_t closeBracket = host.find(']');
+      if (closeBracket == std::string::npos) return false;
+      host = host.substr(0, closeBracket + 1);
+    } else if (const std::size_t colon = host.find(':'); colon != std::string::npos) {
+      host.resize(colon);
+    }
+    if (host != "127.0.0.1" && host != "localhost" && host != "[::1]") return false;
+  }
   std::size_t contentLength = 0;
   if (const std::size_t cl = lower.find("content-length:"); cl != std::string::npos) {
     contentLength = static_cast<std::size_t>(std::atoll(head.c_str() + cl + 15));

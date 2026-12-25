@@ -54,7 +54,23 @@ QString textStyle(const Theme& theme) {
 // presses its own Download and then its own Restart: exactly the two clicks a person would make, so the
 // self-installer can be driven against a real package with nobody at the keyboard. Unset, none of it is
 // reachable; the environment-variable pattern is the same one the app's screenshot checks already use.
-bool autoAcceptUpdate() { return !qEnvironmentVariableIsEmpty("AKSEQ_UPDATE_AUTO_ACCEPT"); }
+bool autoAcceptUpdate(bool feedIsLocal) {
+  // Never allow environment-variable auto-accept against a remote HTTPS feed.
+  return feedIsLocal && !qEnvironmentVariableIsEmpty("AKSEQ_UPDATE_AUTO_ACCEPT");
+}
+
+std::string sanitizePathPart(std::string_view raw, std::string_view fallback) {
+  std::string out(raw);
+  for (char& c : out) {
+    const bool safe = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      c == '.' || c == '-' || c == '_';
+    if (!safe) c = '_';
+  }
+  if (out.empty() || out == "." || out == ".." || out.find("..") != std::string::npos) {
+    return std::string(fallback);
+  }
+  return out;
+}
 
 // The transfer phases, in the order the worker walks them. Kept as plain integers in an atomic because the
 // worker must not touch Qt objects: the dialog polls this value on the UI thread instead.
@@ -94,12 +110,20 @@ QString phaseText(Phase phase) {
 // One file's URL is either a feed URL or a local path (the tests and `--update-source` use the latter). Local
 // copies are not a "network" step, so they are kept here rather than in the WinHTTP client.
 bool copyFromSource(const std::string& source, const std::filesystem::path& destination,
-                    const update::ProgressFn& progress, std::string* error) {
+                    bool allowLocal, const update::ProgressFn& progress, std::string* error) {
+  if (update::isUncOrNetworkPath(source)) {
+    if (error != nullptr) *error = "refusing UNC/network path from update feed";
+    return false;
+  }
   if (update::sourceIsLocal(source)) {
+    if (!allowLocal) {
+      if (error != nullptr) *error = "refusing local asset path from a remote update feed";
+      return false;
+    }
     std::string path(source);
     constexpr std::string_view kFile = "file://";
     if (path.rfind(kFile, 0) == 0) path = path.substr(kFile.size());
-    if (!path.empty() && path[0] == '/') path.erase(0, 1);  // file:///C:/... -> C:/...
+    if (path.size() >= 3 && path[0] == '/' && path[2] == ':') path.erase(0, 1);  // file:///C:/... -> C:/...
     if (progress) progress(0, 0);
     std::error_code ec;
     std::filesystem::copy_file(std::filesystem::path(path), destination,
@@ -135,6 +159,7 @@ struct UpdateDialog::DownloadJob {
   std::string expectedSha;
   std::string manifestUrl;
   std::string version;
+  bool feedIsLocal = false;
   std::filesystem::path stagingDir;
   std::filesystem::path updatesDir;
   std::filesystem::path appDir;
@@ -183,7 +208,7 @@ UpdateDialog::UpdateDialog(const Theme& theme, QWidget* parent, UpdateCheckOutco
   } else {
     showOfferPage();
     // The automated proof clicks the same button a user would, once the offer page has been laid out.
-    if (autoAcceptUpdate()) {
+    if (autoAcceptUpdate(update::sourceIsLocal(outcome_.source))) {
       QTimer::singleShot(600, this, [this]() {
         if (downloadButton_ != nullptr) downloadButton_->click();
       });
@@ -419,6 +444,7 @@ void UpdateDialog::startDownload() {
   download.expectedSha = assets_.expectedSha256;
   download.manifestUrl = assets_.manifestUrl;
   download.version = outcome_.availableVersion;
+  download.feedIsLocal = update::sourceIsLocal(outcome_.source);
   download.stagingDir = stagingDir_;
   download.updatesDir = updatesDir_;
   download.appDir = appDir_;
@@ -442,14 +468,16 @@ void UpdateDialog::startDownload() {
     std::error_code ec;
     log("update: version " + download.version + ", staging " + akseq::ui::pathUtf8(download.stagingDir) + ", downloads " +
         akseq::ui::pathUtf8(download.updatesDir));
-    const std::filesystem::path downloadDir = download.updatesDir / download.version;
+    const std::string safeVersion = sanitizePathPart(download.version, "next");
+    const std::filesystem::path downloadDir = download.updatesDir / safeVersion;
     std::filesystem::create_directories(downloadDir, ec);
     if (ec) {
       fail("cannot create the download folder '" + akseq::ui::pathUtf8(downloadDir) + "' (" + ec.message() + ")");
       return;
     }
-    const std::filesystem::path packagePath =
-        downloadDir / (download.zipName.empty() ? "8Cetra-" + download.version + "-win64.zip" : download.zipName);
+    const std::string fallbackZipName = "8Cetra-" + safeVersion + "-win64.zip";
+    const std::string safeZipName = sanitizePathPart(download.zipName, fallbackZipName);
+    const std::filesystem::path packagePath = downloadDir / safeZipName;
     const update::ProgressFn progress = [&job](std::uint64_t received, std::uint64_t total) {
       job->received.store(received, std::memory_order_relaxed);
       job->total.store(total, std::memory_order_relaxed);
@@ -458,7 +486,7 @@ void UpdateDialog::startDownload() {
 
     job->phase.store(static_cast<int>(Phase::Download), std::memory_order_release);
     std::string error;
-    if (!copyFromSource(download.zipUrl, packagePath, progress, &error)) {
+    if (!copyFromSource(download.zipUrl, packagePath, download.feedIsLocal, progress, &error)) {
       if (job->cancel.load()) {
         cancelled();
       } else {
@@ -476,6 +504,11 @@ void UpdateDialog::startDownload() {
     job->phase.store(static_cast<int>(Phase::Verify), std::memory_order_release);
     std::string expected = download.expectedSha;
     if (expected.empty() && !download.checksumUrl.empty()) {
+      if (update::isUncOrNetworkPath(download.checksumUrl) ||
+          (!download.feedIsLocal && update::sourceIsLocal(download.checksumUrl))) {
+        fail("refusing local/UNC checksum path from a remote update feed");
+        return;
+      }
       std::string checksumBody;
       std::string fetchError;
       if (update::fetchText(download.checksumUrl, update::kMaxFeedBytes, &checksumBody, &fetchError) != update::HttpOutcome::Ok) {
@@ -514,6 +547,11 @@ void UpdateDialog::startDownload() {
     update::PackageManifest manifest;
     bool haveManifest = false;
     if (!download.manifestUrl.empty()) {
+      if (update::isUncOrNetworkPath(download.manifestUrl) ||
+          (!download.feedIsLocal && update::sourceIsLocal(download.manifestUrl))) {
+        fail("refusing local/UNC manifest path from a remote update feed");
+        return;
+      }
       std::string manifestBody;
       std::string fetchError;
       if (update::fetchText(download.manifestUrl, update::kMaxFeedBytes, &manifestBody, &fetchError) != update::HttpOutcome::Ok) {
@@ -591,7 +629,7 @@ void UpdateDialog::pollDownload() {
     packageReady_ = true;
     showReadyPage();
     // The second click of the automated proof: "Restart and install".
-    if (autoAcceptUpdate()) {
+    if (autoAcceptUpdate(update::sourceIsLocal(outcome_.source))) {
       QTimer::singleShot(500, this, [this]() { accept(); });
     }
     return;

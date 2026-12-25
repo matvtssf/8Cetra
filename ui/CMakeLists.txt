@@ -122,10 +122,10 @@ if(MSVC)
   # The clean build is warning-free today; a new warning now fails the build at the point it is introduced.
   # /bigobj: shell.cpp crossed the ~32k-section object limit as the N64 families' Song Info and route code
   # landed (C1128, 2026-11-28).
-  target_compile_options(akseq-qt PRIVATE /W4 /permissive- /utf-8 /WX /bigobj)
+  target_compile_options(akseq-qt PRIVATE /W4 /permissive- /utf-8 /WX /bigobj /guard:cf)
   # Match Linux/macOS 8 MiB default main-thread stack reserve on Windows (default is 1 MiB) so deep Qt
   # dialog/preview/codec call chains cannot overflow the guard page.
-  target_link_options(akseq-qt PRIVATE /STACK:8388608)
+  target_link_options(akseq-qt PRIVATE /STACK:8388608 /guard:cf /CETCOMPAT)
 else()
   target_compile_options(akseq-qt PRIVATE -Wall -Wextra -Wpedantic)
 endif()

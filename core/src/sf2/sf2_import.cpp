@@ -9,12 +9,14 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
 #include <map>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace akseq::sf2 {
@@ -301,6 +303,7 @@ std::optional<Sf2ImportResult> parseSf2Bytes(const std::vector<std::uint8_t>& by
   const std::size_t sampleRecords = shdr.size / 46;
   if (sampleRecords == 0) return fail("Malformed SF2: no sample headers");
   const std::uint32_t pcmFrames = smpl.size / 2;
+  constexpr std::size_t kMaxTotalPcmBytes = 512ull * 1024ull * 1024ull;
   for (std::size_t i = 0; i + 1 < sampleRecords; ++i) {
     const std::size_t record = shdr.offset + i * 46;
     Sf2Sample sample;
@@ -321,6 +324,12 @@ std::optional<Sf2ImportResult> parseSf2Bytes(const std::vector<std::uint8_t>& by
     const std::uint32_t clampedEnd = std::min(end, pcmFrames);
     if (clampedEnd != end) ++truncatedRanges;
     const bool stereo = sampleType != 1;
+    const std::size_t frameCount = static_cast<std::size_t>(clampedEnd - start);
+    const std::size_t decodedFrames = stereo ? (frameCount / 2u) : frameCount;
+    const std::size_t decodedBytes = decodedFrames * sizeof(std::int16_t);
+    if (decodedBytes > kMaxTotalPcmBytes || result.pcmBytes > kMaxTotalPcmBytes - decodedBytes) {
+      return fail("Malformed SF2: total decoded PCM exceeds the 512 MiB limit");
+    }
     if (stereo) {
       ++stereoDownmixed;
       for (std::uint32_t frame = start; frame + 1 < clampedEnd; frame += 2) {
@@ -501,13 +510,27 @@ std::optional<Sf2ImportResult> parseSf2Bytes(const std::vector<std::uint8_t>& by
 }
 
 std::optional<Sf2ImportResult> importSf2File(const std::string& path, std::string* error) {
+  constexpr std::uintmax_t kMaxSf2FileBytes = 512ull * 1024ull * 1024ull;
+  std::error_code ec;
+  const std::uintmax_t fileSize = std::filesystem::file_size(std::filesystem::path(path), ec);
+  if (ec) {
+    if (error != nullptr) *error = "Failed to open SF2 file: " + path;
+    return std::nullopt;
+  }
+  if (fileSize > kMaxSf2FileBytes) {
+    if (error != nullptr) *error = "SF2 file exceeds the 512 MiB size limit: " + path;
+    return std::nullopt;
+  }
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     if (error != nullptr) *error = "Failed to open SF2 file: " + path;
     return std::nullopt;
   }
-  const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
-                                        std::istreambuf_iterator<char>());
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(fileSize));
+  if (fileSize > 0 && !in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(fileSize))) {
+    if (error != nullptr) *error = "Failed to read SF2 file: " + path;
+    return std::nullopt;
+  }
   auto result = parseSf2Bytes(bytes, error);
   if (result.has_value()) {
     result->report.insert(result->report.begin(), "file: " + path);
