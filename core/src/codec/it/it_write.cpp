@@ -1087,9 +1087,13 @@ class SongBuilder {
   void collectUsedArticulations() {
     const std::size_t available = bank_.articulationCount();
     usedArticulations_.assign(available, false);
+    groupedKitLayoutEntries_.clear();
     if (available == 0) return;
     layoutEntries_ = layoutEntriesToWrite();
     for (const auto& track : timeline_.tracks) {
+      const bool percussionTrack =
+          track.sourceTrack < sequence_.tracks.size() &&
+          sequence_.tracks[track.sourceTrack].voiceKind == codec::akao::VoiceKind::Percussion;
       int program = 0;
       for (const Event& event : track.events) {
         if (event.category == Category::Control &&
@@ -1100,6 +1104,28 @@ class SongBuilder {
         if (event.category == Category::Note && event.key >= 0) {
           const std::size_t articulation = resolveArticulation(program);
           if (articulation < available) usedArticulations_[articulation] = true;
+          if (percussionTrack) {
+            // A layout is a "grouped kit" only where a PERCUSSION track really uses it as one. The
+            // N64/Conker builder groups its single-key kit rows into one layout too, but its tracks are
+            // melodic in the canonical model and the note key is the pitch relative to `unityKey`.
+            // We only pin such a layout's keyboard entries when this check marks it as an exercised kit.
+            for (const std::size_t entry : layoutEntries_) {
+              if (entry >= bank_.instrumentLayout.size()) continue;
+              const config::BankInstrumentLayout& layout = bank_.instrumentLayout[entry];
+              if (!layout.drum || layout.regions.size() <= 1) continue;
+              bool ownsArticulation = false;
+              for (const config::BankRegionLayout& region : layout.regions) {
+                if (region.articulation == static_cast<int>(articulation)) {
+                  ownsArticulation = true;
+                  break;
+                }
+              }
+              if (ownsArticulation) {
+                groupedKitLayoutEntries_.insert(entry);
+                break;
+              }
+            }
+          }
         }
       }
     }
@@ -1425,6 +1451,13 @@ class SongBuilder {
       // note is already `modelKey - 12`, so the pair cancels to the source's own pitch (see the header's
       // note mapping). A region that names no sample leaves its keys empty, which is a fact of the source
       // map rather than a hole filled with a neighbour's sound.
+      //
+      // THE ONE EXCEPTION is a grouped KIT that a percussion track actually plays: its keys select the
+      // piece and the piece sounds at its drum unity pitch whatever key triggered it. The N64/Conker bank
+      // also groups its kit rows, but those notes live on melodic tracks and are key-tracked against their
+      // `unityKey` (measured on DK Rap: source key 36 with unity 53 is a -17-semitone drum, not a unity
+      // hit). Pinning all `layout.drum` entries erased that transposition and made 101 samples jump to
+      // their natural rate; only the entries in `groupedKitLayoutEntries_` may pin.
       std::map<std::size_t, int> articulationToInstrument;     // articulation -> WRITTEN INSTRUMENT number
       std::map<std::size_t, int> articulationToSampleNumber;   // articulation -> WRITTEN SAMPLE number
       const auto sampleNumberFor = [&](std::size_t articulation) -> int {
@@ -1458,7 +1491,8 @@ class SongBuilder {
             if (candidate.articulation >= 0) {
               const auto artIndex = static_cast<std::size_t>(candidate.articulation);
               sampleNumber = sampleNumberFor(artIndex);
-              if (layout.drum && artIndex < bank_.articulations.size()) {
+              if (layout.drum && groupedKitLayoutEntries_.count(entry) != 0 &&
+                  artIndex < bank_.articulations.size()) {
                 const play::AkaoArticulation& art = bank_.articulations[artIndex];
                 const int u = art.drumUnityKey >= 0 ? art.drumUnityKey : art.unityKey;
                 mappedNote = clampInt(itNoteForModelKey(u), kNoteMin, kNoteMax);
@@ -4128,22 +4162,33 @@ class SongBuilder {
         kitRowArticulation = bankKitRowFor(event.key);
         if (kitRowArticulation >= 0) kitRow = &bank_.articulations[static_cast<std::size_t>(kitRowArticulation)];
       }
+      const bool percussionTrack =
+          track < sequence_.tracks.size() &&
+          sequence_.tracks[track].voiceKind == codec::akao::VoiceKind::Percussion;
       // A GROUPED KIT WINS OVER THE PER-PIECE SHAPES. `bakeHubMaterialToAkaoBank` publishes a kit BOTH as drum
       // records / `percussionIndex` rows (the legacy shape) AND as one grouped instrument with a key map (the shape
       // the editor plays). Measured on shop04 while the per-piece shapes were allowed to win: 559 of 559 percussion
       // notes were written at ONE unity pitch, so every piece played the wave at IT 66 - the owner's "still using
       // wrong samples". The key map selects the piece, so when the bank groups the kit the note keeps its key.
-      if (track < sequence_.tracks.size() &&
-          sequence_.tracks[track].voiceKind == codec::akao::VoiceKind::Percussion &&
-          programIsGroupedKit(state.program)) {
+      const bool groupedKitHere = percussionTrack && programIsGroupedKit(state.program);
+      if (groupedKitHere) {
         drum = nullptr;
         kitRow = nullptr;
         kitRowArticulation = -1;
       }
       int instrument = drum != nullptr ? drumInstrumentFor(*drum) : 0;
       if (drum == nullptr) {
+        // N64/Conker's BANK layout is also marked `drum`, but its notes live on MELODIC tracks and the
+        // program selects the articulation; the key only supplies that row's transposition. At two DK Rap
+        // events the key and the stored program disagree about the kit whose row should sound (notes 56 and
+        // 57 of pattern 11 against the kit-key-70 program): the key map would pick another sample there.
+        // Keep program authority for a drum layout on a melodic track; key-selected regions remain the rule
+        // for melodic layouts and for a grouped kit actually played through a percussion track.
+        const bool programSelectsSample =
+            !percussionTrack && drumLayoutForProgram(state.program) != nullptr;
         instrument = kitRow != nullptr ? kitInstrumentForBankRow(kitRowArticulation)
-                                       : instrumentForStreamNote(state.program, clampedKey);
+                                       : instrumentForStreamNote(state.program, clampedKey,
+                                                                 programSelectsSample);
       }
       // THE TRACK'S OWN ENVELOPE, when the sequence states one that differs from the bank row's (see
       // `envelopeVariantFor`). A kit row and a drum record carry their own register on the row, so they keep it.
@@ -4486,26 +4531,31 @@ class SongBuilder {
   // TRUE when the BANK groups this program as ONE kit instrument with a key map (the central format's shape: the
   // hub publishes a kit as a single instrument whose key ranges name the pieces). When it does, the key map IS the
   // piece selector, so a percussion note keeps its key instead of the drum record's unity pitch or a kit row's.
-  [[nodiscard]] bool programIsGroupedKit(int program) const {
+  [[nodiscard]] const config::BankInstrumentLayout* drumLayoutForProgram(int program) const {
     const auto programIt = programToInstrument_.find(program);
-    if (programIt == programToInstrument_.end() || programIt->second == 0) return false;
+    if (programIt == programToInstrument_.end() || programIt->second == 0) return nullptr;
     const int number = programIt->second;
     for (const auto& entryAndNumber : instrumentLayoutToWritten_) {
       if (entryAndNumber.second != number) continue;
       const std::size_t entry = entryAndNumber.first;
-      if (entry >= bank_.instrumentLayout.size()) return false;
+      if (entry >= bank_.instrumentLayout.size()) return nullptr;
       const config::BankInstrumentLayout& layout = bank_.instrumentLayout[entry];
-      return layout.drum && layout.regions.size() > 1;
+      return layout.drum ? &layout : nullptr;
     }
-    return false;
+    return nullptr;
   }
 
-  int instrumentForStreamNote(int program, int writtenNote) {
+  [[nodiscard]] bool programIsGroupedKit(int program) const {
+    const config::BankInstrumentLayout* layout = drumLayoutForProgram(program);
+    return layout != nullptr && layout->regions.size() > 1;
+  }
+
+  int instrumentForStreamNote(int program, int writtenNote, bool programSelectsSample = false) {
     if (writtenNote < 0 || writtenNote > kNoteMax) return instrumentForProgram(program);
     if (bank_.articulations.empty() || samples_.empty()) return instrumentForProgram(program);
     const auto key = static_cast<std::size_t>(writtenNote);
     const int candidate = instrumentForProgram(program);
-    if (candidate >= 1 && candidate <= static_cast<int>(instruments_.size()) &&
+    if (!programSelectsSample && candidate >= 1 && candidate <= static_cast<int>(instruments_.size()) &&
         groupedLayoutInstruments_.count(candidate) != 0) {
       Instrument& map = instruments_[static_cast<std::size_t>(candidate - 1)];
       if (map.keyboardSample[key] > 0) return candidate;
@@ -5020,6 +5070,9 @@ class SongBuilder {
   std::vector<std::size_t> layoutEntries_;
   std::map<std::size_t, int> instrumentLayoutToWritten_;
   std::set<int> groupedLayoutInstruments_;
+  // The layout entries a PERCUSSION track resolves to as a grouped kit. Only those pin their keyboard
+  // notes to `drumUnityKey`; a melodic track using the same layout's key map key-tracks its notes.
+  std::set<std::size_t> groupedKitLayoutEntries_;
   // One instrument copy per (base instrument, the track's own ADSR register): see `envelopeVariantFor`.
   std::map<std::pair<int, std::array<std::uint8_t, 8>>, int> envelopeVariants_;
   // The program numbers the sequence's own events select (the report names them when a declared bank

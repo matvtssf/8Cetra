@@ -490,6 +490,90 @@ void runRealRomSection(const std::filesystem::path& romPath) {
                 std::printf("  DK Rap -> .it: %d sample(s), %llu frame(s) from the bank's %d encoded bytes\n",
                             static_cast<int>(parsedIt.value.samples.size()),
                             static_cast<unsigned long long>(frames), bankStats.bankEncodedSampleBytes);
+                // THE 2026-12-25 REGRESSION: the 2026-12-15 grouping change made the IT writer pin every
+                // drum-layout keyboard note to `drumUnityKey`. DK Rap's N64 tracks are melodic (the note key
+                // is pitched relative to `unityKey`), so that removed the real -17-semitone kit transposition
+                // from source key 36/unity 53 and played 101 samples near their 44.1 kHz natural rate instead
+                // of the 16,519 Hz the old module and the hub use. The note must keep IT key 24 (model key 36)
+                // and the grouped map must still send that key to the `kit key 36` sample.
+                int kitSampleNumber = 0;
+                for (std::size_t i = 0; i < parsedIt.value.samples.size(); ++i) {
+                  if (parsedIt.value.samples[i].name.find("kit key 36") != std::string::npos) {
+                    kitSampleNumber = static_cast<int>(i) + 1;
+                    break;
+                  }
+                }
+                check(kitSampleNumber > 0, "2: DK Rap .it carries the kit key 36 sample");
+                int kitInstrument = 0;
+                if (kitSampleNumber > 0) {
+                  for (std::size_t i = 0; i < parsedIt.value.instruments.size(); ++i) {
+                    if (parsedIt.value.instruments[i].keyboardSample[24] == kitSampleNumber) {
+                      kitInstrument = static_cast<int>(i) + 1;
+                      break;
+                    }
+                  }
+                  check(kitInstrument > 0,
+                        "2: DK Rap .it's key 24 selects the kit key 36 sample through its grouped instrument");
+                  if (kitInstrument > 0) {
+                    const akseq::codec::it::Instrument& instrument =
+                        parsedIt.value.instruments[static_cast<std::size_t>(kitInstrument - 1)];
+                    checkEq(instrument.keyboardNote[24], 24,
+                            "2: DK Rap kit key 24 keeps the source's key-relative pitch (not unity IT 41)");
+                    std::int64_t kitNotes = 0;
+                    for (const akseq::codec::it::Pattern& pattern : parsedIt.value.patterns) {
+                      for (const akseq::codec::it::Row& row : pattern.rowsData) {
+                        for (const akseq::codec::it::Cell& cell : row.cells) {
+                          if (cell.note == 24 && cell.instrument == kitInstrument) ++kitNotes;
+                        }
+                      }
+                    }
+                    check(kitNotes > 0,
+                          "2: DK Rap patterns actually play the kit key 36 sample at key 24 (" +
+                              std::to_string(kitNotes) + " note cell(s))");
+                    std::printf("  DK Rap IT kit key: key 24 -> instrument %d -> sample %d, keyboardNote %d\n",
+                                kitInstrument, kitSampleNumber, instrument.keyboardNote[24]);
+                  }
+                }
+                // TWO NOTES WHERE THE STORED PROGRAM AND THE WRITTEN KEY DISAGREE. Pattern 11 rows 61/63
+                // play the `kit key 70` program at source keys 57 and 56. Old per-articulation exports and
+                // the hub play THAT program's sample; a grouped layout that lets the key override the
+                // program selected kit key 69 and 68 instead. The writer must keep program authority on
+                // this melodic track (with a per-articulation fallback where the key map disagrees).
+                int kit70SampleNumber = 0;
+                for (std::size_t i = 0; i < parsedIt.value.samples.size(); ++i) {
+                  if (parsedIt.value.samples[i].name.find("kit key 70") != std::string::npos) {
+                    kit70SampleNumber = static_cast<int>(i) + 1;
+                    break;
+                  }
+                }
+                check(kit70SampleNumber > 0, "2: DK Rap .it carries the kit key 70 sample");
+                if (kit70SampleNumber > 0) {
+                  int note56Kit70 = 0;
+                  int note57Kit70 = 0;
+                  for (const akseq::codec::it::Pattern& pattern : parsedIt.value.patterns) {
+                    for (const akseq::codec::it::Row& row : pattern.rowsData) {
+                      for (const akseq::codec::it::Cell& cell : row.cells) {
+                        if (cell.instrument <= 0 || cell.note < 0 ||
+                            static_cast<std::size_t>(cell.instrument) >
+                                parsedIt.value.instruments.size()) {
+                          continue;
+                        }
+                        const akseq::codec::it::Instrument& used =
+                            parsedIt.value.instruments[static_cast<std::size_t>(cell.instrument - 1)];
+                        if (used.keyboardSample[static_cast<std::size_t>(cell.note)] !=
+                            kit70SampleNumber) {
+                          continue;
+                        }
+                        if (cell.note == 56) ++note56Kit70;
+                        if (cell.note == 57) ++note57Kit70;
+                      }
+                    }
+                  }
+                  check(note56Kit70 > 0 && note57Kit70 > 0,
+                        "2: DK Rap pattern 11's kit-key-70 program still sounds sample 70 at keys 56/57 "
+                        "(found " + std::to_string(note56Kit70) + "/" +
+                            std::to_string(note57Kit70) + ")");
+                }
               }
             }
           }

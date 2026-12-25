@@ -514,6 +514,87 @@ void testGroupedKitWritesThePiecesKey() {
   check(reportNamesIt, "the report names the grouped-kit route (the key map is the piece selector)");
 }
 
+void testGroupedDrumLayoutOnMelodicTrackKeepsKeyTransposition() {
+  // DK Rap's N64 bank groups its single-key kit rows into ONE layout with `drum = true`, but the
+  // projected tracks are MELODIC: the note key is the source pitch relative to the articulation's
+  // `unityKey`, not merely a kit selector. The old layout writer pinned every `layout.drum` region's
+  // keyboardNote to `drumUnityKey`, erasing the transposition. In the real song source key 36 with
+  // unity 53 must play at 16.5 kHz, not at the 44.1 kHz natural rate; 101 samples jumped by 17 semitones.
+  akseq::play::AkaoBank bank = makeTwoArticulationBank();
+  bank.articulations[0].unityKey = 53;
+  bank.articulations[0].drumUnityKey = 53;
+  bank.articulations[1].unityKey = 54;
+  bank.articulations[1].drumUnityKey = 54;
+  bank.programMap = {0, 1};
+  bank.instrumentLayout.clear();
+  akseq::config::BankInstrumentLayout kit;
+  kit.name = "DK64-like kit";
+  kit.drum = true;
+  akseq::config::BankRegionLayout first;
+  first.articulation = 0;
+  first.keyLow = 36;
+  first.keyHigh = 36;
+  akseq::config::BankRegionLayout second;
+  second.articulation = 1;
+  second.keyLow = 37;
+  second.keyHigh = 37;
+  kit.regions = {first, second};
+  bank.instrumentLayout.push_back(kit);
+
+  Sequence sequence;
+  sequence.ppqn = 48;
+  Track notes;
+  notes.offset = 0;
+  notes.endTick = 96;
+  notes.reachedEnd = true;
+  notes.voiceKind = akseq::codec::akao::VoiceKind::Melodic;
+  notes.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 0));
+  notes.events.push_back(makeNote(0, 36, 12, 1));
+  // The stored program still names articulation 0 (kit key 36), while this key lies in region 37. The
+  // hub plays the PROGRAM's sample at the key's pitch; the key map alone would pick the second sample.
+  notes.events.push_back(makeNote(24, 37, 12, 2));
+  notes.events.push_back(makeEnd(96, 3));
+  sequence.tracks.push_back(std::move(notes));
+
+  const ExportResult out = runExport(sequence, bank, nullptr);
+  checkEq(static_cast<long long>(out.module.instruments.size()), 2LL,
+          "a conflicting program/key note gets one per-articulation fallback beside the grouped instrument");
+  if (!out.module.instruments.empty()) {
+    const auto& written = out.module.instruments.front();
+    checkEq(written.keyboardSample[24], 1,
+            "melodic key 36 (IT 24) selects the first kit row's sample");
+    checkEq(written.keyboardNote[24], 24,
+            "melodic key 36 keeps its 1:1 keyboard transposition instead of pinning to IT 41");
+  }
+  int firstWrittenNote = -1;
+  int conflictingSample = -1;
+  int conflictingKeyboardNote = -1;
+  for (const Row& row : out.module.patterns.front().rowsData) {
+    for (const Cell& cell : row.cells) {
+      if (cell.note < 0 || cell.instrument <= 0 ||
+          static_cast<std::size_t>(cell.instrument) > out.module.instruments.size()) {
+        continue;
+      }
+      if (cell.note == 24) firstWrittenNote = cell.note;
+      if (cell.note == 25) {
+        const auto& chosen = out.module.instruments[static_cast<std::size_t>(cell.instrument - 1)];
+        conflictingSample = chosen.keyboardSample[25];
+        conflictingKeyboardNote = chosen.keyboardNote[25];
+      }
+    }
+  }
+  checkEq(firstWrittenNote, 24, "the first note remains IT 24 (source model key 36)");
+  checkEq(conflictingSample, 1,
+          "model key 37 still plays the PROGRAM's articulation-0 sample, not region 37's sample");
+  checkEq(conflictingKeyboardNote, 25,
+          "the conflicting note keeps its written key's 1:1 keyboard transposition");
+  bool reportNamesGroupedKit = false;
+  for (const std::string& line : out.report.diagnostics) {
+    if (line.find("GROUPED kit") != std::string::npos) reportNamesGroupedKit = true;
+  }
+  check(!reportNamesGroupedKit, "no percussion grouped-kit note is counted for a melodic track");
+}
+
 void testMultiRegionMelodicKeepsGroupedInstrument() {
   akseq::play::AkaoBank bank = makeTwoArticulationBank();
   bank.programMap = {0};
@@ -3743,6 +3824,7 @@ int main() {
   testUsedSamplesOnly();
   testModelKeyMapWritesTheSamplesItNames();
   testGroupedKitWritesThePiecesKey();
+  testGroupedDrumLayoutOnMelodicTrackKeepsKeyTransposition();
   testMultiRegionMelodicKeepsGroupedInstrument();
   testPercussionTrackUsesTheBankKitRow();
   testTremoloRunsPerRowWithWaveform();
