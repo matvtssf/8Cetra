@@ -22,12 +22,12 @@ NDS/Nitro 2SF、そして Impulse Tracker モジュールです。**8 はオク�
 
 ## ダウンロード
 
-**8Cetra 0.8.20** (2026-12-23 リリース)。リリースページから取得し、隣の `.sha256` で検証してください:
+**8Cetra 0.8.21** (2026-12-25 リリース)。リリースページから取得し、隣の `.sha256` で検証してください:
 
-- **Windows:** `8Cetra-0.8.20-win64.zip` (または `dist/8Cetra` のポータブルフォルダ) — 解凍して `8Cetra.exe` を実行してください (署名なしのため SmartScreen の警告が 1 回表示されます)。
-- **macOS (x86_64):** `8Cetra-0.8.20-macos-x86_64.zip` — 解凍して `8Cetra.app` を開いてください (未署名バンドルのため、初回は右クリック ▸ 開く)。
+- **Windows:** `8Cetra-0.8.21-win64.zip` (または `dist/8Cetra` のポータブルフォルダ) — 解凍して `8Cetra.exe` を実行してください (署名なしのため SmartScreen の警告が 1 回表示されます)。
+- **macOS (x86_64):** `8Cetra-0.8.21-macos-x86_64.zip` — 解凍して `8Cetra.app` を開いてください (未署名バンドルのため、初回は右クリック ▸ 開く)。
 
-リリースノート: [docs/releases/0.8.20.md](docs/releases/0.8.20.md)、自動更新 (Windows): ヘルプ ▸ Check for Updates (docs/146)。macOS 版には自動インストーラーがないため、更新は手動ダウンロードになります。
+リリースノート: [docs/releases/0.8.21.md](docs/releases/0.8.21.md)、自動更新 (Windows): ヘルプ ▸ Check for Updates (docs/146)。macOS 版には自動インストーラーがないため、更新は手動ダウンロードになります。
 
 ## バグ報告と機能リクエスト
 
