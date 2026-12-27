@@ -153,7 +153,9 @@ void projectBank(const play::AkaoBank* bank, SourceDriver driver, HubScore* scor
     region.lowKey = 0;
     region.highKey = 127;
     region.sample = sampleId;
-    region.volume = static_cast<double>(articulation.sourceVolume) / 127.0;
+    region.volume = (driver == SourceDriver::KonamiSnes)
+                        ? 1.0
+                        : static_cast<double>(articulation.sourceVolume) / 127.0;
     if (articulation.percussionPan >= 0) {
       region.pan = (static_cast<double>(articulation.percussionPan) - 64.0) / 64.0;
     }
@@ -618,6 +620,78 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     };
     double tuningSemitones = 0.0;
     int lastGlobalTranspose = 0;
+    double konamiSeqTuningSt = 0.0;
+    double konamiLoopPitchSt = 0.0;
+    int konamiLastTranspose = 0;
+    int konamiPortamentoSpeed = 0;
+    double konamiChanVol = 255.0;
+    int konamiLastVel = 127;
+    int konamiLastInsVol = 0;
+    double konamiNoteBaseAmp = 1.0;
+    bool konamiFadeActive = false;
+    std::int32_t konamiFadeStartTick = 0;
+    std::int32_t konamiFadeEndTick = 0;
+    double konamiFadeStartVol = 255.0;
+    double konamiFadeTargetVol = 255.0;
+    std::uint8_t konamiTempoByte = 0xFFu;
+    const auto konamiVersion = sequence.konamiVersion != 0
+                                   ? static_cast<codec::snes::KonamiSnesVersion>(sequence.konamiVersion)
+                                   : codec::snes::KonamiSnesVersion::V1;
+    const auto konamiAmpFor = [&](int vel, double chanVol, int insVol) -> double {
+      if (konamiVersion == codec::snes::KonamiSnesVersion::V1) {
+        return std::clamp((std::clamp(vel, 1, 127) / 127.0) * (std::clamp(chanVol, 0.0, 255.0) / 255.0) *
+                              std::max(0.0, 1.0 - static_cast<double>(insVol) / 72.0),
+                          0.0, 1.0);
+      }
+      const int idx = ((std::clamp(vel, 1, 127) *
+                        std::clamp(static_cast<int>(std::lround(chanVol)), 0, 255)) >>
+                       8) -
+                      insVol;
+      if (idx <= 0) return 0.0;
+      return static_cast<double>(codec::snes::konamiSnesVolumeScalar(
+                 konamiVersion, static_cast<std::uint8_t>(std::clamp(idx, 1, 127)))) /
+             127.0;
+    };
+    const auto konamiAdvanceFadeTo = [&](std::int32_t targetTick, bool emitSteps) {
+      if (!konamiFadeActive) return;
+      const std::int32_t span = konamiFadeEndTick - konamiFadeStartTick;
+      if (span <= 0 || targetTick >= konamiFadeEndTick) {
+        konamiChanVol = konamiFadeTargetVol;
+        if (emitSteps && konamiNoteBaseAmp > 0.0) {
+          HubControlPoint pt;
+          pt.tick = konamiFadeEndTick;
+          pt.param = HubLevelParam::Volume;
+          pt.value = std::clamp(konamiAmpFor(konamiLastVel, konamiChanVol, konamiLastInsVol) /
+                                    konamiNoteBaseAmp,
+                                0.0, 1.0);
+          track.controls.push_back(pt);
+          ++controlPoints;
+        }
+        konamiFadeActive = false;
+        return;
+      }
+      if (targetTick <= konamiFadeStartTick) return;
+      if (emitSteps && konamiNoteBaseAmp > 0.0) {
+        const std::int32_t stepSpan = targetTick - konamiFadeStartTick;
+        const int steps = std::clamp<int>(stepSpan / 4, 1, 16);
+        for (int s = 1; s <= steps; ++s) {
+          const std::int32_t stTick = konamiFadeStartTick + (stepSpan * s) / steps;
+          const double frac = static_cast<double>(stTick - konamiFadeStartTick) / static_cast<double>(span);
+          const double cv = konamiFadeStartVol + (konamiFadeTargetVol - konamiFadeStartVol) * frac;
+          HubControlPoint pt;
+          pt.tick = stTick;
+          pt.param = HubLevelParam::Volume;
+          pt.value = std::clamp(konamiAmpFor(konamiLastVel, cv, konamiLastInsVol) / konamiNoteBaseAmp,
+                                0.0, 1.0);
+          track.controls.push_back(pt);
+          ++controlPoints;
+        }
+      }
+      const double frac = static_cast<double>(targetTick - konamiFadeStartTick) / static_cast<double>(span);
+      konamiChanVol = konamiFadeStartVol + (konamiFadeTargetVol - konamiFadeStartVol) * frac;
+      konamiFadeStartTick = targetTick;
+      konamiFadeStartVol = konamiChanVol;
+    };
     int lastTrackTranspose = 0;
     int lastEffectiveTranspose = 0;
     std::int32_t lastNoteOrTieStartTick = -1;
@@ -763,17 +837,51 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           note.velocity = driver == SourceDriver::CapcomSnes
                               ? 1.0  // the driver has no velocity events: fixed 127
                               : (driver == SourceDriver::KonamiSnes
-                                     ? (event.velocity > 0
-                                            ? codec::snes::konamiSnesVolumeScalar(
-                                                  sequence.konamiVersion != 0
-                                                      ? static_cast<codec::snes::KonamiSnesVersion>(
-                                                            sequence.konamiVersion)
-                                                      : codec::snes::KonamiSnesVersion::V1,
-                                                  static_cast<std::uint8_t>(event.velocity)) /
-                                                  127.0
-                                            : 1.0)
+                                     ? 1.0  // computed below using full VOL_TABLE + chanVol + insVol
                                      : ninSpcVelocityGain(velocityIndex, isEarlierNinSpc,
                                                           isRd1NinSpc));
+          if (driver == SourceDriver::KonamiSnes) {
+            konamiAdvanceFadeTo(evTick, /*emitSteps=*/!track.notes.empty());
+            const int effVel = event.velocity > 0 ? event.velocity : 127;
+            int insVol = 0;
+            if (isPercussionHit && bank != nullptr) {
+              std::size_t dr = 0;
+              if (findPercussionRow(bank, event.key, event.key - 60, &dr) &&
+                  dr < bank->articulations.size()) {
+                insVol = std::clamp(127 - static_cast<int>(bank->articulations[dr].sourceVolume), 0, 127);
+              }
+            } else if (bank != nullptr) {
+              std::size_t mr = 0;
+              if (resolveBankRow(bank, trackProgram, &mr) && mr < bank->articulations.size()) {
+                insVol = std::clamp(127 - static_cast<int>(bank->articulations[mr].sourceVolume), 0, 127);
+              }
+            }
+            const double amp = konamiAmpFor(effVel, konamiChanVol, insVol);
+            note.velocity = amp;
+            konamiLastVel = effVel;
+            konamiLastInsVol = insVol;
+            konamiNoteBaseAmp = amp;
+            HubControlPoint resetVol;
+            resetVol.tick = evTick;
+            resetVol.param = HubLevelParam::Volume;
+            resetVol.value = 1.0;
+            track.controls.push_back(resetVol);
+            ++controlPoints;
+
+            const bool isSlurredFromPrev = !isPercussionHit && event.raw.size() > 2 && event.raw[2] != 0;
+            if (isSlurredFromPrev && !track.notes.empty()) {
+              HubNote& prev = track.notes.back();
+              if (prev.startTick < evTick) {
+                prev.durationTicks = std::max(prev.durationTicks, evTick - prev.startTick);
+              }
+              note.slurred = true;
+              if (konamiPortamentoSpeed > 0 && std::abs(note.pitch - prev.pitch) > 1e-6) {
+                const std::int32_t slideLen =
+                    std::clamp<std::int32_t>(std::max<std::int32_t>(1, dur / 2), 1, 24);
+                track.slides.push_back(HubPitchSlide{evTick, slideLen, note.pitch});
+              }
+            }
+          }
           if (velocityIndex != 15 && driver != SourceDriver::CapcomSnes) ++velocityNotes;
           if (isPercussionHit && bank != nullptr) {
             const int drumIndex = event.key - 60;
@@ -912,12 +1020,164 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           // pan is the biased byte's linear span, echo on/off is the reverb-send switch, and
           // tuning folds into the note pitch like the N-SPC law.
           if (driver == SourceDriver::KonamiSnes && mn == "Volume" && event.operandBytes >= 1) {
-            HubControlPoint point;
-            point.tick = evTick;
-            point.param = HubLevelParam::Volume;
-            point.value = std::clamp(static_cast<double>(event.raw[0]) / 255.0, 0.0, 1.0);
-            track.controls.push_back(point);
-            ++controlPoints;
+            konamiFadeActive = false;
+            konamiChanVol = static_cast<double>(event.raw[0]);
+            if (!track.notes.empty() && konamiNoteBaseAmp > 0.0) {
+              HubControlPoint point;
+              point.tick = evTick;
+              point.param = HubLevelParam::Volume;
+              point.value = std::clamp(
+                  konamiAmpFor(konamiLastVel, konamiChanVol, konamiLastInsVol) / konamiNoteBaseAmp,
+                  0.0, 1.0);
+              track.controls.push_back(point);
+              ++controlPoints;
+            }
+            break;
+          }
+          if (driver == SourceDriver::KonamiSnes && mn == "VolumeFade" && event.operandBytes >= 2) {
+            konamiAdvanceFadeTo(evTick, /*emitSteps=*/!track.notes.empty());
+            if (konamiVersion == codec::snes::KonamiSnesVersion::V5 ||
+                konamiVersion == codec::snes::KonamiSnesVersion::V6) {
+              const double targetVol = static_cast<double>(event.raw[0]);
+              const double stepPerTick = static_cast<double>(static_cast<std::int8_t>(event.raw[1])) / 16.0;
+              if (std::abs(stepPerTick) > 1e-6) {
+                const int fadeTicks = std::clamp<int>(
+                    static_cast<int>(std::ceil(std::abs(targetVol - konamiChanVol) / std::abs(stepPerTick))),
+                    1, 512);
+                konamiFadeActive = true;
+                konamiFadeStartTick = evTick;
+                konamiFadeEndTick = evTick + fadeTicks;
+                konamiFadeStartVol = konamiChanVol;
+                konamiFadeTargetVol = targetVol;
+              } else {
+                konamiChanVol = targetVol;
+                konamiFadeActive = false;
+              }
+            } else {
+              const int fadeTicks = std::max<int>(1, static_cast<int>(event.raw[0]));
+              konamiFadeActive = true;
+              konamiFadeStartTick = evTick;
+              konamiFadeEndTick = evTick + fadeTicks;
+              konamiFadeStartVol = konamiChanVol;
+              konamiFadeTargetVol = static_cast<double>(event.raw[1]);
+            }
+            // Emit initial ramp point so tracks with sparse notes still reflect the fade curve.
+            if (konamiFadeActive && !track.notes.empty() && konamiNoteBaseAmp > 0.0) {
+              HubControlPoint pt;
+              pt.tick = evTick;
+              pt.param = HubLevelParam::Volume;
+              pt.value = std::clamp(
+                  konamiAmpFor(konamiLastVel, konamiChanVol, konamiLastInsVol) / konamiNoteBaseAmp,
+                  0.0, 1.0);
+              pt.fadeTicks = std::max(0, konamiFadeEndTick - evTick);
+              track.controls.push_back(pt);
+              ++controlPoints;
+            }
+            break;
+          }
+          if (driver == SourceDriver::KonamiSnes && mn == "Transpose" && event.operandBytes >= 1) {
+            konamiLastTranspose = static_cast<int>(static_cast<std::int8_t>(event.raw[0]));
+            break;
+          }
+          if (driver == SourceDriver::KonamiSnes && mn == "Portamento" && event.operandBytes >= 1) {
+            konamiPortamentoSpeed = static_cast<int>(event.raw[0]);
+            break;
+          }
+          if (driver == SourceDriver::KonamiSnes && mn == "Tuning" && event.operandBytes >= 1) {
+            konamiSeqTuningSt = static_cast<double>(static_cast<std::int8_t>(event.raw[0])) * 4.0 / 256.0;
+            tuningSemitones = konamiSeqTuningSt + konamiLoopPitchSt;
+            break;
+          }
+          if (driver == SourceDriver::KonamiSnes && mn == "InstantTuning" && event.operandBytes >= 1) {
+            int nibble = static_cast<int>(event.raw[0] & 0x0Fu);
+            if (nibble > 8) nibble -= 16;
+            konamiSeqTuningSt = static_cast<double>(nibble) * 4.0 / 256.0;
+            tuningSemitones = konamiSeqTuningSt + konamiLoopPitchSt;
+            break;
+          }
+          if (driver == SourceDriver::KonamiSnes && mn == "LoopPitchDelta" && event.operandBytes >= 2) {
+            const std::uint16_t raw = static_cast<std::uint16_t>(event.raw[0]) |
+                                      (static_cast<std::uint16_t>(event.raw[1]) << 8);
+            konamiLoopPitchSt = static_cast<double>(static_cast<std::int16_t>(raw)) / 256.0;
+            tuningSemitones = konamiSeqTuningSt + konamiLoopPitchSt;
+            break;
+          }
+          if (driver == SourceDriver::KonamiSnes && mn == "Vibrato" && event.operandBytes >= 3) {
+            const int arg0 = static_cast<int>(event.raw[0]);
+            const int rate = static_cast<int>(event.raw[1]);
+            const int depth = static_cast<int>(event.raw[2]);
+            const bool legacy = konamiVersion == codec::snes::KonamiSnesVersion::V1 ||
+                                konamiVersion == codec::snes::KonamiSnesVersion::V2;
+            if (depth == 0 || rate == 0 || (legacy && rate == 0x80)) {
+              HubVibrato off;
+              off.tick = evTick;
+              track.vibratos.push_back(off);
+            } else {
+              const double ppqn = score.timing.ticksPerQuarter > 0 ? score.timing.ticksPerQuarter : 48.0;
+              double bpmAtEvent = 120.0;
+              for (const hub::HubTempoPoint& point : preTempoMap) {
+                if (point.tick <= evTick && point.bpm > 0.0) bpmAtEvent = point.bpm;
+              }
+              const double ticksPerSecond = bpmAtEvent / 60.0 * ppqn;
+              double delaySec = 0.0;
+              double rateHz = 0.0;
+              double peakCents = 0.0;
+              if (legacy) {
+                const double tSafe = std::max<double>(konamiTempoByte, 1.0);
+                const int step = (rate < 0x80) ? rate : (256 - rate);
+                delaySec = ((256.0 / 250.0) * (arg0 + 1.0)) / tSafe;
+                rateHz = (250.0 / 65536.0) * step * tSafe;
+                peakCents = (depth < 0x80) ? (depth * 100.0 / 32.0) : (depth * 100.0 / 8.0);
+              } else {
+                const int delay = (arg0 >= 0xC8) ? 0 : arg0;
+                const int step = (rate == 0xFF) ? 16 : (rate >= 0x80) ? 8 : (rate >= 0x40) ? 4 : (rate >= 0x20) ? 2 : 1;
+                delaySec = (delay + 1.0) / 250.0;
+                rateHz = (250.0 / 16384.0) * rate * step;
+                peakCents = (depth < 0x80) ? (depth * 100.0 / 128.0) : ((depth - 126.0) * 50.0);
+              }
+              HubVibrato vib;
+              vib.tick = evTick;
+              vib.delayTicks = std::max(0, static_cast<int>(std::llround(delaySec * ticksPerSecond)));
+              vib.rateHz = std::clamp(rateHz, 0.1, 40.0);
+              vib.depthCents = 2.0 * peakCents;
+              vib.shape = 0;
+              track.vibratos.push_back(vib);
+              ++projectedVibratoPoints;
+            }
+            break;
+          }
+          if (driver == SourceDriver::KonamiSnes && mn == "VibratoFade") {
+            break;
+          }
+          if (driver == SourceDriver::KonamiSnes && mn == "PitchSlide" && event.operandBytes >= 3) {
+            const std::int32_t delay = static_cast<std::int32_t>(event.raw[0]);
+            const std::int32_t len = static_cast<std::int32_t>(event.raw[1]);
+            const int targetNote = static_cast<int>(event.raw[2] & 0x7Fu);
+            if (len > 0) {
+              const std::int32_t slideBaseTick =
+                  (lastNoteOrTieStartTick >= 0 && evTick == lastNoteOrTieEndTick)
+                      ? lastNoteOrTieStartTick
+                      : evTick;
+              const double targetPitch =
+                  static_cast<double>(targetNote + konamiLastTranspose) + tuningSemitones;
+              track.slides.push_back(HubPitchSlide{slideBaseTick + delay, len, targetPitch});
+            }
+            break;
+          }
+          if (driver == SourceDriver::KonamiSnes && mn == "PitchEnvelope" && event.operandBytes >= 3) {
+            const std::int32_t delay = static_cast<std::int32_t>(event.raw[0]);
+            const std::int32_t len = static_cast<std::int32_t>(event.raw[1]);
+            if (len > 0) {
+              const std::int32_t slideBaseTick =
+                  (lastNoteOrTieStartTick >= 0 && evTick == lastNoteOrTieEndTick)
+                      ? lastNoteOrTieStartTick
+                      : evTick;
+              const double basePitch = !track.notes.empty() ? track.notes.back().pitch : 60.0;
+              const double offsetSt = -static_cast<double>(static_cast<std::int8_t>(event.raw[2]));
+              if (std::abs(offsetSt) > 1e-6) {
+                track.slides.push_back(HubPitchSlide{slideBaseTick + delay, len, basePitch + offsetSt});
+              }
+            }
             break;
           }
           if (driver == SourceDriver::KonamiSnes && mn == "Pan" && event.operandBytes >= 1) {
@@ -935,19 +1195,27 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           }
           if (driver == SourceDriver::KonamiSnes && mn == "ProgramChangeVol" &&
               event.operandBytes >= 2) {
-            HubControlPoint point;
-            point.tick = evTick;
-            point.param = HubLevelParam::Volume;
-            point.value = std::clamp(static_cast<double>(event.raw[0]) / 255.0, 0.0, 1.0);
-            track.controls.push_back(point);
-            ++controlPoints;
+            konamiFadeActive = false;
+            konamiChanVol = static_cast<double>(event.raw[0]);
+            if (!track.notes.empty() && konamiNoteBaseAmp > 0.0) {
+              HubControlPoint point;
+              point.tick = evTick;
+              point.param = HubLevelParam::Volume;
+              point.value = std::clamp(
+                  konamiAmpFor(konamiLastVel, konamiChanVol, konamiLastInsVol) / konamiNoteBaseAmp,
+                  0.0, 1.0);
+              track.controls.push_back(point);
+              ++controlPoints;
+            }
             const int prog = event.raw[1];
             trackProgram = prog;
+            drumProgramInForce = false;
             HubProgramChange pc;
             pc.tick = evTick;
             pc.program = prog;
             std::size_t row = 0;
-            if (resolveBankRow(bank, prog, &row)) {
+            const bool rowResolved = resolveBankRow(bank, prog, &row);
+            if (rowResolved) {
               pc.instrumentId = instrumentNamespace + ":art:" + std::to_string(row);
               ++resolvedPrograms;
             } else {
@@ -955,6 +1223,10 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             }
             track.programs.push_back(std::move(pc));
             ++programChanges;
+            if (rowResolved && row < bank->articulations.size()) {
+              upsertEnvelopeLane(track.envelopes, event.tick, bank->articulations[row]);
+              ++envelopePoints;
+            }
             break;
           }
           if (driver == SourceDriver::KonamiSnes && mn == "Echo" && event.operandBytes >= 1) {
@@ -1122,16 +1394,16 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
                 if (point.tick <= event.tick && point.bpm > 0.0) bpmAtEvent = point.bpm;
               }
               const double ticksPerSecond = bpmAtEvent > 0.0 ? bpmAtEvent / 60.0 * ppqn : 0.0;
-              vib.rateHz = std::clamp(ticksPerSecond > 0.0 ? static_cast<double>(rate) * ticksPerSecond / 256.0
-                                                           : static_cast<double>(rate) * 0.15,
-                                      0.5, 20.0);
-              const double depthSemitones = (depth >= 0xF0)
+              // N-SPC 8-bit phase accumulator wraps mod 256: rate > $80 aliases to (256 - rate).
+              const int effRate = (rate <= 0x80) ? rate : (256 - rate);
+              vib.rateHz = std::clamp(ticksPerSecond > 0.0 ? static_cast<double>(effRate) * ticksPerSecond / 256.0
+                                                           : static_cast<double>(effRate) * 0.15,
+                                      0.05, 20.0);
+              const double depthSemitones = (depth >= 0xF1)
                                                 ? static_cast<double>(depth & 0x0F)
                                                 : static_cast<double>(depth) / 64.0;
-              // THE NIBBLE FORM (`depth >= 0xF0`) IS A DIFFERENT DIALECT UNIT this round did not measure; it keeps
-              // its old semitone reading so an unmeasured family is not silently rescaled by a law fitted to the
-              // byte form. Every ActRaiser/SMW/SMAS command measured in docs/132 uses the byte form.
-              vib.depthCents = (depth >= 0xF0) ? depthSemitones * 200.0 : kNinSpcVibratoPeakToPeakPerDepth * depth;
+              // Hardware $0FA0 compares `depth >= $F1` for whole-semitone nibble mode; $F0 is fractional.
+              vib.depthCents = (depth >= 0xF1) ? depthSemitones * 200.0 : kNinSpcVibratoPeakToPeakPerDepth * depth;
               track.vibratos.push_back(vib);
               ++projectedVibratoPoints;
             } else {
@@ -1243,6 +1515,9 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
         case Category::Tempo: {
           const std::string_view mnemonic = mnemonicOf(event);
           if (mnemonic == "Tempo") {
+            if (driver == SourceDriver::KonamiSnes && event.operandBytes >= 1) {
+              konamiTempoByte = event.raw[0];
+            }
             const double bpm = tempoBpmFor(sequence, event);
             if (bpm > 0.0) {
               score.timing.tempoMap.push_back(HubTempoPoint{event.tick, bpm});
@@ -1297,9 +1572,9 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     for (const edit::EffectLane& lane : lanes) {
       switch (lane.kind) {
         case edit::EffectKind::Volume:
-          if (driver == SourceDriver::NinSnes) {
-            // Handled below using track-only Volume/VolumeFade separated from the song-global
-            // MasterVolume Expression timeline so cross-track MasterVolume never gets missed or doubled.
+          if (driver == SourceDriver::NinSnes || driver == SourceDriver::KonamiSnes) {
+            // NinSnes separates track Volume from global MasterVolume; KonamiSnes computes exact
+            // VOL_TABLE[(vel*chanVol)>>8 - insVol] directly from source.events above.
             break;
           }
           for (std::size_t p = 0; p < lane.points.size(); ++p) {
@@ -1321,6 +1596,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           }
           break;
         case edit::EffectKind::Pan:
+          if (driver == SourceDriver::KonamiSnes) break;
           for (std::size_t p = 0; p < lane.points.size(); ++p) {
             const edit::EffectPoint& point = lane.points[p];
             HubControlPoint control;
@@ -1343,6 +1619,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           }
           break;
         case edit::EffectKind::ReverbDepth:
+          if (driver == SourceDriver::KonamiSnes) break;
           if (isEchoLane(lane.kind)) {
             for (const edit::EffectPoint& point : lane.points) {
               HubControlPoint control;

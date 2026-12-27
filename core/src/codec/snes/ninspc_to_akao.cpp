@@ -444,6 +444,7 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
         const bool noteCurve = landed.ninspcNoteCurve != 0;
         int tuningRaw = 0;          // the track's `$F4` operand, 1/256 semitones
         int emittedTuningRaw = 0;   // what the model's tuning register currently holds
+        int lastEffectiveTranspose = 0;
         std::size_t curveTunings = 0;
         const auto emitNoteTuning = [&](int key) {
             if (!noteCurve) return;
@@ -530,6 +531,9 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                         emitNoteTuning(e.key);
                         build.pushNote(e.key, e.deltaTime, e.duration, &gateGaps);
                     } else {
+                        if (e.opcode >= 0x80 && e.opcode <= 0xC7) {
+                            lastEffectiveTranspose = e.key - (24 + (static_cast<int>(e.opcode) - 0x80));
+                        }
                         if (build.lastWasPercussion && build.melodicProgram >= 0 &&
                             build.program != build.melodicProgram) {
                             build.pushRaw(0xA1, Category::Control, "ProgramChange",
@@ -809,7 +813,9 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                         bend.commandTick = e.tick;
                         bend.delay = static_cast<int>(e.raw[0]);
                         bend.length = static_cast<int>(e.raw[1]);
-                        bend.targetKey = static_cast<int>(e.raw[2]) - 0x80;
+                        bend.targetKey = std::clamp(
+                            24 + (static_cast<int>(e.raw[2]) - 0x80) + lastEffectiveTranspose, 0,
+                            191);
                         build.bends.push_back(bend);
                         result.tally.push_back(
                             "a pitch slide is scheduled at command tick + its delay, to the delta "

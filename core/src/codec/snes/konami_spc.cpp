@@ -157,7 +157,11 @@ constexpr Pattern kPtnSfxTableMul3{"\x8f\xf2\x04\x8f\x0c\x05\x8d\x03\xcf\x7a\x04
   const bool legacy = konamiUsesLegacyInstrumentLayout(ver);
   const std::uint8_t pan = aram[addr + (legacy ? 6u : 5u)];
   const std::uint8_t vol = aram[addr + (legacy ? 7u : 6u)];
-  return pan <= percussionPanLimit(ver) && vol <= 0x7Fu;
+  if (pan > percussionPanLimit(ver) || vol > 0x7Fu) return false;
+  const std::int8_t rawKey = static_cast<std::int8_t>(aram[addr + 1]);
+  const std::int8_t tuning = static_cast<std::int8_t>(aram[addr + 2]);
+  const int key = (tuning >= 0) ? rawKey : (rawKey - 1);
+  return key >= -40 && key <= 40;
 }
 
 [[nodiscard]] KonamiSnesSong::Instrument parseInstrRow(std::span<const std::uint8_t> aram,
@@ -645,7 +649,7 @@ base::Result<KonamiSnesSong> decodeKonamiSnesAram(std::span<const std::uint8_t> 
     bool voltaToNext = false;
 
     std::map<std::uint32_t, std::int32_t> visitedTick;
-    using StateKey = std::tuple<std::uint32_t, int, int, std::uint32_t>;
+    using StateKey = std::tuple<std::uint32_t, int, int, std::uint32_t, bool, bool, std::uint32_t, std::uint32_t>;
     std::set<StateKey> seenStates;
 
     auto emitCtrl = [&](std::uint32_t opAt, std::uint8_t op, Category cat, const char* mn,
@@ -676,7 +680,8 @@ base::Result<KonamiSnesSong> decodeKonamiSnesAram(std::span<const std::uint8_t> 
     bool hitMelody = false;
 
     for (int step = 0; step < 60000 && pc < kAramSize; ++step) {
-      const StateKey sk{pc, loopCnt[0], loopCnt[1], inSub ? subRet : 0};
+      const StateKey sk{pc, loopCnt[0], loopCnt[1], inSub ? subRet : 0,
+                        voltaToStart, voltaToNext, voltaStart, voltaEnd};
       if (!seenStates.insert(sk).second && visitedTick.count(pc) != 0) {
         song.trackLoopStartTick[static_cast<std::size_t>(t)] = visitedTick[pc];
         song.trackLoopEndTick[static_cast<std::size_t>(t)] = tick;
@@ -727,7 +732,7 @@ base::Result<KonamiSnesSong> decodeKonamiSnesAram(std::span<const std::uint8_t> 
         e.operandBytes = 3;
         e.raw = {durRate,
                  static_cast<std::uint8_t>(slurred ? 1 : 0),
-                 static_cast<std::uint8_t>(isTie ? 1 : 0)};
+                 static_cast<std::uint8_t>((prevSlurred && !percussion) ? 1 : 0)};
         trk.events.push_back(e);
         tick += noteLen;
         if (!isTie) {
@@ -831,6 +836,13 @@ base::Result<KonamiSnesSong> decodeKonamiSnesAram(std::span<const std::uint8_t> 
           loopVolDelta[0] = 0;
           loopPitchDelta[0] = 0;
         }
+        {
+          const std::int16_t lp256 =
+              static_cast<std::int16_t>((loopPitchDelta[0] + loopPitchDelta[1]) * 8);
+          emitCtrl(opAt, status, Category::Control, "LoopPitchDelta",
+                   {static_cast<std::uint8_t>(lp256 & 0xFFu),
+                    static_cast<std::uint8_t>((static_cast<std::uint16_t>(lp256) >> 8) & 0xFFu)});
+        }
       } else if (status == 0xE8u) {
         loopRet[1] = pc;
         emitCtrl(opAt, status, Category::Loop, "LoopStart2", {});
@@ -857,6 +869,13 @@ base::Result<KonamiSnesSong> decodeKonamiSnesAram(std::span<const std::uint8_t> 
           loopCnt[1] = 0;
           loopVolDelta[1] = 0;
           loopPitchDelta[1] = 0;
+        }
+        {
+          const std::int16_t lp256 =
+              static_cast<std::int16_t>((loopPitchDelta[0] + loopPitchDelta[1]) * 8);
+          emitCtrl(opAt, status, Category::Control, "LoopPitchDelta",
+                   {static_cast<std::uint8_t>(lp256 & 0xFFu),
+                    static_cast<std::uint8_t>((static_cast<std::uint16_t>(lp256) >> 8) & 0xFFu)});
         }
       } else if (status == 0xEAu) {
         if (pc >= kAramSize) break;
@@ -943,9 +962,8 @@ base::Result<KonamiSnesSong> decodeKonamiSnesAram(std::span<const std::uint8_t> 
         pc += 2;
         emitCtrl(opAt, status, Category::Jump, "Goto",
                  {static_cast<std::uint8_t>(dst & 0xFFu), static_cast<std::uint8_t>(dst >> 8)});
-        if (visitedTick.count(dst) != 0 || dst < pc) {
-          song.trackLoopStartTick[static_cast<std::size_t>(t)] =
-              visitedTick.count(dst) ? visitedTick[dst] : 0;
+        if (visitedTick.count(dst) != 0) {
+          song.trackLoopStartTick[static_cast<std::size_t>(t)] = visitedTick[dst];
           song.trackLoopEndTick[static_cast<std::size_t>(t)] = tick;
           trk.loops = true;
           break;

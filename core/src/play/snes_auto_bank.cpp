@@ -74,6 +74,7 @@
 #include "akseq/codec/snes/akao_snes_v3_rom.h"   // probeFf5Rom (FF5 identity)
 #include "akseq/codec/snes/ff6_sample_library_generated.h"  // the eight resident rows
 #include "akseq/codec/snes/ct_sfx_samples_generated.h"  // CT's nine resident SFX rows (the oracle-measured set)
+#include "akseq/codec/snes/konami_to_akao.h"
 #include "akseq/codec/snes/snes_sample_names_generated.h"
 #include "akseq/codec/snes/snes_spc.h"
 #include "akseq/codec/snes/streamed_samples_generated.h"  // the Mesen capture: per-fixture streamed-sample evidence
@@ -5100,9 +5101,14 @@ std::shared_ptr<const AkaoBank> buildKonamiSnesSpcBankForImport(
     int unityKey = 72 - static_cast<int>(coarse);
     if (isDrum) {
       unityKey += drumKey - 0x3C;
+      art.drumUnityKey = drumKey;
+      art.percussionIndex = static_cast<std::int16_t>(drumKey);
+      art.percussionPan = static_cast<std::int16_t>(snes::konamiSnesMidiPan(song.probe.version, ins.pan));
     }
+    art.sourceVolume = static_cast<std::uint8_t>(std::clamp(127 - static_cast<int>(ins.vol), 0, 127));
     const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
-    art.unityKey = std::clamp(unityKey - shift.semitones, 0, 127);
+    art.unityKey = isDrum ? (unityKey - shift.semitones)
+                          : std::clamp(unityKey - shift.semitones, 0, 127);
     art.fineTuneCents = static_cast<int>(std::lround(fine * 100.0)) + shift.cents +
                         transcoded.loopPitchCorrectionCents;
     art.loopPitchCorrectionCents = transcoded.loopPitchCorrectionCents;

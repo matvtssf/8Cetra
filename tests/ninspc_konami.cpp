@@ -7,8 +7,10 @@
 #include "akseq/codec/snes/ninspc_to_akao.h"
 #include "akseq/hub/document.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/sdsp_engine.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -42,9 +44,15 @@ int testCorpus(const std::filesystem::path& dir) {
   bool checkedSc4Sfx = false, checkedTmntSfx = false;
 
   std::vector<std::filesystem::path> spcs;
-  for (const auto& ent : std::filesystem::directory_iterator(dir)) {
-    if (ent.is_regular_file() && ent.path().extension() == ".spc") {
+  std::filesystem::path sc4RomPath, tmntRomPath;
+  for (const auto& ent : std::filesystem::recursive_directory_iterator(dir)) {
+    if (!ent.is_regular_file()) continue;
+    if (ent.path().extension() == ".spc") {
       spcs.push_back(ent.path());
+    } else if (ent.path().extension() == ".sfc") {
+      const std::string fn = ent.path().filename().string();
+      if (fn.find("Castlevania IV") != std::string::npos) sc4RomPath = ent.path();
+      if (fn.find("Turtles in Time") != std::string::npos) tmntRomPath = ent.path();
     }
   }
   std::sort(spcs.begin(), spcs.end());
@@ -67,6 +75,8 @@ int testCorpus(const std::filesystem::path& dir) {
     auto res = decodeNinSpcSpc(bytes);
     check(res.ok(), p.filename().string() + ": decode ok (" + res.error.detail + ")");
     if (!res.ok()) continue;
+    check(res.value.sequence.ninspcNoteCurve == 1,
+          p.filename().string() + ": Konami N-SPC pitch stretch curve enabled");
 
     if (isSc4) ++sc4Count;
     if (isTmnt) ++tmntCount;
@@ -79,6 +89,82 @@ int testCorpus(const std::filesystem::path& dir) {
       if (!sfxs.empty()) {
         auto sfxSpc = buildNinSpcKonamiSfxSpc(bytes, sfxs.front().headerAram);
         check(sfxSpc.ok() && decodeNinSpcSpc(sfxSpc.value).ok(), "SCIV SFX[0] decodes");
+      }
+      // Regression: SCIV SFX 18 uses $E5..$E6 pitchDelta = 0x19 (25/16 semitones per repeat).
+      if (sfxs.size() > 18) {
+        auto s18Spc = buildNinSpcKonamiSfxSpc(bytes, sfxs[18].headerAram);
+        check(s18Spc.ok(), "SCIV SFX[18] builds");
+        if (s18Spc.ok()) {
+          auto s18 = decodeNinSpcSpc(s18Spc.value);
+          check(s18.ok(), "SCIV SFX[18] decodes");
+          if (s18.ok()) {
+            play::NinSpcBankMaps maps;
+            auto bank = play::buildNinSpcBankForImport(s18Spc.value, s18.value, &maps);
+            hub::DocumentProjectionOptions opts;
+            opts.sourceDriver = "konaminspc";
+            opts.sourceName = "SCIV SFX 18";
+            auto proj = hub::projectDocument(s18.value.sequence, bank.get(), opts);
+            check(proj.projected && !proj.score.tracks.empty(), "SCIV SFX[18] projects");
+            if (proj.projected && !proj.score.tracks.empty() &&
+                proj.score.tracks[0].notes.size() >= 3) {
+              const auto& n = proj.score.tracks[0].notes;
+              const double step = n[1].pitch - n[0].pitch;
+              check(std::abs(step - (25.0 / 16.0)) < 0.05,
+                    "SCIV SFX[18] $E6 loop pitchDelta step == 25/16 semi (got " +
+                        std::to_string(step) + ")");
+            }
+          }
+        }
+      }
+      // Regression: SCIV SFX 1 uses E3 00 FF F1 (rate 0xFF -> effRate 1, slow ~0.18 Hz, NOT 20 Hz!).
+      if (sfxs.size() > 1) {
+        auto s1Spc = buildNinSpcKonamiSfxSpc(bytes, sfxs[1].headerAram);
+        if (s1Spc.ok()) {
+          auto s1 = decodeNinSpcSpc(s1Spc.value);
+          if (s1.ok()) {
+            play::NinSpcBankMaps maps;
+            auto bank = play::buildNinSpcBankForImport(s1Spc.value, s1.value, &maps);
+            hub::DocumentProjectionOptions opts;
+            opts.sourceDriver = "konaminspc";
+            opts.sourceName = "SCIV SFX 1";
+            auto proj = hub::projectDocument(s1.value.sequence, bank.get(), opts);
+            bool sawSlowVib = false;
+            bool sawFastVib = false;
+            if (proj.projected) {
+              for (const auto& tr : proj.score.tracks) {
+                for (const auto& v : tr.vibratos) {
+                  if (v.depthCents > 0.0 && v.rateHz > 0.0) {
+                    if (v.rateHz < 1.0) sawSlowVib = true;
+                    if (v.rateHz > 5.0) sawFastVib = true;
+                  }
+                }
+              }
+            }
+            check(sawSlowVib && !sawFastVib,
+                  "SCIV SFX[1] E3 00 FF F1 rate aliases to <1 Hz (no 20 Hz siren)");
+          }
+        }
+      }
+      // Regression: SCIV SFX 0 has octave-6 wrapped pitch note ($C3) and SFX 9 has low stretch ($84).
+      if (sfxs.size() > 9) {
+        auto s0Spc = buildNinSpcKonamiSfxSpc(bytes, sfxs[0].headerAram);
+        auto s9Spc = buildNinSpcKonamiSfxSpc(bytes, sfxs[9].headerAram);
+        check(s0Spc.ok() && decodeNinSpcSpc(s0Spc.value).ok(), "SCIV SFX[0] builds & decodes");
+        check(s9Spc.ok() && decodeNinSpcSpc(s9Spc.value).ok(), "SCIV SFX[9] builds & decodes");
+        if (s0Spc.ok()) {
+          auto s0 = decodeNinSpcSpc(s0Spc.value);
+          if (s0.ok()) {
+            // Confirm tuning table indexed by logical instrument index, not srcn.
+            check(s0.value.instruments[0].hasKonamiTuning &&
+                      s0.value.instruments[0].konamiCoarse == 3 &&
+                      s0.value.instruments[0].konamiFine == 230,
+                  "SCIV instrument[0] tuning == (+3, 230)");
+            check(s0.value.instruments[16].hasKonamiTuning &&
+                      s0.value.instruments[16].konamiCoarse == 9 &&
+                      s0.value.instruments[16].konamiFine == 178,
+                  "SCIV instrument[16] tuning == (+9, 178)");
+          }
+        }
       }
     }
     if (isTmnt && !checkedTmntSfx) {
@@ -94,8 +180,7 @@ int testCorpus(const std::filesystem::path& dir) {
   }
 
   // SCIV ROM check.
-  const auto sc4RomPath = dir / "Super Castlevania IV (USA).sfc";
-  if (std::filesystem::exists(sc4RomPath)) {
+  if (!sc4RomPath.empty() && std::filesystem::exists(sc4RomPath)) {
     const auto rom = readFile(sc4RomPath);
     const auto cp = probeNinSpcCart(rom);
     check(cp.game == NinSpcCartGame::Sciv, "SCIV ROM detected via NinSpcCart");
@@ -114,8 +199,7 @@ int testCorpus(const std::filesystem::path& dir) {
   }
 
   // TMNT4 ROM check.
-  const auto tmntRomPath = dir / "Teenage Mutant Ninja Turtles IV - Turtles in Time (USA).sfc";
-  if (std::filesystem::exists(tmntRomPath)) {
+  if (!tmntRomPath.empty() && std::filesystem::exists(tmntRomPath)) {
     const auto rom = readFile(tmntRomPath);
     const auto cp = probeNinSpcCart(rom);
     check(cp.game == NinSpcCartGame::Tmnt4, "TMNT4 ROM detected via NinSpcCart");

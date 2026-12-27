@@ -1209,6 +1209,8 @@ void SdspEngine::applyNotePitchToVoice(Voice& voice, const NoteOn& note) noexcep
   // 0x3FD0/4096 with key 84 at only 2.9x) and ignored the engine's own `maxPitchStep` (512x for IT).
   const bool mmx2 = isCapcomSnesDriver(config_.targetDriver) ||
                     isCapcomSnesDriver(schedule_.sourceDriver);
+  const bool konamiNinSpc = config_.targetDriver == "konaminspc" ||
+                            schedule_.sourceDriver == "konaminspc";
   const auto isSdspHardwareDriver = [](const std::string& id) {
     if (id.empty()) return true;  // the engine's own default plan is the S-DSP shape
     const config::MusicSystemDriver* driver = config::driverById(id);
@@ -1219,6 +1221,16 @@ void SdspEngine::applyNotePitchToVoice(Voice& voice, const NoteOn& note) noexcep
   double baseStep32k = step * (config_.sampleRate / 32000.0);
   if (mmx2) {
     baseStep32k = std::max(1.0 / 4096.0, baseStep32k);
+  } else if (konamiNinSpc) {
+    // SCIV/TMNT4 $06F1..$070B: octave >= 7 shifts right to 0; octave 6 wraps 14-bit VxPITCH mod $4000.
+    if (baseStep32k >= 8.0) {
+      baseStep32k = 0.0;
+    } else if (baseStep32k >= 4.0) {
+      baseStep32k = std::fmod(baseStep32k, 4.0);
+      if (baseStep32k < 1.0 / 4096.0) baseStep32k = 1.0 / 4096.0;
+    } else {
+      baseStep32k = std::max(1.0 / 4096.0, baseStep32k);
+    }
   } else if (sdspHardware) {
     constexpr double kMaxPitchRegister = 0x3FD0 / 4096.0;
     constexpr double kMinPitchRegister = 1.0 / 4096.0;

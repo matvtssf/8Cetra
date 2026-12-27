@@ -94,9 +94,14 @@ int testCorpus(const std::filesystem::path& dir) {
   bool checkedC3Sfx = false, checkedDxSfx = false;
 
   std::vector<std::filesystem::path> spcs;
-  for (const auto& ent : std::filesystem::directory_iterator(dir)) {
-    if (ent.is_regular_file() && ent.path().extension() == ".spc") {
+  std::filesystem::path c3RomPath;
+  for (const auto& ent : std::filesystem::recursive_directory_iterator(dir)) {
+    if (!ent.is_regular_file()) continue;
+    if (ent.path().extension() == ".spc") {
       spcs.push_back(ent.path());
+    } else if (ent.path().extension() == ".sfc" &&
+               ent.path().filename().string().find("Contra III") != std::string::npos) {
+      c3RomPath = ent.path();
     }
   }
   std::sort(spcs.begin(), spcs.end());
@@ -144,6 +149,137 @@ int testCorpus(const std::filesystem::path& dir) {
     auto proj = hub::projectDocument(res.value.sequence, bank.get(), opts);
     check(proj.projected && !proj.score.tracks.empty(), p.filename().string() + ": hub projected");
 
+    // Dracula X 4-issue regressions:
+    const std::string fn = p.filename().string();
+    if (isDx && fn == "dx-03.spc") {
+      // Issue #1: $F6/$F7 volta repeats must not truncate dx-03 (was 213 notes / 768 ticks).
+      check(res.value.sequence.noteCount > 2000,
+            "dx-03 noteCount > 2000 (got " + std::to_string(res.value.sequence.noteCount) + ")");
+      std::int32_t maxEnd = 0;
+      for (const auto& tr : res.value.sequence.tracks) maxEnd = std::max(maxEnd, tr.endTick);
+      check(maxEnd >= 5184, "dx-03 endTick >= 5184 (got " + std::to_string(maxEnd) + ")");
+      // Issue #3: curved VOL_TABLE amplitude under $FC 64 15 (chanVol=100) must be <= 0.10.
+      bool sawCurvedLowNote = false;
+      bool sawEnvelopes = false;
+      for (const auto& tr : proj.score.tracks) {
+        if (!tr.envelopes.empty()) sawEnvelopes = true;
+        for (const auto& n : tr.notes) {
+          if (n.velocity > 0.0 && n.velocity <= 0.10) sawCurvedLowNote = true;
+        }
+      }
+      check(sawCurvedLowNote, "dx-03 has curved low-amplitude note (<= 0.10)");
+      check(sawEnvelopes, "dx-03 $FC ProgramChangeVol populates track envelopes");
+      // Issue #4: All 12 real drum rows (0..11) with drumUnityKey set and negative rootKey preserved.
+      int drumRows = 0;
+      bool drum0NegRoot = false;
+      for (const auto& art : bank->articulations) {
+        if (art.drumUnityKey >= 0) {
+          ++drumRows;
+          if (art.drumUnityKey == 0) {
+            const double rateSemis =
+                art.storedRateHz > 0 ? 12.0 * std::log2(static_cast<double>(art.storedRateHz) / 44100.0) : 0.0;
+            const int effRoot = art.unityKey + static_cast<int>(std::lround(rateSemis));
+            if (effRoot < 0) drum0NegRoot = true;
+          }
+        }
+      }
+      check(drumRows == 12, "dx-03 has 12 drum rows (got " + std::to_string(drumRows) + ")");
+      check(drum0NegRoot, "dx-03 drum 0 preserves negative effective rootKey (-6)");
+      bool badUnrouted = false;
+      for (const auto& line : proj.report) {
+        if (line.find("unrouted") != std::string::npos &&
+            line.find("0 unrouted") == std::string::npos) {
+          badUnrouted = true;
+        }
+      }
+      check(!badUnrouted, "dx-03 drums routed without unrouted hits");
+      // Verify all hub drum program changes actually point to a drum instrument in the score.
+      std::size_t routedDrumHits = 0;
+      std::size_t unroutedDrumHits = 0;
+      for (const auto& tr : proj.score.tracks) {
+        for (const auto& pc : tr.programs) {
+          if (pc.instrumentId.empty()) continue;
+          for (const auto& inst : proj.score.instruments) {
+            if (inst.id == pc.instrumentId && inst.kind == hub::HubInstrument::Kind::Drum) {
+              ++routedDrumHits;
+              break;
+            }
+          }
+        }
+      }
+      for (const auto& line : proj.report) {
+        if (line.find("drum hits") != std::string::npos &&
+            line.find("unrouted=") != std::string::npos &&
+            line.find("unrouted=0") == std::string::npos) {
+          ++unroutedDrumHits;
+        }
+      }
+      check(routedDrumHits > 0 && unroutedDrumHits == 0,
+            "dx-03 drum hits routed=" + std::to_string(routedDrumHits) +
+                " unrouted=" + std::to_string(unroutedDrumHits));
+      // Render brief stereo audio slice via SdspEngine and verify finite non-silent output.
+      play::SdspEngineConfig ecfg;
+      ecfg.sampleRate = 32000;
+      play::SdspEngine engine;
+      std::string err;
+      const auto plan = play::scheduleFromHub(proj.score);
+      // Load raw BRR sample sources from the SPC ARAM for native playback check.
+      const auto aramSpan = std::span<const std::uint8_t>(bytes.data() + 0x100u, 0x10000u);
+      for (std::size_t i = 0; i < bank->articulations.size(); ++i) {
+        const auto src = play::sdspSampleFromAram(
+            aramSpan, res.value.probe.dirPage, static_cast<int>(bank->articulations[i].sourceDirSlot));
+        if (src.has_value()) {
+          ecfg.samples.push_back(*src);
+        } else {
+          ecfg.samples.push_back(play::SdspSampleSource{});
+        }
+      }
+      if (engine.configure(ecfg, plan, &err)) {
+        std::vector<float> left(32000, 0.0f);
+        std::vector<float> right(32000, 0.0f);
+        engine.render(left.data(), right.data(), 32000);
+        bool finite = true;
+        float peak = 0.0f;
+        for (float s : left) {
+          if (!std::isfinite(s)) finite = false;
+          peak = std::max(peak, std::abs(s));
+        }
+        for (float s : right) {
+          if (!std::isfinite(s)) finite = false;
+          peak = std::max(peak, std::abs(s));
+        }
+        check(finite && peak > 1e-4f,
+              "dx-03 SdspEngine renders finite non-silent audio (peak=" + std::to_string(peak) + ")");
+      }
+    } else if (isDx && fn == "dx-05.spc") {
+      std::size_t slurCount = 0;
+      for (const auto& tr : proj.score.tracks) {
+        for (const auto& n : tr.notes) {
+          if (n.slurred) ++slurCount;
+        }
+      }
+      check(slurCount > 0, "dx-05 projects slurred/legato notes (got " + std::to_string(slurCount) + ")");
+    } else if (isDx && fn == "dx-09.spc") {
+      check(res.value.sequence.noteCount > 1600,
+            "dx-09 noteCount > 1600 (got " + std::to_string(res.value.sequence.noteCount) + ")");
+      std::size_t vibCount = 0, slideCount = 0, fadeCount = 0;
+      for (const auto& tr : proj.score.tracks) {
+        for (const auto& v : tr.vibratos) {
+          if (v.depthCents > 0.0 && v.rateHz > 0.0) ++vibCount;
+        }
+        slideCount += tr.slides.size();
+        for (const auto& c : tr.controls) {
+          if (c.param == hub::HubLevelParam::Volume && c.fadeTicks > 0) ++fadeCount;
+        }
+      }
+      check(vibCount > 0, "dx-09 projects vibrato points (got " + std::to_string(vibCount) + ")");
+      check(slideCount > 0, "dx-09 projects pitch slides (got " + std::to_string(slideCount) + ")");
+      check(fadeCount > 0, "dx-09 projects $EF volume fades (got " + std::to_string(fadeCount) + ")");
+    } else if (isDx && fn == "dx-10.spc") {
+      check(res.value.sequence.noteCount > 1800,
+            "dx-10 noteCount > 1800 (got " + std::to_string(res.value.sequence.noteCount) + ")");
+    }
+
     KonamiSnesTargetOptions topts;
     topts.programMap = progMap;
     topts.percMap = percMap;
@@ -177,8 +313,7 @@ int testCorpus(const std::filesystem::path& dir) {
   }
 
   // Contra III ROM check.
-  const auto c3RomPath = dir / "Contra III - The Alien Wars (USA).sfc";
-  if (std::filesystem::exists(c3RomPath)) {
+  if (!c3RomPath.empty() && std::filesystem::exists(c3RomPath)) {
     const auto rom = readFile(c3RomPath);
     check(isKonamiSnesRom(rom), "Contra III ROM probed");
     auto songs = scanKonamiRomSongs(rom);

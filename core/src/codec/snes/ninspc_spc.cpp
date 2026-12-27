@@ -918,6 +918,7 @@ struct TrackState {
     std::uint8_t duration = 1;    // the note-param span, in ticks (the reference's own default)
     std::uint8_t rateIndex = 7;   // the duration-rate table index (max = full length)
     std::uint8_t velIndex = 15;   // the velocity table index
+    std::uint8_t tuning = 0;      // per-track fine tuning ($F4), in 1/256 semitone
     int transpose = 0;            // per-track, folded into keys
     bool alive = false;
 };
@@ -970,6 +971,9 @@ struct SectionEvents {
         // Konami N-SPC inline repeat loop ($E5 start / $E6 end with times, volDelta, pitchDelta).
         std::uint32_t konamiLoopStart = 0;
         int konamiLoopCount = 0;
+        int konamiLoopPitch256 = 0;
+        int konamiLoopVol = 0;
+        int lastEmittedKonamiFine = 0;
         const bool isKonami = probe.profile == NinSpcProfile::Konami;
         const std::uint16_t konamiBase = isKonami ? probe.konamiBaseAddress : 0;
         // THE LAST FEW EVENTS, for the refusal message. A desync is diagnosed by what PRECEDED the
@@ -1063,7 +1067,21 @@ struct SectionEvents {
                 continue;
             }
             if (op <= status.noteMax) {
-                const int noteKey = 24 + (op - 0x80) + st.transpose + globalTranspose;
+                int coarseShift = 0;
+                if (isKonami) {
+                    const int combinedFine256 = static_cast<int>(st.tuning) + konamiLoopPitch256;
+                    coarseShift = combinedFine256 >= 0
+                                      ? (combinedFine256 / 256)
+                                      : -(((-combinedFine256) + 255) / 256);
+                    const int effFine = combinedFine256 - coarseShift * 256;
+                    if (effFine != lastEmittedKonamiFine) {
+                        push(opAt, static_cast<std::uint8_t>(status.vcmdBase + 0x14),
+                             Category::Control, "Tuning",
+                             {static_cast<std::uint8_t>(effFine)}, 0, -1, 0, 0);
+                        lastEmittedKonamiFine = effFine;
+                    }
+                }
+                const int noteKey = 24 + (op - 0x80) + st.transpose + globalTranspose + coarseShift;
                 const int span = st.duration;
                 const int sounded = soundedTicks(st, probe);
                 noteWalk(opAt, op, 0);
@@ -1282,6 +1300,8 @@ struct SectionEvents {
                     if (isKonami) {
                         konamiLoopStart = at;
                         konamiLoopCount = 0;
+                        konamiLoopPitch256 = 0;
+                        konamiLoopVol = 0;
                         push(opAt, op, Category::Loop, "KonamiLoopStart", {}, 0, -1, 0, 0);
                     } else {
                         push(opAt, op, Category::Control, "MasterVolume", {o[0]}, 0, -1, 0, 0);
@@ -1301,9 +1321,20 @@ struct SectionEvents {
                         if (konamiLoopStart != 0) {
                             ++konamiLoopCount;
                             if (konamiLoopCount < times) {
+                                konamiLoopVol += static_cast<int>(static_cast<std::int8_t>(o[1]));
+                                konamiLoopPitch256 +=
+                                    static_cast<int>(static_cast<std::int8_t>(o[2])) * 16;
+                                (void)konamiLoopVol;
                                 at = konamiLoopStart;
                             } else {
                                 konamiLoopCount = 0;
+                                konamiLoopPitch256 = 0;
+                                konamiLoopVol = 0;
+                                if (lastEmittedKonamiFine != static_cast<int>(st.tuning)) {
+                                    push(opAt, static_cast<std::uint8_t>(status.vcmdBase + 0x14),
+                                         Category::Control, "Tuning", {st.tuning}, 0, -1, 0, 0);
+                                    lastEmittedKonamiFine = static_cast<int>(st.tuning);
+                                }
                             }
                         }
                     } else {
@@ -1378,6 +1409,8 @@ struct SectionEvents {
                     push(opAt, op, Category::Control, "PitchEnvelopeOff", {}, 0, -1, 0, 0);
                     break;
                 case 0x14:  // tuning (Standard); Earlier: echo on lives at $EF
+                    st.tuning = o[0];
+                    if (isKonami) lastEmittedKonamiFine = static_cast<int>(o[0]);
                     push(opAt, op, Category::Control, "Tuning", {o[0]}, 0, -1, 0, 0);
                     break;
                 case 0x15:  // echo on (Standard); Earlier: echo off; Konami: unknown 3B
@@ -1588,8 +1621,9 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
                               ? static_cast<std::uint16_t>(static_cast<int>(static_cast<std::int8_t>(hi)) * 256 & 0xffff)
                               : static_cast<std::uint16_t>((hi << 8) | aram[base + 5]);
         if (probe.profile == NinSpcProfile::Konami && probe.konamiTuningTableAram != 0 &&
-            slot.srcn < probe.konamiTuningTableSize) {
-            const std::uint32_t coarseAt = probe.konamiTuningTableAram + slot.srcn;
+            logical < probe.konamiTuningTableSize) {
+            const std::uint32_t coarseAt =
+                probe.konamiTuningTableAram + static_cast<std::uint32_t>(logical);
             const std::uint32_t fineAt = coarseAt + probe.konamiTuningTableSize;
             if (fineAt < kAramSize) {
                 slot.hasKonamiTuning = true;
@@ -1944,7 +1978,7 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
     // and the playback bridge read `ninspcNoteCurve`, and the hub's native path reads
     // `headTempoPeriod` (the bridge takes it as its head tempo when the caller has none - which is
     // exactly the two snapshots that carry no `$E7` at all).
-    if (probe.profile == NinSpcProfile::SuperMetroid) {
+    if (probe.profile == NinSpcProfile::SuperMetroid || probe.profile == NinSpcProfile::Konami) {
         seq.ninspcNoteCurve = 1;
     }
     if (probe.initialTempoOperand != 0) {
