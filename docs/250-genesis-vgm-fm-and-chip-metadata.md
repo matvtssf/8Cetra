@@ -131,6 +131,11 @@ the renderer uses the same exposed order.
   02.mp3`, 0.75 s cap) decoded 44,100 Hz / 33,075 frames to 180 ticks and produced
   peak 0.453 through `GenesisRenderer`.  The data ISO holds no raw 2352-byte sectors;
   no CDA rows are invented for it.
+* **WAV sample import** — the existing Samples-tab WAV importer now also appends
+  a Genesis bank row: a `kind=Dac` sourcePcm row at the WAV's rate/root key plus a
+  fresh program in the editable instrument model, then reloads the native renderer
+  so the sample the waveform pane shows is the sample that plays.  Non-Genesis
+  sessions keep the previous model-only import path.
 
 ## 250.5 Still open / next named increments
 

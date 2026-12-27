@@ -43126,13 +43126,77 @@ void MainWindow::importSampleFromWav() {
   sample.rootKey = 60;
   sample.sampleRate = rate;
   nativeSamples_.push_back(sample);
+  const QString sampleName = QFileInfo(path).completeBaseName();
   if (instruments_ != nullptr) {
     instruments_->setNativeSamples(nativeSamples_);
-    instruments_->addImportedSample(nextId, QFileInfo(path).completeBaseName(), sample);
+    instruments_->addImportedSample(nextId, sampleName, sample);
+    // A Genesis-family bank has no PlayStation sample section.  A WAV import
+    // becomes its own Dac-labelled sourcePcm row and a new program, then the
+    // native renderer is reloaded with the edited bank.  Playback and export
+    // therefore audition the same imported sample the Samples tab shows.
+    const std::shared_ptr<const akseq::play::AkaoBank> current = playback_.sharedBank();
+    const bool genesisBank =
+        current != nullptr && !current->genesisPatches.empty() &&
+        current->genesisPatches.size() == current->articulations.size();
+    if (genesisBank && sample.sampleRate > 0 && !sample.samples.empty()) {
+      auto edited = std::make_shared<akseq::play::AkaoBank>(*current);
+      const std::size_t row = edited->articulations.size();
+      akseq::play::AkaoArticulation articulation;
+      articulation.unityKey = sample.rootKey;
+      articulation.storedRateHz = static_cast<std::uint32_t>(sample.sampleRate);
+      articulation.sourceDirSlot = 0xFFFF;
+      edited->articulations.push_back(articulation);
+      akseq::config::GenesisPatch voice;
+      voice.kind = akseq::config::GenesisVoiceKind::Dac;
+      voice.hasFm = false;
+      voice.sourceChannel = -1;
+      edited->genesisPatches.push_back(voice);
+      akseq::play::AkaoBank::SourcePcm sourcePcm;
+      sourcePcm.pcm = sample.samples;
+      sourcePcm.sampleRate = static_cast<std::uint32_t>(sample.sampleRate);
+      sourcePcm.rootKey = sample.rootKey;
+      sourcePcm.looped = false;
+      sourcePcm.loopEnd = static_cast<std::uint32_t>(sourcePcm.pcm.size());
+      edited->sourcePcm.push_back(std::move(sourcePcm));
+      edited->articulationNames.resize(row);
+      edited->articulationNames.push_back(sampleName.toStdString());
+      edited->articulationSources.resize(row);
+      edited->articulationSources.push_back("WAV sample import");
+      if (edited->programMap.size() <= static_cast<std::size_t>(nextId)) {
+        edited->programMap.resize(static_cast<std::size_t>(nextId) + 1, -1);
+      }
+      edited->programMap[static_cast<std::size_t>(nextId)] = static_cast<std::int32_t>(row);
+
+      akseq::config::InstrumentModel updatedModel = instruments_->model();
+      akseq::config::Instrument instrument;
+      instrument.program = nextId;
+      instrument.name = sampleName.toStdString();
+      instrument.source = "WAV sample import";
+      instrument.kind = akseq::config::InstrumentKind::Melodic;
+      instrument.samples.push_back(nextId);
+      updatedModel.instruments.push_back(std::move(instrument));
+
+      const std::int32_t resumeTick = playback_.currentTick();
+      const bool wasPlaying = playback_.isPlaying();
+      loopEditedBank_ = edited;
+      std::string reloadError;
+      if (playback_.load(seq_, flattened_, 0.0, 0.0, &reloadError, edited, std::string(), false, false,
+                         playback_.n64ReverbSystem(), playback_.n64ReverbPreset(),
+                         playback_.n64NativeBank(), playback_.gcNativeMaterial(),
+                         playback_.n64NotePoolSize())) {
+        if (resumeTick > 0) playback_.seekToTick(resumeTick);
+        if (wasPlaying) playback_.play();
+        importedInstrumentModel_ = std::make_shared<const akseq::config::InstrumentModel>(updatedModel);
+        instrumentModel_ = std::move(updatedModel);
+        instruments_->setBank(edited, instrumentNames_);
+        instruments_->setNativeSamples(nativeSamples_);
+        instruments_->setSourceModel(*importedInstrumentModel_, QStringLiteral("Imported source bank"));
+      }
+    }
   }
   auditionNativeSample(nextId, 60, 100);
   statusBar()->showMessage(uiText("sample.import.added",
-                                  {{"name", QFileInfo(path).completeBaseName().toStdString()},
+                                  {{"name", sampleName.toStdString()},
                                    {"frames", std::to_string(sample.samples.size())}}),
                            8000);
 }
