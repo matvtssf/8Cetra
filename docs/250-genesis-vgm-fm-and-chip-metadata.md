@@ -157,6 +157,11 @@ the renderer uses the same exposed order.
   PCM audio" and the 18-cell Sega CD strip.  The supplied Sonic CD `.STM` files are
   movie-stream packets (tiles plus Ricoh PCM), not a plain audio stream, so they are
   not guessed into this path.
+* **Sega CD PSG path** — a synthetic VGM 1.51 header around Green Hill's real
+  YM2612/SN76489 writes (RF5C164 clock 12,500,000) detects as `segacd`, imports
+  5 FM + 1 PSG track, allocates the full 18-cell strip and renders audibly.  This
+  confirms the Sega CD family does not lose its PSG tracks when the RF5C164 clock
+  is present (the supplied Sonic CD VGMs themselves contain RF5C164 only).
 
 ## 250.5 Still open / next named increments
 

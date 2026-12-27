@@ -690,6 +690,71 @@ void testStreamedPcmImport() {
             << " ticks=" << report.durationTicks << " peak=" << peak << "\n";
 }
 
+void testSegaCdPsgVgm() {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "s1" / "02 Green Hill Zone.vgz";
+  if (!fs::exists(path)) return;
+  auto expanded = akseq::codec::genesis::decompressVgmIfNeeded(readBytes(path));
+  check(expanded.has_value() && expanded->size() > 0x74, "Sega CD PSG test can expand Green Hill VGM");
+  if (!expanded.has_value() || expanded->size() <= 0x74) return;
+  // A Sega CD capture clock plus the existing YM2612 + SN76489 writes is the
+  // Sega-CD-family case: its exposed VU strip is 6 FM + 4 PSG + 8 RF5C164.
+  // Green Hill's VGM 1.50 header ends at 0x40, so rebuild a 1.51 0x80-byte
+  // header (body + loop offset shifted by 0x40) before declaring RF5C164.
+  const auto rd32 = [](const std::vector<std::uint8_t>& b, std::size_t at) {
+    return static_cast<std::uint32_t>(b[at]) | (static_cast<std::uint32_t>(b[at + 1]) << 8) |
+           (static_cast<std::uint32_t>(b[at + 2]) << 16) | (static_cast<std::uint32_t>(b[at + 3]) << 24);
+  };
+  const auto wr32 = [](std::vector<std::uint8_t>& b, std::size_t at, std::uint32_t v) {
+    b[at] = static_cast<std::uint8_t>(v & 0xFFu);
+    b[at + 1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+    b[at + 2] = static_cast<std::uint8_t>((v >> 16) & 0xFFu);
+    b[at + 3] = static_cast<std::uint8_t>((v >> 24) & 0xFFu);
+  };
+  const std::uint32_t oldData = rd32(*expanded, 0x34) + 0x34u;
+  std::vector<std::uint8_t> scd(0x80, 0);
+  std::copy(expanded->begin(), expanded->begin() + 0x40, scd.begin());
+  scd.insert(scd.end(), expanded->begin() + static_cast<std::ptrdiff_t>(oldData), expanded->end());
+  wr32(scd, 0x04, static_cast<std::uint32_t>(scd.size() - 4));
+  wr32(scd, 0x08, 0x151);
+  wr32(scd, 0x34, 0x4C);
+  if (const std::uint32_t oldLoop = rd32(*expanded, 0x1C); oldLoop != 0) wr32(scd, 0x1C, oldLoop + 0x40);
+  const std::uint32_t rfClock = 12500000;
+  wr32(scd, 0x6C, rfClock);
+  akseq::codec::genesis::GenesisImportOptions options;
+  options.maxSeconds = 1.0;
+  akseq::codec::genesis::GenesisImportReport report;
+  auto imported = akseq::codec::genesis::importGenesisVgm(scd, options, &report);
+  check(imported.ok(), "Sega CD PSG family VGM imports: " + imported.error.detail);
+  if (!imported.ok()) return;
+  check(report.sourceFamily == "segacd" && report.psgTracks > 0 && report.fmTracks > 0,
+        "Sega CD family keeps its PSG + FM tracks beside the RF5C164 clock");
+  akseq::hub::DocumentProjectionOptions projectionOptions;
+  projectionOptions.sourceDriver = "segacd";
+  auto projected = akseq::hub::projectDocument(imported.value.sequence, &imported.value.bank,
+                                               projectionOptions);
+  check(projected.projected, "Sega CD PSG family projects to the hub");
+  if (!projected.projected) return;
+  auto plan = akseq::play::scheduleFromHub(projected.score);
+  akseq::play::GenesisRendererConfig config;
+  config.sampleRate = 44100;
+  config.oversample = 1;
+  config.targetDriver = "segacd";
+  akseq::play::GenesisRenderer renderer(config, imported.value.bank);
+  std::string error;
+  check(renderer.configureFromPlan(plan, &error), "Sega CD PSG plan configures the renderer: " + error);
+  check(renderer.voiceCapacity() == 18, "Sega CD PSG + FM keeps the full 18-cell VU strip");
+  std::vector<float> left(4410), right(4410);
+  double peak = 0.0;
+  for (int block = 0; block < 4; ++block) {
+    renderer.render(left.data(), right.data(), left.size());
+    for (float v : left) peak = std::max(peak, std::abs(static_cast<double>(v)));
+  }
+  check(peak > 0.001, "Sega CD PSG family renders audible output");
+  std::cout << "Sega CD PSG family: family=" << report.sourceFamily << " fm=" << report.fmTracks << " psg=" << report.psgTracks
+            << " cells=" << renderer.voiceCapacity() << " peak=" << peak << "\n";
+}
+
 }  // namespace
 
 int main() {
@@ -704,6 +769,7 @@ int main() {
   testSonic1SfxScan();
   testPwmVgmRoundtrip();
   testStreamedPcmImport();
+  testSegaCdPsgVgm();
   if (failures != 0) {
     std::cerr << failures << " genesis render check(s) failed\n";
     return 1;
