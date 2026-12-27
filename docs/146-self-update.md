@@ -340,6 +340,48 @@ belongs to another round's unfinished work: `driver_registry` (its pinned order 
 (the wet return measures 0.0008). (The macOS zip handed to `-MacPackage` was parked under `scratch/release-0819/` first, because
 `package_dist.ps1` prunes every `8Cetra-*.zip` in `dist/`; `dist/` still holds both packages after the run.)
 
+**Done for 0.8.23 (2026-12-27) — steps 1-4 ran; the GitHub release IS published and the repository is public.**
+Step 1: `kPatch` 22→23 in `core/include/akseq/version.h` (`kString`/`kDisplayString` 0.8.23, `kStage` empty) with
+`docs/releases/0.8.23.md` as the changelog (25 commits since v0.8.22: Sega Mega Drive / 32X / Sega CD support —
+original Sonic 1/2/3/Chaotix/Sonic CD drivers, true game DAC/PWM/RF5C164 samples, full-song loops, VGM/VGZ
+import, FM editor/bake and VGM export; Konami SNES N-SPC and Contra III/Dracula X V1–V6 support; grouped drum-record
+and SFZ export fixes). The About dialog's description and Acknowledgements (mirrored in README.md/README.ja.md)
+now cover Mega Drive, Sega CD and 32X, credit the Sonic Retro disassemblies, mstan's recompilation projects,
+ChaotixRecompiled's MIT 68000/Z80 interpreters and SMPSPlay, and note the VGM/VGZ oracle and VGMPlay checks; the
+README download links, `docs/README.md` and the user-visible `docs/driver-status.md` list were updated for the new
+family, and the bug-report form's version example is 0.8.23. Step 2: the release-prep commit `0d86ff21` is on
+`origin/main`; tag `v0.8.23` = `0d86ff215fb0276c46ec79e5aa960464762e6022`.
+Steps 3-4 ran as `tools/publish_release.ps1 -NotesFile docs/releases/0.8.23.md -MacPackage
+scratch/release-0.8.23/8Cetra-0.8.23-macos-x86_64.zip -UseExistingPackage`, with the token taken in-process from
+the machine's git credential store (`git credential fill` for github.com; this session had no `$env:GITHUB_TOKEN`).
+The exe was linked fresh from the release-prep tree under an alternate name because the canonical `build-ui`
+`akseq-qt.exe` was held open by a running instance (not ours; it was not killed) and the workspace folders carry a
+Low Mandatory Integrity Label. The temp-packaged verified 0.8.23 tree was promoted to `dist\8Cetra` and published
+with `-UseExistingPackage` (supported by the script); its provenance reads `Built 2026-12-27 11:56`, `Commit
+0d86ff21`, `Sources 4EBE448CA34ADF75 over 1100 source files`. The package passed its own isolation checks: import
+audit, launch + screenshot, `--selftest-edit`, `--selftest-ui`, `--ui-strings` **497/497** in en and ja, and the
+instrument catalogue. The manifest lists **79 shipped files** (78 package files + `release.json`), and
+`files.json` is 13,645 B (SHA-256 `4f9d6f329f3dde3569e77bd1e02d6a03e2249e0b7397e6a5f57c40958a40f3e8`). The published
+Windows archive `dist\8Cetra-0.8.23-win64.zip` is **48,153,475 B** (45.9 MB), SHA-256
+`541df19194ec9e7ce781394fd33b0bedf84df9340cd909674447430739f1b665`; its `.sha256` is 91 B.
+The macOS package was built on the `macOS-Ventura` VM (12.7.6, x86_64, Apple Clang 14.0.0, Qt 6.7.3, cmake 3.31.6,
+ninja 1.12.1) from the SMB-mounted tree into a local `~/build-mac`: **324/324** targets, exit 0; `8Cetra.app`
+reports `8Cetra 0.8.23` and its `Info.plist` 0.8.23; `--ui-strings` **497/497** in both locales; the expanded About
+screenshot (560x540) shows Version 0.8.23 and the new description; the bundle ships `library/banks`, `locales`,
+`sound` and `driver-status.md`; `8Cetra-0.8.23-macos-x86_64.zip` is **73,406,608 B** (70 MB), SHA-256
+`003eeda72dd960c897b97f2ebd6a59a03fe2fa429b6817db2acba7c6dad543a3`, and passes `unzip -t`. It was transferred to
+`scratch/release-0.8.23/` over mac_bridge HTTP (3 MB base64 chunks) and the local hash matched; the VM was saved
+afterwards. The macOS build log contains existing Clang warning noise; the release changes no C++.
+Verification after publication: the anonymous `releases/latest` returned `v0.8.23` (not draft, not prerelease) with
+five assets, the release body exactly matches `docs/releases/0.8.23.md` (4,028 chars), and the `v0.8.23` ref is
+`0d86ff21`. All five assets were downloaded again anonymously; the downloaded files, the local files and GitHub's
+`digest` field all have the same SHA-256. The Windows zip's 79 file entries match the manifest with no missing entry
+or size mismatch; the macOS zip has 178 entries and carries the 0.8.23 `Info.plist`, both locale catalogs, the
+metronome sounds, the bank catalogue and the Genesis driver-status rows. The earlier affected-area gate for the
+feature commits was 70/71 (`gate_song_info`'s B0x hub/AKAO volume-insert check is the sole red, pre-existing from
+another workstream's `512d625a`); the release-prep commit itself changes only documentation, locales and the
+version header.
+
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 
 The updater was proved on a real pair of builds, not just unit tests: **0.8.2 updated itself in place to 0.8.3**

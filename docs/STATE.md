@@ -8,6 +8,24 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-12-27 (RELEASE 0.8.23 — MEGA DRIVE / 32X / SEGA CD, KONAMI SNES, DRUM EXPORT):** Published `v0.8.23`
+= `0d86ff21`, notes `docs/releases/0.8.23.md`, <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.23>. The
+repository is public and the anonymous `releases/latest` returned v0.8.23 with five assets; all five were downloaded
+again and matched both the local files and GitHub's SHA-256 digest. Windows `8Cetra-0.8.23-win64.zip` is 48,153,475
+B, SHA-256 `541df19194ec9e7ce781394fd33b0bedf84df9340cd909674447430739f1b665`, with 79 manifest entries; macOS
+`8Cetra-0.8.23-macos-x86_64.zip` is 73,406,608 B, SHA-256 `003eeda72dd960c897b97f2ebd6a59a03fe2fa429b6817db2acba7c6dad543a3`.
+The About dialog's description and Acknowledgements (and both READMEs) now include Mega Drive / Sega CD / 32X and
+credit the Sonic Retro disassemblies, mstan's recompilations, ChaotixRecompiled's MIT 68000/Z80 interpreters and
+SMPSPlay/VGMPlay; the README download block, docs index and user-visible `docs/driver-status.md` were updated.
+The release covers the 25 commits since v0.8.22: original-driver Sonic 1/2/3/Chaotix/Sonic CD loads with true game
+DAC/PWM/RF5C164 samples, SFX catalogues and full-song loops; VGM/VGZ import, FM instrument editor/bake and VGM
+export; Konami SNES N-SPC and Contra III/Dracula X V1–V6 support (docs/252); grouped drum-record export and SFZ fixes
+(45615ebb); FF6 preview-leak fix. Version/build number 0.8.23 (was 0.8.22); the packaged exe reports `8Cetra 0.8.23`.
+Windows package self-checks (import audit, launch + screenshot, `--selftest-edit`, `--selftest-ui`, en/ja
+`--ui-strings` 497/497, instrument catalogue) all PASS. macOS build on the Ventura VM: 324/324 targets, binary and
+`Info.plist` 0.8.23, `--ui-strings` 497/497 both locales, expanded About screenshot inspected, zip passes
+`unzip -t`. Full release record in `docs/146-self-update.md` section 8.
+
 **2026-12-27 (MEGA DRIVE / 32X / SEGA CD ORIGINAL-DRIVER CORRECTION):** docs/250/251. Sonic 1 executes its
 original 68k SMPS driver (`54efd1c0`), Sonic 2 its SAX-uploaded Z80 driver (`e82909a4`), Sonic 3 its literal Z80
 Type 2 image (`1ecef9cf`), Chaotix its literal Z80 driver + companion block, and Sonic CD an ISO bank's original
