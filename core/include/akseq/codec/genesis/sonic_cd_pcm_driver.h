@@ -12,6 +12,10 @@ struct SonicCdPcmRunReport {
   int notes = 0;
   int samples = 0;
   int capturedSamples = 0;
+  bool looped = false;
+  bool ended = false;
+  int loopStartSample = 0;
+  int loopEndSample = 0;
   bool completed = false;
 };
 

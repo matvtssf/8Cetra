@@ -24,6 +24,22 @@ open shows 7 tracks). Removed the `.wav` open-as-Stream route; WAV stays a Sampl
 are human-readable (Sonic 2 Kick/Snare/... and Sonic CD bank/stage labels) come from the decompilations, not ROM
 strings; Sonic 3 and Sonic CD sample rows are numeric.
 
+**2026-12-27 (GENESIS FULL-SONG LOOPS, 4/4 METER, SN76489 DECODE):** docs/250 §250.8 / docs/251 §251.13.
+The Sonic loaders' 8 s preview / 12 s load caps (and 60 s importer guard) were what ended every song early;
+music now has a 300 s detection budget.  Each of the five drivers exposes its music-track state (data
+pointers, playback flags, stack pointer, loop counters/call stack) each frame; the shared `driver_loop.h`
+stops at a full-state repeat and writes real loop markers.  Measured loops: Sonic 1 GHZ 14.45..91.25 s,
+Sonic 2 id 0x81 23.72..65.07 s, Sonic 3 id 0x03 18.95..75.77 s, Chaotix Door Into Summer 67.33..134.67 s,
+Sonic CD Palmtree 2.03..86.59 s; the test asserts end > 12 s and loop >= 20 s.  `Builder::finish` now
+inserts `0xFD TimeSignature {48,4}` + `0xFE Measure {1,0}` at tick 0 (the drivers have no meter command).
+The SN76489 capture's latch decode was wrong (volume writes became tone periods, channel-1 volumes became
+noise control); it now uses the real latch map.  Noise NF 0..2 = clock/(512<<NF); NF3 follows tone 3
+clock/(32*period); renderer phase scales 8 for stored NF0-2 and 1 for NF3, with tone-3 period retuning.
+`testSn76489RegisterDecode` pins keys 69/69/81; the real Green Hill VGM now yields 5 FM + 3 PSG tracks;
+Sonic 1 1 s = 5 tracks/31 notes, Sonic 2 4 s = 9/101, Sonic 3 2 s = 9/179, Chaotix 4 s = 10/259,
+Sonic CD unchanged 5/15.  genesis_render all checks passed; headless Sonic 1 and Sonic CD opens show 4/4
+and one loop region; all five families' modal SFX previews PASS in `--selftest-songlist-preview`.
+
 **2026-12-26 (KONAMI SNES SUPPORT — N-SPC SCIV/TMNT IV + KONAMI SPC700 V1–V6 CONTRA III/DRACULA X):** docs/252. Added both Konami SNES SPC700 drivers: `konaminspc` expands the existing N-SPC reader (`NinSpcProfile::Konami`) for Super Castlevania IV (36 SPCs, 35 ROM songs, 109 resident SFX) and TMNT IV (42 SPCs, 29 unique ROM songs, 48 resident SFX), backed by byte-exact Konami LZSS decompression (`konami_lzss`); `konamisnes` (`SourceDriver::KonamiSnes`, `AkaoVersion::KonamiSnes`) adds Konami's proprietary V1–V6 SPC700 driver (`konami_spc`, `konami_to_akao`) for Contra III (V1: 15 SPCs, LoROM cartridge, 93 resident SFX) and Castlevania: Dracula X (V6: 20 SPCs, `(5,5,2)` opcode widths, 77 resident SFX). Both targets resolve to their own playback-only pending rows so no Konami session falls back to FF7.
 
 **2026-12-20 (EFFECTS-DESTINATIONS CAPABILITY AUDIT - the owner: "fix the effects destination modal details (audit and update with actual driver capabilities). I'm noticing one n64 driver saying it plays through the FF7 driver which isn't true anymore"):** docs/247. The modal asked `canBakeFor()` ("can this build write AKAO VERSION_1_0 bake events?") and so told every other registered writer - N64, FF8, FF9, FF4/5/6/CT/RD, the SD2/Suzuki/Lufia/N-SPC families, FFX, IT - that it had "no output encoder - imported songs play through the FF7 stream". The verdict now comes from the output-writer registry: `native` / `encoded` / `playbackOnly` (gc, xgpsx, capcomv3 read-only) / `noEncoder` (the sentence names the real conversion target: ff1-3 -> ff7, PSX source-only + DS + FFT + PE -> ff9, smas -> smw, mmx1/2 -> capcomv3, supermetroid -> ff7). The table now names each driver's own storage (N64 MML volume/pan/reverb + soundfont bank envelope/key zones; IT instrument envelope/keyboard map; JAS/IBNK; WD region ADSR/keys; SBNK records; N-SPC/Suzuki slots) instead of FF7 model opcodes; `driverSupportsNativeMultisample` moved into config/driver.h and DS rows ff3ds/ctds now agree with ff4ds/nds; the modal's N64 capability line reads 16-24 virtual voices from the measured note pool. New `driver_capabilities` ctest (39-driver matrix, 0 failures) + `--selftest-ui` builds the real dialog and checks 39/39 application words; screenshots `scratch/shots/instdest-n64.png` (no FF7-stream sentence, NATIVE bank rows, 16-24 virtual voices). 20 historical docs carry a dated capability-audit banner; docs/81, docs/77/83/84/86/167/194/195, driver-status (PE -> FF9, XG -> xgpsx), README/README.ja and the docs index point at docs/247. Verified with `instrument_standard` (423 checks), `instrument_bake`, `target_effects`, `driver_registry`, `multisample_bake`, `--selftest-ui` and `--ui-strings` (en/ja).

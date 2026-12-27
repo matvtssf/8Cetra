@@ -1209,6 +1209,162 @@ void testSonicCdPcmOriginalDriver() {
             << " sfx=" << sfxOk << "/" << sfxTotal << "\n";
 }
 
+void testSonicLoopCaptures() {
+  namespace fs = std::filesystem;
+  const auto loopTicks = [](const akseq::codec::akao::Sequence& sequence) {
+    bool loop = false;
+    bool meter = false;
+    for (const auto& track : sequence.tracks) {
+      for (const auto& ev : track.events) {
+        if (ev.category == akseq::codec::akao::Category::Loop) loop = true;
+        if (ev.category == akseq::codec::akao::Category::Meter) meter = true;
+      }
+    }
+    return std::pair{loop, meter};
+  };
+  const auto checkLoop = [&](const char* label, bool ok, bool looped, int startSample, int endSample,
+                             const akseq::codec::akao::Sequence* sequence) {
+    const auto [loop, meter] = sequence != nullptr ? loopTicks(*sequence) : std::pair{false, false};
+    check(ok && looped, std::string(label) + ": full music import detects its loop");
+    check(endSample > 12 * 44100,
+          std::string(label) + ": full music import runs past the old 12 s cap");
+    check(endSample - startSample >= 20 * 44100,
+          std::string(label) + ": the detected loop is a full musical cycle, not a sub-loop");
+    check(loop && meter,
+          std::string(label) + ": sequence carries loop markers and a time signature");
+    std::cout << "  " << label << ": loop=" << startSample / 44100.0 << ".."
+              << endSample / 44100.0 << " s looped=" << looped << " loopEvents=" << loop
+              << " meter=" << meter << "\n";
+  };
+
+  {
+    const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "s1" / "Sonic the Hedgehog.md";
+    if (fs::exists(path)) {
+      akseq::codec::genesis::Sonic1DriverRunReport report;
+      auto imported = akseq::codec::genesis::importSonic1DriverSound(readBytes(path), 0x81, 300.0, &report);
+      checkLoop("Sonic 1 loop", imported.ok(), report.looped, report.loopStartSample,
+                report.loopEndSample,
+                imported.ok() ? &imported.value.sequence : nullptr);
+    }
+  }
+  {
+    const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "s2" / "Sonic The Hedgehog 2.md";
+    if (fs::exists(path)) {
+      akseq::codec::genesis::Sonic1DriverRunReport report;
+      auto imported = akseq::codec::genesis::importSonic2DriverSound(readBytes(path), 0x81, 300.0, &report);
+      checkLoop("Sonic 2 loop", imported.ok(), report.looped, report.loopStartSample,
+                report.loopEndSample,
+                imported.ok() ? &imported.value.sequence : nullptr);
+    }
+  }
+  {
+    const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "s3" / "Sonic The Hedgehog 3 (USA).md";
+    if (fs::exists(path)) {
+      akseq::codec::genesis::Sonic1DriverRunReport report;
+      auto imported = akseq::codec::genesis::importSonic3DriverSound(readBytes(path), 0x03, 300.0, &report);
+      checkLoop("Sonic 3 loop", imported.ok(), report.looped, report.loopStartSample,
+                report.loopEndSample,
+                imported.ok() ? &imported.value.sequence : nullptr);
+    }
+  }
+  {
+    const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "kc" /
+                          "Chaotix ~ Knuckles' Chaotix (Japan, USA).32x";
+    if (fs::exists(path)) {
+      akseq::codec::genesis::Sonic1DriverRunReport report;
+      auto imported = akseq::codec::genesis::importChaotixDriverSound(readBytes(path), 0x01, 300.0, &report);
+      checkLoop("Chaotix loop", imported.ok(), report.looped, report.loopStartSample,
+                report.loopEndSample,
+                imported.ok() ? &imported.value.sequence : nullptr);
+    }
+  }
+  {
+    const fs::path isoPath = fs::path(AKSEQ_SONIC_DIR) / "scd" / "Sonic CD.iso";
+    if (fs::exists(isoPath)) {
+      auto disc = akseq::codec::psx::openDiscImage(isoPath);
+      if (disc.ok()) {
+        const auto index = akseq::codec::psx::findDiscFile(disc.value.files, "SNCBNK1B.BIN");
+        if (index.has_value()) {
+          auto bank = akseq::codec::psx::readDiscFile(disc.value, *index, 4u * 1024u * 1024u);
+          if (bank.ok()) {
+            akseq::codec::genesis::SonicCdPcmRunReport report;
+            auto imported = akseq::codec::genesis::importSonicCdPcmSound(bank.value, 0x81, 300.0, &report);
+            checkLoop("Sonic CD loop", imported.ok(), report.looped, report.loopStartSample,
+                      report.loopEndSample,
+                      imported.ok() ? &imported.value.sequence : nullptr);
+          }
+        }
+      }
+    }
+  }
+}
+
+void testSn76489RegisterDecode() {
+  // A synthetic PSG stream with the raw SN76489 latch encoding:
+  //   0x80 (ch0 tone), 0x90 (ch0 volume), ... 0xB? (ch1 volume) etc.
+  // The test pins three things the old decoder got wrong: a volume write
+  // (0x9F/0xBF/0xDF/0xFF) must not alter a tone period; channel-0 tone period
+  // 0x100 is 437.1 Hz at a 3.579545 MHz PSG clock (key 69); and noise control
+  // 0xE7 (NF=3, white) follows tone-3's 0x100 period (also key 69), while
+  // 0xE4 (NF=0, white) is clock/(512*8) = 873.9 Hz in the stored /8 pitch
+  // convention (key 81), rendered as the true 6991 Hz shift clock.
+  akseq::codec::genesis::VgmFile file;
+  file.header.version = 0x171;
+  file.header.totalSamples = 20000;
+  file.header.sn76489Clock = 3579545;
+  file.header.sn76489Feedback = 9;
+  file.header.sn76489ShiftWidth = 16;
+  const auto psg = [&](std::uint64_t at, std::uint8_t value) {
+    akseq::codec::genesis::VgmWrite write;
+    write.sample = at;
+    write.kind = akseq::codec::genesis::VgmWriteKind::Sn76489;
+    write.value = value;
+    file.writes.push_back(write);
+  };
+  // Silence every channel first.
+  psg(0, 0x9F);
+  psg(0, 0xBF);
+  psg(0, 0xDF);
+  psg(0, 0xFF);
+  // Channel 0: period 0x100 (latched low nibble 0, data high nibble 0x10).
+  psg(1000, 0x80);
+  psg(1000, 0x10);
+  psg(1000, 0x90);  // volume 0 -> note on; key should be 69
+  psg(5000, 0x9F);  // volume 15 -> note off
+  // Noise NF=3 (white) follows tone-3 period 0x100.
+  psg(7000, 0xE7);
+  psg(7000, 0xC0);
+  psg(7000, 0x10);
+  psg(7000, 0xF0);  // noise volume 0 -> note on; key should be 69
+  psg(11000, 0xFF); // noise volume 15 -> note off
+  // Noise NF=0 (white): stored pitch is midi(clock/(512*8)) = 80.86 -> key 81.
+  psg(13000, 0xE4);
+  psg(13000, 0xF0);
+  psg(17000, 0xFF);
+
+  akseq::codec::genesis::GenesisImportOptions options;
+  options.maxSeconds = 2.0;
+  auto imported = akseq::codec::genesis::importGenesisVgmFile(file, options, nullptr);
+  check(imported.ok(), "SN76489 synthetic VGM imports: " + imported.error.detail);
+  if (!imported.ok()) return;
+  std::vector<std::pair<int, int>> notes;
+  for (const auto& track : imported.value.sequence.tracks) {
+    for (const auto& ev : track.events) {
+      if (ev.category == akseq::codec::akao::Category::Note) {
+        notes.emplace_back(ev.tick, ev.key);
+      }
+    }
+  }
+  std::sort(notes.begin(), notes.end());
+  check(notes.size() == 3, "SN76489 decode creates exactly one note per real note-on");
+  if (notes.size() == 3) {
+    check(notes[0].second == 69 && notes[1].second == 69 && notes[2].second == 81,
+          "SN76489 tone 0x100 = key 69; noise NF3 follows tone-3 = key 69; NF0 = key 81");
+    std::cout << "  SN76489 synthetic keys: " << notes[0].second << ", " << notes[1].second
+              << ", " << notes[2].second << "\n";
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1229,6 +1385,8 @@ int main() {
   testSonic3OriginalDriver();
   testChaotixOriginalDriver();
   testSonicCdPcmOriginalDriver();
+  testSonicLoopCaptures();
+  testSn76489RegisterDecode();
   if (failures != 0) {
     std::cerr << failures << " genesis render check(s) failed\n";
     return 1;

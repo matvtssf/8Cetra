@@ -20961,13 +20961,13 @@ void MainWindow::previewPlaySongImpl(int row) {
                                         : (soundId >= 0x81 && soundId < 0xA0);
     akseq::codec::genesis::Sonic1DriverRunReport runReport;
     auto imported = chaotix ? akseq::codec::genesis::importChaotixDriverSound(
-                                  sonicRom, soundId, music ? 8.0 : 4.0, &runReport)
+        sonicRom, soundId, music ? 300.0 : 4.0, &runReport)
                             : sonic3 ? akseq::codec::genesis::importSonic3DriverSound(
-                                           sonicRom, soundId, music ? 8.0 : 4.0, &runReport)
+                                  sonicRom, soundId, music ? 300.0 : 4.0, &runReport)
                                      : sonic2 ? akseq::codec::genesis::importSonic2DriverSound(
-                                                    sonicRom, soundId, music ? 8.0 : 4.0, &runReport)
+                                           sonicRom, soundId, music ? 300.0 : 4.0, &runReport)
                                               : akseq::codec::genesis::importSonic1DriverSound(
-                                                    sonicRom, soundId, music ? 8.0 : 4.0, &runReport);
+                                                    sonicRom, soundId, music ? 300.0 : 4.0, &runReport);
     if (!imported.ok()) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       return false;
@@ -21005,7 +21005,7 @@ void MainWindow::previewPlaySongImpl(int row) {
     }
     const bool music = soundId == 0x81;
     auto imported = akseq::codec::genesis::importSonicCdPcmSound(
-        bank, soundId, music ? 8.0 : 4.0);
+        bank, soundId, music ? 300.0 : 4.0);
     if (!imported.ok()) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(false);
@@ -24522,6 +24522,55 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                            "(or rendered silence)");
       out.push_back(line);
     }
+  }
+
+  // ---- THE FOUR ROM FAMILIES' SOUND-EFFECTS TAB ALSO PREVIEWS THROUGH THEIR DRIVER ----
+  struct SonicRomSfxCase {
+    const char* label;
+    const char* romPath;
+    int soundId;
+    const char* target;
+  };
+  const SonicRomSfxCase romSfxCases[] = {
+      {"sonic1-sfx", "Sonic123Gen/s1/Sonic the Hedgehog.md", 0xA0, "genesis"},
+      {"sonic2-sfx", "Sonic123Gen/s2/Sonic The Hedgehog 2.md", 0xA0, "genesis"},
+      {"sonic3-sfx", "Sonic123Gen/s3/Sonic The Hedgehog 3 (USA).md", 0x33, "genesis"},
+      {"chaotix-sfx", "Sonic123Gen/kc/Chaotix ~ Knuckles' Chaotix (Japan, USA).32x", 0x2A,
+       "genesis32x"},
+  };
+  for (const SonicRomSfxCase& testCase : romSfxCases) {
+    if (!std::filesystem::exists(testCase.romPath)) continue;
+    akseq::collection::SongCatalog catalog;
+    catalog.driverId = "genesis";
+    catalog.sourceName = testCase.label;
+    akseq::collection::CatalogSong row;
+    row.kind = akseq::collection::SongKind::SoundEffect;
+    row.title = testCase.label;
+    row.sourceIndex = testCase.soundId;
+    row.verified = true;
+    row.sourceDriverId = testCase.target;
+    catalog.soundEffects.push_back(std::move(row));
+    SongListDialog dialog(theme_, SongListDialog::Mode::Rom, this);
+    activeSongListDialog_ = &dialog;
+    dialog.setCatalogSongs(catalog, SongListDialog::Mode::Rom, {}, "genesis", 0, 0, {},
+                           std::filesystem::path(testCase.romPath));
+    const int playsBefore = playback_.sandboxPlayCount();
+    previewPlaySong(0);
+    const int started = playback_.sandboxPlayCount() - playsBefore;
+    const std::string renderer = playback_.sandboxRendererLabelForCheck();
+    const std::string target = previewTargetDriverId_;
+    const int peak = playback_.debugRenderSandboxPeak(static_cast<int>(engineRate) * 2);
+    stopSongListPreview();
+    activeSongListDialog_ = nullptr;
+    const bool pass = started > 0 && peak > 0 && target == testCase.target &&
+                      renderer.find("Genesis") != std::string::npos;
+    char line[768];
+    std::snprintf(line, sizeof(line),
+                  "songlist preview %s: started=%d peak=%d target=\"%s\" renderer=\"%s\" -> %s",
+                  testCase.label, started, peak, target.c_str(), renderer.c_str(),
+                  pass ? "PASS: the SFX tab previews through the ROM's original driver"
+                       : "FAIL: the SFX tab row did not reach the original-driver preview");
+    out.push_back(line);
   }
 
   return out;
@@ -38927,7 +38976,7 @@ bool MainWindow::loadSonic1DriverSound(const std::vector<std::uint8_t>& rom, int
                                        const QString& path, QString* error) {
   playback_.clearSdspMaterialForOpen();
   const bool music = soundId >= 0x81 && soundId <= 0x93;
-  auto imported = akseq::codec::genesis::importSonic1DriverSound(rom, soundId, music ? 12.0 : 4.0);
+  auto imported = akseq::codec::genesis::importSonic1DriverSound(rom, soundId, music ? 300.0 : 4.0);
   if (!imported.ok()) {
     if (error != nullptr) {
       *error = QStringLiteral("Sonic 1 original driver: %1")
@@ -38944,7 +38993,7 @@ bool MainWindow::loadSonic2DriverSound(const std::vector<std::uint8_t>& rom, int
                                        const QString& path, QString* error) {
   playback_.clearSdspMaterialForOpen();
   const bool music = soundId >= 0x81 && soundId < 0xA0;
-  auto imported = akseq::codec::genesis::importSonic2DriverSound(rom, soundId, music ? 12.0 : 4.0);
+  auto imported = akseq::codec::genesis::importSonic2DriverSound(rom, soundId, music ? 300.0 : 4.0);
   if (!imported.ok()) {
     if (error != nullptr) {
       *error = QStringLiteral("Sonic 2 original driver: %1")
@@ -39025,7 +39074,7 @@ bool MainWindow::loadSonic3DriverSound(const std::vector<std::uint8_t>& rom, int
                                        const QString& path, QString* error) {
   playback_.clearSdspMaterialForOpen();
   const bool music = soundId >= 0x01 && soundId <= 0x32;
-  auto imported = akseq::codec::genesis::importSonic3DriverSound(rom, soundId, music ? 12.0 : 4.0);
+  auto imported = akseq::codec::genesis::importSonic3DriverSound(rom, soundId, music ? 300.0 : 4.0);
   if (!imported.ok()) {
     if (error != nullptr) {
       *error = QStringLiteral("Sonic 3 original driver: %1")
@@ -39042,7 +39091,7 @@ bool MainWindow::loadChaotixDriverSound(const std::vector<std::uint8_t>& rom, in
                                         const QString& path, QString* error) {
   playback_.clearSdspMaterialForOpen();
   const bool music = soundId >= 0x01 && soundId <= 0x29;
-  auto imported = akseq::codec::genesis::importChaotixDriverSound(rom, soundId, music ? 12.0 : 4.0);
+  auto imported = akseq::codec::genesis::importChaotixDriverSound(rom, soundId, music ? 300.0 : 4.0);
   if (!imported.ok()) {
     if (error != nullptr) {
       *error = QStringLiteral("Knuckles' Chaotix original driver: %1")
@@ -39198,7 +39247,7 @@ bool MainWindow::loadSonicCdPcmSound(const std::filesystem::path& isoPath, int b
   }
   const bool music = soundId == 0x81;
   auto imported =
-      akseq::codec::genesis::importSonicCdPcmSound(bank, soundId, music ? 12.0 : 4.0);
+      akseq::codec::genesis::importSonicCdPcmSound(bank, soundId, music ? 300.0 : 4.0);
   if (!imported.ok()) {
     if (error != nullptr) {
       *error = QStringLiteral("Sonic CD original SMPS-PCM driver: %1")

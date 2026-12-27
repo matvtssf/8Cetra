@@ -2,6 +2,7 @@
 
 #include "akseq/codec/genesis/genesis_import.h"
 #include "akseq/codec/genesis/vgm.h"
+#include "driver_loop.h"
 #include "z80/z80.h"
 
 #include <algorithm>
@@ -37,7 +38,7 @@ class ChaotixDriverMachine {
     state_.bus.out = &ChaotixDriverMachine::out;
   }
   bool loadDriver();
-  bool run(int soundId, int frames, Sonic1DriverRunReport* report);
+  bool run(int soundId, int frames, bool detectLoop, Sonic1DriverRunReport* report);
   std::vector<VgmWrite> takeWrites() { return std::move(writes_); }
   const std::vector<std::array<std::uint16_t, 4>>& pwmFrames() const { return pwmFrames_; }
 
@@ -149,7 +150,7 @@ void ChaotixDriverMachine::writeByte(std::uint16_t addr, std::uint8_t value) {
   }
 }
 
-bool ChaotixDriverMachine::run(int soundId, int frames, Sonic1DriverRunReport* report) {
+bool ChaotixDriverMachine::run(int soundId, int frames, bool detectLoop, Sonic1DriverRunReport* report) {
   state_.cycles += 3000000;
   while (state_.cycles > 0) state_.cycles -= z80::step(&state_);
   if (state_.pc == 0 || state_.iff1 == 0) return false;
@@ -166,6 +167,10 @@ bool ChaotixDriverMachine::run(int soundId, int frames, Sonic1DriverRunReport* r
       }
     }
   }
+  DriverLoopTracker tracker(detectLoop, 4u * 44100u);
+  DriverLoopResult loopResult;
+  bool stopped = false;
+  int framesRun = 0;
   for (int i = 0; i < frames; ++i) {
     currentSample_ = static_cast<std::uint64_t>(i) * 44100u / 60u;
     state_.irq_line = 1;
@@ -195,14 +200,47 @@ bool ChaotixDriverMachine::run(int soundId, int frames, Sonic1DriverRunReport* r
     }
     std::fill(zram_.begin() + kZPwmMailbox, zram_.begin() + kZPwmMailbox + 9, 0);
     pwmFrames_.push_back(pwm);
+    framesRun = i + 1;
+    if (tracker.enabled()) {
+      std::vector<std::uint32_t> state;
+      state.reserve(26);
+      bool anyPlaying = false;
+      for (int t = 0; t < 13; ++t) {
+        const std::uint32_t off = 0x1C40u + static_cast<std::uint32_t>(t) * 0x30u;
+        const std::uint32_t ptr = static_cast<std::uint32_t>(zram_[off + 3]) |
+                                  (static_cast<std::uint32_t>(zram_[off + 4]) << 8);
+        const bool playing = (zram_[off] & 0x80u) != 0;
+        state.push_back(ptr);
+        state.push_back(playing ? 1u : 0u);
+        state.push_back(zram_[off + 9]);
+        for (std::uint32_t b = 0x28; b < 0x30; ++b) state.push_back(zram_[off + b]);
+        anyPlaying = anyPlaying || playing;
+      }
+      loopResult = tracker.observe(state, static_cast<std::uint64_t>(i + 1) * 44100u / 60u,
+                                   anyPlaying);
+      if (loopResult.stop) {
+        stopped = true;
+        break;
+      }
+    }
   }
-  currentSample_ = static_cast<std::uint64_t>(frames) * 44100u / 60u;
+  if (stopped && loopResult.looped) {
+    currentSample_ = loopResult.loopEndSample;
+  } else if (stopped && loopResult.ended) {
+    currentSample_ = loopResult.endedSample + 11025u;
+  } else {
+    currentSample_ = static_cast<std::uint64_t>(frames) * 44100u / 60u;
+  }
   if (report != nullptr) {
-    report->updates = frames;
+    report->updates = framesRun;
     report->fmRegisterWrites = fmWrites_;
     report->psgRegisterWrites = psgWrites_;
     report->capturedSamples = static_cast<int>(currentSample_);
     report->completed = true;
+    report->looped = stopped && loopResult.looped;
+    report->ended = stopped && loopResult.ended;
+    report->loopStartSample = static_cast<int>(loopResult.loopStartSample);
+    report->loopEndSample = static_cast<int>(loopResult.loopEndSample);
   }
   return true;
 }
@@ -278,7 +316,7 @@ base::Result<driver::ImportedSong> importChaotixDriverSound(
             .error = {base::Code::CorruptHeader,
                       "Knuckles' Chaotix original driver: ROM or 0x75B6A Z80 driver signature was not recognised"}};
   }
-  if (maxSeconds <= 0.0 || maxSeconds > 60.0) maxSeconds = 4.0;
+  if (maxSeconds <= 0.0 || maxSeconds > 600.0) maxSeconds = 4.0;
   const int frames = std::max(1, static_cast<int>(std::lround(maxSeconds * 60.0)));
   ChaotixDriverMachine machine(rom);
   if (!machine.loadDriver()) {
@@ -287,7 +325,8 @@ base::Result<driver::ImportedSong> importChaotixDriverSound(
                       "Knuckles' Chaotix original driver: the Z80 driver images could not be loaded"}};
   }
   Sonic1DriverRunReport runReport;
-  if (!machine.run(soundId, frames, &runReport)) {
+  const bool music = soundId >= 0x01 && soundId <= 0x29;
+  if (!machine.run(soundId, frames, music, &runReport)) {
     return {.value = {},
             .error = {base::Code::UnsupportedValue,
                       "Knuckles' Chaotix original Z80 driver: execution left its VBlank/main-loop boundary"}};
@@ -305,6 +344,11 @@ base::Result<driver::ImportedSong> importChaotixDriverSound(
   // the driver's command words separately from these YM/PSG writes.
   file.header.pwmClock = 23011361;
   file.writes = machine.takeWrites();
+  if (runReport.looped && runReport.loopEndSample > runReport.loopStartSample) {
+    file.header.loopOffset = 1;
+    file.header.loopSamples =
+        static_cast<std::uint32_t>(runReport.loopEndSample - runReport.loopStartSample);
+  }
   const std::vector<ChaotixPwmSample> table = readChaotixPwmTable(rom);
   constexpr double kSh2Clock = 53693175.0 * 3.0 / 7.0;
   constexpr double kPwmCycle = 1047.0;  // the game's PWM cycle register at run time

@@ -146,7 +146,7 @@ file is involved.  Measured first second (60 updates): 307 YM2612 writes, 41 PSG
 writes, 5 tracks, 31 notes, 4 DAC triggers -> 2 true game sample rows.  The lead sequence from the driver is
 `4:81 28:77 52:81 76:77 100:83 124:79 ...`, matching the VGM oracle's Green Hill
 first notes at the same ticks; the other tracks line up as well.  A full queue-id
-sweep executed all 68 IDs (19 music + 49 SFX), with 65 producing notes inside the
+sweep executed all 68 IDs (19 music + 49 SFX), with 68 producing notes inside the
 1 s window.  The Z80 DAC side is no longer stubbed: the 68k driver's writes to Z80
 `$A01FFF` (and the timpani pitch byte `$A000EA`) are captured as DAC triggers, and
 the true Kick/Snare/Timpani samples are decoded from the Kosinski-compressed Z80
@@ -176,8 +176,8 @@ may take longer than a frame while it starts a song).  Music is queued in the
 driver's own `zAbsVar.QueueToPlay` at `0x1B88` using native ids `0x81..0x9F`;
 SFX use `0xA0..0xF0`.
 
-Measured 4 s run of id `0x81`: 31,015 YM2612 writes, 323 PSG writes, 8 tracks,
-117 notes, 17 DAC triggers mapped to only 2 true game sample rows.  The Z80 DAC
+Measured 4 s run of id `0x81`: 31,015 YM2612 writes, 323 PSG writes, 9 tracks,
+101 notes, 17 DAC triggers mapped to only 2 true game sample rows.  The Z80 DAC
 sample bytes are not decoded from YM2612 `0x2A` traffic on this path: the driver's
 own `zCurDAC` / `SavedDAC` ids select the game's seven JMan-packed samples and the
 17-entry playlist's rate (251.10).  The ROM now
@@ -200,7 +200,7 @@ into the two SFX queue slots).  Its DAC triggers (`zDACIndex=0x1C30`) are captur
 and select the game's banked sample records (251.10).
 
 Measured 2 s of music id 0x01: 120 VBlank updates, 13,761 YM2612 writes, 1,030
-PSG writes, 9 tracks, 328 notes, 13 DAC triggers and 4 true DAC rows.  The Sonic 3
+PSG writes, 9 tracks, 179 notes, 13 DAC triggers and 4 true DAC rows.  The Sonic 3
 `.md` detection (2 MiB image with `F3 F3 ED 56` at `0xE6000`) now opens a picker
 with 50 music + 169 SFX rows, previewing through `previewPlaySong` and the
 original driver.  A headless app open of the USA cartridge shows nine tracks
@@ -331,3 +331,51 @@ PCM SFX id.  The modal's music and SFX tabs preview via `previewPlaySong` and th
 the ISO loads seven tracks under the title "Sonic CD.iso".  Bank/stage titles come from
 the game/disassembly names; sample rows are numbered (`Sonic CD PCM nn`), because the
 bank stores no names.
+
+## 251.13 Full-song loop capture, meter default and the SN76489 decode (2026-12-27)
+
+**Durations were the UI budget, not the music.**  The Sonic loaders passed 12 s for a
+load and 8 s for a preview, and every driver's `maxSeconds > 60` guard reset larger
+values to 4 s; the importer then clamped `totalTick` to that budget.  That is why every
+track ended at 12 s.  Music imports now use a 300 s detection budget (the drivers' hard
+guard is 600 s) and SFX remain at 4 s.
+
+Each driver now exposes its music-track state after every driver frame: data pointer,
+playback flag, stack pointer and the loop-counter/call-stack bytes.  The shared
+`driver_loop.h` tracker stops at the first repeat of that full state at least 4 s after
+the earlier occurrence and records the earlier frame as the loop start.  All tracks
+stopping after playback is recognised as a jingle end (with a 0.25 s release tail).
+The importer sets the VGM-capture header's loop region from the tracker, so
+`Builder::finish` writes real 0xC8/0xCA loop markers into the sequence.  Measured
+loops: Sonic 1 GHZ 14.45..91.25 s (76.8 s, two 38.45 s passes); Sonic 2 id 0x81
+23.72..65.07 s (41.35 s, the "2P results" track); Sonic 3 id 0x03 (Hydrocity Act 1)
+18.95..75.77 s (56.82 s, VGM 57 s); Chaotix id 0x01 (Door Into Summer)
+67.33..134.67 s (67.33 s, exactly the VGM loop length); Sonic CD bank 1B
+2.03..86.59 s (84.56 s vs VGM 84.23 s).  A pointer-only signature had cut Chaotix into a
+false 15 s internal repeat; adding stack/loop state fixed it, at the cost of an extra
+identical pass before the loop region in some songs.  The loop length is correct and
+the song never ends at the old budget.  `testSonicLoopCaptures` pins all five
+(looped, end > 12 s, loop length >= 20 s, loop events and meter present).
+
+**Meter.**  `Builder::finish` now inserts `0xFD TimeSignature {48,4}` and
+`0xFE Measure {1,0}` at tick 0 on the first kept track for every Genesis import,
+including explicit VGM imports (the drivers have no meter command).  The headless Sonic
+CD app open shows 4/4 in the top bar with a 01:26.59 sequence and one loop region; the
+Sonic 1 GHZ open shows 4/4, a loop region, and 9 tracks (5 FM, 2 PSG tone, PSG noise,
+Kick).
+
+**SN76489 decode and noise tuning.**  The PSG capture's latch interpretation was
+wrong: real SN76489 latch bytes are bit 7 = 1, bits 6-5 = channel (0..3), bit 4 =
+type (0 frequency/noise control, 1 volume), bits 3-0 = low nibble; non-latched data
+bytes carry the high frequency bits.  The old `(value >> 4) & 7` channel mapping made
+volume writes (`0x9F/0xBF/0xDF/0xFF`) alter tone periods, made `0xB?` channel-1
+volumes set noise control, and made the noise channel start from bogus pitches — the
+reported bad PSG noise and high-pitched tones.  The replacement implements the true
+latch map.  Noise clocks are now the hardware rates: NF 0..2 = `clock/(512 << NF)`;
+NF=3 follows tone 3's `clock/(32*period)` (period 0 → 0x400).  The renderer uses a
+phase scale of 8 for the stored coarse NF 0..2 pitch and 1 for NF=3; tone-3 period
+writes retune/retrigger an active NF=3 noise note.  `testSn76489RegisterDecode` pins
+the latch sequence with keys 69 (tone 0x100), 69 (NF3 following tone 3), 81 (NF0
+stored /8 → true 6991 Hz).  The real Green Hill VGM now gives 5 FM + 3 PSG tracks;
+short driver captures: Sonic 1 5 tracks/31 notes, Sonic 2 9/101, Sonic 3 9/179,
+Chaotix 10/259 (PWM notes still 16 over 3 whole samples), Sonic CD 5/15.

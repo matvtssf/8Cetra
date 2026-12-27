@@ -729,7 +729,11 @@ struct GenesisRenderer::Impl {
       value -= polyBlep(second, dt);
       return value;
     }
-    psg.phase += dt * 8.0;
+    // NF 0..2 are stored at one eighth of the true noise shift frequency so
+    // their keys stay in a normal MIDI range; NF=3 follows tone 3's period
+    // and is stored at its real frequency.
+    const double noiseScale = (rt.note.psgNoise & 3u) == 3u ? 1.0 : 8.0;
+    psg.phase += dt * noiseScale;
     if (psg.phase >= 1.0) {
       psg.phase -= std::floor(psg.phase);
       if (psg.periodicNoise) {

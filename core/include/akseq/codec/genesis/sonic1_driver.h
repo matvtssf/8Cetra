@@ -18,6 +18,10 @@ struct Sonic1DriverRunReport {
   int dacSamples = 0;
   int pwmTriggers = 0;
   int pwmSamples = 0;
+  bool looped = false;
+  bool ended = false;
+  int loopStartSample = 0;
+  int loopEndSample = 0;
   int updatesPerSecond = 60;
   int capturedSamples = 0;
   bool completed = false;

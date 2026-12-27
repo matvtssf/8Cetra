@@ -2,6 +2,7 @@
 
 #include "akseq/codec/genesis/genesis_import.h"
 #include "akseq/codec/genesis/vgm.h"
+#include "driver_loop.h"
 #include "m68k/m68k.h"
 #include "m68k/m68k_interp.h"
 
@@ -151,7 +152,7 @@ class Sonic1DriverMachine {
     cpu_.bus.wpage[0xFF] = ram_.data();
   }
 
-  bool run(int soundId, int updates, Sonic1DriverRunReport* report);
+  bool run(int soundId, int updates, bool detectLoop, Sonic1DriverRunReport* report);
   std::vector<VgmWrite> takeWrites() { return std::move(writes_); }
   const std::vector<VgmWrite>& writes() const { return writes_; }
   std::uint64_t currentSample() const { return currentSample_; }
@@ -268,7 +269,7 @@ bool Sonic1DriverMachine::call(std::uint32_t entry, int blockLimit) {
   return false;
 }
 
-bool Sonic1DriverMachine::run(int soundId, int updates, Sonic1DriverRunReport* report) {
+bool Sonic1DriverMachine::run(int soundId, int updates, bool detectLoop, Sonic1DriverRunReport* report) {
   cpu_.s = 1;
   cpu_.imask = 7;
   cpu_.a[7] = kStackTop;
@@ -277,19 +278,58 @@ bool Sonic1DriverMachine::run(int soundId, int updates, Sonic1DriverRunReport* r
   // Initialise the original driver's own RAM with its own StopAllSound.
   if (!call(kStopAllSound, 2000000)) return false;
   ram_[kSoundQueue0 & 0xFFFFu] = static_cast<std::uint8_t>(soundId & 0xFF);
+  DriverLoopTracker tracker(detectLoop, 4u * 44100u);
+  DriverLoopResult loopResult;
+  bool stopped = false;
+  int updatesRun = 0;
   for (int i = 0; i < updates; ++i) {
     currentSample_ = static_cast<std::uint64_t>(i) * 44100u / 60u;
     cpu_.a[7] = kStackTop;
     if (!call(kUpdateMusic, 2000000)) return false;
+    updatesRun = i + 1;
+    if (tracker.enabled()) {
+      std::vector<std::uint32_t> state;
+      state.reserve(18);
+      bool anyPlaying = false;
+      for (int t = 0; t < 9; ++t) {
+        const std::uint32_t off = 0xF040u + static_cast<std::uint32_t>(t) * 0x30u;
+        const std::uint32_t ptr = (static_cast<std::uint32_t>(ram_[off + 4]) << 24) |
+                                  (static_cast<std::uint32_t>(ram_[off + 5]) << 16) |
+                                  (static_cast<std::uint32_t>(ram_[off + 6]) << 8) |
+                                  static_cast<std::uint32_t>(ram_[off + 7]);
+        const bool playing = (ram_[off] & 0x80u) != 0;
+        state.push_back(ptr);
+        state.push_back(playing ? 1u : 0u);
+        state.push_back(ram_[off + 13]);
+        for (std::uint32_t b = 36; b < 48; ++b) state.push_back(ram_[off + b]);
+        anyPlaying = anyPlaying || playing;
+      }
+      loopResult = tracker.observe(state, static_cast<std::uint64_t>(i + 1) * 44100u / 60u,
+                                   anyPlaying);
+      if (loopResult.stop) {
+        stopped = true;
+        break;
+      }
+    }
   }
-  currentSample_ = static_cast<std::uint64_t>(updates) * 44100u / 60u;
+  if (stopped && loopResult.looped) {
+    currentSample_ = loopResult.loopEndSample;
+  } else if (stopped && loopResult.ended) {
+    currentSample_ = loopResult.endedSample + 11025u;
+  } else {
+    currentSample_ = static_cast<std::uint64_t>(updates) * 44100u / 60u;
+  }
   if (report != nullptr) {
-    report->updates = updates;
+    report->updates = updatesRun;
     report->fmRegisterWrites = fmWrites_;
     report->psgRegisterWrites = psgWrites_;
     report->capturedSamples = static_cast<int>(currentSample_);
     report->completed = true;
     report->dacTriggers = static_cast<int>(dacTriggers_.size());
+    report->looped = stopped && loopResult.looped;
+    report->ended = stopped && loopResult.ended;
+    report->loopStartSample = static_cast<int>(loopResult.loopStartSample);
+    report->loopEndSample = static_cast<int>(loopResult.loopEndSample);
   }
   return true;
 }
@@ -325,11 +365,12 @@ base::Result<driver::ImportedSong> importSonic1DriverSound(
             .error = {base::Code::CorruptHeader,
                       "Sonic 1 original driver: known sound pointer table is not present"}};
   }
-  if (maxSeconds <= 0.0 || maxSeconds > 60.0) maxSeconds = 4.0;
+  if (maxSeconds <= 0.0 || maxSeconds > 600.0) maxSeconds = 4.0;
   const int updates = std::max(1, static_cast<int>(std::lround(maxSeconds * 60.0)));
   Sonic1DriverMachine machine(rom);
   Sonic1DriverRunReport runReport;
-  if (!machine.run(soundId, updates, &runReport)) {
+  const bool music = soundId >= 0x81 && soundId <= 0x93;
+  if (!machine.run(soundId, updates, music, &runReport)) {
     return {.value = {},
             .error = {base::Code::UnsupportedValue,
                       "Sonic 1 original driver: execution left its call/return boundary"}};
@@ -342,6 +383,11 @@ base::Result<driver::ImportedSong> importSonic1DriverSound(
   file.header.sn76489Feedback = 9;
   file.header.sn76489ShiftWidth = 16;
   file.writes = machine.takeWrites();
+  if (runReport.looped && runReport.loopEndSample > runReport.loopStartSample) {
+    file.header.loopOffset = 1;
+    file.header.loopSamples =
+        static_cast<std::uint32_t>(runReport.loopEndSample - runReport.loopStartSample);
+  }
   if (report != nullptr) *report = runReport;
   GenesisImportOptions options;
   options.maxSeconds = maxSeconds;

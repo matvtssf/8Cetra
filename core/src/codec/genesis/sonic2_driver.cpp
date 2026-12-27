@@ -2,6 +2,7 @@
 
 #include "akseq/codec/genesis/genesis_import.h"
 #include "akseq/codec/genesis/vgm.h"
+#include "driver_loop.h"
 #include "z80/z80.h"
 
 #include <algorithm>
@@ -78,7 +79,7 @@ class Sonic2DriverMachine {
     state_.bus.out = &Sonic2DriverMachine::out;
   }
   bool loadDriver();
-  bool run(int soundId, int frames, Sonic1DriverRunReport* report);
+  bool run(int soundId, int frames, bool detectLoop, Sonic1DriverRunReport* report);
   std::vector<VgmWrite> takeWrites() { return std::move(writes_); }
   const std::vector<std::uint8_t>& driverImage() const { return driverImage_; }
   const std::vector<std::pair<std::uint64_t, int>>& dacTriggers() const { return dacTriggers_; }
@@ -219,7 +220,7 @@ void Sonic2DriverMachine::writeByte(std::uint16_t addr, std::uint8_t value) {
   // Everything else (Z80 RAM is separate; no DMA devices here) is ignored.
 }
 
-bool Sonic2DriverMachine::run(int soundId, int frames, Sonic1DriverRunReport* report) {
+bool Sonic2DriverMachine::run(int soundId, int frames, bool detectLoop, Sonic1DriverRunReport* report) {
   // Let the driver's reset entry (0x0000: DI, LD SP,zStack, JP zStartDAC)
   // initialise its RAM and enter the idle DAC wait loop.
   state_.cycles += 3000000;
@@ -231,6 +232,10 @@ bool Sonic2DriverMachine::run(int soundId, int frames, Sonic1DriverRunReport* re
   }
   if (state_.pc == 0 || state_.iff1 == 0) return false;
   zram_[kZQueueToPlay] = static_cast<std::uint8_t>(soundId & 0xFF);
+  DriverLoopTracker tracker(detectLoop, 4u * 44100u);
+  DriverLoopResult loopResult;
+  bool stopped = false;
+  int framesRun = 0;
   for (int i = 0; i < frames; ++i) {
     currentSample_ = static_cast<std::uint64_t>(i) * 44100u / 60u;
     state_.irq_line = 1;
@@ -250,15 +255,48 @@ bool Sonic2DriverMachine::run(int soundId, int frames, Sonic1DriverRunReport* re
       }
     }
     if (state_.pc == 0) return false;
+    framesRun = i + 1;
+    if (tracker.enabled()) {
+      std::vector<std::uint32_t> state;
+      state.reserve(20);
+      bool anyPlaying = false;
+      for (int t = 0; t < 10; ++t) {
+        const std::uint32_t off = 0x1B98u + static_cast<std::uint32_t>(t) * 0x2Au;
+        const std::uint32_t ptr = static_cast<std::uint32_t>(zram_[off + 3]) |
+                                  (static_cast<std::uint32_t>(zram_[off + 4]) << 8);
+        const bool playing = (zram_[off] & 0x80u) != 0;
+        state.push_back(ptr);
+        state.push_back(playing ? 1u : 0u);
+        state.push_back(zram_[off + 10]);
+        for (std::uint32_t b = 32; b < 42; ++b) state.push_back(zram_[off + b]);
+        anyPlaying = anyPlaying || playing;
+      }
+      loopResult = tracker.observe(state, static_cast<std::uint64_t>(i + 1) * 44100u / 60u,
+                                   anyPlaying);
+      if (loopResult.stop) {
+        stopped = true;
+        break;
+      }
+    }
   }
-  currentSample_ = static_cast<std::uint64_t>(frames) * 44100u / 60u;
+  if (stopped && loopResult.looped) {
+    currentSample_ = loopResult.loopEndSample;
+  } else if (stopped && loopResult.ended) {
+    currentSample_ = loopResult.endedSample + 11025u;
+  } else {
+    currentSample_ = static_cast<std::uint64_t>(frames) * 44100u / 60u;
+  }
   if (report != nullptr) {
-    report->updates = frames;
+    report->updates = framesRun;
     report->fmRegisterWrites = fmWrites_;
     report->psgRegisterWrites = psgWrites_;
     report->capturedSamples = static_cast<int>(currentSample_);
     report->completed = true;
     report->dacTriggers = static_cast<int>(dacTriggers_.size());
+    report->looped = stopped && loopResult.looped;
+    report->ended = stopped && loopResult.ended;
+    report->loopStartSample = static_cast<int>(loopResult.loopStartSample);
+    report->loopEndSample = static_cast<int>(loopResult.loopEndSample);
   }
   return true;
 }
@@ -308,7 +346,7 @@ base::Result<driver::ImportedSong> importSonic2DriverSound(
     return {.value = {},
             .error = {base::Code::UnsupportedValue, "Sonic 2 original driver: ROM is shorter than 1 MiB"}};
   }
-  if (maxSeconds <= 0.0 || maxSeconds > 60.0) maxSeconds = 4.0;
+  if (maxSeconds <= 0.0 || maxSeconds > 600.0) maxSeconds = 4.0;
   const int frames = std::max(1, static_cast<int>(std::lround(maxSeconds * 60.0)));
   Sonic2DriverMachine machine(rom);
   if (!machine.loadDriver()) {
@@ -317,7 +355,8 @@ base::Result<driver::ImportedSong> importSonic2DriverSound(
                       "Sonic 2 original driver: sax-compressed Z80 driver was not found at 0xEC04A"}};
   }
   Sonic1DriverRunReport runReport;
-  if (!machine.run(soundId, frames, &runReport)) {
+  const bool music = soundId >= 0x81 && soundId <= 0x9F;
+  if (!machine.run(soundId, frames, music, &runReport)) {
     return {.value = {},
             .error = {base::Code::UnsupportedValue,
                       "Sonic 2 original Z80 driver: execution left its VBlank/main-loop boundary (" +
@@ -331,6 +370,11 @@ base::Result<driver::ImportedSong> importSonic2DriverSound(
   file.header.sn76489Feedback = 9;
   file.header.sn76489ShiftWidth = 16;
   file.writes = machine.takeWrites();
+  if (runReport.looped && runReport.loopEndSample > runReport.loopStartSample) {
+    file.header.loopOffset = 1;
+    file.header.loopSamples =
+        static_cast<std::uint32_t>(runReport.loopEndSample - runReport.loopStartSample);
+  }
   if (report != nullptr) *report = runReport;
   GenesisImportOptions options;
   options.maxSeconds = maxSeconds;

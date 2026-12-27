@@ -389,10 +389,21 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
   std::uint8_t latch = 0;
   auto pitchOf = [&](const PsgChannel& channel, int c) {
     if (c == 3) {
-      // The noise channel has no frequency word.  Its control's low two bits
-      // select a coarse rate; the engine reads the exact control from the row.
-      static constexpr double kNoisePitch[4] = {84.0, 72.0, 60.0, 48.0};
-      return kNoisePitch[channel.noise & 3u];
+      // SN76489 noise shift clock.  The PSG's input clock is divided by 16,
+      // the noise counter counts 2*(0x10 << NF) of those ticks, so NF 0..2
+      // shift at clock/(512 << NF).  NF=3 follows tone-3's counter:
+      // clock/(32*period), with period 0 read as 0x400 like the tone.
+      const unsigned nf = channel.noise & 3u;
+      if (nf == 3) {
+        const unsigned period = channels[2].period != 0 ? channels[2].period : 0x400u;
+        const double shiftHz = clock / (32.0 * static_cast<double>(period));
+        return 69.0 + 12.0 * std::log2(shiftHz / 440.0);
+      }
+      const double shiftHz = clock / (512.0 * static_cast<double>(1u << nf));
+      // The renderer advances the coarse NF 0..2 noise phase at 8x the note
+      // frequency, so store the pitch that yields the true shift rate.  NF=3
+      // uses the rate directly (its tone period can be far below MIDI 0 / 8).
+      return 69.0 + 12.0 * std::log2((shiftHz / 8.0) / 440.0);
     }
     return psgPitchForPeriod(channel.period, clock);
   };
@@ -433,35 +444,69 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
   for (const VgmWrite& write : file.writes) {
     if (write.kind != VgmWriteKind::Sn76489) continue;
     const std::uint8_t value = static_cast<std::uint8_t>(write.value & 0xFFu);
-    std::uint8_t data = value & 0x0Fu;
-    bool latched = (value & 0x80u) != 0;
+    const bool latched = (value & 0x80u) != 0;
     if (latched) latch = static_cast<std::uint8_t>((value >> 4) & 7u);
-    if (latch < 3) {
-      const int c = latch;
-      PsgChannel& channel = channels[static_cast<std::size_t>(c)];
-      const std::uint16_t oldPeriod = channel.period;
-      if ((latch & 1u) == 0) channel.period = static_cast<std::uint16_t>((channel.period & 0x3F0u) | data);
-      else channel.period = static_cast<std::uint16_t>((channel.period & 0x00Fu) | (data << 4));
-      if (channel.period != oldPeriod && channel.volume < 15 && channel.active) {
-        const std::int32_t sinceStart = builder.tickAt(write.sample) - builder.tickAt(channel.startSample);
-        if (sinceStart >= 1) startNote(c, write.sample);
-        else channel.pitch = pitchOf(channel, c);
-      }
-    } else if (latch == 3) {
-      PsgChannel& channel = channels[3];
-      if (channel.noise != data) {
-        channel.noise = data;
-        if (channel.volume < 15 && channel.active) startNote(3, write.sample);
+    // SN76489 latch: bits 6-5 select one of four channels; bit 4 is 0 for
+    // tone/noise frequency (or noise control) and 1 for volume; bits 3-0 are
+    // the low data nibble.  A byte with bit 7 clear continues that latched
+    // register: bits 5-0 are the high six frequency bits.  The previous
+    // decoder treated latch 0..3 as tones/noise and 4..7 as volumes, which is
+    // not the SN76489 register map (volume writes became period writes and
+    // noise control became volume).
+    const int channelIndex = (latch >> 1) & 3;
+    const bool isVolume = (latch & 1u) != 0;
+    if (channelIndex < 3) {
+      PsgChannel& channel = channels[static_cast<std::size_t>(channelIndex)];
+      if (!isVolume) {
+        const std::uint16_t oldPeriod = channel.period;
+        if (latched) {
+          channel.period =
+              static_cast<std::uint16_t>((channel.period & 0x3F0u) | (value & 0x0Fu));
+        } else {
+          channel.period =
+              static_cast<std::uint16_t>((channel.period & 0x00Fu) |
+                                         ((static_cast<unsigned>(value) & 0x3Fu) << 4));
+        }
+        if (channel.period != oldPeriod && channel.volume < 15 && channel.active) {
+          const std::int32_t sinceStart =
+              builder.tickAt(write.sample) - builder.tickAt(channel.startSample);
+          if (sinceStart >= 1) startNote(channelIndex, write.sample);
+          else channel.pitch = pitchOf(channel, channelIndex);
+        }
+        if (channelIndex == 2 && channels[3].volume < 15 && channels[3].active &&
+            (channels[3].noise & 3u) == 3u) {
+          const std::int32_t sinceNoise =
+              builder.tickAt(write.sample) - builder.tickAt(channels[3].startSample);
+          if (sinceNoise >= 1) startNote(3, write.sample);
+          else channels[3].pitch = pitchOf(channels[3], 3);
+        }
+      } else {
+        const std::uint8_t oldVolume = channel.volume;
+        channel.volume = static_cast<std::uint8_t>(value & 0x0Fu);
+        applyVolume(channelIndex, write.sample);
+        if (oldVolume >= 15 && channel.volume < 15) startNote(channelIndex, write.sample);
+        else if (oldVolume < 15 && channel.volume >= 15) closeNote(channelIndex, write.sample);
       }
     } else {
-      const int c = latch - 4;
-      if (c < 0 || c >= 4) continue;
-      PsgChannel& channel = channels[static_cast<std::size_t>(c)];
-      const std::uint8_t oldVolume = channel.volume;
-      channel.volume = data;
-      applyVolume(c, write.sample);
-      if (oldVolume >= 15 && channel.volume < 15) startNote(c, write.sample);
-      else if (oldVolume < 15 && channel.volume >= 15) closeNote(c, write.sample);
+      PsgChannel& channel = channels[3];
+      if (!isVolume) {
+        const std::uint8_t noise = static_cast<std::uint8_t>(value & 0x07u);
+        if (channel.noise != noise) {
+          channel.noise = noise;
+          if (channel.volume < 15 && channel.active) {
+            const std::int32_t sinceStart =
+                builder.tickAt(write.sample) - builder.tickAt(channel.startSample);
+            if (sinceStart >= 1) startNote(3, write.sample);
+            else channel.pitch = pitchOf(channel, 3);
+          }
+        }
+      } else {
+        const std::uint8_t oldVolume = channel.volume;
+        channel.volume = static_cast<std::uint8_t>(value & 0x0Fu);
+        applyVolume(3, write.sample);
+        if (oldVolume >= 15 && channel.volume < 15) startNote(3, write.sample);
+        else if (oldVolume < 15 && channel.volume >= 15) closeNote(3, write.sample);
+      }
     }
   }
   const std::uint64_t end = std::max<std::uint64_t>(file.header.totalSamples, 1);
@@ -856,6 +901,28 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
       push(control.tick, 0, ev);
     }
     if (trackIndexValue == 0) {
+      // Genesis SMPS / SMPS-PCM sequences have no meter command.  State the
+      // driver's default 4/4 explicitly so the notation ruler, Tempo/meter
+      // tab and the AKAO initial-state block all carry a meter (the same
+      // convention the GC/N64/SFC importers use).
+      codec::akao::Event meter;
+      meter.tick = 0;
+      meter.opcode = 0xFD;
+      meter.category = codec::akao::Category::Meter;
+      meter.mnemonic = "TimeSignature";
+      meter.operandBytes = 2;
+      meter.raw = {48, 4, 0};
+      meter.operand = 48 | (4 << 8);
+      push(0, -4, meter);
+      codec::akao::Event measure;
+      measure.tick = 0;
+      measure.opcode = 0xFE;
+      measure.category = codec::akao::Category::Meter;
+      measure.mnemonic = "Measure";
+      measure.operandBytes = 2;
+      measure.raw = {1, 0, 0};
+      measure.operand = 1;
+      push(0, -3, measure);
       codec::akao::Event tempo;
       tempo.tick = 0;
       tempo.opcode = 0xE8;

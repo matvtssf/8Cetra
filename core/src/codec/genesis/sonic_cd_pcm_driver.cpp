@@ -1,5 +1,7 @@
 #include "akseq/codec/genesis/sonic_cd_pcm_driver.h"
 
+#include "driver_loop.h"
+#include "akseq/codec/genesis/vgm.h"
 #include "m68k/m68k.h"
 #include "m68k/m68k_interp.h"
 
@@ -66,7 +68,7 @@ class SonicCdPcmMachine {
     }
   }
 
-  bool run(int soundId, int updates, SonicCdPcmRunReport* report);
+  bool run(int soundId, int updates, bool detectLoop, SonicCdPcmRunReport* report);
   std::vector<GenesisPerformanceSample> takeSamples() { return std::move(samples_); }
   std::vector<GenesisPerformanceNote> takeNotes() { return std::move(notes_); }
   std::vector<GenesisPerformanceControl> takeControls() { return std::move(controls_); }
@@ -270,7 +272,7 @@ bool SonicCdPcmMachine::call(std::uint32_t entry, int blockLimit) {
   return false;
 }
 
-bool SonicCdPcmMachine::run(int soundId, int updates, SonicCdPcmRunReport* report) {
+bool SonicCdPcmMachine::run(int soundId, int updates, bool detectLoop, SonicCdPcmRunReport* report) {
   cpu_.s = 1;
   cpu_.imask = 7;
   cpu_.a[7] = kStackTop;
@@ -279,22 +281,60 @@ bool SonicCdPcmMachine::run(int soundId, int updates, SonicCdPcmRunReport* repor
   currentSample_ = 0;
   if (!call(kPcmDriver, 40000000)) return false;
   ram_[kPcmQueue] = static_cast<std::uint8_t>(soundId & 0xFF);
+  DriverLoopTracker tracker(detectLoop, 4u * 44100u);
+  DriverLoopResult loopResult;
+  bool stopped = false;
+  int updatesRun = 0;
   for (int i = 0; i < updates; ++i) {
     currentSample_ = static_cast<std::uint64_t>(std::llround(i * 44100.0 / kPcmDriverRate));
     cpu_.a[7] = kStackTop;
     if (!call(kPcmDriver, 2000000)) return false;
+    updatesRun = i + 1;
+    if (tracker.enabled()) {
+      std::vector<std::uint32_t> state;
+      state.reserve(18);
+      bool anyPlaying = false;
+      for (int t = 0; t < 9; ++t) {
+        const std::uint32_t off = kTrackSongBase + static_cast<std::uint32_t>(t) * kTrackSize;
+        const std::uint32_t ptr = (static_cast<std::uint32_t>(ram_[off + 4]) << 24) |
+                                  (static_cast<std::uint32_t>(ram_[off + 5]) << 16) |
+                                  (static_cast<std::uint32_t>(ram_[off + 6]) << 8) |
+                                  static_cast<std::uint32_t>(ram_[off + 7]);
+        const bool playing = (ram_[off] & 0x80u) != 0;
+        state.push_back(ptr);
+        state.push_back(playing ? 1u : 0u);
+        state.push_back(ram_[off + 10]);
+        for (std::uint32_t b = 0x40; b < 0x80; ++b) state.push_back(ram_[off + b]);
+        anyPlaying = anyPlaying || playing;
+      }
+      loopResult = tracker.observe(
+          state,
+          static_cast<std::uint64_t>(std::llround((i + 1) * 44100.0 / kPcmDriverRate)),
+          anyPlaying);
+      if (loopResult.stop) {
+        stopped = true;
+        break;
+      }
+    }
   }
-  const std::uint64_t end =
+  std::uint64_t end =
       static_cast<std::uint64_t>(std::llround(updates * 44100.0 / kPcmDriverRate));
+  if (stopped && loopResult.looped) end = loopResult.loopEndSample;
+  else if (stopped && loopResult.ended) end = loopResult.endedSample + 11025u;
+  currentSample_ = end;
   for (int c = 0; c < 8; ++c) closeNote(c, end);
   if (report != nullptr) {
-    report->updates = updates;
-    report->driverCalls = updates + 1;
+    report->updates = updatesRun;
+    report->driverCalls = updatesRun + 1;
     report->pcmRegisterWrites = pcmWrites_;
     report->notes = static_cast<int>(notes_.size());
     report->samples = static_cast<int>(samples_.size());
     report->capturedSamples = static_cast<int>(end);
     report->completed = true;
+    report->looped = stopped && loopResult.looped;
+    report->ended = stopped && loopResult.ended;
+    report->loopStartSample = static_cast<int>(loopResult.loopStartSample);
+    report->loopEndSample = static_cast<int>(loopResult.loopEndSample);
   }
   return true;
 }
@@ -384,7 +424,7 @@ base::Result<driver::ImportedSong> importSonicCdPcmSound(
             .error = {base::Code::UnsupportedValue,
                       "Sonic CD SMPS-PCM driver: bank is larger than the sub-CPU program RAM window"}};
   }
-  if (maxSeconds <= 0.0 || maxSeconds > 60.0) maxSeconds = 8.0;
+  if (maxSeconds <= 0.0 || maxSeconds > 600.0) maxSeconds = 8.0;
   if (soundId != 0x81) {
     const std::vector<int> validSfx = sonicCdPcmBankSfxIds(bank);
     if (std::find(validSfx.begin(), validSfx.end(), soundId) == validSfx.end()) {
@@ -396,15 +436,23 @@ base::Result<driver::ImportedSong> importSonicCdPcmSound(
   const int updates = std::max(1, static_cast<int>(std::lround(maxSeconds * kPcmDriverRate)));
   SonicCdPcmMachine machine(bank);
   SonicCdPcmRunReport runReport;
-  if (!machine.run(soundId, updates, &runReport)) {
+  if (!machine.run(soundId, updates, soundId == 0x81, &runReport)) {
     return {.value = {},
             .error = {base::Code::UnsupportedValue,
                       "Sonic CD SMPS-PCM driver: execution left its call/return boundary"}};
   }
   GenesisImportOptions options;
   options.maxSeconds = maxSeconds;
+  VgmFile baseFile;
+  baseFile.header.version = 0x171;
+  baseFile.header.totalSamples = static_cast<std::uint32_t>(runReport.capturedSamples);
+  if (runReport.looped && runReport.loopEndSample > runReport.loopStartSample) {
+    baseFile.header.loopOffset = 1;
+    baseFile.header.loopSamples =
+        static_cast<std::uint32_t>(runReport.loopEndSample - runReport.loopStartSample);
+  }
   auto imported = importGenesisPerformance(
-      nullptr, options, config::GenesisVoiceKind::Rf5c164, machine.takeSamples(),
+      &baseFile, options, config::GenesisVoiceKind::Rf5c164, machine.takeSamples(),
       machine.takeNotes(), machine.takeControls(), nullptr);
   if (report != nullptr) *report = runReport;
   if (!imported.ok()) return imported;
