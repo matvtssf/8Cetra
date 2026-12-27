@@ -147,16 +147,13 @@ the renderer uses the same exposed order.
   fresh program in the editable instrument model, then reloads the native renderer
   so the sample the waveform pane shows is the sample that plays.  Non-Genesis
   sessions keep the previous model-only import path.
-* **Streamed PCM** — opening a `.wav` through the normal file route now decodes
-  8/16-bit RIFF PCM into one `kind=Stream` row (multi-channel is averaged), with
-  its own bank label "Streamed PCM audio".  It is deliberately neither Cda nor an
-  RF5C164 instrument: the renderer routes Stream through the hidden streaming pair
-  exactly like Cda, so the Sega CD session keeps its 18 exposed VU cells.  The 0.5 s
-  synthetic WAV test (22,050 Hz, 11,025 frames) renders peak 0.259; a real
-  `itmix_filter.wav` headless app open showed 8.00 s, tick 0/1920, bank "Streamed
-  PCM audio" and the 18-cell Sega CD strip.  The supplied Sonic CD `.STM` files are
-  movie-stream packets (tiles plus Ricoh PCM), not a plain audio stream, so they are
-  not guessed into this path.
+* **WAV is sample material, not a Streamed track** — the earlier `.wav` open route
+  (which turned a WAV into one long `kind=Stream` note) has been withdrawn after the
+  user's correction.  The Samples-tab import remains the WAV path and creates a
+  sample/program in the bank.  The `Stream` voice kind and its core importer remain
+  available for genuinely streamed audio, but are no longer fed from `.wav` files.
+  The supplied Sonic CD `.STM` files are movie-stream packets (tiles plus Ricoh PCM),
+  not a plain audio stream, so they are not guessed into this path.
 * **Sega CD PSG path** — a synthetic VGM 1.51 header around Green Hill's real
   YM2612/SN76489 writes (RF5C164 clock 12,500,000) detects as `segacd`, imports
   5 FM + 1 PSG track, allocates the full 18-cell strip and renders audibly.  This
@@ -172,9 +169,19 @@ the renderer uses the same exposed order.
    around the `0xB2` cycle register.  PWM export is one continuous stream started at
    the first PWM sample; it is not re-armed at a VGM loop point (a named diagnostic
    says so if a loop exists).  CDA and generic Stream rows remain skipped.
-2. ROM input: Sonic 1 `.md` sound-effect scanning (49 rows) is landed and wired to the
-   normal SFX catalogue dialog; the 19 music songs and other games' ROM tables are still
-   open (docs/251).  The VGM reader remains the verified music path.
+2. ROM input: Sonic 1 `.md` now executes its own SMPS 68k driver from the ROM
+   (`core/src/codec/genesis/sonic1_driver.cpp`, with the MIT M68K interpreter in
+   `core/src/codec/genesis/m68k/`).  The catalogue has 19 music rows and 49 SFX rows;
+   the original `StopAllSound@0x7259E` and `UpdateMusic@0x71B4C` code is executed
+   once per 60 Hz frame.  Its YM2612/PSG writes are captured and fed through the
+   existing register-capture pipeline into the ordinary hub/renderer model.  First
+   Green Hill run: 60 updates -> 307 YM2612 + 41 PSG writes, 4 tracks, 27 notes,
+   with tick 4:81 / 28:77 / 52:81 matching the VGM oracle.  A 68-id sweep (19 music +
+   49 SFX) executed all 68; 65 began emitting notes within 1 s (the other three had
+   not started a note inside that short window).  The catalogue dialog now drives
+   the normal `previewPlaySong`/one-shot SFX-policy preview slot and includes music
+   rows too.  Sonic 2, Sonic 3, Knuckles' Chaotix and Sonic CD ROM-driver playback
+   remain to be implemented; only VGM/VGZ plus `.md` Sonic 1 currently open.
 3. FM-to-sample baking for non-FM target drivers is landed.  `bakeFmPatchToSample`
    renders one patch/key; `bakeGenesisBankForSampledTarget` (fm_bake.h) walks a
    Genesis bank, bakes every FM row at its unity key into `sourcePcm` and marks the

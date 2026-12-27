@@ -121,11 +121,32 @@ the loop id, operand 1 the count, operands 2..3 the big-endian relative jump.  T
 was verified against SMPSPlay's `CF_LOOP` implementation and corrects the early
 prototype that treated the first two bytes as one count word.
 
-Wired for `.md` opens: a recognised Sonic 1 ROM builds a `SongCatalog` of the 49
-scanned rows in the normal Song List dialog (Sound Effects tab), and accepting one
-adopts the imported SFX through the shared standalone-import session path.  A
-`--screenshot`/suppressed-dialog run picks the first valid row; verified loading the
-`.md` headlessly showed `tick 0/104`, 0.43 s, bank "Sonic 1 SMPS 68k SFX bank", 1
-track, 10 VU cells.  The file filter now lists `*.md`, and the folder list includes
-it.  A folder-list preview of a `.md` row (before opening the ROM) is not wired yet,
-and the 19 music songs still use the VGM/VGZ reader.
+## 251.6 Original Sonic 1 driver, not the static walker, drives playback
+
+The scan above remains useful for the catalogue rows (titles, addresses, counts),
+but the app no longer pretends that a static walk is the driver.  A new
+`sonic1_driver.cpp` executes the unmodified 68k SMPS driver from the ROM through a
+MIT-licensed M68K interpreter (`genesis/m68k/`, from ChaotixRecompiled; its license
+text is kept beside the sources).  It maps the ROM, 64 KiB work RAM, the YM2612
+latch/data ports (`0xA04000..3`) and the SN76489 (`0xC00011`), returns zero for
+hardware busy/status polls, and calls the driver's real entry points:
+`StopAllSound` at `0x7259E` then `UpdateMusic` at `0x71B4C` once per 60 Hz frame.
+The sound queue byte is written to the driver's own RAM at `0xFFFFF00A`.
+
+Each hardware write gets a 44.1 kHz timestamp and is passed through the existing
+VGM register-capture pipeline, producing the normal hub/renderer model.  No VGM
+file is involved.  Measured first second (60 updates): 307 YM2612 writes, 41 PSG
+writes, 4 tracks, 27 notes.  The lead sequence from the driver is
+`4:81 28:77 52:81 76:77 100:83 124:79 ...`, matching the VGM oracle's Green Hill
+first notes at the same ticks; the other tracks line up as well.  A full queue-id
+sweep executed all 68 IDs (19 music + 49 SFX), with 65 producing notes inside the
+1 s window.  The Z80 DAC side is still stubbed: the current Sonic 1 original-driver
+path plays the driver's FM/PSG sequencer, not the Z80 per-sample DAC code.
+
+Wired for `.md` opens: the catalogue now has **19 music rows + 49 SFX rows**; both
+tabs preview through the same `previewPlaySong` slot (including the modal's
+selected-row and one-shot SFX policy), and accepting a row adopts the
+original-driver result.  A suppressed-dialog headless open now loads 12 s of Green
+Hill from the driver (6 tracks, tick 0/2880, 10 VU cells).  Other Sonic-family
+ROMs are still rejected; the Sonic 2 Z80 driver, Sonic 3, Chaotix and Sonic CD
+driver paths are the next work.

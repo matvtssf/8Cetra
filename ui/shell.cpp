@@ -86,7 +86,7 @@
 #include "akseq/play/genesis_renderer.h"    // the preview's Genesis YM2612/PSG/RF5C164/PWM engine
 #include "akseq/codec/genesis/smps68k.h"    // Sonic 1 SFX scanning and SMPS 68k import
 #include "akseq/codec/genesis/fm_bake.h"    // FM rows -> PCM for a sampled (non-FM) output target
-#include "akseq/codec/genesis/stream_import.h"  // streamed PCM / WAV is a Stream row, separate from CDA
+#include "akseq/codec/genesis/sonic1_driver.h"  // execute Sonic 1's own SMPS 68k driver from the ROM
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/level_nodes.h"
@@ -11237,9 +11237,9 @@ void MainWindow::onFileOpenRequested() {
     if (wildcardEnd > 0) {
       // `.it` IS A STANDALONE MODULE (docs/138), the user's "start supporting impulse tracker files": it is a
       // song family the card opens, so it joins the same augmented list rather than hiding behind All files.
-      songFilter.insert(wildcardEnd, QStringLiteral(" *.mini2sf *.2sf *.minipsf2 *.psf2 *.it *.vgm *.vgz *.mp3 *.md *.wav"));
+      songFilter.insert(wildcardEnd, QStringLiteral(" *.mini2sf *.2sf *.minipsf2 *.psf2 *.it *.vgm *.vgz *.mp3 *.md"));
     } else {
-      songFilter = QStringLiteral("%1 (*.spc *.psf *.minipsf *.mini2sf *.2sf *.minipsf2 *.psf2 *.it *.vgm *.vgz *.mp3 *.md *.wav)")
+      songFilter = QStringLiteral("%1 (*.spc *.psf *.minipsf *.mini2sf *.2sf *.minipsf2 *.psf2 *.it *.vgm *.vgz *.mp3 *.md)")
                        .arg(uiText("open.file"));
     }
     // "ALL SUPPORTED" IS THE FIRST ENTRY, and its wildcard list is HARVESTED from the other filters
@@ -11295,7 +11295,6 @@ void MainWindow::onFileOpenRequested() {
         QStringLiteral("%1 (*.vgm *.vgz)").arg(uiText("driver.title.genesis")),
         QStringLiteral("SEGA CD CD-DA sidecar (*.mp3)"),
         QStringLiteral("Sonic 1 SMPS 68k sound effects (*.md)"),
-        QStringLiteral("Streamed PCM audio (*.wav)"),
         // THE CONSOLIDATED DOCUMENTS (2026-11-04): a `.8ct` project and a MIDI file are both things the
         // card opens now. Each is its own row so the extensions stay visible in the picker — the harvest
         // below lifts them into "All Supported" with everything else — and a `.mid` picked here raises
@@ -11730,11 +11729,6 @@ void MainWindow::openFileByPath(const QString& chosen) {
     QString sonicError;
     if (!openSonic1Rom(chosen, &sonicError) && !sonicError.isEmpty()) {
       statusBar()->showMessage(uiText("status.load.failed", {{"detail", sonicError.toStdString()}}));
-    }
-  } else if (extension == ".wav") {
-    QString streamError;
-    if (!openGenesisStreamedWav(chosen, &streamError) && !streamError.isEmpty()) {
-      statusBar()->showMessage(uiText("status.load.failed", {{"detail", streamError.toStdString()}}));
     }
   } else if (extension == ".mid" || extension == ".midi" || extension == ".rmi") {
     importMidiFromOpen(chosen);
@@ -21701,6 +21695,38 @@ void MainWindow::previewPlaySongImpl(int row) {
       if (transport_ != nullptr) transport_->setHasSong(false);
       songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
       if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+      return;
+    }
+    // SONIC 1 ROM ROW: audition through the ROM's own sound driver.  The
+    // catalogue dialog's SFX rows use the same branch via its selected id.
+    if (extension == ".md") {
+      std::vector<std::uint8_t> sonicRom;
+      if (!akseq::play::readFileBytes(path, sonicRom) ||
+          !akseq::codec::genesis::isSonic1Rom(sonicRom)) {
+        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+        return;
+      }
+      akseq::codec::genesis::Sonic1DriverRunReport runReport;
+      const akseq::collection::CatalogSong* pickedDriver = selectedCatalogSong();
+      const int soundId = pickedDriver != nullptr ? pickedDriver->sourceIndex : 0x81;
+      const bool music = soundId >= 0x81 && soundId <= 0x93;
+      auto imported = akseq::codec::genesis::importSonic1DriverSound(sonicRom, soundId,
+                                                                    music ? 8.0 : 4.0, &runReport);
+      if (!imported.ok()) {
+        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+        return;
+      }
+      std::shared_ptr<const akseq::play::AkaoBank> romBank;
+      if (!imported.value.bank.empty()) {
+        romBank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.value.bank));
+      }
+      previewTargetDriverId_ = "genesis";
+      if (startGenesisPreviewEngine(imported.value.sequence, romBank, "genesis", previewSampleRate)) {
+        songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+        if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+        return;
+      }
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       return;
     }
     // GENESIS / MEGA DRIVE VGM(F) ROW: the registry's VGM input driver and the
@@ -32172,7 +32198,7 @@ std::vector<std::filesystem::path> MainWindow::folderSongPaths() const {  std::v
     if (ext == ".minipsf" || ext == ".psf" || ext == ".spc" || ext == ".mini2sf" || ext == ".2sf" ||
         ext == ".minipsf2" || ext == ".psf2" || ext == ".nes" || ext == ".it" ||
         ext == ".miniusf" || ext == ".usf" || ext == ".vgm" || ext == ".vgz" || ext == ".mp3" ||
-        ext == ".md" || ext == ".wav") {
+        ext == ".md") {
       found.push_back(entry.path());
     }
   }
@@ -38612,19 +38638,21 @@ bool MainWindow::adoptImportedSong(
   return true;
 }
 
-bool MainWindow::loadSonic1Sfx(const std::vector<std::uint8_t>& rom, int index, const QString& path,
-                               QString* error) {
+bool MainWindow::loadSonic1DriverSound(const std::vector<std::uint8_t>& rom, int soundId,
+                                       const QString& path, QString* error) {
   playback_.clearSdspMaterialForOpen();
-  auto imported = akseq::codec::genesis::importSonic1Sfx(rom, index);
+  const bool music = soundId >= 0x81 && soundId <= 0x93;
+  auto imported = akseq::codec::genesis::importSonic1DriverSound(rom, soundId, music ? 12.0 : 4.0);
   if (!imported.ok()) {
     if (error != nullptr) {
-      *error = QStringLiteral("Sonic 1 SFX: %1").arg(QString::fromStdString(imported.error.detail));
+      *error = QStringLiteral("Sonic 1 original driver: %1")
+                   .arg(QString::fromStdString(imported.error.detail));
     }
     return false;
   }
   std::vector<std::uint8_t> bytes = rom;
   return adoptImportedSong(imported, bytes, error, path, QFileInfo(path).fileName(),
-                           QStringLiteral("genesis-sfx"));
+                           music ? QStringLiteral("genesis-driver") : QStringLiteral("genesis-driver-sfx"));
 }
 
 bool MainWindow::openSonic1Rom(const QString& path, QString* error) {
@@ -38644,53 +38672,72 @@ bool MainWindow::openSonic1Rom(const QString& path, QString* error) {
   akseq::collection::SongCatalog catalog;
   catalog.driverId = "genesis";
   catalog.sourceName = "Sonic the Hedgehog (Sega Mega Drive)";
+  static const char* kMusicTitles[] = {
+      "Green Hill Zone", "Labyrinth Zone", "Marble Zone", "Star Light Zone",
+      "Spring Yard Zone", "Scrap Brain Zone", "Invincibility", "1-Up",
+      "Special Stage", "Title Screen", "Ending", "Boss", "Final Zone",
+      "Act Clear", "Game Over", "Continue Screen", "Credits", "Drowning",
+      "Chaos Emerald"};
+  const auto musicIds = akseq::codec::genesis::sonic1DriverMusicIds();
+  for (std::size_t i = 0; i < musicIds.size(); ++i) {
+    akseq::collection::CatalogSong song;
+    song.kind = akseq::collection::SongKind::Music;
+    song.title = i < static_cast<std::size_t>(std::size(kMusicTitles))
+                     ? kMusicTitles[i]
+                     : ("Sonic 1 Music " + std::to_string(i + 1));
+    song.sourceIndex = musicIds[i];
+    song.address = (static_cast<std::uint32_t>(rom[0x71A9C + i * 4]) << 24) |
+                   (static_cast<std::uint32_t>(rom[0x71A9D + i * 4]) << 16) |
+                   (static_cast<std::uint32_t>(rom[0x71A9E + i * 4]) << 8) |
+                   static_cast<std::uint32_t>(rom[0x71A9F + i * 4]);
+    song.verified = true;
+    song.sourceDriverId = "genesis";
+    catalog.music.push_back(std::move(song));
+  }
   for (const auto& row : rows) {
     akseq::collection::CatalogSong song;
     song.kind = akseq::collection::SongKind::SoundEffect;
     song.title = row.title;
-    song.sourceIndex = row.index;
+    song.sourceIndex = row.index < 48 ? 0xA0 + row.index : 0xD0;
     song.address = row.address;
     song.verified = row.valid;
     song.sourceDriverId = "genesis";
     catalog.soundEffects.push_back(std::move(song));
   }
-  if (catalog.soundEffects.empty()) {
-    if (error != nullptr) *error = QStringLiteral("Sonic 1 ROM: the SFX scan returned no rows");
+  if (catalog.empty()) {
+    if (error != nullptr) *error = QStringLiteral("Sonic 1 ROM: the sound catalogue returned no rows");
     return false;
   }
-  int pickedIndex = catalog.soundEffects.front().sourceIndex;
+  int pickedSoundId = catalog.music.empty() ? catalog.soundEffects.front().sourceIndex
+                                            : catalog.music.front().sourceIndex;
   if (!suppressModals_) {
+    stopSongListPreview();
     akseq::ui::SongListDialog dialog(theme_, akseq::ui::SongListDialog::Mode::Rom, this);
-    dialog.setCatalogSongs(catalog, akseq::ui::SongListDialog::Mode::Rom, {}, "genesis", -1, 0);
+    dialog.setCatalogSongs(catalog, akseq::ui::SongListDialog::Mode::Rom, {}, "genesis", 0, 0);
+    // The sound-effect tab must audition exactly like the music tab: drive
+    // the same previewPlaySong slot, which applies the one-shot SFX policy
+    // after the modal's selected row has been set.
+    const auto previewSelected = [this, &dialog](int row) {
+      previewPlaySong(row);
+      dialog.setPreviewStatus(playback_.isSandboxPlaying());
+    };
+    connect(&dialog, &akseq::ui::SongListDialog::songSelected, this, previewSelected);
+    connect(&dialog, &akseq::ui::SongListDialog::previewPlayRequested, this, previewSelected);
+    connect(&dialog, &akseq::ui::SongListDialog::previewStopRequested, this, [this, &dialog]() {
+      stopSongListPreview();
+      dialog.setPreviewStatus(false);
+    });
     activeSongListDialog_ = &dialog;
     const int result = dialog.exec();
     activeSongListDialog_ = nullptr;
     if (result != QDialog::Accepted) return false;
     const akseq::collection::CatalogSong* selected = dialog.selectedSong();
     if (selected == nullptr) return false;
-    pickedIndex = selected->sourceIndex;
+    pickedSoundId = selected->sourceIndex;
+    stopSongListPreview();
   }
   songFolderFilePath_ = akseq::ui::pathText(fsPath);
-  return loadSonic1Sfx(rom, pickedIndex, path, error);
-}
-
-bool MainWindow::openGenesisStreamedWav(const QString& path, QString* error) {
-  const std::filesystem::path fsPath = akseq::ui::songPath(path);
-  std::vector<std::uint8_t> bytes;
-  if (!akseq::play::readFileBytes(fsPath, bytes) || bytes.empty()) {
-    if (error != nullptr) *error = QStringLiteral("read: cannot read %1").arg(path);
-    return false;
-  }
-  auto imported = akseq::codec::genesis::importGenesisStreamedWav(
-      bytes, QFileInfo(path).completeBaseName().toStdString());
-  if (!imported.ok()) {
-    if (error != nullptr) {
-      *error = QStringLiteral("streamed PCM: %1").arg(QString::fromStdString(imported.error.detail));
-    }
-    return false;
-  }
-  return adoptImportedSong(imported, bytes, error, path, QFileInfo(path).fileName(),
-                           QStringLiteral("stream"));
+  return loadSonic1DriverSound(rom, pickedSoundId, path, error);
 }
 
 bool MainWindow::openSong(const QString& path, QString* error) {
@@ -38740,10 +38787,6 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     if (extension == ".md") {
       songFolderFilePath_ = akseq::ui::pathText(fsPath);
       return openSonic1Rom(resolvedPath, error);
-    }
-    if (extension == ".wav") {
-      songFolderFilePath_ = akseq::ui::pathText(fsPath);
-      return openGenesisStreamedWav(resolvedPath, error);
     }
     // A `.miniusf`/`.usf`/`.usflib` IS A N64 SOURCE, not a PSF chain (user report: USF files opened from
     // the folder list "don't seem to be loading, a lot of errors"). `openFileByPath` already sends these to

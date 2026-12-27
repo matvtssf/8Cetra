@@ -5,6 +5,7 @@
 #include "akseq/codec/genesis/fm_bake.h"
 #include "akseq/codec/genesis/smps68k.h"
 #include "akseq/codec/genesis/stream_import.h"
+#include "akseq/codec/genesis/sonic1_driver.h"
 #include "akseq/codec/it/it_write.h"
 #include "akseq/project/project_file.h"
 #include "akseq/hub/document.h"
@@ -755,6 +756,67 @@ void testSegaCdPsgVgm() {
             << " cells=" << renderer.voiceCapacity() << " peak=" << peak << "\n";
 }
 
+void testSonic1OriginalDriver() {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "s1" / "Sonic the Hedgehog.md";
+  if (!fs::exists(path)) return;
+  const auto rom = readBytes(path);
+  akseq::codec::genesis::Sonic1DriverRunReport runReport;
+  auto imported = akseq::codec::genesis::importSonic1DriverSound(rom, 0x81, 1.0, &runReport);
+  check(imported.ok(), "Sonic 1 original driver executes: " + imported.error.detail);
+  std::cout << "Sonic 1 original driver: completed=" << runReport.completed
+            << " updates=" << runReport.updates << " fmWrites=" << runReport.fmRegisterWrites
+            << " psgWrites=" << runReport.psgRegisterWrites << "\n";
+  if (!imported.ok()) return;
+  check(runReport.completed && runReport.updates == 60, "original driver ran 60 VBlank updates");
+  check(runReport.fmRegisterWrites > 100 && runReport.psgRegisterWrites > 0,
+        "original driver emitted real YM2612 + PSG register traffic");
+  std::size_t notes = 0;
+  for (const auto& track : imported.value.sequence.tracks) {
+    for (const auto& ev : track.events) {
+      if (ev.category == akseq::codec::akao::Category::Note) ++notes;
+    }
+  }
+  check(notes > 2, "original driver's register writes decode to note events");
+  std::cout << "Sonic 1 original driver import: tracks=" << imported.value.sequence.tracks.size()
+            << " notes=" << notes << " rows=" << imported.value.bank.genesisPatches.size() << "\n";
+  for (std::size_t t = 0; t < imported.value.sequence.tracks.size(); ++t) {
+    int shown = 0;
+    std::cout << "  driver track " << t << ":";
+    for (const auto& ev : imported.value.sequence.tracks[t].events) {
+      if (ev.category != akseq::codec::akao::Category::Note) continue;
+      std::cout << " " << ev.tick << ":" << ev.key;
+      if (++shown == 16) break;
+    }
+    std::cout << "\n";
+  }
+  int sweepOk = 0;
+  int sweepRan = 0;
+  int sweepTotal = 0;
+  for (int id : akseq::codec::genesis::sonic1DriverMusicIds()) {
+    ++sweepTotal;
+    akseq::codec::genesis::Sonic1DriverRunReport oneRun;
+    auto one = akseq::codec::genesis::importSonic1DriverSound(rom, id, 1.0, &oneRun);
+    if (oneRun.completed) ++sweepRan;
+    if (one.ok() && !one.value.sequence.tracks.empty()) ++sweepOk;
+    else std::cout << "  driver sweep miss music 0x" << std::hex << id << std::dec << ": "
+                   << one.error.detail << "\n";
+  }
+  for (int id : akseq::codec::genesis::sonic1DriverSfxIds()) {
+    ++sweepTotal;
+    akseq::codec::genesis::Sonic1DriverRunReport oneRun;
+    auto one = akseq::codec::genesis::importSonic1DriverSound(rom, id, 1.0, &oneRun);
+    if (oneRun.completed) ++sweepRan;
+    if (one.ok() && !one.value.sequence.tracks.empty()) ++sweepOk;
+    else std::cout << "  driver sweep miss sfx 0x" << std::hex << id << std::dec << ": "
+                   << one.error.detail << "\n";
+  }
+  std::cout << "Sonic 1 original driver sweep: " << sweepRan << "/" << sweepTotal
+            << " executed, " << sweepOk << " produced notes within 1 s\n";
+  check(sweepRan == sweepTotal, "original driver runs all 19 music + 49 SFX queue ids");
+  check(sweepOk >= sweepTotal - 5, "almost every surveyed id starts producing notes within 1 s");
+}
+
 }  // namespace
 
 int main() {
@@ -770,6 +832,7 @@ int main() {
   testPwmVgmRoundtrip();
   testStreamedPcmImport();
   testSegaCdPsgVgm();
+  testSonic1OriginalDriver();
   if (failures != 0) {
     std::cerr << failures << " genesis render check(s) failed\n";
     return 1;
