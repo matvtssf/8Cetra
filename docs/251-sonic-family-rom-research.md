@@ -98,3 +98,29 @@ alone does not invent CD-DA rows because its 2048-byte sectors contain none.
 
 These are measurements to make from the supplied ROMs and decomp tables; VGM is the
 oracle for note/register output while the ROM reader is built.
+
+## 251.5 Landed first extraction: Sonic 1 sound effects (2026-12-26)
+
+`core/.../genesis/smps68k.h` now recognises the Sonic 1 sound pointer tables and
+decodes its 49 SFX (48 ordinary plus the special entry at pointer `0x78C04`).  The
+SFX header is not the music header: byte +3 is the **track count**, then each track
+has a six-byte record: `[flags][id]`, a big-endian offset at bytes +2..3 (relative
+to the SFX start), a signed PSG pitch offset at +4 and a PSG envelope byte at +5.
+`id & 0x80` marks PSG; otherwise the track is FM.  The FM voice table pointer is
+`sfx_start + (int16)word[0]`; each used voice is the same 25-byte SMPS 68k voice
+record as music (`alg/fb`, operator DT/MUL, RS/AR, AM/DR, SR, SL/RR, TL).
+
+Measured scan on `Sonic123Gen/s1/Sonic the Hedgehog.md`: **49/49 streams walk
+cleanly**, 440 note events; SFX 1 duration is 26 source ticks.  The test also imports
+SFX 5 (two tracks, two rows) through the hub and `GenesisRenderer` (peak 0.339 at
+44.1 kHz) — so the scan is not just a count.  A source duration byte is treated as
+one 60 Hz driver tick; the importer maps it to four canonical 240 ticks/s AKAO ticks.
+
+Loop commands in this family use per-track 8-slot loop counters: `F7` operand 0 is
+the loop id, operand 1 the count, operands 2..3 the big-endian relative jump.  This
+was verified against SMPSPlay's `CF_LOOP` implementation and corrects the early
+prototype that treated the first two bytes as one count word.
+
+Not yet wired: selecting a `.md` in the Open dialog/song list, and the 19 music songs
+through this path (the VGM/VGZ reader remains the verified music source).  SFX titles
+are numeric because the ROM has no per-SFX title table.

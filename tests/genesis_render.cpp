@@ -3,6 +3,7 @@
 #include "akseq/codec/genesis/vgm.h"
 #include "akseq/codec/genesis/cda_import.h"
 #include "akseq/codec/genesis/fm_bake.h"
+#include "akseq/codec/genesis/smps68k.h"
 #include "akseq/project/project_file.h"
 #include "akseq/hub/document.h"
 #include "akseq/play/genesis_renderer.h"
@@ -439,6 +440,55 @@ void testFmPatchBake() {
             << baked.value.loopEnd << "\n";
 }
 
+void testSonic1SfxScan() {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "s1" / "Sonic the Hedgehog.md";
+  if (!fs::exists(path)) return;
+  const auto rom = readBytes(path);
+  check(akseq::codec::genesis::isSonic1Rom(rom), "Sonic 1 ROM is identified by its sound pointer tables");
+  auto rows = akseq::codec::genesis::scanSonic1Sfx(rom);
+  check(rows.size() == 49, "Sonic 1 SFX scan returns 48 ordinary + 1 special rows");
+  if (rows.size() != 49) return;
+  int valid = 0;
+  int notes = 0;
+  for (const auto& row : rows) {
+    if (row.valid) ++valid;
+    notes += row.notes;
+  }
+  check(valid == 49, "all 49 Sonic 1 SFX streams decode cleanly (or every row reports valid=false)");
+  check(notes > 100, "Sonic 1 SFX scan finds notes across the pointer table");
+  std::cout << "Sonic 1 SFX scan: " << valid << "/49 valid, notes=" << notes
+            << " first=" << rows.front().title << " duration=" << rows.front().durationTicks << "\n";
+
+  auto imported = akseq::codec::genesis::importSonic1Sfx(rom, 4);
+  check(imported.ok(), "Sonic 1 SFX 5 imports: " + imported.error.detail);
+  if (!imported.ok()) return;
+  check(imported.value.bank.genesisPatches.size() >= 2, "Sonic 1 SFX 5 has its own FM/PSG rows");
+  akseq::hub::DocumentProjectionOptions projectionOptions;
+  projectionOptions.sourceDriver = "genesis";
+  auto projected = akseq::hub::projectDocument(imported.value.sequence, &imported.value.bank,
+                                               projectionOptions);
+  check(projected.projected, "Sonic 1 SFX projects to the hub");
+  if (!projected.projected) return;
+  auto plan = akseq::play::scheduleFromHub(projected.score);
+  akseq::play::GenesisRendererConfig config;
+  config.sampleRate = 44100;
+  config.oversample = 1;
+  config.targetDriver = "genesis";
+  akseq::play::GenesisRenderer renderer(config, imported.value.bank);
+  std::string error;
+  check(renderer.configureFromPlan(plan, &error), "GenesisRenderer accepts Sonic 1 SFX plan: " + error);
+  std::vector<float> left(4410), right(4410);
+  double peak = 0.0;
+  for (int block = 0; block < 8; ++block) {
+    renderer.render(left.data(), right.data(), left.size());
+    for (float v : left) peak = std::max(peak, std::abs(static_cast<double>(v)));
+  }
+  check(peak > 0.001, "Sonic 1 SFX produces audible output through GenesisRenderer");
+  std::cout << "Sonic 1 SFX 5: rows=" << imported.value.bank.genesisPatches.size()
+            << " tracks=" << imported.value.sequence.tracks.size() << " peak=" << peak << "\n";
+}
+
 }  // namespace
 
 int main() {
@@ -449,6 +499,7 @@ int main() {
   testSegaCdVgmRoundtrip();
   testCdaSidecar();
   testFmPatchBake();
+  testSonic1SfxScan();
   if (failures != 0) {
     std::cerr << failures << " genesis render check(s) failed\n";
     return 1;
