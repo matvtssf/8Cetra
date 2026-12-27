@@ -679,10 +679,12 @@ void SongListDialog::setNesSongs(const std::vector<std::string>& titles, const s
 void SongListDialog::setCatalogSongs(akseq::collection::SongCatalog catalog, Mode mode,
                                      const akseq::codec::snes::SnesRomInfo& rom,
                                      const std::string& driverId, int currentMusicRow,
-                                     int currentSfxRow, const std::vector<std::string>& musicSubtitles) {
+                                     int currentSfxRow, const std::vector<std::string>& musicSubtitles,
+                                     const std::filesystem::path& catalogSourcePath) {
   mode_ = mode;
   hasCatalog_ = true;
   catalog_ = std::move(catalog);
+  catalogSourcePath_ = catalogSourcePath;
   // THE ROWS' SECONDARY TEXT travels with the rows it describes; every caller but the N64 ROM route passes
   // nothing and the FILE row stays empty exactly as before.
   musicSubtitles_ = musicSubtitles;

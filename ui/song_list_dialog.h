@@ -101,7 +101,19 @@ class SongListDialog : public QDialog {
   void setCatalogSongs(akseq::collection::SongCatalog catalog, Mode mode,
                        const akseq::codec::snes::SnesRomInfo& rom, const std::string& driverId,
                        int currentMusicRow, int currentSfxRow,
-                       const std::vector<std::string>& musicSubtitles = {});
+                       const std::vector<std::string>& musicSubtitles = {},
+                       const std::filesystem::path& catalogSourcePath = {});
+
+  // THE FILE THE CATALOGUE CAME FROM, for a catalogue that is read before a session exists (a Mega Drive
+  // ROM opened through its picker). The preview resolves the source through THIS dialog, not through the
+  // previous session's songFolder_: after an FF6 SPC session that folder is FF6's, so a Sonic row index
+  // used to open FF6's row and the `.md` driver branch was never reached. The driver id lets the preview
+  // distinguish this Rom-mode catalogue from the SNES one that shares Mode::Rom.
+  [[nodiscard]] bool hasCatalog() const noexcept { return hasCatalog_; }
+  [[nodiscard]] const std::string& catalogDriverId() const noexcept { return romDriverId_; }
+  [[nodiscard]] const std::filesystem::path& catalogSourcePath() const noexcept {
+    return catalogSourcePath_;
+  }
 
   // The row the user accepted, or -1. In a tabbed collection this is the ACTIVE tab's row, which is
   // why a caller that needs to know which SONG it is asks `selectedSong()`: a row number means one tab
@@ -231,6 +243,7 @@ class SongListDialog : public QDialog {
   std::vector<std::filesystem::path> folderPaths_;
   QString folderSourceDisplay_;
   QString folderAlbumTitle_;
+  std::filesystem::path catalogSourcePath_;
   std::vector<akseq::codec::snes::SnesSongEntry> romSongs_;
   akseq::codec::snes::SnesRomInfo rom_{};
   // THE DRIVER THE OPENED ROM IS, so the info column cannot report a different game's driver than the one

@@ -148,8 +148,8 @@ tabs preview through the same `previewPlaySong` slot (including the modal's
 selected-row and one-shot SFX policy), and accepting a row adopts the
 original-driver result.  A suppressed-dialog headless open now loads 12 s of Green
 Hill from the driver (6 tracks, tick 0/2880, 10 VU cells).  The Sonic 2 Z80
-driver is covered in 251.7; Sonic 3, Chaotix and Sonic CD driver paths are the
-next work.
+driver is covered in 251.7 and Sonic 3 in 251.8; Chaotix and Sonic CD driver
+paths are still open.
 
 ## 251.7 Sonic 2 original Z80 driver execution
 
@@ -171,5 +171,49 @@ Measured 4 s run of id `0x81`: 31,015 YM2612 writes, 323 PSG writes, 8 tracks,
 DAC).  The Z80 DAC sample code is not executed/rendered yet, so the DAC track is
 present in the capture only as written-sample/dispatch traffic.  The ROM now
 loads through the Sonic 2 catalogue (31 music + 81 SFX rows) with modal preview
-through the same `previewPlaySong` path.  Sonic 3, Chaotix and Sonic CD are still
-open.
+through the same `previewPlaySong` path.  Sonic 3 is covered in 251.8; Chaotix
+and Sonic CD are still open.
+
+## 251.8 Sonic 3's literal Z80 Type 2 driver
+
+Sonic 3's 68k sound init does not use Sonic 2's SAX upload: it copies the
+driver's complete Z80 image literally from ROM `0xE6000`, `0x1BFF` bytes, into
+Z80 RAM at 0 and writes the zero-filled variable block at `zDataStart=0x1C00`.
+`sonic3_driver.cpp` performs that same image load, maps the YM2612 at
+`0x4000..3`, PSG at `0x7F11`, the serial nine-bit bank register at
+`0x6000..0x60FF`, and the banked ROM window at `0x8000`, runs entry 0, and
+delivers the real IM1 vector at `0x0038` once per 60 Hz frame with a full
+3,579,545/60 T-state budget.  Native music ids are `0x01..0x32` (50 rows,
+queued at `zMusicNumber=0x1C0A`); SFX ids are `0x33..0xDB` (169 rows, filled
+into the two SFX queue slots).  The Z80 DAC part of the driver is still not
+executed/rendered, as with Sonic 1 and 2.
+
+Measured 2 s of music id 0x01: 120 VBlank updates, 13,761 YM2612 writes, 1,030
+PSG writes, 9 tracks, 390 note events and 89 instrument rows.  The Sonic 3
+`.md` detection (2 MiB image with `F3 F3 ED 56` at `0xE6000`) now opens a picker
+with 50 music + 169 SFX rows, previewing through `previewPlaySong` and the
+original driver.  A headless app open of the USA cartridge shows nine tracks
+(FM 1-5, PSG tone/noise, DAC) under the Genesis YM2612 + PSG target.
+
+## 251.9 Why a Sonic picker row played Final Fantasy 6
+
+The Sonic pickers used `SongListDialog::Mode::Rom`, the same mode as the SNES
+catalogue.  With no SNES catalogue loaded, `previewPlaySongImpl` fell through to
+its Folder-mode path, which did `folderSongPaths()[row]`.  While the Sonic
+picker was open, the session's `songFolder_` was still the previous document's
+folder.  After an FF6 SPC session that folder is `FF6SNES`: Sonic's music row 0
+opened the first FF6 SPC and auditioned it through the S-DSP snapshot engine.
+The `.md` branch was never reached.  That is why FF6 appeared "randomly" even
+though FF6 was not currently loaded; the stale folder and catalogue were left
+over from the earlier session.
+
+`SongListDialog::setCatalogSongs` now carries the source file path, and its
+`catalogDriverId()` distinguishes the Mega Drive catalogue from the SNES one.
+The preview resolves a Mega Drive row directly from that dialog source and its
+`sourceIndex` before any session-shaped or Folder-mode branch.  Non-SNES
+documents loaded through `adoptImportedSong` also clear the prior ROM
+catalogue, resident effects and SPC snapshot.  Pinned by the
+`--selftest-songlist-preview` case `sonic-after-ff6`: an FF6 SPC session leaves
+an SPC folder row behind, and a real Sonic `Mode::Rom` dialog now reports
+renderer `Genesis YM2612 + PSG engine (preview)` and PASS; the old Folder
+dispatch reported the S-DSP snapshot engine.

@@ -188,8 +188,15 @@ the renderer uses the same exposed order.
    handler every 60 Hz frame.  The driver's own queue at `zAbsVar` (`0x1B80`) accepts
    native music `0x81..0x9F` and SFX `0xA0..0xF0`.  Four seconds of id 0x81 produced
    31,015 YM2612 + 323 PSG writes, 8 tracks and 271 notes; the 12 s headless UI open
-   shows 8 tracks (FM 1-5, two PSG, DAC).  Sonic 3, Knuckles' Chaotix and Sonic CD
-   ROM-driver playback remain to be implemented.
+   shows 8 tracks (FM 1-5, two PSG, DAC).
+   `sonic3_driver.cpp` loads the literal, uncompressed Z80 SMPS Type 2 DAC driver
+   image from ROM `0xE6000` (0x1BFF bytes) into private Z80 RAM, boots entry 0
+   and delivers the IM1 `0x38` handler every 60 Hz frame with full T-state
+   budgeting.  The driver's own `zMusicNumber` at `0x1C0A` accepts music
+   `0x01..0x32`; SFX use `0x33..0xDB`.  Two seconds of id 0x01 produced 13,761
+   YM2612 + 1,030 PSG writes, 9 tracks and 390 notes; a headless UI open shows
+   nine tracks (FM 1-5, PSG tone/noise, DAC) and the Genesis renderer.  Knuckles'
+   Chaotix and Sonic CD ROM-driver playback remain to be implemented.
 3. FM-to-sample baking for non-FM target drivers is landed.  `bakeFmPatchToSample`
    renders one patch/key; `bakeGenesisBankForSampledTarget` (fm_bake.h) walks a
    Genesis bank, bakes every FM row at its unity key into `sourcePcm` and marks the

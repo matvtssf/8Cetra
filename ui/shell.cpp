@@ -88,6 +88,7 @@
 #include "akseq/codec/genesis/fm_bake.h"    // FM rows -> PCM for a sampled (non-FM) output target
 #include "akseq/codec/genesis/sonic1_driver.h"  // execute Sonic 1's own SMPS 68k driver from the ROM
 #include "akseq/codec/genesis/sonic2_driver.h"  // execute Sonic 2's own sax-uploaded SMPS Z80 driver
+#include "akseq/codec/genesis/sonic3_driver.h"  // execute Sonic 3's literal-upload SMPS Z80 Type 2 driver
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/level_nodes.h"
@@ -20877,6 +20878,65 @@ void MainWindow::previewPlaySongImpl(int row) {
   // A branch may run when no dialog is open (the Songs tab) or when the open dialog lists that family.
   const auto rowsAre = [&](SongListDialog::Mode mode) { return !rowsFromDialog || rowMode == mode; };
 
+  // A MEGA DRIVE ROM ROW AUDITIONS THE ROM ITSELF. Its picker shares Mode::Rom with the SNES catalogue,
+  // but the row belongs to THIS dialog and its source is the `.md` file the picker was built from. It used
+  // to fall through to the folder branch, which indexed `folderSongPaths()[row]` from the PREVIOUS session's
+  // folder: after an FF6 SPC session, Sonic row 0 opened FF6's first `.spc` and the `.md` branch was never
+  // reached. Resolve both the driver and the path from the dialog, before any session-shaped branch.
+  const auto previewGenesisRom = [&](const std::filesystem::path& romPath, int requestedSoundId) -> bool {
+    std::vector<std::uint8_t> sonicRom;
+    if (!akseq::play::readFileBytes(romPath, sonicRom) || sonicRom.empty()) {
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return false;
+    }
+    const bool sonic1 = akseq::codec::genesis::isSonic1Rom(sonicRom);
+    const bool sonic2 = akseq::codec::genesis::isSonic2Rom(sonicRom);
+    const bool sonic3 = akseq::codec::genesis::isSonic3Rom(sonicRom);
+    if (!sonic1 && !sonic2 && !sonic3) {
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return false;
+    }
+    // A Folder-mode `.md` row has no catalogue row behind it, so the family's first music id is the default.
+    // The picker always supplies the chosen row's id.
+    const int soundId = requestedSoundId >= 0 ? requestedSoundId : (sonic3 ? 0x01 : 0x81);
+    const bool music = sonic3 ? (soundId >= 0x01 && soundId <= 0x32)
+                              : (soundId >= 0x81 && soundId < 0xA0);
+    akseq::codec::genesis::Sonic1DriverRunReport runReport;
+    auto imported = sonic3 ? akseq::codec::genesis::importSonic3DriverSound(
+                                 sonicRom, soundId, music ? 8.0 : 4.0, &runReport)
+                           : sonic2 ? akseq::codec::genesis::importSonic2DriverSound(
+                                          sonicRom, soundId, music ? 8.0 : 4.0, &runReport)
+                                    : akseq::codec::genesis::importSonic1DriverSound(
+                                          sonicRom, soundId, music ? 8.0 : 4.0, &runReport);
+    if (!imported.ok()) {
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return false;
+    }
+    std::shared_ptr<const akseq::play::AkaoBank> romBank;
+    if (!imported.value.bank.empty()) {
+      romBank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.value.bank));
+    }
+    previewTargetDriverId_ = "genesis";
+    if (!startGenesisPreviewEngine(imported.value.sequence, romBank, "genesis", previewSampleRate)) {
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return false;
+    }
+    songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+    if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+    return true;
+  };
+
+  if (rowsFromDialog && rowMode == SongListDialog::Mode::Rom &&
+      activeSongListDialog_->hasCatalog() &&
+      activeSongListDialog_->catalogDriverId() == "genesis") {
+    if (picked == nullptr || activeSongListDialog_->catalogSourcePath().empty()) {
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return;
+    }
+    (void)previewGenesisRom(activeSongListDialog_->catalogSourcePath(), picked->sourceIndex);
+    return;
+  }
+
   // GAMECUBE ROWS HAVE NO SANDBOX PREVIEW YET. The document is hub-first and its samples are baked for the
   // PS1 fallback; auditioning it would need a second hub-plan sandbox path, which this increment does not
   // add. Accepting the row loads and plays it, so the picker stays useful and says which verb works.
@@ -21701,40 +21761,9 @@ void MainWindow::previewPlaySongImpl(int row) {
     // SONIC 1 ROM ROW: audition through the ROM's own sound driver.  The
     // catalogue dialog's SFX rows use the same branch via its selected id.
     if (extension == ".md") {
-      std::vector<std::uint8_t> sonicRom;
-      if (!akseq::play::readFileBytes(path, sonicRom)) {
-        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
-        return;
-      }
-      const bool sonic1 = akseq::codec::genesis::isSonic1Rom(sonicRom);
-      const bool sonic2 = akseq::codec::genesis::isSonic2Rom(sonicRom);
-      if (!sonic1 && !sonic2) {
-        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
-        return;
-      }
-      akseq::codec::genesis::Sonic1DriverRunReport runReport;
       const akseq::collection::CatalogSong* pickedDriver = selectedCatalogSong();
-      const int soundId = pickedDriver != nullptr ? pickedDriver->sourceIndex : 0x81;
-      const bool music = soundId >= 0x81 && soundId < 0xA0;
-      auto imported = sonic2 ? akseq::codec::genesis::importSonic2DriverSound(
-                                  sonicRom, soundId, music ? 8.0 : 4.0, &runReport)
-                             : akseq::codec::genesis::importSonic1DriverSound(
-                                  sonicRom, soundId, music ? 8.0 : 4.0, &runReport);
-      if (!imported.ok()) {
-        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
-        return;
-      }
-      std::shared_ptr<const akseq::play::AkaoBank> romBank;
-      if (!imported.value.bank.empty()) {
-        romBank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.value.bank));
-      }
-      previewTargetDriverId_ = "genesis";
-      if (startGenesisPreviewEngine(imported.value.sequence, romBank, "genesis", previewSampleRate)) {
-        songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
-        if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
-        return;
-      }
-      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      const int soundId = pickedDriver != nullptr ? pickedDriver->sourceIndex : -1;
+      (void)previewGenesisRom(path, soundId);
       return;
     }
     // GENESIS / MEGA DRIVE VGM(F) ROW: the registry's VGM input driver and the
@@ -24273,6 +24302,63 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
       out.push_back(std::string("songlist preview ") + testCase.driver + ": FF5 vibrato depth ramp " +
                     (lawsRamp ? "reported (" : "NOT REPORTED (") + laws + ")");
     }
+  }
+
+  // ---- A MEGA DRIVE PICKER PREVIEWS ITS OWN ROM, NOT THE PREVIOUS SESSION'S FOLDER (2026-12-27) ----
+  //
+  // User report: "Sonic 1's music is Final Fantasy 6 ... it just randomly started playing FF6 music".
+  // After an FF6 SPC session, songFolder_ is FF6SNES and the Sonic picker shares Mode::Rom. Clicking Sonic
+  // row 0 fell through to the folder branch and opened folderSongPaths()[0]: FF6's first SPC, through the
+  // S-DSP snapshot engine, before the `.md` branch could run. This reconstructs that exact session state
+  // and drives the shipping preview slot with a real Sonic catalogue dialog. The old dispatch reports an
+  // S-DSP renderer; the fix must report the Genesis ROM-driver renderer for the dialog's own `.md` source.
+  if (std::filesystem::exists("FF6SNES/103 Awakening.spc") &&
+      std::filesystem::exists("Sonic123Gen/s1/Sonic the Hedgehog.md")) {
+    const std::filesystem::path ff6Path("FF6SNES/103 Awakening.spc");
+    const std::filesystem::path sonicPath("Sonic123Gen/s1/Sonic the Hedgehog.md");
+    QString openError;
+    const bool ff6Opened = openSong(akseq::ui::pathText(ff6Path), &openError);
+    const std::filesystem::path folderBefore = songFolder_;
+    const auto previousRows = folderSongPaths();
+    const bool previousRowLooksFf6 =
+        !previousRows.empty() && previousRows.front().extension() == ".spc";
+
+    akseq::collection::SongCatalog catalog;
+    catalog.driverId = "genesis";
+    catalog.sourceName = "Sonic the Hedgehog (Sega Mega Drive)";
+    akseq::collection::CatalogSong row;
+    row.kind = akseq::collection::SongKind::Music;
+    row.title = "Green Hill Zone";
+    row.sourceIndex = 0x81;
+    row.verified = true;
+    row.sourceDriverId = "genesis";
+    catalog.music.push_back(std::move(row));
+
+    SongListDialog dialog(theme_, SongListDialog::Mode::Rom, this);
+    activeSongListDialog_ = &dialog;
+    dialog.setCatalogSongs(catalog, SongListDialog::Mode::Rom, {}, "genesis", 0, 0, {}, sonicPath);
+    previewPlaySong(0);
+    const std::string renderer = playback_.sandboxRendererLabelForCheck();
+    stopSongListPreview();
+    activeSongListDialog_ = nullptr;
+
+    const bool genesisRenderer = renderer.find("Genesis") != std::string::npos;
+    char line[640];
+    std::snprintf(line, sizeof(line),
+                  "songlist preview sonic-after-ff6: row0Folder=%s renderer=\"%s\" %s",
+                  previousRowLooksFf6 ? "FF6-SPC (stale session folder)" : "not-FF6",
+                  renderer.c_str(),
+                  !ff6Opened
+                      ? "FAIL: the FF6 session fixture did not open"
+                      : !previousRowLooksFf6
+                            ? "FAIL: the reconstructed session did not leave FF6's SPC folder behind"
+                            : genesisRenderer
+                                  ? "PASS: the Sonic picker previews the `.md` through its original driver, "
+                                    "not the FF6 session's folder row"
+                                  : "FAIL: the Sonic picker previewed the previous FF6 folder instead of "
+                                    "its own ROM (the dialog's source must decide the preview)");
+    out.push_back(line);
+    (void)folderBefore;
   }
 
   return out;
@@ -38578,6 +38664,23 @@ bool MainWindow::adoptImportedSong(
   clearVelocityExtension();
   clearNativeSamples();
   flattened_.clear();  // a module has no host program image: nothing may claim to preserve bytes never read
+  // ONE ROM/SNAPSHOT SOURCE AT A TIME. This replacement is an IT or Mega Drive import, never a SNES
+  // document: the previous cartridge's catalogue, resident effects and SPC snapshot must not outlive it.
+  // Besides describing the wrong session, those fields feed the Song List's Mode::Rom preview dispatch -
+  // with an FF6 SPC's source and folder still resident, a Mega Drive row could audition FF6 instead.
+  romBytes_.clear();
+  romPath_.clear();
+  romInfo_ = {};
+  snesSongs_.clear();
+  activeSnesSongIndex_ = -1;
+  activeSnesSfxRow_ = -1;
+  spcResidentSfx_.clear();
+  spcResidentSfxBase_.clear();
+  spcResidentSfxDriverId_.clear();
+  spcResidentSfxSourceName_.clear();
+  activeResidentSfxRow_ = -1;
+  sourceSpcBytes_.clear();
+  sourceSpcDriverId_.clear();
   seq_ = std::move(imported.value.sequence);
   songPath_ = path;
   songDisplayTitle_ = imported.value.songName.empty() ? label.toStdString() : imported.value.songName;
@@ -38720,7 +38823,7 @@ bool MainWindow::openSonic2Rom(const QString& path, QString* error) {
   if (!suppressModals_) {
     stopSongListPreview();
     akseq::ui::SongListDialog dialog(theme_, akseq::ui::SongListDialog::Mode::Rom, this);
-    dialog.setCatalogSongs(catalog, akseq::ui::SongListDialog::Mode::Rom, {}, "genesis", 0, 0);
+    dialog.setCatalogSongs(catalog, akseq::ui::SongListDialog::Mode::Rom, {}, "genesis", 0, 0, {}, fsPath);
     const auto previewSelected = [this, &dialog](int row) {
       previewPlaySong(row);
       dialog.setPreviewStatus(playback_.isSandboxPlaying());
@@ -38744,6 +38847,87 @@ bool MainWindow::openSonic2Rom(const QString& path, QString* error) {
   return loadSonic2DriverSound(rom, pickedSoundId, path, error);
 }
 
+bool MainWindow::loadSonic3DriverSound(const std::vector<std::uint8_t>& rom, int soundId,
+                                       const QString& path, QString* error) {
+  playback_.clearSdspMaterialForOpen();
+  const bool music = soundId >= 0x01 && soundId <= 0x32;
+  auto imported = akseq::codec::genesis::importSonic3DriverSound(rom, soundId, music ? 12.0 : 4.0);
+  if (!imported.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Sonic 3 original driver: %1")
+                   .arg(QString::fromStdString(imported.error.detail));
+    }
+    return false;
+  }
+  std::vector<std::uint8_t> bytes = rom;
+  return adoptImportedSong(imported, bytes, error, path, QFileInfo(path).fileName(),
+                           music ? QStringLiteral("genesis-driver") : QStringLiteral("genesis-driver-sfx"));
+}
+
+bool MainWindow::openSonic3Rom(const QString& path, QString* error) {
+  const std::filesystem::path fsPath = akseq::ui::songPath(path);
+  std::vector<std::uint8_t> rom;
+  if (!akseq::play::readFileBytes(fsPath, rom) || rom.empty()) {
+    if (error != nullptr) *error = QStringLiteral("read: cannot read %1").arg(path);
+    return false;
+  }
+  if (!akseq::codec::genesis::isSonic3Rom(rom)) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Sonic 3 ROM: the literal Z80 sound driver image is not present");
+    }
+    return false;
+  }
+  akseq::collection::SongCatalog catalog;
+  catalog.driverId = "genesis";
+  catalog.sourceName = "Sonic the Hedgehog 3 (Sega Mega Drive)";
+  int musicNumber = 0;
+  for (int id : akseq::codec::genesis::sonic3DriverMusicIds()) {
+    akseq::collection::CatalogSong song;
+    song.kind = akseq::collection::SongKind::Music;
+    song.title = "Sonic 3 Music " + std::to_string(++musicNumber);
+    song.sourceIndex = id;
+    song.verified = true;
+    song.sourceDriverId = "genesis";
+    catalog.music.push_back(std::move(song));
+  }
+  int sfxNumber = 0;
+  for (int id : akseq::codec::genesis::sonic3DriverSfxIds()) {
+    akseq::collection::CatalogSong song;
+    song.kind = akseq::collection::SongKind::SoundEffect;
+    song.title = "Sonic 3 SFX " + std::to_string(++sfxNumber);
+    song.sourceIndex = id;
+    song.verified = true;
+    song.sourceDriverId = "genesis";
+    catalog.soundEffects.push_back(std::move(song));
+  }
+  int pickedSoundId = catalog.music.front().sourceIndex;
+  if (!suppressModals_) {
+    stopSongListPreview();
+    akseq::ui::SongListDialog dialog(theme_, akseq::ui::SongListDialog::Mode::Rom, this);
+    dialog.setCatalogSongs(catalog, akseq::ui::SongListDialog::Mode::Rom, {}, "genesis", 0, 0, {}, fsPath);
+    const auto previewSelected = [this, &dialog](int row) {
+      previewPlaySong(row);
+      dialog.setPreviewStatus(playback_.isSandboxPlaying());
+    };
+    connect(&dialog, &akseq::ui::SongListDialog::songSelected, this, previewSelected);
+    connect(&dialog, &akseq::ui::SongListDialog::previewPlayRequested, this, previewSelected);
+    connect(&dialog, &akseq::ui::SongListDialog::previewStopRequested, this, [this, &dialog]() {
+      stopSongListPreview();
+      dialog.setPreviewStatus(false);
+    });
+    activeSongListDialog_ = &dialog;
+    const int result = dialog.exec();
+    activeSongListDialog_ = nullptr;
+    if (result != QDialog::Accepted) return false;
+    const akseq::collection::CatalogSong* selected = dialog.selectedSong();
+    if (selected == nullptr) return false;
+    pickedSoundId = selected->sourceIndex;
+    stopSongListPreview();
+  }
+  songFolderFilePath_ = akseq::ui::pathText(fsPath);
+  return loadSonic3DriverSound(rom, pickedSoundId, path, error);
+}
+
 bool MainWindow::openSonic1Rom(const QString& path, QString* error) {
   const std::filesystem::path fsPath = akseq::ui::songPath(path);
   std::vector<std::uint8_t> rom;
@@ -38752,6 +38936,7 @@ bool MainWindow::openSonic1Rom(const QString& path, QString* error) {
     return false;
   }
   if (akseq::codec::genesis::isSonic2Rom(rom)) return openSonic2Rom(path, error);
+  if (akseq::codec::genesis::isSonic3Rom(rom)) return openSonic3Rom(path, error);
   if (!akseq::codec::genesis::isSonic1Rom(rom)) {
     if (error != nullptr) {
       *error = QStringLiteral("Sonic 1 ROM: the known sound pointer tables are not present");
@@ -38803,7 +38988,7 @@ bool MainWindow::openSonic1Rom(const QString& path, QString* error) {
   if (!suppressModals_) {
     stopSongListPreview();
     akseq::ui::SongListDialog dialog(theme_, akseq::ui::SongListDialog::Mode::Rom, this);
-    dialog.setCatalogSongs(catalog, akseq::ui::SongListDialog::Mode::Rom, {}, "genesis", 0, 0);
+    dialog.setCatalogSongs(catalog, akseq::ui::SongListDialog::Mode::Rom, {}, "genesis", 0, 0, {}, fsPath);
     // The sound-effect tab must audition exactly like the music tab: drive
     // the same previewPlaySong slot, which applies the one-shot SFX policy
     // after the modal's selected row has been set.
