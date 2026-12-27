@@ -8,15 +8,21 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
-**2026-12-27 (MEGA DRIVE ORIGINAL-DRIVER CORRECTION, IN PROGRESS):** docs/250/251. Sonic 1 executes its
-original 68k SMPS driver from the ROM (`54efd1c0`), Sonic 2 its SAX-uploaded Z80 driver (`e82909a4`), and Sonic 3
-its literal Z80 Type 2 driver image from ROM `0xE6000`. Their `.md` pickers list music and SFX through the
-original driver, with SFX using the modal's one-shot preview path. Removed the `.wav` open-as-Stream route; WAV
-stays a Samples-tab sample import. Fixed the "Sonic 1 is Final Fantasy 6" report: the Sonic picker shared
-`Mode::Rom` with SNES and fell through to Folder mode, indexing the previous FF6 SPC session's folder; the dialog
-now carries its own source path and the preview resolves the Mega Drive row from it (regression
-`sonic-after-ff6`). Still open: Knuckles' Chaotix (`.32x`) and Sonic CD ISO original-driver playback,
-Z80/FM DAC sample execution, true ROM sample instruments, and VGM-derived instruments as reusable samples.
+**2026-12-27 (MEGA DRIVE / 32X / SEGA CD ORIGINAL-DRIVER CORRECTION):** docs/250/251. Sonic 1 executes its
+original 68k SMPS driver (`54efd1c0`), Sonic 2 its SAX-uploaded Z80 driver (`e82909a4`), Sonic 3 its literal Z80
+Type 2 image (`1ecef9cf`), Chaotix its literal Z80 driver + companion block, and Sonic CD an ISO bank's original
+SMPS-PCM 68k driver. Game loads use the game's own sequence, sample tables and sample bytes: Sonic 1 DAC
+Kick/Snare/Timpani (Kosinski Z80 driver), Sonic 2's seven JMan samples via `zCurDAC`/`SavedDAC`, Sonic 3's banked
+DAC records via `zDACIndex`, Chaotix's four PWM voices from the ROM `0x58000` table (with the 68k read-and-clear
+of the `0x1BF7` mailbox), and Sonic CD's nine `SNCBNK*.BIN` banks (9/9 music, 70/70 real PCM SFX; blank/Unknown
+rows omitted). The earlier per-write YM2612 DAC clips and the Chaotix mixed 22 kHz PWM stream are no longer
+produced on game paths; VGM/VGZ remains an explicit import and test oracle only. The 32X VU budget is now 14
+(6 FM + 4 PSG + 4 PWM). Sonic CD `.iso` is claimed before the PSX scanners, lists bank music + PCM SFX in the
+modal, and previews both through the `segacd` engine (selftest `sonic-cd-iso music` / `sfx` PASS; headless ISO
+open shows 7 tracks). Removed the `.wav` open-as-Stream route; WAV stays a Samples-tab sample import. Fixed the
+"Sonic 1 is Final Fantasy 6" report (dialog carries its source path; regression `sonic-after-ff6`). Names that
+are human-readable (Sonic 2 Kick/Snare/... and Sonic CD bank/stage labels) come from the decompilations, not ROM
+strings; Sonic 3 and Sonic CD sample rows are numeric.
 
 **2026-12-26 (KONAMI SNES SUPPORT — N-SPC SCIV/TMNT IV + KONAMI SPC700 V1–V6 CONTRA III/DRACULA X):** docs/252. Added both Konami SNES SPC700 drivers: `konaminspc` expands the existing N-SPC reader (`NinSpcProfile::Konami`) for Super Castlevania IV (36 SPCs, 35 ROM songs, 109 resident SFX) and TMNT IV (42 SPCs, 29 unique ROM songs, 48 resident SFX), backed by byte-exact Konami LZSS decompression (`konami_lzss`); `konamisnes` (`SourceDriver::KonamiSnes`, `AkaoVersion::KonamiSnes`) adds Konami's proprietary V1–V6 SPC700 driver (`konami_spc`, `konami_to_akao`) for Contra III (V1: 15 SPCs, LoROM cartridge, 93 resident SFX) and Castlevania: Dracula X (V6: 20 SPCs, `(5,5,2)` opcode widths, 77 resident SFX). Both targets resolve to their own playback-only pending rows so no Konami session falls back to FF7.
 

@@ -1,8 +1,12 @@
 # 251 — Sonic family ROM / disc research notes
 
-Status: research notes for the ROM and Sega CD ISO increments; the VGM path is the
-first landed input (see `docs/250`).  The decomps below are reference material, not
-code copied into 8Cetra.
+Status: the ROM/ISO original-driver paths are landed (see `docs/250`); the VGM path
+remains an explicit-import/test oracle.  The decomps below are reference material,
+not code copied into 8Cetra.
+
+**The source rule (2026-12-27):** a game ROM/ISO is played from its own driver, sequence
+bytes, sample tables and sample bytes.  VGM/VGZ is read only when the user explicitly
+opens one (or a test uses it as an oracle); it must never define game playback.
 
 ## 251.1 The fixture set
 
@@ -35,7 +39,10 @@ code copied into 8Cetra.
   2352-byte mixed-mode image, so there are no in-ISO CD-DA sectors.  The folder's
   MP3 sides are the likely Red Book sides of the disc; a CUE/BIN or 2352-byte `.bin`
   input needs the same CDA row model.  The VGM captures for Sonic CD declare RF5C164
-  (8-channel PCM) only; the Sega CD PSG is that chip in this user's terminology.
+  (8-channel PCM) only; the Sega CD PSG is that chip in this user's terminology.  The
+  ISO's root directory carries nine `SNCBNK*.BIN` SMPS-PCM banks: `1B` Palmtree Panic,
+  `3B` Collision Chaos, `4B` Tidal Tempest, `5B` Quartz Quadrant, `6B` Wacky Workbench,
+  `7B` Stardust Speedway, `8B` Metallic Madness, `B1` Boss, `B2` Final Boss.
 
 ## 251.2 SMPS facts to implement in the ROM reader
 
@@ -136,20 +143,23 @@ The sound queue byte is written to the driver's own RAM at `0xFFFFF00A`.
 Each hardware write gets a 44.1 kHz timestamp and is passed through the existing
 VGM register-capture pipeline, producing the normal hub/renderer model.  No VGM
 file is involved.  Measured first second (60 updates): 307 YM2612 writes, 41 PSG
-writes, 4 tracks, 27 notes.  The lead sequence from the driver is
+writes, 5 tracks, 31 notes, 4 DAC triggers -> 2 true game sample rows.  The lead sequence from the driver is
 `4:81 28:77 52:81 76:77 100:83 124:79 ...`, matching the VGM oracle's Green Hill
 first notes at the same ticks; the other tracks line up as well.  A full queue-id
 sweep executed all 68 IDs (19 music + 49 SFX), with 65 producing notes inside the
-1 s window.  The Z80 DAC side is still stubbed: the current Sonic 1 original-driver
-path plays the driver's FM/PSG sequencer, not the Z80 per-sample DAC code.
+1 s window.  The Z80 DAC side is no longer stubbed: the 68k driver's writes to Z80
+`$A01FFF` (and the timpani pitch byte `$A000EA`) are captured as DAC triggers, and
+the true Kick/Snare/Timpani samples are decoded from the Kosinski-compressed Z80
+driver at ROM `0x72E7C` (251.10).  The first second of Green Hill therefore has 5
+tracks, 31 notes and 2 DAC rows (Kick 1700 frames @8201 Hz, Snare 3808 @23784).
 
 Wired for `.md` opens: the catalogue now has **19 music rows + 49 SFX rows**; both
 tabs preview through the same `previewPlaySong` slot (including the modal's
 selected-row and one-shot SFX policy), and accepting a row adopts the
 original-driver result.  A suppressed-dialog headless open now loads 12 s of Green
 Hill from the driver (6 tracks, tick 0/2880, 10 VU cells).  The Sonic 2 Z80
-driver is covered in 251.7 and Sonic 3 in 251.8; Chaotix and Sonic CD driver
-paths are still open.
+driver is covered in 251.7, Sonic 3 in 251.8, Chaotix in 251.11 and Sonic CD's
+ISO in 251.12.
 
 ## 251.7 Sonic 2 original Z80 driver execution
 
@@ -167,12 +177,13 @@ driver's own `zAbsVar.QueueToPlay` at `0x1B88` using native ids `0x81..0x9F`;
 SFX use `0xA0..0xF0`.
 
 Measured 4 s run of id `0x81`: 31,015 YM2612 writes, 323 PSG writes, 8 tracks,
-271 notes.  The 12 s headless UI open shows eight tracks (FM 1-5, PSG tone/noise,
-DAC).  The Z80 DAC sample code is not executed/rendered yet, so the DAC track is
-present in the capture only as written-sample/dispatch traffic.  The ROM now
+117 notes, 17 DAC triggers mapped to only 2 true game sample rows.  The Z80 DAC
+sample bytes are not decoded from YM2612 `0x2A` traffic on this path: the driver's
+own `zCurDAC` / `SavedDAC` ids select the game's seven JMan-packed samples and the
+17-entry playlist's rate (251.10).  The ROM now
 loads through the Sonic 2 catalogue (31 music + 81 SFX rows) with modal preview
-through the same `previewPlaySong` path.  Sonic 3 is covered in 251.8; Chaotix
-and Sonic CD are still open.
+through the same `previewPlaySong` path.  Sonic 3 is covered in 251.8, Chaotix in
+251.11 and Sonic CD's ISO in 251.12.
 
 ## 251.8 Sonic 3's literal Z80 Type 2 driver
 
@@ -185,11 +196,11 @@ Z80 RAM at 0 and writes the zero-filled variable block at `zDataStart=0x1C00`.
 delivers the real IM1 vector at `0x0038` once per 60 Hz frame with a full
 3,579,545/60 T-state budget.  Native music ids are `0x01..0x32` (50 rows,
 queued at `zMusicNumber=0x1C0A`); SFX ids are `0x33..0xDB` (169 rows, filled
-into the two SFX queue slots).  The Z80 DAC part of the driver is still not
-executed/rendered, as with Sonic 1 and 2.
+into the two SFX queue slots).  Its DAC triggers (`zDACIndex=0x1C30`) are captured
+and select the game's banked sample records (251.10).
 
 Measured 2 s of music id 0x01: 120 VBlank updates, 13,761 YM2612 writes, 1,030
-PSG writes, 9 tracks, 390 note events and 89 instrument rows.  The Sonic 3
+PSG writes, 9 tracks, 328 notes, 13 DAC triggers and 4 true DAC rows.  The Sonic 3
 `.md` detection (2 MiB image with `F3 F3 ED 56` at `0xE6000`) now opens a picker
 with 50 music + 169 SFX rows, previewing through `previewPlaySong` and the
 original driver.  A headless app open of the USA cartridge shows nine tracks
@@ -217,3 +228,106 @@ catalogue, resident effects and SPC snapshot.  Pinned by the
 an SPC folder row behind, and a real Sonic `Mode::Rom` dialog now reports
 renderer `Genesis YM2612 + PSG engine (preview)` and PASS; the old Folder
 dispatch reported the S-DSP snapshot engine.
+
+## 251.10 True game DAC samples, not YM2612 traffic (Sonic 1/2/3)
+
+The driver register capture no longer turns YM2612 DAC playback writes into samples.
+For a game-driver import the YM2612's raw DAC data writes are not converted to clips
+(`includeDacStreams=false`); instead the original driver's own DAC-trigger writes are
+captured and select complete samples from the game's ROM:
+
+* **Sonic 1.** The 68k driver writes the full id `$81/$82/$83` to Z80 `$A01FFF`; the
+  `$88..$8D` timpani variants arrive as a pitch byte at Z80 `$A000EA` followed by
+  `$A01FFF=$83`.  The Z80 DAC program is Kosinski-compressed at ROM `0x72E7C`.
+  Decompressing it gives the delta table at `0x22` and a three-entry (start,size,pitch)
+  sample table at `0xD6`: Kick 850 packed bytes = 1700 frames, Snare 1904 = 3808,
+  Timpani 4118 = 8236.  Pitch counter → rate is
+  `3579545 / (150.5 + 13*(counter-1))`.  The disassembly's WAV files use the nominal
+  sample rates 8250/24000 Hz, but the driver's integer counter (23 for Kick, 1 for
+  Snare) actually plays 8201/23784 Hz; the test checks frames and these rates.
+  Names Kick/Snare/Timpani are the disassembly labels (`zDAC_Kick` ...), not ROM text.
+* **Sonic 2.** `zCurDAC` at Z80 `0x12FF` with bit 7 is the queued trigger; the DAC
+  track's `SavedDAC` at `0x1BA5` holds the sequence id `0x81..0x91`.  The decompressed
+  driver holds the delta table at `0x1B3`, the seven base-sample (pointer,length)
+  pairs at `0x1233 + 4*i` and `zDACMasterPlaylist` at `0x124F` (17 pairs of sample
+  index + delay).  Sample bytes are ROM `0xE8000 + (ptr & 0x7FFF)`, JMan-packed,
+  decoded to `(accumulator-128)*256`; rate is
+  `2*3579545 / (295 + 26*(counter-1))`.  The seven names Kick, Snare, Clap, Scratch,
+  Timpani, Tom, Bongo are the Sonic 2 disassembly's developer labels
+  (`SndDAC_Kick` ...); they are not stored in the ROM.  4 s Green Hill: 17 triggers,
+  rows Kick 1320 @8257 and Tom 3612 @13533.
+* **Sonic 3.** Z80 `zDACIndex` writes `0x01..0x44` become ids `0x80+value` (sequence
+  ids `81h..C4h`).  ROM `0xE60DC` is the 68-entry bank table; in bank N the per-id
+  setup pointer is at `N*0x8000 + 2*(id-0x81)`, giving rate byte, length and sample
+  pointer (all within the bank); the delta table is at `0xE6000+0x10EE`.  All 68 ids
+  validate and share 47 unique blocks.  Rate is
+  `3579545 / (151.5 + 13*(counter-1))`; ids are shown numerically
+  (`Sonic 3 DAC 86`), since the ROM stores no names.  2 s id 0x01: 13 triggers,
+  4 rows — 86 1438 @18790, 8C 192 @14761, 84 2266 @7512, 8A 704 @8983.
+
+The test asserts the row frames/rates and that no more than the game's sample count is
+produced (Sonic 2: 2 rows for 17 triggers; Sonic 3: 4 rows for 13 triggers), so a return
+to per-write clips fails.  The VGM comparison of Green Hill's first notes remains only
+an oracle for the FM/PSG sequence.
+
+## 251.11 Chaotix: the game's own PWM samples and voice commands
+
+The Z80 driver writes 16-bit commands for four PWM voices into Z80 `0x1BF8`; the word
+at `0x1BF7` is a pending flag.  The 68k VBlank routine at ROM `0x7848` copies nine bytes
+from `0x1BF7` and clears them (read into D1, write D0=0 back).  The importer reproduces
+that read-and-clear every 60 Hz frame; a command seen in a frame is therefore a fresh
+strike, and a frame with a zero flag produces no note.  This matters: reading the
+mailbox without clearing it repeats the same held note every frame.
+
+The slave SH-2 sample table at ROM `0x58000` has 16-byte big-endian records
+(start in the `0x22000000` window, length, loop, step).  Entries 00..15h are used by
+the music, with 15h the 64-byte silence; the table ends where the first sample's bytes
+begin.  A command's low byte is the sample id and its high byte is L/R volume
+(top/bottom nibble, each `(n*2+2)/32`).  The driver rate is the 32X PWM interrupt rate
+at the game's cycle 1047 and timer clamped to 2: `SH2Clock/(1047-1)/2 = 11,000 Hz`,
+times `min(step,0x800)/0x800`.  Every sample plays at its own table pitch; the table's
+lower-rate variants (04-06, 0F-10, 11-12, 13-14 etc.) are separate sample-table
+entries, not notes transposed by the importer.
+
+The importer creates one `kind=Pwm` sample row per used table entry (unsigned 8-bit
+bytes → `(byte-128)*256` int16, at the computed rate), and four `32X PWM n` sequence
+tracks whose notes carry the original sample id and per-voice volume/pan.  In 4 s of id
+0x01 the driver gives 16 sequence notes over 3 rows: samples 00 (2168 frames), 01
+(3584), 09 (2080), all at 11000 Hz.  The renderer's PWM pool is four stereo voices, so
+the 32X VU budget is 6 FM + 4 PSG + 4 PWM = 14 cells.  The old mixed 22,020 Hz L/R
+stream is not created on the ROM path (it remains the explicit VGM-import format, where
+the mix cannot be un-mixed).
+
+## 251.12 Sonic CD ISO: the banks' original SMPS-PCM driver and UI
+
+The ISO carries nine `SNCBNK*.BIN` files: 1B Palmtree Panic, 3B Collision Chaos, 4B Tidal
+Tempest, 5B Quartz Quadrant, 6B Wacky Workbench, 7B Stardust Speedway, 8B Metallic
+Madness, B1 Boss, B2 Final Boss.  `sonic_cd_pcm_driver.cpp` loads a bank to sub-CPU
+PRGRAM `0x40000`; the 68k driver entry is `0x40010` and runs at the Sega CD sub-CPU
+timer rate `12.5 MHz / 384 / 256 / 2 = 63.578 Hz`.  The driver queue is at
+`variables+0x0A` (four bytes; `pdrvSndPlay` is the preceding +0x09), and the SFX-mode
+byte is `variables+0x0E`.  Correcting those two offsets from the earlier +9/+13 is what
+made SFX import work: `trackForChannel` must search the SFX-track table (not the song
+table) while the driver updates SFX tracks.
+
+Music is one song per bank at id `0x81`.  Each pair of bank bytes carries its own
+`SFXIndex`; the `DriverInfo` record at the end of `GetPointers` points at it and its
+`PCMS_START`/`PCMDrvOrigin` fields (`0xB0`, `0x40010`) identify the record.  Each SFX
+header has the number of tracks at +3 and the first track's relative data pointer at
++6; the first track byte `0xF2` (Stop) means a blank effect and `0xFE` is the driver's
+`TrkCmd_Invalid` ("Unknown" placeholder).  Those rows are omitted.  Every real SFX row
+is imported through the bank's own driver: on the supplied disc **9/9 banks import
+music and 70/70 real SFX rows import**.  The 1 s Palmtree music test gives 64 timer
+updates, 329 RF5C164 writes, 3 full sample rows and 15 notes; the supplied VGM (used
+only as an oracle) has the same 15 notes aligned within 2 ticks.
+
+The UI claims a Sonic CD image at the top of `openIsoDisc` (all nine bank names are
+probed before the PSX FF7/SNTp scanners), builds a `Mode::Rom` picker with catalog
+driver `segacd`, and encodes a row as `(bankIndex<<8)|soundId`: music 0x81 or a real
+PCM SFX id.  The modal's music and SFX tabs preview via `previewPlaySong` and the
+`segacd` Genesis-family preview engine; the SFX tab uses the common one-shot policy.
+`--selftest-songlist-preview` reports `sonic-cd-iso music` (peak 32767) and
+`sonic-cd-iso sfx` (peak 24074), both target `segacd`; a headless positional open of
+the ISO loads seven tracks under the title "Sonic CD.iso".  Bank/stage titles come from
+the game/disassembly names; sample rows are numbered (`Sonic CD PCM nn`), because the
+bank stores no names.
