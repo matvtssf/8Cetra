@@ -141,9 +141,13 @@ the renderer uses the same exposed order.
 2. ROM input (`*.md`, `*.32x`, Sonic CD ISO) and SMPS/SFX scanning are researched in
    `docs/251`; the VGM reader is landed, the per-ROM table extraction is the next
    increment.
-3. FM-to-sample baking for non-FM target drivers (e.g. NES) is designed below and not
-   yet generated at import.  The FM patch remains the native representation for the
-   Genesis target; baking is a conversion at the moment a non-FM target is chosen.
+3. FM-to-sample baking for non-FM target drivers (e.g. NES) is designed below.  The
+   hub->renderer helper now exists as `codec::genesis::bakeFmPatchToSample` (one patch,
+   one key, target rate, sustain-loop suggestion; the Green Hill patch bakes to 5,513
+   frames at 22,050 Hz, peak 0.434, loop 1,103..3,308 in the test).  Wiring it into the
+   non-FM target-generation path and populating `AkaoBank::sourcePcm`/`programMap`
+   there is the remaining step.  The FM patch remains the native representation for
+   the Genesis target; baking is a conversion at the moment a non-FM target is chosen.
 4. 32X PWM export and per-voice (four-source) reconstruction from the mixed VGM stream
    remain open; the current importer preserves the stereo sample output faithfully
    instead of guessing the pre-mix voices.

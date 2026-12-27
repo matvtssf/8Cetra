@@ -2,6 +2,7 @@
 #include "akseq/codec/genesis/genesis_export.h"
 #include "akseq/codec/genesis/vgm.h"
 #include "akseq/codec/genesis/cda_import.h"
+#include "akseq/codec/genesis/fm_bake.h"
 #include "akseq/project/project_file.h"
 #include "akseq/hub/document.h"
 #include "akseq/play/genesis_renderer.h"
@@ -375,6 +376,48 @@ void testCdaSidecar() {
             << " ticks=" << report.durationTicks << " peak=" << peak << "\n";
 }
 
+void testFmPatchBake() {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "s1" / "02 Green Hill Zone.vgz";
+  if (!fs::exists(path)) return;
+  akseq::codec::genesis::GenesisImportOptions options;
+  options.maxSeconds = 0.5;
+  auto imported = akseq::codec::genesis::importGenesisVgm(readBytes(path), options);
+  check(imported.ok(), "FM bake source imports");
+  if (!imported.ok()) return;
+  akseq::config::FmPatch patch;
+  bool found = false;
+  for (const auto& instrument : imported.value.instrumentModel.instruments) {
+    if (instrument.hasFm) {
+      patch = instrument.fmPatch;
+      found = true;
+      break;
+    }
+  }
+  check(found, "FM bake finds an imported operator patch");
+  if (!found) return;
+  akseq::codec::genesis::FmBakeOptions bakeOptions;
+  bakeOptions.sampleRate = 22050;
+  bakeOptions.key = 60;
+  bakeOptions.holdSeconds = 0.2;
+  bakeOptions.tailSeconds = 0.05;
+  bakeOptions.oversample = 1;
+  bakeOptions.loopStartSeconds = 0.05;
+  bakeOptions.loopEndSeconds = 0.15;
+  auto baked = akseq::codec::genesis::bakeFmPatchToSample(patch, bakeOptions);
+  check(baked.ok(), "FM patch bakes to a PCM sample: " + baked.error.detail);
+  if (!baked.ok()) return;
+  check(baked.value.pcm.size() > 4000 && baked.value.pcm.size() < 7000,
+        "FM bake length matches the 0.25 s window at 22.05 kHz");
+  check(baked.value.peak > 0.001, "FM bake produces non-silent PCM");
+  check(baked.value.rootKey == 60 && baked.value.sampleRate == 22050, "FM bake records key and rate");
+  check(baked.value.looped && baked.value.loopEnd > baked.value.loopStart + 16,
+        "FM bake suggests a sustain loop window");
+  std::cout << "FM patch bake: frames=" << baked.value.pcm.size() << " rate=" << baked.value.sampleRate
+            << " peak=" << baked.value.peak << " loop=" << baked.value.loopStart << ".."
+            << baked.value.loopEnd << "\n";
+}
+
 }  // namespace
 
 int main() {
@@ -384,6 +427,7 @@ int main() {
   testProjectRoundtrip();
   testSegaCdVgmRoundtrip();
   testCdaSidecar();
+  testFmPatchBake();
   if (failures != 0) {
     std::cerr << failures << " genesis render check(s) failed\n";
     return 1;
