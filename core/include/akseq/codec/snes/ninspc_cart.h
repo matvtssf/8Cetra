@@ -26,6 +26,7 @@
 #include "akseq/codec/snes/akao_snes_import_driver.h"
 #include "akseq/codec/snes/ninspc_actr_rom.h"
 #include "akseq/codec/snes/ninspc_alttp_rom.h"
+#include "akseq/codec/snes/ninspc_konami_rom.h"
 #include "akseq/codec/snes/ninspc_rom.h"
 #include "akseq/codec/snes/ninspc_spc.h"
 
@@ -43,6 +44,8 @@ enum class NinSpcCartGame : std::uint8_t {
     ActRaiser2 = 2,
     Smw = 3,
     Alttp = 4,
+    Sciv = 5,
+    Tmnt4 = 6,
 };
 
 struct NinSpcCartProbe {
@@ -53,6 +56,7 @@ struct NinSpcCartProbe {
     NinSpcActrRomProbe actr;
     NinSpcRomProbe smw;
     NinSpcAlttpRomProbe alttp;
+    NinSpcKonamiRomProbe konami;
 };
 
 // Probe a cartridge image for the N-SPC family. Pure; the same bytes always answer the same.

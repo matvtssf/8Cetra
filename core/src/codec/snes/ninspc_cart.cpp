@@ -69,6 +69,13 @@ NinSpcCartProbe probeNinSpcCart(std::span<const std::uint8_t> rom) {
         probe.alttp = std::move(alttp);
         return probe;
     }
+    NinSpcKonamiRomProbe konami = probeNinSpcKonamiRom(rom);
+    if (konami.isScivRom || konami.isTmnt4Rom) {
+        probe.game = konami.isScivRom ? NinSpcCartGame::Sciv : NinSpcCartGame::Tmnt4;
+        probe.profile = NinSpcProfile::Konami;
+        probe.konami = std::move(konami);
+        return probe;
+    }
     if (rom.size() < 0x8000) {
         probe.reason = "the image is smaller than a Super Famicom cartridge";
     } else if (!actr.reason.empty()) {
@@ -87,6 +94,8 @@ const char* ninSpcCartDriverId(NinSpcCartGame game) noexcept {
         case NinSpcCartGame::ActRaiser2: return "actraiser2";
         case NinSpcCartGame::Smw: return "smw";
         case NinSpcCartGame::Alttp: return "alttp";
+        case NinSpcCartGame::Sciv:
+        case NinSpcCartGame::Tmnt4: return "konaminspc";
         case NinSpcCartGame::None: break;
     }
     return "";
@@ -98,6 +107,8 @@ const char* ninSpcCartGameName(NinSpcCartGame game) noexcept {
         case NinSpcCartGame::ActRaiser2: return "ActRaiser 2";
         case NinSpcCartGame::Smw: return "Super Mario World";
         case NinSpcCartGame::Alttp: return "The Legend of Zelda: A Link to the Past";
+        case NinSpcCartGame::Sciv: return "Super Castlevania IV";
+        case NinSpcCartGame::Tmnt4: return "TMNT IV: Turtles in Time";
         case NinSpcCartGame::None: break;
     }
     return "";
@@ -125,6 +136,13 @@ std::vector<SnesImportSong> listNinSpcCartSongs(std::span<const std::uint8_t> ro
             const NinSpcAlttpRomSong& song = ninSpcAlttpRomSong(i);
             rows.push_back(musicRow(static_cast<int>(i), song.title, driverId, song.playlistAram,
                                     0, true));
+        }
+        return rows;
+    }
+    if (probe.game == NinSpcCartGame::Sciv || probe.game == NinSpcCartGame::Tmnt4) {
+        for (const NinSpcKonamiRomSong& song : probe.konami.songs) {
+            rows.push_back(musicRow(song.index, song.title.c_str(), driverId, song.destAram, 0,
+                                    true));
         }
         return rows;
     }
@@ -169,6 +187,20 @@ std::vector<SnesImportSong> listNinSpcCartSoundEffects(std::span<const std::uint
             row.address = effect.romOffset;
             row.length = effect.length;
             row.addressIsAram = effect.addressIsAram;
+            rows.push_back(std::move(row));
+        }
+        return rows;
+    }
+    if (probe.game == NinSpcCartGame::Sciv || probe.game == NinSpcCartGame::Tmnt4) {
+        for (const NinSpcKonamiSfx& effect : probe.konami.sfx) {
+            SnesImportSong row;
+            row.index = effect.index;
+            row.title = effectTitle(0, effect.index);
+            row.driverId = driverId;
+            row.verified = true;
+            row.address = effect.headerAram;
+            row.length = 0;
+            row.addressIsAram = true;
             rows.push_back(std::move(row));
         }
         return rows;
@@ -224,6 +256,9 @@ base::Result<std::vector<std::uint8_t>> buildNinSpcCartSongSpc(std::span<const s
                 return result;
             }
             return buildNinSpcAlttpRomSpc(rom, probe.alttp, index);
+        case NinSpcCartGame::Sciv:
+        case NinSpcCartGame::Tmnt4:
+            return buildNinSpcKonamiRomSongSpc(rom, probe.konami, songIndex);
         case NinSpcCartGame::None: break;
     }
     result.error = {base::Code::UnsupportedVersion,
@@ -245,6 +280,9 @@ base::Result<std::vector<std::uint8_t>> buildNinSpcCartSfxSpc(std::span<const st
             return buildNinSpcSmwRomSfxSpc(rom, sfxIndex);
         case NinSpcCartGame::Alttp:
             return buildNinSpcAlttpRomSfxSpc(rom, sfxIndex);
+        case NinSpcCartGame::Sciv:
+        case NinSpcCartGame::Tmnt4:
+            return buildNinSpcKonamiRomSfxSpc(rom, probe.konami, sfxIndex);
         case NinSpcCartGame::ActRaiser:
         case NinSpcCartGame::ActRaiser2:
             return buildNinSpcActrRomSfxSpc(rom, probe.profile, sfxIndex);

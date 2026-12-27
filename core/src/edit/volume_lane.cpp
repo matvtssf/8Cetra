@@ -26,7 +26,8 @@ std::vector<VolumePoint> volumeLane(const Sequence& sequence, std::uint8_t track
   if (sequence.driver == akseq::codec::akao::SourceDriver::NinSnes ||
       sequence.driver == akseq::codec::akao::SourceDriver::SuzukiSnes ||
       sequence.driver == akseq::codec::akao::SourceDriver::LufiaSnes ||
-      sequence.driver == akseq::codec::akao::SourceDriver::CapcomSnes) {
+      sequence.driver == akseq::codec::akao::SourceDriver::CapcomSnes ||
+      sequence.driver == akseq::codec::akao::SourceDriver::KonamiSnes) {
     for (const EffectLane& lane : effectLanes(sequence, track)) {
       if (lane.kind != EffectKind::Volume) continue;
       for (std::size_t i = 0; i < lane.points.size(); ++i) {

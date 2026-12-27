@@ -246,6 +246,14 @@ constexpr TargetEffectCapabilities makeCapcomV3Row() noexcept {
   return capabilities;
 }
 
+constexpr TargetEffectCapabilities makeKonamiSnesRow() noexcept {
+  TargetEffectCapabilities capabilities =
+      baseRow("konamisnes", "docs/252; builtin_outputs.cpp PendingSnesOutputDriver");
+  capabilities.midiImportNote =
+      "the Konami SNES target writer is still pending; playback-only target";
+  return capabilities;
+}
+
 constexpr TargetEffectCapabilities makeNSpcRow(std::string_view driverId, const char* citation) noexcept {
   TargetEffectCapabilities capabilities = baseRow(driverId, citation);
   setSupport(capabilities, MidiEffectFamily::Markers, EffectSupport::Native);
@@ -296,8 +304,8 @@ constexpr TargetEffectCapabilities makeN64Row() noexcept {
   return capabilities;
 }
 
-constexpr std::array<TargetEffectCapabilities, 23> makeTargetEffects() noexcept {
-  std::array<TargetEffectCapabilities, 23> table{};
+constexpr std::array<TargetEffectCapabilities, 25> makeTargetEffects() noexcept {
+  std::array<TargetEffectCapabilities, 25> table{};
   std::size_t index = 0;
 
   table[index] = makePs1Row("ff7", "docs/77 §1-2; docs/143 §3-8; docs/153 §153.3");
@@ -334,15 +342,17 @@ constexpr std::array<TargetEffectCapabilities, 23> makeTargetEffects() noexcept 
   table[index++] = makeNSpcRow("actraiser2", "docs/132");
   table[index++] = makeNSpcRow("smw", "docs/132");
   table[index++] = makeNSpcRow("alttp", "docs/132");
+  table[index++] = makeNSpcRow("konaminspc", "docs/252");
   table[index++] = makeFfxRow();
   table[index++] = makeItRow();
   table[index++] = makeN64Row();
   table[index++] = makeXgRow();
   table[index++] = makeCapcomV3Row();
+  table[index++] = makeKonamiSnesRow();
   return table;
 }
 
-constexpr std::array<TargetEffectCapabilities, 23> kTargetEffects = makeTargetEffects();
+constexpr std::array<TargetEffectCapabilities, 25> kTargetEffects = makeTargetEffects();
 
 }  // namespace
 

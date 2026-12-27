@@ -22,6 +22,7 @@
 #include "akseq/codec/snes/reverb_to_echo.h"   // snesHouseEchoFor: the ECHO row's measured per-driver values
 #include "akseq/codec/snes/suzuki_spc.h"       // probeSuzukiSpc: SD3/SMRPG folder rows
 #include "akseq/codec/snes/lufia_spc.h"        // probeLufiaSpc: Lufia 1/2 folder rows
+#include "akseq/codec/snes/konami_spc.h"       // probeKonamiSnesSpc: Konami V1-V6 folder rows (docs/252)
 #include "akseq/codec/snes/mmx2_spc.h"         // probeMmx2Spc: Mega Man X2 folder rows (docs/237)
 #include "akseq/config/driver.h"
 #include "akseq/driver/driver_repository.h"
@@ -1231,6 +1232,12 @@ void SongListDialog::onRowChanged(int row) {
               const auto mmx2 = akseq::codec::snes::probeMmx2Spc(aram, spc.value.dsp);
               if (mmx2.isMmx2) {
                 sourceId = "mmx2";
+              }
+            }
+            if (sourceId.empty()) {
+              const auto konami = akseq::codec::snes::probeKonamiSnesSpc(aram, spc.value.dsp);
+              if (konami.isKonami) {
+                sourceId = "konamisnes";
               }
             }
             if (sourceId.empty()) {

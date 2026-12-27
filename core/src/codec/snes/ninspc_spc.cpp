@@ -149,6 +149,39 @@ constexpr Pattern kPtnSfxInstrLoadAlttp{
     "\x8d\x09\xcf\x5d\xec\xc2\x03\x8f\x08\x12\xf5\x00\x3e",
     "xxxxxxxxxxxxx", 13, "ALttP SFX instrument loader"};
 
+// ---- KONAMI N-SPC PATTERNS (Super Castlevania IV, TMNT IV; docs/252 §252.3) ------------------
+// VGMTrans `ptnIncSectionPtrGD3`: SCIV @ $0724, adds base address stored at zp byte +16.
+constexpr Pattern kPtnIncSectionPtrKonami{
+    "\x8d\x00\xf7\x40\x3a\x40\x2d\xf7\x40\xf0\x08\x3a\x40\xfd\xae\x7a\x4b",
+    "xxx?x?xx?x?x?xxx?", 17, "Konami section-ptr loop"};
+
+// Standard `mov a,(dp)+y; incw dp; mov y,a; mov a,(dp)+y; incw dp` (TMNT IV @ $0756).
+constexpr Pattern kPtnIncSectionPtrKonamiTmnt{
+    "\x8d\x00\xf7\x40\x3a\x40\x2d\xf7\x40\x3a\x40\xfd\xae",
+    "xxx?x?xx?x?xx", 13, "Konami TMNT4 section-ptr loop"};
+
+// VGMTrans `ptnInstrVCmdGD3`: SCIV @ $0AE9, TMNT IV @ $0A74. Names tuning table low/high.
+constexpr Pattern kPtnInstrVcmdKonami{
+    "\xd5\x11\x02\xfd\x30\x15\x2d\x4d\x5d\xf5\x73\x0a\xfd\xf5\x87\x0a"
+    "\xce\xd5\x91\x03\xdd\xd5\x90\x03\xae",
+    "x??xx?xxxx??xx??xx??xx??x", 25, "Konami instrument tuning handler"};
+
+// Konami note-table dispatch (2-byte dp form used by TMNT IV: `d4 xx` at +8 instead of `d5 xx xx`).
+constexpr Pattern kPtnDispatchNoteTablesDp{
+    "\x2d\x9f\x28\x07\xfd\xf6\x00\x00\xd4\x00\xae\x28\x0f\xfd\xf6\x00\x00\xd5\x00\x00",
+    "xxxxxx??x?xxxxx??x??", 20, "Konami note quantize/volume table dispatch (dp)"};
+
+// Konami instrument-table load (`mov y,#6; mul ya; movw dp,ya; clrc; adc dp,#lo; adc dp+1,#hi`).
+constexpr Pattern kPtnLoadInstrTableAddressKonami{
+    "\x8d\x06\xcf\xda\x14\x60\x98\x00\x14\x98\x00\x15",
+    "xxxx?xx??x??", 12, "Konami instrument-table load"};
+
+// Konami N-SPC 28-entry ($E0..$FB) vcmd operand length table (SCIV @ $0DE4, TMNT IV @ $0D28).
+constexpr std::array<std::uint8_t, 28> kKonamiVcmdLengthTable = {
+    1, 1, 2, 3, 2, 0, 3, 1, 2, 1, 1, 3, 0, 1, 2, 3, 1, 3, 3, 0, 1, 3, 0, 3, 3, 3, 1, 3};
+constexpr std::array<std::uint8_t, 31> kKonamiVcmdLengthTableFull = {
+    1, 1, 2, 3, 2, 0, 3, 1, 2, 1, 1, 3, 0, 1, 2, 3, 1, 3, 3, 0, 1, 3, 0, 3, 3, 3, 1, 3, 0, 0, 0};
+
 // THE EARLIER DIALECT'S PERCUSSION RECORD POINTER (2026-10-25 follow-up): the driver's percussion
 // path sets the SAME dp $14/$15 pointer pair to a constant and indexes 6-byte records by slot.
 // SPC700 `MOV dp,#imm` is encoded imm-first (`8F imm dp`), so the pointer build is
@@ -211,6 +244,7 @@ const char* ninSpcProfileId(NinSpcProfile profile) noexcept {
         case NinSpcProfile::Smas: return "smas";
         case NinSpcProfile::SuperMetroid: return "supermetroid";
         case NinSpcProfile::Alttp: return "alttp";
+        case NinSpcProfile::Konami: return "konaminspc";
         case NinSpcProfile::Unknown: break;
     }
     return "ninspc";
@@ -224,6 +258,7 @@ const char* ninSpcProfileName(NinSpcProfile profile) noexcept {
         case NinSpcProfile::Smas: return "Super Mario All-Stars (N-SPC Standard)";
         case NinSpcProfile::SuperMetroid: return "Super Metroid (Nintendo RD1 N-SPC)";
         case NinSpcProfile::Alttp: return "A Link to the Past (N-SPC Standard)";
+        case NinSpcProfile::Konami: return "Konami N-SPC";
         case NinSpcProfile::Unknown: break;
     }
     return "N-SPC (unknown profile)";
@@ -234,6 +269,103 @@ NinSpcProbe probeNinSpcSpc(std::span<const std::uint8_t> aram) {
     if (aram.size() < kAramSize) {
         probe.reason = "ARAM is smaller than 64 KiB";
         return probe;
+    }
+
+    // ---- Konami N-SPC probe (SCIV / TMNT IV / Gradius III; docs/252 §252.3) ---------------------
+    const std::int32_t konamiInstr = findPattern(aram, kPtnInstrVcmdKonami);
+    const std::int32_t konamiInc = findPattern(aram, kPtnIncSectionPtrKonami);
+    const std::int32_t konamiJump = findPattern(aram, kPtnJumpToVcmd);
+    if (konamiJump >= 0 && (konamiInstr >= 0 || konamiInc >= 0)) {
+        // Konami indexes the length table without subtracting $E0 first: rawBase + 0x60 ($E0 - $80).
+        const std::uint16_t rawLenBase = rd16(aram, static_cast<std::uint32_t>(konamiJump) + 14);
+        const std::uint16_t lenTable = static_cast<std::uint16_t>(rawLenBase + 0x60u);
+        if (lenTable + kKonamiVcmdLengthTable.size() <= kAramSize &&
+            std::memcmp(aram.data() + lenTable, kKonamiVcmdLengthTable.data(),
+                        kKonamiVcmdLengthTable.size()) == 0) {
+            probe.isNinSpc = true;
+            probe.profile = NinSpcProfile::Konami;
+            probe.vcmdLengthTableAram = lenTable;
+            probe.firstVcmd = 0xE0;
+            if (konamiInc >= 0) {
+                probe.cursorZp = aram[static_cast<std::size_t>(konamiInc) + 3];
+                const std::uint8_t baseZp = aram[static_cast<std::size_t>(konamiInc) + 16];
+                probe.konamiBaseAddress = rd16(aram, baseZp);
+            } else {
+                const std::int32_t tmntInc = findPattern(aram, kPtnIncSectionPtrKonamiTmnt);
+                probe.cursorZp = tmntInc >= 0 ? aram[static_cast<std::size_t>(tmntInc) + 3] : 0x40;
+                probe.konamiBaseAddress = 0;
+            }
+            if (konamiInstr >= 0) {
+                const std::uint16_t lo = rd16(aram, static_cast<std::uint32_t>(konamiInstr) + 10);
+                const std::uint16_t hi = rd16(aram, static_cast<std::uint32_t>(konamiInstr) + 14);
+                if (hi > lo && hi - lo <= 0x7Fu && hi + (hi - lo) <= kAramSize) {
+                    probe.konamiTuningTableAram = lo;
+                    probe.konamiTuningTableSize = static_cast<std::uint8_t>(hi - lo);
+                }
+            }
+            const std::int32_t loadK = findPattern(aram, kPtnLoadInstrTableAddressKonami);
+            if (loadK >= 0) {
+                probe.instrTableAram = static_cast<std::uint16_t>(
+                    aram[static_cast<std::size_t>(loadK) + 7] |
+                    (aram[static_cast<std::size_t>(loadK) + 10] << 8));
+            }
+            probe.instrSlotBytes = 6;
+            // Read note quantize/volume tables from dispatch code when present (SCIV: $1151/$1159, TMNT4: $10A8/$10B0).
+            const std::int32_t notes3 = findPattern(aram, kPtnDispatchNoteTables);
+            const std::int32_t notes2 = findPattern(aram, kPtnDispatchNoteTablesDp);
+            if (notes3 >= 0) {
+                const std::uint16_t qTbl = rd16(aram, static_cast<std::uint32_t>(notes3) + 6);
+                const std::uint16_t vTbl = rd16(aram, static_cast<std::uint32_t>(notes3) + 16);
+                if (qTbl + 8 <= kAramSize && vTbl + 16 <= kAramSize) {
+                    for (std::size_t i = 0; i < 8; ++i) probe.durRateTable[i] = aram[qTbl + i];
+                    for (std::size_t i = 0; i < 16; ++i) probe.volumeTable[i] = aram[vTbl + i];
+                    probe.noteTablesFromAram = true;
+                }
+            } else if (notes2 >= 0) {
+                const std::uint16_t qTbl = rd16(aram, static_cast<std::uint32_t>(notes2) + 6);
+                const std::uint16_t vTbl = rd16(aram, static_cast<std::uint32_t>(notes2) + 15);
+                if (qTbl + 8 <= kAramSize && vTbl + 16 <= kAramSize) {
+                    for (std::size_t i = 0; i < 8; ++i) probe.durRateTable[i] = aram[qTbl + i];
+                    for (std::size_t i = 0; i < 16; ++i) probe.volumeTable[i] = aram[vTbl + i];
+                    probe.noteTablesFromAram = true;
+                }
+            }
+            if (!probe.noteTablesFromAram) {
+                probe.volumeTable = kVolumeTableStandard;
+                probe.durRateTable = kDurRateTableStandard;
+            }
+            probe.panTable = kPanTableStandard;
+            probe.percussionStatusMin = kStandardStatus.percussionMin;
+            probe.percussionStatusMax = kStandardStatus.percussionMax;
+            probe.percussionBaseZp = 0x5F;
+            probe.percussionBase = aram[0x5F];
+            probe.sfxPercussionBase = aram[0x39];
+
+            // Structurally locate resident SFX pointer table (SCIV: $116B, TMNT IV: $1100).
+            std::uint16_t bestSfx = 0;
+            int bestCount = 0;
+            for (std::uint32_t base = 0x1080; base + 30 < 0x1380; ++base) {
+                int count = 0;
+                for (int i = 0; i < 200; ++i) {
+                    const std::uint32_t at = base + static_cast<std::uint32_t>(i) * 2u;
+                    if (at + 2 > 0x1400) break;
+                    const std::uint16_t ptr = rd16(aram, at);
+                    if (ptr < 0x1200 || ptr >= 0x3C00) break;
+                    const std::uint16_t t0 = rd16(aram, ptr);
+                    if (!(t0 > ptr && t0 <= ptr + 16 && t0 < 0x4000)) break;
+                    ++count;
+                }
+                if (count > bestCount) {
+                    bestCount = count;
+                    bestSfx = static_cast<std::uint16_t>(base);
+                }
+            }
+            if (bestCount >= 16) {
+                probe.konamiSfxTableAram = bestSfx;
+            }
+            // Note: fallback song table scan uses $11BE/$12A7 when cursor is 0.
+            return probe;
+        }
     }
 
     // ---- the family gate: the Standard family's section-pointer loop ----------------------------
@@ -622,6 +754,19 @@ bool locateNinSpcPlaylist(std::span<const std::uint8_t> aram, const NinSpcProbe&
         }
     }
 
+    // The cursor walk may land past the section pointer on a Konami `0x0000` terminator (e.g.
+    // TMNT4 `99 ''...''.spc` captures where `cursor` sits on section 0 right after `00 00`).
+    if (probe.profile == NinSpcProfile::Konami && !engineStart &&
+        cursor >= 0x0104 && cursor + 2 <= kAramSize &&
+        rd16(aram, static_cast<std::uint16_t>(cursor - 2)) == 0x0000u &&
+        looksLikeSection(aram, static_cast<std::uint16_t>(cursor + probe.konamiBaseAddress))) {
+        const std::uint16_t prevEntry = static_cast<std::uint16_t>(cursor - 4);
+        const std::uint16_t prevSec = rd16(aram, prevEntry);
+        if (looksLikeSection(aram, static_cast<std::uint16_t>(prevSec + probe.konamiBaseAddress))) {
+            cursor = prevEntry;
+        }
+    }
+
     if (!engineStart) {
         // A CURSOR OF $0 MEANS NO SONG WAS EVER STARTED (the Super Mario World "Nintendo Logo" rip is
         // taken on the boot screen with the whole soundtrack already uploaded). The capture still
@@ -822,6 +967,11 @@ struct SectionEvents {
         std::uint16_t loopReturn = 0;
         std::uint16_t loopStart = 0;
         int loopCount = 0;
+        // Konami N-SPC inline repeat loop ($E5 start / $E6 end with times, volDelta, pitchDelta).
+        std::uint32_t konamiLoopStart = 0;
+        int konamiLoopCount = 0;
+        const bool isKonami = probe.profile == NinSpcProfile::Konami;
+        const std::uint16_t konamiBase = isKonami ? probe.konamiBaseAddress : 0;
         // THE LAST FEW EVENTS, for the refusal message. A desync is diagnosed by what PRECEDED the
         // unknown byte: the widths that moved the cursor are the candidates, and a bare "unknown
         // vcmd at $XXXX" cannot say which one. The ring travels in the error text.
@@ -992,7 +1142,11 @@ struct SectionEvents {
             const bool rd1 = probe.profile == NinSpcProfile::SuperMetroid;
             auto canonical = earlier ? std::span<const std::uint8_t>(kEarlierWidths)
                                      : (rd1 ? std::span<const std::uint8_t>(kRd1VcmdLengthTable)
-                                            : std::span<const std::uint8_t>(kStandardWidths));
+                                            : (isKonami
+                                                   ? std::span<const std::uint8_t>(
+                                                         kKonamiVcmdLengthTableFull)
+                                                   : std::span<const std::uint8_t>(
+                                                         kStandardWidths)));
             // The driver's table wins when the probe located it: it is what the hardware reads.
             std::span<const std::uint8_t> driverWidths;
             if (probe.vcmdLengthTableAram != 0 &&
@@ -1116,22 +1270,62 @@ struct SectionEvents {
                 case 0x03:  // vibrato on
                     push(opAt, op, Category::Control, "VibratoOn", {o[0], o[1], o[2]}, 0, -1, 0, 0);
                     break;
-                case 0x04:  // vibrato off
-                    push(opAt, op, Category::Control, "VibratoOff", {}, 0, -1, 0, 0);
+                case 0x04:  // vibrato off (Konami: 2-byte unknown)
+                    if (isKonami) {
+                        push(opAt, op, Category::Control, "KonamiUnknownE4", {o[0], o[1]}, 0, -1,
+                             0, 0);
+                    } else {
+                        push(opAt, op, Category::Control, "VibratoOff", {}, 0, -1, 0, 0);
+                    }
                     break;
-                case 0x05:  // master volume
-                    push(opAt, op, Category::Control, "MasterVolume", {o[0]}, 0, -1, 0, 0);
+                case 0x05:  // master volume (Konami: 0-byte LoopStart)
+                    if (isKonami) {
+                        konamiLoopStart = at;
+                        konamiLoopCount = 0;
+                        push(opAt, op, Category::Loop, "KonamiLoopStart", {}, 0, -1, 0, 0);
+                    } else {
+                        push(opAt, op, Category::Control, "MasterVolume", {o[0]}, 0, -1, 0, 0);
+                    }
                     break;
-                case 0x06:  // master volume fade
-                    push(opAt, op, Category::Control, "MasterVolumeFade", {o[0], o[1]}, 0, -1, 0, 0);
+                case 0x06:  // master volume fade (Konami: 3-byte LoopEnd [times, volDelta, pitchDelta])
+                    if (isKonami) {
+                        const int times = o[0];
+                        push(opAt, op, Category::Loop, "KonamiLoopEnd", {o[0], o[1], o[2]}, 0, -1,
+                             0, 0);
+                        if (times == 0) {
+                            // Infinite loop inside track: stop unrolling so the decoder terminates.
+                            push(at, 0x00, Category::End, "End", {}, 0, -1, 0, 0);
+                            at = kAramSize;
+                            return base::Result<SectionEvents>{std::move(out), base::Error{}};
+                        }
+                        if (konamiLoopStart != 0) {
+                            ++konamiLoopCount;
+                            if (konamiLoopCount < times) {
+                                at = konamiLoopStart;
+                            } else {
+                                konamiLoopCount = 0;
+                            }
+                        }
+                    } else {
+                        push(opAt, op, Category::Control, "MasterVolumeFade", {o[0], o[1]}, 0, -1,
+                             0, 0);
+                    }
                     break;
                 case 0x07:  // tempo
                     push(opAt, op, Category::Tempo, "Tempo", {o[0]}, 0, -1, 0, 0);
                     break;
-                case 0x08:  // tempo fade
-                    push(opAt, op, Category::Tempo, "TempoFade", {o[0], o[1]}, 0, -1, 0, 0);
+                case 0x08:  // tempo fade (Konami: 2-byte nop)
+                    if (isKonami) {
+                        push(opAt, op, Category::Control, "KonamiNop", {o[0], o[1]}, 0, -1, 0, 0);
+                    } else {
+                        push(opAt, op, Category::Tempo, "TempoFade", {o[0], o[1]}, 0, -1, 0, 0);
+                    }
                     break;
-                case 0x09:  // global transpose
+                case 0x09:  // global transpose (Konami: 1-byte nop)
+                    if (isKonami) {
+                        push(opAt, op, Category::Control, "KonamiNop", {o[0]}, 0, -1, 0, 0);
+                        break;
+                    }
                     // THE COMMAND TAKES EFFECT AT ITS OWN POSITION, as on the driver: the A1/A2
                     // `$E9` handler is `mov $50,A` (A1 driver $08CE; A2 $0989), and the note
                     // handler reads it per note (`adc A,$50` at A1 $04DA), so notes AFTER the
@@ -1160,8 +1354,9 @@ struct SectionEvents {
                     push(opAt, op, Category::Control, "VolumeFade", {o[0], o[1]}, 0, -1, 0, 0);
                     break;
                 case 0x0f: {  // call: the pattern loop
-                    const std::uint16_t dest =
+                    const std::uint16_t rawDest =
                         static_cast<std::uint16_t>(o[0] | (o[1] << 8));
+                    const std::uint16_t dest = static_cast<std::uint16_t>(rawDest + konamiBase);
                     const int times = o[2];
                     loopReturn = static_cast<std::uint16_t>(at);
                     loopStart = dest;
@@ -1185,17 +1380,33 @@ struct SectionEvents {
                 case 0x14:  // tuning (Standard); Earlier: echo on lives at $EF
                     push(opAt, op, Category::Control, "Tuning", {o[0]}, 0, -1, 0, 0);
                     break;
-                case 0x15:  // echo on (Standard); Earlier: echo off
-                    push(opAt, op, Category::Control, "EchoOn", {o[0], o[1], o[2]}, 0, -1, 0, 0);
+                case 0x15:  // echo on (Standard); Earlier: echo off; Konami: unknown 3B
+                    if (isKonami) {
+                        push(opAt, op, Category::Control, "KonamiUnknown", {o[0], o[1], o[2]}, 0, -1, 0, 0);
+                    } else {
+                        push(opAt, op, Category::Control, "EchoOn", {o[0], o[1], o[2]}, 0, -1, 0, 0);
+                    }
                     break;
-                case 0x16:  // echo off (Standard); Earlier: echo parameters
-                    push(opAt, op, Category::Control, "EchoOff", {}, 0, -1, 0, 0);
+                case 0x16:  // echo off (Standard); Earlier: echo parameters; Konami: unknown 1B
+                    if (isKonami) {
+                        push(opAt, op, Category::Control, "KonamiUnknown", {o[0]}, 0, -1, 0, 0);
+                    } else {
+                        push(opAt, op, Category::Control, "EchoOff", {}, 0, -1, 0, 0);
+                    }
                     break;
-                case 0x17:  // echo parameters (Standard); Earlier: echo volume fade
-                    push(opAt, op, Category::Control, "EchoParam", {o[0], o[1], o[2]}, 0, -1, 0, 0);
+                case 0x17:  // echo parameters (Standard); Earlier: echo volume fade; Konami: unknown 3B
+                    if (isKonami) {
+                        push(opAt, op, Category::Control, "KonamiUnknown", {o[0], o[1], o[2]}, 0, -1, 0, 0);
+                    } else {
+                        push(opAt, op, Category::Control, "EchoParam", {o[0], o[1], o[2]}, 0, -1, 0, 0);
+                    }
                     break;
-                case 0x18:  // echo volume fade (Standard)
-                    push(opAt, op, Category::Control, "EchoVolumeFade", {o[0], o[1], o[2]}, 0, -1, 0, 0);
+                case 0x18:  // echo volume fade (Standard); Konami: unknown 3B
+                    if (isKonami) {
+                        push(opAt, op, Category::Control, "KonamiUnknown", {o[0], o[1], o[2]}, 0, -1, 0, 0);
+                    } else {
+                        push(opAt, op, Category::Control, "EchoVolumeFade", {o[0], o[1], o[2]}, 0, -1, 0, 0);
+                    }
                     break;
                 case 0x19:  // pitch slide (Standard)
                     push(opAt, op, Category::Control, "PitchSlide", {o[0], o[1], o[2]}, 0, -1, 0, 0);
@@ -1203,10 +1414,19 @@ struct SectionEvents {
                 case 0x1a:  // percussion patch base (Standard)
                     push(opAt, op, Category::Control, "PercussionBase", {o[0]}, 0, -1, 0, 0);
                     break;
-                case 0x1b:  // $FB: the driver skips two operand bytes (no Super Metroid stream uses it)
-                case 0x1c:  // $FC: skip all new notes (none)
-                case 0x1d:  // $FD: stop sound effects and note processing (none)
-                case 0x1e:  // $FE: resume them (none)
+                case 0x1b:  // $FB: RD1 skips 2B; Konami is 3B ADSR/GAIN [adsr1, adsr2, gain]
+                case 0x1c:  // $FC: RD1 skips; Konami nop
+                case 0x1d:  // $FD: RD1 stops SFX; Konami nop
+                case 0x1e:  // $FE: RD1 resumes SFX; Konami nop
+                    if (isKonami) {
+                        if (v == 0x1b) {
+                            push(opAt, op, Category::Control, "KonamiAdsrAndGain",
+                                 {o[0], o[1], o[2]}, 0, -1, 0, 0);
+                        } else {
+                            push(opAt, op, Category::Control, "KonamiNop", {}, 0, -1, 0, 0);
+                        }
+                        break;
+                    }
                     if (rd1) {
                         // THE DRIVER'S FOUR EXTRA COMMANDS. They are MAPPED commands, so they are
                         // NAMED and not counted as unknown skips: the playlist-start validation reads
@@ -1367,6 +1587,16 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
         slot.pitchScale = probe.profile == NinSpcProfile::Earlier
                               ? static_cast<std::uint16_t>(static_cast<int>(static_cast<std::int8_t>(hi)) * 256 & 0xffff)
                               : static_cast<std::uint16_t>((hi << 8) | aram[base + 5]);
+        if (probe.profile == NinSpcProfile::Konami && probe.konamiTuningTableAram != 0 &&
+            slot.srcn < probe.konamiTuningTableSize) {
+            const std::uint32_t coarseAt = probe.konamiTuningTableAram + slot.srcn;
+            const std::uint32_t fineAt = coarseAt + probe.konamiTuningTableSize;
+            if (fineAt < kAramSize) {
+                slot.hasKonamiTuning = true;
+                slot.konamiCoarse = static_cast<std::int8_t>(aram[coarseAt]);
+                slot.konamiFine = aram[fineAt];
+            }
+        }
         slot.used = !(slot.srcn == 0 && slot.adsr1 == 0 && slot.gain == 0);
     }
     // ---- THE EARLIER DIALECT'S PERCUSSION RECORDS, in slot order (2026-10-25 follow-up) --------
@@ -1917,6 +2147,78 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
     }
     (void)anyNote;
     return base::Result<NinSpcSong>{std::move(song), base::Error{}};
+}
+
+std::vector<NinSpcKonamiSfx> scanNinSpcKonamiSfx(std::span<const std::uint8_t> aram,
+                                                  const NinSpcProbe& probe) {
+    std::vector<NinSpcKonamiSfx> out;
+    if (aram.size() < kAramSize || probe.profile != NinSpcProfile::Konami ||
+        probe.konamiSfxTableAram == 0) {
+        return out;
+    }
+    const std::uint32_t base = probe.konamiSfxTableAram;
+    for (int i = 0; i < 256; ++i) {
+        const std::uint32_t at = base + static_cast<std::uint32_t>(i) * 2u;
+        if (at + 2 > kAramSize) break;
+        const std::uint16_t ptr = rd16(aram, at);
+        if (ptr < 0x1200 || ptr >= 0x3C00) break;
+        const std::uint16_t t0 = rd16(aram, ptr);
+        if (!(t0 > ptr && t0 <= ptr + 16 && t0 < 0x4000)) break;
+        const int tracks = std::clamp<int>(static_cast<int>(t0 - ptr) / 2, 1, 8);
+        out.push_back(NinSpcKonamiSfx{i, ptr, tracks});
+    }
+    return out;
+}
+
+base::Result<std::vector<std::uint8_t>> buildNinSpcKonamiSfxSpc(
+    std::span<const std::uint8_t> baseSpc, std::uint16_t sfxHeaderAram) {
+    constexpr std::size_t kMinSize = 0x100 + 0x10000 + 0x80;
+    if (baseSpc.size() < kMinSize) {
+        return {.error = {.code = base::Code::CorruptHeader,
+                          .detail = "konami n-spc sfx: base SPC smaller than 66048 bytes"}};
+    }
+    std::vector<std::uint8_t> out(baseSpc.begin(), baseSpc.end());
+    std::span<std::uint8_t> aram(out.data() + 0x100, kAramSize);
+    const NinSpcProbe probe = probeNinSpcSpc(aram);
+    if (!probe.isNinSpc || probe.profile != NinSpcProfile::Konami) {
+        return {.error = {.code = base::Code::UnsupportedVersion,
+                          .detail = "konami n-spc sfx: base SPC is not Konami N-SPC"}};
+    }
+    if (sfxHeaderAram < 0x0100 || sfxHeaderAram + 2 >= kAramSize) {
+        return {.error = {.code = base::Code::TrackOutOfRange,
+                          .detail = "konami n-spc sfx: header address out of ARAM bounds"}};
+    }
+    const std::uint16_t t0 = rd16(aram, sfxHeaderAram);
+    if (!(t0 > sfxHeaderAram && t0 <= sfxHeaderAram + 16 && t0 < kAramSize)) {
+        return {.error = {.code = base::Code::CorruptHeader,
+                          .detail = "konami n-spc sfx: invalid SFX section header"}};
+    }
+    const int tracks = std::clamp<int>(static_cast<int>(t0 - sfxHeaderAram) / 2, 1, 8);
+    // Stage a synthetic 8-word section header + 2-word playlist in the song area ($3C10/$3C20)
+    // without touching driver code or resident samples.
+    const std::uint16_t stageSection = 0x3C20;
+    const std::uint16_t stagePlaylist = 0x3C10;
+    for (int t = 0; t < 8; ++t) {
+        const std::uint16_t tp = (t < tracks)
+                                     ? rd16(aram, sfxHeaderAram + static_cast<std::uint32_t>(t) * 2u)
+                                     : 0;
+        aram[stageSection + static_cast<std::size_t>(t) * 2u] = static_cast<std::uint8_t>(tp & 0xFFu);
+        aram[stageSection + static_cast<std::size_t>(t) * 2u + 1u] =
+            static_cast<std::uint8_t>((tp >> 8) & 0xFFu);
+    }
+    aram[stagePlaylist] = static_cast<std::uint8_t>(stageSection & 0xFFu);
+    aram[stagePlaylist + 1] = static_cast<std::uint8_t>((stageSection >> 8) & 0xFFu);
+    aram[stagePlaylist + 2] = 0x00;
+    aram[stagePlaylist + 3] = 0x00;
+    aram[probe.cursorZp] = static_cast<std::uint8_t>(stagePlaylist & 0xFFu);
+    aram[probe.cursorZp + 1] = static_cast<std::uint8_t>((stagePlaylist >> 8) & 0xFFu);
+    const std::int32_t konamiInc = findPattern(aram, kPtnIncSectionPtrKonami);
+    if (konamiInc >= 0) {
+        const std::uint8_t baseZp = aram[static_cast<std::size_t>(konamiInc) + 16];
+        aram[baseZp] = 0x00;
+        aram[baseZp + 1] = 0x00;
+    }
+    return {.value = std::move(out), .error = {}};
 }
 
 }  // namespace akseq::codec::snes

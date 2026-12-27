@@ -820,6 +820,13 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                             std::to_string(e.raw[0]) + ")");
                     } else if (mn == "GlobalTranspose" || mn == "Transpose") {
                         // Both are folded into note keys by the decode; nothing to emit.
+                    } else if (mn == "KonamiAdsrAndGain") {
+                        result.tally.push_back(
+                            "Konami N-SPC $FB ADSR/GAIN override noted (per-note hardware "
+                            "register write)");
+                    } else if (mn == "KonamiUnknownE4" || mn == "KonamiUnknown" ||
+                               mn == "KonamiNop") {
+                        // Skip cleanly without leaking into AKAO stream.
                     }
                     break;
                 }

@@ -140,6 +140,15 @@ void testFixtures() {
               << " streamCommands=" << parsed->streamCommands.size()
               << " blocks=" << parsed->blocks.size()
               << " samples=" << parsed->header.totalSamples << "\n";
+    if (item.baseBlockType == 2) {
+      int shown = 0;
+      for (const auto& write : parsed->writes) {
+        if (write.kind != akseq::codec::genesis::VgmWriteKind::Rf5c164Memory) continue;
+        std::cout << "  rf5c mem @" << write.address << " n=" << write.bytes.size()
+                  << " first=" << static_cast<int>(write.bytes.empty() ? 0 : write.bytes[0]) << "\n";
+        if (++shown >= 3) break;
+      }
+    }
   }
 }
 

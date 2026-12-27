@@ -20,6 +20,7 @@ set(AKSEQ_CORE_SOURCES
   src/driver/import_hub.cpp
   src/driver/builtin_inputs.cpp
   src/driver/builtin_outputs.cpp
+  src/driver/genesis_drivers.cpp
   # THE PSF CONTAINER WRITER for driver output (docs/83 Section 6): a driver returns bytes plus a
   # declared form; this turns that into a MiniPSF (Overlay) or a self-contained PSF (TextImage,
   # around the user's own driver base). Separate from the drivers, which never do file I/O.
@@ -30,6 +31,7 @@ set(AKSEQ_CORE_SOURCES
   src/codec/genesis/vgm.cpp
   src/codec/genesis/tfi.cpp
   src/codec/genesis/genesis_import.cpp
+  src/codec/genesis/genesis_export.cpp
   src/play/genesis_renderer.cpp
   src/codec/akao/akao_seq.cpp
   src/codec/akao/akao_ff8_import.cpp
@@ -273,6 +275,7 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/snes/ninspc_actr_sfx.cpp
   src/codec/snes/ninspc_alttp_rom.cpp
   src/codec/snes/ninspc_cart.cpp
+  src/codec/snes/ninspc_konami_rom.cpp
   # SUPER MARIO ALL-STARS (2026-10-25 audit round): the other Nintendo N-SPC build of the same
   # family — the user's "Super Mario All-Stars: not even loading or working". Its own probe, music
   # table and per-song assembly; the decode is the shared Earlier path.
@@ -290,6 +293,9 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/snes/mmx2_spc.cpp
   src/codec/snes/mmx1_spc.cpp
   src/codec/snes/mmx2_to_akao.cpp
+  src/codec/snes/konami_lzss.cpp
+  src/codec/snes/konami_spc.cpp
+  src/codec/snes/konami_to_akao.cpp
   src/codec/snes/lufia_rom.cpp
   src/codec/snes/lufia_to_akao.cpp
   # THE DRIVER BASE THE APPLICATION SUPPLIES ITSELF (2026-10-18, the user's "why aren't we supplying it for

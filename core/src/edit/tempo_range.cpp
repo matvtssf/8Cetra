@@ -71,7 +71,10 @@ double maxTempoFor(config::AkaoVersion version) noexcept {
       // LufiaSnes sessions play the bridged model the same way (docs/179).
     case AkaoVersion::CapcomSnesV3:
       // Mega Man X2 sessions play the bridged model the same way (docs/237).
+    case AkaoVersion::KonamiSnes:
+      // Konami SNES V1-V6 sessions play the bridged model the same way (docs/252).
     case AkaoVersion::ImpulseTracker:
+    case AkaoVersion::Genesis:
       // An Impulse Tracker session plays the imported model through the Player (docs/138): the editor
       // edits the model's 0xE8 period, so the ceiling is the model's own — not IT's u8 BPM field. The
       // IT WRITER's 32..255 BPM ceiling is a property of the export target and is enforced (and

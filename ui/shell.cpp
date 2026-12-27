@@ -83,6 +83,7 @@
 #include "akseq/play/nes_apu_renderer.h"    // the preview's NES APU engine (docs/189 189.5)
 #include "akseq/play/software_mixer_renderer.h"  // the preview's software mixer (docs/189 189.17)
 #include "akseq/play/spu2_renderer.h"       // the preview's PS2 SPU2 engine (docs/189 189.20)
+#include "akseq/play/genesis_renderer.h"    // the preview's Genesis YM2612/PSG/RF5C164/PWM engine
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/level_nodes.h"
@@ -123,6 +124,7 @@
 #include "akseq/codec/snes/lufia_spc.h"      // Neverland SNES (Lufia 1/2) SPC probe & decoder (docs/179)
 #include "akseq/codec/snes/mmx2_spc.h"       // Mega Man X2 (Capcom SNES V3) SPC probe & decoder (docs/237)
 #include "akseq/codec/snes/mmx1_spc.h"       // Mega Man X (Capcom SNES V3) SPC/ROM reader (docs/238)
+#include "akseq/codec/snes/konami_spc.h"     // Konami SNES V1-V6 (Contra III / Dracula X) reader (docs/252)
 #include "akseq/codec/snes/lufia_rom.h"      // Neverland SNES (Lufia 1/2 / Estpolis Denki 1/2) ROM loader (docs/179)
 #include "akseq/codec/snes/lufia_to_akao.h"  // Neverland SNES -> AKAO playback bridge (docs/179)
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
@@ -1492,22 +1494,20 @@ class SpuChannelStrip : public QWidget {
   // HOW MANY CELLS THE STRIP DRAWS (the user, 2026-10-22): 8 (SFC), 16..44 (N64 per-game pool),
   // 24 (PSX, the default), 48 (PS2 — the two cores as two rows of 24), or 64 (PC/IT — two rows of 32).
   void setCellCount(int count) {
-    const int wanted =
-        (count >= 64) ? 64
-                      : (count > 24 ? std::min(count, 48)
-                                    : (count <= 8 ? 8 : (count <= 16 ? 16 : 24)));
+    // GENESIS / MEGA DRIVE / SEGA CD / 32X: the hardware has 10, 18 or 12
+    // cells, not one of the old 8/16/24 buckets (6 FM + 4 PSG must read as
+    // exactly ten meters).  Keep the long-standing bucket values intact by
+    // taking the count directly; every existing profile already passes a
+    // bucket value and therefore renders unchanged.
+    const int wanted = std::clamp(count, 1, 64);
     if (wanted == cellCount_) return;
     cellCount_ = wanted;
     if (wanted > 48) {
       setColumns(32);
     } else if (wanted > 24) {
       setColumns((wanted + 1) / 2);
-    } else if (wanted == 16) {
-      setColumns(16);
-    } else if (wanted == 8) {
-      setColumns(8);
     } else {
-      setColumns(24);  // 24 follows the width rule (12 or 24) exactly as before
+      setColumns(wanted);
     }
     update();
   }
@@ -1527,9 +1527,8 @@ class SpuChannelStrip : public QWidget {
     // draws one row of 16/24, and SFC draws eight cells.
     const int wanted = (cellCount_ > 48)  ? 32
                      : (cellCount_ > 24)  ? ((cellCount_ + 1) / 2)
-                     : (cellCount_ == 16) ? 16
-                     : (cellCount_ == 8)  ? 8
-                     : (columns >= 24 ? 24 : 12);
+                     : (cellCount_ == 24) ? (columns >= 24 ? 24 : 12)
+                     : cellCount_;
     // THE STRIP KEEPS ITS FULL SINGLE-ROW WIDTH IN EVERY MODE (the user, 2026-10-22: "try not
     // to make the entire vu meter pane shift when clicking the SFC button. The vu meters should
     // just center"). The 8- and 12-cell arrangements used to shrink min/max width, which reflowed
@@ -1708,7 +1707,7 @@ class SpuChannelStrip : public QWidget {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
     const auto& levels = activeLevels();
-    const int rows = (cellCount_ > 24) ? 2 : ((cellCount_ == 8 || cellCount_ == 16 || columns_ >= 24) ? 1 : 2);
+    const int rows = (cellCount_ > 24) ? 2 : ((cellCount_ == 24 && columns_ < 24) ? 2 : 1);
     const int cellW = (columns_ >= 32) ? kCellW64 : kCellW;
     const int cellH = (cellCount_ > 24 || rows == 1) ? kCellH1 : kCellH2;
     const int numH = (rows == 1) ? kNumberH1 : kNumberH2;
@@ -1808,7 +1807,7 @@ class SpuChannelStrip : public QWidget {
   // ONE full-height row too (the user, 2026-10-22: the SFC meters were taking the two-row kCellH2 path
   // and came out a third of the PSX height); only the 12-column PSX arrangement stays short.
   void applyRowHeight() {
-    const int rows = (cellCount_ > 24) ? 2 : ((cellCount_ == 8 || cellCount_ == 16 || columns_ >= 24) ? 1 : 2);
+    const int rows = (cellCount_ > 24) ? 2 : ((cellCount_ == 24 && columns_ < 24) ? 2 : 1);
     const int cellH = (cellCount_ > 24 || rows == 1) ? kCellH1 : kCellH2;
     const int numH = (rows == 1) ? kNumberH1 : kNumberH2;
     setFixedHeight(rows * (cellH + numH + 1) + (rows - 1) * kCellGap + 2);
@@ -8400,7 +8399,8 @@ QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
                                    QStringLiteral("actraiser"),
                                    QStringLiteral("actraiser2"), QStringLiteral("sd2"),
                                    QStringLiteral("sd3"),   QStringLiteral("smrpg"),
-                                   QStringLiteral("lufia1"), QStringLiteral("lufia2")};
+                                   QStringLiteral("lufia1"), QStringLiteral("lufia2"),
+                                   QStringLiteral("konaminspc"), QStringLiteral("konamisnes")};
   if (!sdspDrivers.contains(QString::fromStdString(driverId_))) {
     return QStringLiteral("sdsp engine: not an S-DSP target session");
   }
@@ -11234,9 +11234,9 @@ void MainWindow::onFileOpenRequested() {
     if (wildcardEnd > 0) {
       // `.it` IS A STANDALONE MODULE (docs/138), the user's "start supporting impulse tracker files": it is a
       // song family the card opens, so it joins the same augmented list rather than hiding behind All files.
-      songFilter.insert(wildcardEnd, QStringLiteral(" *.mini2sf *.2sf *.minipsf2 *.psf2 *.it"));
+      songFilter.insert(wildcardEnd, QStringLiteral(" *.mini2sf *.2sf *.minipsf2 *.psf2 *.it *.vgm *.vgz"));
     } else {
-      songFilter = QStringLiteral("%1 (*.spc *.psf *.minipsf *.mini2sf *.2sf *.minipsf2 *.psf2 *.it)")
+      songFilter = QStringLiteral("%1 (*.spc *.psf *.minipsf *.mini2sf *.2sf *.minipsf2 *.psf2 *.it *.vgm *.vgz)")
                        .arg(uiText("open.file"));
     }
     // "ALL SUPPORTED" IS THE FIRST ENTRY, and its wildcard list is HARVESTED from the other filters
@@ -11288,6 +11288,8 @@ void MainWindow::onFileOpenRequested() {
         // card opens; the description is the driver catalogue's own localized title, so no new locale key is
         // invented for it and the row cannot drift from the driver's name.
         QStringLiteral("%1 (*.it)").arg(uiText("driver.title.it")),
+        // GENESIS / MEGA DRIVE VGM captures: one standalone file per song, the same registry route.
+        QStringLiteral("%1 (*.vgm *.vgz)").arg(uiText("driver.title.genesis")),
         // THE CONSOLIDATED DOCUMENTS (2026-11-04): a `.8ct` project and a MIDI file are both things the
         // card opens now. Each is its own row so the extensions stay visible in the picker — the harvest
         // below lifts them into "All Supported" with everything else — and a `.mid` picked here raises
@@ -11706,6 +11708,17 @@ void MainWindow::openFileByPath(const QString& chosen) {
     }
   } else if (extension == ".8ct") {
     openProjectAt(chosen);
+  } else if (extension == ".vgm" || extension == ".vgz") {
+    std::vector<std::uint8_t> vgmBytes;
+    if (!akseq::play::readFileBytes(chosenPath, vgmBytes) || vgmBytes.empty()) {
+      statusBar()->showMessage(uiText("status.load.failed", {{"detail", "cannot read " + chosen.toStdString()}}));
+    } else {
+      QString vgmError;
+      if (!openItModule(vgmBytes, &vgmError, chosen, QFileInfo(chosen).fileName(),
+                        QStringLiteral("vgm")) && !vgmError.isEmpty()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", vgmError.toStdString()}}));
+      }
+    }
   } else if (extension == ".mid" || extension == ".midi" || extension == ".rmi") {
     importMidiFromOpen(chosen);
   } else if (extension == ".wad") {
@@ -15627,7 +15640,7 @@ void TransportBar::setSystemProfileHandler(std::function<void(int)> handler) {
 void TransportBar::setSystemProfile(int mode, int voiceCount) {
   // The cell count, from one write: SFC=8 (mode 0) / PSX=24 (mode 1) / PS2=48 (mode 2) /
   // N64=16 (mode 3) / GC=16 (mode 4) / PC-IT=64 (mode 5).
-  mode = std::clamp(mode, 0, 5);
+  mode = std::clamp(mode, 0, 8);
   systemProfileMode_ = mode;
   if (channels_ != nullptr) channels_->setCellCount(voiceCount);
 }
@@ -15805,6 +15818,15 @@ VuStripProfile vuStripProfileForDriver(const akseq::config::MusicSystemDriver* d
   }
   if (akseq::config::driverChipLabel(*driver) == "PC") {
     return {5, static_cast<int>(driver->budget.channels)};
+  }
+  if (akseq::config::driverChipLabel(*driver) == "GENESIS") {
+    return {6, static_cast<int>(driver->budget.channels)};
+  }
+  if (akseq::config::driverChipLabel(*driver) == "SEGA CD") {
+    return {7, static_cast<int>(driver->budget.channels)};
+  }
+  if (akseq::config::driverChipLabel(*driver) == "32X") {
+    return {8, static_cast<int>(driver->budget.channels)};
   }
   return {1, 24};
 }
@@ -16302,12 +16324,18 @@ void MainWindow::pushOutputTargetToDisplays() {
       mode = 4;
     } else if (akseq::config::driverChipLabel(driver) == "PC") {
       mode = 5;
+    } else if (akseq::config::driverChipLabel(driver) == "GENESIS") {
+      mode = 6;
+    } else if (akseq::config::driverChipLabel(driver) == "SEGA CD") {
+      mode = 7;
+    } else if (akseq::config::driverChipLabel(driver) == "32X") {
+      mode = 8;
     }
     const int voices =
         (mode == 3)
             ? n64Voices
             : (sessionProfile_ ? static_cast<int>(sessionProfile_->voices)
-                               : (mode == 0 || mode == 4 || mode == 5
+                               : (mode == 0 || mode == 4 || mode == 5 || mode == 6 || mode == 7 || mode == 8
                                       ? static_cast<int>(driver.budget.channels)
                                       : (mode == 2 ? 48 : 24)));
     transport_->setSystemProfile(mode, voices);
@@ -17067,7 +17095,9 @@ std::vector<std::string> MainWindow::uiSelfTest() {
                   (encodedOk ? "PASS" : "FAIL"));
     const bool readOnlyOk = wordFor("gc") == QLatin1String("playbackOnly") &&
                             wordFor("xgpsx") == QLatin1String("playbackOnly") &&
-                            wordFor("capcomv3") == QLatin1String("playbackOnly");
+                            wordFor("capcomv3") == QLatin1String("playbackOnly") &&
+                            wordFor("konaminspc") == QLatin1String("playbackOnly") &&
+                            wordFor("konamisnes") == QLatin1String("playbackOnly");
     out.push_back(std::string("effect destinations read-only drivers: gc/xgpsx/capcomv3 'playbackOnly' -> ") +
                   (readOnlyOk ? "PASS" : "FAIL"));
     dest.setTargetDriverForCheck("ffx");
@@ -19189,6 +19219,23 @@ void MainWindow::refreshSongListPane() {
     return;
   }
 
+  // 3b. Standalone Konami `.spc` with resident ARAM SFX (docs/252): show Music + Sound Effects tabs
+  //     even without a cartridge.
+  if (romBytes_.empty() && !spcResidentSfx_.empty()) {
+    const auto catalog = spcResidentSfxCatalog();
+    int activeMusic = -1;
+    for (std::size_t i = 0; i < catalog.music.size(); ++i) {
+      if (catalog.music[i].title == songDisplayTitle_) {
+        activeMusic = static_cast<int>(i);
+        break;
+      }
+    }
+    songListPane_->setCatalogSongs(catalog, SongListPane::Mode::Rom, {}, spcResidentSfxDriverId_,
+                                   songListPane_->musicRow(), activeMusic,
+                                   songListPane_->soundEffectRow(), activeResidentSfxRow_);
+    return;
+  }
+
   // 2c. GAMECUBE / WII JAUDIO2 SET mode (docs/194/197, 2026-11-14). Its music rows are the set's own
   //     documents; without this branch a GC session fell through to Folder mode, whose file listing has no
   //     `.bms`/`.rseq` files, so the Songs tab was empty and its Preview button had no row to play.
@@ -19316,6 +19363,32 @@ akseq::collection::SongCatalog MainWindow::n64CollectionCatalog() const {
   return catalog;
 }
 
+akseq::collection::SongCatalog MainWindow::spcResidentSfxCatalog() const {
+  akseq::collection::SongCatalog catalog;
+  catalog.driverId = spcResidentSfxDriverId_;
+  catalog.sourceName = spcResidentSfxSourceName_;
+  const auto paths = folderSongPaths();
+  if (!paths.empty()) {
+    catalog.music.reserve(paths.size());
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+      catalog.music.push_back(catalogRow(akseq::collection::SongKind::Music,
+                                         akseq::ui::pathUtf8(paths[i].stem()),
+                                         static_cast<int>(i), 0, 0, false, true));
+    }
+  } else if (!songDisplayTitle_.empty()) {
+    catalog.music.push_back(catalogRow(akseq::collection::SongKind::Music, songDisplayTitle_,
+                                       0, 0, 0, false, true));
+  }
+  catalog.soundEffects.reserve(spcResidentSfx_.size());
+  for (std::size_t i = 0; i < spcResidentSfx_.size(); ++i) {
+    const auto& sfx = spcResidentSfx_[i];
+    catalog.soundEffects.push_back(catalogRow(akseq::collection::SongKind::SoundEffect,
+                                              sfx.title, static_cast<int>(i),
+                                              sfx.headerAram, 0, true, true));
+  }
+  return catalog;
+}
+
 akseq::collection::SongCatalog MainWindow::snesCollectionCatalog() const {
   akseq::collection::SongCatalog catalog;
   catalog.driverId = driverId_;
@@ -19335,7 +19408,8 @@ akseq::collection::SongCatalog MainWindow::snesCollectionCatalog() const {
   // (the owner's "the music and sound effect list are mixed in the music"). The row's
   // `sourceIndex` stays its POSITION in `snesSongs_` either way, because that is the handle both
   // open paths take back.
-  const bool mmx2Rows = driverId_ == "mmx2" || driverId_ == "mmx1";
+  const bool mmx2Rows = driverId_ == "mmx2" || driverId_ == "mmx1" ||
+                        (driverId_ == "konamisnes" && !romBytes_.empty());
   catalog.music.reserve(snesSongs_.size());
   for (std::size_t i = 0; i < snesSongs_.size(); ++i) {
     const auto& song = snesSongs_[i];
@@ -19767,6 +19841,8 @@ static std::string spcPreviewSourceId(const std::filesystem::path& path) {
   if (mmx2.isMmx2) return "mmx2";
   const auto mmx1 = snes::probeMmx1Spc(spc.value.aram, spc.value.dsp);
   if (mmx1.isMmx1) return "mmx1";
+  const auto konami = snes::probeKonamiSnesSpc(spc.value.aram, spc.value.dsp);
+  if (konami.isKonami) return "konamisnes";
   const auto v4 = snes::probeFf6SpcAram(spc.value.aram);
   if (v4.isFf6) {
     // THE V4 FAMILY HAS THREE MINORS NOW (docs/94, docs/137), and this id is what the Song List's target
@@ -20045,6 +20121,24 @@ bool MainWindow::startSoftwareMixerPreviewEngine(const akseq::codec::akao::Seque
         akseq::play::SoftwareMixerConfig config;
         config.sampleRate = sampleRate;
         return std::make_unique<akseq::play::SoftwareMixerRenderer>(config, *bank);
+      },
+      sampleRate);
+}
+
+bool MainWindow::startGenesisPreviewEngine(const akseq::codec::akao::Sequence& sequence,
+                                           const std::shared_ptr<const akseq::play::AkaoBank>& bank,
+                                           const std::string& sourceDriverId, unsigned sampleRate) {
+  if (bank == nullptr || bank->empty()) return false;
+  const std::string target =
+      sourceDriverId == "segacd" || sourceDriverId == "genesis32x" ? sourceDriverId : "genesis";
+  return startPreviewPlanRenderer(
+      sequence, bank, target, "Genesis YM2612 + PSG engine (preview)",
+      [sampleRate, target, bank](std::string*) -> std::unique_ptr<akseq::play::Renderer> {
+        akseq::play::GenesisRendererConfig config;
+        config.sampleRate = sampleRate;
+        config.oversample = 2;
+        config.targetDriver = target;
+        return std::make_unique<akseq::play::GenesisRenderer>(config, *bank);
       },
       sampleRate);
 }
@@ -20425,6 +20519,50 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
       return true;
     }
   }
+  // ---- A KONAMI SNES (V1-V6) SNAPSHOT PREVIEWS THROUGH ITS OWN READER AND ENGINE (docs/252) --------
+  {
+    const snes::KonamiSnesProbe konami = snes::probeKonamiSnesSpc(spc.value.aram, spc.value.dsp);
+    if (konami.isKonami) {
+      base::Result<snes::KonamiSnesSong> decoded = snes::decodeKonamiSnesSpc(bytes);
+      if (!decoded.ok()) return false;
+      snes::KonamiSnesSong song = std::move(decoded.value);
+      std::vector<std::int32_t> programMap;
+      std::vector<std::int32_t> percMap;
+      bank = akseq::play::buildKonamiSnesSpcBankForImport(bytes, song, &programMap, &percMap,
+                                                          &bankDetail);
+      akseq::codec::akao::Sequence previewModel = song.sequence;
+      previewModel.headTempoPeriod =
+          snes::konamiSnesTempoPeriodFor(song.probe.version, song.headTempo);
+      if (startSdspPreviewEngine(previewModel, bank, "konamisnes", bytes, sampleRate)) {
+        return true;
+      }
+      snes::KonamiSnesTargetOptions bridge;
+      bridge.programMap = std::move(programMap);
+      bridge.percMap = std::move(percMap);
+      bridge.version = song.probe.version;
+      bridge.loopStartTick = song.loopStartTick;
+      bridge.loopEndTick = song.loopEndTick;
+      bridge.trackLoopStartTicks = song.trackLoopStartTick;
+      bridge.trackLoopEndTicks = song.trackLoopEndTick;
+      bridge.headTempoPeriod = previewModel.headTempoPeriod.value_or(0);
+      snes::KonamiSnesTargetSong bridged = snes::konamiSnesToAkao(song.sequence, bridge);
+      if (bridged.sequence.tracks.empty()) return false;
+      sequence = std::move(bridged.sequence);
+      akseq::play::PlayerOptions options;
+      options.sampleRate = sampleRate;
+      options.bank = bank;
+      options.image = flattened_;
+      options.loop = true;
+      applyPreviewOutputTarget(options, targetDriver);
+      auto player = std::make_unique<akseq::play::Player>(sequence, options);
+      playback_.playSandbox(std::move(player));
+      previewPlaying_ = true;
+      if (transport_ != nullptr) transport_->setHasSong(false);
+      songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+      if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+      return true;
+    }
+  }
   std::string snesSourceId = "ff4";  // which SNES family this snapshot previews as (the sequencer projection profile)
   const snes::Ff6AramProbe v4 = snes::probeFf6SpcAram(spc.value.aram);
   if (v4.isFf6) {
@@ -20621,6 +20759,16 @@ void MainWindow::previewPlaySongImpl(int row) {
           const akseq::driver::OutputDriver* own = akseq::driver::outputTargetForSource("it");
           if (own != nullptr && own->id() == "it" && previewTargetDriverId_ != "it") {
             previewTargetDriverId_ = "it";
+          }
+        }
+        if (ext == ".vgm" || ext == ".vgz") {
+          auto imported = akseq::ui::importItModuleFile(rowPath);
+          if (imported.ok() && !imported.value.sourceDriverId.empty()) {
+            const std::string& ownId = imported.value.sourceDriverId;
+            const akseq::driver::OutputDriver* own = akseq::driver::outputTargetForSource(ownId);
+            if (own != nullptr && own->id() == ownId && previewTargetDriverId_ != ownId) {
+              previewTargetDriverId_ = ownId;
+            }
           }
         }
       }
@@ -21010,6 +21158,45 @@ void MainWindow::previewPlaySongImpl(int row) {
     return;
   }
 
+  // 2a. Standalone Konami `.spc` resident SFX preview (docs/252)
+  if (snesSongs_.empty() && romBytes_.empty() && !spcResidentSfx_.empty() &&
+      rowsAre(SongListDialog::Mode::Rom)) {
+    const int idx = picked != nullptr ? picked->sourceIndex : row;
+    const bool isEffect =
+        picked != nullptr && picked->kind == akseq::collection::SongKind::SoundEffect;
+    if (isEffect) {
+      if (idx < 0 || static_cast<std::size_t>(idx) >= spcResidentSfx_.size()) return;
+      const auto& sfx = spcResidentSfx_[static_cast<std::size_t>(idx)];
+      auto image = sfx.isNinSpc
+                       ? akseq::codec::snes::buildNinSpcKonamiSfxSpc(spcResidentSfxBase_, sfx.headerAram)
+                       : akseq::codec::snes::buildKonamiSnesSfxSpc(spcResidentSfxBase_, sfx.headerAram);
+      if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate,
+                                            previewTargetDriver, /*isSfx=*/true)) {
+        return;
+      }
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return;
+    }
+    const auto paths = folderSongPaths();
+    if (!paths.empty() && idx >= 0 && static_cast<std::size_t>(idx) < paths.size()) {
+      std::ifstream f(paths[static_cast<std::size_t>(idx)], std::ios::binary);
+      if (f) {
+        std::vector<std::uint8_t> spcBytes((std::istreambuf_iterator<char>(f)),
+                                           std::istreambuf_iterator<char>());
+        if (previewSpcBytesCore(std::move(spcBytes), previewSampleRate, previewTargetDriver, false)) {
+          return;
+        }
+      }
+    } else if (!sourceSpcBytes_.empty()) {
+      std::vector<std::uint8_t> copy = sourceSpcBytes_;
+      if (previewSpcBytesCore(std::move(copy), previewSampleRate, previewTargetDriver, false)) {
+        return;
+      }
+    }
+    songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+    return;
+  }
+
   // 2. SNES ROM mode
   if (!snesSongs_.empty() && rowsAre(SongListDialog::Mode::Rom)) {
     const int snesIndex = picked != nullptr ? picked->sourceIndex : row;
@@ -21125,6 +21312,20 @@ void MainWindow::previewPlaySongImpl(int row) {
                               : akseq::codec::snes::buildMmx2RomSongSpc(romBytes_, entry.romOffset);
       if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate, previewTargetDriver,
                                             snesEffect)) {
+        return;
+      }
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return;
+    }
+    if (driverId_ == "konamisnes" && !romBytes_.empty() && snesIndex >= 0 &&
+        snesIndex < static_cast<int>(snesSongs_.size())) {
+      const auto& entry = snesSongs_[static_cast<std::size_t>(snesIndex)];
+      auto image = snesEffect
+                       ? akseq::codec::snes::buildKonamiRomSfxSpc(
+                             romBytes_, static_cast<std::uint16_t>(entry.romOffset))
+                       : akseq::codec::snes::buildKonamiRomSongSpc(romBytes_, entry.index);
+      if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate,
+                                            previewTargetDriver, snesEffect)) {
         return;
       }
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
@@ -21452,6 +21653,27 @@ void MainWindow::previewPlaySongImpl(int row) {
       if (transport_ != nullptr) transport_->setHasSong(false);
       songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
       if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+      return;
+    }
+    // GENESIS / MEGA DRIVE VGM(F) ROW: the registry's VGM input driver and the
+    // same Genesis engine the sequencer uses.  The source driver id the import
+    // returned decides which target's VU strip (genesis, segacd, 32X) is used.
+    if (extension == ".vgm" || extension == ".vgz") {
+      auto imported = akseq::ui::importItModuleFile(path);
+      if (!imported.ok()) {
+        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+        return;
+      }
+      std::shared_ptr<const akseq::play::AkaoBank> vgmBank;
+      if (!imported.value.bank.empty()) {
+        vgmBank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.value.bank));
+      }
+      std::string sourceId = imported.value.sourceDriverId;
+      if (sourceId != "segacd" && sourceId != "genesis32x") sourceId = "genesis";
+      previewTargetDriverId_ = sourceId;
+      if (startGenesisPreviewEngine(imported.value.sequence, vgmBank, sourceId, previewSampleRate)) return;
+      songListPane_->setPreviewStatus(false,
+                                      uiText("songlist.preview.status.error"));
       return;
     }
     // A `.miniusf`/`.usf` FOLDER ROW IS AN N64 SOURCE: the same single-song load + import + engine the
@@ -26111,6 +26333,11 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   clearIsoSourceState();
   activeSnesSongIndex_ = -1;
   activeSnesSfxRow_ = -1;
+  spcResidentSfx_.clear();
+  spcResidentSfxBase_.clear();
+  spcResidentSfxDriverId_.clear();
+  spcResidentSfxSourceName_.clear();
+  activeResidentSfxRow_ = -1;
   // THE CARTRIDGE'S OWN NAME, AND ONLY THIS CARTRIDGE'S (2026-11-16). The user: "why does the song list /
   // preview modal show 'Final Fantasy 4' for all snes roms loaded?" Because `romInfo_` was assigned on the
   // FF4 path alone and never cleared here: every branch below (FF5, FF6/CT, SD2/SD3/SMRPG, Lufia, the N-SPC
@@ -26608,6 +26835,47 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
     return;
   }
 
+  // ---- THE KONAMI SNES V1 CARTRIDGE (CONTRA III) (docs/252) ---------------------------------------
+  if (akseq::codec::snes::isKonamiSnesRom(romBytes_)) {
+    snesSongs_.clear();
+    if (const auto kSongs = akseq::codec::snes::scanKonamiRomSongs(romBytes_);
+        kSongs.ok() && !kSongs.value.empty()) {
+      for (const auto& song : kSongs.value) {
+        akseq::codec::snes::SnesSongEntry entry;
+        entry.index = song.index;
+        entry.title = song.title;
+        entry.romOffset = song.scriptOffset;
+        entry.length = 0;
+        entry.addressIsAram = false;
+        snesSongs_.push_back(std::move(entry));
+      }
+    }
+    if (const auto kSfx = akseq::codec::snes::locateKonamiRomSfx(romBytes_);
+        kSfx.ok() && !kSfx.value.empty()) {
+      for (const auto& sfx : kSfx.value) {
+        akseq::codec::snes::SnesSongEntry entry;
+        entry.index = sfx.index;
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "SFX %02X", sfx.index);
+        entry.title = buf;
+        entry.romOffset = sfx.headerAram;
+        entry.length = 0;
+        entry.addressIsAram = true;
+        snesSongs_.push_back(std::move(entry));
+      }
+    }
+    if (!snesSongs_.empty()) {
+      driverId_ = "konamisnes";
+      romRefusal_.clear();
+      statusBar()->showMessage(uiText("status.rom.cartLoaded",
+                                      {{"game", akseq::loc::tr("driver.title.konamisnes")},
+                                       {"songs", std::to_string(snesSongs_.size())}}),
+                               9000);
+      if (!suppressModals_) showSongListDialog(SongListDialog::Mode::Rom);
+      return;
+    }
+  }
+
   auto info = akseq::codec::snes::probeSnesRom(romBytes_);
   if (!info.valid) {
     statusBar()->showMessage(
@@ -26710,6 +26978,11 @@ void MainWindow::openNesRom(const std::filesystem::path& romPath) {
   snesSongs_.clear();
   activeSnesSongIndex_ = -1;
   activeSnesSfxRow_ = -1;
+  spcResidentSfx_.clear();
+  spcResidentSfxBase_.clear();
+  spcResidentSfxDriverId_.clear();
+  spcResidentSfxSourceName_.clear();
+  activeResidentSfxRow_ = -1;
   // AND THE DISC (docs/124): a source switch must not leave the previous source's catalogue answering
   // for this one (see the matching note in `openRom`).
   clearIsoSourceState();
@@ -26936,6 +27209,11 @@ bool MainWindow::adoptN64Source(akseq::ui::N64LoadedSet&& loaded, const std::fil
   snesSongs_.clear();
   activeSnesSongIndex_ = -1;
   activeSnesSfxRow_ = -1;
+  spcResidentSfx_.clear();
+  spcResidentSfxBase_.clear();
+  spcResidentSfxDriverId_.clear();
+  spcResidentSfxSourceName_.clear();
+  activeResidentSfxRow_ = -1;
   romInfo_ = {};
   clearIsoSourceState();
   clearN64SourceState();
@@ -27143,6 +27421,11 @@ void MainWindow::openN64MusyxRom(std::vector<std::uint8_t>&& bytes,
   snesSongs_.clear();
   activeSnesSongIndex_ = -1;
   activeSnesSfxRow_ = -1;
+  spcResidentSfx_.clear();
+  spcResidentSfxBase_.clear();
+  spcResidentSfxDriverId_.clear();
+  spcResidentSfxSourceName_.clear();
+  activeResidentSfxRow_ = -1;
   romInfo_ = {};
   clearIsoSourceState();
   clearN64SourceState();
@@ -28776,6 +29059,11 @@ void MainWindow::openIsoDisc(const std::filesystem::path& discPath) {
   activeNesSfxRow_ = -1;
   activeSnesSongIndex_ = -1;
   activeSnesSfxRow_ = -1;
+  spcResidentSfx_.clear();
+  spcResidentSfxBase_.clear();
+  spcResidentSfxDriverId_.clear();
+  spcResidentSfxSourceName_.clear();
+  activeResidentSfxRow_ = -1;
   activeIsoMusicRow_ = -1;
   activeIsoSfxRow_ = -1;
   driverId_ = "ff7";
@@ -29364,6 +29652,17 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     if (mmx1.isMmx1) {
       return finish(openMmx1Spc(bytes, error,
                                 label.isEmpty() ? QString::fromStdString(spc.title) : label, fromRom));
+    }
+  }
+
+  // ---- A KONAMI SNES (V1-V6) SNAPSHOT: CONTRA III / DRACULA X (docs/252) --------------------------
+  {
+    const akseq::codec::snes::KonamiSnesProbe konami =
+        akseq::codec::snes::probeKonamiSnesSpc(spc.aram, spc.dsp);
+    if (konami.isKonami) {
+      return finish(openKonamiSnesSpc(bytes, error,
+                                      label.isEmpty() ? QString::fromStdString(spc.title) : label,
+                                      fromRom));
     }
   }
 
@@ -30714,6 +31013,129 @@ bool MainWindow::openMmx1Spc(std::vector<std::uint8_t>& bytes, QString* error, c
   return true;
 }
 
+bool MainWindow::openKonamiSnesSpc(std::vector<std::uint8_t>& bytes, QString* error,
+                                    const QString& label, bool fromRom) {
+  namespace snes = akseq::codec::snes;
+  auto decoded = snes::decodeKonamiSnesSpc(bytes);
+  if (!decoded.ok()) {
+    if (error) {
+      *error = QStringLiteral("Konami SNES decode: %1")
+                   .arg(QString::fromStdString(decoded.error.detail));
+    }
+    return false;
+  }
+  snes::KonamiSnesSong song = std::move(decoded.value);
+  std::string title = label.isEmpty() ? std::string() : label.toStdString();
+  if (title.empty()) title = song.songName;
+  const std::string driverId = "konamisnes";
+
+  std::string bankDetail;
+  std::vector<std::int32_t> programMap;
+  std::vector<std::int32_t> percMap;
+  std::shared_ptr<const akseq::play::AkaoBank> bank =
+      akseq::play::buildKonamiSnesSpcBankForImport(bytes, song, &programMap, &percMap, &bankDetail);
+  snesBankDetail_ = bankDetail;
+  replaceSnesBank_ = bank != nullptr && !bank->empty();
+  snesForceReplaceBank_ = false;
+  rememberedSnesMapping_.clear();
+  rememberedSnesTranspose_.clear();
+  rememberedSnesReverb_ = -1;
+
+  seq_ = std::move(song.sequence);
+
+  driverId_ = driverId;
+  snesMappingDecision_ = "skipped: Konami SNES -> its own driver needs no translation (PASS)";
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
+
+  snes::KonamiSnesTargetOptions bridge;
+  bridge.programMap = std::move(programMap);
+  bridge.percMap = std::move(percMap);
+  bridge.version = song.probe.version;
+  bridge.loopStartTick = song.loopStartTick;
+  bridge.loopEndTick = song.loopEndTick;
+  bridge.trackLoopStartTicks = song.trackLoopStartTick;
+  bridge.trackLoopEndTicks = song.trackLoopEndTick;
+  bridge.headTempoPeriod = snes::konamiSnesTempoPeriodFor(song.probe.version, song.headTempo);
+  playback_.setKonamiSnesBridge(bridge);
+  seq_.headTempoPeriod = bridge.headTempoPeriod;
+
+  if (flattened_.empty()) {
+    std::filesystem::path defaultPsf = songFolder_.empty()
+                                           ? std::filesystem::path()
+                                           : (songFolder_ / "101 The Prelude.minipsf");
+    if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
+      defaultPsf = fallbackFf7HostPsf();
+    }
+    if (std::filesystem::exists(defaultPsf)) {
+      auto hostChain = akseq::psf::loadChain(defaultPsf);
+      if (hostChain.ok()) {
+        auto hostFlat = akseq::psf::flatten(hostChain.value);
+        if (hostFlat.ok()) flattened_ = hostFlat.value.image;
+      }
+    }
+  }
+
+  std::string playError;
+  std::string bankLabel;
+  if (bank != nullptr && !bank->empty()) {
+    bankLabel = "Konami SNES sample bank (" + std::to_string(bank->articulationCount()) +
+                " articulation" + (bank->articulationCount() == 1 ? "" : "s") +
+                ", from this snapshot)";
+    loadedSourceBank_ = bank;
+  } else {
+    loadedSourceBank_.reset();
+  }
+  clearUnarrangedBase();
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
+    statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
+  }
+
+  if (!fromRom) {
+    spcResidentSfx_.clear();
+    spcResidentSfxBase_.clear();
+    spcResidentSfxDriverId_.clear();
+    spcResidentSfxSourceName_.clear();
+    activeResidentSfxRow_ = -1;
+    if (bytes.size() >= snes::kSpcMinSize) {
+      const auto aram = std::span<const std::uint8_t>(bytes.data() + 0x100u, 0x10000u);
+      const auto sfxs = snes::scanKonamiSnesSfx(aram, song.probe);
+      if (!sfxs.empty()) {
+        spcResidentSfxBase_ = bytes;
+        spcResidentSfxDriverId_ = driverId;
+        spcResidentSfxSourceName_ = title;
+        spcResidentSfx_.reserve(sfxs.size());
+        for (const auto& sfx : sfxs) {
+          char buf[32];
+          std::snprintf(buf, sizeof(buf), "SFX %02X", sfx.index);
+          spcResidentSfx_.push_back({sfx.index, buf, sfx.headerAram, false});
+        }
+      }
+    }
+  }
+
+  undo_.reset(seq_);
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  refreshEditActions();
+  resetReverbPlaybackState();
+  songDisplayTitle_ = title;
+  songPath_ = QStringLiteral("[%1] %2")
+                  .arg(songSourceLabel_.isEmpty() ? QString::fromStdString(title) : songSourceLabel_)
+                  .arg(QString::fromStdString(title));
+  setLoadedDocument(bytes, label, "spc");
+  sourceSpcFromRom_ = fromRom;
+  refreshFromModel();
+
+  sourceSpcBytes_ = bytes;
+  sourceSpcDriverId_ = driverId;
+  hexSequenceMatchesImage_ = false;
+  std::printf("konamisnes: route landed seq tracks=%zu bank rows=%s sfx=%zu\n", seq_.tracks.size(),
+              bank != nullptr ? std::to_string(bank->articulationCount()).c_str() : "0",
+              spcResidentSfx_.size());
+  std::fflush(stdout);
+  return true;
+}
+
 bool MainWindow::openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
                                bool fromRom) {
   namespace snes = akseq::codec::snes;
@@ -30851,6 +31273,29 @@ bool MainWindow::openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error,
   clearUnarrangedBase();
   if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
     statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
+  }
+
+  if (!fromRom) {
+    spcResidentSfx_.clear();
+    spcResidentSfxBase_.clear();
+    spcResidentSfxDriverId_.clear();
+    spcResidentSfxSourceName_.clear();
+    activeResidentSfxRow_ = -1;
+    if (song.probe.profile == snes::NinSpcProfile::Konami && bytes.size() >= snes::kSpcMinSize) {
+      const auto aram = std::span<const std::uint8_t>(bytes.data() + 0x100u, 0x10000u);
+      const auto sfxs = snes::scanNinSpcKonamiSfx(aram, song.probe);
+      if (!sfxs.empty()) {
+        spcResidentSfxBase_ = bytes;
+        spcResidentSfxDriverId_ = driverId;
+        spcResidentSfxSourceName_ = title;
+        spcResidentSfx_.reserve(sfxs.size());
+        for (const auto& sfx : sfxs) {
+          char buf[32];
+          std::snprintf(buf, sizeof(buf), "SFX %02X", sfx.index);
+          spcResidentSfx_.push_back({sfx.index, buf, sfx.headerAram, true});
+        }
+      }
+    }
   }
 
   undo_.reset(seq_);
@@ -31131,6 +31576,11 @@ bool MainWindow::openNesRomForCheck(const std::filesystem::path& romPath, int so
   snesSongs_.clear();
   activeSnesSongIndex_ = -1;
   activeSnesSfxRow_ = -1;
+  spcResidentSfx_.clear();
+  spcResidentSfxBase_.clear();
+  spcResidentSfxDriverId_.clear();
+  spcResidentSfxSourceName_.clear();
+  activeResidentSfxRow_ = -1;
   clearIsoSourceState();
   nesRomProbe_ = probe;
   activeNesSongIndex_ = 0;
@@ -31673,7 +32123,7 @@ std::vector<std::filesystem::path> MainWindow::folderSongPaths() const {  std::v
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (ext == ".minipsf" || ext == ".psf" || ext == ".spc" || ext == ".mini2sf" || ext == ".2sf" ||
         ext == ".minipsf2" || ext == ".psf2" || ext == ".nes" || ext == ".it" ||
-        ext == ".miniusf" || ext == ".usf") {
+        ext == ".miniusf" || ext == ".usf" || ext == ".vgm" || ext == ".vgz") {
       found.push_back(entry.path());
     }
   }
@@ -32017,6 +32467,18 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
   playback_.clearSdspMaterialForOpen();
   clearVelocityExtension();  // a SNES song import has no per-note velocity extension (docs/138 §4.6)
   clearNativeSamples();
+  if (snesSongs_.empty() && romBytes_.empty() && !spcResidentSfx_.empty()) {
+    const auto paths = folderSongPaths();
+    if (!paths.empty() && songIndex >= 0 && static_cast<std::size_t>(songIndex) < paths.size()) {
+      return openSong(akseq::ui::pathText(paths[static_cast<std::size_t>(songIndex)]), error);
+    }
+    if (!sourceSpcBytes_.empty()) {
+      std::vector<std::uint8_t> copy = sourceSpcBytes_;
+      activeResidentSfxRow_ = -1;
+      return openSpcBytes(copy, error, QString::fromStdString(songDisplayTitle_), false, false);
+    }
+    return false;
+  }
   if (songIndex < 0 || songIndex >= static_cast<int>(snesSongs_.size())) return false;
   activeSnesSongIndex_ = songIndex;
   const auto& snesEntry = snesSongs_[songIndex];
@@ -32093,6 +32555,31 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
   // header), the probe anchors, and the resident SFX bank. `openSpcBytes` then runs the ONE
   // snapshot path, so a ROM row gets the ordinary MMX1 decode, bank, bridge and playback. The
   // bank is located ONCE for the row (the 1.5 MiB image is not re-scanned inside the builder).
+  if (driverId_ == "konamisnes" && !romBytes_.empty()) {
+    rememberedSnesMapping_.clear();
+    rememberedSnesTranspose_.clear();
+    rememberedSnesReverb_ = -1;
+    const bool isSfx = snesEntry.addressIsAram;
+    auto image = runWithLoadingProgress(
+        uiText("progress.loading.song", {{"title", snesEntry.title}}),
+        akseq::ui::pathText(romPath_.stem()),
+        [&](akseq::ui::LoadingProgressReporter&) {
+          return isSfx ? akseq::codec::snes::buildKonamiRomSfxSpc(
+                             romBytes_, static_cast<std::uint16_t>(snesEntry.romOffset))
+                       : akseq::codec::snes::buildKonamiRomSongSpc(romBytes_, snesEntry.index);
+        });
+    if (!image.ok()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("Konami SNES ROM image: %1")
+                     .arg(QString::fromStdString(image.error.detail));
+      }
+      return false;
+    }
+    songSourceLabel_ = akseq::ui::pathText(romPath_.stem());
+    return openSpcBytes(*image, error, QString::fromStdString(snesEntry.title),
+                        /*replaceBank=*/false, /*fromRom=*/true);
+  }
+
   if (driverId_ == "mmx1" && !romBytes_.empty()) {
     rememberedSnesMapping_.clear();
     rememberedSnesTranspose_.clear();
@@ -33091,6 +33578,48 @@ bool MainWindow::openSnesSoundEffectImpl(int sfxIndex, QString* error) {
   // Effects tab's handle is the row's position in `snesSongs_`, so this branch is one indirection
   // to that same path - without it the Sound Effects tab asked the FF4/FF5 import-driver registry
   // for an effect handle it does not have and the row auditioned nothing.
+  if (romBytes_.empty() && !spcResidentSfx_.empty()) {
+    if (sfxIndex < 0 || static_cast<std::size_t>(sfxIndex) >= spcResidentSfx_.size()) {
+      if (error != nullptr) *error = QStringLiteral("resident SFX index out of range");
+      return false;
+    }
+    const auto& sfx = spcResidentSfx_[static_cast<std::size_t>(sfxIndex)];
+    auto image = sfx.isNinSpc
+                     ? akseq::codec::snes::buildNinSpcKonamiSfxSpc(spcResidentSfxBase_, sfx.headerAram)
+                     : akseq::codec::snes::buildKonamiSnesSfxSpc(spcResidentSfxBase_, sfx.headerAram);
+    if (!image.ok()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("Resident SFX %1: %2")
+                     .arg(sfx.index)
+                     .arg(QString::fromStdString(image.error.detail));
+      }
+      return false;
+    }
+    activeResidentSfxRow_ = sfxIndex;
+    songSourceLabel_ = QString::fromStdString(spcResidentSfxSourceName_);
+    const bool opened = openSpcBytes(*image, error, QString::fromStdString(sfx.title),
+                                     /*replaceBank=*/false, /*fromRom=*/true);
+    if (opened) activeSnesSongIndex_ = -1;
+    return opened;
+  }
+  if (driverId_ == "konamisnes" && !romBytes_.empty()) {
+    int foundRow = -1;
+    for (std::size_t i = 0; i < snesSongs_.size(); ++i) {
+      if (snesSongs_[i].addressIsAram && snesSongs_[i].index == sfxIndex) {
+        foundRow = static_cast<int>(i);
+        break;
+      }
+    }
+    if (foundRow < 0) {
+      if (error != nullptr) {
+        *error = QStringLiteral("Konami SNES sound effect index %1 not found").arg(sfxIndex);
+      }
+      return false;
+    }
+    const bool opened = openSnesSongImpl(foundRow, error, /*replaceBankForThisImport=*/false);
+    if (opened) activeSnesSongIndex_ = -1;
+    return opened;
+  }
   if ((driverId_ == "mmx2" || driverId_ == "mmx1") && !romBytes_.empty()) {
     if (sfxIndex < 0 || sfxIndex >= static_cast<int>(snesSongs_.size()) ||
         !snesSongs_[static_cast<std::size_t>(sfxIndex)].addressIsAram) {
@@ -37932,7 +38461,7 @@ bool MainWindow::cacheWasReused() const { return roll_ != nullptr && roll_->cach
 // every source shares (target, Player, undo, the one refresh), plus the two extensions IT is the first source
 // to carry: the per-note velocity table and the source instrument list.
 bool MainWindow::openItModule(std::vector<std::uint8_t>& bytes, QString* error, const QString& path,
-                              const QString& label) {
+                              const QString& label, const QString& formatTag) {
   playback_.clearSdspMaterialForOpen();
   if (error != nullptr) error->clear();
   // THE ONE IMPORT ROUTE (docs/148). `importItModuleBytes` is the same registry read the folder list's
@@ -38012,7 +38541,8 @@ bool MainWindow::openItModule(std::vector<std::uint8_t>& bytes, QString* error, 
   hexSequenceMatchesImage_ = false;
   snesBankDetail_.clear();
   replaceSnesBank_ = false;
-  setLoadedDocument(bytes, label, "it");
+  const QByteArray loadTag = (formatTag.isEmpty() ? QStringLiteral("it") : formatTag).toUtf8();
+  setLoadedDocument(bytes, label, loadTag.constData());
   applyMixer();
   applyMuteSolo();
   refreshEditActions();
@@ -38020,7 +38550,8 @@ bool MainWindow::openItModule(std::vector<std::uint8_t>& bytes, QString* error, 
   // AN `.it` SOURCE IS A VALID INPUT FOR THE MAPPING TOO (the user's rule names the Impulse Tracker OUTPUT as
   // the exception, not an IT input): a module loaded while a game writer is the target gets the same offer.
   if (isVisible()) {
-    maybeOfferTargetLibraryMapping("it load", /*legacyImportAlreadyMapped=*/false);
+    const QByteArray loadReason = loadTag + QByteArrayLiteral(" load");
+    maybeOfferTargetLibraryMapping(loadReason.constData(), /*legacyImportAlreadyMapped=*/false);
   }
   return true;
 }
@@ -38058,6 +38589,16 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         return false;
       }
       return openItModule(moduleBytes, error, resolvedPath, QFileInfo(resolvedPath).fileName());
+    }
+    if (extension == ".vgm" || extension == ".vgz") {
+      songFolderFilePath_ = akseq::ui::pathText(fsPath);
+      std::vector<std::uint8_t> moduleBytes;
+      if (!akseq::play::readFileBytes(fsPath, moduleBytes) || moduleBytes.empty()) {
+        if (error != nullptr) *error = QStringLiteral("read: cannot read %1").arg(resolvedPath);
+        return false;
+      }
+      return openItModule(moduleBytes, error, resolvedPath, QFileInfo(resolvedPath).fileName(),
+                          QStringLiteral("vgm"));
     }
     // A `.miniusf`/`.usf`/`.usflib` IS A N64 SOURCE, not a PSF chain (user report: USF files opened from
     // the folder list "don't seem to be loading, a lot of errors"). `openFileByPath` already sends these to
@@ -39651,12 +40192,22 @@ void MainWindow::refreshSessionHubProjection() {
                                           playback_.mmx2Bridge()->loopEndTick >
                                               playback_.mmx2Bridge()->loopStartTick
                                       ? std::optional<std::int32_t>(playback_.mmx2Bridge()->loopStartTick)
-                                      : std::nullopt,
+                                      : (playback_.konamiSnesBridge().has_value() &&
+                                                 playback_.konamiSnesBridge()->loopEndTick >
+                                                     playback_.konamiSnesBridge()->loopStartTick
+                                             ? std::optional<std::int32_t>(
+                                                   playback_.konamiSnesBridge()->loopStartTick)
+                                             : std::nullopt),
                                   playback_.mmx2Bridge().has_value() &&
                                           playback_.mmx2Bridge()->loopEndTick >
                                               playback_.mmx2Bridge()->loopStartTick
                                       ? std::optional<std::int32_t>(playback_.mmx2Bridge()->loopEndTick)
-                                      : std::nullopt);
+                                      : (playback_.konamiSnesBridge().has_value() &&
+                                                 playback_.konamiSnesBridge()->loopEndTick >
+                                                     playback_.konamiSnesBridge()->loopStartTick
+                                             ? std::optional<std::int32_t>(
+                                                   playback_.konamiSnesBridge()->loopEndTick)
+                                             : std::nullopt));
   sessionHubScore_ = std::move(result.score);
   applyStoredN64PriorityLane(sessionHubScore_);
   sessionHubReport_ = std::move(result.report);

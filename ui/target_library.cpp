@@ -24,6 +24,7 @@
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
 #include "akseq/codec/snes/ff5_slot_map_generated.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
+#include "akseq/codec/snes/konami_spc.h"
 #include "akseq/codec/snes/lufia_rom.h"
 #include "akseq/codec/snes/lufia_spc.h"
 #include "akseq/codec/snes/mmx1_spc.h"
@@ -744,6 +745,48 @@ TargetLibraryChoice suzukiLibrary(std::string_view id, const TargetLibrarySearch
 }
 
 // =========================================================================================================
+// KONAMI SNES V1-V6 (Contra III / Dracula X) — a snapshot is the direct route.
+// =========================================================================================================
+TargetLibraryChoice konamisnesLibrary(std::string_view id, const TargetLibrarySearch& search,
+                                      std::initializer_list<const char*> folders) {
+  TargetLibraryChoice choice;
+  const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(id);
+  choice.titleKey = driver != nullptr ? std::string(driver->title) : std::string("driver.unknown");
+  using namespace akseq::codec::snes;
+  std::vector<fs::path> snapshots = cacheFiles(id, {".spc"});
+  for (const fs::path& folder : gameFolders(search, folders)) {
+    for (const fs::path& file : filesWithExtensions(folder, {".spc"})) snapshots.push_back(file);
+  }
+  BankPtr bank;
+  std::string detail;
+  for (const fs::path& snapshot : snapshots) {
+    std::vector<std::uint8_t> spc;
+    if (!readFileBytes(snapshot, &spc)) continue;
+    auto decoded = decodeKonamiSnesSpc(spc);
+    if (!decoded.ok()) continue;
+    std::string buildDetail;
+    BankPtr built = akseq::play::buildKonamiSnesSpcBankForImport(spc, decoded.value, nullptr,
+                                                                nullptr, &buildDetail);
+    if (built != nullptr && !built->empty()) {
+      bank = std::move(built);
+      detail = "the " + std::string(id) + " snapshot \"" + snapshot.filename().string() + "\", " +
+               std::to_string(bank->articulationCount()) + " articulation(s)";
+      break;
+    }
+  }
+  if (bank == nullptr) {
+    choice.detail = "no usable Konami SNES (.spc) snapshot found in the local library cache or KonamiSNES folder";
+    return choice;
+  }
+  choice.bank = bank;
+  choice.rowNames = bankRowNames(*bank);
+  choice.detail = detail;
+  choice.built = true;
+  choice.offerConvertOriginal = true;
+  return choice;
+}
+
+// =========================================================================================================
 // CAPCOM V3 (Mega Man X / X2 / X3) — a snapshot is the direct route (decoded via MMX2 or MMX1 reader).
 // =========================================================================================================
 TargetLibraryChoice capcomv3Library(std::string_view id, const TargetLibrarySearch& search,
@@ -1273,14 +1316,19 @@ bool targetCarriesConvertedSourceBank(std::string_view targetDriverId) noexcept 
   // `targetWriterEmbedsConvertedBank` tracks which drivers also serialize the kept source bank into their
   // exported container, while `ff8`, `n64`, and `gc` still play/audition the converted source bank live in
   // 8Cetra through the session bank.
-  if (targetDriverId == "it") return false;
+  if (targetDriverId == "it" || targetDriverId == "genesis" || targetDriverId == "segacd" ||
+      targetDriverId == "genesis32x" || targetDriverId == "alttp") {
+    // alttp is a pre-existing registered writer with no target-library route in this checkout.
+    return false;
+  }
   return akseq::config::driverById(targetDriverId) != nullptr;
 }
 
 bool targetHasSoundLibrary(std::string_view targetDriverId) noexcept {
   // THE ONE EXCEPTION, IN ONE PLACE (see target_library.h). `resolveTargetLibrary` below states the same
   // answer as a refusal; the sentence here is the predicate a model/catalogue caller can ask.
-  return targetDriverId != "it";
+  return targetDriverId != "it" && targetDriverId != "genesis" && targetDriverId != "segacd" &&
+         targetDriverId != "genesis32x";
 }
 
 TargetLibraryChoice resolveTargetLibrary(std::string_view targetDriverId,
@@ -1306,6 +1354,14 @@ TargetLibraryChoice resolveTargetLibrary(std::string_view targetDriverId,
                     "so there is no game library to map onto";
     return choice;
   }
+  if (id == "genesis" || id == "segacd" || id == "genesis32x") {
+    TargetLibraryChoice choice;
+    const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(id);
+    choice.titleKey = driver != nullptr ? std::string(driver->title) : std::string("driver.unknown");
+    choice.detail = "the Genesis-family target has no separate game sound-library catalogue: its FM "
+                    "patches and source PCM are the document's own voice material";
+    return choice;
+  }
   // THE CONVERT-ORIGINAL RULE IS THE PREDICATE, NOT A PER-FAMILY LITERAL: a family that builds a library
   // cannot forget to say whether its writer can carry a kept source bank, because the answer comes from the
   // same place the shell's convert path and the dialog use (targetCarriesConvertedSourceBank).
@@ -1328,6 +1384,8 @@ TargetLibraryChoice resolveTargetLibrary(std::string_view targetDriverId,
   else if (id == "lufia1") choice = lufiaLibrary(id, search, {"Lufia1SNES"});
   else if (id == "lufia2") choice = lufiaLibrary(id, search, {"Lufia2SNES"});
   else if (id == "capcomv3") choice = capcomv3Library(id, search, {"MMX1SNES", "MMX2SNES", "MMX3SNES"});
+  else if (id == "konaminspc") choice = ninSpcLibrary(id, search, {"KonamiSNES"});
+  else if (id == "konamisnes") choice = konamisnesLibrary(id, search, {"KonamiSNES"});
   else if (id == "xgpsx") choice = xgpsxLibrary(search);
   else if (id == "n64") choice = n64Library(search);
   else if (id == "gc") choice = gcLibrary(search);
@@ -1341,4 +1399,3 @@ TargetLibraryChoice resolveTargetLibrary(std::string_view targetDriverId,
 }
 
 }  // namespace akseq::ui
-

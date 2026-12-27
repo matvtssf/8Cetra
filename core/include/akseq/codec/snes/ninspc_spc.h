@@ -62,6 +62,12 @@ enum class NinSpcProfile : std::uint8_t {
     // at $D000, cell $04), 6-byte Standard music instruments at $3D00, and the 9-byte resident SFX
     // instrument loader at $3E00.
     Alttp,
+    // KONAMI N-SPC (Super Castlevania IV, TMNT IV: Turtles in Time, Gradius III, Parodius Da!).
+    // Standard N-SPC base with Konami's 28-entry ($E0..$FB) vcmd length table, optional base
+    // address (`ptnIncSectionPtrGD3`), 20-entry tuning table (`ptnInstrVCmdGD3`), `$E5/$E6`
+    // inline repeat loops, `$FB` ADSR/GAIN, and resident SFX pointer table (SCIV `$116B`,
+    // TMNT IV `$1100`). See docs/252-konami-snes-driver.md §252.3.
+    Konami,
 };
 
 [[nodiscard]] const char* ninSpcProfileId(NinSpcProfile profile) noexcept;   // "actraiser" ...
@@ -157,6 +163,12 @@ struct NinSpcProbe {
     std::array<std::uint8_t, 16> volumeTable{};
     std::array<std::uint8_t, 8> durRateTable{};
     std::array<std::uint8_t, 21> panTable{};
+
+    // Konami N-SPC extensions (docs/252 §252.3).
+    std::uint16_t konamiBaseAddress = 0;      // added to playlist/section/track pointers when != 0
+    std::uint16_t konamiTuningTableAram = 0;  // coarse bytes, followed by `konamiTuningTableSize` fine bytes
+    std::uint8_t konamiTuningTableSize = 0;
+    std::uint16_t konamiSfxTableAram = 0;     // resident u16 LE SFX pointer table (0 = none)
 };
 
 // Probe a snapshot's ARAM (exactly 0x10000 bytes). Pure: the same ARAM always answers the same.
@@ -227,6 +239,10 @@ struct NinSpcSong {
         std::uint16_t pitchScale = 0;  // the 16-bit multiplier (Earlier: high byte signed << 8)
         bool used = false;
         bool hole = false;  // QuintetActR2 lookup said $FF: the driver keys nothing here
+        // Konami N-SPC tuning table override (docs/252 §252.3, VGMTrans NinSnesInstr.cpp:462).
+        bool hasKonamiTuning = false;
+        std::int8_t konamiCoarse = 0;
+        std::uint8_t konamiFine = 0;
     };
     std::vector<InstrSlot> instruments;  // indexed by LOGICAL program, 0x80 entries max
 
@@ -262,5 +278,19 @@ struct NinSpcDecodeOptions {
 // desyncs — a desync is the detector, exactly as the AKAO decoder's contract states.
 [[nodiscard]] base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
                                                        const NinSpcDecodeOptions& options = {});
+
+// Resident sound-effect table scanning & synthetic snapshot building for Konami N-SPC
+// (Super Castlevania IV `$116B`, TMNT IV `$1100`; docs/252 §252.3).
+struct NinSpcKonamiSfx {
+    int index = 0;
+    std::uint16_t headerAram = 0;
+    int trackCount = 0;
+};
+
+[[nodiscard]] std::vector<NinSpcKonamiSfx> scanNinSpcKonamiSfx(
+    std::span<const std::uint8_t> aram, const NinSpcProbe& probe);
+
+[[nodiscard]] base::Result<std::vector<std::uint8_t>> buildNinSpcKonamiSfxSpc(
+    std::span<const std::uint8_t> baseSpc, std::uint16_t sfxHeaderAram);
 
 }  // namespace akseq::codec::snes

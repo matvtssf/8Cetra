@@ -1,0 +1,189 @@
+# 250 — Genesis / Mega Drive, Sega CD and 32X: VGM input, FM instruments and the native renderer
+
+Status: **first vertical slice landed** (2026-12-26).  This document records what the
+code does now and, separately, what is deliberately still open.  `docs/STATE.md` and
+the tests are authoritative if either disagrees with this file.
+
+## 250.1 Sources and format facts
+
+The local Sonic123Gen set contains:
+
+* Sonic 1, Sonic 2 and Sonic 3 `.md` ROMs (plus VGM/VGZ captures for every tune);
+* Knuckles' Chaotix `.32x` ROM and VGZ captures whose header declares YM2612, SN76489
+  and the 32X PWM chip;
+* the Sonic CD `.iso` plus VGZ captures whose header declares RF5C164 only;
+* one metadata `.txt` per VGM package and `.m3u` playlists.
+
+The captures are VGM 1.51/1.71 files: the header clocks are the identification, not the
+filename.  VGZ is an ordinary gzip stream around that file.  VGM data-block `0x67` is
+compressed when its type is in `0x40..0x7E`; the Chaotix PWM bank is type `0x43`
+(base type 3, PWM data) with n-bit compression.  Its ten-byte compression header has
+`bd=12`, `bc=10`, subtype 0, unpacked size `0x64a488` in "Door Into Summer"; the
+decompressor reads bits MSB-first and rebuilds 16-bit little-endian values.  It is not a
+raw byte bank.
+
+VGM register facts used by the importer:
+
+* YM2612 port 0 carries channels 1–3 and port 1 channels 4–6.  Operator register slots
+  are `S1,S3,S2,S4`; the stored `FmOperator` array is logical `S1,S2,S3,S4`.
+* `0x28` is key on/off (`bits 4..7` operators, `bit 2` selects channels 4–6, bits 0..1
+  the channel); `0x22` is LFO enable/rate; `0xB0..B2` feedback/algorithm and
+  `0xB4..B6` stereo/AMS/PMS on each port; `0x30..0x9F` are the per-operator fields.
+* SN76489 bytes use the latch bit 7, channel bits 6..5, type bit 4 and data nibble.
+  Sonic 1/2/3 VGMs also stream percussion through the YM2612 channel-6 8-bit DAC using
+  `0x8n` commands; DAC seeks (`0xE0`) and `0x2A` data writes are kept, then grouped into
+  one-shot PCM clips.
+* RF5C164 (Sega CD) has 8 PCM channels, 64 KiB of RAM in 4 KiB banks, and registers
+  `0x00` envelope, `0x01` L/R pan (high/low nibble), `0x02/03` address increment,
+  `0x04/05` loop address, `0x06` start address high byte, `0x07` control
+  (`bit 7` master enable, `bit 6` channel select, low nibble bank), and `0x08` active
+  low channel enable.  `0x68` copies a data-block range into RAM; the destination is
+  ORed with the current 4 KiB bank.  Samples are sign-magnitude bytes and `0xFF` is the
+  end-of-sample loop marker.  The chip's native clock is clock/384, 32552 Hz at 12.5 MHz.
+* 32X PWM: the VGM captures use stream control (`0x90..0x95`) to write the mixed stereo
+  sample stream produced by the game's four software PWM voices.  The data is 16-bit
+  stereo at 22,020 Hz in Chaotix.  The importer exposes it as left/right PCM rows rather
+  than pretending it can recover the four pre-mix voices from their sum.
+
+For the ROM side, the linked decompilations were consulted for facts only:
+[Sonic 1](https://github.com/mstan/SonicTheHedgehogRecomp),
+[Sonic 2](https://github.com/mstan/SonicTheHedgehog2Recomp),
+[Sonic 3 & Knuckles](https://github.com/mstan/sonic3andknucklesrecomp),
+[Sonic CD](https://github.com/mstan/SonicCDRecomp) and
+[Chaotix](https://github.com/YuutaTsubasa/ChaotixRecompiled).  Their sound drivers give
+the SMPS opcode sets and the ROM tables; the VGM captures are the oracle for note and
+register timing.  See `docs/251`.
+
+## 250.2 The FM voice and TFI
+
+`config::FmPatch` (core/include/akseq/config/fm_patch.h) is the one stored voice:
+
+* four `FmOperator` values with `mul`, `detune` (YM 3-bit encoding), `totalLevel`,
+  `rateScaling`, `attackRate`, `decayRate`, `sustainRate`, `releaseRate`,
+  `sustainLevel`, `ssgEg`, and `amplitudeModulation`;
+* `algorithm`, `feedback`, `lfoEnabled`, `lfoRate`, `ams`, `pms`.
+
+TFI is exactly 42 bytes: algorithm, feedback, then four 10-byte records in register
+(`S1,S3,S2,S4`) order: MUL, DT, TL, RS, AR, DR, SR, RR, SL, SSG-EG.  TFI detune 0..6 means
+-3..+3 and is converted to/from the YM encoding at the boundary.  TFI has no LFO fields;
+import preserves the chip's previous LFO fields (the parser starts them off), export
+writes the 42 TFI bytes and leaves AMS/PMS/LFO out because the format has no place for
+them.  VGI is 43 bytes (same as TFI plus AMS/PMS after feedback) and is documented but
+not yet exposed as a separate import/export in the UI.
+
+The Instruments tab shows the YM2612 panel when the selected instrument has an FM patch
+or the running output target is `genesis`, `segacd` or `genesis32x`.  The panel has
+editable fields for all four operators and algorithm, feedback, LFO enable/rate, AMS and
+PMS, plus Import TFI / Export TFI buttons.  This is the `InstrumentPanel::fmSectionSummary`
+readback used by tests.
+
+## 250.3 Native renderer (not an emulator)
+
+`play::GenesisRenderer` consumes the ordinary hub plan + `AkaoBank`:
+
+* **YM2612** — four operators, all eight algorithms, feedback, LFO PM/AM, detune, charge-
+  scaling and the documented envelope-rate table.  Phases are double-precision cycles and
+  the whole FM path is oversampled (2× default, up to 4×) before decimation.  It does not
+  reproduce the 9-bit output DAC.
+* **SN76489** — three band-limited (polyBLEP) square tone channels and one LFSR noise
+  channel, with 2 dB/two-stage volume attenuation matching the PSG scale.
+* **RF5C164** — eight cubic-interpolated PCM channels with loop handling, per-track
+  gain and pan.  The importer synthesises note events from the banked register traffic.
+* **32X PWM** — the imported left and right 22.02 kHz streams as interpolated PCM.
+* **YM2612 DAC** — grouped stream clips, one-shot through the renderer's sample path.
+
+The VU cells are the hardware profile, not the number of model tracks:
+
+| target | cells |
+|---|---:|
+| `genesis` | 6 FM + 4 PSG = 10 |
+| `segacd` | 6 FM + 4 PSG + 8 RF5C164 = 18 |
+| `genesis32x` | 6 FM + 4 PSG + 2 PWM = 12 |
+
+`SpuChannelStrip::setCellCount` and the preview profiles were changed to accept these
+exact counts (the old 8/16/24 buckets snapped 10 and 12 to 16).  `voiceView(0..N-1)` on
+the renderer uses the same exposed order.
+
+## 250.4 What passed on 2026-12-26
+
+* `genesis_vgm` — synthetic VGM + TFI checks; real Green Hill, Sonic 2 Title, Chaotix
+  ("Door Into Summer", compressed PWM block) and Sonic CD ("Palmtree Panic P' Mix")
+  parses.  It validates the n-bit block decompressor and TFI round trip.
+* `genesis_render` — Green Hill -> hub -> `GenesisRenderer`, 48 kHz, oversampling 2×,
+  finite non-silent output (RMS about 0.48, peak 1.0 in the first second).  Chaotix imports
+  6 FM + PSG + 2 PWM tracks and Sonic CD imports 7 RF5C164 channels / 125 clips; both
+  render finite audio.
+* `genesis_render` includes VGM export round-trips: a 2.5 s Green Hill import is exported
+  as VGM 1.71, parsed again and re-imported; a 1.0 s Sonic CD RF5C164 import is exported
+  with a type-2 data block, a `0x68` 64 KiB RAM copy and the per-channel RF5C164
+  register traffic, then re-imports to 5 RF5C tracks / 10 clips.  The writer emits
+  YM2612 FM, SN76489 PSG and RF5C164 PCM.  DAC and PWM notes are counted as skipped with
+  a named diagnostic rather than silently omitted.
+* Project save/load (v4) carries the Genesis voice rows (`genesisPatches`), source PCM
+  (`sourcePcm`) and each instrument's FM patch/hasFm bit; a v2/v3 header with the
+  unchanged old layout is still accepted.
+
+## 250.5 Still open / next named increments
+
+1. The VGM writer does not yet encode DAC or PWM notes; it reports `skippedNotes`
+   rather than silently dropping them.  RF5C164 is now written (samples are packed into
+   one 64 KiB bank in sign-magnitude bytes, followed by the `0x68` copy and per-channel
+   address/step/volume/pan/gate events).
+2. ROM input (`*.md`, `*.32x`, Sonic CD ISO) and SMPS/SFX scanning are researched in
+   `docs/251`; the VGM reader is landed, the per-ROM table extraction is the next
+   increment.
+3. FM-to-sample baking for non-FM target drivers (e.g. NES) is designed below and not
+   yet generated at import.  The FM patch remains the native representation for the
+   Genesis target; baking is a conversion at the moment a non-FM target is chosen.
+4. 32X PWM export and per-voice (four-source) reconstruction from the mixed VGM stream
+   remain open; the current importer preserves the stereo sample output faithfully
+   instead of guessing the pre-mix voices.
+
+## 250.6 FM operator patch -> sample: the conversion design
+
+An NES/PSX/software-mixer target cannot execute four YM2612 operators.  Its equivalent
+of a Genesis instrument is a PCM sample, so the conversion is **an offline synthesis
+job, not a lossy waveform copy**.  The renderer is already the authoritative sound of
+the hub's plan, so the bake must call that renderer rather than introduce a second FM
+implementation (docs/16: hub in, output out; no input->output shortcut).
+
+**Unit of work.** Bake one `(FmPatch, note key)` pair for each distinct pair the song
+actually uses, at the target's sample rate.  Key matters because key scaling and
+detune/env rate are key-dependent; baking a single middle-key sample and pitch-shifting
+it would lose the YM2612's key-scaled envelope and operator beating.  A program that
+only ever plays, say, four keys gets four short samples.  Deduplicate exact
+`(patch bytes, key)` pairs.  For a multi-key program the alternative is one sample per
+region (e.g. three-semitone bands) with the region's centre key rendered, but that is a
+second, documented quality step, not the default.
+
+**Render.** Build a temporary `HubSchedule` with one track, one note at the requested
+key, velocity 1, tempo 120 (any tempo; the bake measures frames directly), duration
+long enough for attack plus a stated sustain window (start with one second, then the
+patch's full decay to the sustain level).  Populate a temporary `AkaoBank` with the
+real `FmPatch` row and a `programMap` entry 0 -> row 0, configure
+`GenesisRenderer` with the target sample rate and oversampling 2 (4 for a quality
+export), then render the note plus a release tail.  Trim the attack-to-sustain part
+into a `AkaoBank::SourcePcm` row:
+
+* `rootKey` = the baked key;
+* `sampleRate` = the target rate;
+* `loopStart` after the attack has reached the sustain portion, `loopEnd` = the end of
+  the sustain window, `looped=true` for a held note; bake a one-shot variant when the
+  target cannot loop or the patch is used for a drum hit;
+* level-normalise **per patch** by one documented constant (not per note) so the set
+  keeps the relative velocity of the FM voice; the target's NES/PSX mixer then applies
+  its own volume lane.
+
+**Where it lands.** Put the baked rows into `AkaoBank::sourcePcm` (already the exact
+source-domain PCM carrier) and map the original program to those rows in the target
+bank's `programMap`.  `GenesisVoiceKind::BakedFm` is the row tag.  The same renderer
+path is used for SNES BRR/PSX ADPCM recoding downstream; no new FM implementation is
+introduced.  The human-readable report for the conversion should state how many
+patches were baked, the sample count/bytes, and that looped NES one-shot constraints
+can make a held FM note decay as a sample (the NES has no sample loop).
+
+**Things the conversion deliberately does not promise.** Feedback/algorithm nuances
+above the rendered sampling rate, the 9-bit YM DAC, sub-frame LFO phase and key-scaled
+envelopes across keys outside the baked set are not recoverable from one PCM clip.
+The native Genesis target never pays this loss: it keeps the four-operator patch and
+the `hasFm` bit.

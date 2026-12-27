@@ -184,6 +184,14 @@ enum class AkaoVersion : std::uint8_t {
   // S-DSP engine, and there is no writer this round. The hardware predicate answers S-DSP:
   // the driver boots the echo (EVOL $B0/$50, MVOL $70) and plays the 8-voice SPC700.
   CapcomSnesV3 = 48,
+  // SEGA GENESIS / MEGA DRIVE FAMILY: YM2612 FM, SN76489 PSG, and the
+  // add-on chips handled by the same renderer (Sega CD RF5C164, 32X PWM).
+  // One version value keeps the hardware-family comparisons honest; the
+  // three catalogue rows name their target-specific budgets and labels.
+  Genesis = 49,
+  // KONAMI SNES (V1-V6) — Contra III, Dracula X, etc. (docs/252): Konami's proprietary SPC700
+  // driver. Not an AKAO version (family None); S-DSP hardware predicate answers true.
+  KonamiSnes = 50,
 };
 
 // WHICH VERSION SERIES A VALUE BELONGS TO. One predicate, so the range comparisons below cannot silently
@@ -224,6 +232,8 @@ enum class AkaoVersionFamily : std::uint8_t {
     case AkaoVersion::N64Mml:
     case AkaoVersion::JAudio:
     case AkaoVersion::CapcomSnesV3:
+    case AkaoVersion::KonamiSnes:
+    case AkaoVersion::Genesis:
       // Not AKAO at all (docs/100-105, docs/118, docs/121, docs/123, docs/134, docs/138, docs/194,
       // docs/237): their imported songs carry their own source bytes, so the family predicate answers
       // None and no AKAO capability comparison can accidentally treat them as AKAO.
@@ -253,6 +263,7 @@ enum class AkaoVersionFamily : std::uint8_t {
     case AkaoVersion::SuzukiSnes:
     case AkaoVersion::LufiaSnes:
     case AkaoVersion::CapcomSnesV3:
+    case AkaoVersion::KonamiSnes:
       return true;
     default:
       // The PlayStation/PS2/N64/IT/2A03 rows and Unknown.
@@ -544,6 +555,7 @@ enum class PlaybackEngine : std::uint8_t {
   N64Audio = 4,      // Nintendo 64 RSP audio engine: per-game note pools, VADPCM, AL aux-bus reverb
   SoftwareMixer = 5, // a host/software mixer: software channels, PCM samples, no fixed sample ceiling
   GcDsp = 6,         // GameCube/Wii DSP (AX): ADPCM4 voices, 44.1 kHz — the simulation engine (GcDspRenderer)
+  Genesis = 7,       // Sega Genesis family: YM2612 FM synthesis, PSG, RF5C164 / PWM PCM (GenesisRenderer)
 };
 
 // THE SAMPLE FORMAT AN ENGINE CAN SOUND WITHOUT A CONVERSION (docs/189 D189-4).
@@ -633,6 +645,13 @@ inline constexpr PlaybackProfile kSoftwareMixerPlayback{PlaybackEngine::Software
 inline constexpr PlaybackProfile kItPlayback{PlaybackEngine::SoftwareMixer,
                                              PlaybackSampleFormat::Pcm16, PlaybackReverb::None, 256,
                                              0, "IT software mixer", "dry", true};
+// SEGA GENESIS / MEGA DRIVE FAMILY: six YM2612 FM voices, four SN76489 PSG
+// voices, and the add-on chips (Sega CD RF5C164 eight voices, 32X PWM stereo).
+// The engine count is the largest hardware surface; the per-row DriverBudget
+// chooses how many cells that session's VU strip exposes.
+inline constexpr PlaybackProfile kGenesisPlayback{
+    PlaybackEngine::Genesis, PlaybackSampleFormat::Pcm16, PlaybackReverb::None, 20, 64u * 1024u,
+    "Genesis YM2612 + PSG", "dry", true};
 
 // THE USER'S MEMORY RULE AS A BUILD-TIME PIN: an engine that sounds in software declares NO fixed sample
 // ceiling (docs/189 D189-5). A future renderer may add its own intentional limit, but it may not inherit the
@@ -660,6 +679,7 @@ static_assert(kPsxSpuPlayback.rendererBuilt && kSpu2Playback.rendererBuilt,
     case AkaoVersion::Nes2A03: return kNesApuPlayback;
     case AkaoVersion::NdsSdat: return kSoftwareMixerPlayback;
     case AkaoVersion::ImpulseTracker: return kItPlayback;
+    case AkaoVersion::Genesis: return kGenesisPlayback;
     case AkaoVersion::SonySeqVab:
     case AkaoVersion::ToseSntp:
     case AkaoVersion::SquareSmdWds: return kPsxSpuPlayback; // PlayStation hardware engines
@@ -769,10 +789,21 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"ff4", "driver.title.ff4", AkaoVersion::SnesV1, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1991-07-19
 
+    // KONAMI N-SPC (docs/252): Super Castlevania IV (1991-10-31) and TMNT IV (1992-07-24).
+    // Uses Konami's derivative of Nintendo's Standard N-SPC driver (`NinSpcProfile::Konami`)
+    // with Konami LZSS ROM compression and resident SFX pointer tables.
+    {"konaminspc", "driver.title.konaminspc", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, false},  // SCIV 1991-10-31, TMNT IV 1992-07-24
+
     // THE LEGEND OF ZELDA: A LINK TO THE PAST (USA) — canonical 27-entry Standard N-SPC, 33 songs
     // across three IPL upload banks and 148 resident sound effects (`ninspc_alttp_rom`).
     {"alttp", "driver.title.alttp", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1991-11-21
+
+    // KONAMI SNES V1-V6 (docs/252): Contra III (1992-02-28) and Castlevania: Dracula X (1995-07-21).
+    // Konami's proprietary SPC700 driver with V1-V6 curve tables and resident SFX scanning.
+    {"konamisnes", "driver.title.konamisnes", AkaoVersion::KonamiSnes, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, false},  // Contra III 1992-02-28, Dracula X 1995-07-21
 
     // FF5 IS `Current` NOW, and the entry's own numbers were already right.
     //
@@ -1129,6 +1160,20 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // = 0`), played through `SoftwareMixerRenderer` rather than the PS1 SPU.
     {"it", "driver.title.it", AkaoVersion::ImpulseTracker, DriverStatus::Current,
      ChannelAllocation::LowestPriority, {64, 0u, 64}, false, false, false, false, false},
+
+    // =============================================================================================
+    // SEGA GENESIS / MEGA DRIVE FAMILY
+    // =============================================================================================
+    // Three target rows, one renderer.  The VU budget is the hardware surface the user asked
+    // for: Genesis = 6 YM2612 FM + 4 SN76489 PSG; Sega CD = those plus 8 RF5C164 PCM voices;
+    // 32X = 6 FM + 4 PSG + 2 PWM stereo channels.  The ARAM figures are informational sound
+    // memory, not a limit the renderer enforces (the engine keeps host-side PCM).
+    {"genesis", "driver.title.genesis", AkaoVersion::Genesis, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {10, 8u * 1024u, 10}, false, true},
+    {"segacd", "driver.title.segacd", AkaoVersion::Genesis, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {18, 64u * 1024u, 18}, false, true},
+    {"genesis32x", "driver.title.genesis32x", AkaoVersion::Genesis, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {12, 8u * 1024u, 12}, false, true},
 };
 
 // =============================================================================
@@ -1231,6 +1276,9 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
   if (driver.akaoVersion == AkaoVersion::N64Mml) return "N64";
   if (driver.akaoVersion == AkaoVersion::JAudio) return "GC";
   if (driver.akaoVersion == AkaoVersion::ImpulseTracker) return "PC";
+  if (driver.id == "genesis") return "GENESIS";
+  if (driver.id == "segacd") return "SEGA CD";
+  if (driver.id == "genesis32x") return "32X";
   return driver.budget.aramBytes >= 512u * 1024u ? "PSX" : "SNES/SFC";
 }
 
@@ -1261,7 +1309,8 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::NinSpcSpc700:
     case AkaoVersion::SuzukiSnes:
     case AkaoVersion::LufiaSnes:
-    case AkaoVersion::CapcomSnesV3: return "SFC/SNES";
+    case AkaoVersion::CapcomSnesV3:
+    case AkaoVersion::KonamiSnes: return "SFC/SNES";
     case AkaoVersion::V1_0:
     case AkaoVersion::V1_2:
     case AkaoVersion::V2:
@@ -1275,6 +1324,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::NdsSdat: return "NDS";
     case AkaoVersion::N64Mml: return "N64";
     case AkaoVersion::ImpulseTracker: return "PC";
+    case AkaoVersion::Genesis: return "SEGA";
     case AkaoVersion::Unknown: break;
   }
   return {};
@@ -1393,6 +1443,8 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::SuzukiSnes: return "SUZUKI SPC700";
     case AkaoVersion::LufiaSnes: return "NEVERLAND SPC700";
     case AkaoVersion::CapcomSnesV3: return "CAPCOM SPC700 (V3)";
+    case AkaoVersion::KonamiSnes: return "KONAMI SPC700";
+    case AkaoVersion::Genesis: return "SEGA GENESIS / MEGA DRIVE";
     case AkaoVersion::ImpulseTracker: return "IMPULSE TRACKER IT2";
     case AkaoVersion::Unknown: break;
   }
@@ -1432,6 +1484,8 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::SuzukiSnes: return "SUZUKI SPC700";
     case AkaoVersion::LufiaSnes: return "NEVERLAND SPC700";
     case AkaoVersion::CapcomSnesV3: return "CAPCOM SPC700 (V3)";
+    case AkaoVersion::KonamiSnes: return "KONAMI SPC700";
+    case AkaoVersion::Genesis: return "SEGA GENESIS / MEGA DRIVE";
     case AkaoVersion::ImpulseTracker: return "IMPULSE TRACKER IT2";
     case AkaoVersion::Unknown: break;
   }
@@ -1512,6 +1566,10 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     // session reaches the single `capcomv3` row instead of the ff7 fallback.
     {"mmx1", "capcomv3"},
     {"mmx2", "capcomv3"},
+    // KONAMI SNES (docs/252): both Konami N-SPC and Konami proprietary SPC700 target their own
+    // pending rows so no Konami session can fall back to ff7.
+    {"konaminspc", "konaminspc"},
+    {"konamisnes", "konamisnes"},
 };
 
 [[nodiscard]] constexpr std::string_view preferredOutputTargetForSource(

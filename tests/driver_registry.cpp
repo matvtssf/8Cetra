@@ -210,7 +210,8 @@ int main() {
       // THE THIRD AND FOURTH WORDS ARE "PS2" AND "N64": the ffx row is a second
       // PlayStation-class chip whose budget is real and DISTINCT (48 voices, 2 MiB), and N64
       // is 16 voices.
-      if (label != psx && label != snes && label != "PS2" && label != "N64" && label != "GC" && label != "PC") {
+      if (label != psx && label != snes && label != "PS2" && label != "N64" && label != "GC" &&
+          label != "PC" && label != "GENESIS" && label != "SEGA CD" && label != "32X") {
         onlyKnown = false;
       }
       if (label == psx) ++labelCount;
@@ -453,11 +454,12 @@ int main() {
   // reorder has to change this array on purpose, which is exactly what should be true of a list the user
   // asked to fix.
   constexpr const char* kExpectedOrder[] = {
-      "ff1",   "ff2",  "ff3",  "smw",  "actraiser", "ff4",   "ff5",  "lufia1", "smas",  "sd2",
+      "ff1",   "ff2",  "ff3",  "smw",  "actraiser", "ff4", "konaminspc", "alttp", "konamisnes", "ff5",  "lufia1", "smas",  "sd2",
       "actraiser2", "supermetroid", "ff6", "mmx2", "mmx1", "capcomv3", "lufia2", "ct", "sd3", "rd",
       "smrpg", "ff7", "xgpsx", "fftpsx",
       "ff5psx", "pe", "ff8", "ff6psx",
       "ctpsx", "ff9",  "ff1psx", "n64", "n64musyx", "ffx", "gc", "ff3ds",  "ff4ds", "ctds", "nds",   "it",
+      "genesis", "segacd", "genesis32x",
   };
   constexpr int kExpectedCount = static_cast<int>(sizeof(kExpectedOrder) / sizeof(kExpectedOrder[0]));
   Check(static_cast<int>(drivers().size()) == kExpectedCount,
@@ -481,7 +483,8 @@ int main() {
   };
   constexpr ExpectedSystem kExpectedSystems[] = {
       {"ff1", "NES"},       {"ff2", "NES"},         {"ff3", "NES"},
-      {"smw", "SFC/SNES"},  {"actraiser", "SFC/SNES"}, {"ff4", "SFC/SNES"},  {"ff5", "SFC/SNES"},
+      {"smw", "SFC/SNES"},  {"actraiser", "SFC/SNES"}, {"ff4", "SFC/SNES"},
+      {"konaminspc", "SFC/SNES"}, {"alttp", "SFC/SNES"}, {"konamisnes", "SFC/SNES"}, {"ff5", "SFC/SNES"},
       {"lufia1", "SFC/SNES"}, {"smas", "SFC/SNES"}, {"sd2", "SFC/SNES"},    {"actraiser2", "SFC/SNES"}, {"ff6", "SFC/SNES"},
       {"supermetroid", "SFC/SNES"}, {"mmx2", "SFC/SNES"}, {"mmx1", "SFC/SNES"}, {"capcomv3", "SFC/SNES"},
       {"lufia2", "SFC/SNES"}, {"ct", "SFC/SNES"},   {"sd3", "SFC/SNES"},    {"rd", "SFC/SNES"},   {"smrpg", "SFC/SNES"},
@@ -493,6 +496,7 @@ int main() {
       {"gc", "GC/Wii"},
       {"ff3ds", "NDS"},     {"ff4ds", "NDS"},       {"ctds", "NDS"},      {"nds", "NDS"},
       {"it", "PC"},
+      {"genesis", "SEGA"},  {"segacd", "SEGA"},     {"genesis32x", "SEGA"},
   };
   int systemsNamed = 0;
   for (const ExpectedSystem& expected : kExpectedSystems) {
@@ -788,7 +792,7 @@ int main() {
   // ---- WRITER CONTRACT COVERAGE (docs/189 items C/F): every writer's OWN answers must agree with its catalogue row,
   // and the declared engines must account for every writer. A writer whose `allocation()` disagrees with its row would
   // let the UI promise one voice rule while the encoder implements another.
-  int engineCounts[7] = {0, 0, 0, 0, 0, 0, 0};
+  int engineCounts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   for (const akseq::driver::OutputDriver* driver : outputDrivers) {
     if (driver == nullptr || driver->id().empty()) continue;
     const std::string id(driver->id());
@@ -808,15 +812,16 @@ int main() {
           (std::string("writer '") + id + "' is found by id in the registry").c_str());
     const PlaybackProfile profile = playbackProfileForDriver(id);
     const auto engineIndex = static_cast<std::size_t>(profile.engine);
-    if (engineIndex < 7) ++engineCounts[engineIndex];
+    if (engineIndex < 8) ++engineCounts[engineIndex];
   }
   int engineTotal = 0;
   for (const int count : engineCounts) engineTotal += count;
   Check(engineTotal == static_cast<int>(outputDrivers.size()),
         "every registered writer declares one of the documented playback engines");
-  std::printf("  declared engines: psx %d, spu2 %d, s-dsp %d, nes %d, n64 %d, software %d, gc dsp %d\n",
+  std::printf("  declared engines: psx %d, spu2 %d, s-dsp %d, nes %d, n64 %d, software %d, gc dsp %d, "
+              "genesis %d\n",
               engineCounts[0], engineCounts[1], engineCounts[2], engineCounts[3], engineCounts[4],
-              engineCounts[5], engineCounts[6]);
+              engineCounts[5], engineCounts[6], engineCounts[7]);
   for (const akseq::driver::InputDriver* driver : inputDrivers) {
     if (driver == nullptr || driver->id().empty()) continue;
     Check(akseq::driver::inputDriverById(driver->id()) == driver,

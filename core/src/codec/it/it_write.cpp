@@ -2317,7 +2317,9 @@ class SongBuilder {
     const bool capcomSdspEnvelope =
         hub_ != nullptr && articulation != nullptr &&
         (articulation->driverAdsr1 != 0 || articulation->driverGain != 0) &&
-        (hub_->provenance.sourceDriver == "mmx1" || hub_->provenance.sourceDriver == "mmx2");
+        (hub_->provenance.sourceDriver == "mmx1" || hub_->provenance.sourceDriver == "mmx2" ||
+         hub_->provenance.sourceDriver == "konamisnes" ||
+         hub_->provenance.sourceDriver == "konaminspc");
     if (capcomSdspEnvelope) {
       if (const std::array<std::uint8_t, 8>* hubFields = hubEnvelopeForProgram(program);
           hubFields != nullptr) {

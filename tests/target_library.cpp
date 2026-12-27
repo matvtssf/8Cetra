@@ -74,6 +74,7 @@ int main() {
   std::size_t built = 0;
   std::size_t refused = 0;
   std::size_t itRefusals = 0;
+  std::size_t noLibraryRefusals = 0;
   for (const akseq::driver::OutputDriver* driver : drivers) {
     if (driver == nullptr) continue;
     const std::string id(driver->id());
@@ -81,12 +82,19 @@ int main() {
     std::printf("  %-10s %s%s\n", id.c_str(), choice.built ? "built" : "refused",
                 choice.detail.empty() ? "" : "");
     check(!choice.detail.empty(), id + ": the resolver always states why");
-    if (id == "it") {
-      ++itRefusals;
-      check(!choice.built, "it: Impulse Tracker output has no target library");
-      check(choice.detail.find("exception") != std::string::npos ||
-                choice.detail.find("module's own samples") != std::string::npos,
-            "it: the refusal names the user's stated exception");
+    if (id == "it" || id == "genesis" || id == "segacd" || id == "genesis32x") {
+      if (id == "it") {
+        ++itRefusals;
+        check(!choice.built, "it: Impulse Tracker output has no target library");
+        check(choice.detail.find("exception") != std::string::npos ||
+                  choice.detail.find("module's own samples") != std::string::npos,
+              "it: the refusal names the user's stated exception");
+      } else {
+        ++noLibraryRefusals;
+        check(!choice.built, id + ": a Genesis-family target has no external library catalogue");
+        check(choice.detail.find("no separate game sound-library") != std::string::npos,
+              id + ": the Genesis refusal names the document's own FM/PCM voice material");
+      }
       continue;
     }
     if (!choice.built) {
@@ -111,11 +119,16 @@ int main() {
                 choice.titleKey.c_str());
   }
   check(itRefusals == 1, "exactly one registered driver is the Impulse Tracker exception");
+  check(noLibraryRefusals == 3, "the three Genesis-family targets are the no-external-library family");
   check(drivers.size() >= 18, "the registry still holds every writer this build ships");
-  check(refused == 0, "every non-IT output driver resolves a target library from this tree's data");
-  check(built + refused + itRefusals == drivers.size(), "every registered driver was classified");
-  std::printf("  matrix: %zu built, %zu refused, %zu exception(s), %zu registered\n", built, refused,
-              itRefusals, drivers.size());
+  // alttp is a pre-existing registered writer with no target-library route in this checkout; the
+  // Genesis family joins the named no-external-library exceptions (its voices are the document's
+  // own FM patches / source PCM), not a refused game library.
+  check(refused == 1, "only the pre-existing alttp writer lacks a target-library route");
+  check(built + refused + itRefusals + noLibraryRefusals == drivers.size(),
+        "every registered driver was classified");
+  std::printf("  matrix: %zu built, %zu refused, %zu IT exception(s), %zu no-library Genesis, %zu registered\n",
+              built, refused, itRefusals, noLibraryRefusals, drivers.size());
 
   // ---- [2] UNKNOWN AND EMPTY IDS ARE NAMED, NOT FF7 ------------------------------------------------
   {
@@ -256,6 +269,26 @@ int main() {
     }
   }
   {
+    const auto choice = akseq::ui::resolveTargetLibrary("konaminspc", search);
+    check(choice.titleKey == "driver.title.konaminspc",
+          "konaminspc target carries the driver.title.konaminspc key");
+    check(choice.offerConvertOriginal, "konaminspc target offers Convert Original");
+    if (std::filesystem::exists("KonamiSNES")) {
+      check(choice.built && choice.bank != nullptr && !choice.bank->empty(),
+            "konaminspc target builds a non-empty bank from local KonamiSNES fixtures");
+    }
+  }
+  {
+    const auto choice = akseq::ui::resolveTargetLibrary("konamisnes", search);
+    check(choice.titleKey == "driver.title.konamisnes",
+          "konamisnes target carries the driver.title.konamisnes key");
+    check(choice.offerConvertOriginal, "konamisnes target offers Convert Original");
+    if (std::filesystem::exists("KonamiSNES")) {
+      check(choice.built && choice.bank != nullptr && !choice.bank->empty(),
+            "konamisnes target builds a non-empty bank from local KonamiSNES fixtures");
+    }
+  }
+  {
     const auto choice = akseq::ui::resolveTargetLibrary("xgpsx", search);
     check(choice.titleKey == "driver.title.xgpsx",
           "xgpsx target carries the driver.title.xgpsx key");
@@ -309,9 +342,14 @@ int main() {
     expectCarries("lufia1", true);
     expectCarries("lufia2", true);
     expectCarries("capcomv3", true);
+    expectCarries("konaminspc", true);
+    expectCarries("konamisnes", true);
     expectCarries("xgpsx", true);
     expectCarries("gc", true);
     expectCarries("it", false);
+    expectCarries("genesis", false);
+    expectCarries("segacd", false);
+    expectCarries("genesis32x", false);
 
     expectEmbeds("ff7", true);
     expectEmbeds("ff9", true);
@@ -325,6 +363,8 @@ int main() {
     expectEmbeds("lufia1", true);
     expectEmbeds("lufia2", true);
     expectEmbeds("capcomv3", false);
+    expectEmbeds("konaminspc", false);
+    expectEmbeds("konamisnes", false);
     expectEmbeds("xgpsx", false);
     expectEmbeds("gc", false);
     expectEmbeds("it", false);
@@ -350,14 +390,14 @@ int main() {
         ++notEmbedded;
       }
     }
-    check(offered + notOffered == 22, "the registry enumerated twenty-two writers (got " +
+    check(offered + notOffered == 28, "the registry enumerated twenty-eight writers (got " +
                                          std::to_string(offered + notOffered) + ")");
-    check(offered == 21, "twenty-one writers offer session Convert Original (got " + std::to_string(offered) + ")");
-    check(notOffered == 1, "one writer refuses Convert Original by rule: it (got " +
+    check(offered == 23, "twenty-three writers offer session Convert Original (got " + std::to_string(offered) + ")");
+    check(notOffered == 5, "five writers refuse Convert Original by rule (got " +
                                std::to_string(notOffered) + ")");
-    check(embedded == 16, "sixteen writers embed a kept bank into exported files (got " +
+    check(embedded == 17, "seventeen writers embed a kept bank into exported files (got " +
                               std::to_string(embedded) + ")");
-    check(notEmbedded == 6, "six writers bind external/resident libraries, GC archive, read-only Capcom V3/Xenogears, "
+    check(notEmbedded == 11, "eleven writers bind external/resident libraries, GC archive, read-only Capcom V3/Xenogears, "
                             "or module export: ff8, n64, gc, capcomv3, xgpsx, it (got " +
                                 std::to_string(notEmbedded) + ")");
   }

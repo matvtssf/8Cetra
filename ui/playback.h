@@ -19,6 +19,7 @@
 #pragma once
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/snes/konami_to_akao.h"
 #include "akseq/codec/snes/lufia_to_akao.h"
 #include "akseq/codec/snes/mmx2_to_akao.h"
 #include "akseq/codec/snes/ninspc_to_akao.h"
@@ -366,6 +367,18 @@ class Playback {
   }
   [[nodiscard]] const std::vector<std::string>& mmx2BridgeTally() const {
     return mmx2BridgeTally_;
+  }
+  // THE KONAMI SNES (V1-V6) PLAYBACK BRIDGE (docs/252), the mmx2 bridge's contract.
+  void setKonamiSnesBridge(const akseq::codec::snes::KonamiSnesTargetOptions& options) {
+    konamiSnesBridge_ = options;
+  }
+  void clearKonamiSnesBridge() { konamiSnesBridge_.reset(); }
+  [[nodiscard]] const std::optional<akseq::codec::snes::KonamiSnesTargetOptions>&
+  konamiSnesBridge() const {
+    return konamiSnesBridge_;
+  }
+  [[nodiscard]] const std::vector<std::string>& konamiSnesBridgeTally() const {
+    return konamiSnesBridgeTally_;
   }
   // The prepared sequence's track count (0 when the Player was built from the caller's sequence unchanged)
   // and the bank's articulation count. Read by a check so "the bake ran" is a number rather than an
@@ -1336,6 +1349,8 @@ void triggerMetronomeClick(int sound);
   std::vector<std::string> lufiaBridgeTally_;
   std::optional<akseq::codec::snes::Mmx2TargetOptions> mmx2Bridge_;
   std::vector<std::string> mmx2BridgeTally_;
+  std::optional<akseq::codec::snes::KonamiSnesTargetOptions> konamiSnesBridge_;
+  std::vector<std::string> konamiSnesBridgeTally_;
   // THE PREPARED COPY HANDED TO THE PLAYER, when the target needed one (a SNES writer). Null for
   // ff7/ff8/ff9, whose Player is built from the caller's sequence exactly as before - that is what keeps
   // the PS1 paths byte-identical.

@@ -458,6 +458,7 @@ constexpr DriverInstrumentProfile kActraiser2 =
     makeProfile("actraiser2", false, kMelodicNinSpc, kMelodicNinSpc);
 constexpr DriverInstrumentProfile kSmw = makeProfile("smw", false, kMelodicNinSpc, kMelodicNinSpc);
 constexpr DriverInstrumentProfile kAlttp = makeProfile("alttp", false, kMelodicNinSpc, kMelodicNinSpc);
+constexpr DriverInstrumentProfile kKonamiNinSpc = makeProfile("konaminspc", false, kMelodicNinSpc, kMelodicNinSpc);
 // SUPER MARIO ALL-STARS (2026-10-25 audit round): the same Earlier dialect and the same instrument
 // table layout as Super Mario World, so the same methods row; the row exists because every
 // catalogue driver must have a profile and an All-Stars session is its own driver id.
@@ -595,6 +596,24 @@ constexpr DriverInstrumentProfile kIt = makeProfile(
             nativeData("IT instrument volume envelope (release segment)"),
             nativeData("IT instrument keyboard map (sample per key)")});
 
+// ---- SEGA GENESIS / MEGA DRIVE, SEGA CD, 32X -----------------------------------------------
+// YM2612 operator fields are native instrument data (all four operators, algorithm,
+// feedback and LFO), and the SN76489 / RF5C164 / PWM rows use the same sequence-level
+// volume/pan lanes.  There is no echo unit in the hardware: reverb is unsupported,
+// not silently dropped.  Genesis has no key-split instrument record.
+constexpr Methods kGenesisMethods{
+    baked("0xA3 Volume plus YM2612 operator total-level fields"),
+    baked("0xAA Pan plus YM2612 stereo bits in the FM patch"),
+    unsupportedWith("Genesis-family hardware has no reverb: the engine is dry"),
+    nativeData("YM2612 operator attack/decay/sustain/release fields"),
+    nativeData("YM2612 operator sustain-rate field"),
+    nativeData("YM2612 operator SSG-EG / sustain-mode fields"),
+    nativeData("YM2612 operator release-rate field"),
+    unsupportedWith("Genesis SMPS voices are single patches, not key-zoned multisamples")};
+constexpr DriverInstrumentProfile kGenesis = makeProfile("genesis", false, kGenesisMethods, kGenesisMethods);
+constexpr DriverInstrumentProfile kSegaCd = makeProfile("segacd", false, kGenesisMethods, kGenesisMethods);
+constexpr DriverInstrumentProfile kGenesis32x = makeProfile("genesis32x", false, kGenesisMethods, kGenesisMethods);
+
 // ---- NINTENDO 64: EAD AUDIOSEQ / MUSIC MACRO LANGUAGE (2026-11-08, docs/165-170) --------------------
 //
 // N64's own formats (docs/167 F6/F12, docs/165/166): the MML sequence has native volume / expression /
@@ -668,14 +687,18 @@ constexpr DriverInstrumentProfile kGc = makeProfile(
             nativeData("JAS drum volume oscillator (bank ENVT/OSCT)"),
             nativeData("IBNK percussion key records (PER2/Pmap)")});
 
+constexpr DriverInstrumentProfile kKonamiSnes = makeProfile(
+    "konamisnes", false, kMelodicNinSpc, kMelodicNinSpc);
+
 constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf1,    kFf2,
                                                  kFf3,    kFf4,     kFf5,    kFf6,    kMmx2,    kMmx1,    kCapcomV3,
+                                                 kKonamiSnes,
                                                  kCt,
                                                  kRd,     kFf5Psx,  kFf1Psx, kFf6Psx, kCtPsx,
                                                  kXgPsx,  kFftPsx, kPe,     kFfx,    kCtDs,   kFf3Ds,  kFf4Ds,
                                                  kNds,    kN64,     kMusyx,  kActraiser, kActraiser2, kSmw,
-                                                 kAlttp,  kSmas,    kSuperMetroid, kSd2, kSd3,    kSmrpg,  kLufia1, kLufia2, kIt,
-                                                 kGc};
+                                                 kAlttp,  kKonamiNinSpc, kSmas,    kSuperMetroid, kSd2, kSd3,    kSmrpg,  kLufia1, kLufia2, kIt,
+                                                 kGc,     kGenesis, kSegaCd,      kGenesis32x};
 
 constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexcept {
   for (const DriverInstrumentProfile& profile : kProfiles) {

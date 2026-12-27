@@ -468,6 +468,252 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
   for (int c = 0; c < 4; ++c) closeNote(c, end);
 }
 
+std::uint64_t endSample(const VgmFile& file) noexcept;
+
+void captureDac(const VgmFile& file, const GenesisImportOptions& options, Builder& builder) {
+  if (!options.includeDacStreams) return;
+  struct Point {
+    std::uint64_t sample = 0;
+    std::uint8_t value = 0;
+  };
+  std::vector<Point> points;
+  for (const VgmWrite& write : file.writes) {
+    if (write.kind == VgmWriteKind::Ym2612 && write.port == 0 && write.reg == 0x2A) {
+      points.push_back({write.sample, static_cast<std::uint8_t>(write.value & 0xFFu)});
+    }
+  }
+  const int track = builder.ensureTrack(config::GenesisVoiceKind::Dac, 5, "DAC", true);
+  int clipIndex = 0;
+  std::size_t first = 0;
+  while (first < points.size()) {
+    std::size_t last = first + 1;
+    while (last < points.size()) {
+      const std::uint64_t previous = points[last - 1].sample;
+      const std::uint64_t next = points[last].sample;
+      const std::uint64_t gap = next >= previous ? next - previous : 0;
+      if (gap > 64) break;
+      ++last;
+    }
+    const std::size_t count = last - first;
+    if (count >= 4) {
+      const std::uint64_t elapsedSamples =
+          points[last - 1].sample >= points[first].sample ? points[last - 1].sample - points[first].sample : 0;
+      const double step = count > 1 ? static_cast<double>(elapsedSamples) / static_cast<double>(count - 1) : 1.0;
+      const double rate = std::clamp(44100.0 / std::max(1.0, step), 1000.0, 96000.0);
+      std::vector<std::int16_t> pcm;
+      pcm.reserve(count);
+      for (std::size_t i = first; i < last; ++i) {
+        pcm.push_back(static_cast<std::int16_t>((static_cast<int>(points[i].value) - 128) * 256));
+      }
+      const std::string name = "DAC " + std::to_string(++clipIndex);
+      const int row = builder.addSampleRow(config::GenesisVoiceKind::Dac, std::move(pcm),
+                                           static_cast<std::uint32_t>(std::lround(rate)), 69, 0, 0, false, 5,
+                                           name, true);
+      const std::int32_t startTick = builder.tickAt(points[first].sample);
+      const std::int32_t duration = std::max(
+          1, static_cast<int>(std::llround(static_cast<double>(count) / rate * kTicksPerSecond)));
+      builder.addNote(track, startTick, duration, row, 69.0);
+    }
+    first = last;
+  }
+}
+
+void captureRf5c164(const VgmFile& file, const GenesisImportOptions& options, Builder& builder) {
+  if (!options.includeRf5c164 || !file.header.hasRf5c164()) return;
+  std::array<std::uint8_t, 65536> ram{};
+  std::array<std::uint8_t, 8> volume{};
+  std::array<std::uint8_t, 8> pan{};
+  std::array<std::uint16_t, 8> step{};
+  std::array<std::uint16_t, 8> loop{};
+  std::array<std::uint16_t, 8> startAddress{};
+  std::array<bool, 8> enabled{};
+  int currentChannel = 0;
+  bool masterEnabled = false;
+  std::uint32_t ramBankBase = 0;
+  const double chipRate = file.header.rf5c164Clock != 0
+                              ? static_cast<double>(file.header.rf5c164Clock) / 384.0
+                              : 32552.0833333333;
+
+  struct Active {
+    bool active = false;
+    std::uint64_t startSample = 0;
+    int row = -1;
+    double pitch = 69.0;
+  };
+  std::array<Active, 8> active{};
+  std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, bool, std::uint64_t>, int> rowCache;
+  auto trackFor = [&](int channel) {
+    return builder.ensureTrack(config::GenesisVoiceKind::Rf5c164, channel,
+                               "RF5C164 " + std::to_string(channel + 1));
+  };
+  auto closeChannel = [&](int channel, std::uint64_t atSample) {
+    Active& state = active[static_cast<std::size_t>(channel)];
+    if (!state.active) return;
+    const std::int32_t start = builder.tickAt(state.startSample);
+    const std::int32_t end = std::max(start + 1, builder.tickAt(atSample));
+    builder.addNote(trackFor(channel), start, end - start, state.row, state.pitch);
+    state.active = false;
+  };
+  auto startChannel = [&](int channel, std::uint64_t atSample) {
+    closeChannel(channel, atSample);
+    const int c = channel;
+    if (step[static_cast<std::size_t>(c)] == 0) return;
+    const std::uint32_t s = startAddress[static_cast<std::size_t>(c)];
+    if (s >= ram.size()) return;
+    std::uint32_t e = s;
+    while (e < ram.size() && ram[e] != 0xFF) ++e;
+    if (e <= s) return;
+    std::uint32_t l = loop[static_cast<std::size_t>(c)];
+    const bool looped = l >= s && l < e && ram[l] != 0xFF;
+    if (!looped) l = 0;
+    std::vector<std::int16_t> pcm;
+    pcm.reserve(e - s);
+    std::uint64_t hash = 1469598103934665603ull;
+    for (std::uint32_t address = s; address < e; ++address) {
+      const std::uint8_t byte = ram[address];
+      const int magnitude = static_cast<int>(byte & 0x7Fu) * 256;
+      const int value = (byte & 0x80u) != 0 ? magnitude : -magnitude;
+      pcm.push_back(static_cast<std::int16_t>(value));
+      hash ^= byte;
+      hash *= 1099511628211ull;
+    }
+    const auto key = std::make_tuple(s, e, l, looped, hash);
+    int row = -1;
+    const auto found = rowCache.find(key);
+    if (found != rowCache.end()) {
+      row = found->second;
+    } else {
+      row = builder.addSampleRow(
+          config::GenesisVoiceKind::Rf5c164, std::move(pcm),
+          static_cast<std::uint32_t>(std::lround(chipRate)), 69, l > s ? l - s : 0,
+          looped ? e - s : static_cast<std::uint32_t>(e - s), looped, c,
+          "RF5C164 " + std::to_string(c + 1) + " clip " + std::to_string(rowCache.size() + 1));
+      rowCache.emplace(key, row);
+    }
+    const double pitch = 69.0 + 12.0 *
+                                    std::log2(static_cast<double>(step[static_cast<std::size_t>(c)]) / 2048.0);
+    Active& state = active[static_cast<std::size_t>(c)];
+    state.active = true;
+    state.startSample = atSample;
+    state.row = row;
+    state.pitch = pitch;
+  };
+  auto syncAudible = [&](int channel, std::uint64_t atSample) {
+    const bool should = enabled[static_cast<std::size_t>(channel)] && masterEnabled;
+    Active& state = active[static_cast<std::size_t>(channel)];
+    if (should && !state.active) startChannel(channel, atSample);
+    else if (!should && state.active) closeChannel(channel, atSample);
+  };
+  auto applyGain = [&](int channel, std::uint64_t atSample) {
+    const int track = trackFor(channel);
+    builder.addVolume(track, builder.tickAt(atSample),
+                      static_cast<double>(volume[static_cast<std::size_t>(channel)]) / 255.0);
+    const int p = pan[static_cast<std::size_t>(channel)];
+    builder.addPan(track, builder.tickAt(atSample),
+                   std::clamp((static_cast<double>(p >> 4) - static_cast<double>(p & 0x0F)) / 15.0, -1.0, 1.0));
+  };
+
+  for (const VgmWrite& write : file.writes) {
+    if (write.kind == VgmWriteKind::Rf5c164Memory) {
+      for (std::size_t i = 0; i < write.bytes.size(); ++i) {
+        ram[(static_cast<std::size_t>(ramBankBase) + static_cast<std::size_t>(write.address) + i) & 0xFFFFu] =
+            write.bytes[i];
+      }
+      continue;
+    }
+    if (write.kind != VgmWriteKind::Rf5c164Register) continue;
+    const std::uint8_t reg = write.reg;
+    const std::uint8_t value = static_cast<std::uint8_t>(write.value & 0xFFu);
+    if (reg == 0x07) {
+      if ((value & 0x40u) != 0) currentChannel = value & 7u;
+      else ramBankBase = static_cast<std::uint32_t>(value & 0x0Fu) << 12;
+      const bool wasMaster = masterEnabled;
+      masterEnabled = (value & 0x80u) != 0;
+      if (wasMaster != masterEnabled) {
+        for (int c = 0; c < 8; ++c) syncAudible(c, write.sample);
+      }
+      continue;
+    }
+    if (reg == 0x08) {
+      const std::uint8_t writable = static_cast<std::uint8_t>(value ^ 0xFFu);
+      for (int c = 0; c < 8; ++c) {
+        const bool oldEnabled = enabled[static_cast<std::size_t>(c)];
+        enabled[static_cast<std::size_t>(c)] = (writable & (1u << c)) != 0;
+        if (oldEnabled != enabled[static_cast<std::size_t>(c)]) syncAudible(c, write.sample);
+      }
+      continue;
+    }
+    const int c = currentChannel;
+    if (c < 0 || c >= 8) continue;
+    switch (reg) {
+      case 0x00:
+        volume[static_cast<std::size_t>(c)] = value;
+        applyGain(c, write.sample);
+        break;
+      case 0x01:
+        pan[static_cast<std::size_t>(c)] = value;
+        applyGain(c, write.sample);
+        break;
+      case 0x02:
+        step[static_cast<std::size_t>(c)] = static_cast<std::uint16_t>((step[static_cast<std::size_t>(c)] & 0xFF00u) | value);
+        break;
+      case 0x03:
+        step[static_cast<std::size_t>(c)] = static_cast<std::uint16_t>((step[static_cast<std::size_t>(c)] & 0x00FFu) | (value << 8));
+        break;
+      case 0x04:
+        loop[static_cast<std::size_t>(c)] = static_cast<std::uint16_t>((loop[static_cast<std::size_t>(c)] & 0xFF00u) | value);
+        break;
+      case 0x05:
+        loop[static_cast<std::size_t>(c)] = static_cast<std::uint16_t>((loop[static_cast<std::size_t>(c)] & 0x00FFu) | (value << 8));
+        break;
+      case 0x06:
+        startAddress[static_cast<std::size_t>(c)] = static_cast<std::uint16_t>(value << 8);
+        // A driver often enables a channel first and only loads its sample RAM
+        // later; the start-address write after that load is its trigger.
+        syncAudible(c, write.sample);
+        break;
+      default:
+        break;
+    }
+  }
+  const std::uint64_t end = endSample(file);
+  for (int c = 0; c < 8; ++c) closeChannel(c, end);
+}
+
+void capturePwm(const VgmFile& file, const GenesisImportOptions& options, Builder& builder) {
+  if (!options.includePwm || !file.header.hasPwm() || file.banks[3].size() < 64) return;
+  const auto& bank = file.banks[3];
+  const std::size_t frames = bank.size() / 4;
+  if (frames < 16) return;
+  const double totalSeconds = static_cast<double>(file.header.totalSamples) / 44100.0;
+  double rate = totalSeconds > 0.0 ? static_cast<double>(frames) / totalSeconds : 22050.0;
+  if (!(rate >= 4000.0 && rate <= 96000.0)) rate = 22050.0;
+  std::vector<std::int16_t> left;
+  std::vector<std::int16_t> right;
+  left.reserve(frames);
+  right.reserve(frames);
+  for (std::size_t i = 0; i < frames; ++i) {
+    const std::uint8_t* p = bank.data() + i * 4;
+    left.push_back(static_cast<std::int16_t>(static_cast<std::uint16_t>(p[0]) |
+                                             (static_cast<std::uint16_t>(p[1]) << 8)));
+    right.push_back(static_cast<std::int16_t>(static_cast<std::uint16_t>(p[2]) |
+                                              (static_cast<std::uint16_t>(p[3]) << 8)));
+  }
+  const int leftTrack = builder.ensureTrack(config::GenesisVoiceKind::Pwm, 0, "32X PWM L");
+  const int rightTrack = builder.ensureTrack(config::GenesisVoiceKind::Pwm, 1, "32X PWM R");
+  builder.addPan(leftTrack, 0, -1.0);
+  builder.addPan(rightTrack, 0, 1.0);
+  const int leftRow = builder.addSampleRow(config::GenesisVoiceKind::Pwm, std::move(left),
+                                           static_cast<std::uint32_t>(std::lround(rate)), 69, 0, 0, false, 0,
+                                           "32X PWM L");
+  const int rightRow = builder.addSampleRow(config::GenesisVoiceKind::Pwm, std::move(right),
+                                            static_cast<std::uint32_t>(std::lround(rate)), 69, 0, 0, false, 1,
+                                            "32X PWM R");
+  const int duration = std::max(1, static_cast<int>(std::llround(frames / rate * kTicksPerSecond)));
+  builder.addNote(leftTrack, 0, duration, leftRow, 69.0);
+  builder.addNote(rightTrack, 0, duration, rightRow, 69.0);
+}
+
 std::uint64_t endSample(const VgmFile& file) noexcept {
   return file.header.totalSamples != 0 ? file.header.totalSamples : 1;
 }
@@ -731,9 +977,13 @@ base::Result<driver::ImportedSong> importGenesisVgmFile(
   }
   captureFm(file, options, builder);
   capturePsg(file, options, builder);
-  // Additional chip families are appended by their own capture functions below.
-  // (RF5C164, PWM sample stream and YM2612 DAC clips live in sibling helpers.)
-  return builder.finish(file, options, "genesis", report);
+  captureDac(file, options, builder);
+  captureRf5c164(file, options, builder);
+  capturePwm(file, options, builder);
+  std::string sourceFamily = "genesis";
+  if (file.header.hasPwm() || !file.banks[3].empty()) sourceFamily = "genesis32x";
+  if (file.header.hasRf5c164() || !file.banks[2].empty()) sourceFamily = "segacd";
+  return builder.finish(file, options, sourceFamily, report);
 }
 
 base::Result<driver::ImportedSong> importGenesisVgm(

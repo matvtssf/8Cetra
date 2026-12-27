@@ -21,6 +21,7 @@
 #include "akseq/play/spc_material.h"  // the shared snapshot -> S-DSP material join (sequencer and preview)
 #include "akseq/play/session_build.h"  // the ONE plan + native S-DSP session build (sequencer, preview and probe)
 #include "akseq/play/spu2_renderer.h"  // the PS2 SPU2 target's own engine (docs/189 P5, docs/122)
+#include "akseq/play/genesis_renderer.h"  // the Sega Genesis family's YM2612/PSG/RF5C164/PWM engine
 #include "akseq/play/bank_pcm_material.h"
 #include "akseq/config/driver.h"  // driverById/akaoVersionFamily: the pitch-range policy by source family
 #include "akseq/driver/driver.h"  // driverSupportsReverb: the reverb-hardware law by output driver
@@ -2579,7 +2580,9 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
        (declaredEngine == akseq::config::PlaybackEngine::GcDsp &&
         ((gcNativeMaterial_ != nullptr && !gcNativeMaterial_->samples.empty()) ||
          (bank_ != nullptr && !bank_->empty()))) ||
-       (declaredEngine == akseq::config::PlaybackEngine::Spu2 && bank_ != nullptr && !bank_->empty()));
+       (declaredEngine == akseq::config::PlaybackEngine::Spu2 && bank_ != nullptr && !bank_->empty()) ||
+       (declaredEngine == akseq::config::PlaybackEngine::Genesis && bank_ != nullptr &&
+        !bank_->articulations.empty()));
   std::unique_ptr<akseq::play::Player> retired = std::move(player_);
   const bool seamless = retired != nullptr && playing_.load(std::memory_order_relaxed) && deviceRunning() &&
                         !engineRenderRequested;
@@ -2894,6 +2897,22 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
           akseq::codec::snes::mmx2ToAkao(source, *mmx2Bridge_);
       if (!bridged.sequence.tracks.empty()) {
         mmx2BridgeTally_ = std::move(bridged.tally);
+        bridgedPlaybackCopy_ = true;
+        playbackSequence_ =
+            std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
+      }
+    }
+  }
+
+  // ---- THE KONAMI SNES (V1-V6) PLAYBACK BRIDGE (docs/252) ------------------------------------------
+  if (konamiSnesBridge_.has_value()) {
+    const akseq::codec::akao::Sequence& source =
+        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
+    if (source.driver == akseq::codec::akao::SourceDriver::KonamiSnes) {
+      akseq::codec::snes::KonamiSnesTargetSong bridged =
+          akseq::codec::snes::konamiSnesToAkao(source, *konamiSnesBridge_);
+      if (!bridged.sequence.tracks.empty()) {
+        konamiSnesBridgeTally_ = std::move(bridged.tally);
         bridgedPlaybackCopy_ = true;
         playbackSequence_ =
             std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
@@ -3776,7 +3795,8 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
       declaredEngine != akseq::config::PlaybackEngine::SoftwareMixer &&
       declaredEngine != akseq::config::PlaybackEngine::N64Audio &&
       declaredEngine != akseq::config::PlaybackEngine::GcDsp &&
-      declaredEngine != akseq::config::PlaybackEngine::Spu2) {
+      declaredEngine != akseq::config::PlaybackEngine::Spu2 &&
+      declaredEngine != akseq::config::PlaybackEngine::Genesis) {
     sdspEngineRefusal_ = "the selected output driver declares no native renderer engine";
     return;
   }
@@ -3821,6 +3841,50 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     sdspEngineBuildSummary_ = "plan source: " + planSource + "; plan " + std::to_string(planNotes) +
                               " note(s), " + std::to_string(plan.tracks.size()) + " track(s), length " +
                               std::to_string(plan.lengthTicks) + "; engine NES 2A03 APU";
+    for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
+    sdspEngine_ = std::move(engine);
+    pushTransientStateToEngine();
+    sdspAramUsage_ = SdspAramUsage{};
+    sdspSoundingMask_.store(0, std::memory_order_relaxed);
+    for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
+      sdspVoiceLevels_[slot].store(0, std::memory_order_relaxed);
+      sdspVoiceTracks_[slot].store(0xFF, std::memory_order_relaxed);
+    }
+    sdspDropped_.store(0, std::memory_order_relaxed);
+    sdspScratchLeft_.assign(8192, 0.0f);
+    sdspScratchRight_.assign(8192, 0.0f);
+    sdspScratchInterleaved_.assign(8192 * 2, 0);
+    sdspFrames_.store(0, std::memory_order_relaxed);
+    if (startFrame > 0) sdspSeekToFrame(startFrame);
+    return;
+  }
+  // THE GENESIS / MEGA DRIVE FAMILY RENDERER: the YM2612 four-operator synth,
+  // SN76489 PSG, and the Sega CD RF5C164 / 32X PWM sample channels.  Its
+  // material is the session bank (FM patches + source PCM), and the plan is
+  // the same hub plan every other native engine consumes.
+  if (declaredEngine == akseq::config::PlaybackEngine::Genesis) {
+    if (bank_ == nullptr || bank_->articulations.empty()) {
+      sdspEngineRefusal_ = "the Genesis renderer has no session bank material";
+      return;
+    }
+    akseq::play::GenesisRendererConfig genesisConfig;
+    genesisConfig.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
+    genesisConfig.oversample = 2;
+    genesisConfig.targetDriver = playbackTargetDriverId_;
+    auto engine = std::make_unique<akseq::play::GenesisRenderer>(genesisConfig, *bank_);
+    std::string engineError;
+    if (!engine->configureFromPlan(plan, &engineError)) {
+      sdspEngineRefusal_ = engineError;
+      return;
+    }
+    std::size_t planNotes = 0;
+    for (const akseq::play::ScheduleTrack& track : plan.tracks) planNotes += track.notes.size();
+    sdspEngineBuildSummary_ = "plan source: " + planSource + "; plan " + std::to_string(planNotes) +
+                              " note(s), " + std::to_string(plan.tracks.size()) + " track(s), length " +
+                              std::to_string(plan.lengthTicks) + "; engine Genesis YM2612 + PSG (" +
+                              std::to_string(engine->voiceCapacity()) + " VU cells); " +
+                              std::to_string(engine->plannedNotesWithVoice()) + "/" +
+                              std::to_string(engine->plannedNotes()) + " planned note(s) voiced";
     for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
     sdspEngine_ = std::move(engine);
     pushTransientStateToEngine();

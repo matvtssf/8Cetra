@@ -84,7 +84,8 @@ DocumentProjectionResult projectDocument(const codec::akao::Sequence& sequence,
   switch (sequence.driver) {
     case codec::akao::SourceDriver::NinSnes:
     case codec::akao::SourceDriver::SuzukiSnes:
-    case codec::akao::SourceDriver::CapcomSnes: {
+    case codec::akao::SourceDriver::CapcomSnes:
+    case codec::akao::SourceDriver::KonamiSnes: {
       SourceByteProjectionResult projection =
           projectSourceByteSequence(sequence, bank, sourceByteOptions(options));
       result.score = std::move(projection.score);

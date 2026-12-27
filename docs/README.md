@@ -289,3 +289,15 @@ Every factual claim in this dossier is tagged, because the difference between "t
 | **[V]** | **Verified** against a primary source. The source is cited inline. |
 | **[C]** | **Community claim** — from forums, wikis, or second-hand reports. Plausible, not authoritative. |
 | **[?]** | **To verify** — an explicit open question, listed so that it is not silently assumed. |
+
+## Sega Genesis family
+
+- **[250](250-genesis-vgm-fm-and-chip-metadata.md)** — landed VGM/VGZ + TFI core, the
+  YM2612 four-operator patch and TFI/exchange fields, the oversampled FM/PSG/RF5C164/PWM
+  renderer, the 6+4 / 6+4+8 / 6+4+2 VU profiles, and named remaining writer/ROM gaps.
+- **[251](251-sonic-family-rom-research.md)** — Sonic 1/2/3, Knuckles' Chaotix and Sonic
+  CD ROM/ISO research notes, SMPS flag families, SFX scanning plan, CDA/Streamed rules.
+
+## Konami SNES family
+
+- **[252](252-konami-snes-driver.md)** — Both Konami SNES SPC700 drivers: Konami N-SPC (`konaminspc`: Super Castlevania IV, TMNT IV) and Konami proprietary V1–V6 (`konamisnes`: Contra III, Castlevania: Dracula X), Konami LZSS compression, ROM upload scripts, and resident SFX tables. Facts sheet: [252-facts](252-konami-snes-driver-facts.md).

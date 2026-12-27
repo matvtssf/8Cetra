@@ -162,6 +162,9 @@ class InstrumentPanel : public QWidget {
   // The envelope PREVIEW's state, so a check can confirm the curve is the real generator rather than a
   // placeholder: a drawn curve with no points would look plausible and mean nothing.
   [[nodiscard]] QString envelopeSummary() const;
+  // Readback for the FM editor (visibility, operator count, and the values
+  // currently shown for the selected instrument).
+  [[nodiscard]] QString fmSectionSummary() const;
   // THE PER-INSTRUMENT GAIN READOUT (docs/193): the sentence shown for the selected FF4 instrument (empty for
   // every bank whose rows do not carry a measured GAIN rate), and the label update that shows/hides it. It
   // reads the bank's own `AkaoArticulation::gainRate`, so the readout and the data cannot disagree.
@@ -337,6 +340,12 @@ class InstrumentPanel : public QWidget {
   // (`Instrument::envelopes.present`), so no other format grows a section with nothing behind it.
   void buildEnvelopeSection(QWidget* details);
   void refreshEnvelopeSection();
+  // THE YM2612 FM INSTRUMENT EDITOR: all four operators' register fields and
+  // the shared algorithm / feedback / LFO fields, visible for a Genesis-family
+  // instrument (or when the running output target is one of the Genesis rows).
+  void buildFmSection(QWidget* details);
+  void refreshFmSection();
+  void onFmFieldEdited(int operatorIndex, int fieldIndex, int value);
   void onEnvelopePointAdded(int tick, int value);
   void onEnvelopePointMoved(int index, int tick, int value);
   void onEnvelopePointRemoved(int index);
@@ -431,6 +440,9 @@ class InstrumentPanel : public QWidget {
 
   // ---- THE TRACKER INSTRUMENT SECTION (docs/221) ------------------------------------------------
   QWidget* envelopeSection_ = nullptr;
+  QWidget* fmSection_ = nullptr;
+  std::array<ValueSpin*, 44> fmOperatorFields_{};
+  std::array<ValueSpin*, 6> fmGlobalFields_{};
   QLabel* trackerEnvelopeHeading_ = nullptr;
   QLabel* trackerEnvelopeHint_ = nullptr;
   class InstrumentEnvelopeCurve* trackerCurve_ = nullptr;

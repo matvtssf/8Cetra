@@ -1,4 +1,7 @@
 #include "akseq/codec/genesis/genesis_import.h"
+#include "akseq/codec/genesis/genesis_export.h"
+#include "akseq/codec/genesis/vgm.h"
+#include "akseq/project/project_file.h"
 #include "akseq/hub/document.h"
 #include "akseq/play/genesis_renderer.h"
 #include "akseq/play/hub_schedule.h"
@@ -110,10 +113,237 @@ std::size_t planNoteCount(const akseq::play::HubSchedule& plan) {
   return count;
 }
 
+void testSampleChips() {
+  namespace fs = std::filesystem;
+  struct Case {
+    const char* relative;
+    const char* family;
+    std::size_t minTracks;
+    std::size_t minNotes;
+    int expectedCapacity;
+  };
+  const Case cases[] = {
+      {"kc/03 - Door Into Summer.vgz", "genesis32x", 2, 500, 12},
+      {"scd/01 Palmtree Panic 'P' Mix.vgz", "segacd", 1, 50, 18},
+  };
+  for (const Case& item : cases) {
+    const fs::path path = fs::path(AKSEQ_SONIC_DIR) / item.relative;
+    if (!fs::exists(path)) {
+      std::cout << "SKIP " << item.relative << "\n";
+      continue;
+    }
+    akseq::codec::genesis::GenesisImportOptions options;
+    options.maxSeconds = 3.0;
+    akseq::codec::genesis::GenesisImportReport report;
+    auto imported = akseq::codec::genesis::importGenesisVgm(readBytes(path), options, &report);
+    std::cout << item.relative << ": family=" << report.sourceFamily
+              << " fmTracks=" << report.fmTracks << " psg=" << report.psgTracks
+              << " pwm=" << report.pwmTracks << " rf5cTracks=" << report.rf5c164Tracks
+              << " rf5cClips=" << report.rf5c164Clips << " dac=" << report.dacClips
+              << " patches=" << report.fmPatches << " notes=" << report.notes << "\n";
+    check(imported.ok(), std::string(item.relative) + " imports: " + imported.error.detail);
+    if (!imported.ok()) continue;
+    if (std::string(item.family) == "segacd") {
+      std::cout << "  tracks=" << imported.value.sequence.tracks.size() << " rows="
+                << imported.value.bank.genesisPatches.size() << "\n";
+      for (std::size_t t = 0; t < imported.value.sequence.tracks.size(); ++t) {
+        std::size_t notes = 0;
+        for (const auto& ev : imported.value.sequence.tracks[t].events) {
+          if (ev.category == akseq::codec::akao::Category::Note) ++notes;
+        }
+        std::cout << "    track " << t << " notes=" << notes << "\n";
+      }
+      for (std::size_t r = 0; r < imported.value.bank.genesisPatches.size(); ++r) {
+        if (imported.value.bank.genesisPatches[r].kind == akseq::config::GenesisVoiceKind::Rf5c164) {
+          std::cout << "    row " << r << " ch=" << imported.value.bank.genesisPatches[r].sourceChannel
+                    << " pcm=" << imported.value.bank.sourcePcm[r].pcm.size() << "\n";
+        }
+      }
+    }
+    check(report.sourceFamily == item.family, std::string(item.relative) + " source family");
+    check(imported.value.sequence.tracks.size() >= item.minTracks, "sample chip produces tracks");
+    check(report.notes >= static_cast<int>(item.minNotes), "sample chip produces notes");
+
+    akseq::hub::DocumentProjectionOptions projectionOptions;
+    projectionOptions.sourceDriver = item.family;
+    projectionOptions.sourceName = item.relative;
+    const auto projected =
+        akseq::hub::projectDocument(imported.value.sequence, &imported.value.bank, projectionOptions);
+    check(projected.projected, std::string("sample-chip hub projection: ") + projected.reason);
+    if (!projected.projected) continue;
+    const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(projected.score);
+    akseq::play::GenesisRendererConfig config;
+    config.sampleRate = 48000;
+    config.oversample = 2;
+    config.targetDriver = item.family;
+    akseq::play::GenesisRenderer renderer(config, imported.value.bank);
+    std::string error;
+    check(renderer.configureFromPlan(plan, &error), std::string(item.family) + " configures: " + error);
+    check(static_cast<int>(renderer.voiceCapacity()) == item.expectedCapacity,
+          std::string(item.family) + " VU capacity");
+    constexpr std::size_t kFrames = 24000;
+    std::vector<float> left(kFrames, 0.0f);
+    std::vector<float> right(kFrames, 0.0f);
+    renderer.render(left.data(), right.data(), kFrames);
+    double energy = 0.0;
+    double peak = 0.0;
+    for (std::size_t i = 0; i < kFrames; ++i) {
+      energy += static_cast<double>(left[i]) * left[i] + static_cast<double>(right[i]) * right[i];
+      peak = std::max(peak, std::max(std::abs(static_cast<double>(left[i])),
+                                     std::abs(static_cast<double>(right[i]))));
+    }
+    double rms = std::sqrt(energy / (2.0 * kFrames));
+    std::cout << "  render rms=" << rms << " peak=" << peak << " active="
+              << renderer.soundingVoiceCount() << "\n";
+    check(std::isfinite(rms) && rms > 1.0e-5, std::string(item.family) + " sample chip render is audible");
+    check(peak <= 1.0, std::string(item.family) + " sample chip output stays in range");
+  }
+}
+
+void testVgmRoundtrip() {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "s1" / "02 Green Hill Zone.vgz";
+  if (!fs::exists(path)) return;
+  akseq::codec::genesis::GenesisImportOptions options;
+  options.maxSeconds = 2.5;
+  auto imported = akseq::codec::genesis::importGenesisVgm(readBytes(path), options);
+  check(imported.ok(), "roundtrip source imports");
+  if (!imported.ok()) return;
+  akseq::hub::DocumentProjectionOptions projectionOptions;
+  projectionOptions.sourceDriver = "genesis";
+  const auto projected = akseq::hub::projectDocument(imported.value.sequence, &imported.value.bank,
+                                                     projectionOptions);
+  check(projected.projected, "roundtrip source projects");
+  if (!projected.projected) return;
+  const auto plan = akseq::play::scheduleFromHub(projected.score);
+  const auto exported = akseq::codec::genesis::exportGenesisVgm(plan, imported.value.bank,
+                                                                &imported.value.instrumentModel);
+  check(exported.ok(), "VGM export succeeds: " + exported.error.detail);
+  if (!exported.ok()) return;
+  check(exported.value.bytes.size() > 0x140, "VGM export has a header and command stream");
+  check(exported.value.bytes.size() >= 4 && exported.value.bytes[0] == 'V' &&
+            exported.value.bytes[1] == 'g' && exported.value.bytes[2] == 'm' &&
+            exported.value.bytes[3] == ' ',
+        "VGM export starts with the Vgm magic");
+  check(exported.value.fmNotes > 0, "VGM export wrote FM notes");
+  std::string parseError;
+  auto parsed = akseq::codec::genesis::parseVgm(exported.value.bytes, &parseError);
+  check(parsed.has_value(), "exported VGM parses: " + parseError);
+  if (!parsed.has_value()) return;
+  check(parsed->header.hasYm2612() && parsed->header.hasSn76489(), "exported VGM declares both chips");
+  check(parsed->writes.size() > 100, "exported VGM carries YM2612/PSG register traffic");
+  auto reimported = akseq::codec::genesis::importGenesisVgm(exported.value.bytes, options);
+  check(reimported.ok(), "exported VGM re-imports: " + reimported.error.detail);
+  if (reimported.ok()) {
+    std::cout << "VGM export roundtrip: bytes=" << exported.value.bytes.size()
+              << " fmNotes=" << exported.value.fmNotes << " psgNotes=" << exported.value.psgNotes
+              << " reimport tracks=" << reimported.value.sequence.tracks.size() << "\n";
+  }
+}
+
+void testProjectRoundtrip() {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "s1" / "02 Green Hill Zone.vgz";
+  if (!fs::exists(path)) return;
+  akseq::codec::genesis::GenesisImportOptions options;
+  options.maxSeconds = 1.2;
+  auto imported = akseq::codec::genesis::importGenesisVgm(readBytes(path), options);
+  check(imported.ok(), "project roundtrip source imports");
+  if (!imported.ok()) return;
+  akseq::project::Project project;
+  project.sequence = imported.value.sequence;
+  project.bank = imported.value.bank;
+  project.instrumentModel = imported.value.instrumentModel;
+  project.embedSamples = true;
+  std::string error;
+  auto bytes = akseq::project::encodeProject(project, &error);
+  check(bytes.has_value(), "Genesis project encodes: " + error);
+  if (!bytes.has_value()) return;
+  auto decoded = akseq::project::decodeProject(*bytes, &error);
+  check(decoded.has_value(), "Genesis project decodes: " + error);
+  if (!decoded.has_value()) return;
+  check(decoded->bank.genesisPatches.size() == project.bank.genesisPatches.size(),
+        "project keeps every Genesis voice row");
+  check(decoded->bank.sourcePcm.size() == project.bank.sourcePcm.size(),
+        "project keeps every Genesis source PCM row");
+  bool fmEqual = false;
+  for (std::size_t i = 0; i < decoded->bank.genesisPatches.size() &&
+                          i < project.bank.genesisPatches.size(); ++i) {
+    if (decoded->bank.genesisPatches[i].hasFm) {
+      fmEqual = decoded->bank.genesisPatches[i].fm == project.bank.genesisPatches[i].fm;
+      break;
+    }
+  }
+  check(fmEqual, "project keeps the full YM2612 FM operator patch");
+  bool modelFm = false;
+  for (std::size_t i = 0; i < decoded->instrumentModel.instruments.size() &&
+                          i < project.instrumentModel.instruments.size(); ++i) {
+    if (project.instrumentModel.instruments[i].hasFm) {
+      modelFm = decoded->instrumentModel.instruments[i].hasFm &&
+                decoded->instrumentModel.instruments[i].fmPatch ==
+                    project.instrumentModel.instruments[i].fmPatch;
+      break;
+    }
+  }
+  check(modelFm, "project keeps the editable FM instrument model");
+  check(decoded->bank.samples.empty() && decoded->bank.genesisPatches.size() > 0,
+        "a Genesis project bank survives the shared empty() check without SPU sample bytes");
+}
+
+void testSegaCdVgmRoundtrip() {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "scd" / "01 Palmtree Panic 'P' Mix.vgz";
+  if (!fs::exists(path)) return;
+  akseq::codec::genesis::GenesisImportOptions options;
+  options.maxSeconds = 1.0;
+  auto imported = akseq::codec::genesis::importGenesisVgm(readBytes(path), options);
+  check(imported.ok(), "Sega CD roundtrip source imports");
+  if (!imported.ok()) return;
+  akseq::hub::DocumentProjectionOptions projectionOptions;
+  projectionOptions.sourceDriver = "segacd";
+  const auto projected = akseq::hub::projectDocument(imported.value.sequence, &imported.value.bank,
+                                                     projectionOptions);
+  check(projected.projected, "Sega CD roundtrip source projects");
+  if (!projected.projected) return;
+  const auto plan = akseq::play::scheduleFromHub(projected.score);
+  const auto exported = akseq::codec::genesis::exportGenesisVgm(plan, imported.value.bank,
+                                                                &imported.value.instrumentModel);
+  check(exported.ok(), "Sega CD VGM export succeeds: " + exported.error.detail);
+  if (!exported.ok()) return;
+  check(exported.value.rf5c164Notes > 0, "Sega CD VGM export wrote RF5C164 notes");
+  std::string parseError;
+  auto parsed = akseq::codec::genesis::parseVgm(exported.value.bytes, &parseError);
+  check(parsed.has_value(), "Sega CD exported VGM parses: " + parseError);
+  if (!parsed.has_value()) return;
+  check(parsed->header.rf5c164Clock == 12500000, "Sega CD exported VGM declares the RF5C164 clock");
+  bool hasDataBlock = parsed->banks[2].size() == 65536;
+  bool hasCopy = false;
+  bool hasRegister = false;
+  for (const auto& write : parsed->writes) {
+    if (write.kind == akseq::codec::genesis::VgmWriteKind::Rf5c164Memory) hasCopy = true;
+    if (write.kind == akseq::codec::genesis::VgmWriteKind::Rf5c164Register) hasRegister = true;
+  }
+  check(hasDataBlock && hasCopy && hasRegister, "Sega CD VGM has PCM data block, 0x68 copy and registers");
+  akseq::codec::genesis::GenesisImportReport report;
+  auto reimported = akseq::codec::genesis::importGenesisVgm(exported.value.bytes, options, &report);
+  check(reimported.ok(), "Sega CD exported VGM re-imports: " + reimported.error.detail);
+  if (reimported.ok()) {
+    check(report.rf5c164Tracks > 0, "Sega CD re-import has RF5C164 tracks");
+    std::cout << "Sega CD VGM export roundtrip: bytes=" << exported.value.bytes.size()
+              << " rf5cNotes=" << exported.value.rf5c164Notes
+              << " tracks=" << report.rf5c164Tracks << " clips=" << report.rf5c164Clips
+              << " skipped=" << exported.value.skippedNotes << "\n";
+  }
+}
+
 }  // namespace
 
 int main() {
   testGreenHill();
+  testSampleChips();
+  testVgmRoundtrip();
+  testProjectRoundtrip();
+  testSegaCdVgmRoundtrip();
   if (failures != 0) {
     std::cerr << failures << " genesis render check(s) failed\n";
     return 1;

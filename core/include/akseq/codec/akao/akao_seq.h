@@ -263,6 +263,10 @@ enum class SourceDriver : std::uint8_t {
   // `raw = {durationRate, slurred}` carries the gate law's two inputs (gate = len*rate >> 8,
   // slurred = full length); transpose/octave are already baked into `key`.
   CapcomSnes = 5,
+  // KONAMI SNES V1-V6 — Contra III (V1), Madara 2 (V2), Pop'n Twinbee (V3), Ganbare Goemon 2-4
+  // (V4-V5), Castlevania: Dracula X / Animaniacs (V6). See docs/252-konami-snes-driver.md §252.4.
+  // `Event::raw` on notes carries {durationRate, slurred, isTie, velocity7, isPercussion}.
+  KonamiSnes = 6,
 };
 
 struct SequenceMarker {
@@ -499,6 +503,8 @@ struct Sequence {
   // hub projection (the native S-DSP path) and the playback bridge read it, so what the editor
   // plays and what an export sounds like agree (AGENTS.md section 16).
   std::uint8_t ninspcNoteCurve = 0;
+  // Konami SNES driver generation (1..6 = KonamiSnesVersion::V1..V6; 0 = not KonamiSnes).
+  std::uint8_t konamiVersion = 0;
   std::vector<Track> tracks;
   std::vector<std::string> diagnostics;
   std::size_t noteCount = 0;

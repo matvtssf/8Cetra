@@ -12,6 +12,8 @@
 // other laws in the reader's header so this projection and the playback bridge read the same
 // function (the native S-DSP path and the AKAO-shaped fallback must not disagree).
 #include "akseq/codec/snes/ninspc_spc.h"
+#include "akseq/codec/snes/konami_spc.h"
+#include "akseq/codec/snes/konami_to_akao.h"
 #include "akseq/codec/snes/mmx2_to_akao.h"  // mmx2VolumeScalarFor: the driver's own volume curve
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/chip/snes_gain.h"
@@ -54,6 +56,7 @@ const char* familyLabel(SourceDriver driver) noexcept {
     case SourceDriver::SuzukiSnes: return "suzuki";
     case SourceDriver::LufiaSnes: return "lufia";
     case SourceDriver::CapcomSnes: return "mmx2";
+    case SourceDriver::KonamiSnes: return "konamisnes";
     case SourceDriver::Nes: return "nes";
     case SourceDriver::Akao: return "akao";
   }
@@ -67,6 +70,7 @@ const char* familyNamespace(SourceDriver driver) noexcept {
     case SourceDriver::SuzukiSnes: return "suzuki";
     case SourceDriver::LufiaSnes: return "lufia";
     case SourceDriver::CapcomSnes: return "mmx2";
+    case SourceDriver::KonamiSnes: return "konamisnes";
     case SourceDriver::Nes: return "nes";
     case SourceDriver::Akao: return "akao";
   }
@@ -98,6 +102,12 @@ double tempoBpmFor(const Sequence& sequence, const codec::akao::Event& event) no
         return field == 0 ? 0.0 : 78.125 * (static_cast<double>(field) / 256.0);
       }
       return 0.0;
+    case SourceDriver::KonamiSnes: {
+      const auto ver = sequence.konamiVersion != 0
+                           ? static_cast<codec::snes::KonamiSnesVersion>(sequence.konamiVersion)
+                           : codec::snes::KonamiSnesVersion::V1;
+      return codec::snes::konamiBpmFor(ver, event.raw[0]);
+    }
     default:
       return 0.0;
   }
@@ -376,7 +386,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   score.provenance.nativeAnchor = options.nativeAnchor;
 
   if (driver != SourceDriver::NinSnes && driver != SourceDriver::SuzukiSnes &&
-      driver != SourceDriver::CapcomSnes) {
+      driver != SourceDriver::CapcomSnes && driver != SourceDriver::KonamiSnes) {
     result.report.push_back(label +
                             " projection: REFUSED - the source-byte adapter covers N-SPC, Suzuki and "
                             "Mega Man X2 documents; driver id " +
@@ -752,7 +762,18 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           }
           note.velocity = driver == SourceDriver::CapcomSnes
                               ? 1.0  // the driver has no velocity events: fixed 127
-                              : ninSpcVelocityGain(velocityIndex, isEarlierNinSpc, isRd1NinSpc);
+                              : (driver == SourceDriver::KonamiSnes
+                                     ? (event.velocity > 0
+                                            ? codec::snes::konamiSnesVolumeScalar(
+                                                  sequence.konamiVersion != 0
+                                                      ? static_cast<codec::snes::KonamiSnesVersion>(
+                                                            sequence.konamiVersion)
+                                                      : codec::snes::KonamiSnesVersion::V1,
+                                                  static_cast<std::uint8_t>(event.velocity)) /
+                                                  127.0
+                                            : 1.0)
+                                     : ninSpcVelocityGain(velocityIndex, isEarlierNinSpc,
+                                                          isRd1NinSpc));
           if (velocityIndex != 15 && driver != SourceDriver::CapcomSnes) ++velocityNotes;
           if (isPercussionHit && bank != nullptr) {
             const int drumIndex = event.key - 60;
@@ -890,6 +911,61 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           // the driver's own 17-point curve (the same scalar the bridge's 0xA3 operand uses),
           // pan is the biased byte's linear span, echo on/off is the reverb-send switch, and
           // tuning folds into the note pitch like the N-SPC law.
+          if (driver == SourceDriver::KonamiSnes && mn == "Volume" && event.operandBytes >= 1) {
+            HubControlPoint point;
+            point.tick = evTick;
+            point.param = HubLevelParam::Volume;
+            point.value = std::clamp(static_cast<double>(event.raw[0]) / 255.0, 0.0, 1.0);
+            track.controls.push_back(point);
+            ++controlPoints;
+            break;
+          }
+          if (driver == SourceDriver::KonamiSnes && mn == "Pan" && event.operandBytes >= 1) {
+            const auto ver = sequence.konamiVersion != 0
+                                 ? static_cast<codec::snes::KonamiSnesVersion>(sequence.konamiVersion)
+                                 : codec::snes::KonamiSnesVersion::V1;
+            const std::uint8_t midiPan = codec::snes::konamiSnesMidiPan(ver, event.raw[0]);
+            HubControlPoint point;
+            point.tick = evTick;
+            point.param = HubLevelParam::Pan;
+            point.value = std::clamp((static_cast<double>(midiPan) - 63.5) / 63.5, -1.0, 1.0);
+            track.controls.push_back(point);
+            ++controlPoints;
+            break;
+          }
+          if (driver == SourceDriver::KonamiSnes && mn == "ProgramChangeVol" &&
+              event.operandBytes >= 2) {
+            HubControlPoint point;
+            point.tick = evTick;
+            point.param = HubLevelParam::Volume;
+            point.value = std::clamp(static_cast<double>(event.raw[0]) / 255.0, 0.0, 1.0);
+            track.controls.push_back(point);
+            ++controlPoints;
+            const int prog = event.raw[1];
+            trackProgram = prog;
+            HubProgramChange pc;
+            pc.tick = evTick;
+            pc.program = prog;
+            std::size_t row = 0;
+            if (resolveBankRow(bank, prog, &row)) {
+              pc.instrumentId = instrumentNamespace + ":art:" + std::to_string(row);
+              ++resolvedPrograms;
+            } else {
+              ++unresolvedPrograms;
+            }
+            track.programs.push_back(std::move(pc));
+            ++programChanges;
+            break;
+          }
+          if (driver == SourceDriver::KonamiSnes && mn == "Echo" && event.operandBytes >= 1) {
+            HubControlPoint point;
+            point.tick = evTick;
+            point.param = HubLevelParam::ReverbSend;
+            point.value = (event.raw[0] != 0) ? 1.0 : 0.0;
+            track.controls.push_back(point);
+            ++controlPoints;
+            break;
+          }
           if (driver == SourceDriver::CapcomSnes && mn == "Volume" && event.operandBytes >= 1) {
             HubControlPoint point;
             point.tick = evTick;
@@ -1466,6 +1542,13 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     result.report.push_back(
         label + " projection: tempo uses the family law BPM = 78.125*(field/256), PPQN 48 "
                 "(docs/237 section 237.6)");
+  } else if (driver == SourceDriver::KonamiSnes) {
+    result.report.push_back(
+        label + " projection: velocity uses Konami V1 linear or V2-V6 VOL_TABLE "
+                "(docs/252 section 252.4)");
+    result.report.push_back(
+        label + " projection: tempo uses BPM = 60e6/(48*125*timerFreq)*(tempo/256), "
+                "timerFreq=32 (V1) or 64 (V2-V6)");
   } else {
     result.report.push_back(label + " projection: " + std::to_string(velocityNotes) +
                             " note(s) carry the note param's velocity nibble through the driver's 16-entry table "

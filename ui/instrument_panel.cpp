@@ -13,6 +13,7 @@
 #include "akseq/config/driver.h"                    // the destination modal lists every registered driver
 #include "akseq/config/instrument_catalog.h"        // the session driver's own source definition
 #include "akseq/export/instrument_export.h"
+#include "akseq/codec/genesis/tfi.h"
 #include "akseq/loc/loc.h"  // akseq::loc::tr — every user-visible word in this pane comes from the catalog
 
 #include <QApplication>
@@ -26,6 +27,7 @@
 #include <QFileInfo>
 #include <QFontMetrics>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QImage>
 #include <QLabel>
@@ -61,6 +63,14 @@ constexpr int kListColumnWidth = 260;
 // to their own hint (~150px) whatever the pane did; this is a width a real instrument name fits in, and
 // `ExpandingFieldsGrow` lets them take more when the pane has it.
 constexpr int kFieldMinWidth = 320;
+
+// YM2612 FM operator field ranges, in the order of the YM2612 register
+// fields shown by the Instruments tab's FM editor.  Index 0..10 is:
+// MUL, DT, TL, RS, AR, AM, DR, SR, SL, RR, SSG-EG.
+constexpr int kFmOperatorMin[11] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+constexpr int kFmOperatorMax[11] = {15, 7, 127, 3, 31, 1, 31, 31, 15, 15, 15};
+constexpr int kFmGlobalMin[6] = {0, 0, 0, 0, 0, 0};
+constexpr int kFmGlobalMax[6] = {7, 7, 1, 7, 3, 7};
 
 // THE SAME CORNER TEST the envelope pane applies to its knobs, applied here to a control that is SUPPOSED to
 // be a box: how many of the widget's four bounding-box corners differ from the colour at its own centre. The
@@ -698,6 +708,7 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   // instrument's own data and are written back into the exported module, so the tab edits the file, and
   // the initial cutoff/resonance are the instrument's IFC/IFR switch + values.
   buildEnvelopeSection(details);
+  buildFmSection(details);
 
   // ---- 4. THE SAMPLE VIEW, below the map. It owns the sample list in its own right-hand column and the
   // waveform under it; the old EnvelopePane that stood between them is gone (its eight read-only knobs are
@@ -849,6 +860,7 @@ void InstrumentPanel::setTheme(const Theme& theme) {
   rebuildKeyMapStrips();
   updateEnvelopePreview();
   refreshEnvelopeSection();
+  refreshFmSection();
   updateSummary();
 }
 
@@ -1511,6 +1523,7 @@ void InstrumentPanel::showInstrument(int row) {
     updateEnvelopePreview();
     refreshEnvelopeSection();
     refreshVibratoSection();
+    refreshFmSection();
     updateSummary();
     return;
   }
@@ -1602,6 +1615,7 @@ void InstrumentPanel::showInstrument(int row) {
   updateEnvelopePreview();
   refreshEnvelopeSection();
   refreshVibratoSection();
+  refreshFmSection();
   updateSummary();
 }
 
@@ -2209,6 +2223,221 @@ void InstrumentPanel::buildEnvelopeSection(QWidget* details) {
   connect(trackerResonanceUseButton_, &QToolButton::clicked, this, envelopeEdited);
 
   if (auto* layout = qobject_cast<QVBoxLayout*>(details->layout())) layout->addWidget(envelopeSection_);
+}
+
+void InstrumentPanel::buildFmSection(QWidget* details) {
+  fmSection_ = new QWidget(details);
+  auto* grid = new QGridLayout(fmSection_);
+  grid->setContentsMargins(0, metrics::kPadSmall, 0, metrics::kPadSmall);
+  grid->setHorizontalSpacing(6);
+  grid->setVerticalSpacing(3);
+  auto* heading = new QLabel(QString::fromStdString(akseq::loc::tr("instrument.fm.title")), fmSection_);
+  heading->setObjectName(QStringLiteral("panelHeader"));
+  grid->addWidget(heading, 0, 0, 1, 12);
+  auto* fmImport = new QToolButton(fmSection_);
+  fmImport->setText(QString::fromStdString(akseq::loc::tr("instrument.fm.import")));
+  fmImport->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.fm.import.hint")));
+  auto* fmExport = new QToolButton(fmSection_);
+  fmExport->setText(QString::fromStdString(akseq::loc::tr("instrument.fm.export")));
+  fmExport->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.fm.export.hint")));
+  grid->addWidget(fmImport, 0, 10, 1, 1);
+  grid->addWidget(fmExport, 0, 11, 1, 1);
+  connect(fmImport, &QToolButton::clicked, this, [this]() {
+    akseq::config::Instrument* instrument = selectedInstrumentMutable();
+    if (instrument == nullptr) return;
+    const QString path = QFileDialog::getOpenFileName(
+        this, QString::fromStdString(akseq::loc::tr("instrument.fm.import")), QString(),
+        QStringLiteral("TFI FM instrument (*.tfi)"));
+    if (path.isEmpty()) return;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+      emit statusMessage(QString::fromStdString(akseq::loc::tr("instrument.fm.import.failed")));
+      return;
+    }
+    const QByteArray bytes = file.readAll();
+    std::vector<std::uint8_t> raw(bytes.begin(), bytes.end());
+    std::string error;
+    auto patch = akseq::codec::genesis::parseTfi(raw, &error);
+    if (!patch.has_value()) {
+      emit statusMessage(QStringLiteral("TFI: %1").arg(QString::fromStdString(error)));
+      return;
+    }
+    instrument->fmPatch = *patch;
+    instrument->hasFm = true;
+    dirty_ = true;
+    refreshFmSection();
+    updateSummary();
+    emit statusMessage(QString::fromStdString(akseq::loc::tr("instrument.status.changed")));
+  });
+  connect(fmExport, &QToolButton::clicked, this, [this]() {
+    akseq::config::Instrument* instrument = selectedInstrumentMutable();
+    if (instrument == nullptr) return;
+    QString suggestion = QString::fromStdString(instrument->name);
+    if (suggestion.trimmed().isEmpty()) suggestion = QStringLiteral("instrument");
+    suggestion.replace(QRegularExpression(QStringLiteral("[\\\\/:*?\"<>|]")), QStringLiteral("_"));
+    const QString path = QFileDialog::getSaveFileName(
+        this, QString::fromStdString(akseq::loc::tr("instrument.fm.export")),
+        suggestion + QStringLiteral(".tfi"), QStringLiteral("TFI FM instrument (*.tfi)"));
+    if (path.isEmpty()) return;
+    QString finalPath = path;
+    if (!finalPath.endsWith(QStringLiteral(".tfi"), Qt::CaseInsensitive)) finalPath += QStringLiteral(".tfi");
+    QFile file(finalPath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+      emit statusMessage(QString::fromStdString(akseq::loc::tr("instrument.fm.export.failed")));
+      return;
+    }
+    const auto bytes = akseq::codec::genesis::writeTfi(instrument->hasFm
+                                                           ? instrument->fmPatch
+                                                           : instrument->fmPatch);
+    file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<qint64>(bytes.size()));
+    file.close();
+  });
+
+  static const char* const kGlobalKeys[6] = {
+      "instrument.fm.algorithm", "instrument.fm.feedback", "instrument.fm.lfo_enable",
+      "instrument.fm.lfo_rate", "instrument.fm.ams", "instrument.fm.pms"};
+  for (int i = 0; i < 6; ++i) {
+    auto* label = new QLabel(QString::fromStdString(akseq::loc::tr(kGlobalKeys[i])), fmSection_);
+    grid->addWidget(label, 1, i * 2);
+    auto* field = new ValueSpin(theme_, fmSection_);
+    field->configure(kFmGlobalMin[i], kFmGlobalMax[i], kFmGlobalMin[i], -1);
+    field->setMinimumWidth(52);
+    field->setChanged([this, i](int value) { onFmFieldEdited(-1, i, value); });
+    fmGlobalFields_[static_cast<std::size_t>(i)] = field;
+    grid->addWidget(field, 1, i * 2 + 1);
+  }
+
+  static const char* const kOperatorKeys[11] = {
+      "instrument.fm.op.mul", "instrument.fm.op.dt", "instrument.fm.op.tl", "instrument.fm.op.rs",
+      "instrument.fm.op.ar", "instrument.fm.op.am", "instrument.fm.op.dr", "instrument.fm.op.sr",
+      "instrument.fm.op.sl", "instrument.fm.op.rr", "instrument.fm.op.ssg"};
+  grid->addWidget(new QLabel(QStringLiteral("OP"), fmSection_), 2, 0);
+  for (int fieldIndex = 0; fieldIndex < 11; ++fieldIndex) {
+    auto* label = new QLabel(QString::fromStdString(akseq::loc::tr(kOperatorKeys[fieldIndex])), fmSection_);
+    label->setAlignment(Qt::AlignCenter);
+    grid->addWidget(label, 2, fieldIndex + 1);
+  }
+  for (int op = 0; op < 4; ++op) {
+    auto* opLabel = new QLabel(QStringLiteral("OP %1").arg(op + 1), fmSection_);
+    grid->addWidget(opLabel, 3 + op, 0);
+    for (int fieldIndex = 0; fieldIndex < 11; ++fieldIndex) {
+      auto* field = new ValueSpin(theme_, fmSection_);
+      field->configure(kFmOperatorMin[fieldIndex], kFmOperatorMax[fieldIndex], kFmOperatorMin[fieldIndex], -1);
+      field->setMinimumWidth(52);
+      field->setChanged([this, op, fieldIndex](int value) { onFmFieldEdited(op, fieldIndex, value); });
+      fmOperatorFields_[static_cast<std::size_t>(op * 11 + fieldIndex)] = field;
+      grid->addWidget(field, 3 + op, fieldIndex + 1);
+    }
+  }
+  grid->setColumnStretch(12, 1);
+  fmSection_->setVisible(false);
+  if (auto* layout = qobject_cast<QVBoxLayout*>(details->layout())) layout->addWidget(fmSection_);
+}
+
+void InstrumentPanel::refreshFmSection() {
+  if (fmSection_ == nullptr) return;
+  const akseq::config::Instrument* instrument = selectedInstrument();
+  const QString driver = runningDriverId();
+  const bool genesisTarget =
+      driver == QStringLiteral("genesis") || driver == QStringLiteral("segacd") ||
+      driver == QStringLiteral("genesis32x");
+  const bool show = instrument != nullptr && (instrument->hasFm || genesisTarget);
+  fmSection_->setVisible(show);
+  if (!show) return;
+  const bool wasLoading = loading_;
+  loading_ = true;
+  const akseq::config::FmPatch& patch = instrument->fmPatch;
+  fmGlobalFields_[0]->setValue(patch.algorithm);
+  fmGlobalFields_[1]->setValue(patch.feedback);
+  fmGlobalFields_[2]->setValue(patch.lfoEnabled ? 1 : 0);
+  fmGlobalFields_[3]->setValue(patch.lfoRate);
+  fmGlobalFields_[4]->setValue(patch.ams);
+  fmGlobalFields_[5]->setValue(patch.pms);
+  for (int op = 0; op < 4; ++op) {
+    const akseq::config::FmOperator& value = patch.operators[static_cast<std::size_t>(op)];
+    auto* fields = &fmOperatorFields_[static_cast<std::size_t>(op * 11)];
+    fields[0]->setValue(value.mul);
+    fields[1]->setValue(value.detune);
+    fields[2]->setValue(value.totalLevel);
+    fields[3]->setValue(value.rateScaling);
+    fields[4]->setValue(value.attackRate);
+    fields[5]->setValue(value.amplitudeModulation ? 1 : 0);
+    fields[6]->setValue(value.decayRate);
+    fields[7]->setValue(value.sustainRate);
+    fields[8]->setValue(value.sustainLevel);
+    fields[9]->setValue(value.releaseRate);
+    fields[10]->setValue(value.ssgEg);
+  }
+  loading_ = wasLoading;
+}
+
+void InstrumentPanel::onFmFieldEdited(int operatorIndex, int fieldIndex, int value) {
+  if (loading_) return;
+  akseq::config::Instrument* instrument = selectedInstrumentMutable();
+  if (instrument == nullptr) return;
+  config::FmPatch& patch = instrument->fmPatch;
+  if (operatorIndex < 0) {
+    switch (fieldIndex) {
+      case 0: patch.algorithm = static_cast<std::uint8_t>(value); break;
+      case 1: patch.feedback = static_cast<std::uint8_t>(value); break;
+      case 2: patch.lfoEnabled = value != 0; break;
+      case 3: patch.lfoRate = static_cast<std::uint8_t>(value); break;
+      case 4: patch.ams = static_cast<std::uint8_t>(value); break;
+      case 5: patch.pms = static_cast<std::uint8_t>(value); break;
+      default: return;
+    }
+  } else if (operatorIndex < 4 && fieldIndex >= 0 && fieldIndex < 11) {
+    config::FmOperator& op = patch.operators[static_cast<std::size_t>(operatorIndex)];
+    switch (fieldIndex) {
+      case 0: op.mul = static_cast<std::uint8_t>(value); break;
+      case 1: op.detune = static_cast<std::uint8_t>(value); break;
+      case 2: op.totalLevel = static_cast<std::uint8_t>(value); break;
+      case 3: op.rateScaling = static_cast<std::uint8_t>(value); break;
+      case 4: op.attackRate = static_cast<std::uint8_t>(value); break;
+      case 5: op.amplitudeModulation = value != 0; break;
+      case 6: op.decayRate = static_cast<std::uint8_t>(value); break;
+      case 7: op.sustainRate = static_cast<std::uint8_t>(value); break;
+      case 8: op.sustainLevel = static_cast<std::uint8_t>(value); break;
+      case 9: op.releaseRate = static_cast<std::uint8_t>(value); break;
+      case 10: op.ssgEg = static_cast<std::uint8_t>(value); break;
+      default: return;
+    }
+  } else {
+    return;
+  }
+  instrument->hasFm = true;
+  dirty_ = true;
+  updateSummary();
+  emit statusMessage(QString::fromStdString(akseq::loc::tr("instrument.status.changed")));
+}
+
+QString InstrumentPanel::fmSectionSummary() const {
+  if (fmSection_ == nullptr) return QStringLiteral("fm: absent");
+  const akseq::config::Instrument* instrument = selectedInstrument();
+  if (instrument == nullptr) return QStringLiteral("fm: no selection");
+  QString out = QStringLiteral("fm: visible=%1 hasFm=%2 operators=%3 algorithm=%4 feedback=%5")
+                    .arg(fmSection_->isVisible() ? 1 : 0)
+                    .arg(instrument->hasFm ? 1 : 0)
+                    .arg(4)
+                    .arg(instrument->fmPatch.algorithm)
+                    .arg(instrument->fmPatch.feedback);
+  for (int op = 0; op < 4; ++op) {
+    const auto& value = instrument->fmPatch.operators[static_cast<std::size_t>(op)];
+    out += QStringLiteral(" | op%1 mul=%2 dt=%3 tl=%4 rs=%5 ar=%6 am=%7 dr=%8 sr=%9 sl=%10 rr=%11 ssg=%12")
+               .arg(op + 1)
+               .arg(value.mul)
+               .arg(value.detune)
+               .arg(value.totalLevel)
+               .arg(value.rateScaling)
+               .arg(value.attackRate)
+               .arg(value.amplitudeModulation ? 1 : 0)
+               .arg(value.decayRate)
+               .arg(value.sustainRate)
+               .arg(value.sustainLevel)
+               .arg(value.releaseRate)
+               .arg(value.ssgEg);
+  }
+  return out;
 }
 
 akseq::config::TrackerEnvelope* InstrumentPanel::currentTrackerEnvelope() {
@@ -3002,6 +3231,7 @@ void InstrumentPanel::setOutputDriverId(const std::string& driverId) {
   } else {
     updateInstrumentTuningWidgets();
   }
+  refreshFmSection();
   updateSummary();
 }
 

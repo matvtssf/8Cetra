@@ -94,7 +94,8 @@ void sdspPanGains(double rawPan, std::string_view sourceDriver, double* leftOut,
   const double pan = std::clamp(rawPan, -1.0, 1.0);
   if (sourceDriver == "ninspc" || sourceDriver == "n-spc" || sourceDriver == "actraiser" ||
       sourceDriver == "actraiser2" || sourceDriver == "smw" || sourceDriver == "smas" ||
-      sourceDriver == "alttp" || sourceDriver == "supermetroid") {
+      sourceDriver == "alttp" || sourceDriver == "supermetroid" ||
+      sourceDriver == "konaminspc") {
     constexpr std::array<double, 21> kNinSpcPanTable = {
         0.0 / 127.0,   1.0 / 127.0,   3.0 / 127.0,   7.0 / 127.0,   13.0 / 127.0,  21.0 / 127.0,  30.0 / 127.0,
         41.0 / 127.0,  52.0 / 127.0,  66.0 / 127.0,  81.0 / 127.0,  94.0 / 127.0,  103.0 / 127.0, 110.0 / 127.0,
@@ -109,6 +110,12 @@ void sdspPanGains(double rawPan, std::string_view sourceDriver, double* leftOut,
     const double rightPos = (1.0 + pan) * 10.0;
     *leftOut = evalPanTable(20.0 - rightPos);
     *rightOut = evalPanTable(rightPos);
+    return;
+  }
+  if (sourceDriver == "konamisnes") {
+    // Hub pan for KonamiSnes is already mapped through the version's pan table (`konamiSnesMidiPan`).
+    *leftOut = 0.5 * (1.0 - pan);
+    *rightOut = 0.5 * (1.0 + pan);
     return;
   }
   if (sourceDriver == "suzuki" || sourceDriver == "sd3" || sourceDriver == "smrpg") {

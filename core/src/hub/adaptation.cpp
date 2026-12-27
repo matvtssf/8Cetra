@@ -1318,6 +1318,7 @@ enum class HardwareTier : int {
   N64 = 4,       // N64 RSP (ROM-backed, note pool, VADPCM)
   Ps2 = 4,       // PS2 SPU2 (48 voices, 2 MiB RAM, PSX ADPCM)
   GameCube = 5,  // GameCube / Wii DSP (64+ voices, 16 MiB ARAM, polyphonic tracks, ADPCM4)
+  Genesis = 3,   // Genesis / Mega Drive family (FM + PSG + optional CD / 32X chips)
   Host = 6,      // Software mixer / PC / MIDI / IT / NDS (unlimited voices/RAM)
 };
 
@@ -1333,6 +1334,7 @@ enum class HardwareTier : int {
       case config::PlaybackEngine::Spu2: return HardwareTier::Ps2;
       case config::PlaybackEngine::GcDsp: return HardwareTier::GameCube;
       case config::PlaybackEngine::SoftwareMixer: return HardwareTier::Host;
+      case config::PlaybackEngine::Genesis: return HardwareTier::Genesis;
     }
   }
   if (lower == "nes" || lower == "ff1" || lower == "ff2" || lower == "ff3") {
@@ -1357,6 +1359,10 @@ enum class HardwareTier : int {
   if (lower == "midi" || lower == "mid" || lower == "it" || lower == "sf2" ||
       lower == "nds" || lower == "nitro" || lower == "2sf") {
     return HardwareTier::Host;
+  }
+  if (lower == "genesis" || lower == "segacd" || lower == "genesis32x" || lower == "md" ||
+      lower == "mega-drive" || lower == "32x") {
+    return HardwareTier::Genesis;
   }
   return HardwareTier::Unknown;
 }

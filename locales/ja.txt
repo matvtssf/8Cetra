@@ -543,6 +543,9 @@ driver.title.ct = クロノ・トリガー (V4-CT)
 #. 変換され、エンベロープはシーケンスに焼き込まれます)、モデルはモジュールとして書き出せます。
 #. ユーザーが名前を挙げて依頼した形式で、リバーブは使用しません。
 driver.title.it = インパルス・トラッカー (IT2)
+driver.title.genesis = セガ メガドライブ
+driver.title.segacd = セガCD
+driver.title.genesis32x = セガ32X
 #. Radical Dreamers (2026-10-24, docs/137): AKAO SNES V4 の BSGAME マイナーバージョンです。スクウェアの
 #. サテラビュー系タイトル共通のプロファイル (ドライバー、ARAM ベース $2424、DT の vcmd 長テーブル、BS イベント
 #. マップ) を持ち、専用の入力リーダーと専用の .spc ライターを持ちます。RD セッションの出力先は `rd` で、
@@ -576,6 +579,8 @@ driver.title.smrpg = スーパーマリオRPG
 driver.title.mmx2 = ロックマンX2 (カプコンV3)
 driver.title.mmx1 = ロックマンX (カプコンV3)
 driver.title.capcomv3 = カプコンSNES V3 (ロックマンXシリーズ)
+driver.title.konaminspc = コナミ N-SPC (悪魔城ドラキュラ / タートルズ)
+driver.title.konamisnes = コナミ SPC700 (魂斗羅スピリッツ / 悪魔城ドラキュラXX)
 driver.title.lufia1 = エストポリス伝記
 driver.title.lufia2 = エストポリス伝記II
 driver.title.smw = スーパーマリオワールド (N-SPC)
@@ -2842,3 +2847,27 @@ song.value.reverb.banjoTooieMode = 乾湿は等パワークロスフェード: C
 export.midi.percussion = パーカッション
 export.midi.percussion.drumChannel = チャンネル10、1つのキット (General MIDI)
 export.midi.percussion.trackChannels = 各キットをそれぞれのチャンネルに保つ
+instrument.fm.title = YM2612 FM インストゥルメント
+instrument.fm.algorithm = アルゴリズム
+instrument.fm.feedback = フィードバック
+instrument.fm.lfo_enable = LFO
+instrument.fm.lfo_rate = LFO レート
+instrument.fm.ams = AMS
+instrument.fm.pms = PMS
+instrument.fm.op.mul = MUL
+instrument.fm.op.dt = DT
+instrument.fm.op.tl = TL
+instrument.fm.op.rs = RS
+instrument.fm.op.ar = AR
+instrument.fm.op.am = AM
+instrument.fm.op.dr = DR
+instrument.fm.op.sr = SR
+instrument.fm.op.sl = SL
+instrument.fm.op.rr = RR
+instrument.fm.op.ssg = SSG
+instrument.fm.import = TFI を読み込む
+instrument.fm.import.hint = 42 バイトの TFI FM インストゥルメントを選択中のジェネシス音色に読み込みます
+instrument.fm.export = TFI を書き出す
+instrument.fm.export.hint = 選択中のジェネシス FM 音色を 42 バイトの TFI インストゥルメントとして保存します
+instrument.fm.import.failed = TFI ファイルを読み込めませんでした
+instrument.fm.export.failed = TFI ファイルを書き込めませんでした

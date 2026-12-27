@@ -49,7 +49,8 @@ namespace {
 // 3: Lossless session chunks: embedSamples manifest bit 32, SBNK (source bank), SMPL (GC/Wii native PCM),
 // N64B (N64 native PCM), SESS (mixer/transport/flags state map), BASE (unarranged lossless hub+sequence).
 // Version-1 and version-2 project files continue to load cleanly with embedSamples defaulted to true.
-constexpr std::uint32_t kProjectVersion = 3;
+// v4: YM2612 FM patches and Genesis family bank material (docs/250).
+constexpr std::uint32_t kProjectVersion = 4;
 constexpr std::size_t kMaxChunkCount = 32;
 constexpr std::size_t kMaxStringBytes = 1u << 24;
 constexpr std::uint64_t kMaxChunkBytes = 1ull << 31;
@@ -559,7 +560,58 @@ bool writeArtCount(Writer& out, std::size_t count) {
   return true;
 }
 
-void writeBank(Writer& out, const play::AkaoBank& bank) {
+void writeFmPatch(Writer& out, const config::FmPatch& patch) {
+  for (const config::FmOperator& op : patch.operators) {
+    out.u8(op.mul);
+    out.u8(op.detune);
+    out.u8(op.totalLevel);
+    out.u8(op.rateScaling);
+    out.u8(op.attackRate);
+    out.u8(op.decayRate);
+    out.u8(op.sustainRate);
+    out.u8(op.releaseRate);
+    out.u8(op.sustainLevel);
+    out.u8(op.ssgEg);
+    out.b(op.amplitudeModulation);
+  }
+  out.u8(patch.algorithm);
+  out.u8(patch.feedback);
+  out.b(patch.lfoEnabled);
+  out.u8(patch.lfoRate);
+  out.u8(patch.ams);
+  out.u8(patch.pms);
+}
+
+bool readFmPatch(Reader& in, config::FmPatch& patch) {
+  for (config::FmOperator& op : patch.operators) {
+    op.mul = in.u8();
+    op.detune = in.u8();
+    op.totalLevel = in.u8();
+    op.rateScaling = in.u8();
+    op.attackRate = in.u8();
+    op.decayRate = in.u8();
+    op.sustainRate = in.u8();
+    op.releaseRate = in.u8();
+    op.sustainLevel = in.u8();
+    op.ssgEg = in.u8();
+    op.amplitudeModulation = in.b();
+  }
+  patch.algorithm = in.u8();
+  patch.feedback = in.u8();
+  patch.lfoEnabled = in.b();
+  patch.lfoRate = in.u8();
+  patch.ams = in.u8();
+  patch.pms = in.u8();
+  if (!in.ok) return false;
+  patch.algorithm &= 7u;
+  patch.feedback &= 7u;
+  patch.lfoRate &= 7u;
+  patch.ams &= 3u;
+  patch.pms &= 7u;
+  return true;
+}
+
+void writeBank(Writer& out, const play::AkaoBank& bank, std::uint32_t version) {
   out.u16(bank.id);
   out.u32(bank.spuDest);
   out.u32(bank.sampleOffsetInImage);
@@ -635,9 +687,37 @@ void writeBank(Writer& out, const play::AkaoBank& bank) {
   out.u64(bank.percussionRows);
   out.u64(bank.percussionFirstRow);
   out.b(bank.programMapIsPerSong);
+  if (version >= 4) {
+    // GENESIS FAMILY: voice-class / FM patch metadata and raw PCM source rows.
+    out.u32(static_cast<std::uint32_t>(bank.genesisPatches.size()));
+    for (const config::GenesisPatch& patch : bank.genesisPatches) {
+      out.u8(static_cast<std::uint8_t>(patch.kind));
+      out.b(patch.hasFm);
+      writeFmPatch(out, patch.fm);
+      out.u8(patch.psgNoiseControl);
+      out.u8(patch.psgEnvelope);
+      out.i32(patch.sourceChannel);
+    }
+    out.u32(static_cast<std::uint32_t>(bank.sourcePcm.size()));
+    for (const play::AkaoBank::SourcePcm& pcm : bank.sourcePcm) {
+      out.u32(static_cast<std::uint32_t>(pcm.pcm.size()));
+      for (const std::int16_t sample : pcm.pcm) out.u16(static_cast<std::uint16_t>(sample));
+      out.u32(pcm.loopStart);
+      out.u32(pcm.loopEnd);
+      out.b(pcm.looped);
+      out.b(pcm.pingPong);
+      out.u32(pcm.sustainStart);
+      out.u32(pcm.sustainEnd);
+      out.b(pcm.sustainLooped);
+      out.b(pcm.pingPongSustain);
+      out.u32(pcm.sampleRate);
+      out.i32(pcm.rootKey);
+      out.i32(pcm.tuneCents);
+    }
+  }
 }
 
-bool readBank(Reader& in, play::AkaoBank& bank) {
+bool readBank(Reader& in, play::AkaoBank& bank, std::uint32_t version) {
   bank.id = in.u16();
   bank.spuDest = in.u32();
   bank.sampleOffsetInImage = in.u32();
@@ -781,6 +861,58 @@ bool readBank(Reader& in, play::AkaoBank& bank) {
   bank.percussionRows = static_cast<std::size_t>(in.u64());
   bank.percussionFirstRow = static_cast<std::size_t>(in.u64());
   bank.programMapIsPerSong = in.b();
+  if (!in.ok) return false;
+  // A v1-v3 payload ends exactly here; a newer payload has the Genesis tail.
+  // Reading it when bytes remain keeps a version-only downgrade readable too.
+  if (version >= 4 || !in.atEnd()) {
+    const std::uint32_t patchCount = in.u32();
+    if (!in.ok || patchCount > 1000000 || !in.canFit(patchCount, 61)) {
+      in.ok = false;
+      in.error = "Malformed project: implausible Genesis patch count";
+      return false;
+    }
+    bank.genesisPatches.resize(patchCount);
+    for (config::GenesisPatch& patch : bank.genesisPatches) {
+      const std::uint8_t kind = in.u8();
+      patch.kind = kind <= static_cast<std::uint8_t>(config::GenesisVoiceKind::Dac)
+                       ? static_cast<config::GenesisVoiceKind>(kind)
+                       : config::GenesisVoiceKind::Fm;
+      patch.hasFm = in.b();
+      if (!readFmPatch(in, patch.fm)) return false;
+      patch.psgNoiseControl = in.u8();
+      patch.psgEnvelope = in.u8();
+      patch.sourceChannel = in.i32();
+    }
+    const std::uint32_t pcmCount = in.u32();
+    if (!in.ok || pcmCount > 1000000) {
+      in.ok = false;
+      in.error = "Malformed project: implausible Genesis PCM row count";
+      return false;
+    }
+    bank.sourcePcm.resize(pcmCount);
+    for (play::AkaoBank::SourcePcm& pcm : bank.sourcePcm) {
+      const std::uint32_t frames = in.u32();
+      if (!in.ok || frames > 100000000u || !in.canFit(frames, 2)) {
+        in.ok = false;
+        in.error = "Malformed project: implausible Genesis PCM frame count";
+        return false;
+      }
+      pcm.pcm.resize(frames);
+      for (std::int16_t& sample : pcm.pcm) sample = static_cast<std::int16_t>(in.u16());
+      pcm.loopStart = in.u32();
+      pcm.loopEnd = in.u32();
+      pcm.looped = in.b();
+      pcm.pingPong = in.b();
+      pcm.sustainStart = in.u32();
+      pcm.sustainEnd = in.u32();
+      pcm.sustainLooped = in.b();
+      pcm.pingPongSustain = in.b();
+      pcm.sampleRate = in.u32();
+      pcm.rootKey = in.i32();
+      pcm.tuneCents = in.i32();
+      if (!in.ok) return false;
+    }
+  }
   return in.ok;
 }
 
@@ -795,7 +927,7 @@ void writeEnvelope(Writer& out, const config::InstrumentEnvelope& envelope) {
   out.i32(envelope.releaseRate);
 }
 
-void writeModel(Writer& out, const config::InstrumentModel& model) {
+void writeModel(Writer& out, const config::InstrumentModel& model, std::uint32_t version) {
   out.u32(static_cast<std::uint32_t>(model.samples.size()));
   for (const config::Sample& sample : model.samples) {
     out.i32(sample.id);
@@ -841,10 +973,14 @@ void writeModel(Writer& out, const config::InstrumentModel& model) {
       writeEnvelope(out, record.envelope);
     }
     out.b(instrument.observedDrumUse);
+    if (version >= 4) {
+      out.b(instrument.hasFm);
+      writeFmPatch(out, instrument.fmPatch);
+    }
   }
 }
 
-bool readModel(Reader& in, config::InstrumentModel& model) {
+bool readModel(Reader& in, config::InstrumentModel& model, std::uint32_t version) {
   const std::uint32_t sampleCount = in.u32();
   if (!in.ok || sampleCount > 1000000 || !in.canFit(sampleCount, 40)) {
     in.ok = false;
@@ -925,6 +1061,10 @@ bool readModel(Reader& in, config::InstrumentModel& model) {
       record.envelope.releaseRate = in.i32();
     }
     instrument.observedDrumUse = in.b();
+    if (version >= 4 || !in.atEnd()) {
+      instrument.hasFm = in.b();
+      if (!readFmPatch(in, instrument.fmPatch)) return false;
+    }
     if (!in.ok) return false;
   }
   return in.ok;
@@ -1029,6 +1169,9 @@ std::optional<std::vector<std::uint8_t>> readFileBytes(const std::string& path, 
     col.samples.clear();
     col.sampleSize = 0;
   }
+  // Genesis-family raw source PCM is sample bytes too; it follows the same
+  // embedSamples switch and must not leak into a stripped save.
+  for (play::AkaoBank::SourcePcm& pcm : stripped.sourcePcm) pcm.pcm.clear();
   return stripped;
 }
 
@@ -1205,13 +1348,13 @@ std::optional<std::vector<std::uint8_t>> encodeProjectWithChunkCount(const Proje
   }
   {
     Writer out;
-    writeBank(out, project.embedSamples ? project.bank : stripBankSampleBytes(project.bank));
+    writeBank(out, project.embedSamples ? project.bank : stripBankSampleBytes(project.bank), kProjectVersion);
     chunks.push_back(ChunkData{"BANK", std::move(out.bytes)});
   }
   if (!project.sourceBank.empty()) {
     Writer out;
     writeBank(out, project.embedSamples ? project.sourceBank
-                                        : stripBankSampleBytes(project.sourceBank));
+                                        : stripBankSampleBytes(project.sourceBank), kProjectVersion);
     chunks.push_back(ChunkData{"SBNK", std::move(out.bytes)});
   }
   if (project.gcNativeMaterial.has_value() && !project.gcNativeMaterial->samples.empty()) {
@@ -1236,7 +1379,7 @@ std::optional<std::vector<std::uint8_t>> encodeProjectWithChunkCount(const Proje
   }
   {
     Writer out;
-    writeModel(out, project.instrumentModel);
+    writeModel(out, project.instrumentModel, kProjectVersion);
     chunks.push_back(ChunkData{"IMOD", std::move(out.bytes)});
   }
   {
@@ -1456,13 +1599,13 @@ std::optional<Project> decodeProject(const std::vector<std::uint8_t>& bytes, std
   }
   Reader bankReader{std::span<const std::uint8_t>(bytes.data() + spans["BANK"].first,
                                                   spans["BANK"].second)};
-  if (!readBank(bankReader, project.bank) || !bankReader.atEnd()) {
+  if (!readBank(bankReader, project.bank, version) || !bankReader.atEnd()) {
     return fail(bankReader.error.empty() ? "Malformed project: the bank chunk is not fully readable"
                                          : bankReader.error);
   }
   Reader modelReader{std::span<const std::uint8_t>(bytes.data() + spans["IMOD"].first,
                                                    spans["IMOD"].second)};
-  if (!readModel(modelReader, project.instrumentModel) || !modelReader.atEnd()) {
+  if (!readModel(modelReader, project.instrumentModel, version) || !modelReader.atEnd()) {
     return fail(modelReader.error.empty()
                     ? "Malformed project: the instrument-model chunk is not fully readable"
                     : modelReader.error);
@@ -1499,7 +1642,7 @@ std::optional<Project> decodeProject(const std::vector<std::uint8_t>& bytes, std
   }
   if (const auto it = spans.find("SBNK"); it != spans.end()) {
     Reader r{std::span<const std::uint8_t>(bytes.data() + it->second.first, it->second.second)};
-    if (!readBank(r, project.sourceBank) || !r.atEnd()) {
+    if (!readBank(r, project.sourceBank, version) || !r.atEnd()) {
       return fail(r.error.empty() ? "Malformed project: the source-bank chunk is not fully readable"
                                   : r.error);
     }

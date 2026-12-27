@@ -102,6 +102,16 @@ ja: 動作します。既存 N-SPC リーダーの RD1 プロファイルで読�
 en: beta. Loop-region fix applies. Open: sequences and tuning still off; no cartridge capture harness for this family.
 ja: ベータ版です。ループ領域の修正を適用済み。残項目: シーケンスとチューニングの乱れ、このファミリーの検証環境なし。
 
+### Super Castlevania IV / TMNT IV (Konami N-SPC) — 悪魔城ドラキュラ / タートルズ (Konami N-SPC)
+en: working. Existing N-SPC reader with the Konami profile (`konaminspc`): Konami LZSS decompression, SCIV (35 ROM songs, 36 snapshots, 109 resident SFX at `$116B`) and TMNT IV (29 unique ROM songs, 42 snapshots, 48 resident SFX at `$1100`). Open: no .spc writer (playback-only pending target), listening audit.
+ja: 動作します。既存 N-SPC リーダーのコナミプロファイル（`konaminspc`）で読みます（Konami LZSS 展開、悪魔城ドラキュラ 35 曲 / 36 スナップショット / `$116B` の常駐効果音 109 件、タートルズ IV 29 曲 / 42 スナップショット / `$1100` の常駐効果音 48 件）。残項目: .spc 書き出しなし（再生専用の保留対象）、聴き比べ監査。
+
+## Konami SNES
+
+### Contra III: The Alien Wars / Castlevania: Dracula X — 魂斗羅スピリッツ / 悪魔城ドラキュラXX
+en: working. Konami proprietary SPC700 driver V1–V6 (`konamisnes`): Contra III (V1: 15 snapshots, USA LoROM cartridge with 20 song scripts, 93 resident SFX at `$03E6`) and Dracula X (V6: 20 snapshots, `(5,5,2)` vcmd widths, 77 resident SFX at `$0CF2`). Uses version-specific volume/pan/tempo tables and S-DSP echo. Open: no .spc writer (playback-only pending target), Dracula X ROM route, listening audit.
+ja: 動作します。コナミ独自 SPC700 ドライバー V1〜V6（`konamisnes`）に対応します（魂斗羅スピリッツ V1: 15 スナップショット、USA LoROM の 20 曲スクリプト、`$03E6` の常駐効果音 93 件、悪魔城ドラキュラXX V6: 20 スナップショット、`(5,5,2)` コマンド幅、`$0CF2` の常駐効果音 77 件）。バージョン別の音量/パン/テンポ表と S-DSP エコーを使用。残項目: .spc 書き出しなし（再生専用の保留対象）、悪魔城ドラキュラXX の ROM 経路、聴き比べ監査。
+
 ## Neverland SNES
 
 ### Lufia & the Fortress of Doom SNES — エストポリス伝記 SNES

@@ -1,0 +1,98 @@
+# 251 — Sonic family ROM / disc research notes
+
+Status: research notes for the ROM and Sega CD ISO increments; the VGM path is the
+first landed input (see `docs/250`).  The decomps below are reference material, not
+code copied into 8Cetra.
+
+## 251.1 The fixture set
+
+`Sonic123Gen/` contains five families:
+
+* `s1/` — Sonic 1 `.md` (524,288 bytes, serial GM 00004049-01): SMPS 68k driver; 19
+  music pointers, 49 SFX pointers, 9 PSG envelopes.  The decomp's `s1_music.py` names
+  `0x071A9C` as the music index pointer table and `0x78C08` as the first song in this
+  dump.  Song header: big-endian voice-table offset at +0, `nfm` +2, `npsg` +3, tempo
+  divider +4, tempo +5, then channel entries (4-byte FM/DAC, 6-byte PSG).
+* `s2/` — Sonic 2 `.md` (1 MiB, serial GM 00001051-00): SMPS Z80 with a Saxman-compressed
+  sound driver; music/SFX banks at `0x0F0000`/`0x0F8000`, SFX pointer list `0x0FEE91`.
+  Song data and instruments are Z80-window addresses; the bank list at Z80 `0x11F5`
+  selects the 32 KiB bank and compressed/uncompressed pointer slot.  Decomp facts:
+  `sonic2_sound_assets.c` (bank switching, Saxman decode, 25-byte voice records, 7 DAC
+  samples) and `game/music/sonic2_vgm.c` (the shipped VGM transport's 59.92 Hz tick).
+* `s3/` — Sonic 3 `.md` (2 MiB, USA, serial GM MK-1079-00): SMPS Z80 Type 2 / S3K.
+  Decomp facts: bank list `0x0E6B48`, music pointer list `0x0E761A`, SFX list
+  `0x0E767E`, global instrument data `0x0E77D8`, DAC bank list `0x0E60DC`; the driver
+  decompresses from `0x0E6000`.  `s1_music.py` documents the 68k→Z80 conversion
+  differences (TL carrier bits from the algorithm, +12 PSG transpose, E5 divider).
+* `kc/` — Knuckles' Chaotix `.32x` (3 MiB, JU): SMPS Z80 Type 2 with four PWM drum
+  voices.  Bank list `0x076AC0`, music list `0x076AE9`, SFX list `0x076B3B`, PSG list
+  `0x076C08`, PWM list `0x058000` (4 big-endian longs per sample: start, length, loop,
+  rate), Z80 driver at `0x075B6A`.  The 32X SH-2 PWM player consumes four command
+  channels (sample index + L/R volume); VGM logs their mixed 22,020 Hz stereo output
+  as a compressed PWM data block plus DAC stream control.
+* `scd/` — Sonic CD `.iso` (121,360,384 = 59,258 × 2048-byte sectors).  It is a
+  MODE1/2048 data ISO (SEGADISCSYSTEM, ISO9660 `CD001` at sector 16), not a raw
+  2352-byte mixed-mode image, so there are no in-ISO CD-DA sectors.  The folder's
+  MP3 sides are the likely Red Book sides of the disc; a CUE/BIN or 2352-byte `.bin`
+  input needs the same CDA row model.  The VGM captures for Sonic CD declare RF5C164
+  (8-channel PCM) only; the Sega CD PSG is that chip in this user's terminology.
+
+## 251.2 SMPS facts to implement in the ROM reader
+
+SMPS streams use bytes below `0xE0` as note/duration data and `0xE0..0xFF` as
+coordination flags.  In the Sonic 1 68k dialect (from the decomp's
+`s1_music.py` / `smps-rips/68k/Sonic The Hedgehog`):
+
+* `0x80` starts a rest, `0x81..0xDF` a note; a following byte `<0x80` is its duration
+  (several duration bytes may extend it).  Voices are 25 bytes: algorithm/feedback +
+  four operator DT/MUL, TL, RS/AR, AM/DR, SR, SL/RR and SSG-EG fields in SMPS order.
+* Flag parameter counts in Sonic 1:
+  `E0:1,E1:1,E2:1,E3:0,E4:0,E5:1,E6:1,E7:0,E8:1,E9:1,EA:1,EB:1,EC:1,ED:0,EE:0,EF:1,
+  F0:4,F1:0,F2:0,F3:1,F4:0,F5:1,F6:2,F7:4,F8:2,F9:0`.
+  End flags are `E3,E4,EE,F2,F6`.  `F6`/`F8`/`F7` are relative jumps (the relative
+  displacement is measured from the byte before the flag's following word).
+* The PSG channel header is 6 bytes; the extra bytes carry the PSG pitch offset and
+  noise setting.  PSG volume envelopes live at the game's envelope table; Sonic 1's
+  nine envelopes in this dump are at `0x719CC, 0x719E3, 0x719EA, 0x719FB, 0x71A15,
+  0x71A06, 0x71A3F, 0x71A5B, 0x71A83`.
+* Z80 SMPS in Sonic 2/3/Chaotix uses little-endian Z80 addresses and banked 32 KiB
+  windows; flags differ by game (S3K: `E0` pan, `E1` detune, `E2` comm, `E3`/`E4`
+  silence/pan-anim, `E5` volume, `E6` FM volume, `E7` hold, `E8` timeout, `E9` LFO,
+  `EA` DAC, `EB`/`ED`/`EE`/`EF`/`F0`… as documented by `smps-rips`).  The
+  `DefCFlag.txt` files in `smps-rips` are the per-driver opcode ground truth; do not
+  reuse Sonic 1's 68k flag lengths for a Z80 family.
+* Sonic 2 uses Saxman (LZ77-like) compression for the Z80 driver and songs; Sonic 3
+  uses Kosinski/Saxman for banks.  The decomp's `genesis_compression` /
+  `sonic2_sound_assets.c` are the decode references.  Nothing in the ROM reader should
+  assume fixed `0x8000` offsets until a bank list has been read.
+
+Sound effects in these drivers are ordinary SMPS streams without a voice table: the
+SFX pointer list gives the track root(s), and the driver uses its fixed drum/PSG
+instrument set.  Scanning SFX therefore needs (a) the pointer count/address from the
+per-game table, (b) a note-only SMPS walk (it does not need tempo for a catalog row), and
+(c) the same SFX list exposed as catalogue kind Effects so selecting one opens the shared
+player.  The unique `SourceSlot` handle can be the ROM address; the catalogue is pure
+from ROM bytes.
+
+## 251.3 Disc / streaming rules
+
+CDA and streamed audio are modelled the way GameCube/Wii streams already are: a PCM
+bank row plus a note/track or an audio row, not a fake instrument.  A 2352-byte BIN/CUE
+track with a Red Book audio sector is read as interleaved 16-bit little-endian stereo
+44,100 Hz; the ISO9660 directory is read for 2048-byte sector images.  Sonic CD's data
+ISO carries no Red Book sectors, so a CDA entry is only created when a 2352 raw track
+or a sidecar Red Book file is actually present.  Sega CD PCM streams are marked
+`Streamed`; they are not mislabelled as CDA.
+
+## 251.4 Open questions measured next
+
+* Exact song pointer tables in this Sonic 1 revision (the list at `0x071A9C` starts
+  `0x745DC, 0x78C08`; voice pointers for the first song are at `0x78C08+0x16`).
+* Which of Sonic 2's 31 music IDs are compressed at the `0x0F0000`/`0x0F8000` banks
+  here, and the matching Saxman input lengths.
+* Sonic 3 bank/music list entries and the S3K-specific flag table for the Z80 walk.
+* Chaotix `.32x` PWM sample table entries and the ROM-to-SH2 offset stripping.
+* ISO9660 file list for any streamed audio files in the Sonic CD data ISO.
+
+These are measurements to make from the supplied ROMs and decomp tables; VGM is the
+oracle for note/register output while the ROM reader is built.

@@ -771,7 +771,7 @@ class MainWindow : public QMainWindow {
   // volume column's per-note velocity into `velocities_`). This is the one route the file dialog, a command
   // line and the song list all take.
   bool openItModule(std::vector<std::uint8_t>& bytes, QString* error, const QString& path,
-                    const QString& label);
+                    const QString& label, const QString& formatTag = QString());
   // THE .it OUTPUT DRIVER. The model + bank + the session's two side tables encode to a complete module and
   // the bytes ARE the file (`OutputForm::ModuleFile`); `driver::writePsf` refuses them by name, so this is a
   // verbatim write and NOT a PSF wrapper.
@@ -843,6 +843,9 @@ class MainWindow : public QMainWindow {
   // MEGA MAN X (docs/238): the same V3 engine at its earlier addresses.
   bool openMmx1Spc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
                    bool fromRom);
+  // KONAMI SNES V1-V6 (docs/252): Contra III / Dracula X snapshots.
+  bool openKonamiSnesSpc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
+                         bool fromRom = false);
 
   // WHAT THE LAST FF5 IMPORT ACTUALLY LOADED, as printable lines.
   //
@@ -2187,6 +2190,9 @@ class MainWindow : public QMainWindow {
   [[nodiscard]] bool startSoftwareMixerPreviewEngine(const akseq::codec::akao::Sequence& sequence,
                                                      const std::shared_ptr<const akseq::play::AkaoBank>& bank,
                                                      unsigned sampleRate);
+  [[nodiscard]] bool startGenesisPreviewEngine(const akseq::codec::akao::Sequence& sequence,
+                                               const std::shared_ptr<const akseq::play::AkaoBank>& bank,
+                                               const std::string& sourceDriverId, unsigned sampleRate);
   [[nodiscard]] bool startSpu2PreviewEngine(const akseq::codec::akao::Sequence& sequence,
                                             const std::shared_ptr<const akseq::play::AkaoBank>& bank,
                                             int reverbType, unsigned sampleRate);
@@ -2659,6 +2665,20 @@ class MainWindow : public QMainWindow {
   // to keep in step.
   int activeNesSfxRow_ = -1;   // local row of the loaded effect in the NES effects list, -1 = none
   int activeSnesSfxRow_ = -1;  // the same for a SNES ROM's effects list
+  // STANDALONE `.spc` RESIDENT SOUND EFFECTS (docs/252): KonamiSnes (Contra III 93, Dracula X 77)
+  // and Konami N-SPC (SCIV 109, TMNT IV 48) carry resident SFX tables inside ARAM even without a ROM.
+  struct SpcResidentSfxEntry {
+    int index = 0;
+    std::string title;
+    std::uint16_t headerAram = 0;
+    bool isNinSpc = false;
+  };
+  std::vector<std::uint8_t> spcResidentSfxBase_;
+  std::vector<SpcResidentSfxEntry> spcResidentSfx_;
+  std::string spcResidentSfxDriverId_;
+  std::string spcResidentSfxSourceName_;
+  int activeResidentSfxRow_ = -1;
+  [[nodiscard]] akseq::collection::SongCatalog spcResidentSfxCatalog() const;
   // ISO SOURCES (docs/124 W4). `isoScan_` is the whole offer read from the disc, cached for the session:
   // the scan reads every file once, so a per-row preview must not re-walk the image. `isoDiscPath_` is the
   // image it came from. The two active rows are the loaded music/effect rows for the "[Active]" marker.

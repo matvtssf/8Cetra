@@ -35,6 +35,7 @@
 #include "akseq/chip/spu_voice.h"
 #include "akseq/codec/snes/ninspc_spc.h"
 #include "akseq/codec/snes/lufia_spc.h"
+#include "akseq/codec/snes/konami_spc.h"
 #include "akseq/codec/snes/mmx2_spc.h"
 #include "akseq/codec/snes/suzuki_spc.h"
 #include "akseq/config/instrument_layout.h"
@@ -665,7 +666,12 @@ struct AkaoBank {
   [[nodiscard]] std::string nameForArticulation(std::size_t articulation) const;
   // The VGM Sound Sources attribution for an articulation index, or empty when the bank does not carry one.
   [[nodiscard]] std::string sourceForArticulation(std::size_t articulation) const;
-  [[nodiscard]] bool empty() const noexcept { return articulations.empty() || samples.empty(); }
+  // Genesis-family banks carry their playable material as FM bytes / raw PCM
+  // (`genesisPatches`, `sourcePcm`) rather than PlayStation SPU sample bytes.
+  // They have articulations but no `samples` blob, and are still a real bank.
+  [[nodiscard]] bool empty() const noexcept {
+    return articulations.empty() || (samples.empty() && genesisPatches.empty());
+  }
 
   // Locate the bank in a flattened PSF image. STRUCTURAL, NOT OFFSET-BASED, and that is now load
   // bearing rather than a preference: the reference's offsets and this project's own measurement of
@@ -1259,6 +1265,14 @@ struct LufiaBankMaps {
 [[nodiscard]] std::shared_ptr<const AkaoBank> buildMmx2SpcBankForImport(
     std::span<const std::uint8_t> spc, const codec::snes::Mmx2Song& song,
     std::vector<std::int32_t>* programMapOut = nullptr, std::string* detail = nullptr);
+
+// KONAMI SNES V1-V6 (Contra III / Dracula X; docs/252 §252.4): melodic + percussion tables
+// -> articulations with native BRR metadata and PSX ADPCM transcode.
+[[nodiscard]] std::shared_ptr<const AkaoBank> buildKonamiSnesSpcBankForImport(
+    std::span<const std::uint8_t> spc, const codec::snes::KonamiSnesSong& song,
+    std::vector<std::int32_t>* programMapOut = nullptr,
+    std::vector<std::int32_t>* percMapOut = nullptr,
+    std::string* detail = nullptr);
 
 // THE SLOT-KEYED FORM FOR A CARTRIDGE WHOSE PER-SONG SLOT TABLE THE SNAPSHOTS PROVED: Chrono Trigger.
 //

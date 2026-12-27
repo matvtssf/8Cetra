@@ -1149,8 +1149,21 @@ struct CapcomLanes {
         addPoint(EffectKind::PitchWheel, e.tick, static_cast<int>(static_cast<std::int8_t>(e.raw[0])),
                  e.offset);
       }
-    } else if (m == "Tuning") {
+    } else if (m == "Tuning" || m == "InstantTuning") {
       out.pitchUsed = true;
+    } else if (m == "Portamento") {
+      out.portamentoUsed = true;
+      if (e.operandBytes >= 1) addPoint(EffectKind::Portamento, e.tick, e.raw[0], e.offset);
+    } else if (m == "Vibrato") {
+      out.vibratoUsed = true;
+      out.lfoUsed = true;
+      if (e.operandBytes >= 3) addPoint(EffectKind::VibratoDepth, e.tick, e.raw[2], e.offset);
+    } else if (m == "Echo") {
+      out.echoUsed = true;
+      if (e.operandBytes >= 1) {
+        out.echoOn = e.raw[0] != 0;
+        addPoint(EffectKind::ReverbDepth, e.tick, out.echoOn ? 1 : 0, e.offset);
+      }
     } else if (m == "EchoOnOff") {
       out.echoUsed = true;
       if (e.operandBytes >= 1) {
@@ -1187,7 +1200,8 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   // categories and mnemonics), and no lane walker reads that language this round. An empty
   // list is the honest answer — a rack full of invented points is the "misfiring opcodes"
   // failure this branch exists to prevent. Follow-up: deriveMmx2Lanes over the mnemonics.
-  if (sequence.driver == akseq::codec::akao::SourceDriver::CapcomSnes) {
+  if (sequence.driver == akseq::codec::akao::SourceDriver::CapcomSnes ||
+      sequence.driver == akseq::codec::akao::SourceDriver::KonamiSnes) {
     return deriveCapcomLanes(sequence, track).lanes;
   }
   std::vector<EffectLane> lanes;
@@ -1845,7 +1859,8 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
   // THE DRIVER-AWARE BRANCH, same rule as effectLanes: an N-SPC document gets the six effects its own
   // dialect can express, never one of the FF7-only rows (a row the source cannot carry is a tab that cannot
   // be true). Every other driver keeps the AKAO table below byte for byte.
-  if (sequence.driver == akseq::codec::akao::SourceDriver::CapcomSnes) {
+  if (sequence.driver == akseq::codec::akao::SourceDriver::CapcomSnes ||
+      sequence.driver == akseq::codec::akao::SourceDriver::KonamiSnes) {
     // THE CAPCOM V3 RACK (docs/237/238): the family's own commands. The LFO is one `$1A`
     // command whose types are depth (0/1), rate (2) and reset (3); the rate and the `$0D`
     // portamento time had no tab before, and the `$0A/$0B/$0C` pitch commands had no Pitch

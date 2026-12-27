@@ -476,7 +476,7 @@ void testFailures() {
   // Version mismatch: MANF's payload starts at 12 + 8 = 20.
   {
     std::vector<std::uint8_t> bad = *bytes;
-    bad[20] = 4;  // one above kProjectVersion (v1/v2/v3 load; v4 is unknown)
+    bad[20] = 5;  // one above kProjectVersion (v1-v4 load; v5 is unknown)
     bad[21] = 0;
     auto decoded = akseq::project::decodeProject(bad, &error);
     check(!decoded.has_value(), "corrupt: an unsupported version is refused");

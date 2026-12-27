@@ -7,6 +7,7 @@
 #include "akseq/driver/registry.h"
 
 #include "it_drivers.h"  // the Impulse Tracker (.it) adapters (docs/138)
+#include "akseq/driver/genesis_drivers.h"  // VGM/VGZ input and the Genesis-family target adapters
 
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_ff9_import.h"
@@ -1055,7 +1056,8 @@ std::span<const InputDriver* const> builtinInputDrivers() noexcept {
   static const InputDriver* const kInputs[] = {&kFf8,   &kFf9,   &kPe,     &kFf5Psx, &kFf1Psx,
                                                &kFf6Psx, &kCtPsx, &kXg,     &kFft,    &kCtDs,
                                                &kFf3Ds, &kFf4Ds, &kNds,    &kN64,    &kMusyx, &kGc,
-                                               &kFfx,   builtinItInputDriver(), &kFf7};
+                                               &kFfx,   builtinItInputDriver(),
+                                               builtinGenesisInputDriver(), &kFf7};
   return kInputs;
 }
 

@@ -294,7 +294,7 @@ void testEffectApplicationFollowsTheOutputWriter() {
     CHECK(wordFor(id) == "encoded", "a registered writable writer is an encoder, not 'no encoder'", id,
           "encoded");
   }
-  for (const char* id : {"gc", "xgpsx", "capcomv3"}) {
+  for (const char* id : {"gc", "xgpsx", "capcomv3", "konaminspc", "konamisnes"}) {
     CHECK(wordFor(id) == "playbackOnly", "a read-only output driver is playback-only", id,
           "playbackOnly");
   }

@@ -1,0 +1,708 @@
+#include "akseq/codec/genesis/genesis_export.h"
+
+#include "akseq/config/fm_patch.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
+#include <map>
+#include <set>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace akseq::codec::genesis {
+namespace {
+
+constexpr double kYmClock = 7670454.0;
+constexpr double kYmNativeRate = kYmClock / 144.0;
+constexpr double kPsgClock = 3579545.0;
+
+struct TempoConverter {
+  int ppqn = 48;
+  std::vector<hub::HubTempoPoint> points;
+
+  double secondsAt(std::int32_t tick) const noexcept {
+    if (points.empty()) return static_cast<double>(tick) * 0.5 / std::max(1, ppqn);
+    std::size_t index = 0;
+    for (std::size_t i = 1; i < points.size(); ++i) {
+      if (points[i].tick <= tick) index = i;
+      else break;
+    }
+    double seconds = 0.0;
+    std::int32_t previousTick = 0;
+    double previousBpm = 120.0;
+    for (std::size_t i = 0; i <= index; ++i) {
+      const hub::HubTempoPoint& point = points[i];
+      if (i == 0) {
+        previousTick = point.tick;
+        previousBpm = point.bpm > 0.0 ? point.bpm : 120.0;
+        continue;
+      }
+      seconds += static_cast<double>(point.tick - previousTick) * 60.0 / (previousBpm * ppqn);
+      previousTick = point.tick;
+      previousBpm = point.bpm > 0.0 ? point.bpm : 120.0;
+    }
+    if (index == 0) {
+      const double startBpm = points[0].bpm > 0.0 ? points[0].bpm : 120.0;
+      seconds += static_cast<double>(tick - points[0].tick) * 60.0 / (startBpm * ppqn);
+    } else {
+      seconds += static_cast<double>(tick - previousTick) * 60.0 / (previousBpm * ppqn);
+    }
+    return seconds;
+  }
+
+  std::uint64_t sampleAt(std::int32_t tick) const noexcept {
+    return static_cast<std::uint64_t>(
+        std::max<long long>(0, std::llround(secondsAt(tick) * 44100.0)));
+  }
+};
+
+double midiToHz(double pitch) noexcept { return 440.0 * std::pow(2.0, (pitch - 69.0) / 12.0); }
+
+void ymPitch(double pitch, std::uint16_t& fnum, std::uint8_t& block) noexcept {
+  const double hz = midiToHz(pitch);
+  const double value = hz * 1048576.0 / kYmNativeRate;
+  int blockValue = value > 0.0 ? static_cast<int>(std::floor(std::log2(value))) - 8 : 0;
+  blockValue = std::clamp(blockValue, 0, 7);
+  const double fn = value / std::ldexp(1.0, blockValue - 1);
+  fnum = static_cast<std::uint16_t>(
+      std::clamp(std::lround(std::isfinite(fn) ? fn : 0.0), 0L, 2047L));
+  block = static_cast<std::uint8_t>(blockValue);
+}
+
+config::FmPatch defaultFmPatch() noexcept {
+  config::FmPatch p;
+  p.algorithm = 4;
+  p.feedback = 4;
+  for (std::size_t i = 0; i < 4; ++i) {
+    p.operators[i].mul = i == 1 || i == 3 ? 2 : 1;
+    p.operators[i].totalLevel = i == 1 ? 16 : i == 3 ? 24 : 0;
+    p.operators[i].attackRate = 31;
+    p.operators[i].decayRate = 8;
+    p.operators[i].sustainRate = 8;
+    p.operators[i].sustainLevel = 3;
+    p.operators[i].releaseRate = 8;
+  }
+  return p;
+}
+
+struct TrackControl {
+  std::vector<hub::HubControlPoint> points;
+};
+
+struct GainState {
+  double volume = 1.0;
+  double expression = 1.0;
+  double pan = 0.0;
+};
+
+GainState gainAt(const TrackControl& control, std::int32_t tick) noexcept {
+  GainState state;
+  for (const hub::HubControlPoint& point : control.points) {
+    if (point.tick > tick) break;
+    if (point.param == hub::HubLevelParam::Volume) state.volume = std::clamp(point.value, 0.0, 1.0);
+    else if (point.param == hub::HubLevelParam::Expression) state.expression = std::clamp(point.value, 0.0, 1.0);
+    else if (point.param == hub::HubLevelParam::Pan) state.pan = std::clamp(point.value, -1.0, 1.0);
+  }
+  return state;
+}
+
+int psgAttenuation(double gain) noexcept {
+  if (!(gain > 0.0001)) return 15;
+  if (gain >= 1.0) return 0;
+  const double db = -20.0 * std::log10(gain);
+  return std::clamp(static_cast<int>(std::lround(db / 2.0)), 0, 15);
+}
+
+struct OutNote {
+  std::size_t trackIndex = 0;
+  std::int32_t startTick = 0;
+  std::int32_t endTick = 0;
+  std::uint64_t startSample = 0;
+  std::uint64_t endSample = 0;
+  double pitch = 60.0;
+  double velocity = 1.0;
+  int program = -1;
+  int row = -1;
+  config::GenesisVoiceKind kind = config::GenesisVoiceKind::Fm;
+  config::FmPatch fm{};
+  bool hasFm = false;
+  std::uint8_t noiseControl = 0;
+  int voice = -1;
+  std::size_t serial = 0;
+};
+
+struct TimedCommand {
+  std::uint64_t sample = 0;
+  int order = 0;
+  std::size_t serial = 0;
+  std::vector<std::uint8_t> bytes;
+};
+
+class VgmBody {
+ public:
+  void addDataBlock(std::uint8_t type, std::vector<std::uint8_t> payload) {
+    dataBlocks_.push_back({type, std::move(payload)});
+  }
+  void add(std::uint64_t sample, int order, std::vector<std::uint8_t> bytes) {
+    commands_.push_back({sample, order, serial_++, std::move(bytes)});
+  }
+  void addYm(std::uint64_t sample, int order, std::uint8_t port, std::uint8_t reg, std::uint8_t value) {
+    add(sample, order, {static_cast<std::uint8_t>(0x52u + (port & 1u)), reg, value});
+  }
+  void addPsg(std::uint64_t sample, int order, std::uint8_t value) {
+    add(sample, order, {0x50u, value});
+  }
+  [[nodiscard]] std::vector<std::uint8_t> encode(std::uint64_t totalSamples,
+                                                std::uint64_t loopStartSample, bool looped,
+                                                std::uint32_t& loopFileOffset,
+                                                std::vector<std::string>& diagnostics) {
+    if (loopStartSample > totalSamples) loopStartSample = 0;
+    if (looped) add(loopStartSample, -1000, {});
+    std::stable_sort(commands_.begin(), commands_.end(), [](const TimedCommand& a, const TimedCommand& b) {
+      if (a.sample != b.sample) return a.sample < b.sample;
+      if (a.order != b.order) return a.order < b.order;
+      return a.serial < b.serial;
+    });
+    std::vector<std::uint8_t> body;
+    for (const auto& block : dataBlocks_) {
+      // 0x67 0x66 tt size32 payload.  The size excludes this 7-byte
+      // header and includes any type-specific prefix (none for PCM type 2).
+      body.push_back(0x67);
+      body.push_back(0x66);
+      body.push_back(block.first);
+      const std::uint32_t size = static_cast<std::uint32_t>(block.second.size());
+      body.push_back(static_cast<std::uint8_t>(size & 0xFFu));
+      body.push_back(static_cast<std::uint8_t>((size >> 8) & 0xFFu));
+      body.push_back(static_cast<std::uint8_t>((size >> 16) & 0xFFu));
+      body.push_back(static_cast<std::uint8_t>((size >> 24) & 0xFFu));
+      body.insert(body.end(), block.second.begin(), block.second.end());
+    }
+    std::uint64_t cursor = 0;
+    std::uint64_t loopBody = std::numeric_limits<std::uint64_t>::max();
+    auto waitTo = [&](std::uint64_t target) {
+      while (cursor < target) {
+        const std::uint64_t remaining = target - cursor;
+        const std::uint32_t chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(remaining, 65535u));
+        body.push_back(0x61);
+        body.push_back(static_cast<std::uint8_t>(chunk & 0xFFu));
+        body.push_back(static_cast<std::uint8_t>((chunk >> 8) & 0xFFu));
+        cursor += chunk;
+      }
+    };
+    for (const TimedCommand& command : commands_) {
+      waitTo(command.sample);
+      if (command.order == -1000 && loopBody == std::numeric_limits<std::uint64_t>::max()) {
+        loopBody = body.size();
+      }
+      body.insert(body.end(), command.bytes.begin(), command.bytes.end());
+    }
+    waitTo(totalSamples);
+    body.push_back(0x66);
+    if (looped && loopBody == std::numeric_limits<std::uint64_t>::max()) {
+      diagnostics.push_back("VGM export: loop start was not reached; loop marker omitted");
+      looped = false;
+    }
+    loopFileOffset = looped ? static_cast<std::uint32_t>(0x100u + loopBody) : 0;
+    return body;
+  }
+
+ private:
+  std::vector<std::pair<std::uint8_t, std::vector<std::uint8_t>>> dataBlocks_;
+  std::vector<TimedCommand> commands_;
+  std::size_t serial_ = 0;
+};
+
+void emitPatch(VgmBody& body, std::uint64_t sample, int channel, const config::FmPatch& patch,
+               double velocityGain) {
+  static constexpr std::array<unsigned, 4> kSlotToLogical{{0, 2, 1, 3}};
+  const std::uint8_t port = static_cast<std::uint8_t>(channel / 3);
+  const std::uint8_t local = static_cast<std::uint8_t>(channel % 3);
+  body.addYm(sample, 0, 0, 0x22,
+             static_cast<std::uint8_t>((patch.lfoEnabled ? 0x08u : 0u) | (patch.lfoRate & 7u)));
+  for (unsigned slot = 0; slot < 4; ++slot) {
+    const config::FmOperator& op = patch.operators[kSlotToLogical[slot]];
+    const std::uint8_t base = static_cast<std::uint8_t>((slot << 2) | local);
+    body.addYm(sample, 0, port, static_cast<std::uint8_t>(0x30 + base),
+               static_cast<std::uint8_t>((op.detune << 4) | (op.mul & 15u)));
+    body.addYm(sample, 0, port, static_cast<std::uint8_t>(0x40 + base),
+               static_cast<std::uint8_t>(op.totalLevel & 0x7Fu));
+    body.addYm(sample, 0, port, static_cast<std::uint8_t>(0x50 + base),
+               static_cast<std::uint8_t>((op.rateScaling << 6) | (op.attackRate & 31u)));
+    body.addYm(sample, 0, port, static_cast<std::uint8_t>(0x60 + base),
+               static_cast<std::uint8_t>((op.amplitudeModulation ? 0x80u : 0u) | (op.decayRate & 31u)));
+    body.addYm(sample, 0, port, static_cast<std::uint8_t>(0x70 + base),
+               static_cast<std::uint8_t>(op.sustainRate & 31u));
+    body.addYm(sample, 0, port, static_cast<std::uint8_t>(0x80 + base),
+               static_cast<std::uint8_t>((op.sustainLevel << 4) | (op.releaseRate & 15u)));
+    body.addYm(sample, 0, port, static_cast<std::uint8_t>(0x90 + base),
+               static_cast<std::uint8_t>(op.ssgEg & 15u));
+  }
+  body.addYm(sample, 0, port, static_cast<std::uint8_t>(0xB0 + local),
+             static_cast<std::uint8_t>(((patch.feedback & 7u) << 3) | (patch.algorithm & 7u)));
+  const std::uint8_t stereo = velocityGain >= 0.75 ? 0xC0u : velocityGain >= 0.35 ? 0x80u : 0x40u;
+  body.addYm(sample, 0, port, static_cast<std::uint8_t>(0xB4 + local),
+             static_cast<std::uint8_t>(stereo | ((patch.ams & 3u) << 4) | (patch.pms & 7u)));
+  std::uint16_t fnum = 0;
+  std::uint8_t block = 0;
+  // The frequency is filled in by the caller after ymPitch; this helper is
+  // deliberately split in emitPatchAndNote below.
+  (void)fnum;
+  (void)block;
+}
+
+void emitPatchAndNote(VgmBody& body, std::uint64_t sample, int channel, const config::FmPatch& patch,
+                      double pitch, double velocityGain, bool noteOn) {
+  emitPatch(body, sample, channel, patch, velocityGain);
+  const std::uint8_t port = static_cast<std::uint8_t>(channel / 3);
+  const std::uint8_t local = static_cast<std::uint8_t>(channel % 3);
+  std::uint16_t fnum = 0;
+  std::uint8_t block = 0;
+  ymPitch(pitch, fnum, block);
+  body.addYm(sample, 1, port, static_cast<std::uint8_t>(0xA0 + local),
+             static_cast<std::uint8_t>(fnum & 0xFFu));
+  body.addYm(sample, 1, port, static_cast<std::uint8_t>(0xA4 + local),
+             static_cast<std::uint8_t>(((block & 7u) << 3) | ((fnum >> 8) & 7u)));
+  const std::uint8_t keyBase = static_cast<std::uint8_t>((channel >= 3 ? 0x04u : 0u) | (channel % 3));
+  body.addYm(sample, 2, 0, 0x28, noteOn ? static_cast<std::uint8_t>(0xF0u | keyBase) : keyBase);
+}
+
+void emitPsgTone(VgmBody& body, std::uint64_t sample, int channel, std::uint16_t period) {
+  period = std::clamp<std::uint16_t>(period, 1, 1023);
+  const std::uint8_t base = static_cast<std::uint8_t>(0x80u | ((channel & 3) << 5));
+  body.addPsg(sample, 0, static_cast<std::uint8_t>(base | (period & 0x0Fu)));
+  body.addPsg(sample, 0, static_cast<std::uint8_t>((period >> 4) & 0x3Fu));
+}
+
+void emitPsgVolume(VgmBody& body, std::uint64_t sample, int channel, int attenuation) {
+  const std::uint8_t base = static_cast<std::uint8_t>(0x80u | ((channel & 3) << 5) | 0x10u);
+  body.addPsg(sample, 0, static_cast<std::uint8_t>(base | (attenuation & 15)));
+}
+
+}  // namespace
+
+base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan, const play::AkaoBank& bank,
+                                                    const config::InstrumentModel* model,
+                                                    const GenesisExportOptions& options) {
+  (void)options;
+  GenesisExportResult result;
+  TempoConverter tempo;
+  tempo.ppqn = std::max(1, plan.ticksPerQuarter);
+  tempo.points = plan.tempoMap;
+  std::stable_sort(tempo.points.begin(), tempo.points.end(),
+                   [](const hub::HubTempoPoint& a, const hub::HubTempoPoint& b) { return a.tick < b.tick; });
+  if (tempo.points.empty() || tempo.points.front().tick > 0) {
+    hub::HubTempoPoint initial;
+    initial.tick = 0;
+    initial.bpm = 120.0;
+    tempo.points.insert(tempo.points.begin(), initial);
+  }
+
+  std::vector<TrackControl> controls(plan.tracks.size());
+  for (std::size_t t = 0; t < plan.tracks.size(); ++t) {
+    controls[t].points = plan.tracks[t].controls;
+    std::stable_sort(controls[t].points.begin(), controls[t].points.end(),
+                     [](const hub::HubControlPoint& a, const hub::HubControlPoint& b) { return a.tick < b.tick; });
+  }
+
+  std::vector<OutNote> notes;
+  std::vector<std::string> skippedKinds;
+  for (std::size_t trackIndex = 0; trackIndex < plan.tracks.size(); ++trackIndex) {
+    const play::ScheduleTrack& track = plan.tracks[trackIndex];
+    for (const play::ScheduleNote& note : track.notes) {
+      result.fmNotes += 0;
+      OutNote out;
+      out.trackIndex = trackIndex;
+      out.startTick = note.startTick;
+      out.endTick = std::max(note.startTick + 1, note.startTick + note.durationTicks);
+      out.pitch = note.pitch;
+      out.velocity = std::clamp(note.velocity, 0.0, 1.0);
+      out.program = note.program;
+      out.row = note.program >= 0 ? static_cast<int>(bank.articulationForProgram(note.program)) : -1;
+      bool hasPatch = out.row >= 0 && static_cast<std::size_t>(out.row) < bank.genesisPatches.size();
+      config::GenesisPatch patch;
+      if (hasPatch) patch = bank.genesisPatches[static_cast<std::size_t>(out.row)];
+      if (hasPatch) {
+        out.kind = patch.kind;
+        out.fm = patch.fm;
+        out.hasFm = patch.hasFm;
+        out.noiseControl = patch.psgNoiseControl;
+      } else {
+        out.kind = trackIndex >= 6 && trackIndex < 10 ? config::GenesisVoiceKind::PsgTone
+                                                      : config::GenesisVoiceKind::Fm;
+        out.fm = defaultFmPatch();
+        out.hasFm = true;
+      }
+      if (model != nullptr) {
+        for (const config::Instrument& instrument : model->instruments) {
+          if (instrument.program == note.program && instrument.hasFm) {
+            out.fm = instrument.fmPatch;
+            out.hasFm = true;
+            out.kind = config::GenesisVoiceKind::Fm;
+            break;
+          }
+        }
+      }
+      if (out.kind != config::GenesisVoiceKind::Fm &&
+          out.kind != config::GenesisVoiceKind::PsgTone &&
+          out.kind != config::GenesisVoiceKind::PsgNoise &&
+          out.kind != config::GenesisVoiceKind::Rf5c164) {
+        const std::string kindName = std::to_string(static_cast<unsigned>(out.kind));
+        if (std::find(skippedKinds.begin(), skippedKinds.end(), kindName) == skippedKinds.end()) {
+          skippedKinds.push_back(kindName);
+        }
+        result.skippedNotes++;
+        continue;
+      }
+      out.startSample = tempo.sampleAt(out.startTick);
+      out.endSample = std::max(out.startSample + 1, tempo.sampleAt(out.endTick));
+      out.serial = notes.size();
+      notes.push_back(out);
+    }
+  }
+  if (!skippedKinds.empty()) {
+    result.diagnostics.push_back("VGM export: skipped sample-only chips (voice kinds " +
+                                 std::to_string(skippedKinds.size()) +
+                                 "); the VGM writer currently encodes YM2612, SN76489 and RF5C164 voices");
+  }
+  std::stable_sort(notes.begin(), notes.end(), [](const OutNote& a, const OutNote& b) {
+    if (a.startSample != b.startSample) return a.startSample < b.startSample;
+    return a.serial < b.serial;
+  });
+
+  // Allocate physical channels by note interval, keeping a track's preferred
+  // source channel whenever it is free.
+  std::array<std::int64_t, 6> fmEnd{{-1, -1, -1, -1, -1, -1}};
+  std::array<std::int64_t, 4> psgEnd{{-1, -1, -1, -1}};
+  std::array<int, 6> fmOwner{{-1, -1, -1, -1, -1, -1}};
+  std::array<int, 4> psgOwner{{-1, -1, -1, -1}};
+  std::vector<std::size_t> noteIndex;  // not needed beyond allocation
+  for (std::size_t i = 0; i < notes.size(); ++i) {
+    OutNote& note = notes[i];
+    const bool fm = note.kind == config::GenesisVoiceKind::Fm;
+    if (fm) {
+      int preferred = (note.row >= 0 && static_cast<std::size_t>(note.row) < bank.genesisPatches.size())
+                          ? bank.genesisPatches[static_cast<std::size_t>(note.row)].sourceChannel
+                          : static_cast<int>(note.trackIndex);
+      preferred = std::clamp(preferred, 0, 5);
+      int chosen = -1;
+      for (int offset = 0; offset < 6; ++offset) {
+        const int candidate = (preferred + offset) % 6;
+        if (fmEnd[static_cast<std::size_t>(candidate)] <= static_cast<std::int64_t>(note.startSample)) {
+          chosen = candidate;
+          break;
+        }
+      }
+      if (chosen < 0) {
+        chosen = 0;
+        for (int c = 1; c < 6; ++c) {
+          if (fmEnd[static_cast<std::size_t>(c)] < fmEnd[static_cast<std::size_t>(chosen)]) chosen = c;
+        }
+        const int owner = fmOwner[static_cast<std::size_t>(chosen)];
+        if (owner >= 0) {
+          notes[static_cast<std::size_t>(owner)].endSample = note.startSample;
+        }
+      }
+      note.voice = chosen;
+      fmOwner[static_cast<std::size_t>(chosen)] = static_cast<int>(i);
+      fmEnd[static_cast<std::size_t>(chosen)] = static_cast<std::int64_t>(note.endSample);
+    } else if (note.kind == config::GenesisVoiceKind::PsgTone ||
+               note.kind == config::GenesisVoiceKind::PsgNoise) {
+      int preferred = note.kind == config::GenesisVoiceKind::PsgNoise
+                          ? 3
+                          : static_cast<int>(note.trackIndex) - 6;
+      if (note.row >= 0 && static_cast<std::size_t>(note.row) < bank.genesisPatches.size()) {
+        preferred = bank.genesisPatches[static_cast<std::size_t>(note.row)].sourceChannel;
+      }
+      preferred = std::clamp(preferred, 0, 3);
+      const int maxChannel = note.kind == config::GenesisVoiceKind::PsgNoise ? 4 : 3;
+      int chosen = -1;
+      for (int offset = 0; offset < maxChannel; ++offset) {
+        const int candidate = (preferred + offset) % (maxChannel == 4 ? 4 : 3);
+        if (psgEnd[static_cast<std::size_t>(candidate)] <= static_cast<std::int64_t>(note.startSample)) {
+          chosen = candidate;
+          break;
+        }
+      }
+      if (chosen < 0) {
+        chosen = preferred;
+        for (int c = 0; c < maxChannel; ++c) {
+          if (psgEnd[static_cast<std::size_t>(c)] < psgEnd[static_cast<std::size_t>(chosen)]) chosen = c;
+        }
+        const int owner = psgOwner[static_cast<std::size_t>(chosen)];
+        if (owner >= 0) notes[static_cast<std::size_t>(owner)].endSample = note.startSample;
+      }
+      note.voice = chosen;
+      psgOwner[static_cast<std::size_t>(chosen)] = static_cast<int>(i);
+      psgEnd[static_cast<std::size_t>(chosen)] = static_cast<std::int64_t>(note.endSample);
+    }
+  }
+  // RF5C164 registers: eight fixed channels.  Their allocation is separate
+  // from the FM and PSG pools because this chip has its own voice table.
+  {
+    std::array<std::int64_t, 8> rfEnd;
+    std::array<int, 8> rfOwner;
+    rfEnd.fill(-1);
+    rfOwner.fill(-1);
+    for (std::size_t i = 0; i < notes.size(); ++i) {
+      OutNote& note = notes[i];
+      if (note.kind != config::GenesisVoiceKind::Rf5c164) continue;
+      int preferred = note.row >= 0 && static_cast<std::size_t>(note.row) < bank.genesisPatches.size()
+                          ? bank.genesisPatches[static_cast<std::size_t>(note.row)].sourceChannel
+                          : 0;
+      preferred = std::clamp(preferred, 0, 7);
+      int chosen = -1;
+      for (int offset = 0; offset < 8; ++offset) {
+        const int candidate = (preferred + offset) % 8;
+        if (rfEnd[static_cast<std::size_t>(candidate)] <= static_cast<std::int64_t>(note.startSample)) {
+          chosen = candidate;
+          break;
+        }
+      }
+      if (chosen < 0) {
+        chosen = 0;
+        for (int c = 1; c < 8; ++c) {
+          if (rfEnd[static_cast<std::size_t>(c)] < rfEnd[static_cast<std::size_t>(chosen)]) chosen = c;
+        }
+        const int owner = rfOwner[static_cast<std::size_t>(chosen)];
+        if (owner >= 0) notes[static_cast<std::size_t>(owner)].endSample = note.startSample;
+      }
+      note.voice = chosen;
+      rfOwner[static_cast<std::size_t>(chosen)] = static_cast<int>(i);
+      rfEnd[static_cast<std::size_t>(chosen)] = static_cast<std::int64_t>(note.endSample);
+    }
+  }
+
+  // RF5C164 PCM image: every distinct source sample the RF5C notes use is
+  // placed at a 256-byte-aligned address (the start-address register carries
+  // only the high byte and 0xFF terminates a sample).  Samples are stored in
+  // the chip's own sign-magnitude byte format, not as signed 16-bit PCM.
+  constexpr double kRf5cClock = 12500000.0;
+  constexpr double kRf5cRate = kRf5cClock / 384.0;
+  std::array<std::uint8_t, 65536> rfRam{};
+  rfRam.fill(0xFF);
+  std::vector<std::uint32_t> rfRowAddress(bank.sourcePcm.size(), 0xFFFFFFFFu);
+  std::uint32_t rfCursor = 0;
+  bool hasRf5c = false;
+  std::size_t rfSkipped = 0;
+  for (OutNote& note : notes) {
+    if (note.kind != config::GenesisVoiceKind::Rf5c164) continue;
+    if (note.row < 0 || static_cast<std::size_t>(note.row) >= bank.sourcePcm.size()) {
+      note.voice = -1;
+      ++rfSkipped;
+      continue;
+    }
+    const std::size_t row = static_cast<std::size_t>(note.row);
+    if (rfRowAddress[row] == 0xFFFFFFFFu) {
+      const play::AkaoBank::SourcePcm& pcm = bank.sourcePcm[row];
+      if (pcm.pcm.empty()) {
+        note.voice = -1;
+        ++rfSkipped;
+        continue;
+      }
+      const std::uint32_t aligned = (rfCursor + 255u) & ~255u;
+      if (aligned > 65535u || pcm.pcm.size() + 1u > 65536u - aligned) {
+        note.voice = -1;
+        ++rfSkipped;
+        continue;
+      }
+      rfRowAddress[row] = aligned;
+      for (std::size_t i = 0; i < pcm.pcm.size(); ++i) {
+        const int value = pcm.pcm[i];
+        int magnitude = std::abs(value) >> 8;
+        magnitude = std::min(magnitude, value >= 0 ? 126 : 127);
+        rfRam[aligned + i] = static_cast<std::uint8_t>(value >= 0 ? (0x80 | magnitude) : magnitude);
+      }
+      rfRam[aligned + pcm.pcm.size()] = 0xFF;
+      rfCursor = aligned + static_cast<std::uint32_t>(pcm.pcm.size()) + 1u;
+    }
+    hasRf5c = true;
+  }
+  if (rfSkipped != 0) {
+    result.diagnostics.push_back("VGM export: " + std::to_string(rfSkipped) +
+                                 " RF5C164 note(s) had no sample data or did not fit the 64 KiB PCM bank");
+  }
+
+  struct RfGate {
+    std::uint64_t sample = 0;
+    int channel = 0;
+    bool start = false;
+    std::size_t serial = 0;
+  };
+  std::vector<RfGate> rfGates;
+  VgmBody body;
+  if (hasRf5c) {
+    body.addDataBlock(0x02, std::vector<std::uint8_t>(rfRam.begin(), rfRam.end()));
+    // Load the whole 64 KiB image into bank 0 while the master is disabled,
+    // then turn the master on.  Data blocks do not consume sample time.
+    body.add(0, -3000, std::vector<std::uint8_t>{0xB1, 0x07, 0x00});
+    body.add(0, -2990, std::vector<std::uint8_t>{0x68, 0x66, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                                 0x00, 0x00, 0x01});
+    body.add(0, -2980, std::vector<std::uint8_t>{0xB1, 0x07, 0x80});
+    body.add(0, -2970, std::vector<std::uint8_t>{0xB1, 0x08, 0xFF});
+  }
+  std::size_t rfGateSerial = 0;
+  int rfBadStep = 0;
+  for (const OutNote& note : notes) {
+    if (note.kind == config::GenesisVoiceKind::Fm) {
+      const GainState gain = gainAt(controls[note.trackIndex], note.startTick);
+      const double effective = gain.volume * gain.expression * note.velocity;
+      std::uint8_t extraTl = 0;
+      if (effective > 0.0001) {
+        extraTl = static_cast<std::uint8_t>(
+            std::clamp(static_cast<int>(std::lround(-20.0 * std::log10(effective) / 0.75)), 0, 127));
+      } else {
+        extraTl = 127;
+      }
+      config::FmPatch patch = note.fm;
+      if (extraTl > 0) {
+        static constexpr std::array<unsigned, 8> kCarrierMasks{{0x8, 0x8, 0x8, 0x8, 0xA, 0xE, 0xE, 0xF}};
+        const unsigned mask = kCarrierMasks[patch.algorithm & 7u];
+        for (unsigned op = 0; op < 4; ++op) {
+          if ((mask & (1u << op)) == 0) continue;
+          patch.operators[op].totalLevel =
+              static_cast<std::uint8_t>(std::min<int>(127, patch.operators[op].totalLevel + extraTl));
+        }
+      }
+      if (effective > 0.0001) {
+        emitPatchAndNote(body, note.startSample, note.voice, patch, note.pitch, effective, true);
+        body.addYm(note.endSample, 1, 0, 0x28,
+                   static_cast<std::uint8_t>(((note.voice >= 3) ? 0x04u : 0u) | (note.voice % 3)));
+        ++result.fmNotes;
+      }
+    } else if (note.kind == config::GenesisVoiceKind::PsgTone ||
+               note.kind == config::GenesisVoiceKind::PsgNoise) {
+      const GainState gain = gainAt(controls[note.trackIndex], note.startTick);
+      const double effective = gain.volume * gain.expression * note.velocity;
+      if (effective <= 0.0001) continue;
+      if (note.kind == config::GenesisVoiceKind::PsgNoise) {
+        body.addPsg(note.startSample, 0,
+                    static_cast<std::uint8_t>(0xE0u | (note.noiseControl & 7u)));
+      } else {
+        const double hz = midiToHz(note.pitch);
+        const int period = std::clamp(static_cast<int>(std::lround(kPsgClock / (32.0 * hz))), 1, 1023);
+        emitPsgTone(body, note.startSample, note.voice, static_cast<std::uint16_t>(period));
+      }
+      emitPsgVolume(body, note.startSample, note.voice, psgAttenuation(effective));
+      emitPsgVolume(body, note.endSample, note.voice, 15);
+      ++result.psgNotes;
+    } else if (note.kind == config::GenesisVoiceKind::Rf5c164) {
+      if (note.voice < 0 || note.row < 0 ||
+          static_cast<std::size_t>(note.row) >= bank.sourcePcm.size() ||
+          rfRowAddress[static_cast<std::size_t>(note.row)] == 0xFFFFFFFFu) {
+        continue;
+      }
+      const int channel = std::clamp(note.voice, 0, 7);
+      const play::AkaoBank::SourcePcm& pcm = bank.sourcePcm[static_cast<std::size_t>(note.row)];
+      const int rootKey = pcm.rootKey >= 0 ? pcm.rootKey : 69;
+      const double sourceRatio = pcm.sampleRate > 0 ? static_cast<double>(pcm.sampleRate) / kRf5cRate : 1.0;
+      const double stepValue =
+          2048.0 * sourceRatio * std::pow(2.0, (note.pitch - static_cast<double>(rootKey)) / 12.0);
+      if (!std::isfinite(stepValue) || stepValue < 1.0 || stepValue > 65535.0) {
+        ++rfBadStep;
+        continue;
+      }
+      const GainState gain = gainAt(controls[note.trackIndex], note.startTick);
+      const double effective = gain.volume * gain.expression * note.velocity;
+      if (effective <= 0.0001) continue;
+      const std::uint32_t address = rfRowAddress[static_cast<std::size_t>(note.row)];
+      const std::uint32_t loopFrame = std::min<std::uint32_t>(
+          pcm.loopStart, static_cast<std::uint32_t>(pcm.pcm.size()));
+      const std::uint16_t loopAddress =
+          static_cast<std::uint16_t>(address + (pcm.looped ? loopFrame : pcm.pcm.size()));
+      const std::uint16_t step = static_cast<std::uint16_t>(std::lround(stepValue));
+      const double pan = std::clamp(gain.pan, -1.0, 1.0);
+      const int left = pan <= 0.0 ? 15 : static_cast<int>(std::lround(15.0 * (1.0 - pan)));
+      const int right = pan >= 0.0 ? 15 : static_cast<int>(std::lround(15.0 * (1.0 + pan)));
+      const std::uint8_t panel = static_cast<std::uint8_t>((left << 4) | (right & 15));
+      const std::uint8_t volume =
+          static_cast<std::uint8_t>(std::clamp<int>(static_cast<int>(std::lround(effective * 255.0)), 0, 255));
+      const auto rfWrite = [&body, &note](std::uint8_t reg, std::uint8_t value) {
+        body.add(note.startSample, 0, {0xB1, reg, value});
+      };
+      rfWrite(0x07, static_cast<std::uint8_t>(0xC0u | static_cast<unsigned>(channel)));
+      rfWrite(0x04, static_cast<std::uint8_t>(loopAddress & 0xFFu));
+      rfWrite(0x05, static_cast<std::uint8_t>((loopAddress >> 8) & 0xFFu));
+      rfWrite(0x06, static_cast<std::uint8_t>((address >> 8) & 0xFFu));
+      rfWrite(0x02, static_cast<std::uint8_t>(step & 0xFFu));
+      rfWrite(0x03, static_cast<std::uint8_t>((step >> 8) & 0xFFu));
+      rfWrite(0x00, volume);
+      rfWrite(0x01, panel);
+      rfGates.push_back({note.startSample, channel, true, rfGateSerial++});
+      rfGates.push_back({note.endSample, channel, false, rfGateSerial++});
+      ++result.rf5c164Notes;
+    }
+  }
+  if (rfBadStep != 0) {
+    result.diagnostics.push_back("VGM export: " + std::to_string(rfBadStep) +
+                                 " RF5C164 note(s) were outside the chip's 16-bit step range");
+  }
+  // The chip-enable register is an active-low mask for ALL eight channels, so
+  // each gate writes the whole mask.  A stop at the same sample as a start is
+  // emitted first (order -5 vs the start's mask write at order 2).
+  if (!rfGates.empty()) {
+    std::sort(rfGates.begin(), rfGates.end(), [](const RfGate& a, const RfGate& b) {
+      if (a.sample != b.sample) return a.sample < b.sample;
+      if (a.start != b.start) return !a.start;
+      return a.serial < b.serial;
+    });
+    std::uint8_t enabledMask = 0xFFu;
+    for (const RfGate& gate : rfGates) {
+      const std::uint8_t bit = static_cast<std::uint8_t>(1u << gate.channel);
+      if (gate.start) enabledMask &= static_cast<std::uint8_t>(~bit);
+      else enabledMask |= bit;
+      body.add(gate.sample, gate.start ? 2 : -5, {0xB1, 0x08, enabledMask});
+    }
+  }
+
+  std::uint64_t totalSamples = tempo.sampleAt(std::max<std::int32_t>(plan.lengthTicks, 1));
+  for (const OutNote& note : notes) totalSamples = std::max(totalSamples, note.endSample + 1);
+  bool looped = plan.loop.kind != hub::HubLoopKind::None && plan.loop.endTick > plan.loop.startTick;
+  std::uint64_t loopStartSample = 0;
+  std::uint64_t loopSamples = 0;
+  if (looped) {
+    loopStartSample = tempo.sampleAt(plan.loop.startTick);
+    const std::uint64_t loopEndSample = tempo.sampleAt(plan.loop.endTick);
+    totalSamples = std::max(totalSamples, loopEndSample);
+    if (loopStartSample >= totalSamples) looped = false;
+    else loopSamples = totalSamples - loopStartSample;
+  }
+  std::uint32_t loopFileOffset = 0;
+  std::vector<std::uint8_t> bodyBytes = body.encode(totalSamples, loopStartSample, looped, loopFileOffset,
+                                                    result.diagnostics);
+  std::vector<std::uint8_t> output(0x100, 0);
+  const auto putLe16 = [&output](std::size_t at, std::uint16_t value) {
+    output[at] = static_cast<std::uint8_t>(value & 0xFFu);
+    output[at + 1] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+  };
+  const auto putLe32 = [&output](std::size_t at, std::uint32_t value) {
+    output[at] = static_cast<std::uint8_t>(value & 0xFFu);
+    output[at + 1] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+    output[at + 2] = static_cast<std::uint8_t>((value >> 16) & 0xFFu);
+    output[at + 3] = static_cast<std::uint8_t>((value >> 24) & 0xFFu);
+  };
+  output[0] = 'V'; output[1] = 'g'; output[2] = 'm'; output[3] = ' ';
+  putLe32(0x08, 0x171);
+  putLe32(0x0C, static_cast<std::uint32_t>(kPsgClock));
+  putLe32(0x18, static_cast<std::uint32_t>(std::min<std::uint64_t>(totalSamples, 0xFFFFFFFFu)));
+  if (looped) putLe32(0x1C, loopFileOffset - 0x1Cu);
+  putLe32(0x20, static_cast<std::uint32_t>(std::min<std::uint64_t>(looped ? loopSamples : 0, 0xFFFFFFFFu)));
+  putLe32(0x24, 60);
+  putLe16(0x28, 9);
+  output[0x2A] = 16;
+  output[0x2B] = 0;
+  putLe32(0x2C, static_cast<std::uint32_t>(kYmClock));
+  putLe32(0x34, 0xCC);
+  if (hasRf5c) putLe32(0x6C, static_cast<std::uint32_t>(kRf5cClock));
+  output.insert(output.end(), bodyBytes.begin(), bodyBytes.end());
+  putLe32(0x04, static_cast<std::uint32_t>(output.size() - 4));
+  result.bytes = std::move(output);
+  return {.value = std::move(result), .error = {}};
+}
+
+}  // namespace akseq::codec::genesis

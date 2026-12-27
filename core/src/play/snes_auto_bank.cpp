@@ -4021,7 +4021,17 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
     // THE SLOT'S OWN TUNING, then the transcode's stored-rate shift on top.
     int rootKey = 72;
     int fineCents = 0;
-    ninSpcTuningForScale(slot.pitchScale, rootKey, fineCents);
+    if (slot.hasKonamiTuning) {
+      // Konami N-SPC tuning table (VGMTrans NinSnesInstr.cpp:478-482, docs/252 §252.3):
+      // unityKey = 71 - coarse, fine = fineByte/256 + log2(4045/4096)*12 (-21.691 cents).
+      const double konamiSemis =
+          static_cast<double>(slot.konamiFine) / 256.0 +
+          std::log2(4045.0 / 4096.0) * 12.0;
+      rootKey = 71 - static_cast<int>(slot.konamiCoarse);
+      fineCents = static_cast<int>(std::lround(konamiSemis * 100.0));
+    } else {
+      ninSpcTuningForScale(slot.pitchScale, rootKey, fineCents);
+    }
     const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
     // ---- THE DRIVER'S PERCUSSION PITCH (2026-10-25 follow-up, the user's crash cymbal) ---------
     //
@@ -4979,6 +4989,154 @@ std::shared_ptr<const AkaoBank> buildMmx2SpcBankForImport(
   bank.programMap = *programMap;
   if (detail != nullptr) {
     *detail = "MMX2 bank: " + std::to_string(bank.articulations.size()) + " row(s), " +
+              std::to_string(skipped) + " skipped, " + std::to_string(bank.samples.size()) +
+              " bytes SPU-ADPCM";
+  }
+  return std::make_shared<const AkaoBank>(std::move(bank));
+}
+
+// ---------------------------------------------------------------------------
+// KONAMI SNES V1-V6 (docs/252 §252.4): melodic + percussion tables -> articulations.
+// ---------------------------------------------------------------------------
+std::shared_ptr<const AkaoBank> buildKonamiSnesSpcBankForImport(
+    std::span<const std::uint8_t> spc, const codec::snes::KonamiSnesSong& song,
+    std::vector<std::int32_t>* programMapOut,
+    std::vector<std::int32_t>* percMapOut,
+    std::string* detail) {
+  namespace snes = akseq::codec::snes;
+  const auto parsed = snes::SpcSnapshot::fromBytes(spc);
+  if (!parsed.ok()) {
+    if (detail != nullptr) *detail = "Konami SNES bank: invalid .spc (" + parsed.error.detail + ")";
+    return nullptr;
+  }
+  const std::span<const std::uint8_t> aram = parsed.value.aram();
+  const std::uint32_t dirPage = static_cast<std::uint32_t>(song.probe.dirPage) << 8;
+  if (dirPage == 0) {
+    if (detail != nullptr) *detail = "Konami SNES bank: DIR page is zero";
+    return nullptr;
+  }
+
+  AkaoBank bank;
+  bank.spuDest = 0x1000;
+  std::uint32_t cursor = bank.spuDest;
+  std::vector<std::int32_t> progStorage;
+  std::vector<std::int32_t>* progMap = programMapOut != nullptr ? programMapOut : &progStorage;
+  progMap->assign(song.instruments.size(), -1);
+  std::vector<std::int32_t> percStorage;
+  std::vector<std::int32_t>* percMap = percMapOut != nullptr ? percMapOut : &percStorage;
+  percMap->assign(0x60, -1);
+
+  std::size_t skipped = 0;
+  const double pitchFixer = std::log2(4286.0 / 4096.0) * 12.0;  // $10BE vs $1000
+
+  auto addRow = [&](const snes::KonamiSnesSong::Instrument& ins, const std::string& name,
+                    bool isDrum, int drumKey) -> std::int32_t {
+    if (!ins.valid) return -1;
+    const std::uint32_t at = dirPage + 4u * ins.srcn;
+    if (at + 4 > aram.size()) {
+      ++skipped;
+      return -1;
+    }
+    const std::uint32_t start = aram[at] | (aram[at + 1] << 8);
+    const std::uint32_t loop = aram[at + 2] | (aram[at + 3] << 8);
+    if (start < 0x0100 || start >= aram.size() || loop > aram.size()) {
+      ++skipped;
+      return -1;
+    }
+    if (loop > start && (loop - start) % 9 != 0) {
+      ++skipped;
+      return -1;
+    }
+    const BrrStream decoded = decodeBrr(aram.subspan(start));
+    if (!decoded.ended || decoded.pcm.size() < kAutoMinPcmSamples) {
+      ++skipped;
+      return -1;
+    }
+    const bool isLooped = decoded.looped;
+    const std::size_t sourceLoop =
+        !isLooped ? decoded.pcm.size() : (loop > start ? (loop - start) / 9u * 16u : 0u);
+    const SnesTranscodedSample transcoded =
+        transcodeSnesBrrSample(decoded, isLooped, sourceLoop, /*keepLoopStart=*/true);
+    if (transcoded.status != SnesTranscodeStatus::ok) {
+      ++skipped;
+      return -1;
+    }
+
+    AkaoArticulation art;
+    art.spuStart = cursor;
+    art.spuLoop = transcoded.looped
+                      ? cursor + static_cast<std::uint32_t>(transcoded.loopBlock) * 16u
+                      : cursor;
+    art.sourceBrrBytes = static_cast<std::uint32_t>(decoded.blocks) * 9u;
+    art.sourceBrrOffset = 0x100u + start;
+    art.sourceBrrLoop = loop > start ? loop - start : 0u;
+    art.sourceDirSlot = static_cast<std::uint16_t>(ins.srcn);
+    art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
+    if ((ins.adsr1 & 0x80) != 0) {
+      art.adsrFields = akaoSnesEnvelopeFor(ins.adsr1, ins.adsr2);
+      art.driverAdsr1 = ins.adsr1;
+      art.driverAdsr2 = ins.adsr2;
+      art.driverGain = 0;
+    } else {
+      art.adsrFields = akaoSnesEnvelopeFor(0x8F, 0xE0);
+      art.driverAdsr1 = 0x8F;
+      art.driverAdsr2 = 0xE0;
+      art.driverGain = ins.gain;
+    }
+    art.adsr = adsrFromFields(art.adsrFields.data());
+
+    const std::int8_t key = (ins.tuning >= 0) ? ins.rawKey : static_cast<std::int8_t>(ins.rawKey - 1);
+    const std::int16_t fullTuning = static_cast<std::int16_t>(
+        (static_cast<std::uint8_t>(key) << 8) | static_cast<std::uint8_t>(ins.tuning));
+    double coarse = 0.0;
+    double fine = std::modf(static_cast<double>(fullTuning) / 256.0 + pitchFixer, &coarse);
+    if (fine >= 0.5) {
+      coarse += 1.0;
+      fine -= 1.0;
+    } else if (fine <= -0.5) {
+      coarse -= 1.0;
+      fine += 1.0;
+    }
+    int unityKey = 72 - static_cast<int>(coarse);
+    if (isDrum) {
+      unityKey += drumKey - 0x3C;
+    }
+    const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
+    art.unityKey = std::clamp(unityKey - shift.semitones, 0, 127);
+    art.fineTuneCents = static_cast<int>(std::lround(fine * 100.0)) + shift.cents +
+                        transcoded.loopPitchCorrectionCents;
+    art.loopPitchCorrectionCents = transcoded.loopPitchCorrectionCents;
+
+    const std::int32_t rowIdx = static_cast<std::int32_t>(bank.articulations.size());
+    appendSingleSampleInstrument(bank, name, isDrum, /*pan=*/64, drumKey);
+    bank.articulations.push_back(art);
+    bank.articulationNames.push_back(name);
+    bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
+    cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
+    return rowIdx;
+  };
+
+  for (std::size_t prog = 0; prog < song.instruments.size(); ++prog) {
+    const auto& ins = song.instruments[prog];
+    if (!ins.valid) continue;
+    (*progMap)[prog] = addRow(ins, "Instrument " + std::to_string(prog), false, -1);
+  }
+  for (const auto& p : song.percussion) {
+    if (p.note < 0x60u) {
+      (*percMap)[p.note] = addRow(p.instr, "Drum " + std::to_string(p.note), true, p.note);
+    }
+  }
+  bank.programMap = *progMap;
+
+  if (bank.articulations.empty()) {
+    if (detail != nullptr) {
+      *detail = "Konami SNES bank: no playable BRR samples decoded (DIR $" +
+                std::to_string(dirPage) + ")";
+    }
+    return nullptr;
+  }
+  if (detail != nullptr) {
+    *detail = "Konami SNES bank: " + std::to_string(bank.articulations.size()) + " row(s), " +
               std::to_string(skipped) + " skipped, " + std::to_string(bank.samples.size()) +
               " bytes SPU-ADPCM";
   }

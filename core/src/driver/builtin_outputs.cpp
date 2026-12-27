@@ -17,6 +17,7 @@
 #include "akseq/driver/registry.h"
 
 #include "it_drivers.h"  // the Impulse Tracker (.it) adapters (docs/138)
+#include "akseq/driver/genesis_drivers.h"  // VGM/VGZ output targets and the VGM input adapter
 #include "akseq/codec/n64/n64_output.h"  // the N64 MML writers (docs/165-170)
 
 #include "akseq/codec/akao/akao_encode.h"
@@ -1470,6 +1471,8 @@ const LufiaOutputDriver kLufia2Output{"lufia2", config::AkaoVersion::LufiaSnes};
 // still pending, so `writesSpcSnapshot` stays false; the row exists so the target list has one Capcom
 // entry instead of one per game and no Capcom session can fall back to ff7.
 const PendingSnesOutputDriver kCapcomV3Output{"capcomv3", "Capcom SNES V3", config::AkaoVersion::CapcomSnesV3};
+const PendingSnesOutputDriver kKonamiNinSpcOutput{"konaminspc", "Konami N-SPC", config::AkaoVersion::NinSpcSpc700};
+const PendingSnesOutputDriver kKonamiSnesOutput{"konamisnes", "Konami SNES", config::AkaoVersion::KonamiSnes};
 
 }  // namespace
 
@@ -1548,9 +1551,9 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
   static const OutputDriver* const kOutputs[] = {&kFf7Output, &kFf8Output,  &kFf9Output, &kFf4Output,
                                                  &kFf5Output, &kFf6Output,  &kCtOutput, &kRdOutput,
                                                  &kFfxOutput, &kActraiserOutput, &kActraiser2Output,
-                                                 &kSmwOutput, &kAlttpOutput, &kSd2Output, &kSd3Output,
+                                                 &kSmwOutput, &kAlttpOutput, &kKonamiNinSpcOutput, &kSd2Output, &kSd3Output,
                                                  &kSmrpgOutput, &kLufia1Output, &kLufia2Output,
-                                                 &kCapcomV3Output,
+                                                 &kCapcomV3Output, &kKonamiSnesOutput,
                                                  builtinItOutputDriver(),
                                                  // NINTENDO 64 (docs/165-170): the sequence writer + anchor
                                                  // passthrough. Appended last, so the lowest-target fallback
@@ -1562,7 +1565,10 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
                                                  &kGcOutput,
                                                  // XENOGEARS (2026-12-18): its own playback target so
                                                  // an xgpsx session no longer targets FF9's allocator.
-                                                 &kXgOutput};
+                                                 &kXgOutput,
+                                                 builtinGenesisOutputDriver(0),
+                                                 builtinGenesisOutputDriver(1),
+                                                 builtinGenesisOutputDriver(2)};
   return kOutputs;
 }
 

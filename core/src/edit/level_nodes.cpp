@@ -214,7 +214,8 @@ std::vector<LevelNode> levelNodes(const Sequence& sequence, std::uint8_t track) 
         } else if (sequence.driver == akseq::codec::akao::SourceDriver::LufiaSnes &&
                    mnemonic == "vol" && event.operandBytes >= 2) {
           node.volume = static_cast<int>(event.raw[1]);
-        } else if (sequence.driver == akseq::codec::akao::SourceDriver::CapcomSnes &&
+        } else if ((sequence.driver == akseq::codec::akao::SourceDriver::CapcomSnes ||
+                    sequence.driver == akseq::codec::akao::SourceDriver::KonamiSnes) &&
                    mnemonic == "Volume" && event.operandBytes >= 1) {
           node.volume = static_cast<int>(event.raw[0]);
         }

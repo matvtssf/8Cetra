@@ -719,6 +719,24 @@ target_compile_definitions(mmx1_spc PRIVATE
 add_test(NAME mmx1_spc COMMAND mmx1_spc)
 set_tests_properties(mmx1_spc PROPERTIES SKIP_RETURN_CODE 3)
 
+# KONAMI SNES V1-V6 (Contra III / Castlevania: Dracula X, docs/252).
+add_executable(konami_spc konami_spc.cpp)
+target_link_libraries(konami_spc PRIVATE akseq_core)
+target_compile_options(konami_spc PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(konami_spc PRIVATE
+  "AKSEQ_KONAMI_DIR=\"${CMAKE_SOURCE_DIR}/KonamiSNES\"")
+add_test(NAME konami_spc COMMAND konami_spc)
+set_tests_properties(konami_spc PROPERTIES SKIP_RETURN_CODE 3)
+
+# KONAMI N-SPC (Super Castlevania IV / TMNT IV, docs/252).
+add_executable(ninspc_konami ninspc_konami.cpp)
+target_link_libraries(ninspc_konami PRIVATE akseq_core)
+target_compile_options(ninspc_konami PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ninspc_konami PRIVATE
+  "AKSEQ_KONAMI_DIR=\"${CMAKE_SOURCE_DIR}/KonamiSNES\"")
+add_test(NAME ninspc_konami COMMAND ninspc_konami)
+set_tests_properties(ninspc_konami PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE NEVERLAND EFFECT-LANE / TAB AUDIT GATE (2026-11-12, the user's "There are FF7 tabs in this driver
 # too, crossfade? Sample Offset? ... some misfiring opcodes"): a Lufia document's `Event::opcode` is the
 # Neverland driver's own byte, so short notes (0x80|note) and the F1/F2/F4/F6/F7 commands collided with

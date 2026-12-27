@@ -24,6 +24,7 @@ using codec::akao::Track;
 bool isSourceDriver(SourceDriver driver) noexcept {
   return driver == SourceDriver::NinSnes || driver == SourceDriver::SuzukiSnes ||
          driver == SourceDriver::LufiaSnes || driver == SourceDriver::CapcomSnes ||
+         driver == SourceDriver::KonamiSnes ||
          driver == SourceDriver::Nes;
 }
 
@@ -186,7 +187,8 @@ SourceEffectResult deleteSourceEffect(Sequence& sequence, std::size_t trackIndex
   // are decoded as "vol"/"pan", and Capcom's `$07`/`$18` as "Volume"/"Pan". The delete must match the same
   // family the rack's in-use test reads, or the tab stays after the delete.
   const bool lufia = sequence.driver == SourceDriver::LufiaSnes;
-  const bool capcom = sequence.driver == SourceDriver::CapcomSnes;
+  const bool capcom = sequence.driver == SourceDriver::CapcomSnes ||
+                      sequence.driver == SourceDriver::KonamiSnes;
   const std::array<std::string_view, 1> lufiaVolume = {"vol"};
   const std::array<std::string_view, 1> lufiaPan = {"pan"};
   const std::array<std::string_view, 1> capcomVolume = {"Volume"};
