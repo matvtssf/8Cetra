@@ -145,6 +145,27 @@ void testSampleChips() {
               << " patches=" << report.fmPatches << " notes=" << report.notes << "\n";
     check(imported.ok(), std::string(item.relative) + " imports: " + imported.error.detail);
     if (!imported.ok()) continue;
+    for (std::size_t row = 0; row < imported.value.bank.genesisPatches.size(); ++row) {
+      if (imported.value.bank.genesisPatches[row].kind == akseq::config::GenesisVoiceKind::Pwm &&
+          row < imported.value.bank.sourcePcm.size() && !imported.value.bank.sourcePcm[row].pcm.empty()) {
+        const auto& pcm = imported.value.bank.sourcePcm[row].pcm;
+        std::int32_t minV = 32767, maxV = -32768;
+        double sum = 0;
+        for (std::int16_t s : pcm) {
+          minV = std::min<std::int32_t>(minV, s);
+          maxV = std::max<std::int32_t>(maxV, s);
+          sum += s;
+        }
+        std::cout << "  PWM row " << row << " frames=" << pcm.size() << " first=" << pcm[0] << "," << pcm[1]
+                  << " min=" << minV << " max=" << maxV << " mean=" << (sum / pcm.size()) << "\n";
+        check(minV < 0 && maxV > 0, "imported PWM waveform is centred around zero (not positive-only DC)");
+        check(std::abs(sum / static_cast<double>(pcm.size())) <
+                  0.2 * std::max(std::abs(static_cast<double>(minV)), std::abs(static_cast<double>(maxV))),
+              "imported PWM waveform does not sit at a large DC offset");
+        check(maxV - minV > 10000, "imported PWM waveform uses a useful signed 16-bit range");
+        break;
+      }
+    }
     if (std::string(item.family) == "segacd") {
       std::cout << "  tracks=" << imported.value.sequence.tracks.size() << " rows="
                 << imported.value.bank.genesisPatches.size() << "\n";

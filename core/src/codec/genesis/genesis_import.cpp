@@ -688,16 +688,47 @@ void capturePwm(const VgmFile& file, const GenesisImportOptions& options, Builde
   const double totalSeconds = static_cast<double>(file.header.totalSamples) / 44100.0;
   double rate = totalSeconds > 0.0 ? static_cast<double>(frames) / totalSeconds : 22050.0;
   if (!(rate >= 4000.0 && rate <= 96000.0)) rate = 22050.0;
+  // The PWM data block holds 2-byte DAC-stream commands: 12-bit unsigned PWM
+  // duty values with the high byte's top nibble ignored.  VGMPlay centres them
+  // on (cycle/2 + 1) from the cycle register (PWM command port 1, written by
+  // 0xB2) and scales around that midpoint.  The importer previously treated
+  // the whole 16-bit word as a signed sample, which left the drums at a small
+  // positive DC level (~1..1022) instead of a centred waveform.
+  std::vector<std::pair<std::uint64_t, int>> cycleChanges;
+  for (const VgmWrite& write : file.writes) {
+    if (write.kind == VgmWriteKind::PwmRegister && write.port == 1 && write.value > 0) {
+      cycleChanges.emplace_back(write.sample, static_cast<int>(write.value & 0x0FFFu));
+    }
+  }
+  std::sort(cycleChanges.begin(), cycleChanges.end());
+  std::size_t cycleIndex = 0;
+  int cycle = cycleChanges.empty() ? 1024 : cycleChanges.front().second;
   std::vector<std::int16_t> left;
   std::vector<std::int16_t> right;
   left.reserve(frames);
   right.reserve(frames);
+  const std::uint64_t totalSamples = file.header.totalSamples != 0 ? file.header.totalSamples
+                                                                    : static_cast<std::uint64_t>(frames);
   for (std::size_t i = 0; i < frames; ++i) {
+    const std::uint64_t atSample = static_cast<std::uint64_t>(
+        static_cast<long double>(i) * static_cast<long double>(totalSamples) /
+        static_cast<long double>(frames));
+    while (cycleIndex + 1 < cycleChanges.size() && cycleChanges[cycleIndex + 1].first <= atSample) {
+      ++cycleIndex;
+      cycle = cycleChanges[cycleIndex].second;
+    }
+    const double offset = static_cast<double>((cycle >> 1) + 1);
+    // Keep the reconstructed PWM drums at a normal mix level: a full-scale
+    // 12-bit swing here would drive the sum into the output clamp constantly
+    // alongside FM+PSG.  One quarter of full scale leaves headroom.
+    const double scale = 32767.0 / (std::max(1.0, offset) * 4.0);
     const std::uint8_t* p = bank.data() + i * 4;
-    left.push_back(static_cast<std::int16_t>(static_cast<std::uint16_t>(p[0]) |
-                                             (static_cast<std::uint16_t>(p[1]) << 8)));
-    right.push_back(static_cast<std::int16_t>(static_cast<std::uint16_t>(p[2]) |
-                                              (static_cast<std::uint16_t>(p[3]) << 8)));
+    const int leftRaw = static_cast<int>(p[0]) | ((static_cast<int>(p[1]) & 0x0F) << 8);
+    const int rightRaw = static_cast<int>(p[2]) | ((static_cast<int>(p[3]) & 0x0F) << 8);
+    left.push_back(static_cast<std::int16_t>(std::clamp<long>(
+        std::lround((static_cast<double>(leftRaw) - offset) * scale), -32768, 32767)));
+    right.push_back(static_cast<std::int16_t>(std::clamp<long>(
+        std::lround((static_cast<double>(rightRaw) - offset) * scale), -32768, 32767)));
   }
   const int leftTrack = builder.ensureTrack(config::GenesisVoiceKind::Pwm, 0, "32X PWM L");
   const int rightTrack = builder.ensureTrack(config::GenesisVoiceKind::Pwm, 1, "32X PWM R");

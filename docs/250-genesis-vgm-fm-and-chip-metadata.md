@@ -41,9 +41,16 @@ VGM register facts used by the importer:
   ORed with the current 4 KiB bank.  Samples are sign-magnitude bytes and `0xFF` is the
   end-of-sample loop marker.  The chip's native clock is clock/384, 32552 Hz at 12.5 MHz.
 * 32X PWM: the VGM captures use stream control (`0x90..0x95`) to write the mixed stereo
-  sample stream produced by the game's four software PWM voices.  The data is 16-bit
-  stereo at 22,020 Hz in Chaotix.  The importer exposes it as left/right PCM rows rather
-  than pretending it can recover the four pre-mix voices from their sum.
+  stream produced by the game's four software PWM voices at 22,020 Hz in Chaotix.  The
+  data block stores pairs of 2-byte DAC-stream commands, each carrying a 12-bit unsigned
+  PWM duty value (the high byte's top nibble is not sample data), centred on
+  `cycle/2 + 1` from the `0xB2` port-1 cycle register.  The importer exposes left/right
+  PCM rows rather than pretending it can recover the four pre-mix voices from their sum.
+  The fixed conversion reads the 12-bit value, subtracts that centre, and scales to
+  signed 16-bit PCM at one quarter of full scale for mix headroom.  For Chaotix "Door
+  Into Summer" the centred row is -8,176..7,785 (mean -575): previously the whole
+  16-bit word was taken as a positive-only sample and the drums were effectively absent
+  beside the FM mix.  The 3 s Chaotix render RMS consequently moves from 0.206 to 0.327.
 
 For the ROM side, the linked decompilations were consulted for facts only:
 [Sonic 1](https://github.com/mstan/SonicTheHedgehogRecomp),
