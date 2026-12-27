@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace akseq::codec::genesis {
@@ -79,6 +80,8 @@ class Sonic2DriverMachine {
   bool loadDriver();
   bool run(int soundId, int frames, Sonic1DriverRunReport* report);
   std::vector<VgmWrite> takeWrites() { return std::move(writes_); }
+  const std::vector<std::uint8_t>& driverImage() const { return driverImage_; }
+  const std::vector<std::pair<std::uint64_t, int>>& dacTriggers() const { return dacTriggers_; }
   std::string debugState() const {
     std::string trace = " last=";
     for (std::uint16_t pc : trace_) trace += std::to_string(pc) + ",";
@@ -122,6 +125,8 @@ class Sonic2DriverMachine {
 
   std::span<const std::uint8_t> rom_;
   std::vector<std::uint8_t> zram_;
+  std::vector<std::uint8_t> driverImage_;
+  std::vector<std::pair<std::uint64_t, int>> dacTriggers_;
   z80::State state_{};
   std::vector<VgmWrite> writes_;
   std::array<std::uint8_t, 2> ymLatch_{{0, 0}};
@@ -145,6 +150,7 @@ bool Sonic2DriverMachine::loadDriver() {
   const std::uint32_t bytes = be16(rom_, kSaxLoader + 6);
   auto z80 = saxDecompress(rom_, src, bytes, kZ80RamSize);
   if (z80.size() < 0x1000) return false;
+  driverImage_ = z80;
   std::copy(z80.begin(), z80.end(), zram_.begin());
   return true;
 }
@@ -173,6 +179,15 @@ void Sonic2DriverMachine::writeByte(std::uint16_t addr, std::uint8_t value) {
   ++busWrites_;
   if (addr < kZ80RamSize) {
     zram_[addr] = value;  // stack, driver variables, self-modified DAC operands
+    // zCurDAC is written with 80h+sample to queue a DAC hit; zDACUpdateTrack
+    // has already stored the sequence's 81h-based DAC id in the DAC track's
+    // SavedDAC byte (zSongDAC + zTrack.SavedDAC = 1BA5h).
+    if (addr == 0x12FF && (value & 0x80u) != 0) {
+      const int sequenceId = zram_[0x1BA5];
+      if (sequenceId >= 0x81 && sequenceId <= 0x91) {
+        dacTriggers_.emplace_back(currentSample_, sequenceId);
+      }
+    }
     return;
   }
   switch (addr) {
@@ -243,8 +258,28 @@ bool Sonic2DriverMachine::run(int soundId, int frames, Sonic1DriverRunReport* re
     report->psgRegisterWrites = psgWrites_;
     report->capturedSamples = static_cast<int>(currentSample_);
     report->completed = true;
+    report->dacTriggers = static_cast<int>(dacTriggers_.size());
   }
   return true;
+}
+
+std::vector<std::int16_t> decodeSonic2Dac(std::span<const std::uint8_t> packed,
+                                          const std::array<std::uint8_t, 16>& delta) {
+  std::vector<std::int16_t> pcm;
+  pcm.reserve(packed.size() * 2);
+  int accumulator = 0x80;
+  for (const std::uint8_t byte : packed) {
+    for (const int nibble : {static_cast<int>(byte >> 4), static_cast<int>(byte & 0x0F)}) {
+      accumulator = (accumulator + delta[static_cast<std::size_t>(nibble)]) & 0xFF;
+      pcm.push_back(static_cast<std::int16_t>((accumulator - 128) * 256));
+    }
+  }
+  return pcm;
+}
+
+double sonic2DacRate(std::uint8_t delay) {
+  const int counter = delay != 0 ? delay : 256;
+  return 2.0 * 3579545.0 / (295.0 + 26.0 * static_cast<double>(counter - 1));
 }
 
 }  // namespace
@@ -299,13 +334,84 @@ base::Result<driver::ImportedSong> importSonic2DriverSound(
   if (report != nullptr) *report = runReport;
   GenesisImportOptions options;
   options.maxSeconds = maxSeconds;
-  auto imported = importGenesisVgmFile(file, options, nullptr);
+  // The driver's YM2612 2Ah traffic is a playback log, not the instrument
+  // definition. Use the game's seven DAC sample blocks and its zCurDAC
+  // trigger positions instead of splitting that traffic into jittered clips.
+  options.includeDacStreams = false;
+  std::vector<GenesisPerformanceSample> dacSamples;
+  std::vector<GenesisPerformanceNote> dacNotes;
+  const auto& image = machine.driverImage();
+  if (image.size() > 0x124F + 0x22) {
+    std::array<std::uint8_t, 16> delta{};
+    std::copy_n(image.begin() + 0x1B3, 16, delta.begin());
+    static const char* const names[7] = {"Kick", "Snare", "Clap", "Scratch",
+                                         "Timpani", "Tom", "Bongo"};
+    std::array<std::vector<std::int16_t>, 7> basePcm;
+    std::array<bool, 7> baseReady{};
+    std::array<int, 7> rowForBase{{-1, -1, -1, -1, -1, -1, -1}};
+    for (int i = 0; i < 7; ++i) {
+      const std::size_t at = 0x1233u + static_cast<std::size_t>(i) * 4u;
+      const std::uint16_t pointer = static_cast<std::uint16_t>(image[at] | (image[at + 1] << 8));
+      const std::uint16_t size = static_cast<std::uint16_t>(image[at + 2] | (image[at + 3] << 8));
+      const std::size_t romAt = 0xE8000u + (pointer & 0x7FFFu);
+      if (size != 0 && romAt + size <= rom.size()) {
+        basePcm[static_cast<std::size_t>(i)] =
+            decodeSonic2Dac(rom.subspan(romAt, size), delta);
+        baseReady[static_cast<std::size_t>(i)] = true;
+      }
+    }
+    for (const auto& [at, sequenceId] : machine.dacTriggers()) {
+      const std::size_t playlist = 0x124Fu + static_cast<std::size_t>(sequenceId - 0x81) * 2u;
+      if (playlist + 1 >= image.size()) continue;
+      const int base = static_cast<int>(image[playlist]) - 0x81;
+      if (base < 0 || base >= 7 || !baseReady[static_cast<std::size_t>(base)]) continue;
+      if (rowForBase[static_cast<std::size_t>(base)] < 0) {
+        const std::uint8_t baseDelay =
+            image[0x1250u + static_cast<std::size_t>(base) * 2u];
+        GenesisPerformanceSample sample;
+        sample.pcm = basePcm[static_cast<std::size_t>(base)];
+        sample.sampleRate = static_cast<std::uint32_t>(std::lround(sonic2DacRate(baseDelay)));
+        sample.rootKey = 69;
+        sample.drum = true;
+        sample.name = names[base];
+        rowForBase[static_cast<std::size_t>(base)] = static_cast<int>(dacSamples.size());
+        dacSamples.push_back(std::move(sample));
+      }
+      const std::uint8_t delay = image[playlist + 1];
+      const std::uint8_t baseDelay =
+          image[0x1250u + static_cast<std::size_t>(base) * 2u];
+      const double rate = sonic2DacRate(delay);
+      const double baseRate = sonic2DacRate(baseDelay);
+      const double durationSamples =
+          static_cast<double>(basePcm[static_cast<std::size_t>(base)].size()) / rate * 44100.0;
+      GenesisPerformanceNote note;
+      note.startSample = at;
+      note.endSample = at + static_cast<std::uint64_t>(std::max(1.0, durationSamples));
+      note.channel = 5;
+      note.program = rowForBase[static_cast<std::size_t>(base)];
+      note.pitch = 69.0 + 12.0 * std::log2(rate / baseRate);
+      if (!dacNotes.empty() && dacNotes.back().channel == 5 && note.startSample < dacNotes.back().endSample) {
+        dacNotes.back().endSample = std::max(dacNotes.back().startSample + 1, note.startSample);
+      }
+      dacNotes.push_back(note);
+    }
+  }
+  if (report != nullptr) {
+    report->dacTriggers = static_cast<int>(machine.dacTriggers().size());
+    report->dacSamples = static_cast<int>(dacSamples.size());
+  }
+  const std::size_t dacSampleCount = dacSamples.size();
+  const std::size_t dacTriggerCount = machine.dacTriggers().size();
+  auto imported = importGenesisPerformance(&file, options, config::GenesisVoiceKind::Dac,
+                                            std::move(dacSamples), std::move(dacNotes), {}, nullptr);
   if (!imported.ok()) return imported;
   imported.value.versionText = "Sonic 2 SMPS Z80 original driver";
   imported.value.report.push_back("Sonic 2 original Z80 driver: decompressed 0xEC04A sax driver to 8 KiB Z80 RAM; "
                                   "executed entry 0 + " + std::to_string(runReport.updates) +
                                   " VBlank IM1 handlers; " + std::to_string(runReport.fmRegisterWrites) +
-                                  " YM2612 / " + std::to_string(runReport.psgRegisterWrites) + " PSG writes captured");
+                                  " YM2612 / " + std::to_string(runReport.psgRegisterWrites) + " PSG writes captured; " +
+                                  std::to_string(dacTriggerCount) + " DAC trigger(s) mapped to " +
+                                  std::to_string(dacSampleCount) + " game sample instrument(s)");
   return imported;
 }
 

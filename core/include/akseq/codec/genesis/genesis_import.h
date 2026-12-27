@@ -1,10 +1,13 @@
 #pragma once
 
 #include "akseq/base/error.h"
+#include "akseq/config/fm_patch.h"
 #include "akseq/driver/driver.h"
 
 #include <cstdint>
 #include <span>
+#include <string>
+#include <vector>
 
 namespace akseq::codec::genesis {
 
@@ -45,6 +48,45 @@ struct GenesisImportReport {
 // extractors and for the tests.
 [[nodiscard]] base::Result<driver::ImportedSong> importGenesisVgmFile(
     const struct VgmFile& file, const GenesisImportOptions& options = {},
+    GenesisImportReport* report = nullptr);
+
+// A sampled-chip performance, for an original ROM driver that schedules its
+// own samples rather than producing a static PCM-RAM image.  The sample rows
+// are the real instruments (sign-magnitude RF5C164 bytes converted to signed
+// PCM); the notes and controls are the driver's own scheduled events.
+struct GenesisPerformanceSample {
+  std::vector<std::int16_t> pcm;
+  std::uint32_t sampleRate = 32552;
+  int rootKey = 69;
+  std::uint32_t loopStart = 0;
+  std::uint32_t loopEnd = 0;
+  bool looping = false;
+  bool drum = false;
+  std::string name;
+};
+
+struct GenesisPerformanceNote {
+  std::uint64_t startSample = 0;
+  std::uint64_t endSample = 0;
+  int channel = 0;
+  int program = 0;
+  double pitch = 69.0;
+};
+
+struct GenesisPerformanceControl {
+  std::uint64_t sample = 0;
+  int channel = 0;
+  bool pan = false;
+  double value = 0.0;
+};
+
+// Build one ImportedSong from an optional register-capture base (FM/PSG) plus a
+// sampled-chip performance whose sample rows come from the game's own sample
+// bank.  `sampledKind` selects DAC, RF5C164 or 32X PWM tracks.
+[[nodiscard]] base::Result<driver::ImportedSong> importGenesisPerformance(
+    const struct VgmFile* baseFile, const GenesisImportOptions& options,
+    config::GenesisVoiceKind sampledKind, std::vector<GenesisPerformanceSample> samples,
+    std::vector<GenesisPerformanceNote> notes, std::vector<GenesisPerformanceControl> controls,
     GenesisImportReport* report = nullptr);
 
 }  // namespace akseq::codec::genesis

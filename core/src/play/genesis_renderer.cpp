@@ -20,7 +20,7 @@ namespace {
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kYmNativeRate = 7670453.0 / 144.0;
 constexpr double kEgTickRate = kYmNativeRate / 3.0;
-constexpr int kInternalSlots = 20;
+constexpr int kInternalSlots = 22;
 constexpr int kFmFirst = 0;
 constexpr int kFmCount = 6;
 constexpr int kPsgFirst = 6;
@@ -28,7 +28,7 @@ constexpr int kPsgCount = 4;
 constexpr int kRf5First = 10;
 constexpr int kRf5Count = 8;
 constexpr int kPwmFirst = 18;
-constexpr int kPwmCount = 2;
+constexpr int kPwmCount = 4;  // the 32X PWM chip has four stereo sample voices
 
 const std::uint8_t kDetune[4][32] = {
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -982,9 +982,9 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
       } else if (slotNote.kind == config::GenesisVoiceKind::Pwm ||
                  slotNote.kind == config::GenesisVoiceKind::Cda ||
                  slotNote.kind == config::GenesisVoiceKind::Stream) {
-        // CDA and streamed sidecars share the two hidden streaming slots: they
+        // CDA and streamed sidecars share the hidden streaming slots: they
         // are audio tracks, not 32X PWM voices on a Sega CD session.  On the
-        // 32X target those same slots are the exposed PWM pair.
+        // 32X target those same slots are the four exposed PWM voices.
         poolFirst = kPwmFirst;
         poolCount = kPwmCount;
         preferred = hasPatch && patch.sourceChannel >= 0 ? patch.sourceChannel : 0;
@@ -1057,7 +1057,7 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
   impl_->resetState();
   impl_->report.push_back("genesis engine: " + std::to_string(impl_->plannedNotesWithVoice) + "/" +
                           std::to_string(impl_->plannedNotes) +
-                          " note(s) voiced; FM 6, PSG 4, RF5C164 8, PWM 2 cells; oversample " +
+               " note(s) voiced; FM 6, PSG 4, RF5C164 8, PWM 4 cells; oversample " +
                           std::to_string(impl_->config.oversample));
   report_ = impl_->report;
   plannedNotes_ = impl_->plannedNotes;

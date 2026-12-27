@@ -24,6 +24,108 @@ constexpr std::uint32_t kStopAllSound = 0x7259E;
 constexpr std::uint32_t kUpdateMusic = 0x71B4C;
 constexpr std::uint32_t kSentinelAddress = 0x000F0000;
 constexpr std::uint32_t kStackTop = 0xFFFFFE00;
+constexpr std::uint32_t kDacDriverCompressed = 0x72E7C;
+constexpr std::uint32_t kDacSampleAddress = 0xA01FFF;
+constexpr std::uint32_t kDacTimpaniPitchAddress = 0xA000EA;
+
+struct Sonic1DacTrigger {
+  std::uint64_t sample = 0;
+  int base = 0;       // 0 Kick, 1 Snare, 2 Timpani
+  int rate = 0;       // 0 = use the base sample's own metadata pitch
+};
+
+std::vector<std::uint8_t> kosinskiDecompress(std::span<const std::uint8_t> src,
+                                             std::size_t capacity) {
+  std::vector<std::uint8_t> out;
+  out.reserve(capacity);
+  std::size_t p = 0;
+  if (src.size() < 2 || capacity == 0) return {};
+  std::uint16_t bits = static_cast<std::uint16_t>(src[p] | (static_cast<unsigned>(src[p + 1]) << 8));
+  p += 2;
+  int bit = 0;
+  bool bitsValid = true;
+  const auto nextBit = [&]() -> int {
+    if (!bitsValid) return -1;
+    const int value = (bits >> bit) & 1;
+    ++bit;
+    // The next descriptor word is fetched the moment the previous one is
+    // exhausted, BEFORE the data pointer consumes any literal/offset bytes
+    // belonging to those bits.  Deferring the fetch would read the next word
+    // out of order and desynchronise the stream.
+    if (bit >= 16) {
+      if (p + 2 > src.size()) {
+        bitsValid = false;
+      } else {
+        bits = static_cast<std::uint16_t>(src[p] | (static_cast<unsigned>(src[p + 1]) << 8));
+        p += 2;
+        bit = 0;
+      }
+    }
+    return value;
+  };
+  while (out.size() < capacity) {
+    const int first = nextBit();
+    if (first < 0) break;
+    if (first != 0) {
+      if (p >= src.size()) break;
+      out.push_back(src[p++]);
+      continue;
+    }
+    const int separate = nextBit();
+    if (separate < 0) break;
+    std::uint32_t count = 0;
+    std::int32_t offset = 0;
+    if (separate != 0) {
+      if (p + 2 > src.size()) return {};
+      const std::uint8_t low = src[p++];
+      const std::uint8_t high = src[p++];
+      count = high & 0x07u;
+      if (count == 0) {
+        if (p >= src.size()) return {};
+        count = src[p++];
+        if (count == 0) break;
+        if (count == 1) continue;
+      } else {
+        ++count;
+      }
+      offset = static_cast<std::int32_t>(0xFFFFE000u | ((high & 0xF8u) << 5) | low);
+    } else {
+      const int low = nextBit();
+      const int high = nextBit();
+      if (low < 0 || high < 0) return {};
+      count = static_cast<std::uint32_t>(low * 2 + high + 1);
+      if (p >= src.size()) return {};
+      // Inline offsets are "byte - 256": always negative.  A signed 8-bit
+      // cast would turn 6Dh into +109 instead of -147.
+      offset = static_cast<int>(src[p++]) - 256;
+    }
+    if (offset >= 0 || out.size() < static_cast<std::size_t>(-offset)) return {};
+    for (std::uint32_t i = 0; i <= count; ++i) {
+      if (out.size() >= capacity) break;
+      out.push_back(out[out.size() - static_cast<std::size_t>(-offset)]);
+    }
+  }
+  return out;
+}
+
+std::vector<std::int16_t> decodeSonic1Dac(std::span<const std::uint8_t> packed,
+                                          std::span<const std::uint8_t> delta) {
+  std::vector<std::int16_t> pcm;
+  pcm.reserve(packed.size() * 2);
+  int accumulator = 0x80;
+  for (const std::uint8_t byte : packed) {
+    for (const int nibble : {static_cast<int>(byte >> 4), static_cast<int>(byte & 0x0F)}) {
+      accumulator = (accumulator + delta[static_cast<std::size_t>(nibble)]) & 0xFF;
+      pcm.push_back(static_cast<std::int16_t>((accumulator - 128) * 256));
+    }
+  }
+  return pcm;
+}
+
+double sonic1DacRate(int counter) {
+  const int c = counter != 0 ? counter : 1;
+  return 3579545.0 / (150.5 + 13.0 * static_cast<double>(c - 1));
+}
 
 // m68k::Bus gives us direct byte pointers for plain pages.  ROM pages are
 // mapped read-only; work RAM page 0xFF is mapped read/write; a private page at
@@ -53,6 +155,7 @@ class Sonic1DriverMachine {
   std::vector<VgmWrite> takeWrites() { return std::move(writes_); }
   const std::vector<VgmWrite>& writes() const { return writes_; }
   std::uint64_t currentSample() const { return currentSample_; }
+  const std::vector<Sonic1DacTrigger>& dacTriggers() const { return dacTriggers_; }
 
  private:
   static Sonic1DriverMachine* self(void* user) {
@@ -84,6 +187,8 @@ class Sonic1DriverMachine {
   std::vector<std::uint8_t> sentinel_;
   m68k::State cpu_{};
   std::vector<VgmWrite> writes_;
+  std::vector<Sonic1DacTrigger> dacTriggers_;
+  int pendingTimpaniPitch_ = 0;
   std::array<std::uint8_t, 2> ymLatch_{{0, 0}};
   std::uint64_t currentSample_ = 0;
   int fmWrites_ = 0;
@@ -120,11 +225,30 @@ void Sonic1DriverMachine::hardwareWrite8(std::uint32_t addr, std::uint8_t value)
       ++psgWrites_;
       return;
     }
+    case kDacTimpaniPitchAddress:
+      pendingTimpaniPitch_ = value;
+      return;
+    case kDacSampleAddress: {
+      // The 68k driver writes the full 81h-based DAC id; the Z80 DECODER later
+      // subtracts 81h.  88h..8Dh are translated by the 68k driver into a
+      // timpani pitch write plus id 83h, so 83h carries the variant rate.
+      const int id = value;
+      if (id >= 0x81 && id <= 0x83) {
+        Sonic1DacTrigger trigger;
+        trigger.sample = currentSample_;
+        trigger.base = id - 0x81;
+        trigger.rate = trigger.base == 2 ? pendingTimpaniPitch_ : 0;
+        dacTriggers_.push_back(trigger);
+      }
+      pendingTimpaniPitch_ = 0;
+      return;
+    }
     default:
-      // Z80 bus/reset and Z80 RAM requests are deliberately stubbed: reads
-      // return ready, writes are ignored.  This first increment plays the
-      // original driver's FM/PSG sequencer from the ROM itself; Z80 PCM/DAC
-      // sample playback is not yet executed by this stub.
+      // Z80 bus/reset and other Z80 RAM writes (including the DAC status byte
+      // the driver polls) are deliberately stubbed: reads return ready and
+      // writes are ignored.  The Z80 sample DECODE is not executed here; the
+      // importer instead triggers the true ROM sample rows from the driver's
+      // own DAC id writes above.
       return;
   }
 }
@@ -165,6 +289,7 @@ bool Sonic1DriverMachine::run(int soundId, int updates, Sonic1DriverRunReport* r
     report->psgRegisterWrites = psgWrites_;
     report->capturedSamples = static_cast<int>(currentSample_);
     report->completed = true;
+    report->dacTriggers = static_cast<int>(dacTriggers_.size());
   }
   return true;
 }
@@ -220,14 +345,102 @@ base::Result<driver::ImportedSong> importSonic1DriverSound(
   if (report != nullptr) *report = runReport;
   GenesisImportOptions options;
   options.maxSeconds = maxSeconds;
+  options.includeDacStreams = false;
+  std::vector<GenesisPerformanceSample> dacSamples;
+  std::vector<GenesisPerformanceNote> dacNotes;
+  const auto driver = kosinskiDecompress(
+      std::span<const std::uint8_t>(rom.data() + kDacDriverCompressed, rom.size() - kDacDriverCompressed),
+      0x2000);
+  if (!driver.empty()) {
+    const auto word = [&](std::size_t at) -> int {
+      return driver[at] | (static_cast<int>(driver[at + 1]) << 8);
+    };
+    std::size_t table = driver.size();
+    for (std::size_t at = 0; at + 24 <= driver.size(); ++at) {
+      const int start0 = word(at);
+      const int size0 = word(at + 2);
+      const int start1 = word(at + 8);
+      const int size1 = word(at + 10);
+      const int start2 = word(at + 16);
+      const int size2 = word(at + 18);
+      if (start0 >= static_cast<int>(at + 24) && start0 < start1 && start1 < start2 &&
+          size0 > 0 && size1 > 0 && size2 > 0 && size0 < 0x2000 && size1 < 0x2000 &&
+          size2 < 0x2000 && start1 == start0 + size0 && start2 == start1 + size1 &&
+          start2 + size2 <= static_cast<int>(driver.size())) {
+        table = at;
+        break;
+      }
+    }
+    static constexpr std::array<std::uint8_t, 16> kDelta{0, 1, 2, 4, 8, 0x10, 0x20, 0x40,
+                                                         0x80, 0xFF, 0xFE, 0xFC, 0xF8, 0xF0, 0xE0, 0xC0};
+    if (table < driver.size()) {
+      struct Bank {
+        std::vector<std::int16_t> pcm;
+        int pitch = 1;
+      };
+      std::array<Bank, 3> banks;
+      for (int i = 0; i < 3; ++i) {
+        const std::size_t entry = table + static_cast<std::size_t>(i) * 8;
+        const int start = word(entry);
+        const int size = word(entry + 2);
+        banks[static_cast<std::size_t>(i)].pitch = std::max(1, word(entry + 4));
+        if (start >= 0 && size > 0 && start + size <= static_cast<int>(driver.size())) {
+          banks[static_cast<std::size_t>(i)].pcm = decodeSonic1Dac(
+              std::span<const std::uint8_t>(driver.data() + start, size), kDelta);
+        }
+      }
+      static const char* const names[3] = {"Kick", "Snare", "Timpani"};
+      std::array<int, 3> rows{{-1, -1, -1}};
+      for (const Sonic1DacTrigger& trigger : machine.dacTriggers()) {
+        if (trigger.base < 0 || trigger.base >= 3) continue;
+        Bank& bank = banks[static_cast<std::size_t>(trigger.base)];
+        if (bank.pcm.empty()) continue;
+        if (rows[static_cast<std::size_t>(trigger.base)] < 0) {
+          GenesisPerformanceSample sample;
+          sample.pcm = bank.pcm;
+          sample.sampleRate = static_cast<std::uint32_t>(std::lround(sonic1DacRate(bank.pitch)));
+          sample.rootKey = 69;
+          sample.drum = true;
+          sample.name = names[trigger.base];
+          rows[static_cast<std::size_t>(trigger.base)] = static_cast<int>(dacSamples.size());
+          dacSamples.push_back(std::move(sample));
+        }
+        const int counter = trigger.rate != 0 ? trigger.rate : bank.pitch;
+        const double rate = sonic1DacRate(counter);
+        const double baseRate = sonic1DacRate(bank.pitch);
+        const std::uint64_t duration =
+            static_cast<std::uint64_t>(std::max(1.0, bank.pcm.size() / rate * 44100.0));
+        GenesisPerformanceNote note;
+        note.startSample = trigger.sample;
+        note.endSample = trigger.sample + duration;
+        note.channel = 5;
+        note.program = rows[static_cast<std::size_t>(trigger.base)];
+        note.pitch = 69.0 + 12.0 * std::log2(rate / baseRate);
+        if (!dacNotes.empty() && dacNotes.back().channel == 5 && note.startSample < dacNotes.back().endSample) {
+          dacNotes.back().endSample = std::max(dacNotes.back().startSample + 1, note.startSample);
+        }
+        dacNotes.push_back(note);
+      }
+    }
+  }
+  if (report != nullptr) {
+    report->dacTriggers = static_cast<int>(machine.dacTriggers().size());
+    report->dacSamples = static_cast<int>(dacSamples.size());
+  }
+  const std::size_t triggerCount = machine.dacTriggers().size();
+  const std::size_t sampleCount = dacSamples.size();
   GenesisImportReport importReport;
-  auto imported = importGenesisVgmFile(file, options, &importReport);
+  auto imported = importGenesisPerformance(&file, options, config::GenesisVoiceKind::Dac,
+                                            std::move(dacSamples), std::move(dacNotes), {},
+                                            &importReport);
   if (!imported.ok()) return imported;
   imported.value.versionText = "Sonic 1 SMPS 68k original driver";
   imported.value.report.push_back("Sonic 1 original driver: executed StopAllSound@0x7259E and " +
                                   std::to_string(runReport.updates) + " x UpdateMusic@0x71B4C in ROM; " +
                                   std::to_string(runReport.fmRegisterWrites) + " YM2612 / " +
-                                  std::to_string(runReport.psgRegisterWrites) + " PSG writes captured");
+                                  std::to_string(runReport.psgRegisterWrites) + " PSG writes captured; " +
+                                  std::to_string(triggerCount) + " DAC trigger(s) mapped to " +
+                                  std::to_string(sampleCount) + " game sample instrument(s)");
   return imported;
 }
 

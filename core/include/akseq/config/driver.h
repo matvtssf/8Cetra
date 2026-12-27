@@ -1166,14 +1166,14 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // =============================================================================================
     // Three target rows, one renderer.  The VU budget is the hardware surface the user asked
     // for: Genesis = 6 YM2612 FM + 4 SN76489 PSG; Sega CD = those plus 8 RF5C164 PCM voices;
-    // 32X = 6 FM + 4 PSG + 2 PWM stereo channels.  The ARAM figures are informational sound
+    // 32X = 6 FM + 4 PSG + 4 PWM stereo sample voices.  The ARAM figures are informational sound
     // memory, not a limit the renderer enforces (the engine keeps host-side PCM).
     {"genesis", "driver.title.genesis", AkaoVersion::Genesis, DriverStatus::Current,
      ChannelAllocation::OneToOne, {10, 8u * 1024u, 10}, false, true},
     {"segacd", "driver.title.segacd", AkaoVersion::Genesis, DriverStatus::Current,
      ChannelAllocation::OneToOne, {18, 64u * 1024u, 18}, false, true},
     {"genesis32x", "driver.title.genesis32x", AkaoVersion::Genesis, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {12, 8u * 1024u, 12}, false, true},
+     ChannelAllocation::OneToOne, {14, 8u * 1024u, 14}, false, true},
 };
 
 // =============================================================================

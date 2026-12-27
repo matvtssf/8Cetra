@@ -1028,4 +1028,75 @@ base::Result<driver::ImportedSong> importGenesisVgm(
   return importGenesisVgmFile(*parsed, options, report);
 }
 
+base::Result<driver::ImportedSong> importGenesisPerformance(
+    const VgmFile* baseFile, const GenesisImportOptions& options,
+    config::GenesisVoiceKind sampledKind, std::vector<GenesisPerformanceSample> samples,
+    std::vector<GenesisPerformanceNote> notes, std::vector<GenesisPerformanceControl> controls,
+    GenesisImportReport* report) {
+  Builder builder;
+  VgmFile empty;
+  const VgmFile& base = baseFile != nullptr ? *baseFile : empty;
+  if (baseFile != nullptr) {
+    builder.totalTick = builder.tickAt(endSample(*baseFile));
+    if (base.header.loopOffset != 0 && base.header.loopSamples > 0 && base.header.totalSamples > 0) {
+      const std::uint64_t loopEnd = std::min<std::uint64_t>(base.header.totalSamples, endSample(*baseFile));
+      const std::uint64_t loopStart =
+          loopEnd > base.header.loopSamples ? loopEnd - base.header.loopSamples : 0;
+      builder.loopStartTick = builder.tickAt(loopStart);
+      builder.loopEndTick = builder.tickAt(loopEnd);
+      builder.loopAvailable = builder.loopEndTick > builder.loopStartTick;
+    }
+    captureFm(base, options, builder);
+    capturePsg(base, options, builder);
+    captureDac(base, options, builder);
+    captureRf5c164(base, options, builder);
+    capturePwm(base, options, builder);
+  }
+  const int programBase = static_cast<int>(builder.rows.size());
+  for (const GenesisPerformanceSample& sample : samples) {
+    builder.addSampleRow(sampledKind, sample.pcm, sample.sampleRate, sample.rootKey,
+                         sample.loopStart, sample.loopEnd, sample.looping, 0,
+                         sample.name, sample.drum);
+  }
+  const char* kindName = sampledKind == config::GenesisVoiceKind::Dac
+                             ? "DAC"
+                             : sampledKind == config::GenesisVoiceKind::Pwm ? "32X PWM" : "RF5C164";
+  for (int channel = 0; channel < 16; ++channel) {
+    builder.ensureTrack(sampledKind, channel, std::string(kindName) + " " + std::to_string(channel + 1),
+                        sampledKind == config::GenesisVoiceKind::Dac);
+  }
+  for (const GenesisPerformanceControl& control : controls) {
+    if (control.channel < 0 || control.channel >= 16) continue;
+    const int track = builder.trackFor(sampledKind, control.channel);
+    if (control.pan) builder.addPan(track, builder.tickAt(control.sample), control.value);
+    else builder.addVolume(track, builder.tickAt(control.sample), control.value);
+  }
+  std::uint64_t endSample = 0;
+  for (GenesisPerformanceNote& note : notes) {
+    if (note.channel < 0 || note.channel >= 16) continue;
+    endSample = std::max(endSample, note.endSample);
+    const int track =
+        builder.ensureTrack(sampledKind, note.channel,
+                            std::string(kindName) + " " + std::to_string(note.channel + 1),
+                            sampledKind == config::GenesisVoiceKind::Dac);
+    const std::int32_t start = builder.tickAt(note.startSample);
+    const std::int32_t end = std::max(start + 1, builder.tickAt(note.endSample));
+    builder.addNote(track, start, end - start, programBase + note.program, note.pitch);
+  }
+  builder.totalTick = std::max(builder.totalTick, builder.tickAt(endSample));
+  VgmFile file;
+  file.header.version = 0x171;
+  std::string sourceFamily = "genesis";
+  if (sampledKind == config::GenesisVoiceKind::Rf5c164 || base.header.hasRf5c164()) {
+    sourceFamily = "segacd";
+  } else if (sampledKind == config::GenesisVoiceKind::Pwm || base.header.hasPwm()) {
+    sourceFamily = "genesis32x";
+  }
+  auto imported = builder.finish(file, options, sourceFamily, report);
+  if (imported.ok()) {
+    imported.value.versionText = "Genesis original driver";
+  }
+  return imported;
+}
+
 }  // namespace akseq::codec::genesis

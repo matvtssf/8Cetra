@@ -8,6 +8,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -20,6 +22,9 @@ constexpr std::uint32_t kZ80RamSize = 0x2000;
 constexpr std::uint32_t kZMusicNumber = 0x1C0A;
 constexpr std::uint32_t kZSFXNumber0 = 0x1C0B;
 constexpr std::uint32_t kZSFXNumber1 = 0x1C0C;
+constexpr std::uint32_t kZDacIndex = 0x1C30;
+constexpr std::uint32_t kDacBanks = 0xE60DC;
+constexpr std::uint32_t kDacDeltaTable = 0xE6000 + 0x10EE;
 constexpr int kZ80CyclesPerFrame = 3579545 / 60;
 
 class Sonic3DriverMachine {
@@ -35,6 +40,7 @@ class Sonic3DriverMachine {
   bool loadDriver();
   bool run(int soundId, int frames, Sonic1DriverRunReport* report);
   std::vector<VgmWrite> takeWrites() { return std::move(writes_); }
+  const std::vector<std::pair<std::uint64_t, int>>& dacTriggers() const { return dacTriggers_; }
 
  private:
   static Sonic3DriverMachine* self(void* user) { return static_cast<Sonic3DriverMachine*>(user); }
@@ -68,6 +74,7 @@ class Sonic3DriverMachine {
   std::vector<std::uint8_t> zram_;
   z80::State state_{};
   std::vector<VgmWrite> writes_;
+  std::vector<std::pair<std::uint64_t, int>> dacTriggers_;
   std::array<std::uint8_t, 2> ymLatch_{{0, 0}};
   int bank_ = 0;
   std::uint64_t currentSample_ = 0;
@@ -104,6 +111,9 @@ void Sonic3DriverMachine::addPsg(int value) {
 void Sonic3DriverMachine::writeByte(std::uint16_t addr, std::uint8_t value) {
   if (addr < kZ80RamSize) {
     zram_[addr] = value;
+    if (addr == kZDacIndex && value >= 0x01 && value <= 0x44) {
+      dacTriggers_.emplace_back(currentSample_, 0x80 + value);
+    }
     return;
   }
   switch (addr) {
@@ -163,8 +173,28 @@ bool Sonic3DriverMachine::run(int soundId, int frames, Sonic1DriverRunReport* re
     report->psgRegisterWrites = psgWrites_;
     report->capturedSamples = static_cast<int>(currentSample_);
     report->completed = true;
+    report->dacTriggers = static_cast<int>(dacTriggers_.size());
   }
   return true;
+}
+
+std::vector<std::int16_t> decodeSonic3Dac(std::span<const std::uint8_t> packed,
+                                          const std::array<std::uint8_t, 16>& delta) {
+  std::vector<std::int16_t> pcm;
+  pcm.reserve(packed.size() * 2);
+  int accumulator = 0x80;
+  for (const std::uint8_t byte : packed) {
+    for (const int nibble : {static_cast<int>(byte >> 4), static_cast<int>(byte & 0x0F)}) {
+      accumulator = (accumulator + delta[static_cast<std::size_t>(nibble)]) & 0xFF;
+      pcm.push_back(static_cast<std::int16_t>((accumulator - 128) * 256));
+    }
+  }
+  return pcm;
+}
+
+double sonic3DacRate(std::uint8_t delay) {
+  const int counter = delay != 0 ? delay : 256;
+  return 3579545.0 / (151.5 + 13.0 * static_cast<double>(counter - 1));
 }
 
 }  // namespace
@@ -220,13 +250,98 @@ base::Result<driver::ImportedSong> importSonic3DriverSound(
   if (report != nullptr) *report = runReport;
   GenesisImportOptions options;
   options.maxSeconds = maxSeconds;
-  auto imported = importGenesisVgmFile(file, options, nullptr);
+  // The YM2612 2Ah traffic is the driver's playback log. The actual DAC
+  // instruments live in the three game DAC banks; use those sample blocks and
+  // the driver's zDACIndex triggers instead of building hundreds of clips
+  // from register-timed sample bytes.
+  options.includeDacStreams = false;
+  std::array<std::uint8_t, 16> delta{};
+  const std::size_t deltaAt = kDacDeltaTable - kSonic3SoundDriver;
+  if (deltaAt + 16 <= rom.size() - kSonic3SoundDriver) {
+    std::copy_n(rom.begin() + kDacDeltaTable, 16, delta.begin());
+  }
+  struct DacData {
+    std::uint32_t offset = 0;
+    std::uint32_t length = 0;
+    std::uint8_t rate = 0;
+    bool valid = false;
+  };
+  std::vector<DacData> dacMetadata(0x44);
+  for (int index = 0; index < 0x44; ++index) {
+    const int id = 0x81 + index;
+    const std::size_t bankAt = kDacBanks + static_cast<std::size_t>(id - 0x80);
+    if (bankAt >= rom.size()) break;
+    const std::uint32_t bankBase = static_cast<std::uint32_t>(rom[bankAt]) * 0x8000u;
+    const std::size_t tableAt = bankBase + static_cast<std::size_t>(index) * 2u;
+    if (tableAt + 2 > rom.size()) continue;
+    const std::uint16_t pointer = static_cast<std::uint16_t>(
+        rom[tableAt] | (static_cast<unsigned>(rom[tableAt + 1]) << 8));
+    const std::size_t setupAt = bankBase + (pointer & 0x7FFFu);
+    if (setupAt + 5 > rom.size()) continue;
+    DacData data;
+    data.rate = rom[setupAt];
+    data.length = static_cast<std::uint32_t>(rom[setupAt + 1] |
+                                             (static_cast<unsigned>(rom[setupAt + 2]) << 8));
+    const std::uint16_t samplePointer = static_cast<std::uint16_t>(
+        rom[setupAt + 3] | (static_cast<unsigned>(rom[setupAt + 4]) << 8));
+    data.offset = bankBase + (samplePointer & 0x7FFFu);
+    data.valid = data.rate != 0 && data.length != 0 && data.offset < rom.size() &&
+                 data.offset + data.length <= rom.size();
+    dacMetadata[static_cast<std::size_t>(index)] = data;
+  }
+  std::map<std::pair<std::uint32_t, std::uint32_t>, int> rowForDac;
+  std::map<std::pair<std::uint32_t, std::uint32_t>, double> baseRateForDac;
+  std::vector<GenesisPerformanceSample> dacSamples;
+  std::vector<GenesisPerformanceNote> dacNotes;
+  for (const auto& [at, id] : machine.dacTriggers()) {
+    const std::size_t index = static_cast<std::size_t>(id - 0x81);
+    if (index >= dacMetadata.size() || !dacMetadata[index].valid) continue;
+    const DacData& data = dacMetadata[index];
+    const std::pair<std::uint32_t, std::uint32_t> key{data.offset, data.length};
+    const double rate = sonic3DacRate(data.rate);
+    if (!rowForDac.count(key)) {
+      GenesisPerformanceSample sample;
+      sample.pcm = decodeSonic3Dac(rom.subspan(data.offset, data.length), delta);
+      sample.sampleRate = static_cast<std::uint32_t>(std::lround(rate));
+      sample.rootKey = 69;
+      sample.drum = true;
+      char name[64];
+      std::snprintf(name, sizeof(name), "Sonic 3 DAC %02X", id);
+      sample.name = name;
+      rowForDac[key] = static_cast<int>(dacSamples.size());
+      baseRateForDac[key] = rate;
+      dacSamples.push_back(std::move(sample));
+    }
+    const double baseRate = baseRateForDac[key];
+    const std::uint64_t duration =
+        static_cast<std::uint64_t>(std::max(1.0, data.length * 2.0 / rate * 44100.0));
+    GenesisPerformanceNote note;
+    note.startSample = at;
+    note.endSample = at + duration;
+    note.channel = 5;
+    note.program = rowForDac[key];
+    note.pitch = 69.0 + 12.0 * std::log2(rate / baseRate);
+    if (!dacNotes.empty() && dacNotes.back().channel == 5 && note.startSample < dacNotes.back().endSample) {
+      dacNotes.back().endSample = std::max(dacNotes.back().startSample + 1, note.startSample);
+    }
+    dacNotes.push_back(note);
+  }
+  if (report != nullptr) {
+    report->dacTriggers = static_cast<int>(machine.dacTriggers().size());
+    report->dacSamples = static_cast<int>(dacSamples.size());
+  }
+  const std::size_t dacSampleCount = dacSamples.size();
+  const std::size_t dacTriggerCount = machine.dacTriggers().size();
+  auto imported = importGenesisPerformance(&file, options, config::GenesisVoiceKind::Dac,
+                                            std::move(dacSamples), std::move(dacNotes), {}, nullptr);
   if (!imported.ok()) return imported;
   imported.value.versionText = "Sonic 3 SMPS Z80 Type 2 original driver";
   imported.value.report.push_back("Sonic 3 original Z80 driver: loaded the literal 0x1BFF image from ROM 0xE6000; "
                                   "executed entry 0 + " + std::to_string(runReport.updates) +
                                   " VBlank IM1 handlers; " + std::to_string(runReport.fmRegisterWrites) +
-                                  " YM2612 / " + std::to_string(runReport.psgRegisterWrites) + " PSG writes captured");
+                                  " YM2612 / " + std::to_string(runReport.psgRegisterWrites) + " PSG writes captured; " +
+                                  std::to_string(dacTriggerCount) + " DAC trigger(s) mapped to " +
+                                  std::to_string(dacSampleCount) + " game sample instrument(s)");
   return imported;
 }
 

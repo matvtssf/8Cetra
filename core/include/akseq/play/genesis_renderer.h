@@ -55,7 +55,7 @@ class GenesisRenderer final : public Renderer {
 
   [[nodiscard]] std::size_t plannedNotes() const noexcept { return plannedNotes_; }
   [[nodiscard]] std::size_t plannedNotesWithVoice() const noexcept { return plannedNotesWithVoice_; }
-  [[nodiscard]] std::size_t internalVoiceCapacity() const noexcept { return 20; }
+  [[nodiscard]] std::size_t internalVoiceCapacity() const noexcept { return 22; }
   [[nodiscard]] const std::vector<std::string>& report() const noexcept { return report_; }
 
  private:

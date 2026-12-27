@@ -8,6 +8,9 @@
 #include "akseq/codec/genesis/sonic1_driver.h"
 #include "akseq/codec/genesis/sonic2_driver.h"
 #include "akseq/codec/genesis/sonic3_driver.h"
+#include "akseq/codec/genesis/sonic_chaotix_driver.h"
+#include "akseq/codec/genesis/sonic_cd_pcm_driver.h"
+#include "akseq/codec/psx/disc_image.h"
 #include "akseq/codec/it/it_write.h"
 #include "akseq/project/project_file.h"
 #include "akseq/hub/document.h"
@@ -21,6 +24,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -131,7 +135,7 @@ void testSampleChips() {
     int expectedCapacity;
   };
   const Case cases[] = {
-      {"kc/03 - Door Into Summer.vgz", "genesis32x", 2, 500, 12},
+      {"kc/03 - Door Into Summer.vgz", "genesis32x", 2, 500, 14},
       {"scd/01 Palmtree Panic 'P' Mix.vgz", "segacd", 1, 50, 18},
   };
   for (const Case& item : cases) {
@@ -768,7 +772,9 @@ void testSonic1OriginalDriver() {
   check(imported.ok(), "Sonic 1 original driver executes: " + imported.error.detail);
   std::cout << "Sonic 1 original driver: completed=" << runReport.completed
             << " updates=" << runReport.updates << " fmWrites=" << runReport.fmRegisterWrites
-            << " psgWrites=" << runReport.psgRegisterWrites << "\n";
+            << " psgWrites=" << runReport.psgRegisterWrites
+            << " dacTriggers=" << runReport.dacTriggers
+            << " dacSamples=" << runReport.dacSamples << "\n";
   if (!imported.ok()) return;
   check(runReport.completed && runReport.updates == 60, "original driver ran 60 VBlank updates");
   check(runReport.fmRegisterWrites > 100 && runReport.psgRegisterWrites > 0,
@@ -780,8 +786,41 @@ void testSonic1OriginalDriver() {
     }
   }
   check(notes > 2, "original driver's register writes decode to note events");
+  std::size_t dacRows = 0;
+  for (std::size_t row = 0; row < imported.value.bank.genesisPatches.size(); ++row) {
+    if (imported.value.bank.genesisPatches[row].kind != akseq::config::GenesisVoiceKind::Dac) continue;
+    ++dacRows;
+    std::cout << "  Sonic 1 DAC row " << imported.value.bank.articulationNames[row] << " frames="
+              << (row < imported.value.bank.sourcePcm.size()
+                      ? imported.value.bank.sourcePcm[row].pcm.size()
+                      : 0)
+              << " rate=" << imported.value.bank.sourcePcm[row].sampleRate << "\n";
+  }
+  check(runReport.dacTriggers > 0, "Sonic 1 DAC triggers were captured from the driver");
+  check(runReport.dacSamples > 0 && runReport.dacSamples <= 3,
+        "Sonic 1 DAC triggers map only to the game's three sample banks");
+  check(dacRows > 0 && dacRows <= 3,
+        "Sonic 1 bank rows are complete game DAC samples, not per-write clips");
+  bool sawKick = false;
+  bool sawSnare = false;
+  for (std::size_t row = 0; row < imported.value.bank.genesisPatches.size(); ++row) {
+    if (imported.value.bank.genesisPatches[row].kind != akseq::config::GenesisVoiceKind::Dac) continue;
+    if (row >= imported.value.bank.sourcePcm.size()) continue;
+    const auto& pcm = imported.value.bank.sourcePcm[row];
+    if (row < imported.value.bank.articulationNames.size() &&
+        imported.value.bank.articulationNames[row] == "Kick") {
+      sawKick = pcm.pcm.size() == 1700 && pcm.sampleRate >= 8100 && pcm.sampleRate <= 8300;
+    }
+    if (row < imported.value.bank.articulationNames.size() &&
+        imported.value.bank.articulationNames[row] == "Snare") {
+      sawSnare = pcm.pcm.size() == 3808 && pcm.sampleRate >= 23500 && pcm.sampleRate <= 24000;
+    }
+  }
+  check(sawKick && sawSnare,
+        "Sonic 1 Kick/Snare rows carry the ROM bank's exact frame counts (1700/3808)");
   std::cout << "Sonic 1 original driver import: tracks=" << imported.value.sequence.tracks.size()
-            << " notes=" << notes << " rows=" << imported.value.bank.genesisPatches.size() << "\n";
+            << " notes=" << notes << " rows=" << imported.value.bank.genesisPatches.size()
+            << " dacRows=" << dacRows << "\n";
   for (std::size_t t = 0; t < imported.value.sequence.tracks.size(); ++t) {
     int shown = 0;
     std::cout << "  driver track " << t << ":";
@@ -817,6 +856,25 @@ void testSonic1OriginalDriver() {
             << " executed, " << sweepOk << " produced notes within 1 s\n";
   check(sweepRan == sweepTotal, "original driver runs all 19 music + 49 SFX queue ids");
   check(sweepOk >= sweepTotal - 5, "almost every surveyed id starts producing notes within 1 s");
+
+  // Boss music opens with the 88h..8Dh timpani variants, which the 68k driver
+  // turns into a pitch/prescaler write plus DAC id 83h.
+  akseq::codec::genesis::Sonic1DriverRunReport timpaniReport;
+  auto timpani = akseq::codec::genesis::importSonic1DriverSound(rom, 0x8C, 1.0, &timpaniReport);
+  check(timpani.ok(), "Sonic 1 Boss (with timpani variants) imports: " +
+                          timpani.error.detail);
+  bool sawTimpani = false;
+  for (std::size_t row = 0;
+       timpani.ok() && row < timpani.value.bank.genesisPatches.size(); ++row) {
+    if (timpani.value.bank.genesisPatches[row].kind != akseq::config::GenesisVoiceKind::Dac) continue;
+    if (row < timpani.value.bank.sourcePcm.size() &&
+        timpani.value.bank.articulationNames[row] == "Timpani") {
+      sawTimpani = timpani.value.bank.sourcePcm[row].pcm.size() == 8236;
+    }
+  }
+  check(sawTimpani, "Sonic 1 timpani variant maps the game's 8236-frame Timpani sample");
+  std::cout << "Sonic 1 Boss: dacTriggers=" << timpaniReport.dacTriggers
+            << " dacSamples=" << timpaniReport.dacSamples << " timpani=" << sawTimpani << "\n";
 }
 
 void testSonic2OriginalDriver() {
@@ -829,7 +887,9 @@ void testSonic2OriginalDriver() {
   check(imported.ok(), "Sonic 2 original Z80 driver executes: " + imported.error.detail);
   std::cout << "Sonic 2 original driver: completed=" << runReport.completed
             << " updates=" << runReport.updates << " fmWrites=" << runReport.fmRegisterWrites
-            << " psgWrites=" << runReport.psgRegisterWrites << "\n";
+            << " psgWrites=" << runReport.psgRegisterWrites
+            << " dacTriggers=" << runReport.dacTriggers
+            << " dacSamples=" << runReport.dacSamples << "\n";
   if (!imported.ok()) return;
   check(runReport.completed && runReport.updates == 240, "Sonic 2 original driver ran 240 VBlank interrupts");
   check(runReport.fmRegisterWrites > 100 && runReport.psgRegisterWrites > 0,
@@ -841,8 +901,24 @@ void testSonic2OriginalDriver() {
     }
   }
   check(notes > 2, "Sonic 2 original driver writes decode to note events");
+  std::size_t dacRows = 0;
+  for (const auto& patch : imported.value.bank.genesisPatches) {
+    if (patch.kind == akseq::config::GenesisVoiceKind::Dac) ++dacRows;
+  }
+  check(runReport.dacTriggers > 0, "Sonic 2 DAC triggers were captured from the driver");
+  check(runReport.dacSamples > 0 && runReport.dacSamples <= 7,
+        "Sonic 2 DAC triggers map only to the game's seven sample banks");
+  check(dacRows > 0 && dacRows <= 7,
+        "Sonic 2 bank rows are complete game DAC samples, not per-write clips");
+  for (std::size_t row = 0; row < imported.value.bank.genesisPatches.size(); ++row) {
+    if (imported.value.bank.genesisPatches[row].kind != akseq::config::GenesisVoiceKind::Dac) continue;
+    std::cout << "  Sonic 2 DAC row " << imported.value.bank.articulationNames[row] << " frames="
+              << (row < imported.value.bank.sourcePcm.size() ? imported.value.bank.sourcePcm[row].pcm.size() : 0)
+              << " rate=" << imported.value.bank.sourcePcm[row].sampleRate << "\n";
+  }
   std::cout << "Sonic 2 original driver import: tracks=" << imported.value.sequence.tracks.size()
-            << " notes=" << notes << " rows=" << imported.value.bank.genesisPatches.size() << "\n";
+            << " notes=" << notes << " rows=" << imported.value.bank.genesisPatches.size()
+            << " dacRows=" << dacRows << "\n";
 }
 
 void testSonic3OriginalDriver() {
@@ -855,7 +931,9 @@ void testSonic3OriginalDriver() {
   check(imported.ok(), "Sonic 3 original Z80 driver executes: " + imported.error.detail);
   std::cout << "Sonic 3 original driver: completed=" << runReport.completed
             << " updates=" << runReport.updates << " fmWrites=" << runReport.fmRegisterWrites
-            << " psgWrites=" << runReport.psgRegisterWrites << "\n";
+            << " psgWrites=" << runReport.psgRegisterWrites
+            << " dacTriggers=" << runReport.dacTriggers
+            << " dacSamples=" << runReport.dacSamples << "\n";
   if (!imported.ok()) return;
   check(runReport.completed && runReport.updates == 120, "Sonic 3 original driver ran 120 VBlank interrupts");
   check(runReport.fmRegisterWrites > 100 && runReport.psgRegisterWrites > 0,
@@ -867,8 +945,268 @@ void testSonic3OriginalDriver() {
     }
   }
   check(notes > 2, "Sonic 3 original driver writes decode to note events");
+  std::size_t dacRows = 0;
+  for (const auto& patch : imported.value.bank.genesisPatches) {
+    if (patch.kind == akseq::config::GenesisVoiceKind::Dac) ++dacRows;
+  }
+  check(runReport.dacTriggers > 0, "Sonic 3 DAC triggers were captured from the driver");
+  check(runReport.dacSamples > 0 && runReport.dacSamples <= 47,
+        "Sonic 3 DAC triggers map only to unique game DAC sample blocks");
+  check(dacRows > 0 && dacRows <= 47,
+        "Sonic 3 bank rows are complete game DAC samples, not per-write clips");
+  for (std::size_t row = 0; row < imported.value.bank.genesisPatches.size(); ++row) {
+    if (imported.value.bank.genesisPatches[row].kind != akseq::config::GenesisVoiceKind::Dac) continue;
+    std::cout << "  Sonic 3 DAC row " << imported.value.bank.articulationNames[row] << " frames="
+              << (row < imported.value.bank.sourcePcm.size() ? imported.value.bank.sourcePcm[row].pcm.size() : 0)
+              << " rate=" << imported.value.bank.sourcePcm[row].sampleRate << "\n";
+  }
   std::cout << "Sonic 3 original driver import: tracks=" << imported.value.sequence.tracks.size()
+            << " notes=" << notes << " rows=" << imported.value.bank.genesisPatches.size()
+            << " dacRows=" << dacRows << "\n";
+}
+
+void testChaotixOriginalDriver() {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "kc" / "Chaotix ~ Knuckles' Chaotix (Japan, USA).32x";
+  if (!fs::exists(path)) return;
+  const auto rom = readBytes(path);
+  akseq::codec::genesis::Sonic1DriverRunReport runReport;
+  auto imported = akseq::codec::genesis::importChaotixDriverSound(rom, 0x01, 4.0, &runReport);
+  check(imported.ok(), "Chaotix original Z80 driver executes: " + imported.error.detail);
+  std::cout << "Chaotix original driver: completed=" << runReport.completed
+            << " updates=" << runReport.updates << " fmWrites=" << runReport.fmRegisterWrites
+            << " psgWrites=" << runReport.psgRegisterWrites
+            << " pwmTriggers=" << runReport.pwmTriggers
+            << " pwmSamples=" << runReport.pwmSamples << "\n";
+  if (!imported.ok()) return;
+  check(runReport.completed && runReport.updates == 240, "Chaotix original driver ran 240 VBlank interrupts");
+  check(runReport.fmRegisterWrites > 100 && runReport.psgRegisterWrites > 0,
+        "Chaotix original Z80 driver emitted YM2612 + PSG register traffic");
+  std::size_t notes = 0;
+  for (const auto& track : imported.value.sequence.tracks) {
+    for (const auto& ev : track.events) {
+      if (ev.category == akseq::codec::akao::Category::Note) ++notes;
+    }
+  }
+  check(notes > 2, "Chaotix original driver writes decode to note events");
+  std::size_t pwmRows = 0;
+  bool pwmCentered = false;
+  for (std::size_t row = 0; row < imported.value.bank.genesisPatches.size(); ++row) {
+    if (imported.value.bank.genesisPatches[row].kind != akseq::config::GenesisVoiceKind::Pwm) continue;
+    ++pwmRows;
+    if (row >= imported.value.bank.sourcePcm.size()) continue;
+    const auto& pcm = imported.value.bank.sourcePcm[row].pcm;
+    std::int32_t lo = 32767;
+    std::int32_t hi = -32768;
+    for (const auto value : pcm) {
+      lo = std::min(lo, static_cast<std::int32_t>(value));
+      hi = std::max(hi, static_cast<std::int32_t>(value));
+    }
+    if (lo < 0 && hi > 0) pwmCentered = true;
+  }
+  check(runReport.pwmTriggers > 0 && runReport.pwmSamples > 0,
+        "Chaotix PWM mailbox strikes were captured from the original driver");
+  check(pwmRows >= 1 && pwmRows <= 22 && pwmRows == static_cast<std::size_t>(runReport.pwmSamples),
+        "Chaotix PWM rows are the game's individual sample-table samples");
+  check(pwmCentered, "Chaotix PWM rows are centred waveforms");
+  std::size_t pwmNotesInSequence = 0;
+  for (const auto& track : imported.value.sequence.tracks) {
+    int program = -1;
+    for (const auto& ev : track.events) {
+      if (ev.opcode == 0xA1 && ev.category == akseq::codec::akao::Category::Control) {
+        program = ev.operand;
+      } else if (ev.category == akseq::codec::akao::Category::Note) {
+        if (program >= 0 &&
+            static_cast<std::size_t>(program) < imported.value.bank.genesisPatches.size() &&
+            imported.value.bank.genesisPatches[static_cast<std::size_t>(program)].kind ==
+                akseq::config::GenesisVoiceKind::Pwm) {
+          ++pwmNotesInSequence;
+        }
+      }
+    }
+  }
+  check(runReport.pwmTriggers == 16 && pwmNotesInSequence == 16,
+        "Chaotix PWM strikes are 16 real sequence notes in 4 s, not a mixed sample row");
+  bool pwmRowsExact = true;
+  for (std::size_t row = 0; row < imported.value.bank.genesisPatches.size(); ++row) {
+    if (imported.value.bank.genesisPatches[row].kind != akseq::config::GenesisVoiceKind::Pwm) continue;
+    if (row >= imported.value.bank.sourcePcm.size()) {
+      pwmRowsExact = false;
+      continue;
+    }
+    const auto frames = imported.value.bank.sourcePcm[row].pcm.size();
+    const auto rate = imported.value.bank.sourcePcm[row].sampleRate;
+    if (!((frames == 2168 || frames == 3584 || frames == 2080) && rate == 11000)) pwmRowsExact = false;
+  }
+  check(pwmRowsExact, "Chaotix PWM rows are whole ROM table samples 00/01/09 at the driver's 11000 Hz");
+  for (std::size_t row = 0; row < imported.value.bank.genesisPatches.size(); ++row) {
+    if (imported.value.bank.genesisPatches[row].kind != akseq::config::GenesisVoiceKind::Pwm) continue;
+    if (row >= imported.value.bank.sourcePcm.size()) continue;
+    std::cout << "  Chaotix PWM row " << imported.value.bank.articulationNames[row]
+              << " frames=" << imported.value.bank.sourcePcm[row].pcm.size()
+              << " rate=" << imported.value.bank.sourcePcm[row].sampleRate << "\n";
+  }
+
+  akseq::hub::DocumentProjectionOptions projectionOptions;
+  projectionOptions.sourceDriver = "genesis32x";
+  const auto projected =
+      akseq::hub::projectDocument(imported.value.sequence, &imported.value.bank, projectionOptions);
+  check(projected.projected, "Chaotix driver output projects to the hub: " + projected.reason);
+  if (projected.projected) {
+    const auto plan = akseq::play::scheduleFromHub(projected.score);
+    akseq::play::GenesisRendererConfig config;
+    config.sampleRate = 44100;
+    config.oversample = 1;
+    config.targetDriver = "genesis32x";
+    akseq::play::GenesisRenderer renderer(config, imported.value.bank);
+    std::string error;
+    check(renderer.configureFromPlan(plan, &error), "Chaotix GenesisRenderer configures: " + error);
+    std::vector<float> left(22050, 0.0f);
+    std::vector<float> right(22050, 0.0f);
+    for (std::size_t at = 0; at < left.size(); at += 1024) {
+      renderer.render(left.data() + at, right.data() + at, std::min<std::size_t>(1024, left.size() - at));
+    }
+    double peak = 0.0;
+    double energy = 0.0;
+    bool finite = true;
+    for (std::size_t i = 0; i < left.size(); ++i) {
+      finite = finite && std::isfinite(left[i]) && std::isfinite(right[i]);
+      peak = std::max(peak, std::max(std::abs(static_cast<double>(left[i])),
+                                     std::abs(static_cast<double>(right[i]))));
+      energy += static_cast<double>(left[i]) * left[i] + static_cast<double>(right[i]) * right[i];
+    }
+    check(finite, "Chaotix original-driver render stays finite");
+    check(peak > 0.001 && energy > 1.0, "Chaotix original-driver render is audible");
+    check(renderer.voiceCapacity() == 14, "Chaotix 32X renderer exposes six FM, four PSG and four PWM cells");
+    std::cout << "Chaotix original driver render: rms=" << std::sqrt(energy / (2.0 * left.size()))
+              << " peak=" << peak << " pwmRows=" << pwmRows << "\n";
+  }
+  std::cout << "Chaotix original driver import: tracks=" << imported.value.sequence.tracks.size()
             << " notes=" << notes << " rows=" << imported.value.bank.genesisPatches.size() << "\n";
+}
+
+void testSonicCdPcmOriginalDriver() {
+  namespace fs = std::filesystem;
+  const fs::path isoPath = fs::path(AKSEQ_SONIC_DIR) / "scd" / "Sonic CD.iso";
+  if (!fs::exists(isoPath)) return;
+  auto disc = akseq::codec::psx::openDiscImage(isoPath);
+  check(disc.ok(), "Sonic CD ISO opens: " + disc.error.detail);
+  if (!disc.ok()) return;
+  const auto index = akseq::codec::psx::findDiscFile(disc.value.files, "SNCBNK1B.BIN");
+  check(index.has_value(), "Sonic CD ISO contains SNCBNK1B.BIN");
+  if (!index.has_value()) return;
+  auto bank = akseq::codec::psx::readDiscFile(disc.value, *index, 4u * 1024u * 1024u);
+  check(bank.ok(), "Sonic CD PCM bank reads from the ISO: " + bank.error.detail);
+  if (!bank.ok()) return;
+  check(akseq::codec::genesis::isSonicCdPcmBank(bank.value), "SNCBNK1B is an SMPS-PCM bank");
+  akseq::codec::genesis::SonicCdPcmRunReport runReport;
+  auto imported =
+      akseq::codec::genesis::importSonicCdPcmSound(bank.value, 0x81, 1.0, &runReport);
+  check(imported.ok(), "Sonic CD original SMPS-PCM driver executes: " + imported.error.detail);
+  std::cout << "Sonic CD original driver: completed=" << runReport.completed
+            << " updates=" << runReport.updates << " writes=" << runReport.pcmRegisterWrites
+            << " samples=" << runReport.samples << " notes=" << runReport.notes << "\n";
+  if (!imported.ok()) return;
+  check(runReport.completed && runReport.updates > 50, "Sonic CD driver ran its timer updates");
+  check(runReport.pcmRegisterWrites > 20, "Sonic CD driver scheduled RF5C164 register traffic");
+  check(runReport.samples > 0 && runReport.notes > 0,
+        "Sonic CD driver schedules notes with full sample rows");
+  std::size_t rf5cRows = 0;
+  std::size_t largestSample = 0;
+  for (const auto& patch : imported.value.bank.genesisPatches) {
+    if (patch.kind != akseq::config::GenesisVoiceKind::Rf5c164) continue;
+    ++rf5cRows;
+    const std::size_t row = static_cast<std::size_t>(&patch - imported.value.bank.genesisPatches.data());
+    if (row < imported.value.bank.sourcePcm.size()) {
+      largestSample = std::max(largestSample, imported.value.bank.sourcePcm[row].pcm.size());
+    }
+  }
+  check(rf5cRows > 0, "Sonic CD driver output becomes RF5C164 sample rows");
+  check(largestSample > 8192,
+        "Sonic CD streamed sample keeps its full waveform, not one 8 KiB window");
+  std::cout << "Sonic CD original driver import: tracks=" << imported.value.sequence.tracks.size()
+            << " rows=" << rf5cRows << " notes=" << runReport.notes
+            << " largestSample=" << largestSample << "\n";
+  const fs::path vgmPath = fs::path(AKSEQ_SONIC_DIR) / "scd" / "01 Palmtree Panic 'P' Mix.vgz";
+  if (fs::exists(vgmPath)) {
+    akseq::codec::genesis::GenesisImportOptions vgmOptions;
+    vgmOptions.maxSeconds = 1.0;
+    auto reference = akseq::codec::genesis::importGenesisVgm(readBytes(vgmPath), vgmOptions);
+    check(reference.ok(), "Palmtree Panic VGM reference imports: " + reference.error.detail);
+    if (reference.ok()) {
+      struct NoteView {
+        int tick = 0;
+        int key = 0;
+        int duration = 0;
+      };
+      const auto notesOf = [](const akseq::codec::akao::Sequence& sequence) {
+        std::vector<NoteView> out;
+        for (const auto& track : sequence.tracks) {
+          for (const auto& ev : track.events) {
+            if (ev.category == akseq::codec::akao::Category::Note) {
+              out.push_back({ev.tick, ev.key, ev.duration});
+            }
+          }
+        }
+        std::sort(out.begin(), out.end(), [](const NoteView& a, const NoteView& b) {
+          return std::tie(a.tick, a.key, a.duration) < std::tie(b.tick, b.key, b.duration);
+        });
+        return out;
+      };
+      const auto driverNotes = notesOf(imported.value.sequence);
+      const auto referenceNotes = notesOf(reference.value.sequence);
+      bool aligned = driverNotes.size() == referenceNotes.size();
+      if (aligned) {
+        for (std::size_t i = 0; i < driverNotes.size(); ++i) {
+          aligned = aligned && std::abs(driverNotes[i].tick - referenceNotes[i].tick) <= 2 &&
+                    driverNotes[i].key == referenceNotes[i].key &&
+                    std::abs(driverNotes[i].duration - referenceNotes[i].duration) <= 2;
+        }
+      }
+      check(aligned,
+            "Sonic CD original-driver notes match the supplied RF5C164 VGM reference (tick/key/duration)");
+      std::cout << "  VGM reference tracks=" << reference.value.sequence.tracks.size()
+                << " notes=" << referenceNotes.size() << " aligned=" << (aligned ? 1 : 0) << "\n";
+    }
+  }
+  // Every zone/boss bank on the supplied disc carries the same SMPS-PCM driver with
+  // its own music (81h) and PCM effect table (B0h..BAh).  The picker lists those rows,
+  // so every one must import from the disc's own bank rather than a single hardwired bank.
+  static const char* const kBankFiles[] = {
+      "SNCBNK1B.BIN", "SNCBNK3B.BIN", "SNCBNK4B.BIN", "SNCBNK5B.BIN",
+      "SNCBNK6B.BIN", "SNCBNK7B.BIN", "SNCBNK8B.BIN", "SNCBNKB1.BIN",
+      "SNCBNKB2.BIN"};
+  int banksFound = 0;
+  int musicOk = 0;
+  int sfxOk = 0;
+  int sfxTotal = 0;
+  for (const char* bankFile : kBankFiles) {
+    const auto bankIndex = akseq::codec::psx::findDiscFile(disc.value.files, bankFile);
+    if (!bankIndex.has_value()) continue;
+    auto bankBytes = akseq::codec::psx::readDiscFile(disc.value, *bankIndex, 4u * 1024u * 1024u);
+    if (!bankBytes.ok()) continue;
+    ++banksFound;
+    auto music = akseq::codec::genesis::importSonicCdPcmSound(bankBytes.value, 0x81, 1.0, nullptr);
+    if (music.ok() && !music.value.sequence.tracks.empty()) ++musicOk;
+    else std::cout << "  Sonic CD bank " << bankFile << " music miss: " << music.error.detail << "\n";
+    const auto sfxIds = akseq::codec::genesis::sonicCdPcmBankSfxIds(bankBytes.value);
+    for (const int id : sfxIds) {
+      ++sfxTotal;
+      akseq::codec::genesis::SonicCdPcmRunReport sfxRun;
+      auto sfx = akseq::codec::genesis::importSonicCdPcmSound(bankBytes.value, id, 0.25, &sfxRun);
+      if (sfx.ok() && !sfx.value.sequence.tracks.empty()) ++sfxOk;
+      else std::cout << "  Sonic CD bank " << bankFile << " sfx 0x" << std::hex << id << std::dec
+                     << " miss: " << sfx.error.detail << " (updates=" << sfxRun.updates
+                     << " writes=" << sfxRun.pcmRegisterWrites << " notes=" << sfxRun.notes
+                     << " samples=" << sfxRun.samples << " completed=" << sfxRun.completed << ")\n";
+    }
+  }
+  check(banksFound == 9 && musicOk == 9,
+        "all nine Sonic CD banks (seven zones + two bosses) import their own music");
+  check(sfxTotal > 0 && sfxOk == sfxTotal,
+        "every real SFX row in every Sonic CD bank imports from its own SMPS-PCM driver");
+  std::cout << "  Sonic CD bank sweep: banks=" << banksFound << " music=" << musicOk
+            << " sfx=" << sfxOk << "/" << sfxTotal << "\n";
 }
 
 }  // namespace
@@ -889,6 +1227,8 @@ int main() {
   testSonic1OriginalDriver();
   testSonic2OriginalDriver();
   testSonic3OriginalDriver();
+  testChaotixOriginalDriver();
+  testSonicCdPcmOriginalDriver();
   if (failures != 0) {
     std::cerr << failures << " genesis render check(s) failed\n";
     return 1;
