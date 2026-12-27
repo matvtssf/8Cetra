@@ -11234,9 +11234,9 @@ void MainWindow::onFileOpenRequested() {
     if (wildcardEnd > 0) {
       // `.it` IS A STANDALONE MODULE (docs/138), the user's "start supporting impulse tracker files": it is a
       // song family the card opens, so it joins the same augmented list rather than hiding behind All files.
-      songFilter.insert(wildcardEnd, QStringLiteral(" *.mini2sf *.2sf *.minipsf2 *.psf2 *.it *.vgm *.vgz"));
+      songFilter.insert(wildcardEnd, QStringLiteral(" *.mini2sf *.2sf *.minipsf2 *.psf2 *.it *.vgm *.vgz *.mp3"));
     } else {
-      songFilter = QStringLiteral("%1 (*.spc *.psf *.minipsf *.mini2sf *.2sf *.minipsf2 *.psf2 *.it *.vgm *.vgz)")
+      songFilter = QStringLiteral("%1 (*.spc *.psf *.minipsf *.mini2sf *.2sf *.minipsf2 *.psf2 *.it *.vgm *.vgz *.mp3)")
                        .arg(uiText("open.file"));
     }
     // "ALL SUPPORTED" IS THE FIRST ENTRY, and its wildcard list is HARVESTED from the other filters
@@ -11290,6 +11290,7 @@ void MainWindow::onFileOpenRequested() {
         QStringLiteral("%1 (*.it)").arg(uiText("driver.title.it")),
         // GENESIS / MEGA DRIVE VGM captures: one standalone file per song, the same registry route.
         QStringLiteral("%1 (*.vgm *.vgz)").arg(uiText("driver.title.genesis")),
+        QStringLiteral("SEGA CD CD-DA sidecar (*.mp3)"),
         // THE CONSOLIDATED DOCUMENTS (2026-11-04): a `.8ct` project and a MIDI file are both things the
         // card opens now. Each is its own row so the extensions stay visible in the picker — the harvest
         // below lifts them into "All Supported" with everything else — and a `.mid` picked here raises
@@ -11708,14 +11709,15 @@ void MainWindow::openFileByPath(const QString& chosen) {
     }
   } else if (extension == ".8ct") {
     openProjectAt(chosen);
-  } else if (extension == ".vgm" || extension == ".vgz") {
+  } else if (extension == ".vgm" || extension == ".vgz" || extension == ".mp3") {
     std::vector<std::uint8_t> vgmBytes;
     if (!akseq::play::readFileBytes(chosenPath, vgmBytes) || vgmBytes.empty()) {
       statusBar()->showMessage(uiText("status.load.failed", {{"detail", "cannot read " + chosen.toStdString()}}));
     } else {
       QString vgmError;
       if (!openItModule(vgmBytes, &vgmError, chosen, QFileInfo(chosen).fileName(),
-                        QStringLiteral("vgm")) && !vgmError.isEmpty()) {
+                        extension == ".mp3" ? QStringLiteral("cda") : QStringLiteral("vgm")) &&
+          !vgmError.isEmpty()) {
         statusBar()->showMessage(uiText("status.load.failed", {{"detail", vgmError.toStdString()}}));
       }
     }
@@ -20761,7 +20763,7 @@ void MainWindow::previewPlaySongImpl(int row) {
             previewTargetDriverId_ = "it";
           }
         }
-        if (ext == ".vgm" || ext == ".vgz") {
+        if (ext == ".vgm" || ext == ".vgz" || ext == ".mp3") {
           auto imported = akseq::ui::importItModuleFile(rowPath);
           if (imported.ok() && !imported.value.sourceDriverId.empty()) {
             const std::string& ownId = imported.value.sourceDriverId;
@@ -21658,7 +21660,7 @@ void MainWindow::previewPlaySongImpl(int row) {
     // GENESIS / MEGA DRIVE VGM(F) ROW: the registry's VGM input driver and the
     // same Genesis engine the sequencer uses.  The source driver id the import
     // returned decides which target's VU strip (genesis, segacd, 32X) is used.
-    if (extension == ".vgm" || extension == ".vgz") {
+    if (extension == ".vgm" || extension == ".vgz" || extension == ".mp3") {
       auto imported = akseq::ui::importItModuleFile(path);
       if (!imported.ok()) {
         songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
@@ -32123,7 +32125,7 @@ std::vector<std::filesystem::path> MainWindow::folderSongPaths() const {  std::v
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (ext == ".minipsf" || ext == ".psf" || ext == ".spc" || ext == ".mini2sf" || ext == ".2sf" ||
         ext == ".minipsf2" || ext == ".psf2" || ext == ".nes" || ext == ".it" ||
-        ext == ".miniusf" || ext == ".usf" || ext == ".vgm" || ext == ".vgz") {
+        ext == ".miniusf" || ext == ".usf" || ext == ".vgm" || ext == ".vgz" || ext == ".mp3") {
       found.push_back(entry.path());
     }
   }
@@ -38590,7 +38592,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
       }
       return openItModule(moduleBytes, error, resolvedPath, QFileInfo(resolvedPath).fileName());
     }
-    if (extension == ".vgm" || extension == ".vgz") {
+    if (extension == ".vgm" || extension == ".vgz" || extension == ".mp3") {
       songFolderFilePath_ = akseq::ui::pathText(fsPath);
       std::vector<std::uint8_t> moduleBytes;
       if (!akseq::play::readFileBytes(fsPath, moduleBytes) || moduleBytes.empty()) {
@@ -38598,7 +38600,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         return false;
       }
       return openItModule(moduleBytes, error, resolvedPath, QFileInfo(resolvedPath).fileName(),
-                          QStringLiteral("vgm"));
+                          extension == ".mp3" ? QStringLiteral("cda") : QStringLiteral("vgm"));
     }
     // A `.miniusf`/`.usf`/`.usflib` IS A N64 SOURCE, not a PSF chain (user report: USF files opened from
     // the folder list "don't seem to be loading, a lot of errors"). `openFileByPath` already sends these to

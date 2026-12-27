@@ -1,6 +1,7 @@
 #include "akseq/codec/genesis/genesis_import.h"
 #include "akseq/codec/genesis/genesis_export.h"
 #include "akseq/codec/genesis/vgm.h"
+#include "akseq/codec/genesis/cda_import.h"
 #include "akseq/project/project_file.h"
 #include "akseq/hub/document.h"
 #include "akseq/play/genesis_renderer.h"
@@ -336,6 +337,44 @@ void testSegaCdVgmRoundtrip() {
   }
 }
 
+void testCdaSidecar() {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "scd" / "Sonic CD 02.mp3";
+  if (!fs::exists(path)) return;
+  akseq::codec::genesis::GenesisCdaImportReport report;
+  auto imported = akseq::codec::genesis::importGenesisCda(readBytes(path), "Sonic CD 02", 0.75, &report);
+  check(imported.ok(), "Sonic CD MP3 sidecar decodes as CDA: " + imported.error.detail);
+  if (!imported.ok()) return;
+  check(report.frames > 1000 && report.sampleRate >= 32000, "CDA sidecar reports decoded PCM frames/rate");
+  check(imported.value.bank.genesisPatches.size() == 1 &&
+            imported.value.bank.genesisPatches[0].kind == akseq::config::GenesisVoiceKind::Cda,
+        "CDA is one kind=Cda row (not an RF5C164 instrument)");
+  check(imported.value.sourceDriverId == "segacd", "CDA sidecar opens as a Sega CD source");
+  akseq::hub::DocumentProjectionOptions projectionOptions;
+  projectionOptions.sourceDriver = "segacd";
+  auto projected = akseq::hub::projectDocument(imported.value.sequence, &imported.value.bank,
+                                               projectionOptions);
+  check(projected.projected, "CDA source projects to the hub");
+  if (!projected.projected) return;
+  auto plan = akseq::play::scheduleFromHub(projected.score);
+  akseq::play::GenesisRendererConfig config;
+  config.sampleRate = 44100;
+  config.oversample = 1;
+  config.targetDriver = "segacd";
+  akseq::play::GenesisRenderer renderer(config, imported.value.bank);
+  std::string error;
+  check(renderer.configureFromPlan(plan, &error), "GenesisRenderer accepts the CDA plan: " + error);
+  std::vector<float> left(4096), right(4096);
+  double peak = 0.0;
+  for (int block = 0; block < 8; ++block) {
+    renderer.render(left.data(), right.data(), left.size());
+    for (float v : left) peak = std::max(peak, std::abs(static_cast<double>(v)));
+  }
+  check(peak > 0.001, "CDA sample row produces audible stereo output through the Genesis renderer");
+  std::cout << "CDA sidecar: rate=" << report.sampleRate << " frames=" << report.frames
+            << " ticks=" << report.durationTicks << " peak=" << peak << "\n";
+}
+
 }  // namespace
 
 int main() {
@@ -344,6 +383,7 @@ int main() {
   testVgmRoundtrip();
   testProjectRoundtrip();
   testSegaCdVgmRoundtrip();
+  testCdaSidecar();
   if (failures != 0) {
     std::cerr << failures << " genesis render check(s) failed\n";
     return 1;

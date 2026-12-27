@@ -208,7 +208,8 @@ bool isFmKind(config::GenesisVoiceKind kind) noexcept {
 
 bool isSampleKind(config::GenesisVoiceKind kind) noexcept {
   return kind == config::GenesisVoiceKind::Rf5c164 || kind == config::GenesisVoiceKind::Pwm ||
-         kind == config::GenesisVoiceKind::Dac;
+         kind == config::GenesisVoiceKind::Dac || kind == config::GenesisVoiceKind::Cda ||
+         kind == config::GenesisVoiceKind::Stream;
 }
 
 }  // namespace
@@ -978,7 +979,12 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
         preferred = std::clamp(preferred, 0, kRf5Count - 1);
         sampleAvailable = row >= 0 && static_cast<std::size_t>(row) < impl_->bank.sourcePcm.size() &&
                           !impl_->bank.sourcePcm[static_cast<std::size_t>(row)].pcm.empty();
-      } else if (slotNote.kind == config::GenesisVoiceKind::Pwm) {
+      } else if (slotNote.kind == config::GenesisVoiceKind::Pwm ||
+                 slotNote.kind == config::GenesisVoiceKind::Cda ||
+                 slotNote.kind == config::GenesisVoiceKind::Stream) {
+        // CDA and streamed sidecars share the two hidden streaming slots: they
+        // are audio tracks, not 32X PWM voices on a Sega CD session.  On the
+        // 32X target those same slots are the exposed PWM pair.
         poolFirst = kPwmFirst;
         poolCount = kPwmCount;
         preferred = hasPatch && patch.sourceChannel >= 0 ? patch.sourceChannel : 0;

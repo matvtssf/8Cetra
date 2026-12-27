@@ -32,6 +32,7 @@ set(AKSEQ_CORE_SOURCES
   src/codec/genesis/tfi.cpp
   src/codec/genesis/genesis_import.cpp
   src/codec/genesis/genesis_export.cpp
+  src/codec/genesis/cda_import.cpp
   src/play/genesis_renderer.cpp
   src/codec/akao/akao_seq.cpp
   src/codec/akao/akao_ff8_import.cpp

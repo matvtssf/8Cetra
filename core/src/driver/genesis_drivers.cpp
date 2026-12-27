@@ -2,6 +2,7 @@
 
 #include "akseq/codec/genesis/genesis_import.h"
 #include "akseq/codec/genesis/genesis_export.h"
+#include "akseq/codec/genesis/cda_import.h"
 #include "akseq/driver/driver.h"
 #include "akseq/hub/document.h"
 #include "akseq/play/hub_schedule.h"
@@ -18,6 +19,19 @@ namespace {
 
 namespace genesis = akseq::codec::genesis;
 
+bool looksLikeMp3(std::span<const std::uint8_t> image) noexcept {
+  if (image.size() >= 4 && image[0] == 0xFF && (image[1] & 0xE0) == 0xE0) return true;
+  return image.size() >= 3 && image[0] == 'I' && image[1] == 'D' && image[2] == '3';
+}
+
+std::string fileStem(const std::string& path) {
+  std::size_t start = path.find_last_of("/\\");
+  start = start == std::string::npos ? 0 : start + 1;
+  std::size_t dot = path.find_last_of('.');
+  if (dot == std::string::npos || dot < start) dot = path.size();
+  return path.substr(start, dot - start);
+}
+
 class GenesisInputDriver final : public InputDriver {
  public:
   [[nodiscard]] std::string_view id() const noexcept override { return "genesis"; }
@@ -32,7 +46,8 @@ class GenesisInputDriver final : public InputDriver {
         bytes.image[2] == 'm' && bytes.image[3] == ' ') {
       return true;
     }
-    return bytes.image[0] == 0x1F && bytes.image[1] == 0x8B;  // .vgz; read() validates the stream
+    if (bytes.image[0] == 0x1F && bytes.image[1] == 0x8B) return true;  // .vgz; read() validates the stream
+    return looksLikeMp3(bytes.image);                                    // Sonic CD CD-DA sidecar
   }
 
   [[nodiscard]] base::Result<ImportedSong> read(const InputBytes& bytes,
@@ -44,6 +59,12 @@ class GenesisInputDriver final : public InputDriver {
     }
     genesis::GenesisImportOptions importOptions;
     importOptions.maxSeconds = options.maxSeconds;
+    if (looksLikeMp3(bytes.image)) {
+      std::string title = fileStem(bytes.path);
+      if (title.empty()) title = "CD audio";
+      genesis::GenesisCdaImportReport report;
+      return genesis::importGenesisCda(bytes.image, title, options.maxSeconds, &report);
+    }
     auto imported = genesis::importGenesisVgm(bytes.image, importOptions);
     if (!imported.ok()) return imported;
     if (imported.value.sourceDriverId.empty()) imported.value.sourceDriverId = std::string(id());

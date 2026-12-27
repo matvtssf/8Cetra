@@ -122,6 +122,15 @@ the renderer uses the same exposed order.
 * Project save/load (v4) carries the Genesis voice rows (`genesisPatches`), source PCM
   (`sourcePcm`) and each instrument's FM patch/hasFm bit; a v2/v3 header with the
   unchanged old layout is still accepted.
+* **CDA sidecars** — the 34 `Sonic CD NN.mp3` files are Red Book/CD-DA tracks, not
+  RF5C164 captures.  Opening one (or picking it in a folder list) decodes it through
+  the existing vetted MPEG Layer III reader, adds one `kind=Cda` row with its source
+  PCM, and emits a single long-note track at `rootKey=69`.  The renderer's hidden
+  streaming pair (the two slots after the 18 exposed Sega CD cells) plays it at the
+  source rate; the 18-card VU strip is unchanged.  The first sidecar test (`Sonic CD
+  02.mp3`, 0.75 s cap) decoded 44,100 Hz / 33,075 frames to 180 ticks and produced
+  peak 0.453 through `GenesisRenderer`.  The data ISO holds no raw 2352-byte sectors;
+  no CDA rows are invented for it.
 
 ## 250.5 Still open / next named increments
 
@@ -138,6 +147,10 @@ the renderer uses the same exposed order.
 4. 32X PWM export and per-voice (four-source) reconstruction from the mixed VGM stream
    remain open; the current importer preserves the stereo sample output faithfully
    instead of guessing the pre-mix voices.
+5. CDA sidecars are landed.  A separate **Streamed** row family for non-Red-Book
+   streamed audio (and a 2352-byte CUE/BIN track reader for raw mixed-mode images) is
+   still open: the kind exists in the model and shares the renderer's streaming slots,
+   but no supplied fixture presents such a stream yet.
 
 ## 250.6 FM operator patch -> sample: the conversion design
 

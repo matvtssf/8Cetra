@@ -82,7 +82,9 @@ track with a Red Book audio sector is read as interleaved 16-bit little-endian s
 44,100 Hz; the ISO9660 directory is read for 2048-byte sector images.  Sonic CD's data
 ISO carries no Red Book sectors, so a CDA entry is only created when a 2352 raw track
 or a sidecar Red Book file is actually present.  Sega CD PCM streams are marked
-`Streamed`; they are not mislabelled as CDA.
+`Streamed`; they are not mislabelled as CDA.  The MP3 sidecars beside the data ISO
+are handled as CDA rows (one `kind=Cda` row, one long note); opening the data ISO
+alone does not invent CD-DA rows because its 2048-byte sectors contain none.
 
 ## 251.4 Open questions measured next
 
