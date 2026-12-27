@@ -50,7 +50,7 @@ enum class KonamiSnesVersion : std::uint8_t {
 }
 
 [[nodiscard]] constexpr std::uint8_t konamiNoteDurRateMax(KonamiSnesVersion v) noexcept {
-  return v == KonamiSnesVersion::V1 ? 100u : 127u;
+  return v == KonamiSnesVersion::V1 ? 101u : 127u;
 }
 
 [[nodiscard]] constexpr double konamiBpmFor(KonamiSnesVersion v, std::uint8_t tempo) noexcept {

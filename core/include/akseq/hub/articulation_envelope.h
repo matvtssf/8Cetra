@@ -93,7 +93,6 @@ inline HubAdsrLane envelopeLaneFromSdspRegisters(std::uint8_t adsr1, std::uint8_
   constexpr int kRate = 32000;          // the S-DSP envelope's own sample clock
   constexpr int kMaxAttack = kRate * 8; // AR0 is ~4.1 s
   constexpr int kMaxDecay = kRate * 60;
-  constexpr int kMaxSustain = kRate * 120;
   constexpr int kMaxRelease = kRate * 2;
 
   int attackFrames = 0;
@@ -107,13 +106,6 @@ inline HubAdsrLane envelopeLaneFromSdspRegisters(std::uint8_t adsr1, std::uint8_
     ++decayFrames;
   }
   const double sustainLevel = static_cast<double>(env.level()) / 2047.0;
-  int sustainFrames = 0;
-  if (registers.sustainRate > 0) {
-    while (!env.silent() && sustainFrames < kMaxSustain) {
-      env.step();
-      ++sustainFrames;
-    }
-  }
   env.keyOff();
   int releaseFrames = 0;
   while (!env.silent() && releaseFrames < kMaxRelease) {
@@ -125,32 +117,50 @@ inline HubAdsrLane envelopeLaneFromSdspRegisters(std::uint8_t adsr1, std::uint8_
   lane.attackSeconds = std::max(0.0001, static_cast<double>(attackFrames) / kRate);
   lane.decaySeconds = static_cast<double>(decayFrames) / kRate;
   lane.sustainLevel = std::clamp(sustainLevel, 0.0, 1.0);
-  // SR=0 is the hardware's HOLD: the sustain segment never falls, which the lane states as no sustain decay
-  // rather than as an invented 120 s.
-  lane.sustainDecaySeconds = registers.sustainRate == 0
-                                 ? 0.0
-                                 : std::min(60.0, static_cast<double>(sustainFrames) / kRate);
+  // SR=0 is the hardware's HOLD. For SR>0 use the -60 dB exponential time `6.908 * tau` that
+  // `SdspEngine::releaseFactorFor` inverts (and `hubEnvelopeFromSdspAdsr` uses) instead of the
+  // shorter E==0 truncation time (2.54x-6.91x too fast for Dracula X / S-DSP sustain fades).
+  lane.sustainDecaySeconds =
+      registers.sustainRate == 0
+          ? 0.0
+          : chip::snes::gainDecayToSilenceMs(static_cast<unsigned>(registers.sustainRate)) / 1000.0;
   lane.releaseSeconds = static_cast<double>(releaseFrames) / kRate;
   lane.exponentialAttack = false;  // the S-DSP attack segment is linear (docs/46 §2.3)
   return lane;
 }
 
 // THE ROW'S ENVELOPE, THROUGH WHICHEVER LAW ITS BANK ACTUALLY CARRIES.
-// THE S-DSP GAIN REGISTER AS A LANE. Bit 7 clear is direct gain (a fixed level); bit 7 set is
-// exponential decrease at `rate`, whose -60 dB time is `gainDecayToSilenceMs(rate)`. The live
-// MMX2 SFX row is GAIN $B2 (rate 18, ~2.65 s), which the old ADSR-only path read as an 8 ms
-// release / canned 0xFF row.
+// All 4 custom S-DSP GAIN modes (bit 7 set): linear decrease ($80), exponential decrease ($A0),
+// linear increase ($C0), and bent increase ($E0); bit 7 clear is direct fixed gain.
 inline HubAdsrLane envelopeLaneFromSdspGain(std::uint8_t gain) noexcept {
   HubAdsrLane lane = neutralEnvelopeLane();
   lane.sustainLevel = 1.0;
   lane.decaySeconds = 0.0;
   lane.sustainDecaySeconds = 0.0;
   if ((gain & 0x80u) != 0u) {
+    const unsigned mode = gain & 0xE0u;
     const unsigned rate = gain & 0x1Fu;
-    const double ms = chip::snes::gainDecayToSilenceMs(rate);
-    if (std::isfinite(ms) && ms > 0.0) {
-      lane.sustainDecaySeconds = ms / 1000.0;
+    const std::uint16_t period = chip::snes::kGainPeriodSamples[std::min<unsigned>(rate, 31u)];
+    if (mode == 0x80u) {
+      lane.sustainDecaySeconds =
+          (rate == 0u || period == 0u) ? 0.0 : (64.0 * static_cast<double>(period)) / 32000.0;
       lane.releaseSeconds = lane.sustainDecaySeconds;
+      lane.linearRelease = true;
+    } else if (mode == 0xA0u) {
+      const double ms = chip::snes::gainDecayToSilenceMs(rate);
+      if (std::isfinite(ms) && ms > 0.0) {
+        lane.sustainDecaySeconds = ms / 1000.0;
+        lane.releaseSeconds = lane.sustainDecaySeconds;
+        lane.linearRelease = false;
+      }
+    } else if (mode == 0xC0u) {
+      lane.attackSeconds =
+          (rate == 0u || period == 0u) ? 60.0 : std::max(0.0001, (64.0 * static_cast<double>(period)) / 32000.0);
+      lane.exponentialAttack = false;
+    } else if (mode == 0xE0u) {
+      lane.attackSeconds =
+          (rate == 0u || period == 0u) ? 60.0 : std::max(0.0001, (75.0 * static_cast<double>(period)) / 32000.0);
+      lane.exponentialAttack = true;
     }
   } else {
     lane.sustainLevel = std::clamp(static_cast<double>(gain & 0x7Fu) / 127.0, 0.0, 1.0);

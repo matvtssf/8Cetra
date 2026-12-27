@@ -85,6 +85,7 @@ void testRefusalsAndCurves() {
   check(konamiSnesMidiPan(KonamiSnesVersion::V6, 20) == 64, "V6 centre pan == 64");
   check(konamiSnesMidiPan(KonamiSnesVersion::V6, 40) == 0, "V6 pan 40 == hard left (0)");
   check(konamiSnesMidiPan(KonamiSnesVersion::V6, 0) == 127, "V6 pan 0 == hard right (127)");
+  check(konamiNoteDurRateMax(KonamiSnesVersion::V1) == 101u, "V1 durRateMax == 101 (0x65)");
 }
 
 int testCorpus(const std::filesystem::path& dir) {
@@ -269,6 +270,27 @@ int testCorpus(const std::filesystem::path& dir) {
       check(rawSlides >= 20 && hubSlides >= 20,
             "dx-03 $F3 pitch slides preserved raw=" + std::to_string(rawSlides) +
                 " hub=" + std::to_string(hubSlides));
+      // Verify dx-03 trk 0 t=384 ($FA DF C2 D8, SR=2) uses -60 dB decay (~84.88 s, > 80 s),
+      // and inst 23 (ADSR 8F F3, SR=19) uses ~1.768 s (> 1.5 s).
+      double trk0t384Sd = 0.0;
+      if (!proj.score.tracks.empty()) {
+        for (const auto& env : proj.score.tracks[0].envelopes) {
+          if (env.tick == 384) { trk0t384Sd = env.sustainDecaySeconds; break; }
+        }
+      }
+      check(trk0t384Sd > 80.0,
+            "dx-03 trk0 t=384 SR=2 sustainDecaySeconds > 80 s (got " + std::to_string(trk0t384Sd) + ")");
+      bool sawInst23Sr19 = false;
+      for (const auto& tr : proj.score.tracks) {
+        for (const auto& env : tr.envelopes) {
+          if (env.sustainDecaySeconds > 1.5 && env.sustainDecaySeconds < 2.0) {
+            sawInst23Sr19 = true;
+            break;
+          }
+        }
+        if (sawInst23Sr19) break;
+      }
+      check(sawInst23Sr19, "dx-03 SR=19 envelope uses -60 dB decay (> 1.5 s, ~1.768 s)");
     } else if (isDx && fn == "dx-05.spc") {
       std::size_t slurCount = 0;
       for (const auto& tr : proj.score.tracks) {
@@ -419,6 +441,28 @@ int testCorpus(const std::filesystem::path& dir) {
       check(ch2Delay == 100, "c3_01 ch2 vibrato delayTicks == 100 (got " + std::to_string(ch2Delay) + ")");
       check(ch2Fade == 50, "c3_01 ch2 vibrato fadeTicks == 50 (got " + std::to_string(ch2Fade) + ")");
       check(ch4Fade == 50, "c3_01 ch4 vibrato fadeTicks == 50 (got " + std::to_string(ch4Fade) + ")");
+    } else if (isC3 && fn == "04 Tearing Up the Turnpike.spc") {
+      // V1 durRate=100 is NOT slurred (slur threshold is 101 / $65), so trk4 t=1674 jet note
+      // must NOT slur into t=1776 bass, and t=1872 brass must NOT slur into t=1890.
+      bool found1776 = false, slurred1776 = true;
+      bool found1890 = false, slurred1890 = true;
+      double trk4t0Rate = 0.0;
+      if (proj.score.tracks.size() > 4) {
+        for (const auto& n : proj.score.tracks[4].notes) {
+          if (n.startTick == 1776) { found1776 = true; slurred1776 = n.slurred; }
+          if (n.startTick == 1890) { found1890 = true; slurred1890 = n.slurred; }
+        }
+        for (const auto& v : proj.score.tracks[4].vibratos) {
+          if (v.tick == 0 && v.depthCents > 0.0) { trk4t0Rate = v.rateHz; break; }
+        }
+      }
+      check(found1776 && !slurred1776,
+            "c3_04 trk4 t=1776 bass after dr=100 jet note is NOT slurred");
+      check(found1890 && !slurred1890,
+            "c3_04 trk4 t=1890 brass after dr=100 note is NOT slurred");
+      check(trk4t0Rate > 35.0,
+            "c3_04 trk4 t=0 $E4 14 AA 50 uses unsigned rate (~36.3 Hz, got " +
+                std::to_string(trk4t0Rate) + ")");
     } else if (isC3 && fn == "07 Nesting in the Sands.spc") {
       int ch2Fade = 0;
       if (proj.score.tracks.size() > 1) {

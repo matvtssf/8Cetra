@@ -1,3 +1,4 @@
+#include "akseq/hub/articulation_envelope.h"
 #include "akseq/hub/envelope_matrix.h"
 
 #include "akseq/codec/nds/nds_envelope.h"
@@ -42,6 +43,23 @@ int main() {
   check(envelopeSystemForDriver("mm9") == EnvelopeHardwareSystem::GcWiiJaudio, "mm9 maps to GcWiiJaudio");
   check(envelopeSystemForDriver("mm") == EnvelopeHardwareSystem::N64Adsr, "mm (Majora) maps to N64Adsr");
   check(envelopeSystemForDriver("n64") == EnvelopeHardwareSystem::N64Adsr, "n64 maps to N64Adsr");
+  check(envelopeSystemForDriver("konamisnes") == EnvelopeHardwareSystem::SnesSdspAdsr,
+        "konamisnes maps to SnesSdspAdsr");
+  check(envelopeSystemForDriver("capcomsnes") == EnvelopeHardwareSystem::SnesSdspAdsr,
+        "capcomsnes maps to SnesSdspAdsr");
+  {
+    const HubAdsrLane sr19 = envelopeLaneFromSdspRegisters(0x8F, 0xF3);
+    const double expect19 = akseq::chip::snes::gainDecayToSilenceMs(19) / 1000.0;
+    check(std::abs(sr19.sustainDecaySeconds - expect19) < 1e-3,
+          "envelopeLaneFromSdspRegisters(8F,F3) matches -60 dB SR=19 law (~1.768 s)");
+    const HubAdsrLane sr2 = envelopeLaneFromSdspRegisters(0x8F, 0x02);
+    const double expect2 = akseq::chip::snes::gainDecayToSilenceMs(2) / 1000.0;
+    check(std::abs(sr2.sustainDecaySeconds - expect2) < 1e-2,
+          "envelopeLaneFromSdspRegisters(8F,02) matches -60 dB SR=2 law (~84.88 s)");
+    const HubAdsrLane linInc = envelopeLaneFromSdspGain(0xD2);
+    check(linInc.attackSeconds > 0.05 && linInc.sustainDecaySeconds == 0.0,
+          "envelopeLaneFromSdspGain(0xD2) decodes linear-increase attack with no decay");
+  }
 
   // 2. FF4 GAIN <-> Hub <-> PSX round-trip & conversion_table alignment.
   {

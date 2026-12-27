@@ -134,6 +134,8 @@ EnvelopeHardwareSystem envelopeSystemForDriver(std::string_view driverId) {
       lower == "ct" || lower == "smw" || lower == "smas" || lower == "alttp" || lower == "sd2" || lower == "sd3" ||
       lower == "rd" || lower == "smrpg" || lower == "actraiser" || lower == "actraiser2" ||
       lower == "supermetroid" || lower == "sfc" || lower == "spc" ||
+      lower == "konamisnes" || lower == "konaminspc" || lower == "capcomsnes" ||
+      lower == "mmx1" || lower == "mmx2" || lower.ends_with("snes") ||
       startsWithAny(lower, {"ff5", "ff6", "snes", "lufia", "chrono_trigger", "som", "brr",
                             "ninspc", "suzuki", "actraiser", "smw", "smas", "alttp", "sd2", "sd3",
                             "smrpg"})) {

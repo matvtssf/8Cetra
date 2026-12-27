@@ -105,11 +105,11 @@ struct HubControlPoint {
 struct HubVibrato {
   std::int32_t tick = 0;
   int delayTicks = 0;
-  int fadeTicks = 0;       // >0: linear depth ramp from 0 to depthCents over fadeTicks after delayTicks
   double rateHz = 0.0;     // 0 = no oscillation measured (depth automation only)
   double depthCents = 0.0; // peak-to-peak
   int shape = 0;           // source form index (0 = sine, 1 = triangle)
   bool freeRunning = false;  // true when phase anchors to lane start rather than resetting per note
+  int fadeTicks = 0;       // >0: linear depth ramp from 0 to depthCents over fadeTicks after delayTicks
 };
 
 // THE CAPCOM SNES TREMOLO (LFO $1A type 1). depthDb is the attenuation at the LFO trough (peak is

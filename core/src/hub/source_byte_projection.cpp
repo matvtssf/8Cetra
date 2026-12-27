@@ -356,7 +356,7 @@ void upsertAdsrLane(std::vector<HubAdsrLane>& envelopes, std::int32_t tick,
     const unsigned rate = static_cast<unsigned>(releaseGain & 0x1Fu);
     if ((releaseGain & 0xE0u) == 0xA0u) {
       const double ms = chip::snes::gainDecayToSilenceMs(rate);
-      lane.releaseSeconds = std::isfinite(ms) ? std::min(60.0, ms / 1000.0) : 60.0;
+      lane.releaseSeconds = std::isfinite(ms) ? (ms / 1000.0) : 120.0;
       lane.linearRelease = false;
     } else if ((releaseGain & 0xE0u) == 0x80u) {
       const std::uint16_t period = chip::snes::kGainPeriodSamples[std::min<unsigned>(rate, 31u)];
@@ -1188,20 +1188,24 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           }
           if (driver == SourceDriver::KonamiSnes && mn == "Adsr1" && event.operandBytes >= 1 &&
               konamiVersion >= codec::snes::KonamiSnesVersion::V5) {
-            konamiAdsr1 = event.raw[0];
-            konamiHasEnvState = true;
-            upsertAdsrLane(track.envelopes, evTick,
-                           hubAdsrLaneForKonamiState(konamiAdsr1, konamiAdsr2, konamiReleaseGain));
-            ++envelopePoints;
+            if ((konamiAdsr1 & 0x80u) != 0u) {
+              konamiAdsr1 = event.raw[0];
+              konamiHasEnvState = true;
+              upsertAdsrLane(track.envelopes, evTick,
+                             hubAdsrLaneForKonamiState(konamiAdsr1, konamiAdsr2, konamiReleaseGain));
+              ++envelopePoints;
+            }
             break;
           }
           if (driver == SourceDriver::KonamiSnes && mn == "Adsr2" && event.operandBytes >= 1 &&
               konamiVersion >= codec::snes::KonamiSnesVersion::V4) {
-            konamiAdsr2 = event.raw[0];
-            konamiHasEnvState = true;
-            upsertAdsrLane(track.envelopes, evTick,
-                           hubAdsrLaneForKonamiState(konamiAdsr1, konamiAdsr2, konamiReleaseGain));
-            ++envelopePoints;
+            if ((konamiAdsr1 & 0x80u) != 0u) {
+              konamiAdsr2 = event.raw[0];
+              konamiHasEnvState = true;
+              upsertAdsrLane(track.envelopes, evTick,
+                             hubAdsrLaneForKonamiState(konamiAdsr1, konamiAdsr2, konamiReleaseGain));
+              ++envelopePoints;
+            }
             break;
           }
           if (driver == SourceDriver::KonamiSnes && mn == "Gain" && event.operandBytes >= 1 &&
@@ -1219,7 +1223,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             const int depth = static_cast<int>(event.raw[2]);
             const bool legacy = konamiVersion == codec::snes::KonamiSnesVersion::V1 ||
                                 konamiVersion == codec::snes::KonamiSnesVersion::V2;
-            if (depth == 0 || rate == 0 || (legacy && rate == 0x80)) {
+            if (depth == 0 || rate == 0) {
               HubVibrato off;
               off.tick = evTick;
               track.vibratos.push_back(off);
@@ -1235,12 +1239,12 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
               vib.fadeTicks = 0;
               if (legacy) {
                 const double tSafe = std::max<double>(konamiTempoByteAt(evTick), 1.0);
-                const int step = (rate < 0x80) ? rate : (256 - rate);
+                const int step = rate;
                 const double rateHz = (250.0 / 65536.0) * step * tSafe;
                 const double peakCents =
                     (depth < 0x80) ? (depth * 100.0 / 32.0) : (depth * 100.0 / 8.0);
                 vib.delayTicks = arg0;
-                vib.rateHz = std::clamp(rateHz, 0.1, 40.0);
+                vib.rateHz = std::clamp(rateHz, 0.1, 80.0);
                 vib.depthCents = 2.0 * peakCents;
                 vib.shape = 1;  // triangle wave ($13C5..$13F1)
               } else {

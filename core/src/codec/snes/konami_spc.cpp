@@ -273,8 +273,10 @@ void buildOperandWidths(std::span<const std::uint8_t> aram, const KonamiSnesProb
   const std::uint8_t maxRate = konamiNoteDurRateMax(ver);
   if (durRate >= maxRate) return std::max<int>(len, 1);
   if (ver == KonamiSnesVersion::V1) {
+    if (durRate >= 100u) return std::max<int>(static_cast<int>(len) - 1, 1);
     return std::max<int>((static_cast<int>(len) * durRate) / 100, 1);
   }
+  if (durRate >= 0x7Du) return std::max<int>(static_cast<int>(len) - 1, 1);
   return std::max<int>((static_cast<int>(len) * (static_cast<int>(durRate) << 1)) >> 8, 1);
 }
 
