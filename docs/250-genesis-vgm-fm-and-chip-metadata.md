@@ -127,8 +127,9 @@ the renderer uses the same exposed order.
   import now also exports both 32X PWM streams as a type-3 DAC data block plus
   `0x90..0x95` stream control and PWM cycle/control registers; it re-imports to
   2 PWM tracks and 6 FM tracks (`pwmNotes=2`, `skippedNotes=0`).  The writer emits
-  YM2612 FM, SN76489 PSG, RF5C164 PCM and 32X PWM.  YM2612 DAC notes are still counted
-  as skipped with a named diagnostic rather than silently omitted.
+  YM2612 FM/DAC, SN76489 PSG, RF5C164 PCM and 32X PWM.  The Green Hill round-trip now
+  writes 7 DAC notes as 27,206 `0x2A` sample writes with `0x2B` bit 7 enabled and
+  re-imports them as DAC clips.
 * Project save/load (v4) carries the Genesis voice rows (`genesisPatches`), source PCM
   (`sourcePcm`) and each instrument's FM patch/hasFm bit; a v2/v3 header with the
   unchanged old layout is still accepted.
@@ -149,12 +150,13 @@ the renderer uses the same exposed order.
 
 ## 250.5 Still open / next named increments
 
-1. YM2612 DAC notes are still reported in `skippedNotes` rather than written.  RF5C164 is
-   written (samples packed into one 64 KiB bank in sign-magnitude bytes, followed by
-   the `0x68` copy and per-channel address/step/volume/pan/gate events), and 32X PWM is
-   written as its two stereo DAC streams around the `0xB2` cycle register.  PWM export
-   is one continuous stream started at the first PWM sample; it is not re-armed at a VGM
-   loop point (the writer adds a named diagnostic if a loop exists).
+1. The writer now encodes YM2612 FM and DAC.  DAC rows reverse the importer's
+   `(value-128)*256` mapping to emit `0x52 0x2A value` on the 44.1 kHz grid, with
+   `0x52 0x2B 0x80` enabling channel 6.  RF5C164 is written (one 64 KiB sign-magnitude
+   bank, `0x68` copy and channel registers), and 32X PWM as two stereo DAC streams
+   around the `0xB2` cycle register.  PWM export is one continuous stream started at
+   the first PWM sample; it is not re-armed at a VGM loop point (a named diagnostic
+   says so if a loop exists).  CDA and generic Stream rows remain skipped.
 2. ROM input: Sonic 1 `.md` sound-effect scanning (49 rows) is landed and wired to the
    normal SFX catalogue dialog; the 19 music songs and other games' ROM tables are still
    open (docs/251).  The VGM reader remains the verified music path.

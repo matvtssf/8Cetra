@@ -352,7 +352,8 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
           out.kind != config::GenesisVoiceKind::PsgTone &&
           out.kind != config::GenesisVoiceKind::PsgNoise &&
           out.kind != config::GenesisVoiceKind::Rf5c164 &&
-          out.kind != config::GenesisVoiceKind::Pwm) {
+          out.kind != config::GenesisVoiceKind::Pwm &&
+          out.kind != config::GenesisVoiceKind::Dac) {
         const std::string kindName = std::to_string(static_cast<unsigned>(out.kind));
         if (std::find(skippedKinds.begin(), skippedKinds.end(), kindName) == skippedKinds.end()) {
           skippedKinds.push_back(kindName);
@@ -369,7 +370,7 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
   if (!skippedKinds.empty()) {
     result.diagnostics.push_back("VGM export: skipped sample-only chips (voice kinds " +
                                  std::to_string(skippedKinds.size()) +
-                                 "); the VGM writer currently encodes YM2612, SN76489, RF5C164 and 32X PWM voices");
+                                 "); the VGM writer currently encodes YM2612 FM/DAC, SN76489, RF5C164 and 32X PWM voices");
   }
   std::stable_sort(notes.begin(), notes.end(), [](const OutNote& a, const OutNote& b) {
     if (a.startSample != b.startSample) return a.startSample < b.startSample;
@@ -660,6 +661,7 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
   }
   std::size_t rfGateSerial = 0;
   int rfBadStep = 0;
+  std::uint64_t dacMaxSample = 0;
   for (const OutNote& note : notes) {
     if (note.kind == config::GenesisVoiceKind::Fm) {
       const GainState gain = gainAt(controls[note.trackIndex], note.startTick);
@@ -750,6 +752,30 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
       ++result.rf5c164Notes;
     } else if (note.kind == config::GenesisVoiceKind::Pwm) {
       if (hasPwm && note.voice >= 0 && note.voice < 2) ++result.pwmNotes;
+    } else if (note.kind == config::GenesisVoiceKind::Dac) {
+      const int row = note.row;
+      if (row < 0 || static_cast<std::size_t>(row) >= bank.sourcePcm.size() ||
+          bank.sourcePcm[static_cast<std::size_t>(row)].pcm.empty()) {
+        ++result.skippedNotes;
+        result.diagnostics.push_back("VGM export: a YM2612 DAC note had no source PCM and was skipped");
+        continue;
+      }
+      const play::AkaoBank::SourcePcm& pcm = bank.sourcePcm[static_cast<std::size_t>(row)];
+      const double rate = pcm.sampleRate > 0 ? static_cast<double>(pcm.sampleRate) : 44100.0;
+      // The importer's Dac row is original 8-bit DAC data (value-128)*256.
+      // Reverse that to the register byte and feed it on a 44.1 kHz VGM grid.
+      // 0x2B bit7 enables the channel-6 DAC; 0x2A is the sample register.
+      body.addYm(note.startSample, -20, 0, 0x2B, 0x80);
+      for (std::size_t i = 0; i < pcm.pcm.size(); ++i) {
+        const std::uint64_t at = note.startSample + static_cast<std::uint64_t>(
+            std::llround(static_cast<double>(i) * 44100.0 / rate));
+        const int value = std::clamp(
+            static_cast<int>(std::lround(static_cast<double>(pcm.pcm[i]) / 256.0)) + 128, 0, 255);
+        body.addYm(at, 4000 + static_cast<int>(i & 0x0FFFFFFF), 0, 0x2A,
+                   static_cast<std::uint8_t>(value));
+        dacMaxSample = std::max(dacMaxSample, at + 1);
+      }
+      ++result.dacNotes;
     }
   }
   if (rfBadStep != 0) {
@@ -776,6 +802,7 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
 
   std::uint64_t totalSamples = tempo.sampleAt(std::max<std::int32_t>(plan.lengthTicks, 1));
   for (const OutNote& note : notes) totalSamples = std::max(totalSamples, note.endSample + 1);
+  totalSamples = std::max(totalSamples, dacMaxSample);
   bool looped = plan.loop.kind != hub::HubLoopKind::None && plan.loop.endTick > plan.loop.startTick;
   std::uint64_t loopStartSample = 0;
   std::uint64_t loopSamples = 0;

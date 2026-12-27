@@ -51,7 +51,7 @@ void testGreenHill() {
   check(imported.ok(), "Green Hill imports: " + imported.error.detail);
   if (!imported.ok()) return;
   std::cout << "Green Hill: fmTracks=" << report.fmTracks << " psgTracks=" << report.psgTracks
-            << " fmPatches=" << report.fmPatches << " notes=" << report.notes
+            << " fmPatches=" << report.fmPatches << " dacClips=" << report.dacClips << " notes=" << report.notes
             << " tracks=" << imported.value.sequence.tracks.size() << " loop=" << report.looped
             << " loopTicks=" << report.loopStartTick << ".." << report.loopEndTick << "\n";
   check(report.fmTracks > 0 && report.fmPatches > 0, "Green Hill has FM voices");
@@ -251,17 +251,33 @@ void testVgmRoundtrip() {
             exported.value.bytes[3] == ' ',
         "VGM export starts with the Vgm magic");
   check(exported.value.fmNotes > 0, "VGM export wrote FM notes");
+  check(exported.value.dacNotes > 0, "VGM export wrote the YM2612 DAC clip(s)");
   std::string parseError;
   auto parsed = akseq::codec::genesis::parseVgm(exported.value.bytes, &parseError);
   check(parsed.has_value(), "exported VGM parses: " + parseError);
   if (!parsed.has_value()) return;
   check(parsed->header.hasYm2612() && parsed->header.hasSn76489(), "exported VGM declares both chips");
   check(parsed->writes.size() > 100, "exported VGM carries YM2612/PSG register traffic");
-  auto reimported = akseq::codec::genesis::importGenesisVgm(exported.value.bytes, options);
+  int dacDataWrites = 0;
+  bool dacEnabled = false;
+  for (const auto& write : parsed->writes) {
+    if (write.kind == akseq::codec::genesis::VgmWriteKind::Ym2612 && write.port == 0 && write.reg == 0x2A) {
+      ++dacDataWrites;
+    }
+    if (write.kind == akseq::codec::genesis::VgmWriteKind::Ym2612 && write.port == 0 && write.reg == 0x2B &&
+        (write.value & 0x80u) != 0) {
+      dacEnabled = true;
+    }
+  }
+  check(dacDataWrites > 100 && dacEnabled, "exported VGM feeds 0x2A DAC data with 0x2B enabled");
+  akseq::codec::genesis::GenesisImportReport exportReport;
+  auto reimported = akseq::codec::genesis::importGenesisVgm(exported.value.bytes, options, &exportReport);
   check(reimported.ok(), "exported VGM re-imports: " + reimported.error.detail);
   if (reimported.ok()) {
+    check(exportReport.dacClips > 0, "exported VGM re-import finds the YM2612 DAC clip(s)");
     std::cout << "VGM export roundtrip: bytes=" << exported.value.bytes.size()
               << " fmNotes=" << exported.value.fmNotes << " psgNotes=" << exported.value.psgNotes
+              << " dacNotes=" << exported.value.dacNotes << " dacDataWrites=" << dacDataWrites
               << " reimport tracks=" << reimported.value.sequence.tracks.size() << "\n";
   }
 }
