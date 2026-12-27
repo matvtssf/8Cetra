@@ -6,6 +6,7 @@
 #include "akseq/codec/genesis/smps68k.h"
 #include "akseq/codec/genesis/stream_import.h"
 #include "akseq/codec/genesis/sonic1_driver.h"
+#include "akseq/codec/genesis/sonic2_driver.h"
 #include "akseq/codec/it/it_write.h"
 #include "akseq/project/project_file.h"
 #include "akseq/hub/document.h"
@@ -817,6 +818,32 @@ void testSonic1OriginalDriver() {
   check(sweepOk >= sweepTotal - 5, "almost every surveyed id starts producing notes within 1 s");
 }
 
+void testSonic2OriginalDriver() {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "s2" / "Sonic The Hedgehog 2.md";
+  if (!fs::exists(path)) return;
+  const auto rom = readBytes(path);
+  akseq::codec::genesis::Sonic1DriverRunReport runReport;
+  auto imported = akseq::codec::genesis::importSonic2DriverSound(rom, 0x81, 4.0, &runReport);
+  check(imported.ok(), "Sonic 2 original Z80 driver executes: " + imported.error.detail);
+  std::cout << "Sonic 2 original driver: completed=" << runReport.completed
+            << " updates=" << runReport.updates << " fmWrites=" << runReport.fmRegisterWrites
+            << " psgWrites=" << runReport.psgRegisterWrites << "\n";
+  if (!imported.ok()) return;
+  check(runReport.completed && runReport.updates == 240, "Sonic 2 original driver ran 240 VBlank interrupts");
+  check(runReport.fmRegisterWrites > 100 && runReport.psgRegisterWrites > 0,
+        "Sonic 2 original Z80 driver emitted YM2612 + PSG register traffic");
+  std::size_t notes = 0;
+  for (const auto& track : imported.value.sequence.tracks) {
+    for (const auto& ev : track.events) {
+      if (ev.category == akseq::codec::akao::Category::Note) ++notes;
+    }
+  }
+  check(notes > 2, "Sonic 2 original driver writes decode to note events");
+  std::cout << "Sonic 2 original driver import: tracks=" << imported.value.sequence.tracks.size()
+            << " notes=" << notes << " rows=" << imported.value.bank.genesisPatches.size() << "\n";
+}
+
 }  // namespace
 
 int main() {
@@ -833,6 +860,7 @@ int main() {
   testStreamedPcmImport();
   testSegaCdPsgVgm();
   testSonic1OriginalDriver();
+  testSonic2OriginalDriver();
   if (failures != 0) {
     std::cerr << failures << " genesis render check(s) failed\n";
     return 1;

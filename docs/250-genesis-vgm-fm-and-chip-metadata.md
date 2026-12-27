@@ -180,8 +180,16 @@ the renderer uses the same exposed order.
    49 SFX) executed all 68; 65 began emitting notes within 1 s (the other three had
    not started a note inside that short window).  The catalogue dialog now drives
    the normal `previewPlaySong`/one-shot SFX-policy preview slot and includes music
-   rows too.  Sonic 2, Sonic 3, Knuckles' Chaotix and Sonic CD ROM-driver playback
-   remain to be implemented; only VGM/VGZ plus `.md` Sonic 1 currently open.
+   rows too.
+   `sonic2_driver.cpp` now also opens the supplied Sonic 2 1 MiB ROM: it SAX-unpacks
+   the original Z80 high-level driver from `0xEC04A` into a private 8 KiB Z80 RAM,
+   maps the serial nine-bit bank register (`0x6000-0x60FF`), the ROM window at
+   `0x8000`, YM2612 latch/data and PSG, executes entry 0 and delivers the 0x38 IM1
+   handler every 60 Hz frame.  The driver's own queue at `zAbsVar` (`0x1B80`) accepts
+   native music `0x81..0x9F` and SFX `0xA0..0xF0`.  Four seconds of id 0x81 produced
+   31,015 YM2612 + 323 PSG writes, 8 tracks and 271 notes; the 12 s headless UI open
+   shows 8 tracks (FM 1-5, two PSG, DAC).  Sonic 3, Knuckles' Chaotix and Sonic CD
+   ROM-driver playback remain to be implemented.
 3. FM-to-sample baking for non-FM target drivers is landed.  `bakeFmPatchToSample`
    renders one patch/key; `bakeGenesisBankForSampledTarget` (fm_bake.h) walks a
    Genesis bank, bakes every FM row at its unity key into `sourcePcm` and marks the

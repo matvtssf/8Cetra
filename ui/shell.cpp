@@ -87,6 +87,7 @@
 #include "akseq/codec/genesis/smps68k.h"    // Sonic 1 SFX scanning and SMPS 68k import
 #include "akseq/codec/genesis/fm_bake.h"    // FM rows -> PCM for a sampled (non-FM) output target
 #include "akseq/codec/genesis/sonic1_driver.h"  // execute Sonic 1's own SMPS 68k driver from the ROM
+#include "akseq/codec/genesis/sonic2_driver.h"  // execute Sonic 2's own sax-uploaded SMPS Z80 driver
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/level_nodes.h"
@@ -21701,17 +21702,24 @@ void MainWindow::previewPlaySongImpl(int row) {
     // catalogue dialog's SFX rows use the same branch via its selected id.
     if (extension == ".md") {
       std::vector<std::uint8_t> sonicRom;
-      if (!akseq::play::readFileBytes(path, sonicRom) ||
-          !akseq::codec::genesis::isSonic1Rom(sonicRom)) {
+      if (!akseq::play::readFileBytes(path, sonicRom)) {
+        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+        return;
+      }
+      const bool sonic1 = akseq::codec::genesis::isSonic1Rom(sonicRom);
+      const bool sonic2 = akseq::codec::genesis::isSonic2Rom(sonicRom);
+      if (!sonic1 && !sonic2) {
         songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
         return;
       }
       akseq::codec::genesis::Sonic1DriverRunReport runReport;
       const akseq::collection::CatalogSong* pickedDriver = selectedCatalogSong();
       const int soundId = pickedDriver != nullptr ? pickedDriver->sourceIndex : 0x81;
-      const bool music = soundId >= 0x81 && soundId <= 0x93;
-      auto imported = akseq::codec::genesis::importSonic1DriverSound(sonicRom, soundId,
-                                                                    music ? 8.0 : 4.0, &runReport);
+      const bool music = soundId >= 0x81 && soundId < 0xA0;
+      auto imported = sonic2 ? akseq::codec::genesis::importSonic2DriverSound(
+                                  sonicRom, soundId, music ? 8.0 : 4.0, &runReport)
+                             : akseq::codec::genesis::importSonic1DriverSound(
+                                  sonicRom, soundId, music ? 8.0 : 4.0, &runReport);
       if (!imported.ok()) {
         songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
         return;
@@ -38655,6 +38663,87 @@ bool MainWindow::loadSonic1DriverSound(const std::vector<std::uint8_t>& rom, int
                            music ? QStringLiteral("genesis-driver") : QStringLiteral("genesis-driver-sfx"));
 }
 
+bool MainWindow::loadSonic2DriverSound(const std::vector<std::uint8_t>& rom, int soundId,
+                                       const QString& path, QString* error) {
+  playback_.clearSdspMaterialForOpen();
+  const bool music = soundId >= 0x81 && soundId < 0xA0;
+  auto imported = akseq::codec::genesis::importSonic2DriverSound(rom, soundId, music ? 12.0 : 4.0);
+  if (!imported.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Sonic 2 original driver: %1")
+                   .arg(QString::fromStdString(imported.error.detail));
+    }
+    return false;
+  }
+  std::vector<std::uint8_t> bytes = rom;
+  return adoptImportedSong(imported, bytes, error, path, QFileInfo(path).fileName(),
+                           music ? QStringLiteral("genesis-driver") : QStringLiteral("genesis-driver-sfx"));
+}
+
+bool MainWindow::openSonic2Rom(const QString& path, QString* error) {
+  const std::filesystem::path fsPath = akseq::ui::songPath(path);
+  std::vector<std::uint8_t> rom;
+  if (!akseq::play::readFileBytes(fsPath, rom) || rom.empty()) {
+    if (error != nullptr) *error = QStringLiteral("read: cannot read %1").arg(path);
+    return false;
+  }
+  if (!akseq::codec::genesis::isSonic2Rom(rom)) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Sonic 2 ROM: the expected sax-compressed Z80 driver is not present");
+    }
+    return false;
+  }
+  akseq::collection::SongCatalog catalog;
+  catalog.driverId = "genesis";
+  catalog.sourceName = "Sonic the Hedgehog 2 (Sega Mega Drive)";
+  int musicNumber = 0;
+  for (int id : akseq::codec::genesis::sonic2DriverMusicIds()) {
+    akseq::collection::CatalogSong song;
+    song.kind = akseq::collection::SongKind::Music;
+    song.title = "Sonic 2 Music " + std::to_string(++musicNumber);
+    song.sourceIndex = id;
+    song.verified = true;
+    song.sourceDriverId = "genesis";
+    catalog.music.push_back(std::move(song));
+  }
+  int sfxNumber = 0;
+  for (int id : akseq::codec::genesis::sonic2DriverSfxIds()) {
+    akseq::collection::CatalogSong song;
+    song.kind = akseq::collection::SongKind::SoundEffect;
+    song.title = "Sonic 2 SFX " + std::to_string(++sfxNumber);
+    song.sourceIndex = id;
+    song.verified = true;
+    song.sourceDriverId = "genesis";
+    catalog.soundEffects.push_back(std::move(song));
+  }
+  int pickedSoundId = catalog.music.front().sourceIndex;
+  if (!suppressModals_) {
+    stopSongListPreview();
+    akseq::ui::SongListDialog dialog(theme_, akseq::ui::SongListDialog::Mode::Rom, this);
+    dialog.setCatalogSongs(catalog, akseq::ui::SongListDialog::Mode::Rom, {}, "genesis", 0, 0);
+    const auto previewSelected = [this, &dialog](int row) {
+      previewPlaySong(row);
+      dialog.setPreviewStatus(playback_.isSandboxPlaying());
+    };
+    connect(&dialog, &akseq::ui::SongListDialog::songSelected, this, previewSelected);
+    connect(&dialog, &akseq::ui::SongListDialog::previewPlayRequested, this, previewSelected);
+    connect(&dialog, &akseq::ui::SongListDialog::previewStopRequested, this, [this, &dialog]() {
+      stopSongListPreview();
+      dialog.setPreviewStatus(false);
+    });
+    activeSongListDialog_ = &dialog;
+    const int result = dialog.exec();
+    activeSongListDialog_ = nullptr;
+    if (result != QDialog::Accepted) return false;
+    const akseq::collection::CatalogSong* selected = dialog.selectedSong();
+    if (selected == nullptr) return false;
+    pickedSoundId = selected->sourceIndex;
+    stopSongListPreview();
+  }
+  songFolderFilePath_ = akseq::ui::pathText(fsPath);
+  return loadSonic2DriverSound(rom, pickedSoundId, path, error);
+}
+
 bool MainWindow::openSonic1Rom(const QString& path, QString* error) {
   const std::filesystem::path fsPath = akseq::ui::songPath(path);
   std::vector<std::uint8_t> rom;
@@ -38662,6 +38751,7 @@ bool MainWindow::openSonic1Rom(const QString& path, QString* error) {
     if (error != nullptr) *error = QStringLiteral("read: cannot read %1").arg(path);
     return false;
   }
+  if (akseq::codec::genesis::isSonic2Rom(rom)) return openSonic2Rom(path, error);
   if (!akseq::codec::genesis::isSonic1Rom(rom)) {
     if (error != nullptr) {
       *error = QStringLiteral("Sonic 1 ROM: the known sound pointer tables are not present");

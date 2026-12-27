@@ -783,6 +783,9 @@ class MainWindow : public QMainWindow {
   bool openSonic1Rom(const QString& path, QString* error);
   bool loadSonic1DriverSound(const std::vector<std::uint8_t>& rom, int soundId, const QString& path,
                              QString* error);
+  bool openSonic2Rom(const QString& path, QString* error);
+  bool loadSonic2DriverSound(const std::vector<std::uint8_t>& rom, int soundId, const QString& path,
+                             QString* error);
   // THE .it OUTPUT DRIVER. The model + bank + the session's two side tables encode to a complete module and
   // the bytes ARE the file (`OutputForm::ModuleFile`); `driver::writePsf` refuses them by name, so this is a
   // verbatim write and NOT a PSF wrapper.

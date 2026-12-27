@@ -150,3 +150,26 @@ original-driver result.  A suppressed-dialog headless open now loads 12 s of Gre
 Hill from the driver (6 tracks, tick 0/2880, 10 VU cells).  Other Sonic-family
 ROMs are still rejected; the Sonic 2 Z80 driver, Sonic 3, Chaotix and Sonic CD
 driver paths are the next work.
+
+## 251.7 Sonic 2 original Z80 driver execution
+
+Sonic 2's sound driver is not 68k code: its 68k code uploads a SAX-compressed
+Z80 program.  `sonic2_driver.cpp` finds that program at ROM `0xEC04A` (the same
+signature the shared Sega Genesis recomp uses), decompresses it to 4872 bytes in
+private 8 KiB Z80 RAM, and runs it with the MIT z80 interpreter (also from
+ChaotixRecompiled, license beside `z80/`).  The hardware map is the Z80's:
+`0x4000..3` YM2612, `0x7F11` PSG, `0x6000..0x60FF` the serial 9-bit bank register
+(each write shifts in bit 0 of the byte), and `0x8000..0xFFFF` the banked 68k ROM
+window.  The entry at 0 initialises the driver; the real IM1 vector at `0x0038`
+is delivered once per 60 Hz frame with full per-frame T-state budgeting (a handler
+may take longer than a frame while it starts a song).  Music is queued in the
+driver's own `zAbsVar.QueueToPlay` at `0x1B88` using native ids `0x81..0x9F`;
+SFX use `0xA0..0xF0`.
+
+Measured 4 s run of id `0x81`: 31,015 YM2612 writes, 323 PSG writes, 8 tracks,
+271 notes.  The 12 s headless UI open shows eight tracks (FM 1-5, PSG tone/noise,
+DAC).  The Z80 DAC sample code is not executed/rendered yet, so the DAC track is
+present in the capture only as written-sample/dispatch traffic.  The ROM now
+loads through the Sonic 2 catalogue (31 music + 81 SFX rows) with modal preview
+through the same `previewPlaySong` path.  Sonic 3, Chaotix and Sonic CD are still
+open.
