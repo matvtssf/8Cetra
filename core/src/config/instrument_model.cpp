@@ -397,6 +397,7 @@ InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNam
       instrument.drumNote = kDrumNoteAny;
     }
     instrument.regions.reserve(group.regions.size());
+    if (group.drum) instrument.drumRecords.reserve(group.regions.size());
     for (const BankRegionLayout& region : group.regions) {
       // A REGION NAMING NO SAMPLE IS KEPT, as a hole in the map: the source record exists and a note
       // there sounds nothing, which is a fact rather than an absent row. A region naming an
@@ -425,6 +426,16 @@ InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNam
       // articulation's percussionPan comes from).
       modelRegion.pan = std::max(0, std::min(region.pan, 127));
       instrument.regions.push_back(modelRegion);
+      if (group.drum && modelRegion.lowKey == modelRegion.highKey && modelRegion.lowKey <= 127) {
+        InstrumentDrumRecord record;
+        record.key = modelRegion.lowKey;
+        record.sample = modelRegion.sample;
+        record.relUnityKey = modelRegion.lowKey;
+        record.volume = modelRegion.volume;
+        record.pan = modelRegion.pan;
+        record.reverb = 1;
+        instrument.drumRecords.push_back(record);
+      }
       // THE SAMPLE LIST IS THE REGION SET, once each and in region order. A region map can name one
       // articulation from two key zones; listing the id twice would make the tooltip and any
       // assigned-sample count claim two samples where the bank has one.

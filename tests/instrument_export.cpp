@@ -518,6 +518,48 @@ int main() {
           "single-file export rejects a directory destination and names the path");
   }
 
+  // Drum instrument carrying BOTH regions and drumRecords must export its drumRecords (and keep
+  // pitch_keycenter == art.unityKey when relUnityKey == key).
+  {
+    auto drumModel = makeModel();
+    auto drumBank = makeBank();
+    drumBank.articulations[0].unityKey = 41;
+    drumBank.sourcePcm[0].rootKey = 41;
+    auto& kit = drumModel.instruments[3];
+    kit.kind = akseq::config::InstrumentKind::Drum;
+    kit.regions.clear();
+    akseq::config::InstrumentRegion staleRegion;
+    staleRegion.lowKey = 48;
+    staleRegion.highKey = 48;
+    staleRegion.sample = 0;
+    staleRegion.pan = 0;
+    kit.regions.push_back(staleRegion);
+    kit.drumRecords.clear();
+    akseq::config::InstrumentDrumRecord rec;
+    rec.key = 36;
+    rec.relUnityKey = 36;
+    rec.sample = 0;
+    rec.volume = 127;
+    rec.pan = 127;
+    rec.reverb = 1;
+    kit.drumRecords.push_back(rec);
+
+    InstrumentExportOptions sfzOpts;
+    sfzOpts.format = InstrumentExportFormat::Sfz;
+    sfzOpts.instrumentIndex = 3;
+    const fs::path drumSfzPath = base / "drum_records_override.sfz";
+    const auto res = akseq::exporter::exportInstruments(drumSfzPath.string(), drumModel, &drumBank, sfzOpts);
+    check(res.ok, "drumRecords-over-regions SFZ export succeeds: " + res.error);
+    const std::string drumSfz = readText(drumSfzPath);
+    check(drumSfz.find("lokey=36 hikey=36") != std::string::npos &&
+              drumSfz.find("lokey=48") == std::string::npos,
+          "Drum export uses drumRecords key 36 instead of stale region key 48");
+    check(drumSfz.find("pitch_keycenter=41") != std::string::npos,
+          "Drum export preserves art.unityKey=41 when relUnityKey == key (36)");
+    check(drumSfz.find("pan=98.44") != std::string::npos,
+          "Drum export uses drumRecords pan=127 (SFZ pan=98.44) instead of region pan=0");
+  }
+
   if (failures != 0) {
     std::cerr << failures << " instrument export check(s) failed\n";
     return 1;

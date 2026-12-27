@@ -1519,6 +1519,50 @@ void testLayoutPerSampleInstrumentsAndDrumMark() {
   CHECK(model.instruments[0].drumNote == kDrumNoteUnassigned,
         "per-sample layout: a melodic row gets no drum note",
         std::to_string(model.instruments[0].drumNote), std::to_string(kDrumNoteUnassigned));
+  CHECK(model.instruments[2].drumRecords.empty(),
+        "per-sample layout: a full-keyboard 0..127 drum row does not invent 128 drum records",
+        std::to_string(model.instruments[2].drumRecords.size()), "0");
+}
+
+void testGroupedDrumLayoutPopulatesDrumRecords() {
+  std::vector<akseq::config::BankInstrumentLayout> layout(1);
+  layout[0].name = "Instrument 79";
+  layout[0].drum = true;
+  layout[0].regions.push_back({0, 36, 36, 12, 12});
+  layout[0].regions.push_back({1, 60, 60, 127, 127});
+  layout[0].regions.push_back({-1, 62, 62, 64, 64});
+  layout[0].regions.push_back({99, 64, 64, 64, 64});
+  const InstrumentModel model = modelFromBank(2, InstrumentNames{}, 128, layout);
+  CHECK(model.instruments.size() == 1, "grouped drum: one instrument",
+        std::to_string(model.instruments.size()), "1");
+  if (model.instruments.size() != 1) return;
+  const Instrument& instrument = model.instruments[0];
+  CHECK(instrument.kind == InstrumentKind::Drum, "grouped drum: marked Drum",
+        instrument.kind == InstrumentKind::Drum ? "drum" : "melodic", "drum");
+  CHECK(instrument.regions.size() == 3, "grouped drum: keeps 3 valid/hole regions",
+        std::to_string(instrument.regions.size()), "3");
+  CHECK(instrument.drumRecords.size() == 3, "grouped drum: populates 3 drumRecords",
+        std::to_string(instrument.drumRecords.size()), "3");
+  CHECK(instrument.samples.size() == 2 && instrument.samples[0] == 0 && instrument.samples[1] == 1,
+        "grouped drum: deduplicates playable samples",
+        std::to_string(instrument.samples.size()), "2");
+  if (instrument.drumRecords.size() == 3) {
+    CHECK(instrument.drumRecords[0].key == 36 && instrument.drumRecords[0].relUnityKey == 36 &&
+              instrument.drumRecords[0].sample == 0 && instrument.drumRecords[0].pan == 12 &&
+              instrument.drumRecords[0].volume == 127 && instrument.drumRecords[0].reverb == 1,
+          "grouped drum: record 0 copies key/relUnity/sample/pan/volume/reverb", "36/36/0/12/127/1",
+          "36/36/0/12/127/1");
+    CHECK(instrument.drumRecords[1].key == 60 && instrument.drumRecords[1].relUnityKey == 60 &&
+              instrument.drumRecords[1].sample == 1 && instrument.drumRecords[1].pan == 127 &&
+              instrument.drumRecords[1].volume == 127 && instrument.drumRecords[1].reverb == 1,
+          "grouped drum: record 1 copies key/relUnity/sample/pan/volume/reverb", "60/60/1/127/127/1",
+          "60/60/1/127/127/1");
+    CHECK(instrument.drumRecords[2].key == 62 && instrument.drumRecords[2].relUnityKey == 62 &&
+              instrument.drumRecords[2].sample == -1 && instrument.drumRecords[2].pan == 64 &&
+              instrument.drumRecords[2].volume == 127 && instrument.drumRecords[2].reverb == 1,
+          "grouped drum: hole record keeps sample -1", "62/62/-1/64/127/1",
+          "62/62/-1/64/127/1");
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1651,6 +1695,7 @@ int main() {
   testGroupedLayoutBuildsOneInstrumentWithItsRegions();
   testGroupedLayoutDeduplicatesASampleNamedTwice();
   testLayoutPerSampleInstrumentsAndDrumMark();
+  testGroupedDrumLayoutPopulatesDrumRecords();
   testFf7DriverCatalogueIsTheImportResolvedModel();
   testStandardGeneralMidiCatalogueIsTheGmIdentity();
 

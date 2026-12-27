@@ -1,4 +1,4 @@
-﻿# run-cetra.ps1 - build the CURRENT sources and run THAT binary. Nothing else.
+# run-cetra.ps1 - build the CURRENT sources and run THAT binary. Nothing else.
 #
 # WHY THIS EXISTS. This workspace has accumulated many build directories and several akseq-qt.exe
 # files in them, some of them a day old. On 2026-10-07 a running copy from an older tree was reported

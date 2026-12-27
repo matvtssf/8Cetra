@@ -23,6 +23,7 @@
 #include "akseq/codec/n64/n64_import.h"
 #include "akseq/codec/n64/n64_set.h"
 #include "akseq/codec/n64/n64_sfx.h"
+#include "akseq/config/instrument_model.h"
 #include "akseq/export/hub_export.h"
 #include "akseq/hub/psx_projection.h"
 #include "akseq/play/conker_aux_bus.h"
@@ -705,6 +706,39 @@ void runRealRomSection(const std::filesystem::path& romPath) {
       for (const auto& variant : midiPlan.variants) {
         check(variant.zones.size() < 128, "2: no export preset is truncated by the GM drum key ceiling");
       }
+
+      // Grouped drum-kit model regression: DK Rap's single-key kit instruments (79, 12, 81, 82)
+      // must populate drumRecords alongside regions so the Instruments pane shows their drum map.
+      const akseq::config::InstrumentModel groupedModel = akseq::config::modelFromBank(
+          dkRapForMidi->bank.articulationCount(), akseq::config::InstrumentNames{}, 128,
+          dkRapForMidi->bank.instrumentLayout);
+      bool foundInst79 = false;
+      for (const auto& inst : groupedModel.instruments) {
+        if (inst.name == "Instrument 79") {
+          foundInst79 = true;
+          check(inst.kind == akseq::config::InstrumentKind::Drum,
+                "2: DK Rap Instrument 79 is marked Drum");
+          check(inst.drumRecords.size() == inst.regions.size() && inst.drumRecords.size() >= 80,
+                "2: DK Rap Instrument 79 populates drumRecords matching its regions (got " +
+                    std::to_string(inst.drumRecords.size()) + ")");
+          bool allMatch = inst.drumRecords.size() == inst.regions.size();
+          for (std::size_t r = 0; allMatch && r < inst.drumRecords.size(); ++r) {
+            const auto& rec = inst.drumRecords[r];
+            const auto& reg = inst.regions[r];
+            allMatch = rec.key == reg.lowKey && rec.relUnityKey == reg.lowKey &&
+                       rec.sample == reg.sample && rec.pan == reg.pan;
+          }
+          check(allMatch, "2: DK Rap Instrument 79 drumRecords match region key/sample/pan with relUnityKey == key");
+        } else if (inst.name == "Instrument 12" || inst.name == "Instrument 81" ||
+                   inst.name == "Instrument 82") {
+          check(inst.kind == akseq::config::InstrumentKind::Drum && !inst.drumRecords.empty() &&
+                    inst.drumRecords.size() == inst.regions.size(),
+                "2: DK Rap " + inst.name + " populates drumRecords (" +
+                    std::to_string(inst.drumRecords.size()) + "/" +
+                    std::to_string(inst.regions.size()) + ")");
+        }
+      }
+      check(foundInst79, "2: DK Rap grouped model contains Instrument 79");
     }
 
     // 6. N64 set dispatch + SFX catalogue + row decode (MmlAbiId::Dk64)

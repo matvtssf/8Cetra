@@ -326,9 +326,7 @@ PreparedBank prepareBank(const config::InstrumentModel& model, const play::AkaoB
               region.reverb > 0 ? 1 : 0, &region.envelope);
     };
 
-    if (!instrument.regions.empty()) {
-      for (const config::InstrumentRegion& region : instrument.regions) addRegion(region, false);
-    } else if (!instrument.drumRecords.empty()) {
+    const auto addDrumRecords = [&]() {
       for (const config::InstrumentDrumRecord& record : instrument.drumRecords) {
         const int assetIndex = addAsset(prepared, model, *bank, record.sample);
         if (assetIndex < 0) continue;
@@ -342,6 +340,14 @@ PreparedBank prepareBank(const config::InstrumentModel& model, const play::AkaoB
                 config::instrumentVolumeGain(record.volume), record.pan,
                 record.reverb > 0 ? 1 : 0, &record.envelope);
       }
+    };
+
+    if (instrument.kind == config::InstrumentKind::Drum && !instrument.drumRecords.empty()) {
+      addDrumRecords();
+    } else if (!instrument.regions.empty()) {
+      for (const config::InstrumentRegion& region : instrument.regions) addRegion(region, false);
+    } else if (!instrument.drumRecords.empty()) {
+      addDrumRecords();
     } else {
       const int sampleIndex = !instrument.samples.empty() ? instrument.samples.front() : -1;
       if (sampleIndex >= 0) {

@@ -1206,7 +1206,9 @@ void InstrumentPanel::pushKeyboardAssignments() {
       }
       ranges.push_back({record.key, record.key, record.sample});
     }
-  } else if (instrument != nullptr && !instrument->regions.empty()) {
+  } else if (instrument != nullptr &&
+             instrument->kind != akseq::config::InstrumentKind::Drum &&
+             !instrument->regions.empty()) {
     // A KEY-SPLIT MULTISAMPLE: one range per region, first match wins in the model and the painting follows
     // the same ranges. A region that names no sample paints nothing.
     for (const akseq::config::InstrumentRegion& region : instrument->regions) {
@@ -1777,8 +1779,10 @@ void InstrumentPanel::commitFields(FieldEdit field) {
       item->setToolTip(instrumentTip(instrument));
     }
     if (kindChanged) {
-      // A KIND CHANGE REPLACES THE MAP'S SHAPE (regions vs drum records), so the strips are rebuilt — and
-      // the preview, which may now be following no row at all, is refreshed with them.
+      // A KIND CHANGE REPLACES THE MAP'S SHAPE (regions vs drum records), so the strips and keyboard
+      // assignments are rebuilt — and the preview, which may now be following no row at all, is refreshed
+      // with them.
+      pushKeyboardAssignments();
       rebuildKeyMapStrips();
       updateEnvelopePreview();
     }

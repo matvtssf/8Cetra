@@ -1,4 +1,4 @@
-﻿# package_dist.ps1 - build 8Cetra from the CURRENT tree and produce a self-contained,
+# package_dist.ps1 - build 8Cetra from the CURRENT tree and produce a self-contained,
 # portable Windows folder + zip that a user can run with no Qt, no MSVC and no build tools.
 #
 # WHY THIS EXISTS. The repository ships source. A tester who is handed a checkout cannot run it:
