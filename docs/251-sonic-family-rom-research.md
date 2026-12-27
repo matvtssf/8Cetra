@@ -121,6 +121,11 @@ the loop id, operand 1 the count, operands 2..3 the big-endian relative jump.  T
 was verified against SMPSPlay's `CF_LOOP` implementation and corrects the early
 prototype that treated the first two bytes as one count word.
 
-Not yet wired: selecting a `.md` in the Open dialog/song list, and the 19 music songs
-through this path (the VGM/VGZ reader remains the verified music source).  SFX titles
-are numeric because the ROM has no per-SFX title table.
+Wired for `.md` opens: a recognised Sonic 1 ROM builds a `SongCatalog` of the 49
+scanned rows in the normal Song List dialog (Sound Effects tab), and accepting one
+adopts the imported SFX through the shared standalone-import session path.  A
+`--screenshot`/suppressed-dialog run picks the first valid row; verified loading the
+`.md` headlessly showed `tick 0/104`, 0.43 s, bank "Sonic 1 SMPS 68k SFX bank", 1
+track, 10 VU cells.  The file filter now lists `*.md`, and the folder list includes
+it.  A folder-list preview of a `.md` row (before opening the ROM) is not wired yet,
+and the 19 music songs still use the VGM/VGZ reader.

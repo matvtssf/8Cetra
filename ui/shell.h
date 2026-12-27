@@ -772,6 +772,17 @@ class MainWindow : public QMainWindow {
   // line and the song list all take.
   bool openItModule(std::vector<std::uint8_t>& bytes, QString* error, const QString& path,
                     const QString& label, const QString& formatTag = QString());
+  // Shared post-import adoption for standalone driver imports (IT, VGM/VGZ, CDA
+  // sidecars, Sonic 1 SFX).  The caller owns the import Result; this moves its
+  // sequence/bank/model into the session and installs the native playback.
+  bool adoptImportedSong(akseq::base::Result<akseq::driver::ImportedSong>& imported,
+                         std::vector<std::uint8_t>& bytes, QString* error, const QString& path,
+                         const QString& label, const QString& formatTag);
+  // Sonic 1 ROM: list the 49 scanned sound effects in the normal catalogue
+  // dialog, then import the chosen SFX through the SMPS 68k decoder.
+  bool openSonic1Rom(const QString& path, QString* error);
+  bool loadSonic1Sfx(const std::vector<std::uint8_t>& rom, int index, const QString& path,
+                     QString* error);
   // THE .it OUTPUT DRIVER. The model + bank + the session's two side tables encode to a complete module and
   // the bytes ARE the file (`OutputForm::ModuleFile`); `driver::writePsf` refuses them by name, so this is a
   // verbatim write and NOT a PSF wrapper.
