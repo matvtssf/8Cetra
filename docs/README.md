@@ -20,7 +20,7 @@ same change that creates it — an index that lags is worse than no index, becau
   document wins.**
 - **[driver-status.md](driver-status.md)** — the bilingual driver-status list the app shows in
   Help ▸ Driver Status. Editable data, not code: edit and restart, no rebuild.
-- **[releases/](releases/)** — what each shipped version contains (0.8.0 … 0.8.15).
+- **[releases/](releases/)** — what each shipped version contains (0.8.0 … 0.8.23).
 - **[158-hub-is-the-editor-decision.md](158-hub-is-the-editor-decision.md)**,
   **[159-phase2-hub-live-document-plan.md](159-phase2-hub-live-document-plan.md)** and
   **[189-central-format-playback-design-2026-11-13.md](189-central-format-playback-design-2026-11-13.md)** — the
@@ -292,11 +292,14 @@ Every factual claim in this dossier is tagged, because the difference between "t
 
 ## Sega Genesis family
 
-- **[250](250-genesis-vgm-fm-and-chip-metadata.md)** — landed VGM/VGZ + TFI core, the
-  YM2612 four-operator patch and TFI/exchange fields, the oversampled FM/PSG/RF5C164/PWM
-  renderer, the 6+4 / 6+4+8 / 6+4+2 VU profiles, and named remaining writer/ROM gaps.
+- **[250](250-genesis-vgm-fm-and-chip-metadata.md)** — VGM/VGZ + TFI core, the YM2612
+  four-operator patch and TFI/exchange fields, the oversampled FM/PSG/RF5C164/PWM renderer,
+  the 6+4 / 6+4+8 / 6+4+4 VU profiles, the original-driver game loads with true game DAC/PWM/
+  RF5C164 samples, full-song loop capture, explicit 4/4 meter and the SN76489 decode, plus
+  named remaining writer/VGM-import gaps.
 - **[251](251-sonic-family-rom-research.md)** — Sonic 1/2/3, Knuckles' Chaotix and Sonic
-  CD ROM/ISO research notes, SMPS flag families, SFX scanning plan, CDA/Streamed rules.
+  CD original-driver ROM/ISO notes, SMPS flag families, true DAC/PWM/RF5C164 sample extraction,
+  SFX catalogues and CDA/Streamed rules.
 
 ## Konami SNES family
 

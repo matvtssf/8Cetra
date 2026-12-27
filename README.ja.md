@@ -4,14 +4,16 @@
 
 ゲーム音楽のためのシーケンサー & サウンドドライバツールです。対象は、このツリーが対応する
 コンソール系譜 — NES/2A03、スーパーファミコン AKAO と N-SPC、Nintendo 64 Audioseq、
-GameCube/Wii JAudio (現時点では GameCube ディスク)、PlayStation AKAO/PSF (FF7–FF9) と PS2/SPU2、
+メガドライブ / 32X / セガCD、GameCube/Wii JAudio (現時点では GameCube ディスク)、
+PlayStation AKAO/PSF (FF7–FF9) と PS2/SPU2、
 NDS/Nitro 2SF、そして Impulse Tracker モジュールです。**8 はオクターブ記号**であり、
 バージョンではありません。FF7 は最初の形式であって定義ではありません: AKAO は読み込む形式の
 ひとつであり、**再生は選択中の出力ドライバに従います** — PlayStation SPU は複数あるエンジンの
 ひとつです。
 
 お手持ちのファイル — PSF / MiniPSF セットとその `.psflib` サンプルライブラリ、SNES ROM や
-`.spc` スナップショット、NES ROM、N64 ROM や `.miniusf`/USF セット、GameCube/Wii の展開済み
+`.spc` スナップショット、NES ROM、N64 ROM や `.miniusf`/USF セット、メガドライブ/32X ROM
+(`.md`/`.32x`)、Sonic CD の `.iso` や `.vgm`/`.vgz`、GameCube/Wii の展開済み
 ツリーや `.gcset`、ISO/GCM/RVZ ディスクイメージ、NDS 2SF、IT モジュール — を読み込み、
 楽曲を単一の正規化された編集可能モデルへデコードし、ツーペインのピアノロールシーケンサとして
 表示し、選択中の出力ドライバ自身のエンジンでオリジナルのサンプルを使って再生し、編集結果を
@@ -22,12 +24,12 @@ NDS/Nitro 2SF、そして Impulse Tracker モジュールです。**8 はオク�
 
 ## ダウンロード
 
-**8Cetra 0.8.22** (2026-12-25 リリース)。リリースページから取得し、隣の `.sha256` で検証してください:
+**8Cetra 0.8.23** (2026-12-27 リリース)。リリースページから取得し、隣の `.sha256` で検証してください:
 
-- **Windows:** `8Cetra-0.8.22-win64.zip` (または `dist/8Cetra` のポータブルフォルダ) — 解凍して `8Cetra.exe` を実行してください (署名なしのため SmartScreen の警告が 1 回表示されます)。
-- **macOS (x86_64):** `8Cetra-0.8.22-macos-x86_64.zip` — 解凍して `8Cetra.app` を開いてください (未署名バンドルのため、初回は右クリック ▸ 開く)。
+- **Windows:** `8Cetra-0.8.23-win64.zip` (または `dist/8Cetra` のポータブルフォルダ) — 解凍して `8Cetra.exe` を実行してください (署名なしのため SmartScreen の警告が 1 回表示されます)。
+- **macOS (x86_64):** `8Cetra-0.8.23-macos-x86_64.zip` — 解凍して `8Cetra.app` を開いてください (未署名バンドルのため、初回は右クリック ▸ 開く)。
 
-リリースノート: [docs/releases/0.8.22.md](docs/releases/0.8.22.md)、自動更新 (Windows): ヘルプ ▸ Check for Updates (docs/146)。macOS 版には自動インストーラーがないため、更新は手動ダウンロードになります。
+リリースノート: [docs/releases/0.8.23.md](docs/releases/0.8.23.md)、自動更新 (Windows): ヘルプ ▸ Check for Updates (docs/146)。macOS 版には自動インストーラーがないため、更新は手動ダウンロードになります。
 
 ## バグ報告と機能リクエスト
 
@@ -51,16 +53,16 @@ NDS/Nitro 2SF、そして Impulse Tracker モジュールです。**8 はオク�
 
 これは試作ではなく、実用的なデスクトップアプリケーションです。以下に挙げる全形式を読み込め、この
 ツリー同梱のゲートスイートで検証されています (`docs/STATE.md` 参照): FF7 の全 90 曲に加え、
-SNES・NES・N64・GameCube/Wii・PS1・PS2・NDS・トラッカー形式。各ファミリの資料は
+SNES・NES・N64・メガドライブ/32X/セガCD・GameCube/Wii・PS1・PS2・NDS・トラッカー形式。各ファミリの資料は
 [docs/README.md](docs/README.md) に索引されています。
 
 | | |
 |---|---|
-| **読み込み** | PSF1 コンテナ、`_lib` チェーン、オーバーレイの平坦化、AKAO のデコード (PSX VERSION_1_0/2/3_1/3_2、SNES V1/V3/V4、NES FF1–FF3)、PlayStation ディスクイメージ (ISO9660 `.iso`/`.bin`/`.cue`/`.img`)、N64 Audioseq/MML (`.n64` ROM、`.miniusf`/USF セット)、GameCube/Wii JAudio (GameCube ディスク: `.gcset`、展開済みツリー、ISO/GCM/RVZ)、PSF2/SPU2 (FFX)、2SF/SDAT (NDS)、SMD/WDS (Xenogears、Final Fantasy Tactics)、MIDI、Impulse Tracker、RSN/RAR/ZIP 形式 SPC アーカイブ、バイト単位で正確なラウンドトリップ |
+| **読み込み** | PSF1 コンテナ、`_lib` チェーン、オーバーレイの平坦化、AKAO のデコード (PSX VERSION_1_0/2/3_1/3_2、SNES V1/V3/V4、NES FF1–FF3)、PlayStation ディスクイメージ (ISO9660 `.iso`/`.bin`/`.cue`/`.img`)、N64 Audioseq/MML (`.n64` ROM、`.miniusf`/USF セット)、メガドライブ / 32X ROM (`.md`/`.32x`: ゲーム自身の SMPS 68k/Z80 ドライバー、曲＋効果音カタログ、実 DAC サンプル)、Sonic CD `.iso` (SNCBNK バンク、元の SMPS-PCM ドライバーと PCM 効果音)、明示的な VGM/VGZ 取り込み、GameCube/Wii JAudio (GameCube ディスク: `.gcset`、展開済みツリー、ISO/GCM/RVZ)、PSF2/SPU2 (FFX)、2SF/SDAT (NDS)、SMD/WDS (Xenogears、Final Fantasy Tactics)、MIDI、Impulse Tracker、RSN/RAR/ZIP 形式 SPC アーカイブ、バイト単位で正確なラウンドトリップ |
 | **インポート** | FF4–FF6 は SNES ROM または `.spc` から、FF1–FF3 は NES ROM から、FF8/FF9 は各 PSF セットから、N64 は ROM または USF セットから、GameCube/Wii は展開済みツリー・`.gcset`・ディスクイメージから。さらに上記 **読み込み** の形式 |
-| **再生** | 選択中の出力ドライバ自身のエンジン — PS1 SPU、SNES S-DSP、NES 2A03、N64 RSP、GameCube DSP、PS2 SPU2、あるいは NDS/IT のソフトウェアミキサ — と実サンプルバンク、曲ごとのテンポマップ、回数指定ループ、ビブラート、トレモロ、トラックごとのエコーとシーケンス自身のリバーブプリセット、ファイル自身が持つ `length` と `fade` |
+| **再生** | 選択中の出力ドライバ自身のエンジン — PS1 SPU、SNES S-DSP、NES 2A03、N64 RSP、GameCube DSP、PS2 SPU2、メガドライブ YM2612/PSG、セガCD RF5C164、32X PWM、あるいは NDS/IT のソフトウェアミキサ — と実サンプルバンク、曲ごとのテンポマップ、回数指定ループ、ビブラート、トレモロ、トラックごとのエコーとシーケンス自身のリバーブプリセット、ファイル自身が持つ `length` と `fade` |
 | **編集** | ノートをドラッグして音高を変更、端をドラッグして長さを変更、トラックまたは曲単位の移調、ノートの挿入と削除、拍子の変更、テンポの設定、無制限の undo/redo |
-| **書き出し** | PSF (オリジナルとバイト比較可能)、SPC (FF4/5/6、RD、N-SPC、CT)、PSF2 (FFX)、N64 シーケンスファイル、IT モジュール、WAV (24チャンネル超の書き出し対応) — いずれも選択中のターゲット自身のライタが再生と同じ経路で書き出します (GameCube セットはライタが未実装で、名前付きの拒否になります) |
+| **書き出し** | PSF (オリジナルとバイト比較可能)、SPC (FF4/5/6、RD、N-SPC、CT)、PSF2 (FFX)、N64 シーケンスファイル、VGM (Genesis/32X: YM2612 FM/DAC、PSG、RF5C164、PWM)、IT モジュール、WAV (24チャンネル超の書き出し対応) — いずれも選択中のターゲット自身のライタが再生と同じ経路で書き出します (GameCube セットはライタが未実装で、名前付きの拒否になります) |
 | **インターフェース** | ツーペインのアレンジメント / 譜面ビュー、再生ヘッド同期のポップアウト Piano Roll / Effect Rack ウィンドウ、トランスポートリボン、シークルーラー、スクロールバー、サイドレールタブ (曲未読込時は非表示)、ハイライト再生対応の Song List モーダルとサイドバーペイン、環境設定 (オーディオデバイス/バックエンド、MCP サーバ、VST) |
 | **言語** | 英語と日本語に対応 (完全)。F2 で切り替え |
 | **設定** | ウィンドウ位置、言語、コードページ、オーディオデバイス、最後に開いた曲を `%APPDATA%\8Cetra\settings.txt` (Windows) または `~/Library/Application Support/8Cetra/settings.txt` (macOS) に保存 |
@@ -298,6 +300,17 @@ Mark Adler) を、それ自身の寛容なライセンスの下で使用して�
 [Neill Corlett](https://github.com/neillcorlett) によって作成・文書化されました。
 PlayStation ハードウェアの資料は nocash の [psx-spx](https://problemkaputt.de/psx-spx.htm)、
 NES ハードウェアの資料は [NESdev wiki](https://www.nesdev.org/wiki/APU) です。
+**メガドライブ / セガCD / 32X** の知識は、[Sonic Retro の逆アセンブリ](https://github.com/sonicretro)
+（s1disasm、s2disasm、skdisasm、scddisasm、smps-rips）、mstan 氏の Sonic 再コンパイルプロジェクト
+（[SonicTheHedgehogRecomp](https://github.com/mstan/SonicTheHedgehogRecomp)、
+[SonicTheHedgehog2Recomp](https://github.com/mstan/SonicTheHedgehog2Recomp)、
+[sonic3andknucklesrecomp](https://github.com/mstan/sonic3andknucklesrecomp)、
+[SonicCDRecomp](https://github.com/mstan/SonicCDRecomp)、
+[segagenesisrecomp](https://github.com/mstan/segagenesisrecomp)）、YuutaTsubasa 氏の
+[ChaotixRecompiled](https://github.com/YuutaTsubasa/ChaotixRecompiled)、ValleyBell 氏の SMPSPlay、
+[VGMPlay](https://github.com/vgmrips/vgmplay) に由来します。vgmrips.net の VGM/VGZ キャプチャは
+ノートとレジスタタイミングのテスト用オラクルとしてのみ使用し、ゲーム再生は ROM/ISO 自身の
+ドライバー・シーケンス・サンプルテーブルを読み込みます。
 
 **AKAO。** デコードの知識は、第一の機械可読参照である
 [VGMTrans](https://github.com/vgmtrans/vgmtrans) (zlib) と、Qhimm コミュニティの FF7 サウンド
@@ -318,7 +331,11 @@ Christopher Snowhill による [psflib](https://github.com/kode54/psflib) (MIT) 
 - VGMTrans の AKAO ソースは zlib のもとで `tools/vgmref/` に転記しています;
 - **NES デコーダ**は、[Disch 氏の FF1 逆アセンブリ](https://github.com/Entroper/FF1Disassembly)と
   [Quantam 氏の FF2/FF3 仕様](https://github.com/TheRealQuantam/RetroDocs)から、ドライバ自身の
-  ルックアップテーブルをそのままコピーして含んでいます。
+  ルックアップテーブルをそのままコピーして含んでいます;
+- **メガドライブ / セガCD の 68000 と Z80 インタプリタ**は、
+  [ChaotixRecompiled](https://github.com/YuutaTsubasa/ChaotixRecompiled)（Copyright (c) 2026
+  YuutaTsubasa）の MIT ライセンスコードで、ゲーム自身のサウンドドライバーを実行するために使います;
+  ライセンス全文は該当ソースの隣とパッケージの `third-party/` 通知に同梱しています。
 
 「8Cetra について」の謝辞も同じ内容を述べています。両者が食い違った場合、正しいのは
 `core/` のファイル先頭のコメントであり、両方とも誤りです。
@@ -331,6 +348,8 @@ NES の研究は
 [Disch 氏の FF1 逆アセンブリ](https://github.com/Entroper/FF1Disassembly)、GilGalad75 氏の
 ドライバ再構築、そして [Quantam 氏の FF2/FF3 仕様](https://github.com/TheRealQuantam/RetroDocs)
 に基づいています。
+メガドライブ・セガCD・32X のタイミングは、VGM/VGZ キャプチャをオラクルとして比較し、
+VGMPlay のデコードとも照合しました。
 
 **依存。** [Qt 6](https://www.qt.io/) (LGPLv3) と [zlib](https://zlib.net/)。UI の滑らかな
 操作の手法は [SoundCraft](https://github.com/storytold/soundcraft) (MIT/Apache-2.0) を

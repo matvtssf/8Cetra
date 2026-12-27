@@ -11,6 +11,25 @@ Updated 2026-12-19: condensed the status text and moved Mega Man X, X2 and X3 in
 Updated 2026-12-20: Parasite Eve targets FF9 and Xenogears targets its own xgpsx playback driver (capability audit, docs/247).
 Updated 2026-12-22: added Star Wars: Rogue Squadron (Factor 5 MusyX) under Nintendo 64.
 Updated 2026-12-23: added The Legend of Zelda: A Link to the Past (N-SPC ROM + 116 multi-voice SFX) and fixed Super Metroid / ALttP / SMW N-SPC tempo laws.
+Updated 2026-12-27: added the Sega Mega Drive / Sega CD / 32X family — Sonic 1/2/3 & Knuckles, Knuckles' Chaotix, Sonic CD ISO and Genesis VGM/VGZ. The 32X VU strip is 14 cells (6 FM + 4 PSG + 4 PWM).
+
+## Sega Mega Drive / Sega CD / 32X
+
+### Sonic the Hedgehog / Sonic the Hedgehog 2 / Sonic 3 & Knuckles — ソニック・ザ・ヘッジホッグ / 2 / 3 & ナックルズ
+en: working. `.md` ROMs execute their original 68k/Z80 SMPS drivers; music and SFX catalogues preview in the modal. True game DAC samples are imported from the ROM (Sonic 1 Kick/Snare/Timpani, Sonic 2's seven DAC samples, Sonic 3 banked DAC ids), not captured YM2612 writes. Songs capture their full loop with an explicit 4/4 meter; PSG noise uses the hardware SN76489 clock. Open: full listening audit of every song and effect.
+ja: 動作します。`.md` ROM の元の 68k/Z80 SMPS ドライバーを実行し、曲と効果音のカタログをモーダルでプレビューします。実ゲームの DAC サンプル（Sonic 1 の Kick/Snare/Timpani、Sonic 2 の 7 つの DAC サンプル、Sonic 3 のバンク付き DAC ID）を ROM から取り込み、YM2612 の生書き込みは使いません。曲はループ全体を捕捉し 4/4 拍子を明示、PSG ノイズは実機 SN76489 のクロックを使用。残項目: 全曲・全効果音の聴き比べ監査。
+
+### Knuckles' Chaotix — カオティクス
+en: working. `.32x` ROM executes its literal Z80 driver; the four 32X PWM voices play whole samples from the ROM table with their own notes, rates (11,000 Hz base), L/R volume and pan — no mixed drum-loop capture. Full-song loops, 4/4 meter and 14 VU cells.
+ja: 動作します。`.32x` ROM のリテラル Z80 ドライバーを実行し、32X PWM の 4 ボイスが ROM テーブルのサンプル全体を、音符・レート（基準 11,000 Hz）・左右音量・パン付きで再生します（混合ドラムループのキャプチャはしません）。全曲ループ、4/4 拍子、14 VU セルに対応。
+
+### Sonic CD — ソニック・ザ・ヘッジホッグCD
+en: working. `.iso` root `SNCBNK*.BIN` banks: all 9 banks' music and 70/70 real PCM SFX rows run through the original 68k SMPS-PCM driver. The ISO is detected before the PSX scanner; music and SFX preview in the modal.
+ja: 動作します。`.iso` の `SNCBNK*.BIN` バンクは 9 バンクすべての曲と 70/70 の実 PCM 効果音行を元の 68k SMPS-PCM ドライバーで実行します。ISO は PSX スキャナより先に判定され、曲と効果音をモーダルでプレビューできます。
+
+### Genesis-family VGM/VGZ import — Genesis 系 VGM/VGZ 取り込み
+en: working. Explicit VGM/VGZ opens import YM2612 FM/DAC, SN76489 PSG, RF5C164 and 32X PWM; game ROM paths never read VGM. Open: listening audit and reusable-sample segmentation for VGM-only sources.
+ja: 動作します。明示的に開いた VGM/VGZ から YM2612 FM/DAC、SN76489 PSG、RF5C164、32X PWM を取り込みます。ゲーム ROM の経路は VGM を読みません。残項目: VGM のみの入力での聴き比べと再利用可能サンプルへの分割。
 
 ## Nintendo GameCube / Wii
 

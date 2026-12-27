@@ -3,14 +3,16 @@
 # 8Cetra
 
 A sequencer and sound-driver tool for game music across the console families this tree supports:
-NES/2A03, Super Famicom AKAO and N-SPC, Nintendo 64 Audioseq, GameCube/Wii JAudio (GameCube discs
-today), PlayStation AKAO/PSF (FF7–FF9) and PS2/SPU2, NDS/Nitro 2SF, and Impulse Tracker modules. The
+NES/2A03, Super Famicom AKAO and N-SPC, Nintendo 64 Audioseq, Mega Drive / Sega CD / 32X,
+GameCube/Wii JAudio (GameCube discs today), PlayStation AKAO/PSF (FF7–FF9) and PS2/SPU2,
+NDS/Nitro 2SF, and Impulse Tracker modules. The
 **8 is an octave mark**, not a version. FF7 was the first format, not the definition: AKAO is one
 family it reads, and **playback follows the selected output driver** — the PlayStation SPU is one
 engine among several.
 
 It opens your own files — a PSF/MiniPSF set and its `.psflib` sample library, an SNES ROM or
-`.spc` snapshot, an NES ROM, an N64 ROM or a `.miniusf`/USF set, a GameCube/Wii extracted tree,
+`.spc` snapshot, an NES ROM, an N64 ROM or a `.miniusf`/USF set, a Mega Drive/32X ROM (`.md`/`.32x`),
+a Sonic CD `.iso` or a `.vgm`/`.vgz`, a GameCube/Wii extracted tree,
 `.gcset` or ISO/GCM/RVZ disc image, an NDS 2SF, or an IT module — decodes the music into one
 canonical editable song model, shows that score as a two-pane piano-roll sequencer, plays it back
 through the selected output driver's own engine using the original samples, and exports the
@@ -21,12 +23,12 @@ original bytes exactly, so an untouched song round-trips byte-for-byte.
 
 ## Download
 
-**8Cetra 0.8.22** (released 2026-12-25). Download from the release page and verify with the sibling `.sha256`:
+**8Cetra 0.8.23** (released 2026-12-27). Download from the release page and verify with the sibling `.sha256`:
 
-- **Windows:** `8Cetra-0.8.22-win64.zip` (or the portable folder in `dist/8Cetra`) — unzip and run `8Cetra.exe`. Portable, unsigned (Windows shows one SmartScreen warning on first run).
-- **macOS (x86_64):** `8Cetra-0.8.22-macos-x86_64.zip` — unzip and open `8Cetra.app` (unsigned bundle: right-click ▸ Open on first run).
+- **Windows:** `8Cetra-0.8.23-win64.zip` (or the portable folder in `dist/8Cetra`) — unzip and run `8Cetra.exe`. Portable, unsigned (Windows shows one SmartScreen warning on first run).
+- **macOS (x86_64):** `8Cetra-0.8.23-macos-x86_64.zip` — unzip and open `8Cetra.app` (unsigned bundle: right-click ▸ Open on first run).
 
-Release notes: [docs/releases/0.8.22.md](docs/releases/0.8.22.md); self-update (Windows): Help ▸ Check for Updates (docs/146). The macOS bundle has no in-app installer, so macOS updates are manual downloads.
+Release notes: [docs/releases/0.8.23.md](docs/releases/0.8.23.md); self-update (Windows): Help ▸ Check for Updates (docs/146). The macOS bundle has no in-app installer, so macOS updates are manual downloads.
 
 ## Help wanted: bug hunting
 
@@ -55,17 +57,17 @@ data** - if a file is essential we can arrange a private channel.
 ## What works
 
 This is a working desktop application, not a prototype. It reads every format below and is verified by the
-gate suite this tree ships (see `docs/STATE.md`): all 90 FF7 songs plus every SNES, NES, N64, GameCube/Wii,
-PS1, PS2, NDS and tracker format listed. Each family's own reference document is indexed in
+gate suite this tree ships (see `docs/STATE.md`): all 90 FF7 songs plus every SNES, NES, N64, Mega Drive/32X/Sega CD,
+GameCube/Wii, PS1, PS2, NDS and tracker format listed. Each family's own reference document is indexed in
 [docs/README.md](docs/README.md).
 
 | | |
 |---|---|
-| **Read** | PSF1 container, `_lib` chain, overlay flattening, AKAO decode (PSX VERSION_1_0/2/3_1/3_2, SNES V1/V3/V4, NES FF1–FF3), PlayStation disc images (ISO9660 `.iso`/`.bin`/`.cue`/`.img`: FF7 AKAO and TOSE SNTp discs open, and AKAO V1_0/V3.x, Sony SEQ+VAB and SNTp streams are detected on any disc), N64 Audioseq/MML (`.n64` ROM, `.miniusf`/USF set), GameCube/Wii JAudio (GameCube discs: `.gcset`, extracted tree, ISO/GCM/RVZ), PSF2/SPU2 (FFX), 2SF/SDAT (NDS), SMD/WDS (Xenogears, Final Fantasy Tactics), MIDI, Impulse Tracker, RSN/RAR/ZIP SPC archives, byte-exact round-trip |
+| **Read** | PSF1 container, `_lib` chain, overlay flattening, AKAO decode (PSX VERSION_1_0/2/3_1/3_2, SNES V1/V3/V4, NES FF1–FF3), PlayStation disc images (ISO9660 `.iso`/`.bin`/`.cue`/`.img`: FF7 AKAO and TOSE SNTp discs open, and AKAO V1_0/V3.x, Sony SEQ+VAB and SNTp streams are detected on any disc), N64 Audioseq/MML (`.n64` ROM, `.miniusf`/USF set), Mega Drive / 32X ROMs (`.md`/`.32x`: the game's own SMPS 68k/Z80 driver, music + SFX catalogue, true DAC samples), Sonic CD `.iso` (SNCBNK banks, original SMPS-PCM driver and PCM SFX), explicit VGM/VGZ imports, GameCube/Wii JAudio (GameCube discs: `.gcset`, extracted tree, ISO/GCM/RVZ), PSF2/SPU2 (FFX), 2SF/SDAT (NDS), SMD/WDS (Xenogears, Final Fantasy Tactics), MIDI, Impulse Tracker, RSN/RAR/ZIP SPC archives, byte-exact round-trip |
 | **Import** | FF4–FF6 from an SNES ROM or `.spc`, FF1–FF3 from an NES ROM, FF8/FF9 from their PSF sets, N64 from a ROM or a USF set, GameCube/Wii from an extracted tree, a `.gcset` or a disc image, plus the formats under **Read** |
-| **Play** | The selected output driver's own engine — PS1 SPU, SNES S-DSP, NES 2A03, N64 RSP, GameCube DSP, PS2 SPU2, or the NDS/IT software mixer — with the real sample bank, per-song tempo map, counted loops, vibrato, tremolo, per-track echo and the sequence's own reverb preset, the file's own `length` and `fade` |
+| **Play** | The selected output driver's own engine — PS1 SPU, SNES S-DSP, NES 2A03, N64 RSP, GameCube DSP, PS2 SPU2, Mega Drive YM2612/PSG, Sega CD RF5C164, 32X PWM, or the NDS/IT software mixer — with the real sample bank, per-song tempo map, counted loops, vibrato, tremolo, per-track echo and the sequence's own reverb preset, the file's own `length` and `fade` |
 | **Edit** | Drag a note to change pitch; drag its edge to change duration; transpose a track or the song; insert and delete notes; change the meter; set the tempo; unlimited undo/redo |
-| **Export** | PSF, byte-diffable against the original; SPC (FF4/5/6, RD, N-SPC, CT), PSF2 (FFX), N64 sequence file, IT module, WAV (>24-channel export supported) — each written by the selected target's own writer, through the path playback uses (a GameCube set has no writer yet and refuses by name) |
+| **Export** | PSF, byte-diffable against the original; SPC (FF4/5/6, RD, N-SPC, CT), PSF2 (FFX), N64 sequence file, VGM (Genesis/32X: YM2612 FM/DAC, PSG, RF5C164 and PWM), IT module, WAV (>24-channel export supported) — each written by the selected target's own writer, through the path playback uses (a GameCube set has no writer yet and refuses by name) |
 | **Interface** | Two-pane arrangement and notation view, pop-out Piano Roll and Effect Rack window with synced playhead, transport ribbon, seek ruler, scrollbars, side-rail tabs (hidden until a song loads), Song List modal & sidebar pane with preview-on-highlight, and Preferences (audio device/backend, MCP server, VST) |
 | **Language** | English and Japanese, complete — switch with F2 |
 | **Settings** | Window geometry, language, code page, audio device and last song persist to `%APPDATA%\8Cetra\settings.txt` (Windows) or `~/Library/Application Support/8Cetra/settings.txt` (macOS) |
@@ -332,7 +334,18 @@ with the package in its `third-party/` folder.
 **Formats and hardware.** The PSF format was created and documented by
 [Neill Corlett](https://github.com/neillcorlett). The PlayStation hardware reference is
 [psx-spx](https://problemkaputt.de/psx-spx.htm) by nocash; the NES hardware reference is the
-[NESdev wiki](https://www.nesdev.org/wiki/APU).
+[NESdev wiki](https://www.nesdev.org/wiki/APU). **Mega Drive / Sega CD / 32X** knowledge comes from the
+[Sonic Retro disassemblies](https://github.com/sonicretro) (s1disasm, s2disasm, skdisasm, scddisasm,
+smps-rips), mstan's Sonic recompilation projects
+([SonicTheHedgehogRecomp](https://github.com/mstan/SonicTheHedgehogRecomp),
+[SonicTheHedgehog2Recomp](https://github.com/mstan/SonicTheHedgehog2Recomp),
+[sonic3andknucklesrecomp](https://github.com/mstan/sonic3andknucklesrecomp),
+[SonicCDRecomp](https://github.com/mstan/SonicCDRecomp),
+[segagenesisrecomp](https://github.com/mstan/segagenesisrecomp)),
+[ChaotixRecompiled](https://github.com/YuutaTsubasa/ChaotixRecompiled) by YuutaTsubasa, SMPSPlay by
+ValleyBell, and [VGMPlay](https://github.com/vgmrips/vgmplay). VGM/VGZ captures from vgmrips.net are
+used only as test oracles for note and register timing; game playback reads the ROM/ISO's own driver,
+sequence and sample tables.
 
 **AKAO.** Decoding knowledge comes from [VGMTrans](https://github.com/vgmtrans/vgmtrans) (zlib),
 the primary machine-readable reference, and from the Qhimm community's FF7 sound documentation.
@@ -352,7 +365,11 @@ as ports and transcriptions, so they are listed apart from the reading list abov
 - VGMTrans' AKAO sources are transcribed into `tools/vgmref/` under zlib;
 - the **NES decoders** carry verbatim copies of the game drivers' own lookup tables, from
   [Disch's FF1 disassembly](https://github.com/Entroper/FF1Disassembly) and
-  [Quantam's FF2/FF3 specifications](https://github.com/TheRealQuantam/RetroDocs).
+  [Quantam's FF2/FF3 specifications](https://github.com/TheRealQuantam/RetroDocs);
+- the **Mega Drive / Sega CD 68000 and Z80 interpreters** are MIT-licensed code from
+  [ChaotixRecompiled](https://github.com/YuutaTsubasa/ChaotixRecompiled) (Copyright (c) 2026
+  YuutaTsubasa), used to execute the games' original sound drivers; the licence texts ship beside
+  those sources and in the package's `third-party/` notices.
 
 The About modal's Acknowledgements section states the same thing; if the two ever disagree, the
 file headers in `core/` are authoritative and both are wrong.
@@ -367,6 +384,8 @@ the AKAO MML compiler that settled our MML dialect. SNES and NES behaviour was m
 cross-checked against DuckStation and vgmstream. NES research builds on
 [Disch's FF1 disassembly](https://github.com/Entroper/FF1Disassembly), GilGalad75's driver
 rebuild, and [Quantam's FF2/FF3 specifications](https://github.com/TheRealQuantam/RetroDocs).
+Mega Drive, Sega CD and 32X timing was measured against the VGM/VGZ captures as oracles and against
+VGMPlay's decoding.
 
 **Dependencies.** [Qt 6](https://www.qt.io/) (LGPLv3) and [zlib](https://zlib.net/). UI
 smoothness techniques were studied from [SoundCraft](https://github.com/storytold/soundcraft)
