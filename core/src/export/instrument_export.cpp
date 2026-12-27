@@ -56,12 +56,14 @@ std::string hexBytes(const std::uint8_t* data, std::size_t size) {
 }
 
 std::string formatDouble(double value, int precision = 6) {
+  if (!std::isfinite(value)) value = 0.0;
   std::ostringstream out;
   out.imbue(std::locale::classic());
   out << std::fixed << std::setprecision(precision) << value;
   std::string text = out.str();
   while (text.size() > 1 && text.back() == '0') text.pop_back();
   if (!text.empty() && text.back() == '.') text.pop_back();
+  if (text == "-0") text = "0";
   return text;
 }
 
@@ -689,29 +691,32 @@ bool writeWav(const fs::path& path, const sf2::Sf2PcmSample& sample, std::string
   writeChunk(fmtTag, "fmt ", fmt);
   body.insert(body.end(), fmtTag.begin(), fmtTag.end());
   writeChunk(body, "data", data);
-  if (sample.loopRepeat && sample.loopEnd > sample.loopStart) {
-    std::vector<std::uint8_t> smpl;
-    writeU32(smpl, 0);
-    writeU32(smpl, 0);
-    writeU32(smpl, static_cast<std::uint32_t>(std::max(1.0, 1.0e9 / std::max(1, sample.sampleRate))));
-    writeU32(smpl, static_cast<std::uint32_t>(std::clamp(sample.unityKey, 0, 127)));
-    writeU32(smpl, 0);
-    writeU32(smpl, 0);
-    writeU32(smpl, 0);
-    writeU32(smpl, 1);
-    writeU32(smpl, 0);
-    writeU32(smpl, 0);
-    writeU32(smpl, 0);
-    writeU32(smpl, 0);
-    writeU32(smpl, static_cast<std::uint32_t>(
-                       std::min<std::uint64_t>(sample.loopStart, sample.pcm.size() - 1)));
-    writeU32(smpl, static_cast<std::uint32_t>(
-                       std::min<std::uint64_t>(sample.loopEnd, sample.pcm.size()) > 0
-                           ? std::min<std::uint64_t>(sample.loopEnd, sample.pcm.size()) - 1
-                           : 0));
-    writeU32(smpl, 0);
-    writeU32(smpl, 0);
-    writeChunk(body, "smpl", smpl);
+  if (sample.loopRepeat && !sample.pcm.empty() && sample.loopEnd > sample.loopStart) {
+    const std::uint32_t loopStart =
+        static_cast<std::uint32_t>(std::min<std::uint64_t>(sample.loopStart, sample.pcm.size() - 1));
+    const std::uint32_t loopEndInclusive = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(sample.loopEnd, sample.pcm.size()) - 1);
+    if (loopEndInclusive >= loopStart) {
+      // Standard RIFF WAV `smpl` chunk: 36-byte header (9 u32) + one 24-byte SampleLoop (6 u32) = 60 bytes.
+      std::vector<std::uint8_t> smpl;
+      smpl.reserve(60);
+      writeU32(smpl, 0);  // dwManufacturer
+      writeU32(smpl, 0);  // dwProduct
+      writeU32(smpl, static_cast<std::uint32_t>(std::max(1.0, 1.0e9 / std::max(1, sample.sampleRate))));
+      writeU32(smpl, static_cast<std::uint32_t>(std::clamp(sample.unityKey, 0, 127)));
+      writeU32(smpl, 0);          // dwPitchFraction
+      writeU32(smpl, 0);          // dwSMPTEFormat
+      writeU32(smpl, 0);          // dwSMPTEOffset
+      writeU32(smpl, 1);          // cSampleLoops
+      writeU32(smpl, 0);          // cbSamplerData
+      writeU32(smpl, 0);          // dwIdentifier
+      writeU32(smpl, 0);          // dwType (0 = forward loop)
+      writeU32(smpl, loopStart);  // dwStart
+      writeU32(smpl, loopEndInclusive);  // dwEnd (inclusive)
+      writeU32(smpl, 0);          // dwFraction
+      writeU32(smpl, 0);          // dwPlayCount (0 = infinite)
+      writeChunk(body, "smpl", smpl);
+    }
   }
   std::vector<std::uint8_t> file = {'R', 'I', 'F', 'F'};
   writeU32(file, static_cast<std::uint32_t>(body.size()));
@@ -732,33 +737,70 @@ std::string sfzZoneText(const PreparedZone& zone, const PreparedInstrument& inst
                         const InstrumentExportOptions& options) {
   std::ostringstream out;
   out.imbue(std::locale::classic());
-  out << "<group>\n";
+  out << "<region>\n";
   out << "// " << instrument.name << " - zone sample " << asset.pcm.name << "\n";
   out << "sample=" << relativeSample << "\n";
-  out << "lokey=" << zone.lowKey << " hikey=" << zone.highKey << "\n";
-  out << "pitch_keycenter=" << zone.rootKey << "\n";
-  if (zone.coarseTune != 0) out << "transpose=" << zone.coarseTune << "\n";
+  const int loKey = std::clamp(zone.lowKey, 0, 127);
+  const int hiKey = std::clamp(zone.highKey, loKey, 127);
+  const int rootKey = std::clamp(zone.rootKey, 0, 127);
+  out << "lokey=" << loKey << " hikey=" << hiKey << "\n";
+  out << "pitch_keycenter=" << rootKey << "\n";
   const int totalFineTune = zone.fineTune + asset.pcm.fineTuneCents;
-  if (totalFineTune != 0) out << "tune=" << totalFineTune << "\n";
+  const int semitoneCarry = totalFineTune / 100;
+  const int remCents = totalFineTune % 100;
+  const int totalTranspose = std::clamp(zone.coarseTune + semitoneCarry, -127, 127);
+  if (totalTranspose != 0) out << "transpose=" << totalTranspose << "\n";
+  if (remCents != 0) out << "tune=" << remCents << "\n";
   if (zone.gain < 0.999) {
-    out << "volume=" << formatDouble(20.0 * std::log10(std::max(zone.gain, 1.0e-5)), 3) << "\n";
+    const double db = std::clamp(20.0 * std::log10(std::max(zone.gain, 1.0e-5)), -144.0, 6.0);
+    out << "volume=" << formatDouble(db, 3) << "\n";
   }
-  if (zone.pan != 64) out << "pan=" << formatDouble((zone.pan - 64) * 100.0 / 64.0, 2) << "\n";
-  if (asset.pcm.loopRepeat) out << "loop_mode=loop_continuous\n";
+  if (zone.pan != 64) {
+    const double pan = std::clamp((zone.pan - 64) * 100.0 / 64.0, -100.0, 100.0);
+    out << "pan=" << formatDouble(pan, 2) << "\n";
+  }
+  const bool hasLoop =
+      asset.pcm.loopRepeat && !asset.pcm.pcm.empty() && asset.pcm.loopEnd > asset.pcm.loopStart;
+  if (hasLoop) {
+    const std::uint32_t loopStart =
+        static_cast<std::uint32_t>(std::min<std::uint64_t>(asset.pcm.loopStart, asset.pcm.pcm.size() - 1));
+    const std::uint32_t loopEndInclusive = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(asset.pcm.loopEnd, asset.pcm.pcm.size()) - 1);
+    if (loopEndInclusive >= loopStart) {
+      out << "loop_mode=loop_continuous\n";
+      out << "loop_start=" << loopStart << "\n";
+      out << "loop_end=" << loopEndInclusive << "\n";
+    } else {
+      out << "loop_mode=no_loop\n";
+    }
+  } else {
+    out << "loop_mode=no_loop\n";
+  }
   if (options.includeEnvelope && zone.hasEnvelope) {
-    out << "ampeg_attack=" << formatDouble(zone.envelope.attackSeconds, 6) << "\n";
-    out << "ampeg_decay=" << formatDouble(zone.envelope.decaySeconds, 6) << "\n";
-    out << "ampeg_sustain=" << formatDouble(std::clamp(zone.envelope.sustainLevel, 0.0, 1.0) * 100.0, 3)
+    const auto clampSec = [](double v) { return std::isfinite(v) ? std::clamp(v, 0.0, 100.0) : 0.0; };
+    out << "ampeg_attack=" << formatDouble(clampSec(zone.envelope.attackSeconds), 6) << "\n";
+    out << "ampeg_decay=" << formatDouble(clampSec(zone.envelope.decaySeconds), 6) << "\n";
+    out << "ampeg_sustain="
+        << formatDouble(std::isfinite(zone.envelope.sustainLevel)
+                            ? std::clamp(zone.envelope.sustainLevel, 0.0, 1.0) * 100.0
+                            : 0.0,
+                        3)
         << "\n";
-    out << "ampeg_release=" << formatDouble(std::max(0.0, zone.envelope.releaseSeconds), 6) << "\n";
+    out << "ampeg_release=" << formatDouble(clampSec(zone.envelope.releaseSeconds), 6) << "\n";
   }
   if (options.includeVibrato && instrument.vibrato.present()) {
-    out << "pitchlfo_freq=" << formatDouble(instrument.vibrato.rateHz, 4) << "\n";
-    out << "pitchlfo_depth=" << formatDouble(instrument.vibrato.depthCents / 2.0, 3) << "\n";
-    if (instrument.vibrato.delaySeconds > 0.0) {
-      out << "pitchlfo_delay=" << formatDouble(instrument.vibrato.delaySeconds, 4) << "\n";
+    const double freq = std::isfinite(instrument.vibrato.rateHz)
+                            ? std::clamp(instrument.vibrato.rateHz, 0.0, 20.0)
+                            : 0.0;
+    const double depth = std::isfinite(instrument.vibrato.depthCents)
+                             ? std::clamp(instrument.vibrato.depthCents / 2.0, -12000.0, 12000.0)
+                             : 0.0;
+    out << "pitchlfo_freq=" << formatDouble(freq, 4) << "\n";
+    out << "pitchlfo_depth=" << formatDouble(depth, 3) << "\n";
+    if (std::isfinite(instrument.vibrato.delaySeconds) && instrument.vibrato.delaySeconds > 0.0) {
+      out << "pitchlfo_delay=" << formatDouble(std::clamp(instrument.vibrato.delaySeconds, 0.0, 100.0), 4)
+          << "\n";
     }
-    out << "pitchlfo_wave=sine\n";
   }
   return out.str();
 }

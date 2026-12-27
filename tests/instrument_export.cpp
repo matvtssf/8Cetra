@@ -247,6 +247,16 @@ int main() {
       if (entry.path().extension() == ".sfz") {
         ++sfz;
         const std::string text = readText(entry.path());
+        check(text.find("<region>") != std::string::npos,
+              "SFZ emits playable <region> blocks for Sforzando");
+        check(text.find("<group>") == std::string::npos,
+              "SFZ does not emit orphaned <group> blocks");
+        check(text.find("pitchlfo_wave=") == std::string::npos,
+              "SFZ does not emit invalid pitchlfo_wave opcode");
+        check(text.find("loop_mode=loop_continuous") != std::string::npos &&
+                  text.find("loop_start=4") != std::string::npos &&
+                  text.find("loop_end=59") != std::string::npos,
+              "looped SFZ regions include explicit loop_start and inclusive loop_end");
         check(text.find("ampeg_attack=") != std::string::npos && text.find("ampeg_sustain=") != std::string::npos,
               "SFZ carries the envelope lane");
       } else if (entry.is_directory() && entry.path().filename() == "samples") {
@@ -254,8 +264,30 @@ int main() {
           if (sample.path().extension() == ".wav") {
             ++wav;
             const std::string w = readText(sample.path());
-            check(w.rfind("RIFF", 0) == 0 && w.substr(8, 4) == "WAVE" && w.find("smpl") != std::string::npos,
-                  "SFZ sample is a WAV with a loop block");
+            std::vector<std::uint8_t> wb(w.begin(), w.end());
+            check(w.rfind("RIFF", 0) == 0 && w.substr(8, 4) == "WAVE",
+                  "SFZ sample is a valid RIFF WAVE");
+            // Parse RIFF chunks and verify the 60-byte standard `smpl` chunk layout.
+            bool foundSmpl = false;
+            for (std::size_t pos = 12; pos + 8 <= wb.size();) {
+              const std::string tag(reinterpret_cast<const char*>(wb.data() + pos), 4);
+              const std::uint32_t sz = u32At(wb, pos + 4);
+              if (tag == "smpl") {
+                foundSmpl = true;
+                check(sz == 60, "WAV smpl chunk is exactly 60 bytes (36 header + 24 loop)");
+                if (sz == 60 && pos + 8 + sz <= wb.size()) {
+                  const std::size_t p = pos + 8;
+                  check(u32At(wb, p + 28) == 1, "WAV smpl cSampleLoops == 1");
+                  check(u32At(wb, p + 32) == 0, "WAV smpl cbSamplerData == 0");
+                  check(u32At(wb, p + 44) == 4, "WAV smpl dwStart == 4");
+                  check(u32At(wb, p + 48) == 59, "WAV smpl dwEnd == 59 (inclusive)");
+                  check(u32At(wb, p + 52) == 0, "WAV smpl dwFraction == 0");
+                  check(u32At(wb, p + 56) == 0, "WAV smpl dwPlayCount == 0");
+                }
+              }
+              pos += 8 + sz + (sz & 1U);
+            }
+            check(foundSmpl, "SFZ looped sample WAV includes a smpl chunk");
           }
         }
       }
@@ -269,6 +301,25 @@ int main() {
           "individual zones and oscillator are written into the SFZ");
     check(strings.find("moved to this free bank") != std::string::npos,
           "duplicate GM movement is disclosed in the SFZ");
+
+    // Verify one-shot regions emit loop_mode=no_loop and fineTune > 100 folds into transpose.
+    {
+      auto edgeModel = model;
+      edgeModel.instruments[0].fineTune = 135;
+      auto edgeBank = bank;
+      edgeBank.sourcePcm[0].looped = false;
+      InstrumentExportOptions edgeOpts;
+      edgeOpts.format = InstrumentExportFormat::Sfz;
+      edgeOpts.instrumentIndex = 0;
+      const fs::path edgeFile = base / "oneshot-edge.sfz";
+      const auto edgeRes = akseq::exporter::exportInstruments(edgeFile.string(), edgeModel, &edgeBank, edgeOpts);
+      check(edgeRes.ok, "one-shot + >100c fineTune SFZ export succeeds: " + edgeRes.error);
+      const std::string edgeText = readText(edgeFile);
+      check(edgeText.find("<region>") != std::string::npos, "edge SFZ emits <region>");
+      check(edgeText.find("loop_mode=no_loop") != std::string::npos, "one-shot SFZ emits loop_mode=no_loop");
+      check(edgeText.find("transpose=1") != std::string::npos && edgeText.find("tune=35") != std::string::npos,
+            "SFZ folds fineTune > 100 cents into transpose + tune in [-100, 100]");
+    }
 
     options.instrumentIndex = 1;
     const fs::path fn = base / "warm-strings.sfz";
