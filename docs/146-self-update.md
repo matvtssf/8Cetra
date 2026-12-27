@@ -350,37 +350,57 @@ now cover Mega Drive, Sega CD and 32X, credit the Sonic Retro disassemblies, mst
 ChaotixRecompiled's MIT 68000/Z80 interpreters and SMPSPlay, and note the VGM/VGZ oracle and VGMPlay checks; the
 README download links, `docs/README.md` and the user-visible `docs/driver-status.md` list were updated for the new
 family, and the bug-report form's version example is 0.8.23. Step 2: the release-prep commit `0d86ff21` is on
-`origin/main`; tag `v0.8.23` = `0d86ff215fb0276c46ec79e5aa960464762e6022`.
+`origin/main`; tag `v0.8.23` was later moved to `ebb24e2d` (the packaging fix below) and points at
+`ebb24e2d8c0b8559039752c7f56453dc4bcf4264`.
 Steps 3-4 ran as `tools/publish_release.ps1 -NotesFile docs/releases/0.8.23.md -MacPackage
 scratch/release-0.8.23/8Cetra-0.8.23-macos-x86_64.zip -UseExistingPackage`, with the token taken in-process from
 the machine's git credential store (`git credential fill` for github.com; this session had no `$env:GITHUB_TOKEN`).
-The exe was linked fresh from the release-prep tree under an alternate name because the canonical `build-ui`
-`akseq-qt.exe` was held open by a running instance (not ours; it was not killed) and the workspace folders carry a
-Low Mandatory Integrity Label. The temp-packaged verified 0.8.23 tree was promoted to `dist\8Cetra` and published
-with `-UseExistingPackage` (supported by the script); its provenance reads `Built 2026-12-27 11:56`, `Commit
-0d86ff21`, `Sources 4EBE448CA34ADF75 over 1100 source files`. The package passed its own isolation checks: import
-audit, launch + screenshot, `--selftest-edit`, `--selftest-ui`, `--ui-strings` **497/497** in en and ja, and the
-instrument catalogue. The manifest lists **79 shipped files** (78 package files + `release.json`), and
-`files.json` is 13,645 B (SHA-256 `4f9d6f329f3dde3569e77bd1e02d6a03e2249e0b7397e6a5f57c40958a40f3e8`). The published
-Windows archive `dist\8Cetra-0.8.23-win64.zip` is **48,153,475 B** (45.9 MB), SHA-256
-`541df19194ec9e7ce781394fd33b0bedf84df9340cd909674447430739f1b665`; its `.sha256` is 91 B.
+The exe was linked fresh under an alternate name because the workspace folders carry a Low Mandatory Integrity
+Label; the running instance that had held the canonical `build-ui` exe earlier was not killed and had exited by the
+clean rebuild. The temp-packaged verified 0.8.23 tree was promoted to `dist\8Cetra` and published with
+`-UseExistingPackage` (supported by the script); the final clean build's provenance reads `Built 2026-12-27 12:46`,
+`Commit ebb24e2d`, `Sources EB8AEE95F692AD76 over 1100 source files`. The package passed its own isolation checks:
+import audit, launch + screenshot, `--selftest-edit`, `--selftest-ui`, `--ui-strings` **497/497** in en and ja, and
+the instrument catalogue. The manifest lists **59 shipped files** (58 package files + `release.json`), and
+`files.json` is 9,814 B (SHA-256 `b3977067a67c590fa2e9e866e555cc62bc0c08cfd5720f37b2ba2251ece44ee3`). The published
+Windows archive `dist\8Cetra-0.8.23-win64.zip` is **27,072,729 B** (25.8 MB), SHA-256
+`3fc19f9a081784bed74d6833db9f468bc8d0ec66aaf7bb1fcf040f40a7c2dfa9`; its `.sha256` is 91 B.
 The macOS package was built on the `macOS-Ventura` VM (12.7.6, x86_64, Apple Clang 14.0.0, Qt 6.7.3, cmake 3.31.6,
 ninja 1.12.1) from the SMB-mounted tree into a local `~/build-mac`: **324/324** targets, exit 0; `8Cetra.app`
 reports `8Cetra 0.8.23` and its `Info.plist` 0.8.23; `--ui-strings` **497/497** in both locales; the expanded About
-screenshot (560x540) shows Version 0.8.23 and the new description; the bundle ships `library/banks`, `locales`,
-`sound` and `driver-status.md`; `8Cetra-0.8.23-macos-x86_64.zip` is **73,406,608 B** (70 MB), SHA-256
-`003eeda72dd960c897b97f2ebd6a59a03fe2fa429b6817db2acba7c6dad543a3`, and passes `unzip -t`. It was transferred to
-`scratch/release-0.8.23/` over mac_bridge HTTP (3 MB base64 chunks) and the local hash matched; the VM was saved
-afterwards. The macOS build log contains existing Clang warning noise; the release changes no C++.
-Verification after publication: the anonymous `releases/latest` returned `v0.8.23` (not draft, not prerelease) with
-five assets, the release body exactly matches `docs/releases/0.8.23.md` (4,028 chars), and the `v0.8.23` ref is
-`0d86ff21`. All five assets were downloaded again anonymously; the downloaded files, the local files and GitHub's
-`digest` field all have the same SHA-256. The Windows zip's 79 file entries match the manifest with no missing entry
-or size mismatch; the macOS zip has 178 entries and carries the 0.8.23 `Info.plist`, both locale catalogs, the
-metronome sounds, the bank catalogue and the Genesis driver-status rows. The earlier affected-area gate for the
-feature commits was 70/71 (`gate_song_info`'s B0x hub/AKAO volume-insert check is the sole red, pre-existing from
-another workstream's `512d625a`); the release-prep commit itself changes only documentation, locales and the
-version header.
+screenshot (560x540) shows Version 0.8.23 and the new description; the clean repackage via
+`tools/package_mac_release.sh` ships exactly one `library/` copy (24 project files: 11 bank catalogues, 6 driver
+notes, 6 WAV samples, the FermataX template), `locales`, `sound` and `driver-status.md`, with no `banks/` copy, and
+its instrument-catalogue check from the bundle passed. `8Cetra-0.8.23-macos-x86_64.zip` is **33,670,615 B**
+(32.1 MB), SHA-256 `a213ff409bbbf921aac7d4f509a8b0ddb24becf36ff3e9630fa06b9832210072`, and passes `unzip -t`. It was
+transferred to `scratch/release-0.8.23/` over mac_bridge HTTP (3 MB base64 chunks) and the local hash matched; the
+VM was saved afterwards. The macOS build log contains existing Clang warning noise; the release changes no C++.
+Verification after the final replacement: the anonymous `releases/latest` returned `v0.8.23` (not draft, not
+prerelease) with five assets, the release body exactly matches `docs/releases/0.8.23.md` (4,028 chars), and the
+`v0.8.23` ref is `ebb24e2d8c0b8559039752c7f56453dc4bcf4264`. All five assets were downloaded again anonymously; the
+downloaded files, the local files and GitHub's `digest` field all have the same SHA-256. The clean Windows zip has
+61 entries / 60 files, 24 library files, and its 59-file manifest matches the zip with no missing entry or size
+mismatch; the clean macOS zip has 111 entries / 71 files, 24 library files, no legacy `banks/` copy and no
+ROM/PSF-like entries, and carries the 0.8.23 `Info.plist`, both locale catalogs, the metronome sounds, the bank
+catalogues and the Genesis driver-status rows. The earlier affected-area gate for the feature commits was 70/71
+(`gate_song_info`'s B0x hub/AKAO volume-insert check is the sole red, pre-existing from another workstream's
+`512d625a`); the release-prep commit itself changes only documentation, locales and the version header.
+
+**Packaging correction and asset replacement (2026-12-27, same day).** The first upload's packages (and the v0.8.22
+package on the previous release) included untracked, gitignored fixtures from the development `library/`: game
+ROMs under `library/banks/<game>/` (14 files / 27.06 MB in v0.8.23; the v0.8.22 backup had 13 / 26.06 MB) plus PSF
+data under `library/drivers/`; the Mac bundle also carried a stale second `library/` copy and a separate `banks/`
+copy. Commit `ebb24e2d` fixes the packaging: `tools/package_dist.ps1` copies only git-visible `library` entries and
+rejects any packaged library file outside `.json/.md/.wav/.fermatax`; new `tools/package_mac_release.sh` extracts
+`library/`, `locales/` and `sound/` from `git archive HEAD`, removes old resource copies, checks the bundle and
+writes the versioned zip + `.sha256`; `tools/publish_release.ps1` re-checks both the Windows package and the Mac
+zip for fixtures and a legacy `banks/` copy before upload; `AGENTS.md` section 14 points at the script and forbids
+copying the working-tree `library/banks/`. The `v0.8.23` tag was moved to `ebb24e2d` and both packages were rebuilt
+from the clean tree. The five assets on the existing v0.8.23 release were deleted and re-uploaded through the
+GitHub API (release id 499906997); the anonymous download check above ran after that replacement and all five
+matched the local files and GitHub's digests. The clean zips have no game ROM/PSF files, no legacy `banks/` copy,
+and the release body is unchanged. The original polluted archives are no longer on the release; v0.8.22 and earlier
+releases still need the same audit/replacement if they are to remain downloadable.
 
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 

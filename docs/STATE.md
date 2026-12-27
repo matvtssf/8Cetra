@@ -9,13 +9,21 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
 **2026-12-27 (RELEASE 0.8.23 — MEGA DRIVE / 32X / SEGA CD, KONAMI SNES, DRUM EXPORT):** Published `v0.8.23`
-= `0d86ff21`, notes `docs/releases/0.8.23.md`, <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.23>. The
-repository is public and the anonymous `releases/latest` returned v0.8.23 with five assets; all five were downloaded
-again and matched both the local files and GitHub's SHA-256 digest. Windows `8Cetra-0.8.23-win64.zip` is 48,153,475
-B, SHA-256 `541df19194ec9e7ce781394fd33b0bedf84df9340cd909674447430739f1b665`, with 79 manifest entries; macOS
-`8Cetra-0.8.23-macos-x86_64.zip` is 73,406,608 B, SHA-256 `003eeda72dd960c897b97f2ebd6a59a03fe2fa429b6817db2acba7c6dad543a3`.
-The About dialog's description and Acknowledgements (and both READMEs) now include Mega Drive / Sega CD / 32X and
-credit the Sonic Retro disassemblies, mstan's recompilations, ChaotixRecompiled's MIT 68000/Z80 interpreters and
+(tag moved to `ebb24e2d` for the packaging fix below), notes `docs/releases/0.8.23.md`,
+<https://github.com/matvtssf/8Cetra/releases/tag/v0.8.23>. The repository is public and the anonymous
+`releases/latest` returned v0.8.23 with five assets; all five were downloaded again after the packaging replacement
+and matched both the local files and GitHub's SHA-256 digest. Clean releases: Windows `8Cetra-0.8.23-win64.zip` is
+27,072,729 B, SHA-256 `3fc19f9a081784bed74d6833db9f468bc8d0ec66aaf7bb1fcf040f40a7c2dfa9`, with 59 manifest entries;
+macOS `8Cetra-0.8.23-macos-x86_64.zip` is 33,670,615 B, SHA-256
+`a213ff409bbbf921aac7d4f509a8b0ddb24becf36ff3e9630fa06b9832210072`. The first upload's packages swept in gitignored
+local fixtures under `library/` (14 game ROMs / 27.06 MB and PSF data in Windows; the Mac bundle also had a stale
+second `library/` copy and a `banks/` copy). Commit `ebb24e2d` makes `tools/package_dist.ps1` copy only git-visible
+library entries and reject non-project extensions, adds `tools/package_mac_release.sh` (extract `library/` from
+`git archive HEAD`, one copy, no legacy `banks/`), and adds fixture gates to `tools/publish_release.ps1`; the five
+v0.8.23 assets were replaced via the GitHub API. The clean packages have 24 library files each and no ROM/PSF
+fixtures or legacy `banks/` copy; Windows is 60 files / 25.8 MB and the Mac zip 71 files / 32.1 MB. The About
+dialog's description and Acknowledgements (and both READMEs) now include Mega Drive / Sega CD / 32X and credit the
+Sonic Retro disassemblies, mstan's recompilations, ChaotixRecompiled's MIT 68000/Z80 interpreters and
 SMPSPlay/VGMPlay; the README download block, docs index and user-visible `docs/driver-status.md` were updated.
 The release covers the 25 commits since v0.8.22: original-driver Sonic 1/2/3/Chaotix/Sonic CD loads with true game
 DAC/PWM/RF5C164 samples, SFX catalogues and full-song loops; VGM/VGZ import, FM instrument editor/bake and VGM
@@ -23,8 +31,8 @@ export; Konami SNES N-SPC and Contra III/Dracula X V1–V6 support (docs/252); g
 (45615ebb); FF6 preview-leak fix. Version/build number 0.8.23 (was 0.8.22); the packaged exe reports `8Cetra 0.8.23`.
 Windows package self-checks (import audit, launch + screenshot, `--selftest-edit`, `--selftest-ui`, en/ja
 `--ui-strings` 497/497, instrument catalogue) all PASS. macOS build on the Ventura VM: 324/324 targets, binary and
-`Info.plist` 0.8.23, `--ui-strings` 497/497 both locales, expanded About screenshot inspected, zip passes
-`unzip -t`. Full release record in `docs/146-self-update.md` section 8.
+`Info.plist` 0.8.23, `--ui-strings` 497/497 both locales, instrument catalogue from the clean bundle PASS, expanded
+About screenshot inspected, zip passes `unzip -t`. Full release record in `docs/146-self-update.md` section 8.
 
 **2026-12-27 (MEGA DRIVE / 32X / SEGA CD ORIGINAL-DRIVER CORRECTION):** docs/250/251. Sonic 1 executes its
 original 68k SMPS driver (`54efd1c0`), Sonic 2 its SAX-uploaded Z80 driver (`e82909a4`), Sonic 3 its literal Z80
