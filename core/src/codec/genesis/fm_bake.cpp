@@ -118,4 +118,57 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
   return {.value = std::move(result), .error = {}};
 }
 
+base::Result<GenesisBankBakeResult> bakeGenesisBankForSampledTarget(
+    const play::AkaoBank& source, const GenesisBankBakeOptions& options) {
+  GenesisBankBakeResult result;
+  result.bank = source;
+  if (result.bank.sourcePcm.size() < result.bank.articulations.size()) {
+    result.bank.sourcePcm.resize(result.bank.articulations.size());
+  }
+  const std::size_t rows = std::min(result.bank.articulations.size(),
+                                    result.bank.genesisPatches.size());
+  for (std::size_t i = 0; i < rows; ++i) {
+    const config::GenesisPatch& voice = result.bank.genesisPatches[i];
+    if (voice.kind != config::GenesisVoiceKind::Fm || !voice.hasFm) continue;
+    if (i < result.bank.sourcePcm.size() && !result.bank.sourcePcm[i].pcm.empty()) {
+      ++result.alreadySampledRows;
+      continue;
+    }
+    FmBakeOptions bakeOptions;
+    bakeOptions.sampleRate = options.sampleRate;
+    bakeOptions.oversample = options.oversample;
+    bakeOptions.holdSeconds = options.holdSeconds;
+    bakeOptions.tailSeconds = options.tailSeconds;
+    bakeOptions.suggestLoop = true;
+    const int unity = result.bank.articulations[i].unityKey;
+    bakeOptions.key = unity >= 0 && unity <= 127 ? unity : 60;
+    auto baked = bakeFmPatchToSample(voice.fm, bakeOptions);
+    if (!baked.ok()) {
+      ++result.skippedFmRows;
+      result.report.push_back("FM bank bake: row " + std::to_string(i) + " skipped (" +
+                              baked.error.detail + ")");
+      continue;
+    }
+    play::AkaoBank::SourcePcm sourcePcm;
+    sourcePcm.pcm = std::move(baked.value.pcm);
+    sourcePcm.sampleRate = baked.value.sampleRate;
+    sourcePcm.rootKey = baked.value.rootKey;
+    sourcePcm.looped = baked.value.looped;
+    sourcePcm.loopStart = baked.value.loopStart;
+    sourcePcm.loopEnd = baked.value.loopEnd;
+    result.bank.sourcePcm[i] = std::move(sourcePcm);
+    result.bank.genesisPatches[i].kind = config::GenesisVoiceKind::Dac;
+    result.bank.genesisPatches[i].hasFm = false;
+    result.bank.genesisPatches[i].fm = {};
+    result.bank.genesisPatches[i].sourceChannel = -1;
+    ++result.bakedFmRows;
+  }
+  result.report.push_back("FM bank bake: " + std::to_string(result.bakedFmRows) +
+                          " FM row(s) rendered to PCM for a sampled target" +
+                          (result.skippedFmRows != 0
+                               ? ", " + std::to_string(result.skippedFmRows) + " failed"
+                               : std::string()));
+  return {.value = std::move(result), .error = {}};
+}
+
 }  // namespace akseq::codec::genesis

@@ -85,6 +85,7 @@
 #include "akseq/play/spu2_renderer.h"       // the preview's PS2 SPU2 engine (docs/189 189.20)
 #include "akseq/play/genesis_renderer.h"    // the preview's Genesis YM2612/PSG/RF5C164/PWM engine
 #include "akseq/codec/genesis/smps68k.h"    // Sonic 1 SFX scanning and SMPS 68k import
+#include "akseq/codec/genesis/fm_bake.h"    // FM rows -> PCM for a sampled (non-FM) output target
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/level_nodes.h"
@@ -12496,6 +12497,37 @@ bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QSt
 // material, so the caller falls back to the playback bank rather than exporting silence.
 const akseq::play::AkaoBank* MainWindow::hubMaterialBankForExport(
     std::shared_ptr<const akseq::play::AkaoBank>& keep, std::vector<std::string>& notes) {
+  // A Genesis-family session has no GcNativeMaterial: its FM instruments live
+  // in `genesisPatches`.  A sampled target (IT, a PS1/Nintendo driver, ...)
+  // cannot read that state, so bake every FM row through the same renderer the
+  // editor plays, one-for-one into sourcePcm, before its regular hub-material
+  // path.  The original playback bank and its operator editor stay untouched.
+  if (const std::shared_ptr<const akseq::play::AkaoBank> genesis = playback_.sharedBank();
+      genesis != nullptr && !genesis->genesisPatches.empty()) {
+    bool hasFm = false;
+    for (const auto& voice : genesis->genesisPatches) {
+      if (voice.kind == akseq::config::GenesisVoiceKind::Fm && voice.hasFm) {
+        hasFm = true;
+        break;
+      }
+    }
+    if (hasFm) {
+      akseq::codec::genesis::GenesisBankBakeOptions bakeOptions;
+      bakeOptions.sampleRate = 44100;
+      bakeOptions.oversample = 2;
+      auto baked = akseq::codec::genesis::bakeGenesisBankForSampledTarget(*genesis, bakeOptions);
+      if (baked.ok() && baked.value.bakedFmRows > 0) {
+        for (const std::string& line : baked.value.report) notes.push_back("export: " + line);
+        const int count = baked.value.bakedFmRows;
+        keep = std::make_shared<const akseq::play::AkaoBank>(std::move(baked.value.bank));
+        notes.push_back("export: the target has no FM synth; " + std::to_string(count) +
+                        " Genesis FM row(s) were baked to PCM from the central hub's operator patches, "
+                        "so the editor and export use the same YM2612 state");
+        return keep.get();
+      }
+      if (!baked.ok()) notes.push_back("export: Genesis FM bank bake failed: " + baked.error.detail);
+    }
+  }
   const std::shared_ptr<const akseq::play::GcNativeMaterial> material = playback_.gcNativeMaterial();
   if (sessionHubScore_.tracks.empty() || material == nullptr || material->samples.empty()) return nullptr;
   akseq::codec::gc::GcPsxBakeOptions bakeOptions;

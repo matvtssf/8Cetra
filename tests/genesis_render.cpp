@@ -4,6 +4,7 @@
 #include "akseq/codec/genesis/cda_import.h"
 #include "akseq/codec/genesis/fm_bake.h"
 #include "akseq/codec/genesis/smps68k.h"
+#include "akseq/codec/it/it_write.h"
 #include "akseq/project/project_file.h"
 #include "akseq/hub/document.h"
 #include "akseq/play/genesis_renderer.h"
@@ -489,6 +490,54 @@ void testSonic1SfxScan() {
             << " tracks=" << imported.value.sequence.tracks.size() << " peak=" << peak << "\n";
 }
 
+void testGenesisFmBankBakeForSampledTarget() {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "s1" / "02 Green Hill Zone.vgz";
+  if (!fs::exists(path)) return;
+  akseq::codec::genesis::GenesisImportOptions importOptions;
+  importOptions.maxSeconds = 0.5;
+  auto imported = akseq::codec::genesis::importGenesisVgm(readBytes(path), importOptions);
+  check(imported.ok(), "FM bank bake source imports");
+  if (!imported.ok()) return;
+  akseq::codec::genesis::GenesisBankBakeOptions bakeOptions;
+  bakeOptions.sampleRate = 22050;
+  bakeOptions.oversample = 1;
+  bakeOptions.holdSeconds = 0.25;
+  bakeOptions.tailSeconds = 0.05;
+  auto baked = akseq::codec::genesis::bakeGenesisBankForSampledTarget(imported.value.bank, bakeOptions);
+  check(baked.ok(), "Genesis FM bank bakes for a sampled target");
+  if (!baked.ok()) return;
+  check(baked.value.bakedFmRows > 0 && baked.value.skippedFmRows == 0,
+        "every used Genesis FM row bakes without a failure");
+  int fmSourceRows = 0;
+  for (std::size_t i = 0; i < imported.value.bank.genesisPatches.size(); ++i) {
+    if (imported.value.bank.genesisPatches[i].kind != akseq::config::GenesisVoiceKind::Fm) continue;
+    if (i >= imported.value.bank.sourcePcm.size() || imported.value.bank.sourcePcm[i].pcm.empty()) {
+      ++fmSourceRows;
+    }
+  }
+  check(fmSourceRows > 0, "the original FM bank had no source PCM before baking");
+  bool sampled = false;
+  for (std::size_t i = 0; i < baked.value.bank.genesisPatches.size(); ++i) {
+    if (baked.value.bank.genesisPatches[i].hasFm) continue;
+    if (i < baked.value.bank.sourcePcm.size() && !baked.value.bank.sourcePcm[i].pcm.empty()) {
+      sampled = true;
+      break;
+    }
+  }
+  check(sampled, "baked bank rows carry rendered PCM");
+  akseq::codec::it::ExportReport report;
+  auto it = akseq::codec::it::exportItFile(imported.value.sequence, baked.value.bank,
+                                            &imported.value.instrumentModel, nullptr, {}, &report,
+                                            nullptr);
+  check(it.ok(), "baked Genesis bank exports through the IT writer: " + it.error.detail);
+  check(report.sampleCount > 0 && report.sampleDataBytes > 0,
+        "IT export actually received baked FM sample data");
+  std::cout << "Genesis FM bank bake: rows=" << baked.value.bakedFmRows
+            << " itSamples=" << report.sampleCount << " itSampleBytes=" << report.sampleDataBytes
+            << "\n";
+}
+
 void testPwmVgmRoundtrip() {
   namespace fs = std::filesystem;
   const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "kc" / "03 - Door Into Summer.vgz";
@@ -561,6 +610,7 @@ int main() {
   testSegaCdVgmRoundtrip();
   testCdaSidecar();
   testFmPatchBake();
+  testGenesisFmBankBakeForSampledTarget();
   testSonic1SfxScan();
   testPwmVgmRoundtrip();
   if (failures != 0) {

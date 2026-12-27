@@ -158,13 +158,17 @@ the renderer uses the same exposed order.
 2. ROM input: Sonic 1 `.md` sound-effect scanning (49 rows) is landed and wired to the
    normal SFX catalogue dialog; the 19 music songs and other games' ROM tables are still
    open (docs/251).  The VGM reader remains the verified music path.
-3. FM-to-sample baking for non-FM target drivers (e.g. NES) is designed below.  The
-   hub->renderer helper now exists as `codec::genesis::bakeFmPatchToSample` (one patch,
-   one key, target rate, sustain-loop suggestion; the Green Hill patch bakes to 5,513
-   frames at 22,050 Hz, peak 0.434, loop 1,103..3,308 in the test).  Wiring it into the
-   non-FM target-generation path and populating `AkaoBank::sourcePcm`/`programMap`
-   there is the remaining step.  The FM patch remains the native representation for
-   the Genesis target; baking is a conversion at the moment a non-FM target is chosen.
+3. FM-to-sample baking for non-FM target drivers is landed.  `bakeFmPatchToSample`
+   renders one patch/key; `bakeGenesisBankForSampledTarget` (fm_bake.h) walks a
+   Genesis bank, bakes every FM row at its unity key into `sourcePcm` and marks the
+   copied row as a Dac sample, leaving the original operator bank untouched.
+   `MainWindow::hubMaterialBankForExport` now takes this branch for Genesis-family
+   sessions before the GC-material path, so the IT/sampled-target writer receives
+   the same YM2612 state the editor plays.  Tested through `exportItFile`: Green
+   Hill's 25 FM rows produced 177 IT samples / 1,228,132 sample bytes; the real
+   `--export-it` headless UI path printed the bake report and wrote a 5,119,335-byte
+   module.  The FM patch remains the native representation for the Genesis target;
+   baking happens only when a sampled target is chosen.
 4. Per-voice (four-source) reconstruction from the mixed 32X PWM stream remains open;
    the current importer preserves the stereo sample output faithfully instead of
    guessing the pre-mix voices.  PWM export is landed as described above.
