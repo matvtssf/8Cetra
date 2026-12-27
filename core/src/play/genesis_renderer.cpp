@@ -1,0 +1,1149 @@
+#include "akseq/play/genesis_renderer.h"
+
+#include "akseq/config/fm_patch.h"
+#include "akseq/play/hub_schedule.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace akseq::play {
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kYmNativeRate = 7670453.0 / 144.0;
+constexpr double kEgTickRate = kYmNativeRate / 3.0;
+constexpr int kInternalSlots = 20;
+constexpr int kFmFirst = 0;
+constexpr int kFmCount = 6;
+constexpr int kPsgFirst = 6;
+constexpr int kPsgCount = 4;
+constexpr int kRf5First = 10;
+constexpr int kRf5Count = 8;
+constexpr int kPwmFirst = 18;
+constexpr int kPwmCount = 2;
+
+const std::uint8_t kDetune[4][32] = {
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 8, 8, 8, 8},
+    {1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 8, 8, 9, 10, 11, 12, 13, 14, 16, 16, 16, 16},
+    {2, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 8, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 20, 22, 22, 22, 22},
+};
+
+const std::uint8_t kEgInc[19][8] = {
+    {0, 1, 0, 1, 0, 1, 0, 1}, {0, 1, 0, 1, 1, 1, 0, 1}, {0, 1, 1, 1, 0, 1, 1, 1}, {0, 1, 1, 1, 1, 1, 1, 1},
+    {1, 1, 1, 1, 1, 1, 1, 1}, {1, 1, 1, 2, 1, 1, 1, 2}, {1, 2, 1, 2, 1, 2, 1, 2}, {1, 2, 2, 2, 1, 2, 2, 2},
+    {2, 2, 2, 2, 2, 2, 2, 2}, {2, 2, 2, 4, 2, 2, 2, 4}, {2, 4, 2, 4, 2, 4, 2, 4}, {2, 4, 4, 4, 2, 4, 4, 4},
+    {4, 4, 4, 4, 4, 4, 4, 4}, {4, 4, 4, 8, 4, 4, 4, 8}, {4, 8, 4, 8, 4, 8, 4, 8}, {4, 8, 8, 8, 4, 8, 8, 8},
+    {8, 8, 8, 8, 8, 8, 8, 8}, {16, 16, 16, 16, 16, 16, 16, 16}, {0, 0, 0, 0, 0, 0, 0, 0},
+};
+
+int egRow(int rate) noexcept {
+  if (rate < 2) return 18;
+  if (rate < 4) return rate;
+  if (rate < 48) return rate & 3;
+  if (rate < 60) return 4 + (rate - 48);
+  return 16;
+}
+
+int egShift(int rate) noexcept { return rate < 48 ? 11 - (rate >> 2) : 0; }
+
+int keycode(std::uint16_t fnum, std::uint8_t block) noexcept {
+  const int n4 = (fnum >> 10) & 1;
+  const int n3 = (fnum >> 9) & 1;
+  const int n2 = (fnum >> 8) & 1;
+  const int n1 = (fnum >> 7) & 1;
+  const int note = (n4 << 1) | ((n4 & (n3 | n2 | n1)) | ((n4 ^ 1) & n3 & n2 & n1));
+  return (static_cast<int>(block) << 2) | note;
+}
+
+struct SineTables {
+  std::array<std::uint16_t, 256> logsin{};
+  std::array<std::uint16_t, 256> exptab{};
+  SineTables() {
+    for (int i = 0; i < 256; ++i) {
+      const double s = std::sin((2.0 * i + 1.0) * kPi / 1024.0);
+      logsin[static_cast<std::size_t>(i)] =
+          static_cast<std::uint16_t>(std::lround(-std::log2(s) * 256.0));
+      exptab[static_cast<std::size_t>(i)] =
+          static_cast<std::uint16_t>(std::lround((std::pow(2.0, i / 256.0) - 1.0) * 1024.0));
+    }
+  }
+};
+
+const SineTables& sineTables() {
+  static const SineTables tables;
+  return tables;
+}
+
+constexpr double kLfoHz[8] = {3.82, 5.33, 5.77, 6.11, 6.60, 9.23, 46.11, 69.22};
+constexpr double kPmCents[8] = {0.0, 3.4, 6.7, 10.0, 14.0, 20.0, 40.0, 80.0};
+constexpr int kAmShift[4] = {8, 3, 1, 0};
+
+double midiToHz(double pitch) noexcept { return 440.0 * std::pow(2.0, (pitch - 69.0) / 12.0); }
+
+config::FmPatch defaultFmPatch() noexcept {
+  config::FmPatch p;
+  p.algorithm = 4;
+  p.feedback = 4;
+  p.operators[0].mul = 1;
+  p.operators[0].attackRate = 31;
+  p.operators[0].decayRate = 8;
+  p.operators[0].sustainRate = 8;
+  p.operators[0].sustainLevel = 3;
+  p.operators[0].releaseRate = 8;
+  p.operators[1].mul = 2;
+  p.operators[1].totalLevel = 16;
+  p.operators[1].attackRate = 31;
+  p.operators[1].decayRate = 10;
+  p.operators[1].sustainRate = 8;
+  p.operators[1].sustainLevel = 3;
+  p.operators[1].releaseRate = 8;
+  p.operators[2].mul = 1;
+  p.operators[2].attackRate = 31;
+  p.operators[2].decayRate = 8;
+  p.operators[2].sustainRate = 8;
+  p.operators[2].sustainLevel = 3;
+  p.operators[2].releaseRate = 8;
+  p.operators[3].mul = 3;
+  p.operators[3].totalLevel = 24;
+  p.operators[3].attackRate = 31;
+  p.operators[3].decayRate = 10;
+  p.operators[3].sustainRate = 8;
+  p.operators[3].sustainLevel = 3;
+  p.operators[3].releaseRate = 8;
+  return p;
+}
+
+struct OpRuntime {
+  double phase = 0.0;
+  double increment = 0.0;
+  int env = 1023;
+  int state = 3;  // 0 attack, 1 decay, 2 sustain, 3 release
+  bool key = false;
+};
+
+struct FmRuntime {
+  config::FmPatch patch{};
+  std::array<OpRuntime, 4> op{};
+  std::uint16_t fnum = 0;
+  std::uint8_t block = 0;
+  std::int32_t fbPrev[2] = {0, 0};
+  std::int32_t memory = 0;
+  double lfoPhase = 0.0;
+  double lfoHz = 0.0;
+  bool released = false;
+};
+
+struct PsgRuntime {
+  double phase = 0.0;
+  double frequency = 440.0;
+  double noiseClock = 0.0;
+  std::uint16_t lfsr = 0x4000;
+  bool noise = false;
+  bool periodicNoise = false;
+  double smoothedGain = 0.0;
+  bool releasing = false;
+};
+
+struct SampleRuntime {
+  double position = 0.0;
+  double step = 1.0;
+  int row = -1;
+  bool looped = false;
+  std::uint32_t loopStart = 0;
+  std::uint32_t loopEnd = 0;
+  double smoothedGain = 0.0;
+  bool releasing = false;
+};
+
+struct SlotNote {
+  std::int32_t startTick = 0;
+  std::int32_t endTick = 0;
+  std::uint64_t startFrame = 0;
+  std::uint64_t endFrame = 0;
+  int trackIndex = -1;
+  int program = -1;
+  int row = -1;
+  config::GenesisVoiceKind kind = config::GenesisVoiceKind::Fm;
+  config::FmPatch fm{};
+  bool hasFm = false;
+  std::uint8_t psgNoise = 0;
+  double pitch = 60.0;
+  double velocity = 1.0;
+  bool percussion = false;
+  std::uint64_t serial = 0;
+};
+
+struct SlotRuntime {
+  bool active = false;
+  bool releasing = false;
+  bool kindFm = false;
+  SlotNote note{};
+  config::FmPatch fmPatch{};
+  FmRuntime fm{};
+  PsgRuntime psg{};
+  SampleRuntime sample{};
+  double leftGain = 0.70710678;
+  double rightGain = 0.70710678;
+};
+
+struct TempoSegment {
+  std::int32_t tick = 0;
+  double bpm = 120.0;
+  double seconds = 0.0;
+  std::uint64_t frame = 0;
+};
+
+bool isFmKind(config::GenesisVoiceKind kind) noexcept {
+  return kind == config::GenesisVoiceKind::Fm || kind == config::GenesisVoiceKind::BakedFm;
+}
+
+bool isSampleKind(config::GenesisVoiceKind kind) noexcept {
+  return kind == config::GenesisVoiceKind::Rf5c164 || kind == config::GenesisVoiceKind::Pwm ||
+         kind == config::GenesisVoiceKind::Dac;
+}
+
+}  // namespace
+
+struct GenesisRenderer::Impl {
+  GenesisRendererConfig config{};
+  AkaoBank bank{};
+  HubSchedule schedule{};
+  std::vector<std::string> report;
+  std::array<std::vector<SlotNote>, kInternalSlots> notes{};
+  std::array<std::size_t, kInternalSlots> cursor{};
+  std::array<SlotRuntime, kInternalSlots> runtime{};
+  std::array<std::uint64_t, kInternalSlots> busyUntil{};
+  std::vector<int> exposedSlots;
+  std::vector<TempoSegment> tempo;
+  std::uint64_t frame = 0;
+  std::uint64_t serial = 1;
+  std::uint64_t mutedMask = 0;
+  std::int32_t lengthTicks = 0;
+  double egPhase = 0.0;
+  std::uint32_t egCounter = 0;
+  bool suppressStarts = false;
+  RendererStatus counters{};
+  std::size_t plannedNotes = 0;
+  std::size_t plannedNotesWithVoice = 0;
+  std::vector<double> trackVolume;
+  std::vector<double> trackExpression;
+  std::vector<double> trackPan;
+  std::vector<std::size_t> controlCursor;
+  std::array<int, 64> trackGainOverride;
+  std::array<int, 64> trackPanOverride;
+
+  Impl(const GenesisRendererConfig& configIn, const AkaoBank& bankIn)
+      : config(configIn), bank(bankIn) {
+    trackGainOverride.fill(-1);
+    trackPanOverride.fill(-1);
+  }
+
+  void buildTempo() {
+    tempo.clear();
+    std::vector<hub::HubTempoPoint> points = schedule.tempoMap;
+    std::stable_sort(points.begin(), points.end(),
+                     [](const hub::HubTempoPoint& a, const hub::HubTempoPoint& b) { return a.tick < b.tick; });
+    if (points.empty() || points.front().tick > 0) {
+      hub::HubTempoPoint initial;
+      initial.tick = 0;
+      initial.bpm = 120.0;
+      points.insert(points.begin(), initial);
+    }
+    for (std::size_t i = 0; i < points.size(); ++i) {
+      if (points[i].bpm <= 0.0) points[i].bpm = 120.0;
+      if (i > 0 && points[i].tick == points[i - 1].tick) {
+        tempo.back().bpm = points[i].bpm;
+        continue;
+      }
+      TempoSegment segment;
+      segment.tick = points[i].tick;
+      segment.bpm = points[i].bpm;
+      if (!tempo.empty()) {
+        const TempoSegment& prev = tempo.back();
+        const double secondsPerTick = 60.0 / (prev.bpm * static_cast<double>(std::max(1, schedule.ticksPerQuarter)));
+        segment.seconds = prev.seconds + static_cast<double>(segment.tick - prev.tick) * secondsPerTick;
+      }
+      segment.frame = static_cast<std::uint64_t>(std::max<long long>(
+          0, std::llround(segment.seconds * static_cast<double>(config.sampleRate))));
+      tempo.push_back(segment);
+    }
+  }
+
+  double secondsAtTick(std::int32_t tick) const noexcept {
+    if (tempo.empty()) return 0.0;
+    std::size_t index = 0;
+    for (std::size_t i = 1; i < tempo.size(); ++i) {
+      if (tempo[i].tick <= tick) index = i;
+      else break;
+    }
+    const TempoSegment& segment = tempo[index];
+    const double secondsPerTick =
+        60.0 / (segment.bpm * static_cast<double>(std::max(1, schedule.ticksPerQuarter)));
+    return segment.seconds + static_cast<double>(std::max(0, tick - segment.tick)) * secondsPerTick;
+  }
+
+  double bpmAtTick(std::int32_t tick) const noexcept {
+    double bpm = 120.0;
+    for (const TempoSegment& segment : tempo) {
+      if (segment.tick > tick) break;
+      bpm = segment.bpm;
+    }
+    return bpm;
+  }
+
+  std::uint64_t frameAtTick(std::int32_t tick) const noexcept {
+    const double seconds = secondsAtTick(tick);
+    return static_cast<std::uint64_t>(
+        std::max<long long>(0, std::llround(seconds * static_cast<double>(config.sampleRate))));
+  }
+
+  std::uint64_t frameAtTickF(double tick) const noexcept {
+    if (tempo.empty()) return 0;
+    std::size_t index = 0;
+    for (std::size_t i = 1; i < tempo.size(); ++i) {
+      if (static_cast<double>(tempo[i].tick) <= tick) index = i;
+      else break;
+    }
+    const TempoSegment& segment = tempo[index];
+    const double secondsPerTick =
+        60.0 / (segment.bpm * static_cast<double>(std::max(1, schedule.ticksPerQuarter)));
+    const double seconds = segment.seconds + std::max(0.0, tick - segment.tick) * secondsPerTick;
+    return static_cast<std::uint64_t>(
+        std::max<long long>(0, std::llround(seconds * static_cast<double>(config.sampleRate))));
+  }
+
+  double tickAtFrameF(double absoluteFrame) const noexcept {
+    if (tempo.empty()) return 0.0;
+    const double seconds = absoluteFrame / static_cast<double>(std::max(1u, config.sampleRate));
+    std::size_t index = 0;
+    for (std::size_t i = 1; i < tempo.size(); ++i) {
+      if (tempo[i].seconds <= seconds) index = i;
+      else break;
+    }
+    const TempoSegment& segment = tempo[index];
+    const double secondsPerTick =
+        60.0 / (segment.bpm * static_cast<double>(std::max(1, schedule.ticksPerQuarter)));
+    return static_cast<double>(segment.tick) + std::max(0.0, seconds - segment.seconds) / secondsPerTick;
+  }
+
+  std::int32_t tickAtFrame(std::uint64_t absoluteFrame) const noexcept {
+    return static_cast<std::int32_t>(std::floor(tickAtFrameF(static_cast<double>(absoluteFrame))));
+  }
+
+  void configureControls() {
+    const std::size_t tracks = schedule.tracks.size();
+    trackVolume.assign(tracks, 1.0);
+    trackExpression.assign(tracks, 1.0);
+    trackPan.assign(tracks, 0.0);
+    controlCursor.assign(tracks, 0);
+  }
+
+  void resetState() noexcept {
+    runtime = {};
+    cursor = {};
+    frame = 0;
+    egPhase = 0.0;
+    egCounter = 0;
+    suppressStarts = false;
+    counters = {};
+    for (std::size_t i = 0; i < trackVolume.size(); ++i) {
+      trackVolume[i] = 1.0;
+      trackExpression[i] = 1.0;
+      trackPan[i] = 0.0;
+      controlCursor[i] = 0;
+    }
+  }
+
+  void syncControls(double tick) {
+    for (std::size_t trackIndex = 0; trackIndex < schedule.tracks.size(); ++trackIndex) {
+      const ScheduleTrack& track = schedule.tracks[trackIndex];
+      std::size_t& cursorValue = controlCursor[trackIndex];
+      while (cursorValue < track.controls.size() &&
+             static_cast<double>(track.controls[cursorValue].tick) <= tick) {
+        const hub::HubControlPoint& point = track.controls[cursorValue++];
+        switch (point.param) {
+          case hub::HubLevelParam::Volume:
+            trackVolume[trackIndex] = std::clamp(point.value, 0.0, 1.0);
+            break;
+          case hub::HubLevelParam::Expression:
+            trackExpression[trackIndex] = std::clamp(point.value, 0.0, 1.0);
+            break;
+          case hub::HubLevelParam::Pan:
+            trackPan[trackIndex] = std::clamp(point.value, -1.0, 1.0);
+            break;
+          case hub::HubLevelParam::ReverbSend:
+            break;
+        }
+      }
+    }
+  }
+
+  double effectivePan(int trackIndex) const noexcept {
+    if (trackIndex < 0) return 0.0;
+    if (trackIndex < 64 && trackPanOverride[static_cast<std::size_t>(trackIndex)] >= 0) {
+      return std::clamp((static_cast<double>(trackPanOverride[static_cast<std::size_t>(trackIndex)]) - 64.0) / 64.0,
+                        -1.0, 1.0);
+    }
+    if (static_cast<std::size_t>(trackIndex) < trackPan.size()) return trackPan[static_cast<std::size_t>(trackIndex)];
+    return 0.0;
+  }
+
+  double effectiveGain(int trackIndex, double velocity) const noexcept {
+    double gain = 1.0;
+    if (trackIndex >= 0 && static_cast<std::size_t>(trackIndex) < trackVolume.size()) {
+      gain *= trackVolume[static_cast<std::size_t>(trackIndex)] *
+              trackExpression[static_cast<std::size_t>(trackIndex)];
+    }
+    if (trackIndex >= 0 && trackIndex < 64 && trackGainOverride[static_cast<std::size_t>(trackIndex)] >= 0) {
+      gain *= static_cast<double>(trackGainOverride[static_cast<std::size_t>(trackIndex)]) / 127.0;
+    }
+    if (trackIndex >= 0 && trackIndex < 64 &&
+        ((mutedMask >> static_cast<unsigned>(trackIndex)) & 1ull) != 0) {
+      gain = 0.0;
+    }
+    return gain * std::clamp(velocity, 0.0, 1.0);
+  }
+
+  void updateSlotGains(int slot) noexcept {
+    SlotRuntime& rt = runtime[static_cast<std::size_t>(slot)];
+    const double gain = effectiveGain(rt.note.trackIndex, rt.note.velocity);
+    const double pan = effectivePan(rt.note.trackIndex);
+    const double theta = (pan + 1.0) * kPi * 0.25;
+    rt.leftGain = std::cos(theta) * gain;
+    rt.rightGain = std::sin(theta) * gain;
+  }
+
+  config::FmPatch resolveFm(int row, int trackIndex) const {
+    if (row >= 0 && static_cast<std::size_t>(row) < bank.genesisPatches.size() &&
+        bank.genesisPatches[static_cast<std::size_t>(row)].hasFm) {
+      return bank.genesisPatches[static_cast<std::size_t>(row)].fm;
+    }
+    (void)trackIndex;
+    return defaultFmPatch();
+  }
+
+  void setFmFrequency(FmRuntime& fm, double pitch) {
+    const double hz = midiToHz(pitch);
+    const double value = hz * 1048576.0 / kYmNativeRate;
+    int block = 0;
+    if (value > 0.0) block = static_cast<int>(std::floor(std::log2(value))) - 8;
+    block = std::clamp(block, 0, 7);
+    double fnumDouble = value / std::ldexp(1.0, block - 1);
+    if (!std::isfinite(fnumDouble)) fnumDouble = 0.0;
+    fm.fnum = static_cast<std::uint16_t>(std::clamp(std::lround(fnumDouble), 0L, 2047L));
+    fm.block = static_cast<std::uint8_t>(block);
+    const int kc = keycode(fm.fnum, fm.block);
+    for (std::size_t i = 0; i < 4; ++i) {
+      const config::FmOperator& patchOp = fm.patch.operators[i];
+      int dt = kDetune[patchOp.detune & 3u][kc];
+      if ((patchOp.detune & 4u) != 0) dt = -dt;
+      const std::int32_t base = (static_cast<std::int32_t>(fm.fnum) << fm.block) >> 1;
+      const std::int32_t inc20 = patchOp.mul != 0 ? (base + dt) * patchOp.mul : (base + dt) >> 1;
+      const double nativePerHost = kYmNativeRate /
+                                   (static_cast<double>(config.sampleRate) *
+                                    static_cast<double>(std::max(1, config.oversample)));
+      fm.op[i].increment = static_cast<double>(inc20) / 1048576.0 * nativePerHost;
+    }
+  }
+
+  void startFm(SlotRuntime& rt) {
+    rt.fm.patch = rt.fmPatch;
+    rt.fm.released = false;
+    rt.fm.fbPrev[0] = rt.fm.fbPrev[1] = 0;
+    rt.fm.memory = 0;
+    rt.fm.lfoPhase = 0.0;
+    rt.fm.lfoHz = rt.fm.patch.lfoEnabled ? kLfoHz[rt.fm.patch.lfoRate & 7u] : 0.0;
+    setFmFrequency(rt.fm, rt.note.pitch);
+    for (std::size_t i = 0; i < 4; ++i) {
+      rt.fm.op[i].phase = 0.0;
+      rt.fm.op[i].env = 1023;
+      rt.fm.op[i].state = 0;
+      rt.fm.op[i].key = true;
+    }
+  }
+
+  void releaseRuntime(SlotRuntime& rt) noexcept {
+    if (!rt.active) return;
+    rt.releasing = true;
+    if (isFmKind(rt.note.kind)) {
+      rt.fm.released = true;
+      bool allZeroRelease = true;
+      for (std::size_t i = 0; i < 4; ++i) {
+        rt.fm.op[i].key = false;
+        rt.fm.op[i].state = 3;
+        if (rt.fm.patch.operators[i].releaseRate != 0) allZeroRelease = false;
+      }
+      if (allZeroRelease) rt.active = false;
+    } else if (rt.note.kind == config::GenesisVoiceKind::PsgTone ||
+               rt.note.kind == config::GenesisVoiceKind::PsgNoise) {
+      rt.psg.releasing = true;
+    } else {
+      rt.sample.releasing = true;
+    }
+  }
+
+  void startSlot(int slot, const SlotNote& note) {
+    SlotRuntime& rt = runtime[static_cast<std::size_t>(slot)];
+    if (rt.active) ++counters.notesStolen;
+    rt = SlotRuntime{};
+    rt.active = true;
+    rt.releasing = false;
+    rt.note = note;
+    rt.note.serial = serial++;
+    rt.fmPatch = note.fm;
+    if (isFmKind(note.kind)) {
+      startFm(rt);
+      rt.kindFm = true;
+    } else if (note.kind == config::GenesisVoiceKind::PsgTone ||
+               note.kind == config::GenesisVoiceKind::PsgNoise) {
+      rt.psg.frequency = midiToHz(note.pitch);
+      rt.psg.phase = 0.0;
+      rt.psg.noise = note.kind == config::GenesisVoiceKind::PsgNoise;
+      rt.psg.periodicNoise = (note.psgNoise & 4u) != 0;  // SN76489 bit 2 = white noise
+      rt.psg.periodicNoise = !rt.psg.periodicNoise;
+      rt.psg.noiseClock = 0.0;
+      rt.psg.lfsr = 0x4000;
+      rt.psg.smoothedGain = 0.0;
+      rt.psg.releasing = false;
+    } else {
+      rt.sample.row = note.row;
+      rt.sample.position = 0.0;
+      rt.sample.releasing = false;
+      rt.sample.smoothedGain = 0.0;
+      if (note.row < 0 || static_cast<std::size_t>(note.row) >= bank.sourcePcm.size() ||
+          bank.sourcePcm[static_cast<std::size_t>(note.row)].pcm.empty()) {
+        rt.active = false;
+        ++counters.missingSamples;
+        return;
+      }
+      const AkaoBank::SourcePcm& pcm = bank.sourcePcm[static_cast<std::size_t>(note.row)];
+      const double root = static_cast<double>(pcm.rootKey >= 0 ? pcm.rootKey : 60);
+      const double sourceRate = pcm.sampleRate != 0 ? static_cast<double>(pcm.sampleRate) : 44100.0;
+      rt.sample.step = sourceRate / static_cast<double>(config.sampleRate) *
+                       std::pow(2.0, (note.pitch - root) / 12.0);
+      rt.sample.looped = pcm.looped;
+      rt.sample.loopStart = pcm.loopStart;
+      rt.sample.loopEnd = pcm.loopEnd == 0 ? static_cast<std::uint32_t>(pcm.pcm.size()) : pcm.loopEnd;
+      if (rt.sample.loopEnd > pcm.pcm.size()) rt.sample.loopEnd = static_cast<std::uint32_t>(pcm.pcm.size());
+      if (rt.sample.loopStart >= rt.sample.loopEnd) rt.sample.looped = false;
+    }
+    updateSlotGains(slot);
+    ++counters.notesStarted;
+  }
+
+  void stepEnvelopes() {
+    ++egCounter;
+    for (SlotRuntime& rt : runtime) {
+      if (!rt.active || !rt.kindFm) continue;
+      const int kc = keycode(rt.fm.fnum, rt.fm.block);
+      bool allSilent = true;
+      for (std::size_t i = 0; i < 4; ++i) {
+        const config::FmOperator& patchOp = rt.fm.patch.operators[i];
+        OpRuntime& op = rt.fm.op[i];
+        int rate = 0;
+        switch (op.state) {
+          case 0: rate = patchOp.attackRate; break;
+          case 1: rate = patchOp.decayRate; break;
+          case 2: rate = patchOp.sustainRate; break;
+          default: rate = patchOp.releaseRate * 2 + 1; break;
+        }
+        const int scaled = rate != 0
+                               ? std::min(63, rate * 2 + (kc >> (3 - std::min(3, static_cast<int>(patchOp.rateScaling)))))
+                               : 0;
+        const int shift = egShift(scaled);
+        if (shift > 0 && (egCounter & ((1u << shift) - 1u)) != 0) {
+          if (op.env < 1010) allSilent = false;
+          continue;
+        }
+        const int inc = kEgInc[egRow(scaled)][(egCounter >> shift) & 7u];
+        switch (op.state) {
+          case 0:
+            if (scaled >= 62) op.env = 0;
+            else op.env += ((~op.env) * inc) >> 4;
+            if (op.env <= 0) {
+              op.env = 0;
+              op.state = 1;
+            }
+            break;
+          case 1: {
+            op.env += inc;
+            const int sl = patchOp.sustainLevel == 15 ? 0x3E0 : static_cast<int>(patchOp.sustainLevel) << 5;
+            if (op.env >= sl) op.state = 2;
+            break;
+          }
+          default:
+            op.env += inc;
+            break;
+        }
+        if (op.env > 0x3FF) op.env = 0x3FF;
+        if (op.env < 1010) allSilent = false;
+      }
+      if (rt.fm.released && allSilent) {
+        rt.active = false;
+        ++counters.notesEnded;
+      }
+    }
+  }
+
+  static int opOutput(const OpRuntime& op, const config::FmOperator& patchOp, int modIndex,
+                      int amOffset) noexcept {
+    if (op.env >= 1023 && patchOp.totalLevel >= 127) return 0;
+    int level = op.env + (static_cast<int>(patchOp.totalLevel) << 3) +
+                (patchOp.amplitudeModulation ? amOffset : 0);
+    if (level > 0x3FF) level = 0x3FF;
+    std::uint32_t phaseIndex = static_cast<std::uint32_t>(op.phase * 1024.0) & 0x3FFu;
+    if (phaseIndex < 0x400u) {
+      phaseIndex = (phaseIndex + static_cast<std::uint32_t>(modIndex)) & 0x3FFu;
+    }
+    std::uint32_t q = phaseIndex & 0xFFu;
+    if ((phaseIndex & 0x100u) != 0) q ^= 0xFFu;
+    const SineTables& tables = sineTables();
+    const std::uint32_t l = static_cast<std::uint32_t>(tables.logsin[q]) +
+                            (static_cast<std::uint32_t>(level) << 2);
+    if ((l >> 8) >= 13u) return 0;
+    int out = static_cast<int>(((static_cast<std::uint32_t>(tables.exptab[(l & 0xFFu) ^ 0xFFu]) | 0x400u) << 2) >>
+                               (l >> 8));
+    if ((phaseIndex & 0x200u) != 0) out = -out;
+    return out;
+  }
+
+  std::int32_t fmSample(SlotRuntime& rt, int& amOffset) noexcept {
+    FmRuntime& fm = rt.fm;
+    const double tri = 1.0 - 4.0 * std::abs(fm.lfoPhase - 0.5);  // -1..+1
+    const double tri01 = 0.5 + 0.5 * tri;
+    amOffset = fm.patch.ams == 0 ? 0 : (static_cast<int>(tri01 * 127.0) >> kAmShift[fm.patch.ams & 3u]);
+    const double pmFactor =
+        (fm.patch.lfoEnabled && fm.patch.pms != 0)
+            ? std::pow(2.0, kPmCents[fm.patch.pms & 7u] * tri / 1200.0)
+            : 1.0;
+    for (OpRuntime& op : fm.op) {
+      op.phase += op.increment * pmFactor;
+      if (op.phase >= 1.0) op.phase -= std::floor(op.phase);
+    }
+    std::int32_t feedback = 0;
+    if (fm.patch.feedback != 0) {
+      feedback = (fm.fbPrev[0] + fm.fbPrev[1]) >> (10 - fm.patch.feedback);
+    }
+    auto out = [&](int opIndex, std::int32_t mod) {
+      return opOutput(fm.op[static_cast<std::size_t>(opIndex)], fm.patch.operators[static_cast<std::size_t>(opIndex)],
+                      mod, amOffset);
+    };
+    const std::int32_t o1 = out(0, feedback);
+    fm.fbPrev[0] = fm.fbPrev[1];
+    fm.fbPrev[1] = o1;
+    std::int32_t o2 = 0;
+    std::int32_t o3 = 0;
+    std::int32_t o4 = 0;
+    std::int32_t acc = 0;
+    switch (fm.patch.algorithm & 7u) {
+      case 0:
+        o2 = out(1, o1 >> 1);
+        o3 = out(2, fm.memory >> 1);
+        o4 = out(3, o3 >> 1);
+        fm.memory = o2;
+        acc = o4;
+        break;
+      case 1:
+        o2 = out(1, 0);
+        o3 = out(2, fm.memory >> 1);
+        o4 = out(3, o3 >> 1);
+        fm.memory = o1 + o2;
+        acc = o4;
+        break;
+      case 2:
+        o2 = out(1, 0);
+        o3 = out(2, fm.memory >> 1);
+        o4 = out(3, (o1 + o3) >> 1);
+        fm.memory = o2;
+        acc = o4;
+        break;
+      case 3:
+        o2 = out(1, o1 >> 1);
+        o3 = out(2, 0);
+        o4 = out(3, (fm.memory + o3) >> 1);
+        fm.memory = o2;
+        acc = o4;
+        break;
+      case 4:
+        o2 = out(1, o1 >> 1);
+        o3 = out(2, 0);
+        o4 = out(3, o3 >> 1);
+        acc = o2 + o4;
+        break;
+      case 5:
+        o2 = out(1, o1 >> 1);
+        o3 = out(2, fm.memory >> 1);
+        o4 = out(3, o1 >> 1);
+        fm.memory = o1;
+        acc = o2 + o3 + o4;
+        break;
+      case 6:
+        o2 = out(1, o1 >> 1);
+        o3 = out(2, 0);
+        o4 = out(3, 0);
+        acc = o2 + o3 + o4;
+        break;
+      default:
+        o2 = out(1, 0);
+        o3 = out(2, 0);
+        o4 = out(3, 0);
+        acc = o1 + o2 + o3 + o4;
+        break;
+    }
+    return std::clamp(acc, -8192, 8191);
+  }
+
+  static double polyBlep(double t, double dt) noexcept {
+    if (dt <= 0.0) return 0.0;
+    if (t < dt) {
+      t /= dt;
+      return t + t - t * t - 1.0;
+    }
+    if (t > 1.0 - dt) {
+      t = (t - 1.0) / dt;
+      return t * t + t + t + 1.0;
+    }
+    return 0.0;
+  }
+
+  double psgSample(SlotRuntime& rt) noexcept {
+    PsgRuntime& psg = rt.psg;
+    const double dt = psg.frequency / static_cast<double>(config.sampleRate);
+    if (!psg.noise) {
+      psg.phase += dt;
+      if (psg.phase >= 1.0) psg.phase -= std::floor(psg.phase);
+      double value = psg.phase < 0.5 ? 1.0 : -1.0;
+      value += polyBlep(psg.phase, dt);
+      double second = psg.phase + 0.5;
+      if (second >= 1.0) second -= 1.0;
+      value -= polyBlep(second, dt);
+      return value;
+    }
+    psg.phase += dt * 8.0;
+    if (psg.phase >= 1.0) {
+      psg.phase -= std::floor(psg.phase);
+      if (psg.periodicNoise) {
+        psg.lfsr ^= 1u;
+      } else {
+        const std::uint16_t bit = static_cast<std::uint16_t>((psg.lfsr & 1u) ^ ((psg.lfsr >> 1) & 1u));
+        psg.lfsr = static_cast<std::uint16_t>((psg.lfsr >> 1) | (bit << 14));
+      }
+    }
+    return (psg.lfsr & 1u) != 0 ? 1.0 : -1.0;
+  }
+
+  static double readSample(const std::vector<std::int16_t>& pcm, int index) noexcept {
+    if (pcm.empty()) return 0.0;
+    if (index < 0) index = 0;
+    if (static_cast<std::size_t>(index) >= pcm.size()) index = static_cast<int>(pcm.size()) - 1;
+    return static_cast<double>(pcm[static_cast<std::size_t>(index)]) / 32768.0;
+  }
+
+  double sampleVoice(SlotRuntime& rt) noexcept {
+    SampleRuntime& sample = rt.sample;
+    if (sample.row < 0 || static_cast<std::size_t>(sample.row) >= bank.sourcePcm.size()) return 0.0;
+    const auto& pcm = bank.sourcePcm[static_cast<std::size_t>(sample.row)].pcm;
+    if (pcm.empty()) return 0.0;
+    const int index = static_cast<int>(std::floor(sample.position));
+    const double fraction = sample.position - static_cast<double>(index);
+    const double p0 = readSample(pcm, index - 1);
+    const double p1 = readSample(pcm, index);
+    const double p2 = readSample(pcm, index + 1);
+    const double p3 = readSample(pcm, index + 2);
+    const double a0 = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+    const double a1 = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+    const double a2 = -0.5 * p0 + 0.5 * p2;
+    const double a3 = p1;
+    const double result = ((a0 * fraction + a1) * fraction + a2) * fraction + a3;
+    sample.position += sample.step;
+    if (sample.looped && sample.loopEnd > sample.loopStart) {
+      const double loopLength = static_cast<double>(sample.loopEnd - sample.loopStart);
+      if (sample.position >= static_cast<double>(sample.loopEnd)) {
+        sample.position = static_cast<double>(sample.loopStart) +
+                          std::fmod(sample.position - static_cast<double>(sample.loopStart), loopLength);
+      }
+    } else if (sample.position >= static_cast<double>(pcm.size())) {
+      rt.active = false;
+      ++counters.notesEnded;
+    }
+    return result;
+  }
+
+  void render(float* left, float* right, std::size_t frames) noexcept {
+    if (left == nullptr || right == nullptr) return;
+    if (frames == 0) return;
+    const double gainBox = 1.0 / 8192.0;
+    const double psgBox = 0.16;
+    const double egStep = kEgTickRate / static_cast<double>(std::max(1u, config.sampleRate));
+    const double smoothOneMs = 1.0 - std::exp(-1.0 / (0.001 * static_cast<double>(std::max(1u, config.sampleRate))));
+    const int oversample = std::clamp(config.oversample, 1, 4);
+
+    for (std::size_t frameOffset = 0; frameOffset < frames; ++frameOffset) {
+      const double tickNow = tickAtFrameF(static_cast<double>(frame));
+      syncControls(tickNow);
+      for (int slot = 0; slot < kInternalSlots; ++slot) {
+        SlotRuntime& rt = runtime[static_cast<std::size_t>(slot)];
+        if (rt.active && !rt.releasing && frame >= rt.note.endFrame) releaseRuntime(rt);
+        updateSlotGains(slot);
+      }
+      if (!suppressStarts) {
+        for (int slot = 0; slot < kInternalSlots; ++slot) {
+          auto& slotNotes = notes[static_cast<std::size_t>(slot)];
+          std::size_t& index = cursor[static_cast<std::size_t>(slot)];
+          while (index < slotNotes.size() && slotNotes[index].startFrame <= frame) {
+            startSlot(slot, slotNotes[index]);
+            ++index;
+          }
+        }
+      }
+      egPhase += egStep;
+      if (egPhase >= 1.0) {
+        egPhase -= std::floor(egPhase);
+        stepEnvelopes();
+      }
+
+      double sumLeft = 0.0;
+      double sumRight = 0.0;
+      for (int slot = 0; slot < kInternalSlots; ++slot) {
+        SlotRuntime& rt = runtime[static_cast<std::size_t>(slot)];
+        if (!rt.active) continue;
+        if (rt.kindFm) {
+          double mono = 0.0;
+          int dummyAm = 0;
+          for (int sub = 0; sub < oversample; ++sub) mono += static_cast<double>(fmSample(rt, dummyAm));
+          mono /= static_cast<double>(oversample);
+          const double value = mono * gainBox;
+          sumLeft += value * rt.leftGain;
+          sumRight += value * rt.rightGain;
+          continue;
+        }
+        if (rt.note.kind == config::GenesisVoiceKind::PsgTone ||
+            rt.note.kind == config::GenesisVoiceKind::PsgNoise) {
+          const double wave = psgSample(rt);
+          const double target = rt.psg.releasing ? 0.0 : effectiveGain(rt.note.trackIndex, rt.note.velocity);
+          rt.psg.smoothedGain += (target - rt.psg.smoothedGain) * smoothOneMs;
+          if (rt.psg.releasing && rt.psg.smoothedGain < 1.0e-4) {
+            rt.active = false;
+            ++counters.notesEnded;
+          }
+          const double value = wave * psgBox * rt.psg.smoothedGain;
+          sumLeft += value * rt.leftGain;
+          sumRight += value * rt.rightGain;
+          continue;
+        }
+        const double wave = sampleVoice(rt);
+        const double target = rt.sample.releasing ? 0.0 : effectiveGain(rt.note.trackIndex, rt.note.velocity);
+        rt.sample.smoothedGain += (target - rt.sample.smoothedGain) * smoothOneMs;
+        if (rt.sample.releasing && rt.sample.smoothedGain < 1.0e-4) {
+          rt.active = false;
+          ++counters.notesEnded;
+        }
+        const double value = wave * rt.sample.smoothedGain;
+        sumLeft += value * rt.leftGain;
+        sumRight += value * rt.rightGain;
+      }
+      left[frameOffset] = static_cast<float>(std::clamp(sumLeft, -1.0, 1.0));
+      right[frameOffset] = static_cast<float>(std::clamp(sumRight, -1.0, 1.0));
+      ++frame;
+    }
+    std::size_t active = 0;
+    for (const SlotRuntime& rt : runtime) active += rt.active ? 1u : 0u;
+    counters.activeVoices = active;
+  }
+};
+
+GenesisRenderer::GenesisRenderer(const GenesisRendererConfig& config, const AkaoBank& bank)
+    : config_(config), bank_(bank) {
+  config_.sampleRate = std::max(1u, config_.sampleRate);
+  config_.oversample = std::clamp(config_.oversample, 1, 4);
+  impl_ = std::make_unique<Impl>(config_, bank_);
+}
+
+GenesisRenderer::~GenesisRenderer() = default;
+
+bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string* error) {
+  if (error != nullptr) error->clear();
+  std::string validation;
+  if (!validateHubSchedule(schedule, &validation)) {
+    if (error != nullptr) *error = validation;
+    return false;
+  }
+  schedule_ = schedule;
+  impl_->schedule = schedule;
+  impl_->buildTempo();
+  impl_->configureControls();
+  impl_->notes = {};
+  impl_->cursor = {};
+  impl_->runtime = {};
+  impl_->busyUntil = {};
+  impl_->report.clear();
+  impl_->plannedNotes = 0;
+  impl_->plannedNotesWithVoice = 0;
+
+  const std::string& target = impl_->config.targetDriver;
+  if (target == "genesis32x" || target.find("32x") != std::string::npos) {
+    impl_->exposedSlots.clear();
+    for (int i = 0; i < 10; ++i) impl_->exposedSlots.push_back(i);
+    for (int i = 0; i < kPwmCount; ++i) impl_->exposedSlots.push_back(kPwmFirst + i);
+  } else if (target == "segacd") {
+    impl_->exposedSlots.resize(18);
+    for (int i = 0; i < 18; ++i) impl_->exposedSlots[static_cast<std::size_t>(i)] = i;
+  } else {
+    impl_->exposedSlots.resize(10);
+    for (int i = 0; i < 10; ++i) impl_->exposedSlots[static_cast<std::size_t>(i)] = i;
+  }
+
+  std::map<int, int> trackById;
+  for (std::size_t t = 0; t < schedule.tracks.size(); ++t) {
+    trackById[static_cast<int>(schedule.tracks[t].id)] = static_cast<int>(t);
+  }
+  impl_->lengthTicks = schedule.lengthTicks;
+  std::uint64_t serial = 1;
+  const int ticksPerQuarter = std::max(1, schedule.ticksPerQuarter);
+  (void)ticksPerQuarter;
+  for (std::size_t trackLoop = 0; trackLoop < schedule.tracks.size(); ++trackLoop) {
+    const ScheduleTrack& track = schedule.tracks[trackLoop];
+    for (const ScheduleNote& note : track.notes) {
+      impl_->plannedNotes++;
+      const int sourceTrack = trackById.count(note.track) != 0 ? trackById[note.track]
+                                                              : static_cast<int>(trackLoop);
+      const int row = note.program >= 0 ? static_cast<int>(impl_->bank.articulationForProgram(note.program)) : -1;
+      config::GenesisPatch patch;
+      bool hasPatch = row >= 0 && static_cast<std::size_t>(row) < impl_->bank.genesisPatches.size();
+      if (hasPatch) patch = impl_->bank.genesisPatches[static_cast<std::size_t>(row)];
+
+      SlotNote slotNote;
+      slotNote.startTick = note.startTick;
+      slotNote.endTick = std::max(note.startTick + 1, note.startTick + note.durationTicks);
+      slotNote.trackIndex = sourceTrack;
+      slotNote.program = note.program;
+      slotNote.row = row;
+      slotNote.pitch = note.pitch;
+      slotNote.velocity = std::clamp(note.velocity, 0.0, 1.0);
+      slotNote.percussion = note.percussion || track.percussion;
+      slotNote.serial = serial++;
+      if (hasPatch) {
+        slotNote.kind = patch.kind;
+        slotNote.fm = patch.fm;
+        slotNote.hasFm = patch.hasFm;
+        slotNote.psgNoise = patch.psgNoiseControl;
+      } else {
+        // A non-Genesis hub score can still be auditioned/exported through
+        // this target.  The first six tracks play a default YM voice, the
+        // next four a PSG tone; later tracks share the FM pool with stealing.
+        slotNote.kind = sourceTrack >= 6 && sourceTrack < 10 ? config::GenesisVoiceKind::PsgTone
+                                                             : config::GenesisVoiceKind::Fm;
+        slotNote.fm = defaultFmPatch();
+        slotNote.hasFm = true;
+      }
+      // Decide the internal pool and a preferred slot.
+      int poolFirst = kFmFirst;
+      int poolCount = kFmCount;
+      int preferred = 0;
+      bool sampleAvailable = true;
+      if (slotNote.kind == config::GenesisVoiceKind::Fm ||
+          slotNote.kind == config::GenesisVoiceKind::BakedFm) {
+        poolFirst = kFmFirst;
+        poolCount = kFmCount;
+        preferred = hasPatch && patch.sourceChannel >= 0 ? patch.sourceChannel : sourceTrack;
+        preferred = std::clamp(preferred, 0, kFmCount - 1);
+        if (slotNote.kind == config::GenesisVoiceKind::BakedFm && row >= 0 &&
+            static_cast<std::size_t>(row) < impl_->bank.sourcePcm.size() &&
+            !impl_->bank.sourcePcm[static_cast<std::size_t>(row)].pcm.empty()) {
+          // A baked FM row is a sample for other targets, but on this target the
+          // original patch is preferable.  If there is no patch, fall through
+          // to PCM below.
+          if (!slotNote.hasFm) slotNote.kind = config::GenesisVoiceKind::Dac;
+        }
+      } else if (slotNote.kind == config::GenesisVoiceKind::PsgTone ||
+                 slotNote.kind == config::GenesisVoiceKind::PsgNoise) {
+        poolFirst = kPsgFirst;
+        poolCount = kPsgCount;
+        preferred = hasPatch && patch.sourceChannel >= 0 ? patch.sourceChannel : (sourceTrack - 6);
+        if (slotNote.kind == config::GenesisVoiceKind::PsgNoise) preferred = 3;
+        else preferred = std::clamp(preferred, 0, 2);
+      } else if (slotNote.kind == config::GenesisVoiceKind::Rf5c164) {
+        poolFirst = kRf5First;
+        poolCount = kRf5Count;
+        preferred = hasPatch && patch.sourceChannel >= 0 ? patch.sourceChannel : 0;
+        preferred = std::clamp(preferred, 0, kRf5Count - 1);
+        sampleAvailable = row >= 0 && static_cast<std::size_t>(row) < impl_->bank.sourcePcm.size() &&
+                          !impl_->bank.sourcePcm[static_cast<std::size_t>(row)].pcm.empty();
+      } else if (slotNote.kind == config::GenesisVoiceKind::Pwm) {
+        poolFirst = kPwmFirst;
+        poolCount = kPwmCount;
+        preferred = hasPatch && patch.sourceChannel >= 0 ? patch.sourceChannel : 0;
+        preferred = std::clamp(preferred, 0, kPwmCount - 1);
+        sampleAvailable = row >= 0 && static_cast<std::size_t>(row) < impl_->bank.sourcePcm.size() &&
+                          !impl_->bank.sourcePcm[static_cast<std::size_t>(row)].pcm.empty();
+      } else if (slotNote.kind == config::GenesisVoiceKind::Dac) {
+        // The YM2612's sixth channel is the DAC channel.  Its samples use the
+        // FM pool's last slot so the VU strip still shows six FM cells.
+        poolFirst = kFmFirst;
+        poolCount = kFmCount;
+        preferred = 5;
+        sampleAvailable = row >= 0 && static_cast<std::size_t>(row) < impl_->bank.sourcePcm.size() &&
+                          !impl_->bank.sourcePcm[static_cast<std::size_t>(row)].pcm.empty();
+      } else {
+        poolFirst = kFmFirst;
+        poolCount = kFmCount;
+        preferred = 0;
+      }
+
+      if (!sampleAvailable) {
+        // Rows whose kind is sample-based but without PCM cannot be voiced;
+        // skip them rather than making a loud default FM tone.
+        if (isSampleKind(slotNote.kind)) {
+          ++impl_->counters.missingSamples;
+          continue;
+        }
+      }
+      slotNote.startFrame = impl_->frameAtTick(slotNote.startTick);
+      slotNote.endFrame = impl_->frameAtTick(slotNote.endTick);
+      if (slotNote.endFrame <= slotNote.startFrame) slotNote.endFrame = slotNote.startFrame + 1;
+      impl_->lengthTicks = std::max(impl_->lengthTicks, slotNote.endTick);
+
+      int chosen = -1;
+      for (int offset = 0; offset < poolCount; ++offset) {
+        const int candidate = poolFirst + ((preferred + offset) % poolCount);
+        if (impl_->busyUntil[static_cast<std::size_t>(candidate)] <= slotNote.startFrame) {
+          chosen = candidate;
+          break;
+        }
+      }
+      if (chosen < 0) {
+        std::uint64_t earliest = std::numeric_limits<std::uint64_t>::max();
+        for (int offset = 0; offset < poolCount; ++offset) {
+          const int candidate = poolFirst + offset;
+          if (impl_->busyUntil[static_cast<std::size_t>(candidate)] < earliest) {
+            earliest = impl_->busyUntil[static_cast<std::size_t>(candidate)];
+            chosen = candidate;
+          }
+        }
+      }
+      impl_->busyUntil[static_cast<std::size_t>(chosen)] = slotNote.endFrame;
+      impl_->notes[static_cast<std::size_t>(chosen)].push_back(slotNote);
+      impl_->plannedNotesWithVoice++;
+    }
+  }
+  for (auto& slotNotes : impl_->notes) {
+    std::stable_sort(slotNotes.begin(), slotNotes.end(),
+                     [](const SlotNote& a, const SlotNote& b) {
+                       if (a.startFrame != b.startFrame) return a.startFrame < b.startFrame;
+                       return a.serial < b.serial;
+                     });
+    for (std::size_t i = 1; i < slotNotes.size(); ++i) {
+      if (slotNotes[i].startFrame < slotNotes[i - 1].endFrame) {
+        slotNotes[i - 1].endFrame = slotNotes[i].startFrame;
+      }
+    }
+  }
+  impl_->lengthTicks = std::max(impl_->lengthTicks, 1);
+  impl_->resetState();
+  impl_->report.push_back("genesis engine: " + std::to_string(impl_->plannedNotesWithVoice) + "/" +
+                          std::to_string(impl_->plannedNotes) +
+                          " note(s) voiced; FM 6, PSG 4, RF5C164 8, PWM 2 cells; oversample " +
+                          std::to_string(impl_->config.oversample));
+  report_ = impl_->report;
+  plannedNotes_ = impl_->plannedNotes;
+  plannedNotesWithVoice_ = impl_->plannedNotesWithVoice;
+  return true;
+}
+
+void GenesisRenderer::reset() noexcept { impl_->resetState(); }
+
+void GenesisRenderer::releaseAll() noexcept {
+  impl_->suppressStarts = true;
+  for (SlotRuntime& rt : impl_->runtime) {
+    if (rt.active) impl_->releaseRuntime(rt);
+  }
+}
+
+void GenesisRenderer::setMutedTracks(std::uint64_t mask) noexcept { impl_->mutedMask = mask; }
+
+void GenesisRenderer::setTrackGain(int track, int gain) noexcept {
+  if (track < 0 || track >= 64) return;
+  impl_->trackGainOverride[static_cast<std::size_t>(track)] = gain < 0 ? -1 : std::clamp(gain, 0, 127);
+}
+
+void GenesisRenderer::setTrackPan(int track, int pan) noexcept {
+  if (track < 0 || track >= 64) return;
+  impl_->trackPanOverride[static_cast<std::size_t>(track)] = pan < 0 ? -1 : std::clamp(pan, 0, 127);
+}
+
+void GenesisRenderer::render(float* left, float* right, std::size_t frames) noexcept {
+  impl_->render(left, right, frames);
+}
+
+std::uint64_t GenesisRenderer::frameAtTick(std::int32_t tick) const noexcept {
+  return impl_->frameAtTick(tick);
+}
+
+std::int32_t GenesisRenderer::tickAtFrame(std::uint64_t frame) const noexcept {
+  return impl_->tickAtFrame(frame);
+}
+
+double GenesisRenderer::tickAtFrameF(double frame) const noexcept { return impl_->tickAtFrameF(frame); }
+
+double GenesisRenderer::secondsAtTick(std::int32_t tick) const noexcept {
+  return impl_->secondsAtTick(tick);
+}
+
+double GenesisRenderer::bpmAtTick(std::int32_t tick) const noexcept { return impl_->bpmAtTick(tick); }
+
+std::int32_t GenesisRenderer::lengthTicks() const noexcept { return impl_->lengthTicks; }
+
+std::size_t GenesisRenderer::soundingVoiceCount() const noexcept {
+  std::size_t count = 0;
+  for (const int slot : impl_->exposedSlots) {
+    if (impl_->runtime[static_cast<std::size_t>(slot)].active) ++count;
+  }
+  return count;
+}
+
+std::size_t GenesisRenderer::voiceCapacity() const noexcept { return impl_->exposedSlots.size(); }
+
+SdspVoiceView GenesisRenderer::voiceView(std::size_t slot) const noexcept {
+  SdspVoiceView view;
+  if (slot >= impl_->exposedSlots.size()) return view;
+  const int internal = impl_->exposedSlots[slot];
+  const SlotRuntime& rt = impl_->runtime[static_cast<std::size_t>(internal)];
+  if (!rt.active) return view;
+  view.active = true;
+  view.track = rt.note.trackIndex;
+  if (rt.kindFm) {
+    double level = 0.0;
+    for (std::size_t i = 0; i < 4; ++i) {
+      // The carriers are the same set the algorithm graph sums at its output.
+      static constexpr std::uint8_t kCarriers[8] = {0x8, 0x8, 0x8, 0x8, 0xA, 0xE, 0xE, 0xF};
+      if ((kCarriers[rt.fm.patch.algorithm & 7u] & (1u << i)) == 0) continue;
+      level = std::max(level, 1.0 - static_cast<double>(rt.fm.op[i].env) / 1023.0);
+    }
+    view.envelope = std::clamp(level, 0.0, 1.0);
+  } else if (rt.note.kind == config::GenesisVoiceKind::PsgTone ||
+             rt.note.kind == config::GenesisVoiceKind::PsgNoise) {
+    view.envelope = std::clamp(rt.psg.smoothedGain, 0.0, 1.0);
+  } else {
+    view.envelope = std::clamp(rt.sample.smoothedGain, 0.0, 1.0);
+  }
+  return view;
+}
+
+RendererStatus GenesisRenderer::status() const noexcept {
+  std::size_t active = 0;
+  for (const SlotRuntime& rt : impl_->runtime) active += rt.active ? 1u : 0u;
+  RendererStatus status = impl_->counters;
+  status.activeVoices = active;
+  return status;
+}
+
+}  // namespace akseq::play

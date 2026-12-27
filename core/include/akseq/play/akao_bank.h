@@ -38,6 +38,7 @@
 #include "akseq/codec/snes/mmx2_spc.h"
 #include "akseq/codec/snes/suzuki_spc.h"
 #include "akseq/config/instrument_layout.h"
+#include "akseq/config/fm_patch.h"
 
 #include <algorithm>
 #include <array>
@@ -342,6 +343,11 @@ struct AkaoBank {
     int tuneCents = 0;
   };
   std::vector<SourcePcm> sourcePcm;
+  // GENESIS-FAMILY VOICE METADATA, parallel to `articulations` (docs/250).  Each row says
+  // which chip/voice class the row is (YM2612 FM, SN76489 tone/noise, RF5C164, PWM, DAC,
+  // CDA or streamed audio), carries the FM patch when there is one, and names the source
+  // channel for the VU strip.  Empty for every bank that is not Genesis-family.
+  std::vector<config::GenesisPatch> genesisPatches;
 
   // WHICH ARTICULATION A `ProgramChange` SELECTS, when the FF7 rule (`program % articulationCount()`)
   // is not the right one. Empty for every bank read out of a PSF image: the FF7 driver's own table IS

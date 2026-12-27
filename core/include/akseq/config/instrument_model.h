@@ -31,6 +31,7 @@
 #include "akseq/config/instrument_layout.h"
 #include "akseq/config/instrument_names.h"
 #include "akseq/config/instrument_standard.h"
+#include "akseq/config/fm_patch.h"
 
 namespace akseq::config {
 
@@ -221,6 +222,16 @@ struct Instrument {
   int dct = 0;
   int dca = 0;
   int fadeOut = 0;
+
+  // ==========================================================================================
+  // GENESIS / MEGA DRIVE YM2612 VOICE (docs/250)
+  // ==========================================================================================
+  // Present only for instruments imported from a Genesis-family source or edited in the
+  // Instruments tab while a Genesis-family output is selected.  The patch keeps the YM2612
+  // register units (four operators, algorithm, feedback, LFO) so TFI exchange and the
+  // native renderer see exactly the same values.
+  bool hasFm = false;
+  FmPatch fmPatch{};
 
   // The region the driver would select for `key`, or nullptr when the instrument has no region map. One
   // implementation (`firstRegionForKey`) shared with the bake, so the pane and the stream cannot pick
@@ -621,9 +632,11 @@ struct GmCatalogueSummary {
 //     are still what a `ProgramChange` carries, and for FFX they are articulation indices: the model
 //     DESCRIBES the grouping, it does not renumber the stream);
 //   * `Instrument::regions`: the entry's regions, `sample` = the articulation index, the key range and
-//     the pan the source's driver writes at key-on. `Instrument::samples` lists the same articulation
-//     ids once each, in region order, so "all samples assigned to it" is readable without walking the
-//     region map;
+//     the pan the source's driver writes at key-on. When `group.drum` is true, single-key regions
+//     (`keyLow == keyHigh` in `0..127`) also populate `Instrument::drumRecords` with `relUnityKey` equal
+//     to the slot key so drum kits have a key map matching the source's hardware pitch.
+//     `Instrument::samples` lists the same articulation ids once each, in region order, so "all samples
+//     assigned to it" is readable without walking the region map;
 //   * `Instrument::name`: the layout's name, or empty when the source has none (the model's numbered
 //     label then answers, as it does for an unnamed articulation).
 //

@@ -2903,6 +2903,24 @@ if(Qt6_FOUND AND TARGET akseq-qt)
   akseq_deploy_qt_runtime(gate_instrument_export_dialog)
 endif()
 
+# GENESIS / MEGA DRIVE: the VGM/VGZ command flattener (including n-bit
+# compressed PWM data blocks) and the TFI operator exchange.  Fixture-free
+# synthetics always run; the four real Sonic-family captures are optional so
+# this gate is safe on a checkout without the user's fixtures.
+add_executable(genesis_vgm genesis_vgm.cpp)
+target_link_libraries(genesis_vgm PRIVATE akseq_core)
+target_compile_options(genesis_vgm PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive- /utf-8,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(genesis_vgm PRIVATE "AKSEQ_SONIC_DIR=\"${CMAKE_SOURCE_DIR}/Sonic123Gen\"")
+add_test(NAME genesis_vgm COMMAND genesis_vgm)
+set_tests_properties(genesis_vgm PROPERTIES TIMEOUT 120)
+
+add_executable(genesis_render genesis_render.cpp)
+target_link_libraries(genesis_render PRIVATE akseq_core)
+target_compile_options(genesis_render PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive- /utf-8,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(genesis_render PRIVATE "AKSEQ_SONIC_DIR=\"${CMAKE_SOURCE_DIR}/Sonic123Gen\"")
+add_test(NAME genesis_render COMMAND genesis_render)
+set_tests_properties(genesis_render PROPERTIES TIMEOUT 120)
+
 add_executable(security_audit_tests security_audit_tests.cpp)
 target_link_libraries(security_audit_tests PRIVATE akseq_core ${AKSEQ_ZLIB_TARGET})
 target_compile_options(security_audit_tests PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive- /utf-8,-Wall -Wextra -Wpedantic>)

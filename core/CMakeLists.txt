@@ -24,6 +24,13 @@ set(AKSEQ_CORE_SOURCES
   # declared form; this turns that into a MiniPSF (Overlay) or a self-contained PSF (TextImage,
   # around the user's own driver base). Separate from the drivers, which never do file I/O.
   src/driver/psf_writer.cpp
+  # GENESIS / MEGA DRIVE: VGM/VGZ flattening, TFI instrument exchange, the
+  # Genesis-family hub import and the high-quality YM2612/PSG/RF5C164/PWM
+  # output renderer (docs/250, docs/251).
+  src/codec/genesis/vgm.cpp
+  src/codec/genesis/tfi.cpp
+  src/codec/genesis/genesis_import.cpp
+  src/play/genesis_renderer.cpp
   src/codec/akao/akao_seq.cpp
   src/codec/akao/akao_ff8_import.cpp
   src/codec/akao/akao_ff9_import.cpp
