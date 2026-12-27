@@ -147,9 +147,9 @@ Wired for `.md` opens: the catalogue now has **19 music rows + 49 SFX rows**; bo
 tabs preview through the same `previewPlaySong` slot (including the modal's
 selected-row and one-shot SFX policy), and accepting a row adopts the
 original-driver result.  A suppressed-dialog headless open now loads 12 s of Green
-Hill from the driver (6 tracks, tick 0/2880, 10 VU cells).  Other Sonic-family
-ROMs are still rejected; the Sonic 2 Z80 driver, Sonic 3, Chaotix and Sonic CD
-driver paths are the next work.
+Hill from the driver (6 tracks, tick 0/2880, 10 VU cells).  The Sonic 2 Z80
+driver is covered in 251.7; Sonic 3, Chaotix and Sonic CD driver paths are the
+next work.
 
 ## 251.7 Sonic 2 original Z80 driver execution
 
