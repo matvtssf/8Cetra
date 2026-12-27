@@ -66,52 +66,97 @@ void writeSpcHeaderBytes(std::span<std::uint8_t> spc, std::uint16_t dest,
     return true;
 }
 
-// Evidence-based titles keyed on the first 8 bytes of the uploaded song header (docs/252).
-// SCIV: derived from `KonamiSNES/*.spc` `$3C00` headers (USA rev).
-[[nodiscard]] const char* scivSongTitleForHeader(std::span<const std::uint8_t> h, int idx) {
-    struct Entry {
-        std::array<std::uint8_t, 8> sig;
-        const char* title;
-    };
-    static constexpr Entry kTitles[] = {
-        {{0x14, 0x3C, 0x00, 0x00, 0x34, 0x3C, 0x54, 0x3C}, "Demon Castle Dracula"},
-        {{0x1A, 0x3C, 0x0A, 0x3C, 0x2A, 0x3C, 0x00, 0x00}, "Dracula's Theme"},
-        {{0x14, 0x3C, 0x64, 0x3C, 0x24, 0x3C, 0x34, 0x3C}, "Theme of Simon"},
-        {{0x10, 0x3C, 0x20, 0x3C, 0x30, 0x3C, 0x40, 0x3C}, "Forest of Monsters"},
-        {{0x0C, 0x3C, 0x1C, 0x3C, 0x2C, 0x3C, 0xC8, 0x00}, "The Cave"},
-        {{0x08, 0x3C, 0xC8, 0x00, 0x00, 0x3C, 0x00, 0x00}, "Prologue / Password"},
-    };
-    if (h.size() >= 8) {
-        for (const Entry& e : kTitles) {
-            if (std::memcmp(h.data(), e.sig.data(), 8) == 0) return e.title;
-        }
+[[nodiscard]] std::uint64_t fnv1a64(std::span<const std::uint8_t> bytes) noexcept {
+    std::uint64_t h = 0xCBF29CE484222325ULL;
+    for (std::uint8_t b : bytes) {
+        h ^= static_cast<std::uint64_t>(b);
+        h *= 0x100000001B3ULL;
     }
-    (void)idx;
-    return nullptr;
+    return h;
 }
 
-[[nodiscard]] const char* tmnt4SongTitleForHeader(std::span<const std::uint8_t> h, int idx) {
-    struct Entry {
-        std::array<std::uint8_t, 8> sig;
-        const char* title;
-    };
-    static constexpr Entry kTitles[] = {
-        {{0x28, 0x30, 0x08, 0x30, 0x18, 0x30, 0x00, 0x00}, "Turtle Power"},
-        {{0x08, 0x30, 0xFF, 0x00, 0x00, 0x30, 0x00, 0x00}, "Turtle Select"},
-        {{0x0E, 0x30, 0x1E, 0x30, 0x2E, 0x30, 0x3E, 0x30}, "The Lady Liberty Vanishes"},
-        {{0x16, 0x30, 0x26, 0x30, 0x36, 0x30, 0x46, 0x30}, "Big Apple, 3 A.M."},
-        {{0x14, 0x30, 0x24, 0x30, 0x34, 0x30, 0x24, 0x30}, "Alleycat Blues"},
-        {{0x10, 0x30, 0x20, 0x30, 0x30, 0x30, 0x40, 0x30}, "Sewer Surfin'"},
-        {{0x06, 0x30, 0x16, 0x30, 0x00, 0x00, 0x26, 0x30}, "The Technodrome Appears"},
-        {{0x74, 0x30, 0x24, 0x30, 0x14, 0x30, 0x34, 0x30}, "Technodrome ~ Let's Kick Shell!"},
-    };
-    if (h.size() >= 8) {
-        for (const Entry& e : kTitles) {
-            if (std::memcmp(h.data(), e.sig.data(), 8) == 0) return e.title;
-        }
-    }
+// Evidence-based titles keyed on the 32-byte FNV-1a64 hash of the decompressed song header (docs/252).
+// SCIV: derived from `KonamiSNES/cv4/*.spc` `$3C00..$3C1F` headers (USA rev, 34/35 unique matches).
+[[nodiscard]] const char* scivSongTitleForHeader(std::span<const std::uint8_t> h, int idx) {
     (void)idx;
-    return nullptr;
+    if (h.size() < 32) return nullptr;
+    switch (fnv1a64(h.subspan(0, 32))) {
+        case 0x990EF950AD5117D1ULL: return "Prologue";
+        case 0x206E0DBEF33908E3ULL: return "Theme of Simon";
+        case 0x7826A0EAEE8B3CAAULL: return "Forest of Monsters";
+        case 0xA1920CAEA752E99EULL: return "The Cave";
+        case 0xCAE7AE2913E1AB7BULL: return "The Waterfalls";
+        case 0x546AE42E3BFBEF60ULL: return "The Submerged City";
+        case 0x16BFB7EC70EE9C01ULL: return "Rotating Room";
+        case 0x0EE64EA0760BD3FDULL: return "Spinning Tower";
+        case 0xBD18B81C6205F794ULL: return "In the Castle";
+        case 0x51CC4076329E5FC6ULL: return "The Castle's Gate";
+        case 0x3F6037867A1C9807ULL: return "Entrance Hall";
+        case 0x7F629ED47E70D49FULL: return "Chandeliers";
+        case 0x5C4F72F86B223230ULL: return "Pillared Corridor";
+        case 0xF125F7300D5F5205ULL: return "Cellar";
+        case 0x196C2FE3DA3AB0F4ULL: return "Treasury Room";
+        case 0x3E25A867C9DA6B5BULL: return "Bloody Tears";
+        case 0xE74CFFCC75F43512ULL: return "Vampire Killer";
+        case 0xBD4E4F4F03F173D7ULL: return "Beginning";
+        case 0x942469F696A6C33DULL: return "Room of Close Associates";
+        case 0xA41EBFC83590F01FULL: return "Secret Room";
+        case 0x4DD4E7E8AD7D42E8ULL: return "Boss 1";
+        case 0xAA757ED8F8EFB44AULL: return "Boss 2";
+        case 0xE100ED07047147D1ULL: return "Dracula Battle";
+        case 0xAD4179EA083D9C2BULL: return "Demon Castle Dracula";
+        case 0x4803DCEEBFF3EC6BULL: return "Dracula's Theme";
+        case 0x9AB04C3B6B05B806ULL: return "Password";
+        case 0x65EFE068F78C7F5CULL: return "Game Over";
+        case 0x4940D96105A98096ULL: return "Map A";
+        case 0x01BB4558FC9F450FULL: return "Map B";
+        case 0xABE29B671F4D29F5ULL: return "Map C";
+        case 0xF50E35BC45C5B9F1ULL: return "Map D";
+        case 0xC1BD508433B6A8BBULL: return "Stage Clear";
+        case 0x4BE4966C4DF5312FULL: return "Dracula's Death";
+        case 0xEF168BB96A5EBAE9ULL: return "Ending";
+        default: return nullptr;
+    }
+}
+
+// TMNT IV: derived from `KonamiSNES/tmnt4/*.spc` `$3000..$301F` headers (USA rev).
+[[nodiscard]] const char* tmnt4SongTitleForHeader(std::span<const std::uint8_t> h, int idx) {
+    (void)idx;
+    if (h.size() < 32) return nullptr;
+    switch (fnv1a64(h.subspan(0, 32))) {
+        case 0xF30F5AEDE3766484ULL: return "Big Apple, 3 A.M.";
+        case 0xC56F022E57DBAD96ULL: return "Climactic Battle";
+        case 0xC8E43BDBCEFE54A7ULL: return "All Clear!";
+        case 0x4AA740312C66AC94ULL: return "Bummer...";
+        case 0x1CA740E66674D34EULL: return "Alleycat Blues";
+        case 0x7B1556923A1707F2ULL: return "Turtle Select";
+        case 0x3E900CAF81737DE3ULL: return "Turtle Power";
+        case 0x81D8293294622A02ULL: return "Sparring Match";
+        case 0x289AC7C327AA6C91ULL: return "The Lady Liberty Vanishes";
+        case 0x1E4209625798219AULL: return "Sewer Surfin'";
+        case 0xD492E57206EF5CC7ULL: return "Prehistoric Turtlesaurus";
+        case 0xDE629F286022C316ULL: return "Skull & Crossbones";
+        case 0x1CF7DFE705A105FFULL: return "Bury My Shell at Wounded Knee";
+        case 0xE74AC84E2AFD4698ULL: return "Neon Night-Riders";
+        case 0xDB5416045E82CF68ULL: return "Star Base ~ Where No Turtle Has Gone Before";
+        case 0x573559802D53018AULL: return "Technodrome ~ The Final Shell Shock";
+        case 0x2EB9F501CC51F7C4ULL: return "Let's Do the Time Warp Again";
+        case 0xC6BBE4556B69BBF6ULL: return "Bouncing Back";
+        case 0x6F47178826DBEA66ULL: return "Signing Off";
+        case 0x6F85337BD35F0BE6ULL: return "Flying High";
+        case 0x8DD310153DB6A870ULL: return "Technodrome ~ Let's Kick Shell!";
+        case 0xE7242C21B12C7BC5ULL: return "Warming Up";
+        case 0x53951296EA5B2A6AULL: return "The Technodrome Appears";
+        case 0x1B62F2478ACE705DULL: return "Turning Back the Clock";
+        case 0x6E8DAF70222FCF96ULL: return "Going Up";
+        case 0x7FBE0C4008912A3CULL: return "Thanks For the Memories";
+        case 0x6FBFD0D1BC141698ULL: return "Shredder's Trump Card";
+        case 0x47FF8525821CBBFDULL: return "Try Harder";
+        case 0xCD80FC13EA4118CDULL: return "Eye of the Turtle";
+        case 0x91A7DB041CFD99EDULL: return "In the Nick of Time";
+        case 0x13565C6E62573029ULL: return "Under Pressure";
+        default: return nullptr;
+    }
 }
 
 [[nodiscard]] bool matchesBootPattern(std::span<const std::uint8_t> rom,
@@ -194,7 +239,7 @@ void writeSpcHeaderBytes(std::span<std::uint8_t> spc, std::uint16_t dest,
         s.destAram = dest;
         s.srcAddr = srcAddr;
         s.srcBank = srcBank;
-        auto dec = konamiDecompressLzss(rom, srcOff, 0x40);
+        auto dec = konamiDecompressLzss(rom, srcOff, 32);
         const char* known = dec.ok() ? scivSongTitleForHeader(dec.value, i) : nullptr;
         if (known != nullptr) {
             s.title = known;

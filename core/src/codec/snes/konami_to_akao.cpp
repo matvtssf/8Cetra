@@ -93,8 +93,8 @@ void konamiSnesPanGains(KonamiSnesVersion version, std::uint8_t pan,
     r = static_cast<double>(kPanRightV2[idx]) / 254.0;
   } else {
     const std::size_t idx = std::min<std::size_t>(pan, 40u);
-    l = static_cast<double>(kPanTable[40u - idx]) / 254.0;
-    r = static_cast<double>(kPanTable[idx]) / 254.0;
+    l = static_cast<double>(kPanTable[idx]) / 254.0;
+    r = static_cast<double>(kPanTable[40u - idx]) / 254.0;
   }
   if (leftOut != nullptr) *leftOut = l;
   if (rightOut != nullptr) *rightOut = r;

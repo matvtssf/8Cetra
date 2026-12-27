@@ -319,27 +319,32 @@ void buildOperandWidths(std::span<const std::uint8_t> aram, const KonamiSnesProb
   return spc;
 }
 
-[[nodiscard]] const char* contra3TitleForHeader(std::span<const std::uint8_t> h) noexcept {
-  struct Entry {
-    std::array<std::uint8_t, 8> sig;
-    const char* title;
-  };
-  static constexpr Entry kTitles[] = {
-      {{0x0C, 0x30, 0x5C, 0x31, 0x86, 0x32, 0xAF, 0x34}, "Red Falcon's Revenge"},
-      {{0x0C, 0x30, 0xD1, 0x31, 0x79, 0x33, 0x16, 0x35}, "Ground Zero"},
-      {{0x0C, 0x30, 0x28, 0x33, 0xF2, 0x36, 0x21, 0x3A}, "Point of Entry"},
-      {{0x0C, 0x30, 0xB2, 0x34, 0x8C, 0x39, 0x0B, 0x3E}, "Neo Kobe Steel Factory"},
-      {{0x0C, 0x30, 0x89, 0x33, 0xE2, 0x35, 0x70, 0x39}, "Road Warriors"},
-      {{0x0C, 0x30, 0x6C, 0x32, 0xF4, 0x34, 0x37, 0x37}, "Nesting in the Sands"},
-      {{0x0C, 0x30, 0x02, 0x33, 0x9F, 0x35, 0x5C, 0x38}, "Invasion"},
-      {{0x0C, 0x30, 0x57, 0x30, 0xB8, 0x30, 0x26, 0x31}, "Casualty of War"},
-  };
-  if (h.size() >= 8) {
-    for (const Entry& e : kTitles) {
-      if (std::memcmp(h.data(), e.sig.data(), 8) == 0) return e.title;
-    }
+[[nodiscard]] std::uint64_t fnv1a64(std::span<const std::uint8_t> bytes) noexcept {
+  std::uint64_t h = 0xCBF29CE484222325ULL;
+  for (std::uint8_t b : bytes) {
+    h ^= static_cast<std::uint64_t>(b);
+    h *= 0x100000001B3ULL;
   }
-  return nullptr;
+  return h;
+}
+
+[[nodiscard]] const char* contra3TitleForHeader(std::span<const std::uint8_t> h) noexcept {
+  if (h.size() < 16) return nullptr;
+  switch (fnv1a64(h.subspan(0, 16))) {
+    case 0xBB1867C4CA1DD09FULL: return "Red Falcon's Revenge";
+    case 0x589556AA96EDFA2EULL: return "Ground Zero";
+    case 0xD4C3893B6C055100ULL: return "Point of Entry / Tearing Up the Turnpike";
+    case 0x22EC9DD760519995ULL: return "Neo Kobe Steel Factory";
+    case 0x8A18BDBF91F59CEEULL: return "Road Warriors";
+    case 0x532094A810A05EAAULL: return "Nesting in the Sands";
+    case 0x461E30AED7B6B6A4ULL: return "Invasion";
+    case 0xB181C4A861B993DAULL: return "Casualty of War";
+    case 0xCB7098D859DFB468ULL: return "Mission Accomplished";
+    case 0x49177D56A3AE712CULL: return "No Man's Land";
+    case 0x19C0F2A86285693AULL: return "The Final Gauntlet";
+    case 0xF2EFCD489946D282ULL: return "Cease Fire";
+    default: return nullptr;
+  }
 }
 
 }  // namespace
@@ -1038,8 +1043,19 @@ base::Result<KonamiSnesSong> decodeKonamiSnesAram(std::span<const std::uint8_t> 
         e.mnemonic = mn;
         e.tick = tick;
         e.offset = opAt;
-        e.operandBytes = static_cast<std::uint8_t>(std::min<int>(w, 5));
-        for (std::uint8_t i = 0; i < e.operandBytes; ++i) e.raw[i] = ops[i];
+        const std::uint8_t stored =
+            static_cast<std::uint8_t>(std::min<int>(w, static_cast<int>(e.raw.size())));
+        e.operandBytes = stored;
+        for (std::uint8_t i = 0; i < stored; ++i) e.raw[i] = ops[i];
+        if (w == 5) {
+          const std::uint16_t delta =
+              static_cast<std::uint16_t>(ops[3] | (static_cast<std::uint16_t>(ops[4]) << 8));
+          e.operand = delta;
+          e.signedOperand = static_cast<std::int16_t>(delta);
+        } else if (w == 1) {
+          e.operand = ops[0];
+          e.signedOperand = static_cast<std::int8_t>(ops[0]);
+        }
         trk.events.push_back(e);
       }
     }
@@ -1275,7 +1291,7 @@ base::Result<std::vector<KonamiRomSong>> scanKonamiRomSongs(
     s.index = static_cast<int>(songs.size());
     s.scriptOffset = static_cast<std::uint32_t>(scriptOff);
     s.bankIndex = bankIdx;
-    const char* title = contra3TitleForHeader(std::span<const std::uint8_t>(hdrKey.data(), 8));
+    const char* title = contra3TitleForHeader(hdrKey);
     if (title != nullptr) {
       s.title = title;
     } else {

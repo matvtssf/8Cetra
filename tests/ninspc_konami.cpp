@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -188,6 +189,19 @@ int testCorpus(const std::filesystem::path& dir) {
     const auto sfxs = listNinSpcCartSoundEffects(rom, cp);
     check(songs.size() == 35, "SCIV ROM songs == 35 (got " + std::to_string(songs.size()) + ")");
     check(sfxs.size() >= 100, "SCIV ROM SFX >= 100 (got " + std::to_string(sfxs.size()) + ")");
+    if (songs.size() == 35) {
+      std::set<std::string> seen;
+      int titled = 0;
+      for (const auto& s : songs) {
+        if (s.title.rfind("Song ", 0) != 0) ++titled;
+        check(seen.insert(s.title).second, "SCIV duplicate song title: " + s.title);
+      }
+      check(titled == 34, "SCIV ROM titled songs == 34 (got " + std::to_string(titled) + ")");
+      check(songs[0].title == "Prologue" && songs[10].title == "Entrance Hall" &&
+                songs[26].title == "Password" && songs[2].title == "Forest of Monsters" &&
+                songs[17].title == "Beginning" && songs[22].title == "Boss 2",
+            "SCIV ROM key titles match segregated SPCs");
+    }
     if (!songs.empty()) {
       auto spc = buildNinSpcCartSongSpc(rom, cp, 0);
       check(spc.ok() && decodeNinSpcSpc(spc.value).ok(), "SCIV ROM song 0 builds & decodes");
@@ -207,6 +221,11 @@ int testCorpus(const std::filesystem::path& dir) {
     const auto sfxs = listNinSpcCartSoundEffects(rom, cp);
     check(songs.size() >= 29, "TMNT4 ROM songs >= 29 (got " + std::to_string(songs.size()) + ")");
     check(sfxs.size() >= 40, "TMNT4 ROM SFX >= 40 (got " + std::to_string(sfxs.size()) + ")");
+    if (songs.size() >= 38) {
+      check(songs[0].title == "Big Apple, 3 A.M." && songs[7].title == "Sparring Match" &&
+                songs[4].title == "Alleycat Blues" && songs[9].title == "Sewer Surfin'",
+            "TMNT4 ROM key titles match segregated SPCs");
+    }
     if (!songs.empty()) {
       auto spc = buildNinSpcCartSongSpc(rom, cp, 0);
       check(spc.ok() && decodeNinSpcSpc(spc.value).ok(), "TMNT4 ROM song 0 builds & decodes");

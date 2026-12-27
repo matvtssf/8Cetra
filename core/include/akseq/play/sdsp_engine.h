@@ -440,6 +440,7 @@ class SdspEngine {
     double rateHz = 0.0;
     double depthCents = 0.0;
     double delaySeconds = 0.0;
+    double fadeSeconds = 0.0;
     std::uint64_t sinceFrame = 0;
     int shape = 0;  // 0 = sine, 1 = triangle ($0CBC..$0CC0)
     bool freeRunning = false;

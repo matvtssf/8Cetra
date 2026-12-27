@@ -8,11 +8,13 @@
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/sdsp_engine.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -81,6 +83,8 @@ void testRefusalsAndCurves() {
   check(konamiSnesVolumeScalar(KonamiSnesVersion::V6, 64) == 9, "V6 volume table[64]==9");
   check(konamiSnesMidiPan(KonamiSnesVersion::V1, 10) == 64, "V1 centre pan == 64");
   check(konamiSnesMidiPan(KonamiSnesVersion::V6, 20) == 64, "V6 centre pan == 64");
+  check(konamiSnesMidiPan(KonamiSnesVersion::V6, 40) == 0, "V6 pan 40 == hard left (0)");
+  check(konamiSnesMidiPan(KonamiSnesVersion::V6, 0) == 127, "V6 pan 0 == hard right (127)");
 }
 
 int testCorpus(const std::filesystem::path& dir) {
@@ -251,6 +255,20 @@ int testCorpus(const std::filesystem::path& dir) {
         check(finite && peak > 1e-4f,
               "dx-03 SdspEngine renders finite non-silent audio (peak=" + std::to_string(peak) + ")");
       }
+      // Verify $F3 PitchSlide events survived without Event::raw overflow into Category.
+      std::size_t rawSlides = 0, hubSlides = 0;
+      for (const auto& tr : res.value.sequence.tracks) {
+        for (const auto& ev : tr.events) {
+          if (ev.opcode == 0xF3u) {
+            check(ev.category == akseq::codec::akao::Category::Control, "dx-03 $F3 keeps Category::Control");
+            ++rawSlides;
+          }
+        }
+      }
+      for (const auto& tr : proj.score.tracks) hubSlides += tr.slides.size();
+      check(rawSlides >= 20 && hubSlides >= 20,
+            "dx-03 $F3 pitch slides preserved raw=" + std::to_string(rawSlides) +
+                " hub=" + std::to_string(hubSlides));
     } else if (isDx && fn == "dx-05.spc") {
       std::size_t slurCount = 0;
       for (const auto& tr : proj.score.tracks) {
@@ -259,6 +277,165 @@ int testCorpus(const std::filesystem::path& dir) {
         }
       }
       check(slurCount > 0, "dx-05 projects slurred/legato notes (got " + std::to_string(slurCount) + ")");
+      // Verify Ch 3 (trk 2) t=300 cymbal swell ($FA E0 E2 D2).
+      bool sawSlowCymbal = false;
+      if (proj.score.tracks.size() > 2) {
+        for (const auto& env : proj.score.tracks[2].envelopes) {
+          if (env.tick == 300) {
+            sawSlowCymbal = env.attackSeconds > 3.0 && !env.linearRelease && env.releaseSeconds > 1.0;
+          }
+        }
+      }
+      check(sawSlowCymbal, "dx-05 ch3 t=300 has slow attack (>3s) + exp release (>1s)");
+      // Verify drum 0 (hihat, srcn=8, filter=2 shift=11 chaotic loop) renders noisy hihat
+      // (max autocorrelation < 0.45 vs tonal 0.755 without persistent p1/p2 loop unroll)
+      // and right-biased pan (pan=16 -> rmsR > rmsL).
+      bool checkedDrum0 = false;
+      std::string drum0InstId;
+      for (std::size_t i = 0; i < bank->articulations.size(); ++i) {
+        if (bank->articulations[i].drumUnityKey == 0) {
+          const std::string suffix = ":" + std::to_string(i);
+          for (const auto& inst : proj.score.instruments) {
+            for (const auto& reg : inst.regions) {
+              if (reg.sample.ends_with(suffix)) {
+                drum0InstId = inst.id;
+                break;
+              }
+            }
+            if (drum0InstId.empty()) {
+              for (const auto& rec : inst.drumRecords) {
+                if (rec.sample.ends_with(suffix)) {
+                  drum0InstId = inst.id;
+                  break;
+                }
+              }
+            }
+            if (!drum0InstId.empty()) break;
+          }
+          break;
+        }
+      }
+      if (!drum0InstId.empty() && proj.score.tracks.size() > 5) {
+        const auto& tr5 = proj.score.tracks[5];
+        int hitTick = -1;
+        hub::HubNote hitNote;
+        std::string curInst;
+        std::size_t pIdx = 0;
+        for (const auto& n : tr5.notes) {
+          while (pIdx < tr5.programs.size() && tr5.programs[pIdx].tick <= n.startTick) {
+            curInst = tr5.programs[pIdx].instrumentId;
+            ++pIdx;
+          }
+          if (curInst == drum0InstId) {
+            hitTick = n.startTick;
+            hitNote = n;
+            break;
+          }
+        }
+        if (hitTick >= 0) {
+          hub::HubScore mini = proj.score;
+          mini.tracks.clear();
+          hub::HubTrack mt;
+          mt.id = 5;
+          mt.name = tr5.name;
+          mt.programs.push_back(hub::HubProgramChange{0, -1, drum0InstId});
+          hub::HubNote mn = hitNote;
+          mn.startTick = 0;
+          mn.durationTicks = std::max<std::int32_t>(hitNote.durationTicks, 192);
+          mn.velocity = 1.0;
+          mt.notes.push_back(mn);
+          for (const auto& c : tr5.controls) {
+            if (c.tick <= hitTick) {
+              if (c.param == hub::HubLevelParam::Pan || c.param == hub::HubLevelParam::Volume) {
+                hub::HubControlPoint mc = c;
+                mc.tick = 0;
+                mc.fadeTicks = 0;
+                mt.controls.push_back(mc);
+              }
+            }
+          }
+          for (const auto& env : tr5.envelopes) {
+            if (env.tick <= hitTick) {
+              hub::HubAdsrLane me = env;
+              me.tick = 0;
+              mt.envelopes.push_back(me);
+            }
+          }
+          mini.tracks.push_back(std::move(mt));
+          play::SdspEngineConfig ecfg;
+          ecfg.sampleRate = 32000;
+          const auto aramSpan = std::span<const std::uint8_t>(bytes.data() + 0x100u, 0x10000u);
+          for (std::size_t i = 0; i < bank->articulations.size(); ++i) {
+            const auto src = play::sdspSampleFromAram(
+                aramSpan, res.value.probe.dirPage, static_cast<int>(bank->articulations[i].sourceDirSlot));
+            ecfg.samples.push_back(src.has_value() ? *src : play::SdspSampleSource{});
+          }
+          play::SdspEngine eng;
+          std::string eerr;
+          if (eng.configure(ecfg, play::scheduleFromHub(mini), &eerr)) {
+            constexpr std::size_t kFrames = 4800;  // 150 ms
+            std::vector<float> l(kFrames, 0.0f), r(kFrames, 0.0f);
+            eng.render(l.data(), r.data(), kFrames);
+            double sumL = 0.0, sumR = 0.0;
+            std::vector<double> mono(kFrames, 0.0);
+            for (std::size_t i = 0; i < kFrames; ++i) {
+              sumL += static_cast<double>(l[i]) * l[i];
+              sumR += static_cast<double>(r[i]) * r[i];
+              mono[i] = 0.5 * (static_cast<double>(l[i]) + r[i]);
+            }
+            const double rmsL = std::sqrt(sumL / kFrames);
+            const double rmsR = std::sqrt(sumR / kFrames);
+            const std::size_t s0 = 640, s1 = 2560;  // 20ms..80ms
+            double denom = 0.0;
+            for (std::size_t i = s0; i < s1; ++i) denom += mono[i] * mono[i];
+            double maxAc = 0.0;
+            if (denom > 1e-12) {
+              for (std::size_t lag = 12; lag <= 80; ++lag) {
+                double acc = 0.0;
+                for (std::size_t i = s0; i + lag < s1; ++i) acc += mono[i] * mono[i + lag];
+                maxAc = std::max(maxAc, acc / denom);
+              }
+            }
+            check(denom > 1e-10 && maxAc < 0.45,
+                  "dx-05 ch6 drum 0 renders chaotic hihat (max_ac=" + std::to_string(maxAc) + " < 0.45)");
+            check(rmsR > rmsL,
+                  "dx-05 ch6 drum 0 pan=16 renders right-biased (rmsL=" + std::to_string(rmsL) +
+                      " rmsR=" + std::to_string(rmsR) + ")");
+            checkedDrum0 = true;
+          }
+        }
+      }
+      check(checkedDrum0, "dx-05 ch6 drum 0 render check ran");
+    } else if (isC3 && fn == "01 Red Falcon's Revenge.spc") {
+      int ch2Fade = 0, ch2Delay = 0, ch4Fade = 0;
+      if (proj.score.tracks.size() > 3) {
+        for (const auto& v : proj.score.tracks[1].vibratos) {
+          if (v.depthCents > 0.0) { ch2Fade = v.fadeTicks; ch2Delay = v.delayTicks; }
+        }
+        for (const auto& v : proj.score.tracks[3].vibratos) {
+          if (v.depthCents > 0.0) { ch4Fade = v.fadeTicks; }
+        }
+      }
+      check(ch2Delay == 100, "c3_01 ch2 vibrato delayTicks == 100 (got " + std::to_string(ch2Delay) + ")");
+      check(ch2Fade == 50, "c3_01 ch2 vibrato fadeTicks == 50 (got " + std::to_string(ch2Fade) + ")");
+      check(ch4Fade == 50, "c3_01 ch4 vibrato fadeTicks == 50 (got " + std::to_string(ch4Fade) + ")");
+    } else if (isC3 && fn == "07 Nesting in the Sands.spc") {
+      int ch2Fade = 0;
+      if (proj.score.tracks.size() > 1) {
+        for (const auto& v : proj.score.tracks[1].vibratos) {
+          if (v.depthCents > 0.0) ch2Fade = v.fadeTicks;
+        }
+      }
+      check(ch2Fade == 15, "c3_07 ch2 vibrato fadeTicks == 15 (got " + std::to_string(ch2Fade) + ")");
+    } else if (isC3 && fn == "15 Cease Fire.spc") {
+      double ch2Rate = 0.0;
+      if (proj.score.tracks.size() > 1) {
+        for (const auto& v : proj.score.tracks[1].vibratos) {
+          if (v.depthCents > 0.0) { ch2Rate = v.rateHz; break; }
+        }
+      }
+      check(std::abs(ch2Rate - 2.594) < 0.05,
+            "c3_15 ch2 vibrato uses tempo 0x44 (rateHz ~= 2.594, got " + std::to_string(ch2Rate) + ")");
     } else if (isDx && fn == "dx-09.spc") {
       check(res.value.sequence.noteCount > 1600,
             "dx-09 noteCount > 1600 (got " + std::to_string(res.value.sequence.noteCount) + ")");
@@ -322,6 +499,13 @@ int testCorpus(const std::filesystem::path& dir) {
     if (songs.ok() && !songs.value.empty()) {
       auto spc = buildKonamiRomSongSpc(rom, 0);
       check(spc.ok() && decodeKonamiSnesSpc(spc.value).ok(), "Contra III ROM song 0 builds & decodes");
+      std::set<std::string> titles;
+      for (const auto& s : songs.value) titles.insert(s.title);
+      check(titles.count("Point of Entry / Tearing Up the Turnpike") == 1,
+            "Contra III ROM titles include Point of Entry / Tearing Up the Turnpike");
+      check(titles.count("No Man's Land") == 1 && titles.count("The Final Gauntlet") == 1 &&
+                titles.count("Mission Accomplished") == 1 && titles.count("Cease Fire") == 1,
+            "Contra III ROM titles include No Man's Land, Final Gauntlet, Mission Accomplished, Cease Fire");
     }
     auto sfxs = locateKonamiRomSfx(rom);
     check(sfxs.ok() && sfxs.value.size() >= 90,

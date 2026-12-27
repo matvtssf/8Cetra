@@ -24,6 +24,59 @@ namespace {
 constexpr double kSdspRate = 32000.0;
 constexpr int kDefaultRootKey = 60;
 
+// Bit-exact S-DSP BRR decode step (matching core/src/play/akao_bank.cpp::brrDecodeStep):
+// half-scale filters, 16-bit clamp, then doubling wrap in a 16-bit register.
+[[nodiscard]] inline std::int32_t sdspBrrDecodeStep(std::int32_t nibble, int shift, int filter,
+                                                    std::int32_t p1, std::int32_t p2Full) noexcept {
+  std::int32_t s = shift <= 12 ? ((nibble * (1 << shift)) >> 1) : (nibble < 0 ? -2048 : 0);
+  const std::int32_t p2 = p2Full >> 1;
+  switch (filter) {
+    case 1:
+      s += p1 >> 1;
+      s += (-p1) >> 5;
+      break;
+    case 2:
+      s += p1;
+      s -= p2;
+      s += p2 >> 4;
+      s += (p1 * -3) >> 6;
+      break;
+    case 3:
+      s += p1;
+      s -= p2;
+      s += (p1 * -13) >> 7;
+      s += (p2 * 3) >> 4;
+      break;
+    default:
+      break;
+  }
+  s = std::clamp<std::int32_t>(s, -32768, 32767);
+  return static_cast<std::int16_t>(static_cast<std::uint16_t>(static_cast<std::uint32_t>(s) << 1));
+}
+
+void decodeBrrLoopPass(std::span<const std::uint8_t> brr, std::size_t startBlock, std::size_t blockCount,
+                       std::int32_t& p1, std::int32_t& p2, std::vector<std::int16_t>& out) {
+  out.clear();
+  out.reserve(blockCount * 16);
+  for (std::size_t b = 0; b < blockCount; ++b) {
+    const std::uint8_t* const block = brr.data() + (startBlock + b) * 9;
+    const std::uint8_t header = block[0];
+    const int shift = header >> 4;
+    const int filter = (header >> 2) & 3;
+    for (std::size_t byte = 0; byte < 8; ++byte) {
+      const std::uint8_t packed = block[1 + byte];
+      for (int half = 0; half < 2; ++half) {
+        int nibble = half == 0 ? (packed >> 4) : (packed & 0x0F);
+        if (nibble >= 8) nibble -= 16;
+        const std::int32_t value = sdspBrrDecodeStep(nibble, shift, filter, p1, p2);
+        p2 = p1;
+        p1 = value;
+        out.push_back(static_cast<std::int16_t>(value));
+      }
+    }
+  }
+}
+
 // THE CAPCOM V3 ENGINE IS SHARED. Mega Man X2 (`mmx2`) and Mega Man X1 (`mmx1`) are sibling
 // builds of the same SPC700 driver: the pitch quantization ($0D64), the 14-bit VxPITCH wrap,
 // the slur/legato glide and the LFO laws are the same code. Every engine test that used to
@@ -375,7 +428,49 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       const std::size_t loopSample = source.loopBlock * 16;
       decoded.loopStart = std::min(loopSample, stream.pcm.size() > 1 ? stream.pcm.size() - 2 : 0);
       decoded.loopEnd = stream.pcm.size();
-      if (decoded.loopEnd <= decoded.loopStart + 1) decoded.looping = false;
+      if (decoded.loopEnd <= decoded.loopStart + 1) {
+        decoded.looping = false;
+      } else if (source.loopBlock < stream.blocks) {
+        // Real S-DSP keeps (p1, p2) live across BRR loop wraps. For short loops with a nonzero IIR filter,
+        // wrapping can feed nonzero history back into a high-shift block and produce non-periodic noise (e.g.
+        // Dracula X drum 0 hihat: 32-sample loop, filter=2, shift=11). Matched periodic loops are untouched.
+        const std::size_t loopBlocks = stream.blocks - source.loopBlock;
+        const std::size_t loopStartByte = source.loopBlock * 9;
+        const std::size_t loopSamples = loopBlocks * 16;
+        if (loopBlocks > 0 && loopBlocks <= 64 && loopStartByte + loopBlocks * 9 <= source.brr.size() &&
+            (source.brr[loopStartByte] & 0x0Cu) != 0 &&
+            loopSample + loopSamples <= stream.pcm.size()) {
+          std::int32_t p1 = stream.pcm.back();
+          std::int32_t p2 = stream.pcm.size() >= 2 ? stream.pcm[stream.pcm.size() - 2] : 0;
+          std::vector<std::int16_t> curPass;
+          decodeBrrLoopPass(source.brr, source.loopBlock, loopBlocks, p1, p2, curPass);
+          if (!std::equal(curPass.begin(), curPass.end(),
+                          stream.pcm.begin() + static_cast<std::ptrdiff_t>(loopSample))) {
+            std::vector<std::int16_t> prevPass = curPass;
+            decoded.pcm.insert(decoded.pcm.end(), curPass.begin(), curPass.end());
+            bool converged = false;
+            constexpr std::size_t kMaxUnrollSamples = 16384;
+            constexpr std::size_t kMaxUnrollPasses = 512;
+            for (std::size_t pass = 1; pass < kMaxUnrollPasses &&
+                                       (decoded.pcm.size() - stream.pcm.size()) < kMaxUnrollSamples;
+                 ++pass) {
+              decodeBrrLoopPass(source.brr, source.loopBlock, loopBlocks, p1, p2, curPass);
+              if (curPass == prevPass) {
+                decoded.loopStart = decoded.pcm.size() - loopSamples;
+                decoded.loopEnd = decoded.pcm.size();
+                converged = true;
+                break;
+              }
+              decoded.pcm.insert(decoded.pcm.end(), curPass.begin(), curPass.end());
+              prevPass.swap(curPass);
+            }
+            if (!converged) {
+              decoded.loopStart = stream.pcm.size();
+              decoded.loopEnd = decoded.pcm.size();
+            }
+          }
+        }
+      }
     }
     decoded.sourceRate = kSdspRate;
     decoded.rootKey = kDefaultRootKey;
@@ -1452,9 +1547,16 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
         state.freeRunning = point.freeRunning;
         const std::uint64_t delayEndFrame =
             frameAtTick(point.tick + std::max(0, point.delayTicks));
+        const std::uint64_t fadeEndFrame =
+            frameAtTick(point.tick + std::max(0, point.delayTicks) + std::max(0, point.fadeTicks));
         state.delaySeconds =
             delayEndFrame > frames[pointIdx]
                 ? static_cast<double>(delayEndFrame - frames[pointIdx]) /
+                      static_cast<double>(config_.sampleRate)
+                : 0.0;
+        state.fadeSeconds =
+            fadeEndFrame > delayEndFrame
+                ? static_cast<double>(fadeEndFrame - delayEndFrame) /
                       static_cast<double>(config_.sampleRate)
                 : 0.0;
         if (!keepFreePhase) state.sinceFrame = frames[pointIdx];
@@ -1918,7 +2020,9 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
           } else {
             wave = std::sin(2.0 * 3.14159265358979323846 * cyc);
           }
-          const double swing = wave * (vibrato.depthCents * 0.5);
+          const double fadeGain =
+              vibrato.fadeSeconds > 1e-6 ? std::clamp(seconds / vibrato.fadeSeconds, 0.0, 1.0) : 1.0;
+          const double swing = wave * (vibrato.depthCents * 0.5) * fadeGain;
           voice.vibratoCents = swing;
           step *= std::pow(2.0, swing / 1200.0);
         }
