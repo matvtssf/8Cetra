@@ -4,6 +4,7 @@
 #include "akseq/codec/genesis/cda_import.h"
 #include "akseq/codec/genesis/fm_bake.h"
 #include "akseq/codec/genesis/smps68k.h"
+#include "akseq/codec/genesis/stream_import.h"
 #include "akseq/codec/it/it_write.h"
 #include "akseq/project/project_file.h"
 #include "akseq/hub/document.h"
@@ -616,6 +617,79 @@ void testPwmVgmRoundtrip() {
             << " pwmTracks=" << report.pwmTracks << " fmTracks=" << report.fmTracks << "\n";
 }
 
+void testStreamedPcmImport() {
+  constexpr std::uint32_t rate = 22050;
+  constexpr std::size_t frames = 11025;  // 0.5 s
+  std::vector<std::uint8_t> wav;
+  auto u16 = [&](std::uint16_t v) {
+    wav.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+    wav.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+  };
+  auto u32 = [&](std::uint32_t v) {
+    wav.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+    wav.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+    wav.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+    wav.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+  };
+  auto text = [&](const char* s) {
+    for (int i = 0; i < 4; ++i) wav.push_back(static_cast<std::uint8_t>(s[i]));
+  };
+  const std::uint32_t dataBytes = static_cast<std::uint32_t>(frames * 2);
+  text("RIFF");
+  u32(36 + dataBytes);
+  text("WAVE");
+  text("fmt ");
+  u32(16);
+  u16(1);
+  u16(1);
+  u32(rate);
+  u32(rate * 2);
+  u16(2);
+  u16(16);
+  text("data");
+  u32(dataBytes);
+  for (std::size_t i = 0; i < frames; ++i) {
+    const double t = static_cast<double>(i) / rate;
+    const int value = static_cast<int>(std::lround(std::sin(2.0 * 3.141592653589793 * 440.0 * t) * 12000.0));
+    u16(static_cast<std::uint16_t>(static_cast<std::int16_t>(value)));
+  }
+  akseq::codec::genesis::GenesisStreamImportReport report;
+  auto imported = akseq::codec::genesis::importGenesisStreamedWav(wav, "Unit Stream", 0.0, &report);
+  check(imported.ok(), "WAV PCM decodes as streamed audio: " + imported.error.detail);
+  if (!imported.ok()) return;
+  check(report.sampleRate == rate && report.frames == frames && report.channels == 1,
+        "streamed WAV reports rate/frames/channels");
+  check(imported.value.bank.genesisPatches.size() == 1 &&
+            imported.value.bank.genesisPatches[0].kind == akseq::config::GenesisVoiceKind::Stream,
+        "streamed PCM is a separate kind=Stream row (not Cda or RF5C164)");
+  check(imported.value.bank.sourcePcm.size() == 1 && imported.value.bank.sourcePcm[0].pcm.size() == frames,
+        "streamed PCM keeps its decoded source samples");
+  akseq::hub::DocumentProjectionOptions projectionOptions;
+  projectionOptions.sourceDriver = "segacd";
+  auto projected = akseq::hub::projectDocument(imported.value.sequence, &imported.value.bank,
+                                               projectionOptions);
+  check(projected.projected, "streamed PCM projects to the hub: " + projected.reason);
+  if (!projected.projected) return;
+  auto plan = akseq::play::scheduleFromHub(projected.score);
+  akseq::play::GenesisRendererConfig config;
+  config.sampleRate = 44100;
+  config.oversample = 1;
+  config.targetDriver = "segacd";
+  akseq::play::GenesisRenderer renderer(config, imported.value.bank);
+  std::string error;
+  check(renderer.configureFromPlan(plan, &error), "streamed PCM configures the Sega CD renderer: " + error);
+  check(renderer.voiceCapacity() == 18, "a Stream row does not add Sega CD VU cells");
+  std::vector<float> left(4410), right(4410);
+  double peak = 0.0;
+  for (int block = 0; block < 4; ++block) {
+    renderer.render(left.data(), right.data(), left.size());
+    for (float v : left) peak = std::max(peak, std::abs(static_cast<double>(v)));
+  }
+  check(peak > 0.001, "streamed PCM is audible through GenesisRenderer's hidden streaming slots");
+  std::cout << "Streamed PCM: rate=" << report.sampleRate << " frames=" << report.frames
+            << " ticks=" << report.durationTicks << " peak=" << peak << "\n";
+}
+
 }  // namespace
 
 int main() {
@@ -629,6 +703,7 @@ int main() {
   testGenesisFmBankBakeForSampledTarget();
   testSonic1SfxScan();
   testPwmVgmRoundtrip();
+  testStreamedPcmImport();
   if (failures != 0) {
     std::cerr << failures << " genesis render check(s) failed\n";
     return 1;

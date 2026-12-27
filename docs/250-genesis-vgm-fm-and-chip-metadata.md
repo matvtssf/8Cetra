@@ -147,6 +147,16 @@ the renderer uses the same exposed order.
   fresh program in the editable instrument model, then reloads the native renderer
   so the sample the waveform pane shows is the sample that plays.  Non-Genesis
   sessions keep the previous model-only import path.
+* **Streamed PCM** — opening a `.wav` through the normal file route now decodes
+  8/16-bit RIFF PCM into one `kind=Stream` row (multi-channel is averaged), with
+  its own bank label "Streamed PCM audio".  It is deliberately neither Cda nor an
+  RF5C164 instrument: the renderer routes Stream through the hidden streaming pair
+  exactly like Cda, so the Sega CD session keeps its 18 exposed VU cells.  The 0.5 s
+  synthetic WAV test (22,050 Hz, 11,025 frames) renders peak 0.259; a real
+  `itmix_filter.wav` headless app open showed 8.00 s, tick 0/1920, bank "Streamed
+  PCM audio" and the 18-cell Sega CD strip.  The supplied Sonic CD `.STM` files are
+  movie-stream packets (tiles plus Ricoh PCM), not a plain audio stream, so they are
+  not guessed into this path.
 
 ## 250.5 Still open / next named increments
 
@@ -174,10 +184,9 @@ the renderer uses the same exposed order.
 4. Per-voice (four-source) reconstruction from the mixed 32X PWM stream remains open;
    the current importer preserves the stereo sample output faithfully instead of
    guessing the pre-mix voices.  PWM export is landed as described above.
-5. CDA sidecars are landed.  A separate **Streamed** row family for non-Red-Book
-   streamed audio (and a 2352-byte CUE/BIN track reader for raw mixed-mode images) is
-   still open: the kind exists in the model and shares the renderer's streaming slots,
-   but no supplied fixture presents such a stream yet.
+5. CDA sidecars and PCM `Stream` rows are landed.  A 2352-byte CUE/BIN track reader
+   for raw mixed-mode images is still open (the supplied ISO is 2048-byte MODE1 data);
+   Sonic CD's `.STM` movie packets are not a pure audio stream.
 
 ## 250.6 FM operator patch -> sample: the conversion design
 

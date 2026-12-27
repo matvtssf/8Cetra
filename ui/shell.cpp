@@ -86,6 +86,7 @@
 #include "akseq/play/genesis_renderer.h"    // the preview's Genesis YM2612/PSG/RF5C164/PWM engine
 #include "akseq/codec/genesis/smps68k.h"    // Sonic 1 SFX scanning and SMPS 68k import
 #include "akseq/codec/genesis/fm_bake.h"    // FM rows -> PCM for a sampled (non-FM) output target
+#include "akseq/codec/genesis/stream_import.h"  // streamed PCM / WAV is a Stream row, separate from CDA
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/level_nodes.h"
@@ -11236,9 +11237,9 @@ void MainWindow::onFileOpenRequested() {
     if (wildcardEnd > 0) {
       // `.it` IS A STANDALONE MODULE (docs/138), the user's "start supporting impulse tracker files": it is a
       // song family the card opens, so it joins the same augmented list rather than hiding behind All files.
-      songFilter.insert(wildcardEnd, QStringLiteral(" *.mini2sf *.2sf *.minipsf2 *.psf2 *.it *.vgm *.vgz *.mp3 *.md"));
+      songFilter.insert(wildcardEnd, QStringLiteral(" *.mini2sf *.2sf *.minipsf2 *.psf2 *.it *.vgm *.vgz *.mp3 *.md *.wav"));
     } else {
-      songFilter = QStringLiteral("%1 (*.spc *.psf *.minipsf *.mini2sf *.2sf *.minipsf2 *.psf2 *.it *.vgm *.vgz *.mp3 *.md)")
+      songFilter = QStringLiteral("%1 (*.spc *.psf *.minipsf *.mini2sf *.2sf *.minipsf2 *.psf2 *.it *.vgm *.vgz *.mp3 *.md *.wav)")
                        .arg(uiText("open.file"));
     }
     // "ALL SUPPORTED" IS THE FIRST ENTRY, and its wildcard list is HARVESTED from the other filters
@@ -11294,6 +11295,7 @@ void MainWindow::onFileOpenRequested() {
         QStringLiteral("%1 (*.vgm *.vgz)").arg(uiText("driver.title.genesis")),
         QStringLiteral("SEGA CD CD-DA sidecar (*.mp3)"),
         QStringLiteral("Sonic 1 SMPS 68k sound effects (*.md)"),
+        QStringLiteral("Streamed PCM audio (*.wav)"),
         // THE CONSOLIDATED DOCUMENTS (2026-11-04): a `.8ct` project and a MIDI file are both things the
         // card opens now. Each is its own row so the extensions stay visible in the picker — the harvest
         // below lifts them into "All Supported" with everything else — and a `.mid` picked here raises
@@ -11728,6 +11730,11 @@ void MainWindow::openFileByPath(const QString& chosen) {
     QString sonicError;
     if (!openSonic1Rom(chosen, &sonicError) && !sonicError.isEmpty()) {
       statusBar()->showMessage(uiText("status.load.failed", {{"detail", sonicError.toStdString()}}));
+    }
+  } else if (extension == ".wav") {
+    QString streamError;
+    if (!openGenesisStreamedWav(chosen, &streamError) && !streamError.isEmpty()) {
+      statusBar()->showMessage(uiText("status.load.failed", {{"detail", streamError.toStdString()}}));
     }
   } else if (extension == ".mid" || extension == ".midi" || extension == ".rmi") {
     importMidiFromOpen(chosen);
@@ -32165,7 +32172,7 @@ std::vector<std::filesystem::path> MainWindow::folderSongPaths() const {  std::v
     if (ext == ".minipsf" || ext == ".psf" || ext == ".spc" || ext == ".mini2sf" || ext == ".2sf" ||
         ext == ".minipsf2" || ext == ".psf2" || ext == ".nes" || ext == ".it" ||
         ext == ".miniusf" || ext == ".usf" || ext == ".vgm" || ext == ".vgz" || ext == ".mp3" ||
-        ext == ".md") {
+        ext == ".md" || ext == ".wav") {
       found.push_back(entry.path());
     }
   }
@@ -38667,6 +38674,25 @@ bool MainWindow::openSonic1Rom(const QString& path, QString* error) {
   return loadSonic1Sfx(rom, pickedIndex, path, error);
 }
 
+bool MainWindow::openGenesisStreamedWav(const QString& path, QString* error) {
+  const std::filesystem::path fsPath = akseq::ui::songPath(path);
+  std::vector<std::uint8_t> bytes;
+  if (!akseq::play::readFileBytes(fsPath, bytes) || bytes.empty()) {
+    if (error != nullptr) *error = QStringLiteral("read: cannot read %1").arg(path);
+    return false;
+  }
+  auto imported = akseq::codec::genesis::importGenesisStreamedWav(
+      bytes, QFileInfo(path).completeBaseName().toStdString());
+  if (!imported.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("streamed PCM: %1").arg(QString::fromStdString(imported.error.detail));
+    }
+    return false;
+  }
+  return adoptImportedSong(imported, bytes, error, path, QFileInfo(path).fileName(),
+                           QStringLiteral("stream"));
+}
+
 bool MainWindow::openSong(const QString& path, QString* error) {
   playback_.clearSdspMaterialForOpen();
   appendLoadLog(QStringLiteral("open path=\"%1\"").arg(path));
@@ -38714,6 +38740,10 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     if (extension == ".md") {
       songFolderFilePath_ = akseq::ui::pathText(fsPath);
       return openSonic1Rom(resolvedPath, error);
+    }
+    if (extension == ".wav") {
+      songFolderFilePath_ = akseq::ui::pathText(fsPath);
+      return openGenesisStreamedWav(resolvedPath, error);
     }
     // A `.miniusf`/`.usf`/`.usflib` IS A N64 SOURCE, not a PSF chain (user report: USF files opened from
     // the folder list "don't seem to be loading, a lot of errors"). `openFileByPath` already sends these to
