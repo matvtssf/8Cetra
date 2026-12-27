@@ -123,9 +123,12 @@ the renderer uses the same exposed order.
 * `genesis_render` includes VGM export round-trips: a 2.5 s Green Hill import is exported
   as VGM 1.71, parsed again and re-imported; a 1.0 s Sonic CD RF5C164 import is exported
   with a type-2 data block, a `0x68` 64 KiB RAM copy and the per-channel RF5C164
-  register traffic, then re-imports to 5 RF5C tracks / 10 clips.  The writer emits
-  YM2612 FM, SN76489 PSG and RF5C164 PCM.  DAC and PWM notes are counted as skipped with
-  a named diagnostic rather than silently omitted.
+  register traffic, then re-imports to 5 RF5C tracks / 10 clips.  A 1.0 s Chaotix
+  import now also exports both 32X PWM streams as a type-3 DAC data block plus
+  `0x90..0x95` stream control and PWM cycle/control registers; it re-imports to
+  2 PWM tracks and 6 FM tracks (`pwmNotes=2`, `skippedNotes=0`).  The writer emits
+  YM2612 FM, SN76489 PSG, RF5C164 PCM and 32X PWM.  YM2612 DAC notes are still counted
+  as skipped with a named diagnostic rather than silently omitted.
 * Project save/load (v4) carries the Genesis voice rows (`genesisPatches`), source PCM
   (`sourcePcm`) and each instrument's FM patch/hasFm bit; a v2/v3 header with the
   unchanged old layout is still accepted.
@@ -146,13 +149,15 @@ the renderer uses the same exposed order.
 
 ## 250.5 Still open / next named increments
 
-1. The VGM writer does not yet encode DAC or PWM notes; it reports `skippedNotes`
-   rather than silently dropping them.  RF5C164 is now written (samples are packed into
-   one 64 KiB bank in sign-magnitude bytes, followed by the `0x68` copy and per-channel
-   address/step/volume/pan/gate events).
-2. ROM input (`*.md`, `*.32x`, Sonic CD ISO) and SMPS/SFX scanning are researched in
-   `docs/251`; the VGM reader is landed, the per-ROM table extraction is the next
-   increment.
+1. YM2612 DAC notes are still reported in `skippedNotes` rather than written.  RF5C164 is
+   written (samples packed into one 64 KiB bank in sign-magnitude bytes, followed by
+   the `0x68` copy and per-channel address/step/volume/pan/gate events), and 32X PWM is
+   written as its two stereo DAC streams around the `0xB2` cycle register.  PWM export
+   is one continuous stream started at the first PWM sample; it is not re-armed at a VGM
+   loop point (the writer adds a named diagnostic if a loop exists).
+2. ROM input: Sonic 1 `.md` sound-effect scanning (49 rows) is landed and wired to the
+   normal SFX catalogue dialog; the 19 music songs and other games' ROM tables are still
+   open (docs/251).  The VGM reader remains the verified music path.
 3. FM-to-sample baking for non-FM target drivers (e.g. NES) is designed below.  The
    hub->renderer helper now exists as `codec::genesis::bakeFmPatchToSample` (one patch,
    one key, target rate, sustain-loop suggestion; the Green Hill patch bakes to 5,513
@@ -160,9 +165,9 @@ the renderer uses the same exposed order.
    non-FM target-generation path and populating `AkaoBank::sourcePcm`/`programMap`
    there is the remaining step.  The FM patch remains the native representation for
    the Genesis target; baking is a conversion at the moment a non-FM target is chosen.
-4. 32X PWM export and per-voice (four-source) reconstruction from the mixed VGM stream
-   remain open; the current importer preserves the stereo sample output faithfully
-   instead of guessing the pre-mix voices.
+4. Per-voice (four-source) reconstruction from the mixed 32X PWM stream remains open;
+   the current importer preserves the stereo sample output faithfully instead of
+   guessing the pre-mix voices.  PWM export is landed as described above.
 5. CDA sidecars are landed.  A separate **Streamed** row family for non-Red-Book
    streamed audio (and a 2352-byte CUE/BIN track reader for raw mixed-mode images) is
    still open: the kind exists in the model and shares the renderer's streaming slots,

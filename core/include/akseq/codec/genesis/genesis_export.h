@@ -22,6 +22,7 @@ struct GenesisExportResult {
   int fmNotes = 0;
   int psgNotes = 0;
   int rf5c164Notes = 0;
+  int pwmNotes = 0;
   int skippedNotes = 0;
 };
 

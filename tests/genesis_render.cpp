@@ -489,6 +489,68 @@ void testSonic1SfxScan() {
             << " tracks=" << imported.value.sequence.tracks.size() << " peak=" << peak << "\n";
 }
 
+void testPwmVgmRoundtrip() {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "kc" / "03 - Door Into Summer.vgz";
+  if (!fs::exists(path)) return;
+  akseq::codec::genesis::GenesisImportOptions options;
+  options.maxSeconds = 1.0;
+  auto imported = akseq::codec::genesis::importGenesisVgm(readBytes(path), options);
+  check(imported.ok(), "PWM roundtrip source imports: " + imported.error.detail);
+  if (!imported.ok()) return;
+  akseq::hub::DocumentProjectionOptions projectionOptions;
+  projectionOptions.sourceDriver = "genesis32x";
+  const auto projected = akseq::hub::projectDocument(imported.value.sequence, &imported.value.bank,
+                                                     projectionOptions);
+  check(projected.projected, "PWM roundtrip source projects: " + projected.reason);
+  if (!projected.projected) return;
+  const auto plan = akseq::play::scheduleFromHub(projected.score);
+  const auto exported = akseq::codec::genesis::exportGenesisVgm(plan, imported.value.bank,
+                                                                &imported.value.instrumentModel);
+  check(exported.ok(), "32X PWM VGM export succeeds: " + exported.error.detail);
+  if (!exported.ok()) return;
+  check(exported.value.pwmNotes >= 2, "32X PWM VGM export writes both PWM notes");
+  check(exported.value.skippedNotes == 0, "32X PWM VGM export skips no PWM notes");
+  std::string parseError;
+  auto parsed = akseq::codec::genesis::parseVgm(exported.value.bytes, &parseError);
+  check(parsed.has_value(), "exported 32X PWM VGM parses: " + parseError);
+  if (!parsed.has_value()) return;
+  check(parsed->header.pwmClock == 23011361, "exported 32X VGM declares the PWM clock");
+  check(parsed->banks[3].size() >= 4u * 22020u, "exported 32X VGM has a type-3 PWM DAC data block");
+  bool hasStreamSetup = false;
+  bool hasStreamStart = false;
+  for (const auto& write : parsed->writes) {
+    if (write.kind == akseq::codec::genesis::VgmWriteKind::PwmRegister) hasStreamSetup = true;
+  }
+  for (const auto& command : parsed->streamCommands) {
+    if (command.command == 0x90 || command.command == 0x91) hasStreamSetup = true;
+    if (command.command == 0x93) hasStreamStart = true;
+  }
+  check(hasStreamSetup && hasStreamStart, "exported 32X VGM has PWM registers and DAC stream commands");
+  akseq::codec::genesis::GenesisImportReport report;
+  auto reimported = akseq::codec::genesis::importGenesisVgm(exported.value.bytes, options, &report);
+  check(reimported.ok(), "exported 32X PWM VGM re-imports: " + reimported.error.detail);
+  if (!reimported.ok()) return;
+  check(report.pwmTracks > 0, "32X PWM re-import finds the PWM tracks");
+  check(report.fmTracks > 0, "32X PWM re-import keeps the FM tracks");
+  bool centered = false;
+  for (std::size_t row = 0; row < reimported.value.bank.genesisPatches.size(); ++row) {
+    if (reimported.value.bank.genesisPatches[row].kind != akseq::config::GenesisVoiceKind::Pwm) continue;
+    if (row >= reimported.value.bank.sourcePcm.size()) continue;
+    const auto& pcm = reimported.value.bank.sourcePcm[row].pcm;
+    std::int32_t lo = 32767, hi = -32768;
+    for (auto v : pcm) {
+      lo = std::min<std::int32_t>(lo, v);
+      hi = std::max<std::int32_t>(hi, v);
+    }
+    if (lo < 0 && hi > 0) centered = true;
+  }
+  check(centered, "re-imported 32X PWM is a centred waveform (not a positive-only 16-bit word)");
+  std::cout << "32X PWM VGM roundtrip: bytes=" << exported.value.bytes.size()
+            << " pwmNotes=" << exported.value.pwmNotes << " skipped=" << exported.value.skippedNotes
+            << " pwmTracks=" << report.pwmTracks << " fmTracks=" << report.fmTracks << "\n";
+}
+
 }  // namespace
 
 int main() {
@@ -500,6 +562,7 @@ int main() {
   testCdaSidecar();
   testFmPatchBake();
   testSonic1SfxScan();
+  testPwmVgmRoundtrip();
   if (failures != 0) {
     std::cerr << failures << " genesis render check(s) failed\n";
     return 1;

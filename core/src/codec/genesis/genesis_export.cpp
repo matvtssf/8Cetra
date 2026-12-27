@@ -351,7 +351,8 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
       if (out.kind != config::GenesisVoiceKind::Fm &&
           out.kind != config::GenesisVoiceKind::PsgTone &&
           out.kind != config::GenesisVoiceKind::PsgNoise &&
-          out.kind != config::GenesisVoiceKind::Rf5c164) {
+          out.kind != config::GenesisVoiceKind::Rf5c164 &&
+          out.kind != config::GenesisVoiceKind::Pwm) {
         const std::string kindName = std::to_string(static_cast<unsigned>(out.kind));
         if (std::find(skippedKinds.begin(), skippedKinds.end(), kindName) == skippedKinds.end()) {
           skippedKinds.push_back(kindName);
@@ -368,7 +369,7 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
   if (!skippedKinds.empty()) {
     result.diagnostics.push_back("VGM export: skipped sample-only chips (voice kinds " +
                                  std::to_string(skippedKinds.size()) +
-                                 "); the VGM writer currently encodes YM2612, SN76489 and RF5C164 voices");
+                                 "); the VGM writer currently encodes YM2612, SN76489, RF5C164 and 32X PWM voices");
   }
   std::stable_sort(notes.begin(), notes.end(), [](const OutNote& a, const OutNote& b) {
     if (a.startSample != b.startSample) return a.startSample < b.startSample;
@@ -477,6 +478,31 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
       rfEnd[static_cast<std::size_t>(chosen)] = static_cast<std::int64_t>(note.endSample);
     }
   }
+  // 32X PWM: left/right half of the stereo stream.  Source channels 0 and 1
+  // are the two stereo halves; a note is one long stream covering the tune.
+  {
+    std::array<std::int64_t, 2> pwmEnd{{-1, -1}};
+    std::array<int, 2> pwmOwner{{-1, -1}};
+    for (std::size_t i = 0; i < notes.size(); ++i) {
+      OutNote& note = notes[i];
+      if (note.kind != config::GenesisVoiceKind::Pwm) continue;
+      int preferred = note.row >= 0 && static_cast<std::size_t>(note.row) < bank.genesisPatches.size()
+                          ? bank.genesisPatches[static_cast<std::size_t>(note.row)].sourceChannel
+                          : 0;
+      preferred = std::clamp(preferred, 0, 1);
+      int chosen = -1;
+      if (pwmEnd[static_cast<std::size_t>(preferred)] <= static_cast<std::int64_t>(note.startSample)) {
+        chosen = preferred;
+      } else {
+        chosen = pwmEnd[0] <= pwmEnd[1] ? 0 : 1;
+        const int owner = pwmOwner[static_cast<std::size_t>(chosen)];
+        if (owner >= 0) notes[static_cast<std::size_t>(owner)].endSample = note.startSample;
+      }
+      note.voice = chosen;
+      pwmOwner[static_cast<std::size_t>(chosen)] = static_cast<int>(i);
+      pwmEnd[static_cast<std::size_t>(chosen)] = static_cast<std::int64_t>(note.endSample);
+    }
+  }
 
   // RF5C164 PCM image: every distinct source sample the RF5C notes use is
   // placed at a 256-byte-aligned address (the start-address register carries
@@ -545,6 +571,92 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
                                                  0x00, 0x00, 0x01});
     body.add(0, -2980, std::vector<std::uint8_t>{0xB1, 0x07, 0x80});
     body.add(0, -2970, std::vector<std::uint8_t>{0xB1, 0x08, 0xFF});
+  }
+  // 32X PWM: rebuild the interleaved stereo DAC stream from the two source
+  // rows.  Each 2-byte command is a 12-bit duty value; left/right are selected
+  // by the stream's write-command nibble (2 = left, 3 = right), so the block
+  // is an alternating pair of little-endian 12-bit words.
+  constexpr double kPwmClock = 23011361.0;
+  constexpr int kPwmCycle = 1047;  // the Chaotix cycle register value (0xB2 port 1 = 0x417)
+  bool hasPwm = false;
+  std::uint64_t pwmStartSample = std::numeric_limits<std::uint64_t>::max();
+  std::vector<std::uint8_t> pwmBlock;
+  double pwmRate = 22020.0;
+  {
+    int rows[2] = {-1, -1};
+    int pwmNoteCount = 0;
+    for (const OutNote& note : notes) {
+      if (note.kind != config::GenesisVoiceKind::Pwm) continue;
+      ++pwmNoteCount;
+      if (note.voice >= 0 && note.voice < 2) rows[note.voice] = note.row;
+      pwmStartSample = std::min(pwmStartSample, note.startSample);
+    }
+    if (pwmNoteCount > 0 && rows[0] >= 0 && rows[1] >= 0 &&
+        static_cast<std::size_t>(rows[0]) < bank.sourcePcm.size() &&
+        static_cast<std::size_t>(rows[1]) < bank.sourcePcm.size()) {
+      const play::AkaoBank::SourcePcm& left = bank.sourcePcm[static_cast<std::size_t>(rows[0])];
+      const play::AkaoBank::SourcePcm& right = bank.sourcePcm[static_cast<std::size_t>(rows[1])];
+      const std::size_t frames = std::min(left.pcm.size(), right.pcm.size());
+      if (frames > 0) {
+        pwmRate = left.sampleRate > 0 ? static_cast<double>(left.sampleRate) : pwmRate;
+        if (right.sampleRate > 0 && left.sampleRate == 0) pwmRate = static_cast<double>(right.sampleRate);
+        pwmBlock.resize(frames * 4);
+        const double offset = static_cast<double>((kPwmCycle >> 1) + 1);
+        const auto toDuty = [offset](std::int16_t sample) -> std::uint16_t {
+          // Inverse of the importer's quarter-full-scale centring: preserve at
+          // least the full source swing even when a caller had a different gain.
+          const double value = offset + static_cast<double>(sample) * (offset * 4.0 / 32767.0);
+          return static_cast<std::uint16_t>(
+              std::clamp<long>(std::lround(value), 0, kPwmCycle) & 0x0FFFL);
+        };
+        for (std::size_t i = 0; i < frames; ++i) {
+          const std::uint16_t l = toDuty(left.pcm[i]);
+          const std::uint16_t r = toDuty(right.pcm[i]);
+          pwmBlock[i * 4 + 0] = static_cast<std::uint8_t>(l & 0xFFu);
+          pwmBlock[i * 4 + 1] = static_cast<std::uint8_t>((l >> 8) & 0x0Fu);
+          pwmBlock[i * 4 + 2] = static_cast<std::uint8_t>(r & 0xFFu);
+          pwmBlock[i * 4 + 3] = static_cast<std::uint8_t>((r >> 8) & 0x0Fu);
+        }
+        hasPwm = true;
+      }
+    }
+    if (pwmNoteCount > 0 && !hasPwm) {
+      result.skippedNotes += pwmNoteCount;
+      result.diagnostics.push_back("VGM export: " + std::to_string(pwmNoteCount) +
+                                   " 32X PWM note(s) had no paired left/right source PCM");
+    }
+  }
+  if (hasPwm) {
+    body.addDataBlock(0x03, pwmBlock);
+    const std::uint64_t at = pwmStartSample == std::numeric_limits<std::uint64_t>::max() ? 0
+                                                                                         : pwmStartSample;
+    // Control (PWM interval/control) and cycle registers, then the two DAC
+    // streams with the observed Chaotix write commands (2=left, 3=right).
+    body.add(at, -4005, std::vector<std::uint8_t>{0xB2, 0x01, 0x00});
+    body.add(at, -4004, std::vector<std::uint8_t>{0xB2, 0x14, 0x17});
+    body.add(at, -4000, std::vector<std::uint8_t>{0x90, 0x00, 0x11, 0x00, 0x02});
+    body.add(at, -3999, std::vector<std::uint8_t>{0x91, 0x00, 0x03, 0x02, 0x00});
+    body.add(at, -3998, std::vector<std::uint8_t>{0x90, 0x01, 0x11, 0x00, 0x03});
+    body.add(at, -3997, std::vector<std::uint8_t>{0x91, 0x01, 0x03, 0x02, 0x01});
+    const std::uint32_t rate = static_cast<std::uint32_t>(
+        std::max(1L, std::lround(pwmRate)));
+    for (int stream = 0; stream < 2; ++stream) {
+      body.add(at, -3990 + stream,
+               std::vector<std::uint8_t>{0x92, static_cast<std::uint8_t>(stream),
+                                        static_cast<std::uint8_t>(rate & 0xFFu),
+                                        static_cast<std::uint8_t>((rate >> 8) & 0xFFu),
+                                        static_cast<std::uint8_t>((rate >> 16) & 0xFFu),
+                                        static_cast<std::uint8_t>((rate >> 24) & 0xFFu)});
+    }
+    for (int stream = 0; stream < 2; ++stream) {
+      body.add(at, -3980 + stream,
+               std::vector<std::uint8_t>{0x93, static_cast<std::uint8_t>(stream), 0x00, 0x00, 0x00,
+                                         0x00, 0x03, 0x00, 0x00, 0x00, 0x00});
+    }
+    if (plan.loop.kind != hub::HubLoopKind::None && plan.loop.endTick > plan.loop.startTick) {
+      result.diagnostics.push_back("VGM export: 32X PWM stream is started once before the loop point; "
+                                   "it is not re-armed when the VGM loops");
+    }
   }
   std::size_t rfGateSerial = 0;
   int rfBadStep = 0;
@@ -636,6 +748,8 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
       rfGates.push_back({note.startSample, channel, true, rfGateSerial++});
       rfGates.push_back({note.endSample, channel, false, rfGateSerial++});
       ++result.rf5c164Notes;
+    } else if (note.kind == config::GenesisVoiceKind::Pwm) {
+      if (hasPwm && note.voice >= 0 && note.voice < 2) ++result.pwmNotes;
     }
   }
   if (rfBadStep != 0) {
@@ -699,6 +813,7 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
   putLe32(0x2C, static_cast<std::uint32_t>(kYmClock));
   putLe32(0x34, 0xCC);
   if (hasRf5c) putLe32(0x6C, static_cast<std::uint32_t>(kRf5cClock));
+  if (hasPwm) putLe32(0x70, static_cast<std::uint32_t>(kPwmClock));
   output.insert(output.end(), bodyBytes.begin(), bodyBytes.end());
   putLe32(0x04, static_cast<std::uint32_t>(output.size() - 4));
   result.bytes = std::move(output);
