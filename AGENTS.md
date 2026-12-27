@@ -489,12 +489,17 @@ macOS and macOS packages can be produced consistently:
   `MACOSX_BUNDLE_BUNDLE_NAME "8Cetra"`, producing `~/build-mac/ui/8Cetra.app` (`Contents/MacOS/8Cetra`) with
   the CoreAudio backend (`app/audio/coreaudio_output.cpp`, `app/audio/audio_devices_mac.cpp`).
 - **Bundle & package:**
-  1. Run `macdeployqt ~/build-mac/ui/8Cetra.app` so Qt frameworks/plugins are embedded in the `.app` bundle.
-  2. Copy `library/banks/` and `locales/` into `8Cetra.app/Contents/MacOS/` so instrument catalogues and
-     translations ship inside the bundle.
-  3. Archive with symlink preservation (`ditto -c -k --sequesterRsrc --keepParent 8Cetra.app 8Cetra-<ver>-macos-x86_64.zip`
-     or `zip -ry`) plus `shasum -a 256` into `dist/`.
-  4. **Watch out when packaging Windows afterwards:** `tools/package_dist.ps1` prunes older `8Cetra-*.zip`
+  1. From the clean, committed tree run `sh tools/package_mac_release.sh` (defaults: `$HOME/build-mac`,
+     `$HOME/Qt/6.7.3/macos`; pass `BUILD_DIR` and `QT_DIR` to override). It runs `macdeployqt`, removes all
+     old resource copies, extracts `library/` from `git archive HEAD`, copies the committed `locales/`,
+     `sound/` and `docs/driver-status.md`, verifies the bundle, and writes
+     `8Cetra-<ver>-macos-x86_64.zip` plus its `.sha256` in `BUILD_DIR`.
+  2. **Never copy the working-tree `library/` or `library/banks/` directly.** A development tree carries
+     gitignored game fixtures there (`library/banks/<game>/*.sfc|.nes|.n64`, `library/drivers/.../*.psf*`,
+     extracted set images); they must not ship. The bundle has exactly one `Contents/MacOS/library/` copy
+     and no `Contents/MacOS/banks/`. The committed library data is only JSON catalogues, Markdown notes,
+     WAV samples and the FermataX template.
+  3. **Watch out when packaging Windows afterwards:** `tools/package_dist.ps1` prunes older `8Cetra-*.zip`
      files in `dist/` (section 5), so move or back up `dist/8Cetra-*-macos-x86_64.zip` before running it.
 - **Verification on macOS:**
   - `cmake --build ~/build-mac --target test_audio_devices` and run `~/build-mac/app/audio/test_audio_devices`

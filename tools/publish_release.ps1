@@ -144,6 +144,24 @@ if ($exeVersion -ne $Version) {
 }
 Note "packaged executable reports: $probeText"
 
+# --- 3a. the package's library/ must contain project data only --------------------------------------------
+# A development tree keeps local game fixtures (ROMs, PSF data, N64S set images) gitignored underneath
+# library/. The packagers exclude them, but this is checked AGAIN here because -UseExistingPackage
+# bypasses package_dist's copy step; the publisher is the last place a stray ROM can be stopped.
+Step 'Checking the package for game fixtures'
+$allowedLibraryExtensions = @('.json', '.md', '.wav', '.fermatax')
+$libraryPkg = Join-Path $packageDir 'library'
+if (-not (Test-Path -LiteralPath $libraryPkg)) { Fail 'the package has no library/ folder; refusing to publish it' }
+$strayLibrary = @(Get-ChildItem -LiteralPath $libraryPkg -Recurse -File -ErrorAction SilentlyContinue |
+                  Where-Object { $allowedLibraryExtensions -notcontains $_.Extension.ToLowerInvariant() })
+if ($strayLibrary.Count -gt 0) {
+    $names = ($strayLibrary | Select-Object -First 8 | ForEach-Object {
+        $_.FullName.Substring($packageDir.Length).TrimStart('\', '/') -replace '\\', '/'
+    }) -join ', '
+    Fail "the package's library/ contains game fixtures or other non-project data ($names); refusing to publish it"
+}
+Note "library/: no game fixtures ($($allowedLibraryExtensions -join ', ') only)"
+
 # --- 4. the files the updater needs inside the package ----------------------------------------------------
 Step 'Writing release.json and files.json into the package'
 
@@ -203,6 +221,27 @@ if (-not [string]::IsNullOrWhiteSpace($MacPackage)) {
     if ($macZipName -notmatch [regex]::Escape($Version)) {
         Fail "the macOS archive '$macZipName' does not name release $Version"
     }
+    # THE SAME FIXTURE GATE FOR THE MAC ARCHIVE. The Mac packager extracts library/ from git, but a
+    # hand-assembled or stale archive must not publish game ROMs or the old duplicate banks/ copy.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $macZip = [System.IO.Compression.ZipFile]::OpenRead($macZipPath)
+    try {
+        $macStray = @($macZip.Entries | Where-Object {
+            -not $_.FullName.EndsWith('/') -and $_.FullName -match '/library/' -and
+            $allowedLibraryExtensions -notcontains [System.IO.Path]::GetExtension($_.FullName).ToLowerInvariant()
+        })
+        $macLegacyBanks = @($macZip.Entries | Where-Object { $_.FullName -match '^8Cetra\.app/Contents/MacOS/banks(/|$)' })
+        $macCatalog = @($macZip.Entries | Where-Object { $_.FullName -eq '8Cetra.app/Contents/MacOS/library/banks/ff7.instruments.json' })
+    } finally {
+        $macZip.Dispose()
+    }
+    if ($macStray.Count -gt 0) {
+        $names = ($macStray | Select-Object -First 8 | ForEach-Object { $_.FullName }) -join ', '
+        Fail "the macOS archive's library/ contains game fixtures or other non-project data ($names); refusing to publish it"
+    }
+    if ($macLegacyBanks.Count -gt 0) { Fail 'the macOS archive contains a legacy Contents/MacOS/banks/ copy; refusing to publish it' }
+    if ($macCatalog.Count -eq 0) { Fail 'the macOS archive has no library/banks/ff7.instruments.json; refusing to publish it' }
+    Note 'macOS library/: no game fixtures, no legacy banks/ copy'
     $macChecksumPath = "$macZipPath.sha256"
     if (-not (Test-Path -LiteralPath $macChecksumPath)) {
         $macHash = (Get-FileHash -LiteralPath $macZipPath -Algorithm SHA256).Hash.ToLowerInvariant()

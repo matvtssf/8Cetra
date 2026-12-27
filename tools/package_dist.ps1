@@ -10,6 +10,9 @@
 # WHAT IT DELIBERATELY DOES NOT SHIP. Third-party fixtures. FF7PSF/ and testdata/ are user-supplied
 # copyrighted content and are gitignored (dossier D9); they are never copied into the package. The
 # destination is the one given with -ZipOut, defaulting to dist/ beside the build tree.
+# The same rule applies inside library/: per-game folders under library/banks/ or library/drivers/ can
+# hold untracked ROMs, PSF data and extracted set images (all gitignored). Step 3d copies only what git
+# would include and then rejects any extension that is not project data, so a release cannot ship them.
 #
 # AUDIENCE. This is a DEVELOPMENT / TEST build, not a public release. It is unsigned, so Windows
 # SmartScreen will warn on the zipped copy the first time; docs/06 OQ-3 records that the project
@@ -365,19 +368,50 @@ Write-Host "  $($soundFiles.Count) metronome sound(s): $(($soundFiles | ForEach-
 # --- 3d. THE CENTRALIZED LIBRARY (library/) --------------------------------------------------------
 # The portable library repository: the per-game instrument definitions (banks/, committed data), the
 # driver kit and per-driver cached engines (drivers/), and the centralized audio samples (samples/).
-Step 'Copying the library repository (library/)'
+#
+# COPY ONLY WHAT GIT WOULD SHIP. A development tree also holds gitignored fixtures underneath
+# library/ -- game ROMs under library/banks/<game>/, PSF data under library/drivers/<game>/, and
+# extracted set images -- which are user data, not source. A plain Copy-Item of the whole folder put
+# them in every release package. `git ls-files --cached --others --exclude-standard` names the tracked
+# files plus untracked files that are NOT ignored, i.e. exactly the project data.
+Step 'Copying the library repository (project data only)'
 $librarySrc = Join-Path $repo 'library'
-if (Test-Path -LiteralPath $librarySrc) {
-    Copy-Item -LiteralPath $librarySrc -Destination $pkg -Recurse
-    $sampleFiles = @(Get-ChildItem -LiteralPath (Join-Path $pkg 'library\samples') -Filter *.wav -File -ErrorAction SilentlyContinue)
-    $pkgCatalogueFiles = @(Get-ChildItem -LiteralPath (Join-Path $pkg 'library\banks') -Filter *.json -File -ErrorAction SilentlyContinue)
-    Write-Host "  $($pkgCatalogueFiles.Count) catalogue file(s) in library/banks/; $($sampleFiles.Count) centralized sample(s) in library/samples/: $(($sampleFiles | ForEach-Object { $_.Name }) -join ', ')"
-    if ($pkgCatalogueFiles.Count -lt 5) { Fail "only $($pkgCatalogueFiles.Count) catalogue file(s) reached the package's library/banks/" }
-    $sfcTemplate = Join-Path $pkg 'library\samples\chipsynth_sfc_template.fermatax'
-    if (-not (Test-Path -LiteralPath $sfcTemplate)) { Fail 'chipsynth_sfc_template.fermatax missing from package library/samples/' }
-} else {
+if (-not (Test-Path -LiteralPath $librarySrc)) {
     Fail 'no library/ folder in the source tree - the package would have no instrument definitions'
 }
+$libraryEntries = @(& git -C $repo -c core.quotepath=false ls-files --cached --others --exclude-standard -- library)
+if ($LASTEXITCODE -ne 0) {
+    Fail 'git ls-files could not enumerate library/ - the package cannot prove which files are project data'
+}
+if ($libraryEntries.Count -lt 20) {
+    Fail "only $($libraryEntries.Count) library entry/entries are tracked or non-ignored - expected the committed library data"
+}
+foreach ($rel in $libraryEntries) {
+    $rel = $rel -replace '/', '\'
+    $src = Join-Path $repo $rel
+    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { Fail "library entry '$rel' is listed by git but missing from the working tree" }
+    $dst = Join-Path $pkg $rel
+    $parent = Split-Path -Parent $dst
+    if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    Copy-Item -LiteralPath $src -Destination $dst -Force
+}
+$libraryDst = Join-Path $pkg 'library'
+# ALLOWLIST, NOT A BLOCKLIST. The project's library data is JSON catalogues, Markdown notes, WAV
+# samples and the FermataX template. Anything else under the packaged library/ is fixture data by
+# definition (ROM, PSF, N64S set image, cartridge dump, ...); fail rather than ship it.
+$allowedLibraryExtensions = @('.json', '.md', '.wav', '.fermatax')
+$strayLibrary = @(Get-ChildItem -LiteralPath $libraryDst -Recurse -File -ErrorAction SilentlyContinue |
+                  Where-Object { $allowedLibraryExtensions -notcontains $_.Extension.ToLowerInvariant() })
+if ($strayLibrary.Count -gt 0) {
+    $names = ($strayLibrary | Select-Object -First 8 | ForEach-Object { $_.FullName.Substring($libraryDst.Length).TrimStart('\', '/') -replace '\\', '/' }) -join ', '
+    Fail "the package's library/ contains non-project file type(s) ($names); game fixtures must not ship"
+}
+$sampleFiles = @(Get-ChildItem -LiteralPath (Join-Path $pkg 'library\samples') -Filter *.wav -File -ErrorAction SilentlyContinue)
+$pkgCatalogueFiles = @(Get-ChildItem -LiteralPath (Join-Path $pkg 'library\banks') -Filter *.json -File -ErrorAction SilentlyContinue)
+Write-Host "  $($libraryEntries.Count) project file(s) copied; $($pkgCatalogueFiles.Count) catalogue file(s) in library/banks/; $($sampleFiles.Count) centralized sample(s) in library/samples/: $(($sampleFiles | ForEach-Object { $_.Name }) -join ', ')"
+if ($pkgCatalogueFiles.Count -lt 5) { Fail "only $($pkgCatalogueFiles.Count) catalogue file(s) reached the package's library/banks/" }
+$sfcTemplate = Join-Path $pkg 'library\samples\chipsynth_sfc_template.fermatax'
+if (-not (Test-Path -LiteralPath $sfcTemplate)) { Fail 'chipsynth_sfc_template.fermatax missing from package library/samples/' }
 
 # --- 4. Qt runtime + plugins ---------------------------------------------------------------------
 # windeployqt walks the exe's imports and copies the Qt DLLs and the plugin folders it needs
