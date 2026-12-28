@@ -1,0 +1,545 @@
+#include "akseq/codec/genesis/sor_driver.h"
+#include "akseq/hub/document.h"
+#include "akseq/play/genesis_renderer.h"
+#include "akseq/play/hub_schedule.h"
+
+#include <cmath>
+#include <cstdlib>
+#include <cstdint>
+#include <algorithm>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int checks = 0;
+int failures = 0;
+
+void check(bool condition, const std::string& message) {
+  ++checks;
+  if (!condition) {
+    ++failures;
+    std::cout << "FAIL: " << message << '\n';
+  }
+}
+
+std::size_t countNoteEvents(const akseq::driver::ImportedSong& song) {
+  std::size_t notes = 0;
+  for (const auto& track : song.sequence.tracks) {
+    for (const auto& event : track.events) {
+      if (event.category == akseq::codec::akao::Category::Note) ++notes;
+    }
+  }
+  return notes;
+}
+
+std::vector<std::uint8_t> readFile(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return {};
+  return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in),
+                                   std::istreambuf_iterator<char>());
+}
+
+std::string envValue(const char* name) {
+#ifdef _MSC_VER
+  char* value = nullptr;
+  std::size_t length = 0;
+  if (_dupenv_s(&value, &length, name) == 0 && value != nullptr) {
+    std::string result(value);
+    std::free(value);
+    return result;
+  }
+  return {};
+#else
+  const char* value = std::getenv(name);
+  return value != nullptr ? std::string(value) : std::string{};
+#endif
+}
+
+void testVibratoPath(const std::string& label,
+                     const akseq::driver::ImportedSong& song) {
+  using namespace akseq::codec::genesis;
+  int arms = 0;
+  int depths = 0;
+  int offs = 0;
+  for (std::size_t ti = 0; ti < song.sequence.tracks.size(); ++ti) {
+    const auto& track = song.sequence.tracks[ti];
+    for (const auto& event : track.events) {
+      if (event.opcode == 0xB4) ++arms;
+      if (event.opcode == 0xB5) ++depths;
+      if (event.opcode == 0xB6) ++offs;
+    }
+  }
+  std::cout << label << " vibrato events: B4=" << arms << " B5=" << depths << " B6=" << offs << '\n';
+  check(arms > 0 && depths > 0,
+        label + " software LFO reaches AKAO Vibrato/VibratoDepth (and Off where the song turns it off)");
+  akseq::hub::DocumentProjectionOptions projection;
+  projection.sourceDriver = "genesis";
+  const auto projected = akseq::hub::projectDocument(song.sequence, &song.bank, projection);
+  check(projected.projected, label + " projects to the hub: " + projected.reason);
+  if (!projected.projected) return;
+  std::size_t hubVibratos = 0;
+  for (const auto& track : projected.score.tracks) hubVibratos += track.vibratos.size();
+  std::cout << label << " hub vibrato points: " << hubVibratos << '\n';
+  check(hubVibratos > 0, label + " LFO reaches the hub vibrato lane");
+  auto withLfo = akseq::play::scheduleFromHub(projected.score);
+  auto withoutLfo = withLfo;
+  for (auto& track : withoutLfo.tracks) track.vibratos.clear();
+  akseq::play::GenesisRendererConfig config;
+  config.sampleRate = 48000;
+  config.oversample = 2;
+  config.targetDriver = "genesis";
+  constexpr std::size_t frames = 48000;
+  auto render = [&](const akseq::play::HubSchedule& plan) {
+    akseq::play::GenesisRenderer renderer(config, song.bank);
+    std::string error;
+    const bool configured = renderer.configureFromPlan(plan, &error);
+    check(configured, label + " configures renderer: " + error);
+    std::vector<float> left(frames, 0.0f);
+    std::vector<float> right(frames, 0.0f);
+    for (std::size_t at = 0; configured && at < frames; at += 512) {
+      renderer.render(left.data() + at, right.data() + at, std::min<std::size_t>(512, frames - at));
+    }
+    return left;
+  };
+  const auto a = render(withLfo);
+  const auto b = render(withoutLfo);
+  double difference = 0.0;
+  double peakDifference = 0.0;
+  double energy = 0.0;
+  for (std::size_t i = 0; i < frames; ++i) {
+    difference += std::abs(static_cast<double>(a[i]) - b[i]);
+    peakDifference = std::max(peakDifference, std::abs(static_cast<double>(a[i]) - b[i]));
+    energy += static_cast<double>(a[i]) * a[i];
+  }
+  difference /= static_cast<double>(frames);
+  std::cout << label << " render with/without vibrato: meanDiff=" << difference
+            << " peakDiff=" << peakDifference << " rms=" << std::sqrt(energy / frames) << '\n';
+  check(std::sqrt(energy / frames) > 1.0e-4, label + " renders audible output");
+  check(peakDifference > 1.0e-4, label + " renderer actually applies hub vibrato");
+}
+
+void testHardwareLfoRenderer() {
+  using namespace akseq;
+  auto makeBank = [](bool lfo) {
+    play::AkaoBank bank;
+    bank.articulations.resize(1);
+    bank.articulations[0].unityKey = 69;
+    config::GenesisPatch row;
+    row.kind = config::GenesisVoiceKind::Fm;
+    row.hasFm = true;
+    row.sourceChannel = 0;
+    config::FmPatch& p = row.fm;
+    p.algorithm = 0;
+    p.feedback = 0;
+    p.lfoEnabled = lfo;
+    p.lfoRate = 5;  // 9.23 Hz
+    p.pms = lfo ? 7 : 0;
+    p.ams = 0;
+    for (int i = 0; i < 4; ++i) {
+      p.operators[i].mul = 1;
+      p.operators[i].detune = 0;
+      p.operators[i].attackRate = 31;
+      p.operators[i].decayRate = 0;
+      p.operators[i].sustainRate = 0;
+      p.operators[i].sustainLevel = 0;
+      p.operators[i].releaseRate = 15;
+      p.operators[i].totalLevel = i == 3 ? 0 : 127;
+    }
+    bank.genesisPatches.push_back(row);
+    bank.programMap = {0};
+    return bank;
+  };
+  auto makePlan = []() {
+    play::HubSchedule plan;
+    plan.sourceDriver = "genesis";
+    plan.ticksPerQuarter = 48;
+    plan.lengthTicks = 192;
+    hub::HubTempoPoint tempo;
+    tempo.tick = 0;
+    tempo.bpm = 120.0;
+    plan.tempoMap.push_back(tempo);
+    play::ScheduleTrack track;
+    track.id = 0;
+    track.name = "FM";
+    track.voiceKind = "FM";
+    play::ScheduleNote note;
+    note.track = 0;
+    note.startTick = 0;
+    note.durationTicks = 192;
+    note.pitch = 69.0;
+    note.velocity = 1.0;
+    note.program = 0;
+    track.notes.push_back(note);
+    plan.tracks.push_back(track);
+    return plan;
+  };
+  auto render = [&](bool lfo) {
+    play::GenesisRendererConfig config;
+    config.sampleRate = 48000;
+    config.oversample = 2;
+    config.targetDriver = "genesis";
+    const auto bank = makeBank(lfo);
+    play::GenesisRenderer renderer(config, bank);
+    std::string error;
+    check(renderer.configureFromPlan(makePlan(), &error), "hardware LFO renderer configures: " + error);
+    constexpr std::size_t frames = 72000;
+    std::vector<float> left(frames, 0.0f);
+    std::vector<float> right(frames, 0.0f);
+    for (std::size_t at = 0; at < frames; at += 512) {
+      renderer.render(left.data() + at, right.data() + at, std::min<std::size_t>(512, frames - at));
+    }
+    return left;
+  };
+  auto frequencyRatio = [](const std::vector<float>& audio) {
+    double low = 1e9;
+    double high = 0.0;
+    constexpr std::size_t start = 9600;  // skip the attack
+    constexpr std::size_t window = 2048;
+    for (std::size_t at = start; at + window <= audio.size(); at += window) {
+      int crossings = 0;
+      for (std::size_t i = at + 1; i < at + window; ++i) {
+        if (audio[i - 1] <= 0.0f && audio[i] > 0.0f) ++crossings;
+      }
+      if (crossings < 4) continue;
+      const double hz = static_cast<double>(crossings) * 48000.0 / static_cast<double>(window);
+      low = std::min(low, hz);
+      high = std::max(high, hz);
+    }
+    return low > 0.0 ? high / low : 0.0;
+  };
+  const double offRatio = frequencyRatio(render(false));
+  const double onRatio = frequencyRatio(render(true));
+  std::cout << "hardware LFO frequency window ratio: off=" << offRatio << " on=" << onRatio << '\n';
+  check(offRatio > 0.0 && offRatio < 1.08, "fixed-pitch FM renderer is steady without hardware LFO");
+  check(onRatio > offRatio * 1.05, "YM2612 hardware LFO phase advances and modulates pitch");
+}
+
+}  // namespace
+
+int main() {
+  const std::string dir = AKSEQ_SOR_DIR;
+  const std::string sor1Path =
+      dir + "/1/Bare Knuckle - Ikari no Tekken ~ Streets of Rage (World) (Rev A).md";
+  const std::string sor2Path = dir + "/2/Streets of Rage 2 (USA).md";
+  const std::string sor3Path = dir + "/3/Streets of Rage 3 (USA).md";
+  const auto sor1 = readFile(sor1Path);
+  if (sor1.empty()) {
+    std::cout << "SKIP: SoR1 ROM not present at " << sor1Path << '\n';
+  } else {
+    using namespace akseq::codec::genesis;
+    check(isSor1Rom(sor1), "SoR1 ROM is detected by its MUCOM 68000 driver signature");
+    check(detectSorGame(sor1) == SorGame::Sor1, "detectSorGame identifies SoR1");
+    auto musicIds = sorDriverMusicIds(SorGame::Sor1);
+    auto sfxIds = sorDriverSfxIds(SorGame::Sor1);
+    check(musicIds.size() == 17, "SoR1 exposes 17 music IDs (0x81..0x91)");
+    check(sfxIds.size() == 60, "SoR1 exposes 48 FM/PSG SFX + 12 Z80 DAC effects (0xA0..0xDB)");
+
+    SorDriverRunReport report;
+    auto imported = importSor1DriverSound(sor1, 0x81, 4.0, &report);
+    check(imported.ok(), "SoR1 music 0x81 runs from the original driver: " + imported.error.detail);
+    if (imported.ok()) {
+      std::cout << "SoR1 0x81: updates=" << report.updates
+                << " fm=" << report.fmRegisterWrites << " psg=" << report.psgRegisterWrites
+                << " dac=" << report.dacTriggers << " lfo=" << report.lfoEvents
+                << " tracks=" << imported.value.sequence.tracks.size() << '\n';
+      for (std::size_t ti = 0; ti < imported.value.sequence.tracks.size(); ++ti) {
+        const auto& track = imported.value.sequence.tracks[ti];
+        int vibrato = 0;
+        int notes = 0;
+        for (const auto& event : track.events) {
+          if (event.opcode == 0xB4) ++vibrato;
+          if (event.opcode == 0x80) ++notes;
+        }
+        std::cout << "  track " << ti << ": events=" << track.events.size()
+                  << " notes=" << notes << " vibratoArms=" << vibrato << '\n';
+      }
+      check(report.completed && report.updates == 240, "SoR1 driver ran 240 VBlank updates");
+      check(report.fmRegisterWrites > 100 && report.psgRegisterWrites > 0,
+            "SoR1 driver emitted YM2612 and PSG register writes");
+      const std::size_t notes = countNoteEvents(imported.value);
+      check(notes > 0 && imported.value.sequence.noteCount == notes,
+            "SoR1 imported sequence reports its live note count to the editor");
+    }
+    SorDriverRunReport sfxReport;
+    SorDriverRunReport lfoReport;
+    auto lfoSong = importSor1DriverSound(sor1, 0x84, 4.0, &lfoReport);
+    check(lfoSong.ok(), "SoR1 music 0x84 runs from the original driver: " + lfoSong.error.detail);
+    if (lfoSong.ok()) {
+      std::cout << "SoR1 0x84: lfo=" << lfoReport.lfoEvents
+                << " tracks=" << lfoSong.value.sequence.tracks.size() << '\n';
+      check(lfoReport.lfoEvents > 0, "SoR1 0x84 software LFO commands were observed");
+      testVibratoPath("SoR1 0x84", lfoSong.value);
+      int arms = 0;
+      int depths = 0;
+      int offs = 0;
+      for (const auto& track : lfoSong.value.sequence.tracks) {
+        for (const auto& event : track.events) {
+          if (event.opcode == 0xB4) ++arms;
+          if (event.opcode == 0xB5) ++depths;
+          if (event.opcode == 0xB6) ++offs;
+        }
+      }
+      std::cout << "SoR1 0x84 lanes: B4=" << arms << " B5=" << depths << " B6=" << offs << '\n';
+      check(arms > 0 && depths > 0 && offs > 0,
+            "SoR1 software LFO becomes AKAO Vibrato / VibratoDepth / VibratoOff events");
+      akseq::hub::DocumentProjectionOptions projectionOptions;
+      projectionOptions.sourceDriver = "genesis";
+      const auto projected =
+          akseq::hub::projectDocument(lfoSong.value.sequence, &lfoSong.value.bank, projectionOptions);
+      check(projected.projected, "SoR1 0x84 projects to the hub: " + projected.reason);
+      if (projected.projected) {
+        std::size_t hubVibratos = 0;
+        for (const auto& track : projected.score.tracks) hubVibratos += track.vibratos.size();
+        std::cout << "SoR1 0x84 hub vibrato points: " << hubVibratos << '\n';
+        check(hubVibratos > 0, "SoR1 software LFO reaches the hub's vibrato lane");
+        const auto plan = akseq::play::scheduleFromHub(projected.score);
+        akseq::play::GenesisRendererConfig config;
+        config.sampleRate = 48000;
+        config.oversample = 2;
+        config.targetDriver = "genesis";
+        akseq::play::GenesisRenderer renderer(config, lfoSong.value.bank);
+        std::string error;
+        check(renderer.configureFromPlan(plan, &error),
+              "SoR1 0x84 configures the Genesis renderer: " + error);
+        constexpr std::size_t frames = 2 * 48000;
+        std::vector<float> left(frames, 0.0f);
+        std::vector<float> right(frames, 0.0f);
+        for (std::size_t at = 0; at < frames; at += 512) {
+          const std::size_t chunk = std::min<std::size_t>(512, frames - at);
+          renderer.render(left.data() + at, right.data() + at, chunk);
+        }
+        double energy = 0.0;
+        bool finite = true;
+        for (std::size_t i = 0; i < frames; ++i) {
+          finite = finite && std::isfinite(left[i]) && std::isfinite(right[i]);
+          energy += static_cast<double>(left[i]) * left[i];
+        }
+        const double rms = std::sqrt(energy / static_cast<double>(frames));
+        std::cout << "SoR1 0x84 render: rms=" << rms << " finite=" << finite << '\n';
+        check(finite && rms > 1.0e-4, "SoR1 0x84 renders finite audible output");
+      }
+    }
+    auto sfx = importSor1DriverSound(sor1, 0xA0, 1.0, &sfxReport);
+    check(sfx.ok(), "SoR1 FM/PSG SFX 0xA0 runs from the original driver: " + sfx.error.detail);
+    if (sfx.ok()) {
+      std::cout << "SoR1 0xA0: updates=" << sfxReport.updates
+                << " fm=" << sfxReport.fmRegisterWrites << " psg=" << sfxReport.psgRegisterWrites
+                << " tracks=" << sfx.value.sequence.tracks.size() << '\n';
+      check(sfxReport.fmRegisterWrites + sfxReport.psgRegisterWrites > 0,
+            "SoR1 SFX 0xA0 emitted chip writes");
+    }
+    SorDriverRunReport dacReport;
+    auto dac = importSor1DriverSound(sor1, 0xD0, 1.0, &dacReport);
+    check(dac.ok(), "SoR1 Z80 DAC SFX 0xD0 runs from the original driver: " + dac.error.detail);
+    if (dac.ok()) {
+      std::cout << "SoR1 0xD0: triggers=" << dacReport.dacTriggers
+                << " samples=" << dacReport.dacSamples
+                << " tracks=" << dac.value.sequence.tracks.size() << '\n';
+      check(dacReport.dacTriggers == 1, "SoR1 0xD0 triggers exactly one Z80 sample");
+      check(dacReport.dacSamples == 1, "SoR1 0xD0 decodes one real sample row");
+    }
+  }
+  const auto sor2 = readFile(sor2Path);
+  if (sor2.empty()) {
+    std::cout << "SKIP: SoR2 ROM not present at " << sor2Path << '\n';
+  } else {
+    using namespace akseq::codec::genesis;
+    check(isSor2Rom(sor2), "SoR2 ROM is detected by its Mucom-MD 0.85 driver marker");
+    check(detectSorGame(sor2) == SorGame::Sor2, "detectSorGame identifies SoR2");
+    check(sorDriverMusicIds(SorGame::Sor2).size() == 26,
+          "SoR2 exposes 26 playable music commands (0x100..0x11B minus empty 0x10C/0x110)");
+    check(sorDriverSfxIds(SorGame::Sor2).size() == 107,
+          "SoR2 exposes its DAC, FM and PSG SFX command rows");
+    SorDriverRunReport report;
+    auto imported = importSor2DriverSound(sor2, 0x100, 4.0, &report);
+    std::cout << "SoR2 0x100 run: updates=" << report.updates
+              << " fm=" << report.fmRegisterWrites << " psg=" << report.psgRegisterWrites
+              << " dac=" << report.dacTriggers << " lfo=" << report.lfoEvents
+              << " captured=" << report.capturedSamples << '\n';
+    check(imported.ok(), "SoR2 music 0x100 runs from the original driver: " + imported.error.detail);
+    if (imported.ok()) {
+      const std::size_t notes = countNoteEvents(imported.value);
+      check(notes > 0 && imported.value.sequence.noteCount == notes,
+            "SoR2 imported sequence reports its live note count to the editor");
+      std::cout << "SoR2 0x100: updates=" << report.updates
+                << " fm=" << report.fmRegisterWrites << " psg=" << report.psgRegisterWrites
+                << " dac=" << report.dacTriggers << " lfo=" << report.lfoEvents
+                << " tracks=" << imported.value.sequence.tracks.size() << '\n';
+      check(report.updates == 240, "SoR2 driver ran 240 VBlank updates");
+      check(report.fmRegisterWrites > 100 && report.psgRegisterWrites > 0,
+            "SoR2 driver emitted YM2612 and PSG register writes");
+      check(!imported.value.sequence.tracks.empty(), "SoR2 music decodes to playable tracks");
+      testVibratoPath("SoR2 0x100", imported.value);
+    }
+    SorDriverRunReport fmReport;
+    auto fm = importSor2DriverSound(sor2, 0x420, 1.0, &fmReport);
+    check(fm.ok(), "SoR2 FM SFX 0x420 runs: " + fm.error.detail);
+    if (fm.ok()) {
+      std::cout << "SoR2 0x420: fm=" << fmReport.fmRegisterWrites
+                << " psg=" << fmReport.psgRegisterWrites
+                << " tracks=" << fm.value.sequence.tracks.size() << '\n';
+      check(fmReport.fmRegisterWrites + fmReport.psgRegisterWrites > 0,
+            "SoR2 FM SFX 0x420 emitted chip writes");
+    }
+    SorDriverRunReport dacReport;
+    auto dac = importSor2DriverSound(sor2, 0x208, 1.0, &dacReport);
+    check(dac.ok(), "SoR2 DAC SFX 0x208 runs: " + dac.error.detail);
+    if (dac.ok()) {
+      std::cout << "SoR2 0x208: triggers=" << dacReport.dacTriggers
+                << " samples=" << dacReport.dacSamples
+                << " tracks=" << dac.value.sequence.tracks.size() << '\n';
+      check(dacReport.dacTriggers >= 1 && dacReport.dacSamples >= 1,
+            "SoR2 DAC SFX 0x208 maps a whole game sample");
+    }
+    SorDriverRunReport psgReport;
+    auto psg = importSor2DriverSound(sor2, 0x74C, 1.0, &psgReport);
+    check(psg.ok(), "SoR2 PSG SFX 0x74C runs: " + psg.error.detail);
+    if (psg.ok()) {
+      std::cout << "SoR2 0x74C: fm=" << psgReport.fmRegisterWrites
+                << " psg=" << psgReport.psgRegisterWrites
+                << " tracks=" << psg.value.sequence.tracks.size() << '\n';
+      check(psgReport.fmRegisterWrites + psgReport.psgRegisterWrites > 0,
+            "SoR2 PSG SFX 0x74C emitted chip writes");
+    }
+  }
+  const auto sor3 = readFile(sor3Path);
+  if (sor3.empty()) {
+    std::cout << "SKIP: SoR3 ROM not present at " << sor3Path << '\n';
+  } else {
+    using namespace akseq::codec::genesis;
+    check(isSor3Rom(sor3), "SoR3 ROM is detected by its Ancient Music Driver marker");
+    check(detectSorGame(sor3) == SorGame::Sor3, "detectSorGame identifies SoR3");
+    check(sorDriverMusicIds(SorGame::Sor3).size() == 36,
+          "SoR3 exposes 36 music commands (0x100..0x123)");
+    check(sorDriverSfxIds(SorGame::Sor3).size() == 136,
+          "SoR3 exposes its DAC, 0x300 and 0x400 SFX command rows");
+    SorDriverRunReport report;
+    auto imported = importSor3DriverSound(sor3, 0x100, 4.0, &report);
+    std::cout << "SoR3 0x100 run: updates=" << report.updates
+              << " fm=" << report.fmRegisterWrites << " psg=" << report.psgRegisterWrites
+              << " lfo=" << report.lfoEvents << '\n';
+    check(imported.ok(), "SoR3 music 0x100 runs from the original driver: " + imported.error.detail);
+    if (imported.ok()) {
+      const std::size_t notes = countNoteEvents(imported.value);
+      check(notes > 0 && imported.value.sequence.noteCount == notes,
+            "SoR3 imported sequence reports its live note count to the editor");
+      std::cout << "SoR3 0x100: tracks=" << imported.value.sequence.tracks.size() << '\n';
+      check(report.updates == 288, "SoR3 driver ran 288 ticks (72 Hz for 4 s)");
+      check(report.fmRegisterWrites > 100 && report.psgRegisterWrites > 0,
+            "SoR3 driver emitted YM2612 and PSG register writes");
+    }
+    SorDriverRunReport lfoReport;
+    auto lfoSong = importSor3DriverSound(sor3, 0x101, 4.0, &lfoReport);
+    check(lfoSong.ok(), "SoR3 music 0x101 runs from the original driver: " + lfoSong.error.detail);
+    if (lfoSong.ok()) {
+      std::cout << "SoR3 0x101: lfo=" << lfoReport.lfoEvents
+                << " tracks=" << lfoSong.value.sequence.tracks.size() << '\n';
+      check(lfoReport.lfoEvents > 0, "SoR3 0x101 software LFO commands were observed");
+      testVibratoPath("SoR3 0x101", lfoSong.value);
+    }
+    SorDriverRunReport sfxReport;
+    auto sfx = importSor3DriverSound(sor3, 0x340, 1.0, &sfxReport);
+    check(sfx.ok(), "SoR3 SFX 0x340 runs: " + sfx.error.detail);
+    if (sfx.ok()) {
+      std::cout << "SoR3 0x340: fm=" << sfxReport.fmRegisterWrites
+                << " psg=" << sfxReport.psgRegisterWrites
+                << " tracks=" << sfx.value.sequence.tracks.size() << '\n';
+      check(sfxReport.fmRegisterWrites + sfxReport.psgRegisterWrites > 0,
+            "SoR3 SFX 0x340 emitted chip writes");
+    }
+    SorDriverRunReport sfx400Report;
+    auto sfx400 = importSor3DriverSound(sor3, 0x4A0, 1.0, &sfx400Report);
+    check(sfx400.ok(), "SoR3 SFX 0x4A0 runs: " + sfx400.error.detail);
+    if (sfx400.ok()) {
+      std::cout << "SoR3 0x4A0: fm=" << sfx400Report.fmRegisterWrites
+                << " psg=" << sfx400Report.psgRegisterWrites
+                << " tracks=" << sfx400.value.sequence.tracks.size() << '\n';
+      check(sfx400Report.fmRegisterWrites + sfx400Report.psgRegisterWrites > 0,
+            "SoR3 SFX 0x4A0 emitted chip writes");
+    }
+    SorDriverRunReport dacReport;
+    auto dac = importSor3DriverSound(sor3, 0x202, 1.0, &dacReport);
+    std::cout << "SoR3 0x202 run: fm=" << dacReport.fmRegisterWrites
+              << " psg=" << dacReport.psgRegisterWrites
+              << " dacTriggers=" << dacReport.dacTriggers
+              << " dacWrites=" << dacReport.dacRegisterWrites << '\n';
+    check(dac.ok(), "SoR3 DAC SFX 0x202 runs: " + dac.error.detail);
+    if (dac.ok()) {
+      check(dacReport.dacTriggers >= 1, "SoR3 DAC SFX 0x202 reaches the Z80 sample loader");
+      check(dacReport.dacSamples >= 1, "SoR3 DAC SFX 0x202 decodes a real PCM sample row");
+      check(dacReport.dacRegisterWrites > 100, "SoR3 Z80 played the DAC sample through register 0x2A");
+    }
+  }
+  const std::string sweepMode = envValue("AKSEQ_SOR_SWEEP");
+  testHardwareLfoRenderer();
+  if (!sweepMode.empty()) {
+    using namespace akseq::codec::genesis;
+    struct RomFile {
+      SorGame game;
+      std::vector<std::uint8_t> rom;
+    };
+    const std::vector<RomFile> roms{{SorGame::Sor1, sor1}, {SorGame::Sor2, sor2}, {SorGame::Sor3, sor3}};
+    const std::string& mode = sweepMode;
+    int passed = 0;
+    int total = 0;
+    for (const RomFile& entry : roms) {
+      if (entry.rom.empty()) continue;
+      const auto music = sorDriverMusicIds(entry.game);
+      const auto sfx = sorDriverSfxIds(entry.game);
+      const bool musicMode = mode == "music";
+      const auto& ids = musicMode ? music : sfx;
+      for (int id : ids) {
+        ++total;
+        SorDriverRunReport report;
+        auto imported = importSorDriverSound(entry.rom, entry.game, id, musicMode ? 4.0 : 1.0, &report);
+        std::size_t notes = 0;
+        if (imported.ok()) {
+          for (const auto& track : imported.value.sequence.tracks) {
+            for (const auto& event : track.events) {
+              if (event.opcode == 0x80) ++notes;
+            }
+          }
+        }
+        const int gameNumber = static_cast<int>(entry.game);
+        std::cout << "sweep game=" << gameNumber << " id=0x" << std::hex << id << std::dec
+                  << " ok=" << (imported.ok() ? 1 : 0) << " notes=" << notes
+                  << " tracks=" << (imported.ok() ? imported.value.sequence.tracks.size() : 0)
+                  << " lfo=" << report.lfoEvents << " dac=" << report.dacTriggers
+                  << " loop=" << (report.looped ? 1 : 0) << " loopSamples="
+                  << (report.loopEndSample - report.loopStartSample);
+        if (!imported.ok()) {
+          std::cout << " error=\"" << imported.error.detail << "\"";
+        } else if (notes > 0 || report.dacTriggers > 0) {
+          ++passed;
+        }
+        std::cout << '\n';
+      }
+    }
+    std::cout << "sweep: " << passed << " / " << total << " ids produced notes or samples\n";
+  }
+  const std::string loopProbe = envValue("AKSEQ_SOR_LOOP");
+  if (!loopProbe.empty()) {
+    using namespace akseq::codec::genesis;
+    const double seconds = std::max(1.0, std::atof(loopProbe.c_str()));
+    const std::vector<std::pair<SorGame, std::vector<std::uint8_t>>> roms{
+        {SorGame::Sor1, sor1}, {SorGame::Sor2, sor2}, {SorGame::Sor3, sor3}};
+    for (const auto& [game, rom] : roms) {
+      if (rom.empty()) continue;
+      const auto ids = sorDriverMusicIds(game);
+      if (ids.empty()) continue;
+      SorDriverRunReport report;
+      auto imported = importSorDriverSound(rom, game, ids.front(), seconds, &report);
+      std::cout << "loop probe game=" << static_cast<int>(game) << " id=0x" << std::hex
+                << ids.front() << std::dec << " ok=" << (imported.ok() ? 1 : 0)
+                << " looped=" << (report.looped ? 1 : 0) << " start=" << report.loopStartSample
+                << " end=" << report.loopEndSample
+                << " length=" << (report.loopEndSample - report.loopStartSample)
+                << " updates=" << report.updates << '\n';
+    }
+  }
+  std::cout << "sor_driver: " << (checks - failures) << " / " << checks << " checks passed\n";
+  return failures == 0 ? 0 : 1;
+}

@@ -91,6 +91,7 @@
 #include "akseq/codec/genesis/sonic3_driver.h"  // execute Sonic 3's literal-upload SMPS Z80 Type 2 driver
 #include "akseq/codec/genesis/sonic_chaotix_driver.h"  // execute Chaotix's original Z80 driver + PWM FIFO
 #include "akseq/codec/genesis/sonic_cd_pcm_driver.h"  // execute Sonic CD's original SMPS-PCM 68k driver
+#include "akseq/codec/genesis/sor_driver.h"  // Streets of Rage 1-3 original music/SFX drivers
 #include "akseq/codec/psx/disc_image.h"            // read SNCBNK*.BIN banks from a Sonic CD ISO
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/effect_nodes.h"
@@ -21001,26 +21002,41 @@ void MainWindow::previewPlaySongImpl(int row) {
     const bool sonic2 = akseq::codec::genesis::isSonic2Rom(sonicRom);
     const bool sonic3 = akseq::codec::genesis::isSonic3Rom(sonicRom);
     const bool chaotix = akseq::codec::genesis::isChaotixRom(sonicRom);
-    if (!sonic1 && !sonic2 && !sonic3 && !chaotix) {
+    const auto sorGame = akseq::codec::genesis::detectSorGame(sonicRom);
+    if (!sonic1 && !sonic2 && !sonic3 && !chaotix && !sorGame) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       return false;
     }
     // A Folder-mode `.md` row has no catalogue row behind it, so the family's first music id is the default.
     // The picker always supplies the chosen row's id.
-    const int soundId =
-        requestedSoundId >= 0 ? requestedSoundId : ((sonic3 || chaotix) ? 0x01 : 0x81);
-    const bool music = chaotix ? (soundId >= 0x01 && soundId <= 0x29)
-                               : sonic3 ? (soundId >= 0x01 && soundId <= 0x32)
-                                        : (soundId >= 0x81 && soundId < 0xA0);
+    int soundId = requestedSoundId;
+    bool music = false;
+    if (sorGame) {
+      const auto musicIds = akseq::codec::genesis::sorDriverMusicIds(*sorGame);
+      music = std::find(musicIds.begin(), musicIds.end(), soundId) != musicIds.end();
+      if (soundId < 0) {
+        soundId = musicIds.empty() ? 0 : musicIds.front();
+        music = !musicIds.empty();
+      }
+    } else {
+      soundId = requestedSoundId >= 0 ? requestedSoundId : ((sonic3 || chaotix) ? 0x01 : 0x81);
+      music = chaotix ? (soundId >= 0x01 && soundId <= 0x29)
+                      : sonic3 ? (soundId >= 0x01 && soundId <= 0x32)
+                               : (soundId >= 0x81 && soundId < 0xA0);
+    }
     akseq::codec::genesis::Sonic1DriverRunReport runReport;
-    auto imported = chaotix ? akseq::codec::genesis::importChaotixDriverSound(
-        sonicRom, soundId, music ? 300.0 : 4.0, &runReport)
-                            : sonic3 ? akseq::codec::genesis::importSonic3DriverSound(
-                                  sonicRom, soundId, music ? 300.0 : 4.0, &runReport)
-                                     : sonic2 ? akseq::codec::genesis::importSonic2DriverSound(
-                                           sonicRom, soundId, music ? 300.0 : 4.0, &runReport)
-                                              : akseq::codec::genesis::importSonic1DriverSound(
-                                                    sonicRom, soundId, music ? 300.0 : 4.0, &runReport);
+    auto imported = sorGame ? akseq::codec::genesis::importSorDriverSound(
+                                  sonicRom, *sorGame, soundId, music ? 300.0 : 4.0)
+                            : chaotix ? akseq::codec::genesis::importChaotixDriverSound(
+                                            sonicRom, soundId, music ? 300.0 : 4.0, &runReport)
+                                      : sonic3 ? akseq::codec::genesis::importSonic3DriverSound(
+                                                     sonicRom, soundId, music ? 300.0 : 4.0, &runReport)
+                                               : sonic2 ? akseq::codec::genesis::importSonic2DriverSound(
+                                                              sonicRom, soundId, music ? 300.0 : 4.0,
+                                                              &runReport)
+                                                        : akseq::codec::genesis::importSonic1DriverSound(
+                                                              sonicRom, soundId, music ? 300.0 : 4.0,
+                                                              &runReport);
     if (!imported.ok()) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       return false;
@@ -24071,15 +24087,13 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
         // cancelling the Open modal does, because closing it stops the preview through the same
         // `stopSongListPreview`. Read from TRANSPORT, not from the feeder's inputs, so the strip the user
         // watches is what is asserted.
-        // Throttle VU meter polling to ~62.5 Hz (every 2nd 8 ms tick) so 125 Hz playhead smoothness
-    // does not force unnecessary meter repaints during UI interactions and window moves.
-    if ((++meterPollDivider_ & 1) == 0) updateChannelMeters();  // while the sandbox is still playing
+        // This check has no event-loop ticks between target changes, so feed the strip directly
+        // instead of depending on the playback timer's polling phase.
+        updateChannelMeters();  // while the sandbox is still playing
         const int stripCellsDuring = transport_ != nullptr ? transport_->channelStripCellCount() : -1;
         const int stripModeDuring = transport_ != nullptr ? transport_->systemProfileModeForCheck() : -1;
         stopSongListPreview();
-        // Throttle VU meter polling to ~62.5 Hz (every 2nd 8 ms tick) so 125 Hz playhead smoothness
-    // does not force unnecessary meter repaints during UI interactions and window moves.
-    if ((++meterPollDivider_ & 1) == 0) updateChannelMeters();  // the first feed after the stop: the restore runs here
+        updateChannelMeters();  // the first feed after the stop: the restore runs here
         const int stripCellsAfter = transport_ != nullptr ? transport_->channelStripCellCount() : -1;
         const int stripModeAfter = transport_ != nullptr ? transport_->systemProfileModeForCheck() : -1;
         const std::string target(testCase.target);
@@ -24590,6 +24604,16 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
       {"sonic3-sfx", "Sonic123Gen/s3/Sonic The Hedgehog 3 (USA).md", 0x33, "genesis"},
       {"chaotix-sfx", "Sonic123Gen/kc/Chaotix ~ Knuckles' Chaotix (Japan, USA).32x", 0x2A,
        "genesis32x"},
+      {"sor1-fm-sfx", "SoR123/1/Bare Knuckle - Ikari no Tekken ~ Streets of Rage (World) (Rev A).md",
+       0xA0, "genesis"},
+      {"sor1-dac-sfx", "SoR123/1/Bare Knuckle - Ikari no Tekken ~ Streets of Rage (World) (Rev A).md",
+       0xD0, "genesis"},
+      {"sor2-fm-sfx", "SoR123/2/Streets of Rage 2 (USA).md", 0x420, "genesis"},
+      {"sor2-dac-sfx", "SoR123/2/Streets of Rage 2 (USA).md", 0x208, "genesis"},
+      {"sor2-psg-sfx", "SoR123/2/Streets of Rage 2 (USA).md", 0x74C, "genesis"},
+      {"sor3-fm-sfx", "SoR123/3/Streets of Rage 3 (USA).md", 0x340, "genesis"},
+      {"sor3-psg-sfx", "SoR123/3/Streets of Rage 3 (USA).md", 0x4A0, "genesis"},
+      {"sor3-dac-sfx", "SoR123/3/Streets of Rage 3 (USA).md", 0x202, "genesis"},
   };
   for (const SonicRomSfxCase& testCase : romSfxCases) {
     if (!std::filesystem::exists(testCase.romPath)) continue;
@@ -39289,6 +39313,109 @@ bool MainWindow::openChaotixRom(const QString& path, QString* error) {
   return loadChaotixDriverSound(rom, pickedSoundId, path, error);
 }
 
+bool MainWindow::loadSorDriverSound(const std::vector<std::uint8_t>& rom, int gameNumber,
+                                    int soundId, const QString& path, QString* error) {
+  playback_.clearSdspMaterialForOpen();
+  if (gameNumber < 1 || gameNumber > 3) {
+    if (error != nullptr) *error = QStringLiteral("Streets of Rage ROM: unknown game");
+    return false;
+  }
+  const auto game = static_cast<akseq::codec::genesis::SorGame>(gameNumber);
+  const auto musicIds = akseq::codec::genesis::sorDriverMusicIds(game);
+  const bool music = std::find(musicIds.begin(), musicIds.end(), soundId) != musicIds.end();
+  akseq::codec::genesis::SorDriverRunReport report;
+  auto imported = akseq::codec::genesis::importSorDriverSound(
+      rom, game, soundId, music ? 300.0 : 4.0, &report);
+  if (!imported.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Streets of Rage original driver: %1")
+                   .arg(QString::fromStdString(imported.error.detail));
+    }
+    return false;
+  }
+  std::vector<std::uint8_t> bytes = rom;
+  return adoptImportedSong(imported, bytes, error, path, QFileInfo(path).fileName(),
+                           music ? QStringLiteral("genesis-driver")
+                                 : QStringLiteral("genesis-driver-sfx"));
+}
+
+bool MainWindow::openSorRom(const QString& path, QString* error) {
+  const std::filesystem::path fsPath = akseq::ui::songPath(path);
+  std::vector<std::uint8_t> rom;
+  if (!akseq::play::readFileBytes(fsPath, rom) || rom.empty()) {
+    if (error != nullptr) *error = QStringLiteral("read: cannot read %1").arg(path);
+    return false;
+  }
+  const auto detected = akseq::codec::genesis::detectSorGame(rom);
+  if (!detected) {
+    if (error != nullptr) *error = QStringLiteral("Streets of Rage ROM: no known sound driver signature");
+    return false;
+  }
+  const auto game = *detected;
+  const int gameNumber = static_cast<int>(game);
+  const char* gameLabel = game == akseq::codec::genesis::SorGame::Sor1 ? "Streets of Rage"
+                          : game == akseq::codec::genesis::SorGame::Sor2 ? "Streets of Rage 2"
+                                                                         : "Streets of Rage 3";
+  akseq::collection::SongCatalog catalog;
+  catalog.driverId = "genesis";
+  catalog.sourceName = std::string(gameLabel) + " (Sega Mega Drive)";
+  int musicNumber = 0;
+  for (int id : akseq::codec::genesis::sorDriverMusicIds(game)) {
+    akseq::collection::CatalogSong song;
+    song.kind = akseq::collection::SongKind::Music;
+    char title[96];
+    std::snprintf(title, sizeof(title), "%s Music %02d (0x%02X)", gameLabel, ++musicNumber, id);
+    song.title = title;
+    song.sourceIndex = id;
+    song.verified = true;
+    song.sourceDriverId = "genesis";
+    catalog.music.push_back(std::move(song));
+  }
+  int sfxNumber = 0;
+  for (int id : akseq::codec::genesis::sorDriverSfxIds(game)) {
+    akseq::collection::CatalogSong song;
+    song.kind = akseq::collection::SongKind::SoundEffect;
+    char title[96];
+    std::snprintf(title, sizeof(title), "%s SFX %02d (0x%03X)", gameLabel, ++sfxNumber, id);
+    song.title = title;
+    song.sourceIndex = id;
+    song.verified = true;
+    song.sourceDriverId = "genesis";
+    catalog.soundEffects.push_back(std::move(song));
+  }
+  if (catalog.empty()) {
+    if (error != nullptr) *error = QStringLiteral("Streets of Rage ROM: the sound catalogue returned no rows");
+    return false;
+  }
+  int pickedSoundId = catalog.music.empty() ? catalog.soundEffects.front().sourceIndex
+                                            : catalog.music.front().sourceIndex;
+  if (!suppressModals_) {
+    stopSongListPreview();
+    akseq::ui::SongListDialog dialog(theme_, akseq::ui::SongListDialog::Mode::Rom, this);
+    dialog.setCatalogSongs(catalog, akseq::ui::SongListDialog::Mode::Rom, {}, "genesis", 0, 0, {}, fsPath);
+    const auto previewSelected = [this, &dialog](int row) {
+      previewPlaySong(row);
+      dialog.setPreviewStatus(playback_.isSandboxPlaying());
+    };
+    connect(&dialog, &akseq::ui::SongListDialog::songSelected, this, previewSelected);
+    connect(&dialog, &akseq::ui::SongListDialog::previewPlayRequested, this, previewSelected);
+    connect(&dialog, &akseq::ui::SongListDialog::previewStopRequested, this, [this, &dialog]() {
+      stopSongListPreview();
+      dialog.setPreviewStatus(false);
+    });
+    activeSongListDialog_ = &dialog;
+    const int result = dialog.exec();
+    activeSongListDialog_ = nullptr;
+    if (result != QDialog::Accepted) return false;
+    const akseq::collection::CatalogSong* selected = dialog.selectedSong();
+    if (selected == nullptr) return false;
+    pickedSoundId = selected->sourceIndex;
+    stopSongListPreview();
+  }
+  songFolderFilePath_ = akseq::ui::pathText(fsPath);
+  return loadSorDriverSound(rom, gameNumber, pickedSoundId, path, error);
+}
+
 bool MainWindow::loadSonicCdPcmSound(const std::filesystem::path& isoPath, int bankIndex,
                                      int soundId, const QString& path, QString* error) {
   playback_.clearSdspMaterialForOpen();
@@ -39397,6 +39524,7 @@ bool MainWindow::openSonic1Rom(const QString& path, QString* error) {
     if (error != nullptr) *error = QStringLiteral("read: cannot read %1").arg(path);
     return false;
   }
+  if (akseq::codec::genesis::detectSorGame(rom)) return openSorRom(path, error);
   if (akseq::codec::genesis::isChaotixRom(rom)) return openChaotixRom(path, error);
   if (akseq::codec::genesis::isSonic2Rom(rom)) return openSonic2Rom(path, error);
   if (akseq::codec::genesis::isSonic3Rom(rom)) return openSonic3Rom(path, error);

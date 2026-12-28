@@ -300,6 +300,10 @@ Every factual claim in this dossier is tagged, because the difference between "t
 - **[251](251-sonic-family-rom-research.md)** — Sonic 1/2/3, Knuckles' Chaotix and Sonic
   CD original-driver ROM/ISO notes, SMPS flag families, true DAC/PWM/RF5C164 sample extraction,
   SFX catalogues and CDA/Streamed rules.
+- **[253](253-streets-of-rage-rom-driver.md)** — Streets of Rage 1–3 original-driver
+  ROM support: MUCOM/Mucom-MD/Ancient driver entry points, music and SFX IDs,
+  software and YM2612 hardware LFO handling, PSG vibrato, DAC sample tables,
+  full-song loops and verification.
 
 ## Konami SNES family
 

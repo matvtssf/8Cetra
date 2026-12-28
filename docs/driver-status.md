@@ -11,13 +11,17 @@ Updated 2026-12-19: condensed the status text and moved Mega Man X, X2 and X3 in
 Updated 2026-12-20: Parasite Eve targets FF9 and Xenogears targets its own xgpsx playback driver (capability audit, docs/247).
 Updated 2026-12-22: added Star Wars: Rogue Squadron (Factor 5 MusyX) under Nintendo 64.
 Updated 2026-12-23: added The Legend of Zelda: A Link to the Past (N-SPC ROM + 116 multi-voice SFX) and fixed Super Metroid / ALttP / SMW N-SPC tempo laws.
-Updated 2026-12-27: added the Sega Mega Drive / Sega CD / 32X family — Sonic 1/2/3 & Knuckles, Knuckles' Chaotix, Sonic CD ISO and Genesis VGM/VGZ. The 32X VU strip is 14 cells (6 FM + 4 PSG + 4 PWM).
+Updated 2026-12-27: added the Sega Mega Drive / Sega CD / 32X family — Sonic 1/2/3 & Knuckles, Knuckles' Chaotix, Sonic CD ISO and Genesis VGM/VGZ — and the original-driver Streets of Rage 1–3 music/SFX catalogues with software/hardware LFO and PSG vibrato support. The 32X VU strip is 14 cells (6 FM + 4 PSG + 4 PWM).
 
 ## Sega Mega Drive / Sega CD / 32X
 
 ### Sonic the Hedgehog / Sonic the Hedgehog 2 / Sonic 3 & Knuckles — ソニック・ザ・ヘッジホッグ / 2 / 3 & ナックルズ
 en: working. `.md` ROMs execute their original 68k/Z80 SMPS drivers; music and SFX catalogues preview in the modal. True game DAC samples are imported from the ROM (Sonic 1 Kick/Snare/Timpani, Sonic 2's seven DAC samples, Sonic 3 banked DAC ids), not captured YM2612 writes. Songs capture their full loop with an explicit 4/4 meter; PSG noise uses the hardware SN76489 clock. Open: full listening audit of every song and effect.
 ja: 動作します。`.md` ROM の元の 68k/Z80 SMPS ドライバーを実行し、曲と効果音のカタログをモーダルでプレビューします。実ゲームの DAC サンプル（Sonic 1 の Kick/Snare/Timpani、Sonic 2 の 7 つの DAC サンプル、Sonic 3 のバンク付き DAC ID）を ROM から取り込み、YM2612 の生書き込みは使いません。曲はループ全体を捕捉し 4/4 拍子を明示、PSG ノイズは実機 SN76489 のクロックを使用。残項目: 全曲・全効果音の聴き比べ監査。
+
+### Streets of Rage / Streets of Rage 2 / Streets of Rage 3 — ベア・ナックル 怒りの鉄拳 / ストリート・オブ・レイジ 2 / ストリート・オブ・レイジ 3
+en: working. `.md` ROMs execute their original MUCOM 68000, Mucom-MD 0.85 and Ancient Music Driver 1.00 code, including the Z80 DAC/PCM sides, to import their music and game SFX catalogues. Software pitch LFOs become hub vibrato for FM and PSG, the YM2612 hardware LFO is applied, and DAC samples and full-song loops come from the ROM tables. Open: a listening audit of every song and effect.
+ja: 動作します。`.md` ROM の元の MUCOM 68000、Mucom-MD 0.85、Ancient Music Driver 1.00（Z80 の DAC/PCM 側を含む）を実行し、曲と効果音のカタログを取り込みます。ソフトウェアのピッチ LFO を FM と PSG のハブ・ビブラートに変換し、YM2612 のハードウェア LFO を適用、DAC サンプルと全曲ループは ROM のテーブルから取得します。残項目: 全曲・全効果音の聴き比べ監査。
 
 ### Knuckles' Chaotix — カオティクス
 en: working. `.32x` ROM executes its literal Z80 driver; the four 32X PWM voices play whole samples from the ROM table with their own notes, rates (11,000 Hz base), L/R volume and pan — no mixed drum-loop capture. Full-song loops, 4/4 meter and 14 VU cells.

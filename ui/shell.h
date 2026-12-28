@@ -792,6 +792,11 @@ class MainWindow : public QMainWindow {
   bool openChaotixRom(const QString& path, QString* error);
   bool loadChaotixDriverSound(const std::vector<std::uint8_t>& rom, int soundId, const QString& path,
                               QString* error);
+  // Streets of Rage 1-3 / Bare Knuckle: the three original 68000 (and SoR3 Z80)
+  // drivers, their music and their game sound effects.
+  bool openSorRom(const QString& path, QString* error);
+  bool loadSorDriverSound(const std::vector<std::uint8_t>& rom, int gameNumber, int soundId,
+                          const QString& path, QString* error);
   bool openSonicCdIso(const QString& path, QString* error);
   bool loadSonicCdPcmSound(const std::filesystem::path& isoPath, int bankIndex, int soundId,
                            const QString& path, QString* error);

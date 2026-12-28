@@ -62,6 +62,15 @@ constexpr int kAmShift[4] = {8, 3, 1, 0};
 
 double midiToHz(double pitch) noexcept { return 440.0 * std::pow(2.0, (pitch - 69.0) / 12.0); }
 
+double lfoWaveform(int shape, double phase) noexcept {
+  if (shape == 9) {
+    // AKAO triangle starting at zero and rising: 0 -> +1 -> 0 -> -1.
+    return phase < 0.25 ? 4.0 * phase : phase < 0.75 ? 2.0 - 4.0 * phase : 4.0 * phase - 4.0;
+  }
+  if (shape == 1) return phase < 0.5 ? 1.0 : -1.0;
+  return std::sin(2.0 * kPi * phase);
+}
+
 config::FmPatch defaultFmPatch() noexcept {
   config::FmPatch p;
   p.algorithm = 4;
@@ -112,6 +121,12 @@ struct FmRuntime {
   std::int32_t memory = 0;
   double lfoPhase = 0.0;
   double lfoHz = 0.0;
+  double vibratoPhase = 0.0;
+  double vibratoHz = 0.0;
+  double vibratoDepthCents = 0.0;
+  int vibratoShape = 9;
+  bool vibratoActive = false;
+  int vibratoDelaySteps = 0;
   bool released = false;
 };
 
@@ -126,6 +141,12 @@ struct PsgRuntime {
   bool periodicNoise = false;
   double smoothedGain = 0.0;
   bool releasing = false;
+  double vibratoPhase = 0.0;
+  double vibratoHz = 0.0;
+  double vibratoDepthCents = 0.0;
+  int vibratoShape = 9;
+  bool vibratoActive = false;
+  int vibratoDelaySteps = 0;
 };
 
 struct SampleRuntime {
@@ -408,6 +429,19 @@ struct GenesisRenderer::Impl {
     return defaultFmPatch();
   }
 
+  const hub::HubVibrato* vibratoAt(int trackIndex, std::int32_t tick) const noexcept {
+    if (trackIndex < 0 || static_cast<std::size_t>(trackIndex) >= schedule.tracks.size()) {
+      return nullptr;
+    }
+    const ScheduleTrack& track = schedule.tracks[static_cast<std::size_t>(trackIndex)];
+    const hub::HubVibrato* active = nullptr;
+    for (const hub::HubVibrato& point : track.vibratos) {
+      if (point.tick > tick) break;
+      active = &point;
+    }
+    return active;
+  }
+
   void setFmFrequency(FmRuntime& fm, double pitch) {
     const double hz = midiToHz(pitch);
     const double value = hz * 1048576.0 / kYmNativeRate;
@@ -439,6 +473,28 @@ struct GenesisRenderer::Impl {
     rt.fm.memory = 0;
     rt.fm.lfoPhase = 0.0;
     rt.fm.lfoHz = rt.fm.patch.lfoEnabled ? kLfoHz[rt.fm.patch.lfoRate & 7u] : 0.0;
+    rt.fm.vibratoPhase = 0.0;
+    rt.fm.vibratoHz = 0.0;
+    rt.fm.vibratoDepthCents = 0.0;
+    rt.fm.vibratoShape = 9;
+    rt.fm.vibratoActive = false;
+    rt.fm.vibratoDelaySteps = 0;
+    {
+      const hub::HubVibrato* active = vibratoAt(rt.note.trackIndex, rt.note.startTick);
+      if (active != nullptr && active->rateHz > 0.0 && active->depthCents > 0.0) {
+        rt.fm.vibratoActive = true;
+        rt.fm.vibratoHz = active->rateHz;
+        rt.fm.vibratoDepthCents = active->depthCents;
+        rt.fm.vibratoShape = active->shape;
+        const int delayTicks = std::max(0, active->delayTicks);
+        const std::uint64_t startFrame = frameAtTick(rt.note.startTick);
+        const std::uint64_t delayedFrame = frameAtTick(rt.note.startTick + delayTicks);
+        rt.fm.vibratoDelaySteps = static_cast<int>(
+            std::min<std::uint64_t>(delayedFrame > startFrame ? delayedFrame - startFrame : 0,
+                                    1000000000u)) *
+                                  std::clamp(config.oversample, 1, 4);
+      }
+    }
     setFmFrequency(rt.fm, rt.note.pitch);
     for (std::size_t i = 0; i < 4; ++i) {
       rt.fm.op[i].phase = 0.0;
@@ -491,6 +547,25 @@ struct GenesisRenderer::Impl {
       rt.psg.lfsr = 0x8000;
       rt.psg.smoothedGain = 0.0;
       rt.psg.releasing = false;
+      rt.psg.vibratoPhase = 0.0;
+      rt.psg.vibratoHz = 0.0;
+      rt.psg.vibratoDepthCents = 0.0;
+      rt.psg.vibratoShape = 9;
+      rt.psg.vibratoActive = false;
+      rt.psg.vibratoDelaySteps = 0;
+      if (const hub::HubVibrato* active = vibratoAt(note.trackIndex, note.startTick);
+          active != nullptr && active->rateHz > 0.0 && active->depthCents > 0.0) {
+        rt.psg.vibratoActive = true;
+        rt.psg.vibratoHz = active->rateHz;
+        rt.psg.vibratoDepthCents = active->depthCents;
+        rt.psg.vibratoShape = active->shape;
+        const int delayTicks = std::max(0, active->delayTicks);
+        const std::uint64_t startFrame = frameAtTick(note.startTick);
+        const std::uint64_t delayedFrame = frameAtTick(note.startTick + delayTicks);
+        rt.psg.vibratoDelaySteps = static_cast<int>(
+            std::min<std::uint64_t>(delayedFrame > startFrame ? delayedFrame - startFrame : 0,
+                                    1000000000u));
+      }
     } else {
       rt.sample.row = note.row;
       rt.sample.position = 0.0;
@@ -621,13 +696,40 @@ struct GenesisRenderer::Impl {
 
   std::int32_t fmSample(SlotRuntime& rt, int& amOffset) noexcept {
     FmRuntime& fm = rt.fm;
+    const double hostSteps = static_cast<double>(config.sampleRate) *
+                             static_cast<double>(std::max(1, config.oversample));
+    if (fm.lfoHz > 0.0) {
+      fm.lfoPhase += fm.lfoHz / hostSteps;
+      if (fm.lfoPhase >= 1.0) fm.lfoPhase -= std::floor(fm.lfoPhase);
+    }
     const double tri = 1.0 - 4.0 * std::abs(fm.lfoPhase - 0.5);  // -1..+1
     const double tri01 = 0.5 + 0.5 * tri;
     amOffset = fm.patch.ams == 0 ? 0 : (static_cast<int>(tri01 * 127.0) >> kAmShift[fm.patch.ams & 3u]);
-    const double pmFactor =
+    const double hardwarePmFactor =
         (fm.patch.lfoEnabled && fm.patch.pms != 0)
             ? std::pow(2.0, kPmCents[fm.patch.pms & 7u] * tri / 1200.0)
             : 1.0;
+    double vibratoFactor = 1.0;
+    if (fm.vibratoActive) {
+      if (fm.vibratoDelaySteps > 0) {
+        --fm.vibratoDelaySteps;
+      } else {
+        double wave = 0.0;
+        if (fm.vibratoShape == 9) {
+          // AKAO triangle starting at zero and rising: 0 -> +1 -> 0 -> -1.
+          const double p = fm.vibratoPhase;
+          wave = p < 0.25 ? 4.0 * p : p < 0.75 ? 2.0 - 4.0 * p : 4.0 * p - 4.0;
+        } else if (fm.vibratoShape == 1) {
+          wave = fm.vibratoPhase < 0.5 ? 1.0 : -1.0;
+        } else {
+          wave = std::sin(2.0 * kPi * fm.vibratoPhase);
+        }
+        vibratoFactor = std::pow(2.0, (fm.vibratoDepthCents * 0.5 * wave) / 1200.0);
+        fm.vibratoPhase += fm.vibratoHz / hostSteps;
+        if (fm.vibratoPhase >= 1.0) fm.vibratoPhase -= std::floor(fm.vibratoPhase);
+      }
+    }
+    const double pmFactor = hardwarePmFactor * vibratoFactor;
     for (OpRuntime& op : fm.op) {
       op.phase += op.increment * pmFactor;
       if (op.phase >= 1.0) op.phase -= std::floor(op.phase);
@@ -720,7 +822,18 @@ struct GenesisRenderer::Impl {
 
   double psgSample(SlotRuntime& rt) noexcept {
     PsgRuntime& psg = rt.psg;
-    const double dt = psg.frequency / static_cast<double>(config.sampleRate);
+    double frequency = psg.frequency;
+    if (psg.vibratoActive) {
+      if (psg.vibratoDelaySteps > 0) {
+        --psg.vibratoDelaySteps;
+      } else {
+        const double wave = lfoWaveform(psg.vibratoShape, psg.vibratoPhase);
+        frequency *= std::pow(2.0, (psg.vibratoDepthCents * 0.5 * wave) / 1200.0);
+        psg.vibratoPhase += psg.vibratoHz / static_cast<double>(config.sampleRate);
+        if (psg.vibratoPhase >= 1.0) psg.vibratoPhase -= std::floor(psg.vibratoPhase);
+      }
+    }
+    const double dt = frequency / static_cast<double>(config.sampleRate);
     if (!psg.noise) {
       psg.phase += dt;
       if (psg.phase >= 1.0) psg.phase -= std::floor(psg.phase);
@@ -735,7 +848,7 @@ struct GenesisRenderer::Impl {
     // clock, so the AKAO 7-bit key stays in a normal MIDI range; this phase scale restores the real rate.
     // NF3's maximum (tone-3 period 0) clamps the key to 127 and still renders above 100 kHz.
     const double noiseScale = 8.0;
-    const double shiftHz = psg.frequency * noiseScale;
+    const double shiftHz = frequency * noiseScale;
     psg.phase += dt * noiseScale;
     if (psg.phase >= 1.0) {
       psg.phase -= std::floor(psg.phase);

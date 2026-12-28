@@ -11,6 +11,22 @@
 
 namespace akseq::codec::genesis {
 
+// A driver-side software pitch LFO observed while executing a ROM driver.
+// Its depth is stated in the driver's own frequency-register (F-number) units,
+// not cents, because that is what a MUCOM-style driver accumulates; the
+// importer turns it into the hub's cents lane at each note's own pitch.
+struct GenesisSoftwareLfo {
+  enum class Action : std::uint8_t { Arm, Depth, Off };
+  std::uint64_t sample = 0;
+  int channel = 0;  // native YM2612 channel 0..5
+  bool psg = false; // channel is an SN76489 tone/noise channel instead of a YM2612 channel
+  Action action = Action::Off;
+  int delayTicks = 0;              // per-note delay, 240 Hz import ticks
+  double rateHz = 0.0;
+  double depthFnumPeakToPeak = 0.0;  // peak-to-peak excursion in F-number units
+  int shape = 9;                   // AKAO form: 9 is a triangle starting at zero
+};
+
 struct GenesisImportOptions {
   // The caller's "listen length" clamp.  Zero means the whole VGM timeline.
   double maxSeconds = 0.0;
@@ -24,6 +40,9 @@ struct GenesisImportOptions {
   // sustained pitch write as a slurred retune for an SFX capture; music keeps the 32-tick stability filter
   // that stops Green Hill's lead vibrato from becoming thousands of notes.
   bool captureFastPitchChanges = false;
+  // Original-driver software LFO commands (SoR1's MUCOM $F4), sorted by
+  // sample.  Empty for raw VGM and for drivers with no software LFO.
+  std::vector<GenesisSoftwareLfo> softwareLfos;
 };
 
 struct GenesisImportReport {

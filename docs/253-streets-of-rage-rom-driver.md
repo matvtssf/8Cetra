@@ -1,0 +1,93 @@
+# 253 — Streets of Rage 1–3 original-driver ROM support
+
+Status: the three Mega Drive ROMs in `SoR123/` open through their original
+sound drivers for both music and game sound effects.  The ROM is the only
+source used for playback: no VGM is read for a ROM row.
+
+## 253.1 ROMs, dispatch and catalogues
+
+The loaders use these ROM signatures and driver entry points:
+
+| Game | ROM in `SoR123/` | Driver | Identification | Music | SFX |
+|---|---|---|---|---|---|
+| Streets of Rage / Bare Knuckle | `1/...World...Rev A.md` | MUCOM 68000, `StopAllSound@0x72F8A`, `UpdateMusic@0x72914` | unique command-dispatcher byte sequence in the 512 KiB image | 17 rows, `0x81..0x91` | 60 rows, `0xA0..0xCF` and `0xD0..0xDB` |
+| Streets of Rage 2 | `2/Streets of Rage 2 (USA).md` | Mucom-MD 0.85, `Init@0x4000C`, `Update@0x40000/0x40004`, `SoundCommand@0x40008` | `MUSIC DRIVER  Mucom-MD` at `0x40000` | 26 rows, `0x100..0x11B` except the game's empty `0x10C` and `0x110` blocks | 107 rows: DAC `0x200..0x234`, FM `0x420..0x44B`, FM `0x450..0x454`/`0x456`, PSG `0x74C..0x74F` |
+| Streets of Rage 3 | `3/Streets of Rage 3 (USA).md` | Ancient Music Driver 1.00, `Update@0x1A8000`, `SoundCommand@0x1A8004`, `Init@0x1A8008` | `Ancient Music   Driver -MD-` at `0x1A8000` | 36 rows, `0x100..0x123` | 136 rows: DAC `0x200..0x251` (valid banks), FM `0x340..0x395`, PSG `0x4A0..0x4A5` |
+
+The game's own sound-test tables define the catalogue IDs; no names are
+embedded in the ROMs.  The Open dialog therefore shows generated numeric rows
+("Streets of Rage 2 Music 01 (0x100)", "… SFX 01 (0x200)") and routes both
+Music and Effects, plus the modal Preview button, through the same original
+driver loader.  `previewPlaySongImpl` resolves the row's game and sound ID from
+the picked `.md`, so a previous session's folder cannot stand in for it.
+
+The three loaders share the Genesis performance importer: the executed driver's
+YM2612 and SN76489 writes become a performance, then the normal hub projection,
+schedule and Genesis renderer produce the editable song.  No input-to-output
+shortcut is added for these games.  The importer also fills
+`Sequence::noteCount` from the emitted note events, so the editor's status bar
+reports the real note total instead of zero.
+
+## 253.2 Driver execution
+
+* **SoR1.** The 68k core runs the unchanged 512 KiB ROM driver at 60 Hz.  Its
+  `0xD0..0xDB` commands reach a Kosinski-compressed Z80 DAC player at
+  `0x795A2`; the loader decompresses and executes it, observes its sample
+  triggers, and decodes the 9 internal plus 8 banked MUCOM DPCM entries at Z80
+  table `0x19B` and ROM `0x78000` (17 rows total).
+* **SoR2.** The 68k core executes the Mucom-MD interface and uploads the Z80
+  image at `0x559C2` (0x2000 bytes).  DAC sample tables are the Z80-internal
+  table at `0x1BF` and the 53 banked entries in ROM banks 12–15
+  (`0x60000..0x7FFFF`); bank-relative sample offsets are honoured.
+* **SoR3.** The 68k sequence side and the Z80 YM/PCM side are both executed.
+  The Z80 image comes from `0x1A9FAE`; PCM triggers select ROM banks 58–63
+  (`0x1D0000..0x1FFFFF`) and the driver's fixed delta table.  The driver tick
+  cadence is six updates per five NTSC VBlanks (72 Hz).
+
+All three capture full-song loops from the driver's own loop state.  The loop
+snapshot includes the channel sequence pointer and the driver's loop flags and
+counters, but not per-frame expression/volume state that would prevent a
+steady-state match.
+
+## 253.3 Software and hardware LFOs
+
+The games' own pitch modulation is preserved as hub vibrato, not flattened into
+thousands of fast pitch-change notes:
+
+* The MUCOM-style software LFO is observed while the ROM driver runs.  Its
+  delay, speed, depth, form and step/accumulator state are captured per native
+  channel.  YM2612 channel IDs use the `0x28` encoding `{0,1,2,4,5,6}`; the
+  loader maps these to the six mixer channels `{0,1,2,3,4,5}`.
+* Events become the central `Vibrato` (`0xB4`, delay/rate/form), `VibratoDepth`
+  (`0xB5`, cents) and `VibratoOff` (`0xB6`) controls.  The rate code follows
+  the Player's 243.75 Hz LFO clock and the selected form's loop length; depth
+  is converted at the note's base F-number for FM, or period for PSG, because
+  the drivers add raw register units.
+* `GenesisRenderer` consumes the hub vibrato lane for both YM2612 FM and SN76489
+  PSG voices.  This closes the previous gap where the lane existed but neither
+  voice family audibly applied it.
+* The YM2612's hardware LFO is independent of the driver software LFO.  The
+  renderer now advances its phase at the chip's LFO rate and applies PMS to
+  FM frequency and AMS to operator level; the synthetic hardware-LFO gate
+  distinguishes a fixed-pitch render from one with the phase active.
+
+## 253.4 Verification
+
+`tests/sor_driver.cpp` (target `sor_driver`) checks detection, all three
+loaders, music and effect playback, LFO event projection, loop capture and
+renderer pitch modulation:
+
+* `sor_driver` — 78/78 checks passed.
+* `AKSEQ_SOR_SWEEP=music` — 79/79 rows imported with notes or DAC samples.
+* `AKSEQ_SOR_SWEEP=sfx` — 303/303 rows imported with notes or DAC samples.
+* `AKSEQ_SOR_LOOP=300` — full-song loop found for the first music row of every
+  game: SoR1 59.75–67.22 s, SoR2 59.75–149.35 s, SoR3 0.92–120.03 s.
+* `--selftest-songlist-preview` — exit 0; the eight SoR preview cases cover
+  SoR1 FM/DAC, SoR2 FM/DAC/PSG and SoR3 FM/DAC/PSG, each starting the original
+  driver and producing non-zero audio at the output rate.
+* The development build opens each ROM with its original music listed and its
+  tracks present (SoR1 9 tracks incl. PSG/DAC, SoR2 9 tracks incl. PSG/DAC,
+  SoR3 5 FM tracks); the screenshots are under `scratch/sor_ref/`.
+
+The final user-facing check is the packaged `dist/8Cetra/8Cetra.exe` opening
+each of the three ROMs, not only the development executable.
