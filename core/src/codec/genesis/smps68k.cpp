@@ -22,8 +22,13 @@ constexpr std::uint32_t kSfxIndexPointer = 0x7199c;
 constexpr std::uint32_t kSpecialIndexPointer = 0x71994;
 constexpr int kSfxCount = 48;
 constexpr int kMusicCount = 19;
-constexpr int kSfxTickScale = 4;  // 60 driver ticks/s -> 240 canonical ticks/s
-constexpr std::uint16_t kTempoPeriod = 64500;
+constexpr double kSfxTicksPerSecond = 96.0;  // 48 ppqn at 120 BPM (kTempoPeriod = 25801)
+constexpr std::uint16_t kTempoPeriod = 25801;
+
+std::int32_t sfxTickFromFrame(std::int32_t frameTick) noexcept {
+  return static_cast<std::int32_t>(
+      std::llround(static_cast<double>(frameTick) * kSfxTicksPerSecond / 60.0));
+}
 
 // Original SMPS 68k Type 1b coordination command operand lengths (after opcode).
 constexpr std::array<std::uint8_t, 26> kFlagLengths{{
@@ -321,7 +326,7 @@ base::Result<driver::ImportedSong> importSonic1Sfx(std::span<const std::uint8_t>
   sequence.id = 0x5346;  // "SF"
   int maxTick = 0;
   for (const DecodedTrack& track : sfx.tracks) maxTick = std::max(maxTick, track.endTick);
-  const std::int32_t totalTick = std::max<std::int32_t>(1, maxTick * kSfxTickScale);
+  const std::int32_t totalTick = std::max<std::int32_t>(1, sfxTickFromFrame(maxTick));
   // Image-less model: `length` is an AKAO byte length, not a tick count (see genesis_import.cpp).
 
   play::AkaoBank bank;
@@ -404,8 +409,9 @@ base::Result<driver::ImportedSong> importSonic1Sfx(std::span<const std::uint8_t>
         fmRows[{voice, false}] = made;
         return made;
       }();
-      const std::int32_t start = note.tick * kSfxTickScale;
-      const std::int32_t duration = std::max(1, note.duration * kSfxTickScale);
+      const std::int32_t start = sfxTickFromFrame(note.tick);
+      const std::int32_t end = sfxTickFromFrame(note.tick + note.duration);
+      const std::int32_t duration = std::max(1, end - start);
       if (row != lastProgram) {
         codec::akao::Event program;
         program.tick = start;

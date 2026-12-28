@@ -144,6 +144,7 @@ struct Sor1DacTrigger {
 
 struct Sor1LfoObserved {
   bool active = false;
+  bool emittedVibrato = false;
   int delay = 0;
   int speed = 0;
   int depth = 0;
@@ -373,33 +374,46 @@ bool Sor1DriverMachine::run(int soundId, int updates, bool detectLoop, SorDriver
       const bool changed = active != observed.active || delay != observed.delay ||
                            speed != observed.speed || depth != observed.depth || step != observed.step;
       if (changed) {
-        const bool wasActive = observed.active;
         const int rawChannel = ram_[off + 1];
         // Driver channel ids use the YM2612 0x28 encoding (0,1,2,4,5,6);
         // the capture mixer indexes the six hardware channels 0..5.
         const int channel = psg ? fixedChannel : (rawChannel < 3 ? rawChannel : rawChannel - 1);
-        if ((active || wasActive) && channel >= 0 && channel < 6) {
-          GenesisSoftwareLfo event;
-          event.sample = currentSample_;
-          event.channel = channel;
-          event.psg = psg;
-          event.shape = 9;
-          event.delayTicks = delay * 4;
-          if (active) {
+        const int effectiveSpeed = speed > 0 ? speed : 256;
+        const int effectiveDepth = depth > 0 ? depth : 256;
+        const double rateHz =
+            60.0 / (2.0 * static_cast<double>(effectiveDepth) * static_cast<double>(effectiveSpeed));
+        // Only fast, bounded oscillations are periodic vibrato. Slower, larger-depth, or one-way
+        // sweeps are pitch bends/dives and must flow through the YM2612/PSG register capture as
+        // exact SourcePitchSlide points instead of being folded into clamped 0..127 cent vibrato.
+        const bool isVibrato = active && step != 0 && effectiveDepth >= 2 &&
+                               effectiveDepth <= 32 && rateHz >= 2.0 && rateHz <= 25.0;
+        if (channel >= 0 && channel < 6) {
+          if (isVibrato) {
+            GenesisSoftwareLfo event;
+            event.sample = currentSample_;
+            event.channel = channel;
+            event.psg = psg;
+            event.shape = 9;
+            event.delayTicks = 0;
+            event.delaySeconds = static_cast<double>(delay) / 60.0;
             event.action = GenesisSoftwareLfo::Action::Arm;
-            const double depthUnits = std::abs(step) * static_cast<double>(depth);
+            const double depthUnits = std::abs(step) * static_cast<double>(effectiveDepth);
             event.depthFnumPeakToPeak = psg ? depthUnits / 16.0 : depthUnits;
-            event.rateHz = depth > 0 && speed > 0
-                               ? 60.0 / (2.0 * static_cast<double>(depth) * speed)
-                               : 0.0;
-          } else {
+            event.rateHz = rateHz;
+            softwareLfos_.push_back(event);
+          } else if (observed.emittedVibrato) {
+            GenesisSoftwareLfo event;
+            event.sample = currentSample_;
+            event.channel = channel;
+            event.psg = psg;
+            event.shape = 9;
             event.action = GenesisSoftwareLfo::Action::Off;
             event.depthFnumPeakToPeak = 0.0;
             event.rateHz = 0.0;
+            softwareLfos_.push_back(event);
           }
-          softwareLfos_.push_back(event);
         }
-        observed = {active, delay, speed, depth, step};
+        observed = {active, isVibrato, delay, speed, depth, step};
       }
     };
     for (int slot = 0; slot < 5; ++slot) {

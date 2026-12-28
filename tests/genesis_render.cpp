@@ -1408,7 +1408,7 @@ void testSonicCdPcmOriginalDriver() {
           }
         }
         std::sort(out.begin(), out.end(), [](const NoteView& a, const NoteView& b) {
-          return std::tie(a.tick, a.key, a.duration) < std::tie(b.tick, b.key, b.duration);
+          return std::tie(a.key, a.tick, a.duration) < std::tie(b.key, b.tick, b.duration);
         });
         return out;
       };
@@ -1420,6 +1420,33 @@ void testSonicCdPcmOriginalDriver() {
           aligned = aligned && std::abs(driverNotes[i].tick - referenceNotes[i].tick) <= 2 &&
                     driverNotes[i].key == referenceNotes[i].key &&
                     std::abs(driverNotes[i].duration - referenceNotes[i].duration) <= 2;
+        }
+      }
+      if (!aligned) {
+        const auto bpmOf = [](const akseq::codec::akao::Sequence& seq) {
+          for (const auto& t : seq.tracks) {
+            for (const auto& e : t.events) {
+              if (e.opcode == 0xE8) {
+                const double pu = 48.0 * 65536.0 * (static_cast<double>(0x43D1) / (33868800.0 / 8.0));
+                return static_cast<double>(e.operand & 0xFFFF) * 60.0 / pu;
+              }
+            }
+          }
+          return 0.0;
+        };
+        std::cout << "  ALIGN FAIL: driverBpm=" << bpmOf(imported.value.sequence)
+                  << " refBpm=" << bpmOf(reference.value.sequence)
+                  << " driverCount=" << driverNotes.size()
+                  << " refCount=" << referenceNotes.size() << "\n";
+        for (std::size_t i = 0; i < std::min(driverNotes.size(), referenceNotes.size()); ++i) {
+          if (std::abs(driverNotes[i].tick - referenceNotes[i].tick) > 2 ||
+              driverNotes[i].key != referenceNotes[i].key ||
+              std::abs(driverNotes[i].duration - referenceNotes[i].duration) > 2) {
+            std::cout << "    [" << i << "] drv=(" << driverNotes[i].tick << ","
+                      << driverNotes[i].key << "," << driverNotes[i].duration << ") ref=("
+                      << referenceNotes[i].tick << "," << referenceNotes[i].key << ","
+                      << referenceNotes[i].duration << ")\n";
+          }
         }
       }
       check(aligned,
@@ -1901,6 +1928,59 @@ void testSonic2Song2PsgLevel() {
             << " ratio=" << (fm > 0.0 ? psg / fm : 0.0) << "\n";
 }
 
+double sequenceBpm(const akseq::codec::akao::Sequence& seq) {
+  for (const auto& track : seq.tracks) {
+    for (const auto& ev : track.events) {
+      if (ev.opcode == 0xE8) {
+        constexpr double kFreqV1 = 0x43D1;
+        constexpr double kClockPer8 = 33868800.0 / 8.0;
+        const double periodUnits = 48.0 * 65536.0 * (kFreqV1 / kClockPer8);
+        return static_cast<double>(ev.operand & 0xFFFF) * 60.0 / periodUnits;
+      }
+    }
+  }
+  return 0.0;
+}
+
+void testGenesisBpmVariation() {
+  namespace fs = std::filesystem;
+  const fs::path root = AKSEQ_SONIC_DIR;
+  if (!fs::exists(root)) return;
+  auto checkVgm = [&](const char* rel, const char* label) {
+    const fs::path path = root / rel;
+    if (!fs::exists(path)) return 0.0;
+    akseq::codec::genesis::GenesisImportOptions options;
+    options.maxSeconds = 20.0;
+    auto imported = akseq::codec::genesis::importGenesisVgm(readBytes(path), options);
+    check(imported.ok(), std::string(label) + " imports for BPM check");
+    if (!imported.ok()) return 0.0;
+    const double bpm = sequenceBpm(imported.value.sequence);
+    std::cout << "BPM " << label << ": " << bpm << "\n";
+    check(bpm >= 70.0 && bpm <= 200.0,
+          std::string(label) + " BPM is in realistic range (not hardcoded 300): " + std::to_string(bpm));
+    return bpm;
+  };
+  const double ghz = checkVgm("s1/02 Green Hill Zone.vgz", "Sonic 1 Green Hill");
+  const double syz = checkVgm("s1/04 Spring Yard Zone.vgz", "Sonic 1 Spring Yard");
+  const double ehz = checkVgm("s2/02 Emerald Hill Zone.vgz", "Sonic 2 Emerald Hill");
+  const double htz = checkVgm("s2/06 Hill Top Zone.vgz", "Sonic 2 Hill Top");
+  if (ghz > 0.0 && syz > 0.0) {
+    check(std::abs(ghz - syz) > 10.0, "Sonic 1 Green Hill and Spring Yard have distinct BPMs");
+  }
+  if (ehz > 0.0 && htz > 0.0) {
+    check(std::abs(ehz - htz) > 10.0, "Sonic 2 Emerald Hill and Hill Top have distinct BPMs");
+  }
+  const fs::path s1Rom = root / "s1" / "Sonic the Hedgehog.md";
+  if (fs::exists(s1Rom)) {
+    auto sfx = akseq::codec::genesis::importSonic1Sfx(readBytes(s1Rom), 0);
+    if (sfx.ok()) {
+      const double bpm = sequenceBpm(sfx.value.sequence);
+      std::cout << "BPM Sonic 1 SMPS68k SFX 1: " << bpm << "\n";
+      check(bpm >= 119.0 && bpm <= 121.0, "SMPS68k SFX uses 120 BPM instead of hardcoded 300");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1928,6 +2008,7 @@ int main() {
   testPsgNoiseTuning();
   testPsgVolumeGain();
   testSonic2Song2PsgLevel();
+  testGenesisBpmVariation();
   if (failures != 0) {
     std::cerr << failures << " genesis render check(s) failed\n";
     return 1;

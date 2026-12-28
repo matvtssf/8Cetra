@@ -76,6 +76,20 @@ std::vector<float> renderPlanLeft(const akseq::driver::ImportedSong& song,
   return left;
 }
 
+double sequenceBpm(const akseq::codec::akao::Sequence& seq) {
+  for (const auto& track : seq.tracks) {
+    for (const auto& event : track.events) {
+      if (event.opcode == 0xE8) {
+        constexpr double kFreqV1 = 0x43D1;
+        constexpr double kClockPer8 = 33868800.0 / 8.0;
+        const double periodUnits = 48.0 * 65536.0 * (kFreqV1 / kClockPer8);
+        return static_cast<double>(event.operand & 0xFFFF) * 60.0 / periodUnits;
+      }
+    }
+  }
+  return 0.0;
+}
+
 void testVolumePath(const std::string& label, const akseq::driver::ImportedSong& song) {
   akseq::hub::DocumentProjectionOptions options;
   options.sourceDriver = "genesis";
@@ -511,6 +525,18 @@ int main() {
       check(dacReport.dacTriggers == 1, "SoR1 0xD0 triggers exactly one Z80 sample");
       check(dacReport.dacSamples == 1, "SoR1 0xD0 decodes one real sample row");
     }
+    {
+      auto slow1 = importSor1DriverSound(sor1, 0x81, 20.0);
+      auto fast1 = importSor1DriverSound(sor1, 0x83, 20.0);
+      if (slow1.ok() && fast1.ok()) {
+        const double b1 = sequenceBpm(slow1.value.sequence);
+        const double b2 = sequenceBpm(fast1.value.sequence);
+        std::cout << "SoR1 BPMs: 0x81=" << b1 << " 0x83=" << b2 << '\n';
+        check(b1 >= 70.0 && b1 <= 200.0 && b2 >= 70.0 && b2 <= 200.0,
+              "SoR1 BPMs are in realistic range (not hardcoded 300)");
+        check(std::abs(b1 - b2) > 10.0, "SoR1 0x81 and 0x83 have distinct BPMs");
+      }
+    }
   }
   const auto sor2 = readFile(sor2Path);
   if (sor2.empty()) {
@@ -548,6 +574,25 @@ int main() {
             "SoR2 driver emitted YM2612 and PSG register writes");
       check(!imported.value.sequence.tracks.empty(), "SoR2 music decodes to playable tracks");
       testVibratoPath("SoR2 0x100", imported.value);
+      testPitchSlidePath("SoR2 0x100", imported.value);
+    }
+    SorDriverRunReport bend2Report;
+    auto bend2 = importSor2DriverSound(sor2, 0x104, 4.0, &bend2Report);
+    check(bend2.ok(), "SoR2 music 0x104 runs from the original driver: " + bend2.error.detail);
+    if (bend2.ok()) {
+      testPitchSlidePath("SoR2 0x104", bend2.value);
+    }
+    {
+      auto slow2 = importSor2DriverSound(sor2, 0x10B, 20.0);
+      auto fast2 = importSor2DriverSound(sor2, 0x103, 20.0);
+      if (slow2.ok() && fast2.ok()) {
+        const double b1 = sequenceBpm(slow2.value.sequence);
+        const double b2 = sequenceBpm(fast2.value.sequence);
+        std::cout << "SoR2 BPMs: 0x10B=" << b1 << " 0x103=" << b2 << '\n';
+        check(b1 >= 70.0 && b1 <= 200.0 && b2 >= 70.0 && b2 <= 200.0,
+              "SoR2 BPMs are in realistic range (not hardcoded 300)");
+        check(std::abs(b1 - b2) > 5.0, "SoR2 0x10B and 0x103 have distinct BPMs");
+      }
     }
     SorDriverRunReport fmReport;
     auto fm = importSor2DriverSound(sor2, 0x420, 1.0, &fmReport);
@@ -607,14 +652,25 @@ int main() {
       std::cout << "SoR3 0x100 lanes: notes=" << stats.notes << " slurs=" << stats.slurs
                 << " volume=" << stats.volume << " slideEvents=" << stats.pitchSlides
                 << " sourceSlides=" << stats.sourceSlides << '\n';
-      check(report.updates == 288, "SoR3 driver ran 288 ticks (72 Hz for 4 s)");
+      check(report.updates == 240, "SoR3 driver ran 240 ticks (60 Hz for 4 s)");
       check(report.fmRegisterWrites > 100 && report.psgRegisterWrites > 0,
             "SoR3 driver emitted YM2612 and PSG register writes");
+      std::size_t validFmPatches = 0;
+      for (const auto& patch : imported.value.bank.genesisPatches) {
+        if (!patch.hasFm) continue;
+        bool carrierAr = false;
+        for (const auto& op : patch.fm.operators) {
+          if (op.attackRate > 0) carrierAr = true;
+        }
+        if (carrierAr) ++validFmPatches;
+      }
+      std::cout << "SoR3 0x100 validFmPatches=" << validFmPatches << '\n';
+      check(validFmPatches > 0, "SoR3 0x100 preserved frame-0 FM patches (attackRate > 0)");
     }
     SorDriverRunReport loopReport;
-    auto loopSong = importSor3DriverSound(sor3, 0x100, 130.0, &loopReport);
+    auto loopSong = importSor3DriverSound(sor3, 0x100, 155.0, &loopReport);
     check(loopSong.ok() && loopReport.looped,
-          "SoR3 music 0x100 captures its full-song loop by 130 s");
+          "SoR3 music 0x100 captures its full-song loop by 155 s");
     if (loopSong.ok() && loopReport.looped) {
       int loopStarts = 0;
       int loopAgains = 0;
@@ -634,15 +690,70 @@ int main() {
     auto lfoSong = importSor3DriverSound(sor3, 0x101, 4.0, &lfoReport);
     check(lfoSong.ok(), "SoR3 music 0x101 runs from the original driver: " + lfoSong.error.detail);
     if (lfoSong.ok()) {
-      std::cout << "SoR3 0x101: lfo=" << lfoReport.lfoEvents
-                << " tracks=" << lfoSong.value.sequence.tracks.size() << '\n';
       const LaneStats stats = laneStats(lfoSong.value);
+      std::size_t validFmPatches = 0;
+      for (const auto& patch : lfoSong.value.bank.genesisPatches) {
+        if (!patch.hasFm) continue;
+        bool hasAr = false;
+        for (const auto& op : patch.fm.operators) {
+          if (op.attackRate > 0) hasAr = true;
+        }
+        if (hasAr) ++validFmPatches;
+      }
+      std::size_t panEvents = 0;
+      for (const auto& track : lfoSong.value.sequence.tracks) {
+        for (const auto& ev : track.events) {
+          if (ev.opcode == 0xAA) ++panEvents;
+        }
+      }
       std::cout << "SoR3 0x101 lanes: notes=" << stats.notes << " slurs=" << stats.slurs
-                << " volume=" << stats.volume << " slideEvents=" << stats.pitchSlides
+                << " volume=" << stats.volume << " pan=" << panEvents
+                << " validFmPatches=" << validFmPatches
+                << " slideEvents=" << stats.pitchSlides
                 << " sourceSlides=" << stats.sourceSlides << '\n';
-      check(lfoReport.lfoEvents > 0, "SoR3 0x101 software LFO commands were observed");
-      testVibratoPath("SoR3 0x101", lfoSong.value);
+      check(validFmPatches > 0, "SoR3 0x101 preserved frame-0 FM patches (attackRate > 0)");
+      check(panEvents > 0, "SoR3 0x101 emitted FM Pan events");
+      testPitchSlidePath("SoR3 0x101", lfoSong.value);
       testVolumePath("SoR3 0x101", lfoSong.value);
+    }
+    {
+      SorDriverRunReport panReport;
+      auto panSong = importSor3DriverSound(sor3, 0x102, 4.0, &panReport);
+      check(panSong.ok(), "SoR3 music 0x102 runs from the original driver: " + panSong.error.detail);
+      if (panSong.ok()) {
+        std::size_t panEvents = 0;
+        for (const auto& track : panSong.value.sequence.tracks) {
+          for (const auto& ev : track.events) {
+            if (ev.opcode == 0xAA) ++panEvents;
+          }
+        }
+        std::cout << "SoR3 0x102: pan=" << panEvents << " dacTriggers=" << panReport.dacTriggers
+                  << " dacSamples=" << panReport.dacSamples << '\n';
+        check(panEvents > 0, "SoR3 0x102 emits FM Pan automation");
+        check(panReport.dacTriggers > 0 && panReport.dacSamples > 0,
+              "SoR3 0x102 captures DAC triggers and samples");
+      }
+    }
+    SorDriverRunReport vib3Report;
+    auto vib3Song = importSor3DriverSound(sor3, 0x115, 4.0, &vib3Report);
+    check(vib3Song.ok(), "SoR3 music 0x115 runs from the original driver: " + vib3Song.error.detail);
+    if (vib3Song.ok()) {
+      std::cout << "SoR3 0x115: lfo=" << vib3Report.lfoEvents
+                << " tracks=" << vib3Song.value.sequence.tracks.size() << '\n';
+      check(vib3Report.lfoEvents > 0, "SoR3 0x115 true software LFO commands were observed");
+      testVibratoPath("SoR3 0x115", vib3Song.value);
+      testPitchSlidePath("SoR3 0x115", vib3Song.value);
+    }
+    {
+      auto s3a = importSor3DriverSound(sor3, 0x100, 20.0);
+      auto s3b = importSor3DriverSound(sor3, 0x10D, 20.0);
+      if (s3a.ok() && s3b.ok()) {
+        const double b1 = sequenceBpm(s3a.value.sequence);
+        const double b2 = sequenceBpm(s3b.value.sequence);
+        std::cout << "SoR3 BPMs: 0x100=" << b1 << " 0x10D=" << b2 << '\n';
+        check(b1 >= 70.0 && b1 <= 200.0 && b2 >= 70.0 && b2 <= 200.0,
+              "SoR3 BPMs are in realistic range (not hardcoded 300)");
+      }
     }
     SorDriverRunReport sfxReport;
     auto sfx = importSor3DriverSound(sor3, 0x340, 1.0, &sfxReport);
@@ -675,6 +786,11 @@ int main() {
       check(dacReport.dacTriggers >= 1, "SoR3 DAC SFX 0x202 reaches the Z80 sample loader");
       check(dacReport.dacSamples >= 1, "SoR3 DAC SFX 0x202 decodes a real PCM sample row");
       check(dacReport.dacRegisterWrites > 100, "SoR3 Z80 played the DAC sample through register 0x2A");
+      bool dacRateOk = false;
+      for (const auto& pcm : dac.value.bank.sourcePcm) {
+        if (!pcm.pcm.empty() && pcm.sampleRate == 10000u) dacRateOk = true;
+      }
+      check(dacRateOk, "SoR3 DAC sample rate is 10000 Hz (not 10500 Hz)");
     }
   }
   const std::string sweepMode = envValue("AKSEQ_SOR_SWEEP");

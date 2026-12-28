@@ -14,8 +14,11 @@
 namespace akseq::codec::genesis {
 namespace {
 
-constexpr double kTicksPerSecond = 240.0;
-constexpr std::uint16_t kTempoPeriod = 64500;
+constexpr double kFreqV1 = 0x43D1;
+constexpr double kClockPer8 = 33868800.0 / 8.0;
+constexpr double kPeriodUnits = 48.0 * 65536.0 * (kFreqV1 / kClockPer8);
+constexpr std::uint16_t kTempoPeriod = 25801;  // ~120.0 BPM at 48 ppqn
+constexpr double kTicksPerSecond = (static_cast<double>(kTempoPeriod) * 60.0 / kPeriodUnits) * 48.0 / 60.0;
 
 bool isMp3Frame(std::span<const std::uint8_t> bytes) {
   return bytes.size() >= 4 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0;

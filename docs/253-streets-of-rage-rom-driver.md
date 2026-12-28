@@ -41,8 +41,14 @@ reports the real note total instead of zero.
   (`0x60000..0x7FFFF`); bank-relative sample offsets are honoured.
 * **SoR3.** The 68k sequence side and the Z80 YM/PCM side are both executed.
   The Z80 image comes from `0x1A9FAE`; PCM triggers select ROM banks 58–63
-  (`0x1D0000..0x1FFFFF`) and the driver's fixed delta table.  The driver tick
-  cadence is six updates per five NTSC VBlanks (72 Hz).
+  (`0x1D0000..0x1FFFFF`) and the driver's fixed delta table at **10,000 Hz**
+  (~358 T-states @ 3.58 MHz, matching the 27 reference VGMs).  The driver tick
+  cadence is **60 Hz** (NTSC calls `0x1A8000` once per 60 Hz VBlank; PAL
+  compensates six updates per five 50 Hz frames to yield 60 Hz).  After
+  `SoundCommand`, the Z80 is allowed to drain its `0x83` reset request on
+  `$A00003` before update 0 fills `$A00017`, preventing frame-0 FM patches,
+  notes, and DAC triggers from being wiped.  Loop tracking includes the 9th
+  music channel (`0xFFA43E`, DAC rhythm).
 
 All three capture full-song loops from the driver's own loop state.  The loop
 snapshot includes the channel sequence pointer and the driver's loop flags and
@@ -85,6 +91,21 @@ not only as note commands.  Two gaps were closed after the first ROM pass:
   release of attenuation; all 79 music rows and 194 effect rows now carry
   volume automation where the driver writes it.  (The existing PSG path
   already carried its 4-bit volume writes.)
+* **Software LFO depth & vibrato separation.**  SoR2 (`0x41EF4`) and SoR3
+  (`0x1A9484`) store `$80(a6)` (`depth`) as a big-endian 16-bit word.  Only
+  fast bounded oscillations (`active`, `step != 0`, `depth` in `[2, 32]`,
+  `rateHz` in `[2.0, 25.0]`) are emitted as `GenesisSoftwareLfo::Arm` vibrato
+  (with real `delaySeconds` from the driver update rate); slower or wider
+  sweeps flow through YM2612/PSG register capture as `SourcePitchSlide` bends.
+* **Dynamic FM panning & PSG ordering.**  `captureFm` emits `Pan` (`0xAA`) at
+  every note onset and on every `0xB4..0xB6` pan change (keeping L=0/R=0 as
+  muted gain rather than center pan).  `capturePsg` starts a note when period
+  becomes non-zero after volume was already unmuted, and restarts noise notes
+  when periodic/white mode flips.
+* **Per-song BPM estimation.**  Instead of a hardcoded 300 BPM across Genesis
+  drivers, the importer timestamps events at 44100 Hz and estimates BPM from
+  note-onset circular resultant coherence (`r1`, `r2`, `r4`, falling back to
+  120 BPM when unconfident).
 * **Pitch bends.**  A driver pitch-register change while a key is held is
   captured as an absolute, fractional `SourcePitchSlide` (tick, duration,
   sounding MIDI pitch, track) rather than being filtered by the 32-tick

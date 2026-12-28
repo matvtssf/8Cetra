@@ -20,9 +20,82 @@
 namespace akseq::codec::genesis {
 namespace {
 
-constexpr double kTicksPerSecond = 240.0;  // ppqn 48 at AKAO tempo period 64500 (BPM 300)
-constexpr std::uint16_t kTempoPeriod = 64500;
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kSampleRate = 44100.0;
+constexpr double kFreqV1 = 0x43D1;
+constexpr double kClockPer8 = 33868800.0 / 8.0;
+constexpr double kPeriodUnits = 48.0 * 65536.0 * (kFreqV1 / kClockPer8);
+constexpr double kDefaultBpm = 120.0;
 constexpr double kYmNativeRate = 7670453.0 / 144.0;
+constexpr std::uint64_t kSlurStableSamples = 5880;  // 32/240 s = 133.3 ms
+
+double lfoDelaySeconds(const GenesisSoftwareLfo& event) noexcept {
+  if (event.delaySeconds > 0.0) return event.delaySeconds;
+  return static_cast<double>(std::max(0, event.delayTicks)) / 240.0;
+}
+
+double estimateGenesisBpm(std::vector<double> onsetSeconds) {
+  if (onsetSeconds.size() < 8) return kDefaultBpm;
+  std::sort(onsetSeconds.begin(), onsetSeconds.end());
+  std::vector<double> u;
+  u.reserve(onsetSeconds.size());
+  for (const double t : onsetSeconds) {
+    if (!std::isfinite(t) || t < 0.0) continue;
+    if (u.empty() || t - u.back() > 0.015) u.push_back(t);
+  }
+  if (u.size() < 8 || (u.back() - u.front()) < 1.0) return kDefaultBpm;
+  const double n = static_cast<double>(u.size());
+  auto scoreAt = [&](double bpm, double& strengthOut) {
+    const double beat = 60.0 / bpm;
+    double c1 = 0.0, s1 = 0.0;
+    double c2 = 0.0, s2 = 0.0;
+    double c4 = 0.0, s4 = 0.0;
+    for (const double t : u) {
+      const double a = 2.0 * kPi * t / beat;
+      c1 += std::cos(a);
+      s1 += std::sin(a);
+      c2 += std::cos(2.0 * a);
+      s2 += std::sin(2.0 * a);
+      c4 += std::cos(4.0 * a);
+      s4 += std::sin(4.0 * a);
+    }
+    const double r1 = std::hypot(c1, s1) / n;
+    const double r2 = std::hypot(c2, s2) / n;
+    const double r4 = std::hypot(c4, s4) / n;
+    // Steady 16th-note techno/house grooves cancel on r1/r2 while locking near 1.0 on r4.
+    strengthOut = r1 + r2 + r4;
+    const double d = (bpm - 125.0) / 60.0;
+    const double prior = 1.0 - 0.08 * d * d;
+    return (0.45 * r1 + 0.35 * r2 + 0.20 * r4) * prior;
+  };
+  double bestBpm = kDefaultBpm;
+  double bestScore = -1.0;
+  double bestStrength = 0.0;
+  for (int bpmX2 = 150; bpmX2 <= 390; ++bpmX2) {
+    const double bpm = static_cast<double>(bpmX2) * 0.5;
+    double strength = 0.0;
+    const double score = scoreAt(bpm, strength);
+    if (score > bestScore) {
+      bestScore = score;
+      bestBpm = bpm;
+      bestStrength = strength;
+    }
+  }
+  const double center = bestBpm;
+  const double lo = std::max(75.0, center - 1.0);
+  const double hi = std::min(195.0, center + 1.0);
+  for (double bpm = lo; bpm <= hi + 1.0e-6; bpm += 0.05) {
+    double strength = 0.0;
+    const double score = scoreAt(bpm, strength);
+    if (score > bestScore) {
+      bestScore = score;
+      bestBpm = bpm;
+      bestStrength = strength;
+    }
+  }
+  if (bestStrength < 0.25) return kDefaultBpm;
+  return std::round(bestBpm * 10.0) / 10.0;
+}
 
 std::int32_t clampTick(std::int64_t tick) noexcept {
   if (tick < 0) return 0;
@@ -36,8 +109,8 @@ double linearPsgGain(std::uint8_t volume) noexcept {
 }
 
 struct DirtyNote {
-  std::int32_t tick = 0;
-  std::int32_t duration = 1;
+  std::uint64_t startSample = 0;
+  std::uint64_t endSample = 1;
   int program = 0;
   double pitch = 69.0;
   // The note retunes the previous note on this track without a new attack
@@ -47,19 +120,27 @@ struct DirtyNote {
 };
 
 struct DirtyControl {
-  std::int32_t tick = 0;
+  std::uint64_t sample = 0;
   bool pan = false;
   double value = 0.0;  // gain 0..1 for volume, -1..1 for pan
 };
 
 struct DirtyVibrato {
   enum class Kind : std::uint8_t { Arm, Depth, Off };
-  std::int32_t tick = 0;
+  std::uint64_t sample = 0;
   Kind kind = Kind::Off;
-  int delayTicks = 0;
+  double delaySeconds = 0.0;
   int rateCode = 1;
   int shape = 9;
   int depthCents = 0;
+};
+
+struct DirtyPitchSlide {
+  std::uint64_t sample = 0;
+  std::uint64_t noteStartSample = 0;
+  std::uint64_t noteEndSample = 1;
+  double endPitch = 69.0;
+  int track = 0;
 };
 
 struct DirtyTrack {
@@ -89,19 +170,14 @@ struct DirtyRow {
 };
 
 struct Builder {
-  double tickScale = kTicksPerSecond / 44100.0;
-  std::int32_t totalTick = 0;
-  std::int32_t loopStartTick = 0;
-  std::int32_t loopEndTick = 0;
+  std::uint64_t totalSamples = 0;
+  std::uint64_t loopStartSample = 0;
+  std::uint64_t loopEndSample = 0;
   bool loopAvailable = false;
   std::vector<DirtyRow> rows;
   std::vector<DirtyTrack> tracks;
-  std::vector<codec::akao::SourcePitchSlide> pitchSlides;
+  std::vector<DirtyPitchSlide> pitchSlides;
   std::map<std::pair<int, int>, int> trackIndex;  // (kind, source channel)
-
-  std::int32_t tickAt(std::uint64_t sample) const noexcept {
-    return clampTick(static_cast<std::int64_t>(std::llround(static_cast<double>(sample) * tickScale)));
-  }
 
   int ensureTrack(config::GenesisVoiceKind kind, int channel, const std::string& name,
                   bool percussion = false) {
@@ -124,56 +200,59 @@ struct Builder {
     return found == trackIndex.end() ? -1 : found->second;
   }
 
-  void addNote(int track, std::int32_t tick, std::int32_t duration, int program, double pitch,
-               bool slurred = false) {
-    if (track < 0 || tick < 0) return;
+  void addNote(int track, std::uint64_t startSample, std::uint64_t endSample, int program,
+               double pitch, bool slurred = false) {
+    if (track < 0) return;
     DirtyNote note;
-    note.tick = tick;
-    note.duration = std::max(1, duration);
+    note.startSample = startSample;
+    note.endSample = std::max(startSample + 1, endSample);
     note.program = program;
     note.pitch = pitch;
     note.slurred = slurred;
     tracks[static_cast<std::size_t>(track)].notes.push_back(note);
   }
 
-  void addPitchSlide(int track, std::int32_t tick, double endPitch) {
-    if (track < 0 || tick < 0 || !std::isfinite(endPitch)) return;
-    if (!pitchSlides.empty() && pitchSlides.back().track == static_cast<std::uint8_t>(track) &&
-        pitchSlides.back().tick == tick) {
+  void addPitchSlide(int track, std::uint64_t sample, std::uint64_t noteStartSample,
+                     std::uint64_t noteEndSample, double endPitch) {
+    if (track < 0 || !std::isfinite(endPitch)) return;
+    if (!pitchSlides.empty() && pitchSlides.back().track == track &&
+        pitchSlides.back().sample == sample) {
       pitchSlides.back().endPitch = endPitch;
       return;
     }
-    codec::akao::SourcePitchSlide slide;
-    slide.tick = tick;
-    slide.durationTicks = 0;
+    DirtyPitchSlide slide;
+    slide.sample = sample;
+    slide.noteStartSample = noteStartSample;
+    slide.noteEndSample = std::max(noteStartSample + 1, noteEndSample);
     slide.endPitch = endPitch;
-    slide.track = static_cast<std::uint8_t>(std::clamp(track, 0, 255));
+    slide.track = track;
     pitchSlides.push_back(slide);
   }
 
-  void addVolume(int track, std::int32_t tick, double gain) {
+  void addVolume(int track, std::uint64_t sample, double gain) {
     if (track < 0) return;
     gain = std::clamp(gain, 0.0, 1.0);
     DirtyTrack& t = tracks[static_cast<std::size_t>(track)];
     if (!t.volumeSeen || std::abs(t.currentVolume - gain) > 1.0e-4) {
       t.currentVolume = gain;
       t.volumeSeen = true;
-      t.controls.push_back({tick, false, gain});
+      t.controls.push_back({sample, false, gain});
     }
   }
 
-  void addPan(int track, std::int32_t tick, double pan) {
+  void addPan(int track, std::uint64_t sample, double pan) {
     if (track < 0) return;
     pan = std::clamp(pan, -1.0, 1.0);
     DirtyTrack& t = tracks[static_cast<std::size_t>(track)];
     if (!t.panSeen || std::abs(t.currentPan - pan) > 1.0e-4) {
       t.currentPan = pan;
       t.panSeen = true;
-      t.controls.push_back({tick, true, pan});
+      t.controls.push_back({sample, true, pan});
     }
   }
 
-  void addVibratoArm(int track, std::int32_t tick, int delayTicks, double rateHz, int shape) {
+  void addVibratoArm(int track, std::uint64_t sample, double delaySeconds, double rateHz,
+                     int shape) {
     if (track < 0) return;
     const play::LfoForm* form = play::lfoForm(static_cast<unsigned>(shape));
     const double loopLength =
@@ -181,25 +260,25 @@ struct Builder {
     const double safeRate = rateHz > 1.0e-6 ? rateHz : 1.0e-6;
     const int code = std::clamp(static_cast<int>(std::lround(243.75 / (safeRate * loopLength))), 1, 255);
     DirtyVibrato vibrato;
-    vibrato.tick = tick;
+    vibrato.sample = sample;
     vibrato.kind = DirtyVibrato::Kind::Arm;
-    vibrato.delayTicks = std::clamp(delayTicks, 0, 255);
+    vibrato.delaySeconds = std::max(0.0, delaySeconds);
     vibrato.rateCode = code;
     vibrato.shape = shape;
     tracks[static_cast<std::size_t>(track)].vibratos.push_back(vibrato);
   }
 
-  void addVibratoDepth(int track, std::int32_t tick, double depthCents) {
+  void addVibratoDepth(int track, std::uint64_t sample, double depthCents) {
     if (track < 0) return;
     DirtyTrack& t = tracks[static_cast<std::size_t>(track)];
     const int depth = std::clamp(static_cast<int>(std::lround(depthCents)), 0, 127);
-    if (!t.vibratos.empty() && t.vibratos.back().tick == tick) {
+    if (!t.vibratos.empty() && t.vibratos.back().sample == sample) {
       if (t.vibratos.back().kind == DirtyVibrato::Kind::Depth) {
         t.vibratos.back().depthCents = depth;
         return;
       }
       if (t.vibratos.back().kind == DirtyVibrato::Kind::Arm && t.vibratos.size() >= 2 &&
-          t.vibratos[t.vibratos.size() - 2].tick == tick &&
+          t.vibratos[t.vibratos.size() - 2].sample == sample &&
           t.vibratos[t.vibratos.size() - 2].kind == DirtyVibrato::Kind::Depth) {
         t.vibratos[t.vibratos.size() - 2].depthCents = depth;
         return;
@@ -210,21 +289,21 @@ struct Builder {
       return;
     }
     DirtyVibrato vibrato;
-    vibrato.tick = tick;
+    vibrato.sample = sample;
     vibrato.kind = DirtyVibrato::Kind::Depth;
     vibrato.depthCents = depth;
     t.vibratos.push_back(vibrato);
   }
 
-  void addVibratoOff(int track, std::int32_t tick) {
+  void addVibratoOff(int track, std::uint64_t sample) {
     if (track < 0) return;
     DirtyTrack& t = tracks[static_cast<std::size_t>(track)];
     if (!t.vibratos.empty() && t.vibratos.back().kind == DirtyVibrato::Kind::Off &&
-        t.vibratos.back().tick == tick) {
+        t.vibratos.back().sample == sample) {
       return;
     }
     DirtyVibrato vibrato;
-    vibrato.tick = tick;
+    vibrato.sample = sample;
     vibrato.kind = DirtyVibrato::Kind::Off;
     t.vibratos.push_back(vibrato);
   }
@@ -295,37 +374,32 @@ struct Builder {
 };
 
 // A pitch change while a key stays on is a SLUR only when the new pitch is then held. SMPS software
-// vibrato (e.g. Green Hill's lead late in the loop) writes a new F-number every 16-24 ticks at 240
-// ticks/s and keeps moving; a `smpsNoAttack` retune lands on the target pitch and stays there (Green
-// Hill's slurred pads hold it for 90 ticks). A sustained new pitch shorter than two 60 Hz updates is
-// treated as modulation, not as a new note. The initial pitch still sounds for its own short span
-// before the accepted retune; that is exactly the SMPS `note, smpsNoAttack next-note` shape.
-constexpr std::int32_t kSlurStableTicks = 32;
-
+// vibrato (e.g. Green Hill's lead late in the loop) writes a new F-number every ~67-100 ms and keeps
+// moving; a `smpsNoAttack` retune lands on the target pitch and stays there. A sustained new pitch
+// shorter than kSlurStableSamples (133.3 ms, ~8 NTSC frames) is treated as modulation, not as a new
+// note. The initial pitch still sounds for its own short span before the accepted retune.
 void emitSegmentedNote(Builder& builder, int track, std::uint64_t startSample,
                        std::uint64_t endSample, double startPitch, int program,
                        const std::vector<std::pair<std::uint64_t, double>>& pitchChanges,
                        bool keepFastChanges = false, bool pitchChangesAsSlides = false) {
   if (track < 0) return;
-  const std::int32_t startTick = builder.tickAt(startSample);
-  const std::int32_t endTick = std::max(startTick + 1, builder.tickAt(endSample));
+  const std::uint64_t safeEnd = std::max(startSample + 1, endSample);
   if (pitchChangesAsSlides) {
     double pitch = startPitch;
     for (const auto& entry : pitchChanges) {
       if (!std::isfinite(entry.second) || !(entry.second > 0.0)) continue;
-      const std::int32_t tick = builder.tickAt(entry.first);
-      if (tick <= startTick) {
+      if (entry.first <= startSample) {
         pitch = entry.second;
         continue;
       }
-      if (tick >= endTick) continue;
-      builder.addPitchSlide(track, tick, entry.second);
+      if (entry.first >= safeEnd) continue;
+      builder.addPitchSlide(track, entry.first, startSample, safeEnd, entry.second);
     }
-    builder.addNote(track, startTick, std::max(1, endTick - startTick), program, pitch, false);
+    builder.addNote(track, startSample, safeEnd, program, pitch, false);
     return;
   }
   struct Change {
-    std::int32_t tick = 0;
+    std::uint64_t sample = 0;
     double pitch = 0.0;
   };
   std::vector<Change> changes;
@@ -333,46 +407,45 @@ void emitSegmentedNote(Builder& builder, int track, std::uint64_t startSample,
   for (const auto& entry : pitchChanges) {
     const double pitch = entry.second;
     if (!std::isfinite(pitch) || !(pitch > 0.0)) continue;
-    const std::int32_t tick = builder.tickAt(entry.first);
-    if (tick <= startTick) {
+    if (entry.first <= startSample) {
       firstPitch = pitch;
       continue;
     }
-    if (tick >= endTick) continue;
-    if (!changes.empty() && changes.back().tick == tick) {
+    if (entry.first >= safeEnd) continue;
+    if (!changes.empty() && changes.back().sample == entry.first) {
       changes.back().pitch = pitch;
       continue;
     }
     const double previous = changes.empty() ? firstPitch : changes.back().pitch;
-    if (std::abs(1200.0 * std::log2(pitch / previous)) < 1.0) continue;
-    changes.push_back({tick, pitch});
+    if (std::abs(pitch - previous) * 100.0 < 1.0) continue;
+    changes.push_back({entry.first, pitch});
   }
   struct Boundary {
-    std::int32_t tick = 0;
+    std::uint64_t sample = 0;
     double pitch = 0.0;
   };
   std::vector<Boundary> boundaries;
-  const std::int32_t minStableTicks = keepFastChanges ? 1 : kSlurStableTicks;
+  const std::uint64_t minStableSamples = keepFastChanges ? 1ull : kSlurStableSamples;
   for (std::size_t i = 0; i < changes.size(); ++i) {
-    const std::int32_t nextTick = i + 1 < changes.size() ? changes[i + 1].tick : endTick;
-    if (nextTick - changes[i].tick < minStableTicks) continue;
-    if (!boundaries.empty() && changes[i].tick <= boundaries.back().tick) continue;
-    boundaries.push_back({changes[i].tick, changes[i].pitch});
+    const std::uint64_t nextSample = i + 1 < changes.size() ? changes[i + 1].sample : safeEnd;
+    if (nextSample - changes[i].sample < minStableSamples) continue;
+    if (!boundaries.empty() && changes[i].sample <= boundaries.back().sample) continue;
+    boundaries.push_back({changes[i].sample, changes[i].pitch});
   }
-  std::int32_t segmentStart = startTick;
+  std::uint64_t segmentStart = startSample;
   double segmentPitch = firstPitch;
   bool slurred = false;
   for (const Boundary& boundary : boundaries) {
-    if (boundary.tick <= segmentStart) {
+    if (boundary.sample <= segmentStart) {
       segmentPitch = boundary.pitch;
       continue;
     }
-    builder.addNote(track, segmentStart, boundary.tick - segmentStart, program, segmentPitch, slurred);
-    segmentStart = boundary.tick;
+    builder.addNote(track, segmentStart, boundary.sample, program, segmentPitch, slurred);
+    segmentStart = boundary.sample;
     segmentPitch = boundary.pitch;
     slurred = true;
   }
-  builder.addNote(track, segmentStart, std::max(1, endTick - segmentStart), program, segmentPitch,
+  builder.addNote(track, segmentStart, std::max(segmentStart + 1, safeEnd), program, segmentPitch,
                   slurred);
 }
 
@@ -428,12 +501,17 @@ struct FmChannel {
   std::uint8_t fnumHigh = 0;
   std::uint8_t keyMask = 0;
   double pan = 0.0;
+  bool panMuted = false;
+  bool patchChangedWhileActive = false;
   bool active = false;
   std::uint64_t startSample = 0;
   double pitch = 69.0;
   unsigned baseFnum = 0;
   unsigned baseBlock = 0;
   int program = -1;
+  bool vibratoActiveOnNote = false;
+  double vibratoHalfSwingSemitones = 0.0;
+  double basePitchForVibrato = 69.0;
   std::vector<std::pair<std::uint64_t, double>> pitchChanges;
 };
 
@@ -444,7 +522,9 @@ struct FmGlobal {
 
 struct SoftwareLfoState {
   bool active = false;
-  int delayTicks = 0;
+  bool armedOnTrack = false;
+  double delaySeconds = 0.0;
+  double rateHz = 0.0;
   int shape = 9;
   double depthFnumPeakToPeak = 0.0;
 };
@@ -466,6 +546,32 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
   std::array<SoftwareLfoState, 6> softwareLfos{};
   FmGlobal global;
   const double clock = file.header.ym2612Clock != 0 ? static_cast<double>(file.header.ym2612Clock) : 7670453.0;
+  auto applyNoteVibrato = [&](int c, std::uint64_t atSample, bool forceRearm) {
+    FmChannel& channel = channels[static_cast<std::size_t>(c)];
+    SoftwareLfoState& state = softwareLfos[static_cast<std::size_t>(c)];
+    const int track = builder.ensureTrack(config::GenesisVoiceKind::Fm, c,
+                                          "FM " + std::to_string(c + 1));
+    const double cents = state.active
+                             ? fnumSwingCents(channel.baseFnum, state.depthFnumPeakToPeak)
+                             : 0.0;
+    if (state.active && cents > 0.01 && cents <= 120.0) {
+      if (!state.armedOnTrack || forceRearm) {
+        builder.addVibratoArm(track, atSample, state.delaySeconds, state.rateHz, state.shape);
+        state.armedOnTrack = true;
+      }
+      builder.addVibratoDepth(track, atSample, cents);
+      channel.vibratoActiveOnNote = true;
+      channel.vibratoHalfSwingSemitones = (cents * 0.5) / 100.0;
+      channel.basePitchForVibrato = channel.pitch;
+    } else {
+      if (channel.vibratoActiveOnNote || state.armedOnTrack) {
+        builder.addVibratoOff(track, atSample);
+        state.armedOnTrack = false;
+      }
+      channel.vibratoActiveOnNote = false;
+      channel.vibratoHalfSwingSemitones = 0.0;
+    }
+  };
   auto closeNote = [&](int c, std::uint64_t atSample) {
     FmChannel& channel = channels[static_cast<std::size_t>(c)];
     if (!channel.active) return;
@@ -476,6 +582,9 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
                       channel.pitchChanges, options.captureFastPitchChanges,
                       options.pitchChangesAsSlides);
     channel.active = false;
+    channel.patchChangedWhileActive = false;
+    channel.vibratoActiveOnNote = false;
+    channel.vibratoHalfSwingSemitones = 0.0;
     channel.pitchChanges.clear();
   };
   auto startNote = [&](int c, std::uint64_t atSample) {
@@ -498,27 +607,35 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
     channel.baseBlock = block;
     channel.startSample = atSample;
     channel.active = true;
+    channel.patchChangedWhileActive = false;
+    channel.vibratoActiveOnNote = false;
+    channel.vibratoHalfSwingSemitones = 0.0;
+    channel.basePitchForVibrato = pitch;
     channel.pitchChanges.clear();
     const int noteTrack = builder.ensureTrack(config::GenesisVoiceKind::Fm, c,
                                               "FM " + std::to_string(c + 1));
-    builder.addVolume(noteTrack, builder.tickAt(atSample), channel.carrierGain);
-    if (softwareLfos[static_cast<std::size_t>(c)].active) {
-      const int track = builder.ensureTrack(config::GenesisVoiceKind::Fm, c,
-                                            "FM " + std::to_string(c + 1));
-      const double cents = fnumSwingCents(
-          channel.baseFnum, softwareLfos[static_cast<std::size_t>(c)].depthFnumPeakToPeak);
-      if (cents > 0.01) builder.addVibratoDepth(track, builder.tickAt(atSample), cents);
+    builder.addVolume(noteTrack, atSample, channel.panMuted ? 0.0 : channel.carrierGain);
+    builder.addPan(noteTrack, atSample, channel.pan);
+    if (softwareLfos[static_cast<std::size_t>(c)].active ||
+        softwareLfos[static_cast<std::size_t>(c)].armedOnTrack) {
+      applyNoteVibrato(c, atSample, false);
     }
   };
   auto notePitchWrite = [&](int c, std::uint64_t atSample) {
     FmChannel& channel = channels[static_cast<std::size_t>(c)];
     if (!channel.active) return;
-    if (softwareLfos[static_cast<std::size_t>(c)].active) return;
     const unsigned fnum =
         (static_cast<unsigned>(channel.fnumHigh & 7u) << 8) | channel.fnumLow;
     const unsigned block = (channel.fnumHigh >> 3) & 7u;
     const double pitch = ymPitchFromFrequency(static_cast<std::uint16_t>(fnum), block);
     if (!std::isfinite(pitch)) return;
+    if (channel.vibratoActiveOnNote) {
+      if (std::abs(pitch - channel.basePitchForVibrato) <=
+          channel.vibratoHalfSwingSemitones + 0.25) {
+        return;
+      }
+      channel.basePitchForVibrato = pitch;
+    }
     if (!channel.pitchChanges.empty() && channel.pitchChanges.back().first == atSample) {
       // The F-number and block are written as separate register writes at the
       // same VGM sample; only their combined value is a pitch.
@@ -527,7 +644,7 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
     }
     const double previous =
         channel.pitchChanges.empty() ? channel.pitch : channel.pitchChanges.back().second;
-    if (std::abs(1200.0 * std::log2(pitch / previous)) < 1.0) return;
+    if (std::abs(pitch - previous) * 100.0 < 1.0) return;
     channel.pitchChanges.emplace_back(atSample, pitch);
   };
 
@@ -547,26 +664,28 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
       FmChannel& channel = channels[static_cast<std::size_t>(c)];
       const int track = builder.ensureTrack(config::GenesisVoiceKind::Fm, c,
                                             "FM " + std::to_string(c + 1));
-      const std::int32_t tick = builder.tickAt(event.sample);
       if (event.action == GenesisSoftwareLfo::Action::Arm) {
         state.active = true;
-        state.delayTicks = event.delayTicks;
+        state.delaySeconds = lfoDelaySeconds(event);
+        state.rateHz = event.rateHz;
         state.shape = event.shape;
         state.depthFnumPeakToPeak = event.depthFnumPeakToPeak;
-        builder.addVibratoArm(track, tick, event.delayTicks, event.rateHz, event.shape);
         if (channel.active) {
-          const double cents = fnumSwingCents(channel.baseFnum, state.depthFnumPeakToPeak);
-          if (cents > 0.01) builder.addVibratoDepth(track, tick, cents);
+          applyNoteVibrato(c, event.sample, true);
         }
       } else if (event.action == GenesisSoftwareLfo::Action::Depth) {
         state.depthFnumPeakToPeak = event.depthFnumPeakToPeak;
         if (channel.active) {
-          builder.addVibratoDepth(track, tick,
-                                  fnumSwingCents(channel.baseFnum, state.depthFnumPeakToPeak));
+          applyNoteVibrato(c, event.sample, false);
         }
       } else {
         state.active = false;
-        builder.addVibratoOff(track, tick);
+        channel.vibratoActiveOnNote = false;
+        channel.vibratoHalfSwingSemitones = 0.0;
+        if (state.armedOnTrack) {
+          builder.addVibratoOff(track, event.sample);
+          state.armedOnTrack = false;
+        }
       }
     }
   };
@@ -592,6 +711,9 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
       channel.keyMask = newMask;
       if (oldMask == 0 && newMask != 0) startNote(c, write.sample);
       else if (oldMask != 0 && newMask == 0) closeNote(c, write.sample);
+      else if (oldMask != 0 && newMask != 0 && channel.patchChangedWhileActive) {
+        startNote(c, write.sample);
+      }
       continue;
     }
     if (reg >= 0xA0) {
@@ -601,18 +723,24 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
         channels[static_cast<std::size_t>(c)].fnumLow = value;
         notePitchWrite(c, write.sample);
       } else if (reg >= 0xA4 && reg <= 0xA6) {
+        // 0xA4..0xA6 is latched on YM2612 until 0xA0..0xA2 is written; do not emit a torn frequency.
         channels[static_cast<std::size_t>(c)].fnumHigh = value & 0x3Fu;
-        notePitchWrite(c, write.sample);
       } else if (reg >= 0xB0 && reg <= 0xB2) {
-        config::FmPatch& patch = channels[static_cast<std::size_t>(c)].patch;
-        patch.feedback = static_cast<std::uint8_t>((value >> 3) & 7u);
-        patch.algorithm = static_cast<std::uint8_t>(value & 7u);
         FmChannel& channel = channels[static_cast<std::size_t>(c)];
+        config::FmPatch& patch = channel.patch;
+        const std::uint8_t newFeedback = static_cast<std::uint8_t>((value >> 3) & 7u);
+        const std::uint8_t newAlgorithm = static_cast<std::uint8_t>(value & 7u);
+        if (channel.active &&
+            (patch.feedback != newFeedback || patch.algorithm != newAlgorithm)) {
+          channel.patchChangedWhileActive = true;
+        }
+        patch.feedback = newFeedback;
+        patch.algorithm = newAlgorithm;
         channel.carrierGain =
             normalizeFmCarrierLevels(channel.patch, channel.absoluteTl, channel.relativeTl);
         if (channel.active) {
           const int track = builder.trackFor(config::GenesisVoiceKind::Fm, c);
-          builder.addVolume(track, builder.tickAt(write.sample), channel.carrierGain);
+          builder.addVolume(track, write.sample, channel.panMuted ? 0.0 : channel.carrierGain);
         }
       } else if (reg >= 0xB4 && reg <= 0xB6) {
         FmChannel& channel = channels[static_cast<std::size_t>(c)];
@@ -620,10 +748,16 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
         channel.patch.pms = static_cast<std::uint8_t>(value & 7u);
         const bool left = (value & 0x80u) != 0;
         const bool right = (value & 0x40u) != 0;
-        channel.pan = left && right ? 0.0 : left ? -1.0 : right ? 1.0 : 0.0;
+        channel.panMuted = !left && !right;
+        if (left || right) {
+          channel.pan = left && right ? 0.0 : left ? -1.0 : 1.0;
+        }
         if (channel.active) {
           const int track = builder.trackFor(config::GenesisVoiceKind::Fm, c);
-          if (track >= 0) builder.addPan(track, builder.tickAt(write.sample), channel.pan);
+          if (track >= 0) {
+            builder.addPan(track, write.sample, channel.pan);
+            builder.addVolume(track, write.sample, channel.panMuted ? 0.0 : channel.carrierGain);
+          }
         }
       }
       (void)clock;
@@ -638,38 +772,78 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
     const unsigned logical = kSlotToLogical[slot & 3u];
     config::FmOperator& op = channel.patch.operators[logical];
     switch (reg & 0xF0u) {
-      case 0x30:
-        op.detune = static_cast<std::uint8_t>((value >> 4) & 7u);
-        op.mul = static_cast<std::uint8_t>(value & 15u);
+      case 0x30: {
+        const std::uint8_t newDetune = static_cast<std::uint8_t>((value >> 4) & 7u);
+        const std::uint8_t newMul = static_cast<std::uint8_t>(value & 15u);
+        if (channel.active && (op.detune != newDetune || op.mul != newMul)) {
+          channel.patchChangedWhileActive = true;
+        }
+        op.detune = newDetune;
+        op.mul = newMul;
         break;
-      case 0x40:
-        op.totalLevel = static_cast<std::uint8_t>(value & 0x7Fu);
+      }
+      case 0x40: {
+        const std::uint8_t newTl = static_cast<std::uint8_t>(value & 0x7Fu);
+        if (channel.active && channel.absoluteTl[logical] != newTl &&
+            (fmCarrierMask(channel.patch.algorithm) & (1u << logical)) == 0) {
+          channel.patchChangedWhileActive = true;
+        }
+        op.totalLevel = newTl;
         channel.absoluteTl[logical] = op.totalLevel;
         channel.carrierGain =
             normalizeFmCarrierLevels(channel.patch, channel.absoluteTl, channel.relativeTl);
         if (channel.active) {
           const int track = builder.trackFor(config::GenesisVoiceKind::Fm, c);
-          builder.addVolume(track, builder.tickAt(write.sample), channel.carrierGain);
+          builder.addVolume(track, write.sample, channel.panMuted ? 0.0 : channel.carrierGain);
         }
         break;
-      case 0x50:
-        op.rateScaling = static_cast<std::uint8_t>(value >> 6);
-        op.attackRate = static_cast<std::uint8_t>(value & 31u);
+      }
+      case 0x50: {
+        const std::uint8_t newRs = static_cast<std::uint8_t>(value >> 6);
+        const std::uint8_t newAr = static_cast<std::uint8_t>(value & 31u);
+        if (channel.active && (op.rateScaling != newRs || op.attackRate != newAr)) {
+          channel.patchChangedWhileActive = true;
+        }
+        op.rateScaling = newRs;
+        op.attackRate = newAr;
         break;
-      case 0x60:
-        op.amplitudeModulation = (value & 0x80u) != 0;
-        op.decayRate = static_cast<std::uint8_t>(value & 31u);
+      }
+      case 0x60: {
+        const bool newAm = (value & 0x80u) != 0;
+        const std::uint8_t newDr = static_cast<std::uint8_t>(value & 31u);
+        if (channel.active && (op.amplitudeModulation != newAm || op.decayRate != newDr)) {
+          channel.patchChangedWhileActive = true;
+        }
+        op.amplitudeModulation = newAm;
+        op.decayRate = newDr;
         break;
-      case 0x70:
-        op.sustainRate = static_cast<std::uint8_t>(value & 31u);
+      }
+      case 0x70: {
+        const std::uint8_t newSr = static_cast<std::uint8_t>(value & 31u);
+        if (channel.active && op.sustainRate != newSr) {
+          channel.patchChangedWhileActive = true;
+        }
+        op.sustainRate = newSr;
         break;
-      case 0x80:
-        op.sustainLevel = static_cast<std::uint8_t>(value >> 4);
-        op.releaseRate = static_cast<std::uint8_t>(value & 15u);
+      }
+      case 0x80: {
+        const std::uint8_t newSl = static_cast<std::uint8_t>(value >> 4);
+        const std::uint8_t newRr = static_cast<std::uint8_t>(value & 15u);
+        if (channel.active && (op.sustainLevel != newSl || op.releaseRate != newRr)) {
+          channel.patchChangedWhileActive = true;
+        }
+        op.sustainLevel = newSl;
+        op.releaseRate = newRr;
         break;
-      case 0x90:
-        op.ssgEg = static_cast<std::uint8_t>(value & 15u);
+      }
+      case 0x90: {
+        const std::uint8_t newSsg = static_cast<std::uint8_t>(value & 15u);
+        if (channel.active && op.ssgEg != newSsg) {
+          channel.patchChangedWhileActive = true;
+        }
+        op.ssgEg = newSsg;
         break;
+      }
       default:
         break;
     }
@@ -677,13 +851,6 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
   applyLfosThrough(file.header.totalSamples);
   const std::uint64_t end = std::max<std::uint64_t>(file.header.totalSamples, 1);
   for (int c = 0; c < 6; ++c) closeNote(c, end);
-
-  for (int c = 0; c < 6; ++c) {
-    const int track = builder.trackFor(config::GenesisVoiceKind::Fm, c);
-    if (track >= 0 && !builder.tracks[static_cast<std::size_t>(track)].notes.empty()) {
-      builder.addPan(track, 0, channels[static_cast<std::size_t>(c)].pan);
-    }
-  }
 }
 
 struct PsgChannel {
@@ -696,6 +863,9 @@ struct PsgChannel {
   std::uint8_t activeNoise = 0;
   double pitch = 69.0;
   int program = -1;
+  bool vibratoActiveOnNote = false;
+  double vibratoHalfSwingSemitones = 0.0;
+  double basePitchForVibrato = 69.0;
   std::vector<std::pair<std::uint64_t, double>> pitchChanges;
 };
 
@@ -746,6 +916,32 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
     }
     return psgPitchForPeriod(channel.period, clock);
   };
+  auto applyNoteVibrato = [&](int c, std::uint64_t atSample, bool forceRearm) {
+    if (c < 0 || c >= 3) return;
+    PsgChannel& channel = channels[static_cast<std::size_t>(c)];
+    SoftwareLfoState& state = softwareLfos[static_cast<std::size_t>(c)];
+    const int track = trackFor(c);
+    const double cents = state.active
+                             ? periodSwingCents(channel.activePeriod, state.depthFnumPeakToPeak)
+                             : 0.0;
+    if (state.active && cents > 0.01 && cents <= 120.0) {
+      if (!state.armedOnTrack || forceRearm) {
+        builder.addVibratoArm(track, atSample, state.delaySeconds, state.rateHz, state.shape);
+        state.armedOnTrack = true;
+      }
+      builder.addVibratoDepth(track, atSample, cents);
+      channel.vibratoActiveOnNote = true;
+      channel.vibratoHalfSwingSemitones = (cents * 0.5) / 100.0;
+      channel.basePitchForVibrato = channel.pitch;
+    } else {
+      if (channel.vibratoActiveOnNote || state.armedOnTrack) {
+        builder.addVibratoOff(track, atSample);
+        state.armedOnTrack = false;
+      }
+      channel.vibratoActiveOnNote = false;
+      channel.vibratoHalfSwingSemitones = 0.0;
+    }
+  };
   auto closeNote = [&](int c, std::uint64_t atSample) {
     PsgChannel& channel = channels[static_cast<std::size_t>(c)];
     if (!channel.active) return;
@@ -757,6 +953,8 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
                       channel.pitchChanges, options.captureFastPitchChanges,
                       options.pitchChangesAsSlides);
     channel.active = false;
+    channel.vibratoActiveOnNote = false;
+    channel.vibratoHalfSwingSemitones = 0.0;
     channel.pitchChanges.clear();
   };
   auto startNote = [&](int c, std::uint64_t atSample) {
@@ -772,25 +970,32 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
     channel.activePeriod = channel.period;
     channel.startSample = atSample;
     channel.active = true;
+    channel.vibratoActiveOnNote = false;
+    channel.vibratoHalfSwingSemitones = 0.0;
+    channel.basePitchForVibrato = pitch;
     channel.pitchChanges.clear();
-    if (c < 3 && softwareLfos[static_cast<std::size_t>(c)].active) {
-      builder.addVibratoDepth(trackFor(c), builder.tickAt(atSample),
-                              periodSwingCents(channel.activePeriod,
-                                               softwareLfos[static_cast<std::size_t>(c)]
-                                                   .depthFnumPeakToPeak));
+    if (c < 3 && (softwareLfos[static_cast<std::size_t>(c)].active ||
+                  softwareLfos[static_cast<std::size_t>(c)].armedOnTrack)) {
+      applyNoteVibrato(c, atSample, false);
     }
   };
   auto recordPitch = [&](PsgChannel& channel, std::uint64_t atSample, double pitch) {
     if (!channel.active || !std::isfinite(pitch) || !(pitch > 0.0)) return;
     const int c = static_cast<int>(&channel - channels.data());
-    if (c >= 0 && c < 3 && softwareLfos[static_cast<std::size_t>(c)].active) return;
+    if (c >= 0 && c < 3 && channel.vibratoActiveOnNote) {
+      if (std::abs(pitch - channel.basePitchForVibrato) <=
+          channel.vibratoHalfSwingSemitones + 0.25) {
+        return;
+      }
+      channel.basePitchForVibrato = pitch;
+    }
     if (!channel.pitchChanges.empty() && channel.pitchChanges.back().first == atSample) {
       channel.pitchChanges.back().second = pitch;
       return;
     }
     const double previous =
         channel.pitchChanges.empty() ? channel.pitch : channel.pitchChanges.back().second;
-    if (std::abs(1200.0 * std::log2(pitch / previous)) < 1.0) return;
+    if (std::abs(pitch - previous) * 100.0 < 1.0) return;
     channel.pitchChanges.emplace_back(atSample, pitch);
   };
   auto applyVolume = [&](int c, std::uint64_t atSample) {
@@ -799,7 +1004,7 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
                                                  : config::GenesisVoiceKind::PsgTone;
     const int track = builder.ensureTrack(kind, c, c == 3 ? "PSG noise" : "PSG " + std::to_string(c + 1),
                                           c == 3);
-    builder.addVolume(track, builder.tickAt(atSample), linearPsgGain(channel.volume));
+    builder.addVolume(track, atSample, linearPsgGain(channel.volume));
   };
 
   std::vector<GenesisSoftwareLfo> lfos;
@@ -818,26 +1023,28 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
       SoftwareLfoState& state = softwareLfos[static_cast<std::size_t>(c)];
       PsgChannel& channel = channels[static_cast<std::size_t>(c)];
       const int track = trackFor(c);
-      const std::int32_t tick = builder.tickAt(event.sample);
       if (event.action == GenesisSoftwareLfo::Action::Arm) {
         state.active = true;
-        state.delayTicks = event.delayTicks;
+        state.delaySeconds = lfoDelaySeconds(event);
+        state.rateHz = event.rateHz;
         state.shape = event.shape;
         state.depthFnumPeakToPeak = event.depthFnumPeakToPeak;
-        builder.addVibratoArm(track, tick, event.delayTicks, event.rateHz, event.shape);
         if (channel.active) {
-          builder.addVibratoDepth(track, tick,
-                                  periodSwingCents(channel.activePeriod, state.depthFnumPeakToPeak));
+          applyNoteVibrato(c, event.sample, true);
         }
       } else if (event.action == GenesisSoftwareLfo::Action::Depth) {
         state.depthFnumPeakToPeak = event.depthFnumPeakToPeak;
         if (channel.active) {
-          builder.addVibratoDepth(track, tick,
-                                  periodSwingCents(channel.activePeriod, state.depthFnumPeakToPeak));
+          applyNoteVibrato(c, event.sample, false);
         }
       } else {
         state.active = false;
-        builder.addVibratoOff(track, tick);
+        channel.vibratoActiveOnNote = false;
+        channel.vibratoHalfSwingSemitones = 0.0;
+        if (state.armedOnTrack) {
+          builder.addVibratoOff(track, event.sample);
+          state.armedOnTrack = false;
+        }
       }
     }
   };
@@ -869,7 +1076,9 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
               static_cast<std::uint16_t>((channel.period & 0x00Fu) |
                                          ((static_cast<unsigned>(value) & 0x3Fu) << 4));
         }
-        if (channel.period != oldPeriod && channel.volume < 15 && channel.active) {
+        if (channel.volume < 15 && !channel.active && channel.period != 0) {
+          startNote(channelIndex, write.sample);
+        } else if (channel.period != oldPeriod && channel.volume < 15 && channel.active) {
           recordPitch(channel, write.sample, pitchOf(channel, channelIndex));
         }
         if (channelIndex == 2 && channels[3].volume < 15 && channels[3].active &&
@@ -888,9 +1097,11 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
       if (!isVolume) {
         const std::uint8_t noise = static_cast<std::uint8_t>(value & 0x07u);
         if (channel.noise != noise) {
+          const bool modeChanged = ((channel.noise ^ noise) & 4u) != 0;
           channel.noise = noise;
           if (channel.volume < 15 && channel.active) {
-            recordPitch(channel, write.sample, pitchOf(channel, 3));
+            if (modeChanged) startNote(3, write.sample);
+            else recordPitch(channel, write.sample, pitchOf(channel, 3));
           }
         }
       } else {
@@ -948,10 +1159,10 @@ void captureDac(const VgmFile& file, const GenesisImportOptions& options, Builde
       const int row = builder.addSampleRow(config::GenesisVoiceKind::Dac, std::move(pcm),
                                            static_cast<std::uint32_t>(std::lround(rate)), 69, 0, 0, false, 5,
                                            name, true);
-      const std::int32_t startTick = builder.tickAt(points[first].sample);
-      const std::int32_t duration = std::max(
-          1, static_cast<int>(std::llround(static_cast<double>(count) / rate * kTicksPerSecond)));
-      builder.addNote(track, startTick, duration, row, 69.0);
+      const std::uint64_t startSample = points[first].sample;
+      const std::uint64_t durationSamples = static_cast<std::uint64_t>(std::max<long long>(
+          1, std::llround(static_cast<double>(count) / rate * kSampleRate)));
+      builder.addNote(track, startSample, startSample + durationSamples, row, 69.0);
     }
     first = last;
   }
@@ -988,9 +1199,9 @@ void captureRf5c164(const VgmFile& file, const GenesisImportOptions& options, Bu
   auto closeChannel = [&](int channel, std::uint64_t atSample) {
     Active& state = active[static_cast<std::size_t>(channel)];
     if (!state.active) return;
-    const std::int32_t start = builder.tickAt(state.startSample);
-    const std::int32_t end = std::max(start + 1, builder.tickAt(atSample));
-    builder.addNote(trackFor(channel), start, end - start, state.row, state.pitch);
+    const std::uint64_t start = state.startSample;
+    const std::uint64_t end = std::max(start + 1, atSample);
+    builder.addNote(trackFor(channel), start, end, state.row, state.pitch);
     state.active = false;
   };
   auto startChannel = [&](int channel, std::uint64_t atSample) {
@@ -1045,10 +1256,10 @@ void captureRf5c164(const VgmFile& file, const GenesisImportOptions& options, Bu
   };
   auto applyGain = [&](int channel, std::uint64_t atSample) {
     const int track = trackFor(channel);
-    builder.addVolume(track, builder.tickAt(atSample),
+    builder.addVolume(track, atSample,
                       static_cast<double>(volume[static_cast<std::size_t>(channel)]) / 255.0);
     const int p = pan[static_cast<std::size_t>(channel)];
-    builder.addPan(track, builder.tickAt(atSample),
+    builder.addPan(track, atSample,
                    std::clamp((static_cast<double>(p >> 4) - static_cast<double>(p & 0x0F)) / 15.0, -1.0, 1.0));
   };
 
@@ -1179,9 +1390,10 @@ void capturePwm(const VgmFile& file, const GenesisImportOptions& options, Builde
   const int rightRow = builder.addSampleRow(config::GenesisVoiceKind::Pwm, std::move(right),
                                             static_cast<std::uint32_t>(std::lround(rate)), 69, 0, 0, false, 1,
                                             "32X PWM R");
-  const int duration = std::max(1, static_cast<int>(std::llround(frames / rate * kTicksPerSecond)));
-  builder.addNote(leftTrack, 0, duration, leftRow, 69.0);
-  builder.addNote(rightTrack, 0, duration, rightRow, 69.0);
+  const std::uint64_t durationSamples = static_cast<std::uint64_t>(
+      std::max<long long>(1, std::llround(frames / rate * kSampleRate)));
+  builder.addNote(leftTrack, 0, durationSamples, leftRow, 69.0);
+  builder.addNote(rightTrack, 0, durationSamples, rightRow, 69.0);
 }
 
 std::uint64_t endSample(const VgmFile& file) noexcept {
@@ -1211,18 +1423,43 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
             .error = {base::Code::NoSequence,
                       "the VGM has no playable YM2612 FM or SN76489 PSG notes"}};
   }
-  std::int32_t maxTick = 0;
+  std::uint64_t maxSample = 0;
   for (const DirtyTrack& t : tracks) {
-    for (const DirtyNote& note : t.notes) maxTick = std::max(maxTick, note.tick + note.duration);
+    for (const DirtyNote& note : t.notes) maxSample = std::max(maxSample, note.endSample);
   }
-  totalTick = std::max(totalTick, maxTick);
-  const std::int32_t maxAllowed = std::max<std::int32_t>(
-      1, static_cast<std::int32_t>(std::llround(options.maxSeconds * kTicksPerSecond)));
+  totalSamples = std::max(totalSamples, maxSample);
   if (options.maxSeconds > 0.0) {
-    totalTick = std::min(totalTick, maxAllowed);
-    if (loopStartTick >= totalTick) loopAvailable = false;
-    if (loopAvailable) loopEndTick = std::min(loopEndTick, totalTick);
+    const std::uint64_t maxAllowedSamples = static_cast<std::uint64_t>(
+        std::max<long long>(1, std::llround(options.maxSeconds * kSampleRate)));
+    totalSamples = std::min(totalSamples, maxAllowedSamples);
+    if (loopStartSample >= totalSamples) loopAvailable = false;
+    if (loopAvailable) loopEndSample = std::min(loopEndSample, totalSamples);
   }
+
+  std::vector<double> onsets;
+  for (const DirtyTrack& t : tracks) {
+    for (const DirtyNote& note : t.notes) {
+      if (note.startSample < totalSamples && !note.slurred) {
+        onsets.push_back(static_cast<double>(note.startSample) / kSampleRate);
+      }
+    }
+  }
+  const double requestedBpm = options.tempoBpm > 0.0
+                                  ? std::clamp(options.tempoBpm, 30.0, 299.0)
+                                  : estimateGenesisBpm(onsets);
+  const std::uint16_t tempoPeriod = static_cast<std::uint16_t>(
+      std::clamp<long long>(std::llround(requestedBpm * kPeriodUnits / 60.0), 1, 65535));
+  const double actualBpm = static_cast<double>(tempoPeriod) * 60.0 / kPeriodUnits;
+  const double ticksPerSecond = actualBpm * 48.0 / 60.0;
+  const double tickScale = ticksPerSecond / kSampleRate;
+  const auto tickAt = [tickScale](std::uint64_t sample) noexcept {
+    return clampTick(static_cast<std::int64_t>(std::llround(static_cast<double>(sample) * tickScale)));
+  };
+  const std::int32_t totalTick = std::max<std::int32_t>(1, tickAt(totalSamples));
+  const std::int32_t loopStartTick = loopAvailable ? tickAt(loopStartSample) : 0;
+  const std::int32_t loopEndTick =
+      loopAvailable ? std::min(totalTick, tickAt(loopEndSample)) : 0;
+  const bool loopValid = loopAvailable && loopEndTick > loopStartTick;
 
   codec::akao::Sequence sequence;
   sequence.driver = codec::akao::SourceDriver::Akao;
@@ -1243,11 +1480,11 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
   for (std::size_t trackIndexValue = 0; trackIndexValue < tracks.size(); ++trackIndexValue) {
     DirtyTrack& source = tracks[trackIndexValue];
     std::sort(source.notes.begin(), source.notes.end(),
-              [](const DirtyNote& a, const DirtyNote& b) { return a.tick < b.tick; });
+              [](const DirtyNote& a, const DirtyNote& b) { return a.startSample < b.startSample; });
     std::sort(source.controls.begin(), source.controls.end(),
-              [](const DirtyControl& a, const DirtyControl& b) { return a.tick < b.tick; });
+              [](const DirtyControl& a, const DirtyControl& b) { return a.sample < b.sample; });
     std::stable_sort(source.vibratos.begin(), source.vibratos.end(),
-                     [](const DirtyVibrato& a, const DirtyVibrato& b) { return a.tick < b.tick; });
+                     [](const DirtyVibrato& a, const DirtyVibrato& b) { return a.sample < b.sample; });
     std::vector<Item> items;
     auto push = [&](std::int32_t tick, int order, codec::akao::Event event) {
       Item item;
@@ -1259,20 +1496,22 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
     };
     int previousProgram = -1;
     for (const DirtyNote& note : source.notes) {
-      if (note.tick >= totalTick) continue;
-      const std::int32_t duration = std::clamp(note.duration, 1, totalTick - note.tick);
+      const std::int32_t noteTick = tickAt(note.startSample);
+      if (noteTick >= totalTick) continue;
+      const std::int32_t endTick = std::max(noteTick + 1, tickAt(note.endSample));
+      const std::int32_t duration = std::clamp(endTick - noteTick, 1, totalTick - noteTick);
       const int key = std::clamp(static_cast<int>(std::lround(note.pitch)), 0, 127);
       if (note.slurred) {
         codec::akao::Event on;
-        on.tick = note.tick;
+        on.tick = noteTick;
         on.opcode = 0xCC;
         on.category = codec::akao::Category::Control;
         on.mnemonic = "SlurOn";
-        push(note.tick, 0, on);
+        push(noteTick, 0, on);
       }
       if (note.program != previousProgram) {
         codec::akao::Event pc;
-        pc.tick = note.tick;
+        pc.tick = noteTick;
         pc.opcode = 0xA1;
         pc.category = codec::akao::Category::Control;
         pc.mnemonic = "ProgramChange";
@@ -1280,21 +1519,21 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
         pc.raw = {static_cast<std::uint8_t>(note.program & 0xFF), 0, 0};
         pc.operand = note.program;
         pc.raw[0] = static_cast<std::uint8_t>(note.program);
-        push(note.tick, 1, pc);
+        push(noteTick, 1, pc);
         previousProgram = note.program;
       }
       codec::akao::Event ev;
-      ev.tick = note.tick;
+      ev.tick = noteTick;
       ev.opcode = 0x80;
       ev.category = codec::akao::Category::Note;
       ev.mnemonic = "Note";
       ev.key = key;
       ev.duration = duration;
       ev.deltaTime = duration;
-      push(note.tick, 2, ev);
+      push(noteTick, 2, ev);
       if (note.slurred) {
         codec::akao::Event off;
-        off.tick = note.tick + duration;
+        off.tick = noteTick + duration;
         off.opcode = 0xCD;
         off.category = codec::akao::Category::Control;
         off.mnemonic = "SlurOff";
@@ -1302,9 +1541,10 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
       }
     }
     for (const DirtyControl& control : source.controls) {
-      if (control.tick >= totalTick) continue;
+      const std::int32_t controlTick = tickAt(control.sample);
+      if (controlTick >= totalTick) continue;
       codec::akao::Event ev;
-      ev.tick = control.tick;
+      ev.tick = controlTick;
       ev.category = codec::akao::Category::Control;
       ev.operandBytes = 1;
       if (control.pan) {
@@ -1320,18 +1560,21 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
         ev.raw = {static_cast<std::uint8_t>(raw), 0, 0};
         ev.operand = raw;
       }
-      push(control.tick, 0, ev);
+      push(controlTick, 0, ev);
     }
     for (const DirtyVibrato& vibrato : source.vibratos) {
-      if (vibrato.tick >= totalTick) continue;
+      const std::int32_t vibratoTick = tickAt(vibrato.sample);
+      if (vibratoTick >= totalTick) continue;
       codec::akao::Event ev;
-      ev.tick = vibrato.tick;
+      ev.tick = vibratoTick;
       ev.category = codec::akao::Category::Control;
       if (vibrato.kind == DirtyVibrato::Kind::Arm) {
+        const int delayTicks =
+            std::clamp(static_cast<int>(std::lround(vibrato.delaySeconds * ticksPerSecond)), 0, 255);
         ev.opcode = 0xB4;
         ev.mnemonic = "Vibrato";
         ev.operandBytes = 3;
-        ev.raw = {static_cast<std::uint8_t>(vibrato.delayTicks & 0xFF),
+        ev.raw = {static_cast<std::uint8_t>(delayTicks & 0xFF),
                   static_cast<std::uint8_t>(vibrato.rateCode & 0xFF),
                   static_cast<std::uint8_t>(vibrato.shape & 0xFF)};
       } else if (vibrato.kind == DirtyVibrato::Kind::Depth) {
@@ -1344,7 +1587,7 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
         ev.mnemonic = "VibratoOff";
         ev.operandBytes = 0;
       }
-      push(vibrato.tick, 0, ev);
+      push(vibratoTick, 0, ev);
     }
     if (trackIndexValue == 0) {
       // Genesis SMPS / SMPS-PCM sequences have no meter command.  State the
@@ -1375,11 +1618,11 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
       tempo.category = codec::akao::Category::Tempo;
       tempo.mnemonic = "Tempo";
       tempo.operandBytes = 2;
-      tempo.raw = {static_cast<std::uint8_t>(kTempoPeriod & 0xFF),
-                   static_cast<std::uint8_t>((kTempoPeriod >> 8) & 0xFF), 0};
-      tempo.operand = kTempoPeriod;
+      tempo.raw = {static_cast<std::uint8_t>(tempoPeriod & 0xFF),
+                   static_cast<std::uint8_t>((tempoPeriod >> 8) & 0xFF), 0};
+      tempo.operand = tempoPeriod;
       push(0, -2, tempo);
-      if (loopAvailable && loopEndTick > loopStartTick) {
+      if (loopValid) {
         codec::akao::Event start;
         start.tick = std::clamp(loopStartTick, 0, std::max(0, totalTick - 1));
         start.opcode = 0xC8;
@@ -1470,12 +1713,42 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
     instrument.fmPatch = row.genesis.fm;
     model.instruments.push_back(std::move(instrument));
   }
-  for (codec::akao::SourcePitchSlide& slide : pitchSlides) {
-    if (slide.track >= oldToNewTrack.size()) continue;
-    const int mapped = oldToNewTrack[slide.track];
+  for (const DirtyPitchSlide& slide : pitchSlides) {
+    if (slide.track < 0 || static_cast<std::size_t>(slide.track) >= oldToNewTrack.size()) continue;
+    const int mapped = oldToNewTrack[static_cast<std::size_t>(slide.track)];
     if (mapped < 0) continue;
-    slide.track = static_cast<std::uint8_t>(mapped);
-    sequence.sourcePitchSlides.push_back(slide);
+    const std::int32_t noteStartTick = tickAt(slide.noteStartSample);
+    const std::int32_t noteEndTick = std::max(noteStartTick + 1, tickAt(slide.noteEndSample));
+    std::int32_t slideTick = tickAt(slide.sample);
+    if (slideTick <= noteStartTick && noteStartTick + 1 < noteEndTick) {
+      slideTick = noteStartTick + 1;
+    }
+    if (slideTick >= noteEndTick || slideTick >= totalTick) continue;
+    codec::akao::SourcePitchSlide out;
+    out.tick = slideTick;
+    out.durationTicks = 0;
+    out.endPitch = slide.endPitch;
+    out.track = static_cast<std::uint8_t>(std::clamp(mapped, 0, 255));
+    sequence.sourcePitchSlides.push_back(out);
+  }
+  std::stable_sort(sequence.sourcePitchSlides.begin(), sequence.sourcePitchSlides.end(),
+                   [](const codec::akao::SourcePitchSlide& a,
+                      const codec::akao::SourcePitchSlide& b) {
+                     if (a.track != b.track) return a.track < b.track;
+                     return a.tick < b.tick;
+                   });
+  {
+    std::vector<codec::akao::SourcePitchSlide> coalesced;
+    coalesced.reserve(sequence.sourcePitchSlides.size());
+    for (const auto& s : sequence.sourcePitchSlides) {
+      if (!coalesced.empty() && coalesced.back().track == s.track &&
+          coalesced.back().tick == s.tick) {
+        coalesced.back().endPitch = s.endPitch;
+      } else {
+        coalesced.push_back(s);
+      }
+    }
+    sequence.sourcePitchSlides = std::move(coalesced);
   }
 
   driver::ImportedSong song;
@@ -1487,8 +1760,9 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
   song.instrumentModel = std::move(model);
   song.report.clear();
   for (const std::string& line : file.diagnostics) song.report.push_back(line);
-  song.report.push_back("genesis: imported " + std::to_string(sequence.tracks.size()) +
-                        " track(s) as " + sourceFamily);
+  song.report.push_back("genesis: imported " + std::to_string(song.sequence.tracks.size()) +
+                        " track(s) as " + sourceFamily + " at " +
+                        std::to_string(actualBpm) + " BPM");
   if (reportOut != nullptr) {
     reportOut->fmTracks = 0;
     reportOut->fmPatches = 0;
@@ -1500,7 +1774,7 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
     reportOut->notes = 0;
     reportOut->loopStartTick = loopStartTick;
     reportOut->loopEndTick = loopEndTick;
-    reportOut->looped = loopAvailable;
+    reportOut->looped = loopValid;
     reportOut->sourceFamily = sourceFamily;
     for (const DirtyTrack& track : tracks) {
       reportOut->notes += static_cast<int>(track.notes.size());
@@ -1523,14 +1797,14 @@ base::Result<driver::ImportedSong> importGenesisVgmFile(
     const VgmFile& file, const GenesisImportOptions& options, GenesisImportReport* report) {
   Builder builder;
   const std::uint64_t end = endSample(file);
-  builder.totalTick = builder.tickAt(end);
+  builder.totalSamples = end;
   if (file.header.loopOffset != 0 && file.header.loopSamples > 0 && file.header.totalSamples > 0) {
     const std::uint64_t loopEnd = std::min<std::uint64_t>(file.header.totalSamples, end);
     const std::uint64_t loopStart =
         loopEnd > file.header.loopSamples ? loopEnd - file.header.loopSamples : 0;
-    builder.loopStartTick = builder.tickAt(loopStart);
-    builder.loopEndTick = builder.tickAt(loopEnd);
-    builder.loopAvailable = builder.loopEndTick > builder.loopStartTick;
+    builder.loopStartSample = loopStart;
+    builder.loopEndSample = loopEnd;
+    builder.loopAvailable = builder.loopEndSample > builder.loopStartSample;
   }
   captureFm(file, options, builder);
   capturePsg(file, options, builder);
@@ -1563,14 +1837,14 @@ base::Result<driver::ImportedSong> importGenesisPerformance(
   VgmFile empty;
   const VgmFile& base = baseFile != nullptr ? *baseFile : empty;
   if (baseFile != nullptr) {
-    builder.totalTick = builder.tickAt(endSample(*baseFile));
+    builder.totalSamples = endSample(*baseFile);
     if (base.header.loopOffset != 0 && base.header.loopSamples > 0 && base.header.totalSamples > 0) {
       const std::uint64_t loopEnd = std::min<std::uint64_t>(base.header.totalSamples, endSample(*baseFile));
       const std::uint64_t loopStart =
           loopEnd > base.header.loopSamples ? loopEnd - base.header.loopSamples : 0;
-      builder.loopStartTick = builder.tickAt(loopStart);
-      builder.loopEndTick = builder.tickAt(loopEnd);
-      builder.loopAvailable = builder.loopEndTick > builder.loopStartTick;
+      builder.loopStartSample = loopStart;
+      builder.loopEndSample = loopEnd;
+      builder.loopAvailable = builder.loopEndSample > builder.loopStartSample;
     }
     captureFm(base, options, builder);
     capturePsg(base, options, builder);
@@ -1594,8 +1868,8 @@ base::Result<driver::ImportedSong> importGenesisPerformance(
   for (const GenesisPerformanceControl& control : controls) {
     if (control.channel < 0 || control.channel >= 16) continue;
     const int track = builder.trackFor(sampledKind, control.channel);
-    if (control.pan) builder.addPan(track, builder.tickAt(control.sample), control.value);
-    else builder.addVolume(track, builder.tickAt(control.sample), control.value);
+    if (control.pan) builder.addPan(track, control.sample, control.value);
+    else builder.addVolume(track, control.sample, control.value);
   }
   std::uint64_t endSample = 0;
   for (GenesisPerformanceNote& note : notes) {
@@ -1605,11 +1879,10 @@ base::Result<driver::ImportedSong> importGenesisPerformance(
         builder.ensureTrack(sampledKind, note.channel,
                             std::string(kindName) + " " + std::to_string(note.channel + 1),
                             sampledKind == config::GenesisVoiceKind::Dac);
-    const std::int32_t start = builder.tickAt(note.startSample);
-    const std::int32_t end = std::max(start + 1, builder.tickAt(note.endSample));
-    builder.addNote(track, start, end - start, programBase + note.program, note.pitch);
+    builder.addNote(track, note.startSample, std::max(note.startSample + 1, note.endSample),
+                    programBase + note.program, note.pitch);
   }
-  builder.totalTick = std::max(builder.totalTick, builder.tickAt(endSample));
+  builder.totalSamples = std::max(builder.totalSamples, endSample);
   VgmFile file;
   file.header.version = 0x171;
   std::string sourceFamily = "genesis";

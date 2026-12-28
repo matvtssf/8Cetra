@@ -21,7 +21,8 @@ struct GenesisSoftwareLfo {
   int channel = 0;  // native YM2612 channel 0..5
   bool psg = false; // channel is an SN76489 tone/noise channel instead of a YM2612 channel
   Action action = Action::Off;
-  int delayTicks = 0;              // per-note delay, 240 Hz import ticks
+  int delayTicks = 0;              // per-note delay, legacy 240 Hz import ticks
+  double delaySeconds = 0.0;       // per-note delay in real seconds (preferred when > 0)
   double rateHz = 0.0;
   double depthFnumPeakToPeak = 0.0;  // peak-to-peak excursion in F-number units
   int shape = 9;                   // AKAO form: 9 is a triangle starting at zero
@@ -48,6 +49,8 @@ struct GenesisImportOptions {
   // as pitch-register writes while a key is held, so this preserves the trajectory without
   // mistaking the already-separated software LFO for bends.
   bool pitchChangesAsSlides = false;
+  // Explicit BPM override; 0 means estimate from note/drum onsets (fallback 120.0 BPM).
+  double tempoBpm = 0.0;
 };
 
 struct GenesisImportReport {

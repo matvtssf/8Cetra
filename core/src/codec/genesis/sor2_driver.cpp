@@ -121,6 +121,7 @@ struct Sor2LfoChannel {
 
 struct Sor2LfoObserved {
   bool active = false;
+  bool emittedVibrato = false;
   int delay = 0;
   int speed = 0;
   int depth = 0;
@@ -184,7 +185,7 @@ class Sor2DriverMachine {
   std::uint64_t currentSample_ = 0;
   int fmWrites_ = 0;
   int psgWrites_ = 0;
-  std::array<Sor2LfoObserved, 8> lfoObserved_{};
+  std::array<Sor2LfoObserved, 9> lfoObserved_{};
 };
 
 void Sor2DriverMachine::hardwareWrite8(std::uint32_t addr, std::uint8_t value) {
@@ -265,38 +266,50 @@ void Sor2DriverMachine::observeLfos(std::uint64_t sample, bool music) {
     const bool active = (ram_[off] & 0x40u) != 0;
     const int delay = ram_[off + 0x7E];
     const int speed = ram_[off + 0x7F];
-    const int depth = static_cast<int>(ram_[off + 0x80]) |
-                      (static_cast<int>(ram_[off + 0x81]) << 8);
+    // 68k stores $80(a6) as a big-endian 16-bit word (move.w d0, $80(a6)).
+    const int depth = (static_cast<int>(ram_[off + 0x80]) << 8) |
+                      static_cast<int>(ram_[off + 0x81]);
     const int step = static_cast<std::int16_t>(
         (static_cast<unsigned>(ram_[off + 0x82]) << 8) | ram_[off + 0x83]);
-    const int block = ram_[off + 0x75] & 7;
+    const int block = ram_[off + 0x75] & 0x1F;
     Sor2LfoObserved& old = lfoObserved_[static_cast<std::size_t>(observedIndex++)];
     const bool changed = active != old.active || delay != old.delay || speed != old.speed ||
                          depth != old.depth || step != old.step || block != old.block;
     if (changed) {
-      if ((active || old.active) && (slot.channel >= 0 && slot.channel < 9)) {
-        GenesisSoftwareLfo event;
-        event.sample = sample;
-        event.channel = slot.channel;
-        event.psg = slot.psg;
-        event.delayTicks = delay * 4;
-        event.shape = 9;
-        if (active) {
+      const int effectiveSpeed = speed > 0 ? speed : 256;
+      const double rateHz =
+          depth > 0 ? 60.0 / (2.0 * static_cast<double>(depth) * static_cast<double>(effectiveSpeed))
+                    : 0.0;
+      const bool isVibrato = active && step != 0 && depth >= 2 && depth <= 32 &&
+                             rateHz >= 2.0 && rateHz <= 25.0;
+      if (slot.channel >= 0 && slot.channel < 9) {
+        if (isVibrato) {
+          GenesisSoftwareLfo event;
+          event.sample = sample;
+          event.channel = slot.channel;
+          event.psg = slot.psg;
+          event.delayTicks = 0;
+          event.delaySeconds = static_cast<double>(delay) / 60.0;
+          event.shape = 9;
           event.action = GenesisSoftwareLfo::Action::Arm;
           const double effectiveStep = std::abs(step) * static_cast<double>(depth);
           // FM adds the accumulator directly to the F-number; PSG shifts it
           // by the note's octave before adding it to the tone period.
           event.depthFnumPeakToPeak = slot.psg ? std::ldexp(effectiveStep, -block)
                                                : effectiveStep;
-          event.rateHz = depth > 0 && speed > 0
-                             ? 60.0 / (2.0 * static_cast<double>(depth) * speed)
-                             : 0.0;
-        } else {
+          event.rateHz = rateHz;
+          softwareLfos_.push_back(event);
+        } else if (old.emittedVibrato) {
+          GenesisSoftwareLfo event;
+          event.sample = sample;
+          event.channel = slot.channel;
+          event.psg = slot.psg;
+          event.shape = 9;
           event.action = GenesisSoftwareLfo::Action::Off;
+          softwareLfos_.push_back(event);
         }
-        softwareLfos_.push_back(event);
       }
-      old = {active, delay, speed, depth, step, block};
+      old = {active, isVibrato, delay, speed, depth, step, block};
     }
   };
   if (music) {

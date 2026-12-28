@@ -541,6 +541,7 @@ struct GenesisRenderer::Impl {
       rt.slideActive = false;
     }
     while (rt.slideCursor < slides.size() &&
+           slides[rt.slideCursor].tick < rt.note.endTick &&
            static_cast<double>(slides[rt.slideCursor].tick) <= tickNow) {
       const hub::HubPitchSlide& slide = slides[rt.slideCursor++];
       if (slide.durationTicks <= 0 ||

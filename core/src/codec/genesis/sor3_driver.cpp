@@ -23,9 +23,9 @@ constexpr std::uint32_t kUpdateMusic = 0x1A8000;
 constexpr std::uint32_t kSoundCommand = 0x1A8004;
 constexpr std::uint32_t kSentinelAddress = 0x700000;
 constexpr std::uint32_t kStackTop = 0xFFFFFE00;
-constexpr int kUpdatesPerSecond = 72;  // 6 driver ticks per 5 NTSC VBlanks
+constexpr int kUpdatesPerSecond = 60;  // 60 Hz NTSC (PAL compensates 6 updates per 5 50 Hz frames = 60 Hz)
 constexpr int kZ80CyclesPerTick = 3579545 / kUpdatesPerSecond;
-constexpr double kSor3DacRate = 10500.0;  // measured: ~175 Z80 DAC writes per 60 Hz frame
+constexpr double kSor3DacRate = 10000.0;  // Z80 DPCM loop ~358 T-states @ 3.58 MHz (~10.0 kHz across reference VGMs)
 
 struct Sor3DacTrigger {
   std::uint64_t sample = 0;
@@ -63,6 +63,7 @@ struct Sor3LfoChannel {
 
 struct Sor3LfoObserved {
   bool active = false;
+  bool emittedVibrato = false;
   int delay = 0;
   int speed = 0;
   int depth = 0;
@@ -295,36 +296,49 @@ void Sor3DriverMachine::observeLfos(std::uint64_t sample, bool music) {
     const bool active = (ram_[off] & 0x40u) != 0;
     const int delay = ram_[off + 0x7E];
     const int speed = ram_[off + 0x7F];
-    const int depth = static_cast<int>(ram_[off + 0x80]) |
-                      (static_cast<int>(ram_[off + 0x81]) << 8);
+    // 68k stores $80(a6) as a big-endian 16-bit word (move.w d0, $80(a6)).
+    const int depth = (static_cast<int>(ram_[off + 0x80]) << 8) |
+                      static_cast<int>(ram_[off + 0x81]);
     const int step = static_cast<std::int16_t>(
         (static_cast<unsigned>(ram_[off + 0x82]) << 8) | ram_[off + 0x83]);
-    const int block = ram_[off + 0x75] & 7;
+    const int block = ram_[off + 0x75] & 0x1F;
     Sor3LfoObserved& old = lfoObserved_[static_cast<std::size_t>(observedIndex++)];
     const bool changed = active != old.active || delay != old.delay || speed != old.speed ||
                          depth != old.depth || step != old.step || block != old.block;
     if (changed) {
-      if ((active || old.active) && slot.channel >= 0 && slot.channel < 9) {
-        GenesisSoftwareLfo event;
-        event.sample = sample;
-        event.channel = slot.channel;
-        event.psg = slot.psg;
-        event.delayTicks = delay * 4;
-        event.shape = 9;
-        if (active) {
+      const int effectiveSpeed = speed > 0 ? speed : 256;
+      const double rateHz =
+          depth > 0 ? static_cast<double>(kUpdatesPerSecond) /
+                          (2.0 * static_cast<double>(depth) * static_cast<double>(effectiveSpeed))
+                    : 0.0;
+      const bool isVibrato = active && step != 0 && depth >= 2 && depth <= 32 &&
+                             rateHz >= 2.0 && rateHz <= 25.0;
+      if (slot.channel >= 0 && slot.channel < 9) {
+        if (isVibrato) {
+          GenesisSoftwareLfo event;
+          event.sample = sample;
+          event.channel = slot.channel;
+          event.psg = slot.psg;
+          event.delayTicks = 0;
+          event.delaySeconds = static_cast<double>(delay) / static_cast<double>(kUpdatesPerSecond);
+          event.shape = 9;
           event.action = GenesisSoftwareLfo::Action::Arm;
           const double effectiveStep = std::abs(step) * static_cast<double>(depth);
           event.depthFnumPeakToPeak = slot.psg ? std::ldexp(effectiveStep, -block)
                                                : effectiveStep;
-          event.rateHz = depth > 0 && speed > 0
-                             ? 60.0 / (2.0 * static_cast<double>(depth) * speed)
-                             : 0.0;
-        } else {
+          event.rateHz = rateHz;
+          softwareLfos_.push_back(event);
+        } else if (old.emittedVibrato) {
+          GenesisSoftwareLfo event;
+          event.sample = sample;
+          event.channel = slot.channel;
+          event.psg = slot.psg;
+          event.shape = 9;
           event.action = GenesisSoftwareLfo::Action::Off;
+          softwareLfos_.push_back(event);
         }
-        softwareLfos_.push_back(event);
       }
-      old = {active, delay, speed, depth, step, block};
+      old = {active, isVibrato, delay, speed, depth, step, block};
     }
   };
   if (music) {
@@ -351,12 +365,16 @@ bool Sor3DriverMachine::run(int soundId, int updates, bool music, bool detectLoo
   z80State_.cycles = 0;
   runZ80(200000);
   if (!call(kSoundCommand, 6000000, static_cast<std::uint32_t>(soundId), 0)) return false;
+  // PlayMusic writes 0x83 to Z80 RAM 0x0003 (silence FM + reset LFO + clear 0x0004).
+  // Let the Z80 finish that reset before UpdateMusic #0 writes frame 0's patches/notes/DAC
+  // into 0x0017 and sets 0x0004 = 0xFF, otherwise Z80 0x02E8 wipes frame 0 completely.
+  runZ80(200000);
   DriverLoopTracker tracker(detectLoop, 4u * 44100u);
   DriverLoopResult loopResult;
   bool stopped = false;
-  static constexpr std::array<std::uint32_t, 8> kMusicChannels{
+  static constexpr std::array<std::uint32_t, 9> kMusicChannels{
       0xFF9F1E, 0xFF9FC2, 0xFFA066, 0xFFA10A, 0xFFA1AE,
-      0xFFA252, 0xFFA2F6, 0xFFA39A};
+      0xFFA252, 0xFFA2F6, 0xFFA39A, 0xFFA43E};
   int updatesRun = 0;
   for (int i = 0; i < updates; ++i) {
     currentSample_ = static_cast<std::uint64_t>(i) * 44100u / kUpdatesPerSecond;
@@ -367,7 +385,7 @@ bool Sor3DriverMachine::run(int soundId, int updates, bool music, bool detectLoo
     observeLfos(currentSample_, music);
     if (tracker.enabled()) {
       std::vector<std::uint32_t> state;
-      state.reserve(8 * 30);
+      state.reserve(9 * 30);
       bool anyPlaying = false;
       for (const std::uint32_t address : kMusicChannels) {
         const std::uint32_t off = address & 0xFFFFu;
@@ -435,7 +453,7 @@ base::Result<driver::ImportedSong> importSor3DriverSound(
                       "Streets of Rage 3 original driver: sound id is not in the music/SFX catalogue"}};
   }
   if (maxSeconds <= 0.0 || maxSeconds > 600.0) maxSeconds = 4.0;
-  const int updates = std::max(1, static_cast<int>(std::lround(maxSeconds * 72.0)));
+  const int updates = std::max(1, static_cast<int>(std::lround(maxSeconds * static_cast<double>(kUpdatesPerSecond))));
   Sor3DriverMachine machine(rom);
   SorDriverRunReport runReport;
   if (!machine.run(soundId, updates, music, music, &runReport)) {
