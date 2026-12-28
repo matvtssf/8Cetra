@@ -469,7 +469,8 @@ single-attack render path.
 The user asked to double-check the PSG noise tuning. The SN76489 noise generator is a 16-bit
 shift register: NF 0..2 shift at `clock/(512 << NF)` (6991.3 / 3495.6 / 1747.8 Hz at
 3.579545 MHz), NF=3 is shifted by tone generator 3's output frequency
-`clock/(32*period)`, and the noise-control bit 2 selects white noise (1) or periodic
+`clock/(32*period)` (a zero period is the Sega PSG's maximum rate, not 0x400), and the
+noise-control bit 2 selects white noise (1) or periodic
 noise (0). The Sega VDP PSG's white-noise feedback taps are 0x0009 (bit 0 XOR bit 3) and
 periodic noise rotates the register, emitting one pulse every 16 shifts.
 
@@ -480,10 +481,26 @@ transition rate: NF0 periodic measured **7,040.9 transitions/s before, 882/s aft
 (the shift rate 6991.3/16 = 437 Hz pulse becomes 880/s on the AKAO semitone grid,
 key 81 = 880 Hz, ×8 = 7040 Hz); NF3 periodic with tone-3 period 0x100 measured
 **442.3/s before, 55.28/s after** (440/16 = 27.5 Hz pulse → 55 sign changes/s).
-The stored /8 pitch convention for NF0..2 and the ×8 renderer phase scale are
-unchanged and cancel: the shift clock itself is correct (7040 Hz at key 81 is the
+Every noise mode, NF3 included, stores one eighth of its shift clock and the renderer
+multiplies the phase by 8: the two cancel, so the shift clock itself is correct (7040 Hz at key 81 is the
 nearest semitone to the hardware 6991.3 Hz, a 12-cent AKAO note-grid quantisation,
 not a rate error).
+
+**Sonic 2 Song 2 hi-hat (added after the user's follow-up "the SMS noise is tuned wrong
+still, it sounds very low pitched in that song than it should").** The raw PSG trace of
+sound id `0x82` shows the driver writes tone-3 period `C0 00` (period 0), then `E7`
+(NF3 white) and the noise volume envelope `F2..FA`; it writes no other tone-3 period.
+The Sonic 2 disassembly's `zPSGFrequencies` last entry (target 223721.56 Hz) rounds to
+period 0 and its comment says that is "the PSG's maximum frequency ... used by the
+noise channel to create a sound similar to a hi-hat". On the Sega VDP PSG period 0 is
+the maximum rate (equivalent to period 1, `clock/32` = 111,860 Hz). The importer's old
+fallback `0 -> 0x400` therefore produced 109.34 Hz (AKAO key 45) instead of a hiss.
+The fallback is now period 1, and NF3 noise uses the same stored `/8` pitch convention
+as NF0..2; at maximum rate the key clamps to 127 and the renderer's ×8 phase gives
+100.3 kHz (one LFSR shift per sample at 44.1 kHz). Song 2's noise notes now capture at
+127.00; `testPsgNoiseTuning` measures the NF3 tone-3-period-0 case at **22,140.5 sign
+transitions/s** (old rumble ~100/s), while NF3 with period 0x100 still gives 437 Hz /
+55.28 transitions/s. `testSonic2Song2PsgLevel` still reports PSG/FM RMS 0.0619/0.2032.
 
 ## 250.11 PSG volume and mix level (2026-12-27)
 

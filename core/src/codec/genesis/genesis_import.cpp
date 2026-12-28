@@ -493,9 +493,14 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
       // clock/(32*period), with period 0 read as 0x400 like the tone.
       const unsigned nf = channel.noise & 3u;
       if (nf == 3) {
-        const unsigned period = channels[2].period != 0 ? channels[2].period : 0x400u;
+        // Sega VDP PSG: a zero tone-3 period is the chip's MAXIMUM rate (the Sonic 2 driver writes
+        // C0 00 before E7 for its hi-hat). Treating 0 as 0x400 made that noise a 109 Hz rumble.
+        const unsigned period = channels[2].period != 0 ? channels[2].period : 1u;
         const double shiftHz = clock / (32.0 * static_cast<double>(period));
-        return 69.0 + 12.0 * std::log2(shiftHz / 440.0);
+        // Every noise mode is stored at one eighth of the shift clock (the renderer multiplies its phase
+        // by 8). NF3's maximum rate (111.86 kHz at period 0/1) then lands at 13.98 kHz; the AKAO key clamps
+        // that to 127 (12.54 kHz), still giving 100.3 kHz in the renderer — above any output sample rate.
+        return 69.0 + 12.0 * std::log2((shiftHz / 8.0) / 440.0);
       }
       const double shiftHz = clock / (512.0 * static_cast<double>(1u << nf));
       // The renderer advances the coarse NF 0..2 noise phase at 8x the note

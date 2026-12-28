@@ -43,6 +43,15 @@ Sonic 2 Song 2 (driver id 0x82) measured after the same fix: PSG/FM solo RMS 0.0
 `testSonic2Song2PsgLevel` pins the 4 s ratio. The normal exe was relinked at 6:25 PM after
 the user's old 17:51 session closed.
 
+**2026-12-27 (SONIC 2 NOISE MAX RATE):** the Song 2 hi-hat still sounded very low pitched
+because the driver writes tone-3 period 0 (`C0 00`) before noise control `E7`; on the Sega
+VDP PSG period 0 is the maximum rate (Sonic 2's `zPSGFrequencies` deliberately uses it for
+the noise hi-hat), while our importer's `0 -> 0x400` fallback gave 109.34 Hz. Period 0 now
+maps to period 1 (111.86 kHz), every noise mode is stored at shift/8 (renderer ×8), and
+the maximum-rate key clamps to 127. Song 2's noise notes are now 127.00;
+`testPsgNoiseTuning` measures 22,140.5 transitions/s for NF3 period 0 (vs ~100/s before)
+and still 55.28/s for period 0x100. `genesis_render` all checks passed.
+
 **2026-12-27 (RELEASE 0.8.23 — MEGA DRIVE / 32X / SEGA CD, KONAMI SNES, DRUM EXPORT):** Published `v0.8.23`
 (tag moved to `ebb24e2d` for the packaging fix below), notes `docs/releases/0.8.23.md`,
 <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.23>. The repository is public and the anonymous

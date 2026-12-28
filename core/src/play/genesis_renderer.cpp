@@ -731,10 +731,10 @@ struct GenesisRenderer::Impl {
       value -= polyBlep(second, dt);
       return value;
     }
-    // NF 0..2 are stored at one eighth of the true noise shift frequency so
-    // their keys stay in a normal MIDI range; NF=3 follows tone 3's period
-    // and is stored at its real frequency.
-    const double noiseScale = (rt.note.psgNoise & 3u) == 3u ? 1.0 : 8.0;
+    // Every noise mode (NF 0..2 and NF=3 following tone 3) is stored at one eighth of its true shift
+    // clock, so the AKAO 7-bit key stays in a normal MIDI range; this phase scale restores the real rate.
+    // NF3's maximum (tone-3 period 0) clamps the key to 127 and still renders above 100 kHz.
+    const double noiseScale = 8.0;
     psg.phase += dt * noiseScale;
     if (psg.phase >= 1.0) {
       psg.phase -= std::floor(psg.phase);

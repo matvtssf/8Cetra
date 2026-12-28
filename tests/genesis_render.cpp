@@ -1564,7 +1564,7 @@ void testSn76489RegisterDecode() {
   // The test pins three things the old decoder got wrong: a volume write
   // (0x9F/0xBF/0xDF/0xFF) must not alter a tone period; channel-0 tone period
   // 0x100 is 437.1 Hz at a 3.579545 MHz PSG clock (key 69); and noise control
-  // 0xE7 (NF=3, white) follows tone-3's 0x100 period (also key 69), while
+  // 0xE7 (NF=3, white) follows tone-3's 0x100 period (437.1 Hz, stored /8 -> key 33), while
   // 0xE4 (NF=0, white) is clock/(512*8) = 873.9 Hz in the stored /8 pitch
   // convention (key 81), rendered as the true 6991 Hz shift clock.
   akseq::codec::genesis::VgmFile file;
@@ -1594,7 +1594,7 @@ void testSn76489RegisterDecode() {
   psg(7000, 0xE7);
   psg(7000, 0xC0);
   psg(7000, 0x10);
-  psg(7000, 0xF0);  // noise volume 0 -> note on; key should be 69
+  psg(7000, 0xF0);  // noise volume 0 -> note on; key should be 33 (stored /8)
   psg(11000, 0xFF); // noise volume 15 -> note off
   // Noise NF=0 (white): stored pitch is midi(clock/(512*8)) = 80.86 -> key 81.
   psg(13000, 0xE4);
@@ -1617,8 +1617,8 @@ void testSn76489RegisterDecode() {
   std::sort(notes.begin(), notes.end());
   check(notes.size() == 3, "SN76489 decode creates exactly one note per real note-on");
   if (notes.size() == 3) {
-    check(notes[0].second == 69 && notes[1].second == 69 && notes[2].second == 81,
-          "SN76489 tone 0x100 = key 69; noise NF3 follows tone-3 = key 69; NF0 = key 81");
+    check(notes[0].second == 69 && notes[1].second == 33 && notes[2].second == 81,
+          "SN76489 tone 0x100 = key 69; noise NF3 follows tone-3 at stored /8 = key 33; NF0 = key 81");
     std::cout << "  SN76489 synthetic keys: " << notes[0].second << ", " << notes[1].second
               << ", " << notes[2].second << "\n";
   }
@@ -1727,8 +1727,18 @@ void testPsgNoiseTuning() {
   check(nf3.noiseControl == 3, "NF3 periodic noise keeps its noise-control byte");
   check(nf3.rate > 45.0 && nf3.rate < 70.0,
         "NF3 periodic noise follows tone 3 at shift clock/16, not shift clock/2");
+  // The Sonic 2 driver's hi-hat writes tone-3 period 0 ("C0 00") before noise control E7. On the Sega VDP
+  // PSG that is the MAXIMUM rate, not 0x400: it must not collapse to a 109 Hz rumble. NF3 white with no
+  // tone-3 period write must produce a fast hiss, not ~100 transitions/s.
+  const Measurement nf3max = measure(7, 0);
+  check(nf3max.rendered, "NF3 white noise with tone-3 period 0 renders");
+  check(nf3max.noiseControl == 7, "NF3 white noise keeps its noise-control byte");
+  check(nf3max.pitch >= 126.5, "NF3 period 0 is the maximum-rate noise (AKAO key clamps to 127)");
+  check(nf3max.rate > 3000.0,
+        "NF3 white noise at tone-3 period 0 runs at the Sega PSG maximum rate, not a 109 Hz rumble");
   std::cout << "PSG noise tuning: NF0 periodic pitch=" << nf0.pitch << " rate=" << nf0.rate
             << " transitions/s; NF3 periodic pitch=" << nf3.pitch << " rate=" << nf3.rate
+            << " transitions/s; NF3 max-rate pitch=" << nf3max.pitch << " rate=" << nf3max.rate
             << " transitions/s\n";
 }
 
