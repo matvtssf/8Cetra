@@ -461,6 +461,7 @@ base::Result<driver::ImportedSong> importSor3DriverSound(
   options.maxSeconds = maxSeconds;
   options.includeDacStreams = false;
   options.softwareLfos = machine.softwareLfos();
+  options.pitchChangesAsSlides = true;
   std::vector<GenesisPerformanceSample> dacSamples;
   std::vector<GenesisPerformanceNote> dacNotes;
   std::vector<std::array<int, 3>> dacKeys;

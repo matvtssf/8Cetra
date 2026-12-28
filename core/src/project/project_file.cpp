@@ -50,7 +50,8 @@ namespace {
 // N64B (N64 native PCM), SESS (mixer/transport/flags state map), BASE (unarranged lossless hub+sequence).
 // Version-1 and version-2 project files continue to load cleanly with embedSamples defaulted to true.
 // v4: YM2612 FM patches and Genesis family bank material (docs/250).
-constexpr std::uint32_t kProjectVersion = 4;
+// v5: absolute, fractional source-driver pitch bends (SoR's pitch-register trajectory).
+constexpr std::uint32_t kProjectVersion = 5;
 constexpr std::size_t kMaxChunkCount = 32;
 constexpr std::size_t kMaxStringBytes = 1u << 24;
 constexpr std::uint64_t kMaxChunkBytes = 1ull << 31;
@@ -309,6 +310,13 @@ void writeSequence(Writer& out, const codec::akao::Sequence& seq) {
     out.str(marker.name);
     out.str(marker.description);
   }
+  out.u32(static_cast<std::uint32_t>(seq.sourcePitchSlides.size()));
+  for (const codec::akao::SourcePitchSlide& slide : seq.sourcePitchSlides) {
+    out.i32(slide.tick);
+    out.i32(slide.durationTicks);
+    out.f64(slide.endPitch);
+    out.u8(slide.track);
+  }
 }
 
 bool readVibratoShape(Reader& in, codec::akao::VibratoShape& shape) {
@@ -487,6 +495,24 @@ bool readSequence(Reader& in, codec::akao::Sequence& seq, std::uint32_t version)
     marker.name = in.str();
     marker.description = in.str();
     if (!in.ok) return false;
+  }
+  // v5 appended the source-bend lane at the very end of SEQ0. A relabelled newer payload (the v2
+  // compatibility check), or any future downgrade-only reader, still sees that trailing lane; a
+  // genuine older sequence has no bytes left and keeps the empty lane.
+  if (version >= 5 || !in.atEnd()) {
+    const std::uint32_t sourceSlideCount = in.u32();
+    if (!in.ok || sourceSlideCount > 1'000'000 || !in.canFit(sourceSlideCount, 17)) {
+      if (in.ok) in.error = "Malformed project: implausible source pitch-slide count";
+      in.ok = false;
+      return false;
+    }
+    seq.sourcePitchSlides.resize(sourceSlideCount);
+    for (auto& slide : seq.sourcePitchSlides) {
+      slide.tick = in.i32();
+      slide.durationTicks = in.i32();
+      slide.endPitch = in.f64();
+      slide.track = in.u8();
+    }
   }
   return in.ok;
 }

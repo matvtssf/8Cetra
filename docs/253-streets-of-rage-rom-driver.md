@@ -71,13 +71,44 @@ thousands of fast pitch-change notes:
   FM frequency and AMS to operator level; the synthetic hardware-LFO gate
   distinguishes a fixed-pitch render from one with the phase active.
 
-## 253.4 Verification
+## 253.4 Pitch bends and volume automation
+
+The original drivers also express their expression as raw register writes,
+not only as note commands.  Two gaps were closed after the first ROM pass:
+
+* **YM2612 volume.**  Operator total-level writes used to update the stored
+  patch without producing a hub control point.  The importer now gives the
+  carriers relative TLs inside the patch and puts their common attenuation in
+  the hub Volume lane at the YM2612's 0.75 dB per TL step.  A TL write during
+  a held note emits a volume point immediately, and a write before key-on
+  becomes the note's starting level.  This handles both attenuation and
+  release of attenuation; all 79 music rows and 194 effect rows now carry
+  volume automation where the driver writes it.  (The existing PSG path
+  already carried its 4-bit volume writes.)
+* **Pitch bends.**  A driver pitch-register change while a key is held is
+  captured as an absolute, fractional `SourcePitchSlide` (tick, duration,
+  sounding MIDI pitch, track) rather than being filtered by the 32-tick
+  "new note" stability rule or approximated by whole-semitone `0xA4`
+  gestures.  The hub projection copies these points into `HubTrack::slides`;
+  `GenesisRenderer` applies that lane to FM, PSG and sample pitch alongside
+  vibrato.  The piano-roll layout and hub-driven effect rack show the same
+  points, including the bent-note drawing.  Source slides are saved and
+  loaded in project format v5.
+
+`sor_driver` removes the volume lane and the pitch-slide lane from otherwise
+identical hub plans and requires the rendered audio to change, so a lane
+that exists only as metadata cannot satisfy the test.  The sweep also counts
+the source bend points: 23 music rows carry bends (for example SoR1 music
+`0x83` has 65 points), and SoR1 SFX `0xA0` carries 9.
+
+## 253.5 Verification
 
 `tests/sor_driver.cpp` (target `sor_driver`) checks detection, all three
 loaders, music and effect playback, LFO event projection, loop capture and
 renderer pitch modulation:
 
-* `sor_driver` — 80/80 checks passed.
+* `sor_driver` — 118/118 checks passed, including the volume- and
+  pitch-lane audio-removal checks and the bent piano-roll layout.
 * `AKSEQ_SOR_SWEEP=music` — 79/79 rows imported with notes or DAC samples.
 * `AKSEQ_SOR_SWEEP=sfx` — 303/303 rows imported with notes or DAC samples.
 * `AKSEQ_SOR_LOOP=300` — full-song loop found for the first music row of every

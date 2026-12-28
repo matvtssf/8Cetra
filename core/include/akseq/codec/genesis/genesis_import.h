@@ -43,6 +43,11 @@ struct GenesisImportOptions {
   // Original-driver software LFO commands (SoR1's MUCOM $F4), sorted by
   // sample.  Empty for raw VGM and for drivers with no software LFO.
   std::vector<GenesisSoftwareLfo> softwareLfos;
+  // Keep every pitch-register change as an absolute, fractional hub pitch-slide point instead of
+  // turning sustained changes into slurred notes. SoR's drivers express both portamento and bend
+  // as pitch-register writes while a key is held, so this preserves the trajectory without
+  // mistaking the already-separated software LFO for bends.
+  bool pitchChangesAsSlides = false;
 };
 
 struct GenesisImportReport {

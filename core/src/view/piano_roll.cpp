@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <map>
 #include <string>
@@ -186,6 +187,43 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
       noteRaw.program = currentProgram;
       raw.push_back(std::move(noteRaw));
       lastNote = raw.size() - 1;
+    }
+  }
+
+  // Source-driver absolute pitch bends (currently the Mega Drive SoR loaders) are not in the AKAO byte
+  // stream. They carry the sounding pitch directly, so attach each point to the note sounding at its
+  // tick and let the same bent-band painter/score renderer draw it. Zero-duration hardware register
+  // steps use a one-tick vislen so the note still bends at the exact tick instead of disappearing.
+  {
+    std::vector<const akseq::codec::akao::SourcePitchSlide*> sourceSlides;
+    for (const auto& slide : seq.sourcePitchSlides) {
+      if (options.track < 0 || static_cast<int>(slide.track) == options.track) {
+        sourceSlides.push_back(&slide);
+      }
+    }
+    std::stable_sort(sourceSlides.begin(), sourceSlides.end(),
+                     [](const auto* a, const auto* b) {
+                       if (a->track != b->track) return a->track < b->track;
+                       return a->tick < b->tick;
+                     });
+    for (const akseq::codec::akao::SourcePitchSlide* slide : sourceSlides) {
+      Raw* owner = nullptr;
+      const std::uint32_t slideTick =
+          static_cast<std::uint32_t>(std::max(slide->tick, 0));
+      for (Raw& n : raw) {
+        if (n.track != static_cast<std::size_t>(slide->track)) continue;
+        if (n.tick > slideTick) continue;
+        if (slideTick >= n.soundEnd()) continue;
+        owner = &n;
+      }
+      if (owner == nullptr) continue;
+      PendingSlide point;
+      point.track = owner->track;
+      point.tick = slideTick;
+      point.length = static_cast<std::uint32_t>(std::max(1, slide->durationTicks));
+      point.semitones = static_cast<int>(
+          std::llround(slide->endPitch - static_cast<double>(owner->key)));
+      slides.push_back(point);
     }
   }
 

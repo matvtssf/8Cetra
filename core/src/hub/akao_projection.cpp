@@ -1216,6 +1216,18 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
         lane.releaseSeconds = std::max(lane.releaseSeconds, 0.005);
       }
     }
+    for (const codec::akao::SourcePitchSlide& sourceSlide : sequence.sourcePitchSlides) {
+      if (sourceSlide.track != static_cast<std::uint8_t>(trackIndex)) continue;
+      HubPitchSlide slide;
+      slide.tick = sourceSlide.tick;
+      slide.durationTicks = sourceSlide.durationTicks;
+      slide.endPitch = sourceSlide.endPitch;
+      track.slides.push_back(slide);
+      ++projectedSlides;
+      ++projectedTypedPoints;
+    }
+    std::stable_sort(track.slides.begin(), track.slides.end(),
+                     [](const HubPitchSlide& a, const HubPitchSlide& b) { return a.tick < b.tick; });
     if (sawDrumNote) track.voiceKind = "percussion";
     score.tracks.push_back(std::move(track));
   }

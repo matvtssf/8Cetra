@@ -188,6 +188,12 @@ struct SlotRuntime {
   FmRuntime fm{};
   PsgRuntime psg{};
   SampleRuntime sample{};
+  std::size_t slideCursor = 0;
+  bool slideActive = false;
+  hub::HubPitchSlide currentSlide{};
+  double slideStartPitch = 60.0;
+  double slideBasePitch = 60.0;
+  double slideFactor = 1.0;
   double leftGain = 0.70710678;
   double rightGain = 0.70710678;
 };
@@ -504,6 +510,70 @@ struct GenesisRenderer::Impl {
     }
   }
 
+  void resetSlides(SlotRuntime& rt, const SlotNote& note) {
+    rt.slideCursor = 0;
+    rt.slideActive = false;
+    rt.slideStartPitch = note.pitch;
+    rt.slideBasePitch = note.pitch;
+    rt.slideFactor = 1.0;
+    if (note.trackIndex < 0 ||
+        static_cast<std::size_t>(note.trackIndex) >= schedule.tracks.size()) {
+      return;
+    }
+    const std::vector<hub::HubPitchSlide>& slides =
+        schedule.tracks[static_cast<std::size_t>(note.trackIndex)].slides;
+    while (rt.slideCursor < slides.size() && slides[rt.slideCursor].tick < note.startTick) {
+      ++rt.slideCursor;
+    }
+  }
+
+  void syncSlides(SlotRuntime& rt, double tickNow) {
+    if (rt.note.trackIndex < 0 ||
+        static_cast<std::size_t>(rt.note.trackIndex) >= schedule.tracks.size()) {
+      return;
+    }
+    const std::vector<hub::HubPitchSlide>& slides =
+        schedule.tracks[static_cast<std::size_t>(rt.note.trackIndex)].slides;
+    if (rt.slideActive &&
+        tickNow >= static_cast<double>(rt.currentSlide.tick +
+                                      std::max<std::int32_t>(1, rt.currentSlide.durationTicks))) {
+      rt.slideBasePitch = rt.currentSlide.endPitch;
+      rt.slideActive = false;
+    }
+    while (rt.slideCursor < slides.size() &&
+           static_cast<double>(slides[rt.slideCursor].tick) <= tickNow) {
+      const hub::HubPitchSlide& slide = slides[rt.slideCursor++];
+      if (slide.durationTicks <= 0 ||
+          tickNow >= static_cast<double>(slide.tick + slide.durationTicks)) {
+        rt.slideBasePitch = slide.endPitch;
+        rt.slideActive = false;
+        continue;
+      }
+      double base = rt.slideBasePitch;
+      if (rt.slideActive) {
+        const double span =
+            static_cast<double>(std::max<std::int32_t>(1, rt.currentSlide.durationTicks));
+        const double frac = std::clamp(
+            (tickNow - static_cast<double>(rt.currentSlide.tick)) / span, 0.0, 1.0);
+        base = rt.slideStartPitch +
+               (rt.currentSlide.endPitch - rt.slideStartPitch) * frac;
+      }
+      rt.slideStartPitch = base;
+      rt.currentSlide = slide;
+      rt.slideActive = true;
+    }
+    double pitch = rt.slideBasePitch;
+    if (rt.slideActive) {
+      const double span =
+          static_cast<double>(std::max<std::int32_t>(1, rt.currentSlide.durationTicks));
+      const double frac = std::clamp(
+          (tickNow - static_cast<double>(rt.currentSlide.tick)) / span, 0.0, 1.0);
+      pitch = rt.slideStartPitch +
+              (rt.currentSlide.endPitch - rt.slideStartPitch) * frac;
+    }
+    rt.slideFactor = std::pow(2.0, (pitch - rt.note.pitch) / 12.0);
+  }
+
   void releaseRuntime(SlotRuntime& rt) noexcept {
     if (!rt.active) return;
     rt.releasing = true;
@@ -531,6 +601,7 @@ struct GenesisRenderer::Impl {
     rt.active = true;
     rt.releasing = false;
     rt.note = note;
+    resetSlides(rt, note);
     rt.note.serial = serial++;
     rt.fmPatch = note.fm;
     if (isFmKind(note.kind)) {
@@ -610,6 +681,7 @@ struct GenesisRenderer::Impl {
     rt.note.endFrame = note.endFrame;
     rt.note.endTick = note.endTick;
     rt.note.pitch = note.pitch;
+    resetSlides(rt, note);
     if (isFmKind(note.kind)) {
       setFmFrequency(rt.fm, note.pitch);
     } else {
@@ -730,8 +802,9 @@ struct GenesisRenderer::Impl {
       }
     }
     const double pmFactor = hardwarePmFactor * vibratoFactor;
+    const double pitchFactor = pmFactor * rt.slideFactor;
     for (OpRuntime& op : fm.op) {
-      op.phase += op.increment * pmFactor;
+      op.phase += op.increment * pitchFactor;
       if (op.phase >= 1.0) op.phase -= std::floor(op.phase);
     }
     std::int32_t feedback = 0;
@@ -822,7 +895,7 @@ struct GenesisRenderer::Impl {
 
   double psgSample(SlotRuntime& rt) noexcept {
     PsgRuntime& psg = rt.psg;
-    double frequency = psg.frequency;
+    double frequency = psg.frequency * rt.slideFactor;
     if (psg.vibratoActive) {
       if (psg.vibratoDelaySteps > 0) {
         --psg.vibratoDelaySteps;
@@ -896,7 +969,7 @@ struct GenesisRenderer::Impl {
     const double a2 = -0.5 * p0 + 0.5 * p2;
     const double a3 = p1;
     const double result = ((a0 * fraction + a1) * fraction + a2) * fraction + a3;
-    sample.position += sample.step;
+    sample.position += sample.step * rt.slideFactor;
     if (sample.looped && sample.loopEnd > sample.loopStart) {
       const double loopLength = static_cast<double>(sample.loopEnd - sample.loopStart);
       if (sample.position >= static_cast<double>(sample.loopEnd)) {
@@ -973,6 +1046,7 @@ struct GenesisRenderer::Impl {
       for (int slot = 0; slot < kInternalSlots; ++slot) {
         SlotRuntime& rt = runtime[static_cast<std::size_t>(slot)];
         if (!rt.active) continue;
+        syncSlides(rt, tickNow);
         if (rt.kindFm) {
           double mono = 0.0;
           int dummyAm = 0;

@@ -43125,7 +43125,7 @@ void MainWindow::refreshEffectRack() {
   // so hand the rack the track whenever the running driver is the GameCube one; every other driver keeps its
   // AKAO/SNES/PSX reading.
   const akseq::hub::HubTrack* hubTrack = nullptr;
-  if ((runningDriver().id == "gc" || driverId_ == "n64musyx") &&
+  if ((runningDriver().id == "gc" || runningDriver().id == "genesis" || driverId_ == "n64musyx") &&
       !sessionHubScore_.tracks.empty()) {
     for (const akseq::hub::HubTrack& candidate : sessionHubScore_.tracks) {
       if (candidate.id == track) { hubTrack = &candidate; break; }

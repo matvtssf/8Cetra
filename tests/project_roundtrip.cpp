@@ -111,6 +111,7 @@ Project makeProject() {
   seq.snesEcho.source = "test echo";
   seq.driverPitchSlides.push_back(
       akseq::codec::akao::DriverPitchSlide{96, 2, 12, 1000, 1100, 1200});
+  seq.sourcePitchSlides.push_back(akseq::codec::akao::SourcePitchSlide{72, 0, 67.125, 1});
   Sequence::DriverExpressionDecay decay;
   decay.tick = 24;
   decay.track = 1;
@@ -336,6 +337,7 @@ bool sameProject(const Project& a, const Project& b) {
     return false;
   }
   if (x.driverPitchSlides.size() != y.driverPitchSlides.size() ||
+      x.sourcePitchSlides.size() != y.sourcePitchSlides.size() ||
       x.driverExpressionDecays.size() != y.driverExpressionDecays.size() ||
       x.driverExpressionDecaysExponential != y.driverExpressionDecaysExponential ||
       x.snesSfxFirstSlideAtKeyOn != y.snesSfxFirstSlideAtKeyOn ||
@@ -356,6 +358,14 @@ bool sameProject(const Project& a, const Project& b) {
   for (std::size_t i = 0; i < x.markers.size(); ++i) {
     if (x.markers[i].tick != y.markers[i].tick || x.markers[i].name != y.markers[i].name ||
         x.markers[i].description != y.markers[i].description) {
+      return false;
+    }
+  }
+  for (std::size_t i = 0; i < x.sourcePitchSlides.size(); ++i) {
+    if (x.sourcePitchSlides[i].tick != y.sourcePitchSlides[i].tick ||
+        x.sourcePitchSlides[i].durationTicks != y.sourcePitchSlides[i].durationTicks ||
+        x.sourcePitchSlides[i].endPitch != y.sourcePitchSlides[i].endPitch ||
+        x.sourcePitchSlides[i].track != y.sourcePitchSlides[i].track) {
       return false;
     }
   }
@@ -476,7 +486,7 @@ void testFailures() {
   // Version mismatch: MANF's payload starts at 12 + 8 = 20.
   {
     std::vector<std::uint8_t> bad = *bytes;
-    bad[20] = 5;  // one above kProjectVersion (v1-v4 load; v5 is unknown)
+    bad[20] = 6;  // one above kProjectVersion (v1-v5 load; v6 is unknown)
     bad[21] = 0;
     auto decoded = akseq::project::decodeProject(bad, &error);
     check(!decoded.has_value(), "corrupt: an unsupported version is refused");

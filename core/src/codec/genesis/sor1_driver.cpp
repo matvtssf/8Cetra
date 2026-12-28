@@ -654,6 +654,7 @@ base::Result<driver::ImportedSong> importSor1DriverSound(
   options.maxSeconds = maxSeconds;
   options.includeDacStreams = false;
   options.softwareLfos = machine.softwareLfos();
+  options.pitchChangesAsSlides = true;
   GenesisImportReport importReport;
   auto imported = importGenesisPerformance(&file, options, config::GenesisVoiceKind::Dac,
                                             std::move(samples), std::move(notes), {},

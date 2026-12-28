@@ -2,6 +2,7 @@
 #include "akseq/hub/document.h"
 #include "akseq/play/genesis_renderer.h"
 #include "akseq/play/hub_schedule.h"
+#include "akseq/view/piano_roll.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -33,6 +34,132 @@ std::size_t countNoteEvents(const akseq::driver::ImportedSong& song) {
     }
   }
   return notes;
+}
+
+struct LaneStats {
+  std::size_t notes = 0;
+  std::size_t slurs = 0;
+  std::size_t volume = 0;
+  std::size_t pitchSlides = 0;
+  std::size_t sourceSlides = 0;
+};
+
+LaneStats laneStats(const akseq::driver::ImportedSong& song) {
+  LaneStats stats;
+  stats.sourceSlides = song.sequence.sourcePitchSlides.size();
+  for (const auto& track : song.sequence.tracks) {
+    for (const auto& event : track.events) {
+      if (event.opcode == 0x80) ++stats.notes;
+      if (event.opcode == 0xCC) ++stats.slurs;
+      if (event.opcode == 0xA3) ++stats.volume;
+      if (event.opcode == 0xA4) ++stats.pitchSlides;
+    }
+  }
+  return stats;
+}
+
+std::vector<float> renderPlanLeft(const akseq::driver::ImportedSong& song,
+                                  const akseq::play::HubSchedule& plan,
+                                  std::size_t frames) {
+  akseq::play::GenesisRendererConfig config;
+  config.sampleRate = 48000;
+  config.oversample = 2;
+  config.targetDriver = "genesis";
+  akseq::play::GenesisRenderer renderer(config, song.bank);
+  std::string error;
+  check(renderer.configureFromPlan(plan, &error), "lane renderer configures: " + error);
+  std::vector<float> left(frames, 0.0f);
+  std::vector<float> right(frames, 0.0f);
+  for (std::size_t at = 0; at < frames; at += 512) {
+    renderer.render(left.data() + at, right.data() + at, std::min<std::size_t>(512, frames - at));
+  }
+  return left;
+}
+
+void testVolumePath(const std::string& label, const akseq::driver::ImportedSong& song) {
+  akseq::hub::DocumentProjectionOptions options;
+  options.sourceDriver = "genesis";
+  const auto projected = akseq::hub::projectDocument(song.sequence, &song.bank, options);
+  check(projected.projected, label + " projects to the hub for volume: " + projected.reason);
+  if (!projected.projected) return;
+  std::size_t volumePoints = 0;
+  for (const auto& track : projected.score.tracks) {
+    for (const auto& control : track.controls) {
+      if (control.param == akseq::hub::HubLevelParam::Volume) ++volumePoints;
+    }
+  }
+  std::cout << label << " hub volume points: " << volumePoints << '\n';
+  check(volumePoints > 0, label + " volume changes reach the hub volume lane");
+  auto withLane = akseq::play::scheduleFromHub(projected.score);
+  auto withoutLane = withLane;
+  for (auto& track : withoutLane.tracks) {
+    track.controls.erase(
+        std::remove_if(track.controls.begin(), track.controls.end(),
+                       [](const akseq::hub::HubControlPoint& point) {
+                         return point.param == akseq::hub::HubLevelParam::Volume;
+                       }),
+        track.controls.end());
+  }
+  constexpr std::size_t frames = 2 * 48000;
+  const auto withAudio = renderPlanLeft(song, withLane, frames);
+  const auto withoutAudio = renderPlanLeft(song, withoutLane, frames);
+  double difference = 0.0;
+  double peakDifference = 0.0;
+  double energy = 0.0;
+  for (std::size_t i = 0; i < frames; ++i) {
+    const double delta = std::abs(static_cast<double>(withAudio[i]) -
+                                  static_cast<double>(withoutAudio[i]));
+    difference += delta;
+    peakDifference = std::max(peakDifference, delta);
+    energy += static_cast<double>(withAudio[i]) * withAudio[i];
+  }
+  std::cout << label << " volume render diff: mean=" << difference / frames
+            << " peak=" << peakDifference << " rms=" << std::sqrt(energy / frames) << '\n';
+  check(std::sqrt(energy / frames) > 1.0e-4, label + " renders audible output for volume");
+  check(peakDifference > 1.0e-4, label + " renderer actually applies the hub volume lane");
+}
+
+void testPitchSlidePath(const std::string& label, const akseq::driver::ImportedSong& song) {
+  akseq::hub::DocumentProjectionOptions options;
+  options.sourceDriver = "genesis";
+  const auto projected = akseq::hub::projectDocument(song.sequence, &song.bank, options);
+  check(projected.projected, label + " projects to the hub for pitch bends: " + projected.reason);
+  if (!projected.projected) return;
+  std::size_t slidePoints = 0;
+  for (std::size_t ti = 0; ti < projected.score.tracks.size(); ++ti) {
+    const auto& track = projected.score.tracks[ti];
+    slidePoints += track.slides.size();
+    if (!track.slides.empty()) {
+      std::cout << label << " slide track=" << ti << " count=" << track.slides.size();
+      for (std::size_t i = 0; i < std::min<std::size_t>(3, track.slides.size()); ++i) {
+        std::cout << " [" << track.slides[i].tick << " dur=" << track.slides[i].durationTicks
+                  << " end=" << track.slides[i].endPitch << "]";
+      }
+      std::cout << '\n';
+    }
+  }
+  std::cout << label << " hub pitch-slide points: " << slidePoints << '\n';
+  check(slidePoints > 0, label + " pitch bends reach the hub pitch-slide lane");
+  auto withLane = akseq::play::scheduleFromHub(projected.score);
+  auto withoutLane = withLane;
+  for (auto& track : withoutLane.tracks) track.slides.clear();
+  constexpr std::size_t frames = 2 * 48000;
+  const auto withAudio = renderPlanLeft(song, withLane, frames);
+  const auto withoutAudio = renderPlanLeft(song, withoutLane, frames);
+  double difference = 0.0;
+  double peakDifference = 0.0;
+  double energy = 0.0;
+  for (std::size_t i = 0; i < frames; ++i) {
+    const double delta = std::abs(static_cast<double>(withAudio[i]) -
+                                  static_cast<double>(withoutAudio[i]));
+    difference += delta;
+    peakDifference = std::max(peakDifference, delta);
+    energy += static_cast<double>(withAudio[i]) * withAudio[i];
+  }
+  std::cout << label << " pitch-slide render diff: mean=" << difference / frames
+            << " peak=" << peakDifference << " rms=" << std::sqrt(energy / frames) << '\n';
+  check(std::sqrt(energy / frames) > 1.0e-4, label + " renders audible output for pitch bends");
+  check(peakDifference > 1.0e-4, label + " renderer actually applies the hub pitch-slide lane");
 }
 
 std::vector<std::uint8_t> readFile(const std::string& path) {
@@ -270,8 +397,13 @@ int main() {
     if (lfoSong.ok()) {
       std::cout << "SoR1 0x84: lfo=" << lfoReport.lfoEvents
                 << " tracks=" << lfoSong.value.sequence.tracks.size() << '\n';
+      const LaneStats stats = laneStats(lfoSong.value);
+      std::cout << "SoR1 0x84 lanes: notes=" << stats.notes << " slurs=" << stats.slurs
+                << " volume=" << stats.volume << " slideEvents=" << stats.pitchSlides
+                << " sourceSlides=" << stats.sourceSlides << '\n';
       check(lfoReport.lfoEvents > 0, "SoR1 0x84 software LFO commands were observed");
       testVibratoPath("SoR1 0x84", lfoSong.value);
+      testVolumePath("SoR1 0x84", lfoSong.value);
       int arms = 0;
       int depths = 0;
       int offs = 0;
@@ -322,6 +454,43 @@ int main() {
         check(finite && rms > 1.0e-4, "SoR1 0x84 renders finite audible output");
       }
     }
+    SorDriverRunReport bendReport;
+    auto bendSong = importSor1DriverSound(sor1, 0x83, 4.0, &bendReport);
+    check(bendSong.ok(), "SoR1 music 0x83 runs from the original driver: " + bendSong.error.detail);
+    if (bendSong.ok()) {
+      const LaneStats stats = laneStats(bendSong.value);
+      std::cout << "SoR1 0x83 lanes: notes=" << stats.notes << " slurs=" << stats.slurs
+                << " volume=" << stats.volume << " slideEvents=" << stats.pitchSlides
+                << " sourceSlides=" << stats.sourceSlides << '\n';
+      for (std::size_t ti = 0; ti < bendSong.value.sequence.tracks.size(); ++ti) {
+        std::size_t onTrack = 0;
+        for (const auto& slide : bendSong.value.sequence.sourcePitchSlides) {
+          if (slide.track == ti) ++onTrack;
+        }
+        if (onTrack > 0) {
+          std::cout << "SoR1 0x83 source slides track=" << ti << " count=" << onTrack << '\n';
+        }
+      }
+      testPitchSlidePath("SoR1 0x83", bendSong.value);
+      akseq::view::PianoRollOptions rollOptions;
+      rollOptions.targetWidth = 1200.0;
+      rollOptions.track = 4;
+      const auto layout =
+          akseq::view::buildPianoRollLayout(bendSong.value.sequence, rollOptions);
+      std::size_t bentNotes = 0;
+      std::size_t visibleBends = 0;
+      for (const auto& note : layout.notes) {
+        if (note.pitchSlides.empty()) continue;
+        ++bentNotes;
+        for (const auto& slide : note.pitchSlides) {
+          if (std::abs(slide.semitones) > 0) ++visibleBends;
+        }
+      }
+      std::cout << "SoR1 0x83 piano roll: bentNotes=" << bentNotes
+                << " visibleBends=" << visibleBends << '\n';
+      check(bentNotes > 0 && visibleBends > 0,
+            "SoR1 0x83 source pitch slides are drawn as bent piano-roll notes");
+    }
     auto sfx = importSor1DriverSound(sor1, 0xA0, 1.0, &sfxReport);
     check(sfx.ok(), "SoR1 FM/PSG SFX 0xA0 runs from the original driver: " + sfx.error.detail);
     if (sfx.ok()) {
@@ -330,6 +499,7 @@ int main() {
                 << " tracks=" << sfx.value.sequence.tracks.size() << '\n';
       check(sfxReport.fmRegisterWrites + sfxReport.psgRegisterWrites > 0,
             "SoR1 SFX 0xA0 emitted chip writes");
+      testPitchSlidePath("SoR1 SFX 0xA0", sfx.value);
     }
     SorDriverRunReport dacReport;
     auto dac = importSor1DriverSound(sor1, 0xD0, 1.0, &dacReport);
@@ -364,6 +534,11 @@ int main() {
       const std::size_t notes = countNoteEvents(imported.value);
       check(notes > 0 && imported.value.sequence.noteCount == notes,
             "SoR2 imported sequence reports its live note count to the editor");
+      testVolumePath("SoR2 0x100", imported.value);
+      const LaneStats stats = laneStats(imported.value);
+      std::cout << "SoR2 0x100 lanes: notes=" << stats.notes << " slurs=" << stats.slurs
+                << " volume=" << stats.volume << " slideEvents=" << stats.pitchSlides
+                << " sourceSlides=" << stats.sourceSlides << '\n';
       std::cout << "SoR2 0x100: updates=" << report.updates
                 << " fm=" << report.fmRegisterWrites << " psg=" << report.psgRegisterWrites
                 << " dac=" << report.dacTriggers << " lfo=" << report.lfoEvents
@@ -427,6 +602,11 @@ int main() {
       check(notes > 0 && imported.value.sequence.noteCount == notes,
             "SoR3 imported sequence reports its live note count to the editor");
       std::cout << "SoR3 0x100: tracks=" << imported.value.sequence.tracks.size() << '\n';
+      testPitchSlidePath("SoR3 0x100", imported.value);
+      const LaneStats stats = laneStats(imported.value);
+      std::cout << "SoR3 0x100 lanes: notes=" << stats.notes << " slurs=" << stats.slurs
+                << " volume=" << stats.volume << " slideEvents=" << stats.pitchSlides
+                << " sourceSlides=" << stats.sourceSlides << '\n';
       check(report.updates == 288, "SoR3 driver ran 288 ticks (72 Hz for 4 s)");
       check(report.fmRegisterWrites > 100 && report.psgRegisterWrites > 0,
             "SoR3 driver emitted YM2612 and PSG register writes");
@@ -456,8 +636,13 @@ int main() {
     if (lfoSong.ok()) {
       std::cout << "SoR3 0x101: lfo=" << lfoReport.lfoEvents
                 << " tracks=" << lfoSong.value.sequence.tracks.size() << '\n';
+      const LaneStats stats = laneStats(lfoSong.value);
+      std::cout << "SoR3 0x101 lanes: notes=" << stats.notes << " slurs=" << stats.slurs
+                << " volume=" << stats.volume << " slideEvents=" << stats.pitchSlides
+                << " sourceSlides=" << stats.sourceSlides << '\n';
       check(lfoReport.lfoEvents > 0, "SoR3 0x101 software LFO commands were observed");
       testVibratoPath("SoR3 0x101", lfoSong.value);
+      testVolumePath("SoR3 0x101", lfoSong.value);
     }
     SorDriverRunReport sfxReport;
     auto sfx = importSor3DriverSound(sor3, 0x340, 1.0, &sfxReport);
@@ -523,10 +708,12 @@ int main() {
           }
         }
         const int gameNumber = static_cast<int>(entry.game);
+        const LaneStats stats = imported.ok() ? laneStats(imported.value) : LaneStats{};
         std::cout << "sweep game=" << gameNumber << " id=0x" << std::hex << id << std::dec
                   << " ok=" << (imported.ok() ? 1 : 0) << " notes=" << notes
                   << " tracks=" << (imported.ok() ? imported.value.sequence.tracks.size() : 0)
                   << " lfo=" << report.lfoEvents << " dac=" << report.dacTriggers
+                  << " volume=" << stats.volume << " bends=" << stats.sourceSlides
                   << " loop=" << (report.looped ? 1 : 0) << " loopSamples="
                   << (report.loopEndSample - report.loopStartSample);
         if (!imported.ok()) {

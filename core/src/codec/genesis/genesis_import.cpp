@@ -96,6 +96,7 @@ struct Builder {
   bool loopAvailable = false;
   std::vector<DirtyRow> rows;
   std::vector<DirtyTrack> tracks;
+  std::vector<codec::akao::SourcePitchSlide> pitchSlides;
   std::map<std::pair<int, int>, int> trackIndex;  // (kind, source channel)
 
   std::int32_t tickAt(std::uint64_t sample) const noexcept {
@@ -133,6 +134,21 @@ struct Builder {
     note.pitch = pitch;
     note.slurred = slurred;
     tracks[static_cast<std::size_t>(track)].notes.push_back(note);
+  }
+
+  void addPitchSlide(int track, std::int32_t tick, double endPitch) {
+    if (track < 0 || tick < 0 || !std::isfinite(endPitch)) return;
+    if (!pitchSlides.empty() && pitchSlides.back().track == static_cast<std::uint8_t>(track) &&
+        pitchSlides.back().tick == tick) {
+      pitchSlides.back().endPitch = endPitch;
+      return;
+    }
+    codec::akao::SourcePitchSlide slide;
+    slide.tick = tick;
+    slide.durationTicks = 0;
+    slide.endPitch = endPitch;
+    slide.track = static_cast<std::uint8_t>(std::clamp(track, 0, 255));
+    pitchSlides.push_back(slide);
   }
 
   void addVolume(int track, std::int32_t tick, double gain) {
@@ -289,10 +305,25 @@ constexpr std::int32_t kSlurStableTicks = 32;
 void emitSegmentedNote(Builder& builder, int track, std::uint64_t startSample,
                        std::uint64_t endSample, double startPitch, int program,
                        const std::vector<std::pair<std::uint64_t, double>>& pitchChanges,
-                       bool keepFastChanges = false) {
+                       bool keepFastChanges = false, bool pitchChangesAsSlides = false) {
   if (track < 0) return;
   const std::int32_t startTick = builder.tickAt(startSample);
   const std::int32_t endTick = std::max(startTick + 1, builder.tickAt(endSample));
+  if (pitchChangesAsSlides) {
+    double pitch = startPitch;
+    for (const auto& entry : pitchChanges) {
+      if (!std::isfinite(entry.second) || !(entry.second > 0.0)) continue;
+      const std::int32_t tick = builder.tickAt(entry.first);
+      if (tick <= startTick) {
+        pitch = entry.second;
+        continue;
+      }
+      if (tick >= endTick) continue;
+      builder.addPitchSlide(track, tick, entry.second);
+    }
+    builder.addNote(track, startTick, std::max(1, endTick - startTick), program, pitch, false);
+    return;
+  }
   struct Change {
     std::int32_t tick = 0;
     double pitch = 0.0;
@@ -345,10 +376,33 @@ void emitSegmentedNote(Builder& builder, int track, std::uint64_t startSample,
                   slurred);
 }
 
-config::FmOperator& logicalOperator(config::FmPatch& patch, unsigned registerSlot) noexcept {
-  // YM2612 register slot order is S1, S3, S2, S4; the stored patch is S1..S4.
-  static constexpr std::array<unsigned, 4> kSlotToLogical{{0, 2, 1, 3}};
-  return patch.operators[kSlotToLogical[registerSlot & 3u]];
+std::uint8_t fmCarrierMask(unsigned algorithm) noexcept {
+  static constexpr std::array<std::uint8_t, 8> kCarriers{
+      0x08, 0x08, 0x08, 0x08, 0x0A, 0x0E, 0x0E, 0x0F};
+  return kCarriers[algorithm & 7u];
+}
+
+// A carrier's TL is a channel-gain fact, while a modulator's TL changes timbre. Keep the carriers'
+// relative TLs inside the patch (so differing carriers keep their balance) and pull the common
+// attenuation into the hub volume lane: 0.75 dB per TL step, exactly the YM2612 register law.
+double normalizeFmCarrierLevels(config::FmPatch& patch,
+                                const std::array<std::uint8_t, 4>& absoluteTl,
+                                std::array<std::uint8_t, 4>& relativeTl) noexcept {
+  const std::uint8_t mask = fmCarrierMask(patch.algorithm);
+  if (mask == 0) return 1.0;
+  std::uint8_t minimum = 127;
+  for (std::size_t i = 0; i < 4; ++i) {
+    if ((mask & (1u << i)) != 0) minimum = std::min(minimum, absoluteTl[i]);
+  }
+  for (std::size_t i = 0; i < 4; ++i) {
+    if ((mask & (1u << i)) != 0) {
+      relativeTl[i] = static_cast<std::uint8_t>(absoluteTl[i] - minimum);
+      patch.operators[i].totalLevel = relativeTl[i];
+    } else {
+      relativeTl[i] = patch.operators[i].totalLevel;
+    }
+  }
+  return std::pow(10.0, -0.75 * static_cast<double>(minimum) / 20.0);
 }
 
 double ymPitchFromFrequency(std::uint16_t fnum, unsigned block) noexcept {
@@ -367,6 +421,9 @@ double psgPitchForPeriod(std::uint16_t period, double clock) noexcept {
 
 struct FmChannel {
   config::FmPatch patch;
+  std::array<std::uint8_t, 4> absoluteTl{};
+  std::array<std::uint8_t, 4> relativeTl{};
+  double carrierGain = 1.0;
   std::uint16_t fnumLow = 0;
   std::uint8_t fnumHigh = 0;
   std::uint8_t keyMask = 0;
@@ -416,7 +473,8 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
     const int track = builder.ensureTrack(
         kind, c, "FM " + std::to_string(c + 1));
     emitSegmentedNote(builder, track, channel.startSample, atSample, channel.pitch, channel.program,
-                      channel.pitchChanges, options.captureFastPitchChanges);
+                      channel.pitchChanges, options.captureFastPitchChanges,
+                      options.pitchChangesAsSlides);
     channel.active = false;
     channel.pitchChanges.clear();
   };
@@ -428,6 +486,8 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
     const double pitch = ymPitchFromFrequency(static_cast<std::uint16_t>(fnum), block);
     if (!std::isfinite(pitch)) return;
     config::FmPatch patch = channel.patch;
+    channel.carrierGain =
+        normalizeFmCarrierLevels(patch, channel.absoluteTl, channel.relativeTl);
     patch.ams = channel.patch.ams;
     patch.pms = channel.patch.pms;
     patch.lfoEnabled = global.lfoEnabled;
@@ -439,6 +499,9 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
     channel.startSample = atSample;
     channel.active = true;
     channel.pitchChanges.clear();
+    const int noteTrack = builder.ensureTrack(config::GenesisVoiceKind::Fm, c,
+                                              "FM " + std::to_string(c + 1));
+    builder.addVolume(noteTrack, builder.tickAt(atSample), channel.carrierGain);
     if (softwareLfos[static_cast<std::size_t>(c)].active) {
       const int track = builder.ensureTrack(config::GenesisVoiceKind::Fm, c,
                                             "FM " + std::to_string(c + 1));
@@ -544,6 +607,13 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
         config::FmPatch& patch = channels[static_cast<std::size_t>(c)].patch;
         patch.feedback = static_cast<std::uint8_t>((value >> 3) & 7u);
         patch.algorithm = static_cast<std::uint8_t>(value & 7u);
+        FmChannel& channel = channels[static_cast<std::size_t>(c)];
+        channel.carrierGain =
+            normalizeFmCarrierLevels(channel.patch, channel.absoluteTl, channel.relativeTl);
+        if (channel.active) {
+          const int track = builder.trackFor(config::GenesisVoiceKind::Fm, c);
+          builder.addVolume(track, builder.tickAt(write.sample), channel.carrierGain);
+        }
       } else if (reg >= 0xB4 && reg <= 0xB6) {
         FmChannel& channel = channels[static_cast<std::size_t>(c)];
         channel.patch.ams = static_cast<std::uint8_t>((value >> 4) & 3u);
@@ -563,7 +633,10 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
     const int c = static_cast<int>(reg & 3u) + (port != 0 ? 3 : 0);
     if (c >= 6) continue;
     const unsigned slot = (reg >> 2) & 3u;
-    config::FmOperator& op = logicalOperator(channels[static_cast<std::size_t>(c)].patch, slot);
+    FmChannel& channel = channels[static_cast<std::size_t>(c)];
+    static constexpr std::array<unsigned, 4> kSlotToLogical{{0, 2, 1, 3}};
+    const unsigned logical = kSlotToLogical[slot & 3u];
+    config::FmOperator& op = channel.patch.operators[logical];
     switch (reg & 0xF0u) {
       case 0x30:
         op.detune = static_cast<std::uint8_t>((value >> 4) & 7u);
@@ -571,6 +644,13 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
         break;
       case 0x40:
         op.totalLevel = static_cast<std::uint8_t>(value & 0x7Fu);
+        channel.absoluteTl[logical] = op.totalLevel;
+        channel.carrierGain =
+            normalizeFmCarrierLevels(channel.patch, channel.absoluteTl, channel.relativeTl);
+        if (channel.active) {
+          const int track = builder.trackFor(config::GenesisVoiceKind::Fm, c);
+          builder.addVolume(track, builder.tickAt(write.sample), channel.carrierGain);
+        }
         break;
       case 0x50:
         op.rateScaling = static_cast<std::uint8_t>(value >> 6);
@@ -674,7 +754,8 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
     const int track = builder.ensureTrack(kind, c, c == 3 ? "PSG noise" : "PSG " + std::to_string(c + 1),
                                           c == 3);
     emitSegmentedNote(builder, track, channel.startSample, atSample, channel.pitch, channel.program,
-                      channel.pitchChanges, options.captureFastPitchChanges);
+                      channel.pitchChanges, options.captureFastPitchChanges,
+                      options.pitchChangesAsSlides);
     channel.active = false;
     channel.pitchChanges.clear();
   };
@@ -1115,6 +1196,13 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
                                                    GenesisImportReport* reportOut) {
   (void)options;
   // Drop empty tracks: an all-quiet FM channel is not a song part.
+  std::vector<int> oldToNewTrack(tracks.size(), -1);
+  {
+    int kept = 0;
+    for (std::size_t i = 0; i < tracks.size(); ++i) {
+      if (!tracks[i].notes.empty()) oldToNewTrack[i] = kept++;
+    }
+  }
   tracks.erase(std::remove_if(tracks.begin(), tracks.end(),
                               [](const DirtyTrack& t) { return t.notes.empty(); }),
                tracks.end());
@@ -1381,6 +1469,13 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
     instrument.hasFm = row.genesis.hasFm;
     instrument.fmPatch = row.genesis.fm;
     model.instruments.push_back(std::move(instrument));
+  }
+  for (codec::akao::SourcePitchSlide& slide : pitchSlides) {
+    if (slide.track >= oldToNewTrack.size()) continue;
+    const int mapped = oldToNewTrack[slide.track];
+    if (mapped < 0) continue;
+    slide.track = static_cast<std::uint8_t>(mapped);
+    sequence.sourcePitchSlides.push_back(slide);
   }
 
   driver::ImportedSong song;

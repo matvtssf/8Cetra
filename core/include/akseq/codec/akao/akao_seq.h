@@ -298,6 +298,17 @@ struct DriverPitchSlide {
   std::uint16_t to = 0;       // T: the target the driver computed (may exceed 14 bits)
 };
 
+// AN ABSOLUTE-PITCH BEND POINT captured from a driver that writes its pitch register directly.
+// Unlike the AKAO 0xA4 control (a relative, signed WHOLE-semitone glide), these lane points keep
+// fractional pitch and feed HubPitchSlide without exploding a continuous 60/72 Hz bend into
+// thousands of retriggered notes. `endPitch` is the sounding MIDI pitch (note + cents).
+struct SourcePitchSlide {
+  std::int32_t tick = 0;
+  std::int32_t durationTicks = 0;
+  double endPitch = 60.0;
+  std::uint8_t track = 0;
+};
+
 // THE S-DSP ECHO STATE, when a song came from a Super Famicom AKAO driver (FF4/FF5/FF6).
 //
 // The PS1 model's reverb is ONE preset index (`Sequence::reverbType`), because that is all its header
@@ -379,6 +390,10 @@ struct Sequence {
   // instead of gliding by a semitone ratio. Empty for every AKAO/PSX/NES source, so every existing path is
   // untouched. See `DriverPitchSlide` above.
   std::vector<DriverPitchSlide> driverPitchSlides;
+  // ---- ABSOLUTE, FRACTIONAL PITCH-BEND POINTS from a source driver's pitch-register writes. Empty for
+  // every source that does not fill it. Projected into HubTrack::slides so the editor and every engine
+  // consume the same lane. See `SourcePitchSlide` above.
+  std::vector<SourcePitchSlide> sourcePitchSlides;
   // ---- THE SOURCE DRIVER'S PER-NOTE VOLUME ENVELOPE, WHEN IT HAS ONE (FF4's 0xDC) -------------------
   //
   // FF4's 0xDC points a voice at a program of volume LEVELS (`$1D00` -> `$F900+`); the driver's key-on path
