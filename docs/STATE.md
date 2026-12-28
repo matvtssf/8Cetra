@@ -8,6 +8,28 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-12-27 (RELEASE 0.8.24 — STREETS OF RAGE 1-3, GENESIS FIXES, WINDOWS UPDATER FIX):** Published `v0.8.24`
+= `8d367970`, notes `docs/releases/0.8.24.md`, <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.24>. The
+release covers the 16 commits since v0.8.23: Streets of Rage 1-3 original-driver import with music/SFX catalogues,
+full-song loops, software/hardware LFOs, driver pitch bends and YM2612 volume automation (SoR3 at its 60 Hz
+cadence with 10 kHz DAC); Genesis SN76489 noise/period/level and mix-box fixes; SMPS slurs and fast SFX pitch
+bends; YM2612 ADSR in the envelope matrix and PS1 SPU-ADPCM FM baking; per-song Genesis BPM estimation; and the
+Windows updater fix that selects `-win64.zip` and pairs its exact `.sha256` even when GitHub lists the macOS
+archive first. Because older updaters still read the first `.zip`, the release notes tell 0.8.23-and-earlier
+Windows users to install 0.8.24 manually once. The anonymous `releases/latest` returned v0.8.24 with five assets;
+all five were downloaded again and matched both local files and GitHub's SHA-256 digests. Windows
+`8Cetra-0.8.24-win64.zip` is 27,146,202 B, SHA-256 `c87ed279f30fb21e71bd1df72cf5e8d96b8595f610c5b30a24d4aeb390fd5c9d`,
+61 entries / 60 files / 24 library files, with a 59-entry `files.json` (9,814 B, SHA-256
+`400f3c22fa495de9d6d5ee9b0fa309e7d595379c23cfa082f3da8385136d1c76`); macOS
+`8Cetra-0.8.24-macos-x86_64.zip` is 33,747,956 B, SHA-256
+`f0d3652b991eb4139eafc5b27d9db251f8153e8954ebc91e1ebb2700b7b8921d`, 111 entries / 71 files / 24 library files.
+The Windows package passed the isolated import audit, launch + screenshot, `--selftest-edit`, `--selftest-ui`,
+en/ja `--ui-strings` 497/497 and instrument catalogue; the macOS bundle built on the Ventura VM reports 0.8.24
+(binary and `Info.plist`), 497/497 UI strings in both locales, its instrument catalogue check passed and the zip
+passes `unzip -t`. The packaged Windows exe's live update check prints
+`package=.../8Cetra-0.8.24-win64.zip` and `decision=up-to-date` while the live asset order still lists macOS
+first. Full release record in `docs/146-self-update.md` section 8; tagging `v0.8.24` at `8d367970`.
+
 **2026-12-27 (GENESIS SLURS, YM2612 MATRIX, SAMPLED CONVERSION, SFX PITCH BENDS):** Green Hill's SMPS
 hold/slur retunes now survive import as slurred hub notes (per-source-channel FM/PSG rows fix the FM3/DAC slot
 collision that truncated notes), the YM2612 envelope law is in the cross-system ADSR matrix

@@ -412,6 +412,39 @@ matched the local files and GitHub's digests. The clean zips have no game ROM/PS
 and the release body is unchanged. The original polluted archives are no longer on the release; v0.8.22 and earlier
 releases still need the same audit/replacement if they are to remain downloadable.
 
+**Done for 0.8.24 (2026-12-27) — steps 1-4 ran; the GitHub release IS published with both platforms.**
+Step 1: `kPatch` 23→24 in `core/include/akseq/version.h` (`kString`/`kDisplayString` 0.8.24, `kStage` empty)
+with `docs/releases/0.8.24.md` as the changelog — Streets of Rage 1-3 original-driver support (docs/253), Genesis
+SN76489 PSG/volume/SMPS fixes, YM2612 ADSR matrix and PS1 SPU-ADPCM FM bake, per-song Genesis BPM estimation, and
+the Windows updater asset-selection fix above (docs/146). The notes tell users on 0.8.23 or earlier to install
+0.8.24 manually once, because their old updater still picks the macOS archive from the multi-platform release.
+Step 2: the release-prep commit `8d367970` is on `origin/main`; tag `v0.8.24` points at
+`8d367970b516ac3e7a301a0ac6e9fd12312e7851`. Steps 3-4 ran as `tools/publish_release.ps1 -NotesFile
+docs/releases/0.8.24.md -MacPackage scratch/release-0.8.24/8Cetra-0.8.24-macos-x86_64.zip -UseExistingPackage`
+with the token taken in-process from the machine's git credential store. The Windows package was built from the
+clean commit with `tools/package_dist.ps1 -BuildDir build-ui -NoZip` (58 files, 58.7 MB; isolated checks: import
+audit, launch + screenshot, `--selftest-edit`, `--selftest-ui`, en/ja `--ui-strings` 497/497, instrument catalogue
+all PASS). The release created `dist\8Cetra-0.8.24-win64.zip` (27,146,202 B, SHA-256
+`c87ed279f30fb21e71bd1df72cf5e8d96b8595f610c5b30a24d4aeb390fd5c9d`; 61 entries / 60 files / 24 library files;
+59 manifest entries, `files.json` 9,814 B, SHA-256
+`400f3c22fa495de9d6d5ee9b0fa309e7d595379c23cfa082f3da8385136d1c76`). The macOS package was built on the Ventura
+VM (12.7.6, x86_64, Apple Clang 14, Qt 6.7.3) from `8d367970` — configure +
+`cmake --build ~/build-mac --target akseq-qt` 327/327 targets, then `sh tools/package_mac_release.sh`:
+`8Cetra.app` reports `8Cetra 0.8.24`, `Info.plist` 0.8.24, `--ui-strings` 497/497 in both locales, instrument
+catalogue from the bundle PASS, zip passes `unzip -t`. The zip is 33,747,956 B, SHA-256
+`f0d3652b991eb4139eafc5b27d9db251f8153e8954ebc91e1ebb2700b7b8921d` (111 entries / 71 files / 24 library files, no
+legacy `banks/` copy); it was transferred over mac_bridge in 3 MB base64 chunks to `scratch/release-0.8.24/` and
+the hash matched before upload. The release is <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.24>; the
+anonymous `releases/latest` returned `v0.8.24` (not draft, not prerelease) with five assets and a body exactly
+matching `docs/releases/0.8.24.md` (4,704 chars). All five assets were downloaded again anonymously and matched
+the local files and GitHub's `digest` field. The live v0.8.24 asset order still lists
+`8Cetra-0.8.24-macos-x86_64.zip` and its checksum before the Windows assets; the packaged
+`dist\8Cetra\8Cetra.exe --check-updates --update-source
+https://api.github.com/repos/matvtssf/8Cetra/releases/latest` reports `decision=up-to-date available=0.8.24` and
+`package=.../8Cetra-0.8.24-win64.zip` (exit 3), proving the fixed selection in the shipped Windows binary.
+The VM was saved afterwards. The packaging fix `6d200147` (stage the exe through `%TEMP%` when the inherited
+Low Mandatory Integrity label defeats `icacls`) is what let this workspace produce the verified package.
+
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 
 The updater was proved on a real pair of builds, not just unit tests: **0.8.2 updated itself in place to 0.8.3**
