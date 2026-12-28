@@ -443,6 +443,8 @@ base::Result<driver::ImportedSong> importSonicCdPcmSound(
   }
   GenesisImportOptions options;
   options.maxSeconds = maxSeconds;
+  // SFX pitch bends are frequent detune/modulation writes; music keeps the slow slur/vibrato filter.
+  options.captureFastPitchChanges = soundId != 0x81;
   VgmFile baseFile;
   baseFile.header.version = 0x171;
   baseFile.header.totalSamples = static_cast<std::uint32_t>(runReport.capturedSamples);

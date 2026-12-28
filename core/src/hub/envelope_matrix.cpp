@@ -10,6 +10,7 @@
 
 #include "akseq/chip/snes_gain.h"
 #include "akseq/chip/snes_sdsp_envelope.h"
+#include "akseq/chip/ym2612_eg.h"
 #include "akseq/codec/nds/nds_envelope.h"
 #include "akseq/codec/snes/snes_conversion_table.h"
 #include "akseq/hub/adsr_time_law.h"
@@ -114,6 +115,61 @@ const std::array<std::array<double, 8>, 8>& sdspDecaySecondsTable() {
   return table;
 }
 
+// YM2612 stages are measured by the shared envelope-generator law at the base keycode and rate
+// scaling.  The tables make the reverse conversion (a physical lane -> raw AR/DR/SL/SR/RR) a
+// quantized nearest-match, which is the same pivot every other system in this file uses.
+struct Ym2612Tables {
+  std::array<double, 32> attack{};
+  std::array<std::array<double, 32>, 16> decay{};    // [sustainLevel][decayRate]
+  std::array<std::array<double, 32>, 16> sustain{};  // [sustainLevel][sustainRate]; [0] = hold
+  std::array<std::array<double, 16>, 16> release{};  // [sustainLevel][releaseRate]
+};
+
+const Ym2612Tables& ym2612Tables() {
+  static const Ym2612Tables tables = [] {
+    Ym2612Tables out;
+    for (int ar = 0; ar < 32; ++ar) {
+      out.attack[static_cast<std::size_t>(ar)] = chip::ym2612::attackSeconds(ar, 0, 0);
+    }
+    for (int sl = 0; sl < 16; ++sl) {
+      for (int dr = 0; dr < 32; ++dr) {
+        out.decay[static_cast<std::size_t>(sl)][static_cast<std::size_t>(dr)] =
+            chip::ym2612::decaySeconds(dr, sl, 0, 0);
+      }
+      out.sustain[static_cast<std::size_t>(sl)][0] = 0.0;  // SR 0 holds the sustain forever
+      for (int sr = 1; sr < 32; ++sr) {
+        out.sustain[static_cast<std::size_t>(sl)][static_cast<std::size_t>(sr)] =
+            chip::ym2612::sustainSeconds(sr, sl, 0, 0);
+      }
+      for (int rr = 0; rr < 16; ++rr) {
+        out.release[static_cast<std::size_t>(sl)][static_cast<std::size_t>(rr)] =
+            chip::ym2612::releaseSeconds(rr, sl, 0, 0);
+      }
+    }
+    return out;
+  }();
+  return tables;
+}
+
+double ym2612SustainAmplitude(int sustainLevel) {
+  return std::exp2(-static_cast<double>(chip::ym2612::sustainEnv(sustainLevel)) / 64.0);
+}
+
+int nearestYm2612Rate(double wantedSeconds, const double* values, int count) {
+  if (!(wantedSeconds > 0.0)) return count - 1;
+  int best = 0;
+  double bestError = std::numeric_limits<double>::infinity();
+  for (int i = 0; i < count; ++i) {
+    const double got = values[i];
+    const double error = std::abs(std::log((got + 1.0e-9) / (wantedSeconds + 1.0e-9)));
+    if (error < bestError) {
+      bestError = error;
+      best = i;
+    }
+  }
+  return best;
+}
+
 }  // namespace
 
 EnvelopeHardwareSystem envelopeSystemForDriver(std::string_view driverId) {
@@ -147,6 +203,10 @@ EnvelopeHardwareSystem envelopeSystemForDriver(std::string_view driverId) {
   if (startsWithAny(lower, {"n64", "z64", "usf", "oot", "mm"})) {
     return EnvelopeHardwareSystem::N64Adsr;
   }
+  if (lower == "genesis" || lower == "megadrive" || lower == "md" || lower == "genesis32x" ||
+      lower == "32x" || lower == "segacd" || startsWithAny(lower, {"genesis", "megadrive"})) {
+    return EnvelopeHardwareSystem::Ym2612Adsr;
+  }
   return EnvelopeHardwareSystem::PsxSpuAdsr;
 }
 
@@ -164,6 +224,8 @@ std::string_view envelopeSystemName(EnvelopeHardwareSystem system) {
       return "GC/Wii JAudio/RBNK";
     case EnvelopeHardwareSystem::N64Adsr:
       return "N64 Audio ADSR";
+    case EnvelopeHardwareSystem::Ym2612Adsr:
+      return "Genesis YM2612 ADSR";
   }
   return "Unknown";
 }
@@ -535,6 +597,57 @@ N64AdsrParams n64AdsrFromHubEnvelope(const HubAdsrLane& lane, N64EnvelopeAbi abi
   return params;
 }
 
+HubAdsrLane hubEnvelopeFromYm2612Adsr(Ym2612AdsrParams params, std::int32_t tick) {
+  HubAdsrLane lane;
+  lane.tick = tick;
+  const int ar = std::clamp(static_cast<int>(params.attackRate), 0, 31);
+  const int dr = std::clamp(static_cast<int>(params.decayRate), 0, 31);
+  const int sr = std::clamp(static_cast<int>(params.sustainRate), 0, 31);
+  const int sl = std::clamp(static_cast<int>(params.sustainLevel), 0, 15);
+  const int rr = std::clamp(static_cast<int>(params.releaseRate), 0, 15);
+  lane.attackSeconds = chip::ym2612::attackSeconds(ar, 0, 0);
+  lane.exponentialAttack = true;
+  lane.decaySeconds = chip::ym2612::decaySeconds(dr, sl, 0, 0);
+  lane.sustainLevel = std::clamp(ym2612SustainAmplitude(sl), 0.0, 1.0);
+  // SR 0 holds the sustain level indefinitely; every other rate decays from the sustain
+  // attenuation toward silence (env 1023).
+  lane.sustainDecaySeconds = sr == 0 ? 0.0 : chip::ym2612::sustainSeconds(sr, sl, 0, 0);
+  lane.releaseSeconds = chip::ym2612::releaseSeconds(rr, sl, 0, 0);
+  lane.linearRelease = false;
+  return lane;
+}
+
+Ym2612AdsrParams ym2612AdsrFromHubEnvelope(const HubAdsrLane& lane) {
+  Ym2612AdsrParams params;
+  const Ym2612Tables& tables = ym2612Tables();
+  const double wantedSustain = std::clamp(lane.sustainLevel, 0.0, 1.0);
+  int sustainLevel = 0;
+  double bestError = std::numeric_limits<double>::infinity();
+  for (int sl = 0; sl < 16; ++sl) {
+    const double error = std::abs(ym2612SustainAmplitude(sl) - wantedSustain);
+    if (error < bestError) {
+      bestError = error;
+      sustainLevel = sl;
+    }
+  }
+  params.sustainLevel = static_cast<std::uint8_t>(sustainLevel);
+  params.attackRate = static_cast<std::uint8_t>(
+      nearestYm2612Rate(lane.attackSeconds, tables.attack.data(), 32));
+  params.decayRate = static_cast<std::uint8_t>(
+      nearestYm2612Rate(lane.decaySeconds, tables.decay[static_cast<std::size_t>(sustainLevel)].data(), 32));
+  if (!(lane.sustainDecaySeconds > 0.0)) {
+    params.sustainRate = 0;
+  } else {
+    params.sustainRate = static_cast<std::uint8_t>(
+        1 + nearestYm2612Rate(lane.sustainDecaySeconds,
+                              tables.sustain[static_cast<std::size_t>(sustainLevel)].data() + 1, 31));
+  }
+  params.releaseRate = static_cast<std::uint8_t>(
+      nearestYm2612Rate(lane.releaseSeconds,
+                        tables.release[static_cast<std::size_t>(sustainLevel)].data(), 16));
+  return params;
+}
+
 HubAdsrLane quantizeHubEnvelopeForTarget(const HubAdsrLane& lane, std::string_view targetDriverId,
                                          std::string* note) {
   if (note != nullptr) note->clear();
@@ -575,6 +688,11 @@ HubAdsrLane quantizeHubEnvelopeForTarget(const HubAdsrLane& lane, std::string_vi
         *note = "N64 decay index 0 holds release indefinitely (clamped to 60 s finite hub floor)";
       }
       return hubEnvelopeFromN64Adsr(n64, lane.tick);
+    }
+    case EnvelopeHardwareSystem::Ym2612Adsr: {
+      const Ym2612AdsrParams ym = ym2612AdsrFromHubEnvelope(lane);
+      if (note != nullptr) *note = "YM2612 envelope quantized to its 32/15-step operator rate grid";
+      return hubEnvelopeFromYm2612Adsr(ym, lane.tick);
     }
   }
   return lane;
@@ -619,18 +737,19 @@ EnvelopeMatrixRow projectEnvelopeAcrossSystems(const HubAdsrLane& lane) {
   row.nds = ndsAdsrFromHubEnvelope(lane);
   row.wii = wiiRbnkAdsrFromHubEnvelope(lane);
   row.n64 = n64AdsrFromHubEnvelope(lane, N64EnvelopeAbi::Zelda64);
+  row.ym2612 = ym2612AdsrFromHubEnvelope(lane);
   return row;
 }
 
 std::string projectEnvelopeMatrixSummary(const HubAdsrLane& lane) {
   const EnvelopeMatrixRow row = projectEnvelopeAcrossSystems(lane);
-  char buf[512];
+  char buf[768];
   std::snprintf(buf, sizeof(buf),
                 "Hub[A=%.4fs D=%.4fs SL=%.3f SD=%.4fs R=%.4fs] -> "
                 "FF4[GAIN=%u] SNES[AR=%d DR=%d SL=%d SR=%d] "
                 "PSX[AR=%u DR=%u SL=%u SR=%u RR=%u] "
                 "NDS[A=%u D=%u S=%u R=%u] WII[A=%u D=%u S=%u R=%u] "
-                "N64[A=%u D=%u S=%u R=%u]",
+                "N64[A=%u D=%u S=%u R=%u] YM2612[AR=%u DR=%u SL=%u SR=%u RR=%u]",
                 lane.attackSeconds, lane.decaySeconds, lane.sustainLevel, lane.sustainDecaySeconds,
                 lane.releaseSeconds, static_cast<unsigned>(row.ff4.gainRate), row.snes.ar,
                 row.snes.dr, row.snes.sl, row.snes.sr, static_cast<unsigned>(row.psx[0]),
@@ -641,7 +760,10 @@ std::string projectEnvelopeMatrixSummary(const HubAdsrLane& lane) {
                 static_cast<unsigned>(row.wii.attack), static_cast<unsigned>(row.wii.decay),
                 static_cast<unsigned>(row.wii.sustain), static_cast<unsigned>(row.wii.release),
                 static_cast<unsigned>(row.n64.attackTicks240), static_cast<unsigned>(row.n64.decayTicks240),
-                static_cast<unsigned>(row.n64.sustainLevel15), static_cast<unsigned>(row.n64.releaseParam));
+                static_cast<unsigned>(row.n64.sustainLevel15), static_cast<unsigned>(row.n64.releaseParam),
+                static_cast<unsigned>(row.ym2612.attackRate), static_cast<unsigned>(row.ym2612.decayRate),
+                static_cast<unsigned>(row.ym2612.sustainLevel), static_cast<unsigned>(row.ym2612.sustainRate),
+                static_cast<unsigned>(row.ym2612.releaseRate));
   return std::string(buf);
 }
 

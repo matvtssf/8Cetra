@@ -6,7 +6,7 @@
 
 ## Pivot Design: Neutral `HubAdsrLane`
 
-Every hardware sound driver quantizes envelope contours onto its own discrete register law. Instead of hardcoding pairwise hacks between drivers, all six hardware families pivot through physical `akseq::hub::HubAdsrLane` units (`attackSeconds`, `exponentialAttack`, `decaySeconds`, `sustainLevel`, `sustainDecaySeconds`, `releaseSeconds`):
+Every hardware sound driver quantizes envelope contours onto its own discrete register law. Instead of hardcoding pairwise hacks between drivers, all seven hardware families pivot through physical `akseq::hub::HubAdsrLane` units (`attackSeconds`, `exponentialAttack`, `decaySeconds`, `sustainLevel`, `sustainDecaySeconds`, `releaseSeconds`):
 
 | System | Enum | Law Source | Notes / Physical Constraints |
 |---|---|---|---|
@@ -16,6 +16,7 @@ Every hardware sound driver quantizes envelope contours onto its own discrete re
 | NDS Nitro ADSR | `NdsNitroAdsr` | `codec::nds::attackMs`, `decayMs`, `releaseDb40Ms` | Square amplitude sustain law `sustainLevel = (s / 127)^2`; release calibrated to -40 dB anchor. |
 | GC / Wii JAudio RBNK | `GcWiiJaudio` | Measured release table (`127/127/127/120..127` -> 45.3..1.31 ms) + Nitro fallback | Preserves exact hardware release for measured tuple; maps non-127 RBNK envelopes through Nitro-lineage approximation and reports it explicitly. |
 | N64 Audio ADSR | `N64Adsr` | `N64AdsrParams` (`Zelda64 adsrDecayIndex 0..255 @ 60 Hz` / `SM64 releaseRate 0..255 @ 240 Hz`), 240 Hz A/D ticks, 15-bit sustain `0..32767` | Linear constant-slope release (`linearRelease = true`), `N64RendererConfig::releaseScale = 1.0`. Supersedes the S-DSP GAIN exponential workaround (`docs/199`). |
+| Genesis YM2612 ADSR | `Ym2612Adsr` | `chip::ym2612` rate law (`core/include/akseq/chip/ym2612_eg.h`), shared with `GenesisRenderer` | The chip has four independent operator envelopes; the matrix row is one operator's envelope. `AR`/`DR`/`SR` 0..31, `SL` 0..15 attenuation (32 env units = 3 dB; SL 15 is near silence), `RR` 0..15. The conversions use keycode 0 / rate scaling 0; the renderer still applies each note's key scaling. A rate-0 stage clamps to the 60 s hub floor; `SR = 0` is a held sustain (`sustainDecaySeconds = 0`). |
 
 ## N64 Live RDRAM Remeasurement (`NUS-CZLE-USA.usflib` @ `0x1A7940`)
 

@@ -444,6 +444,8 @@ base::Result<driver::ImportedSong> importChaotixDriverSound(
   GenesisImportOptions options;
   options.maxSeconds = maxSeconds;
   options.includeDacStreams = false;
+  // SFX pitch bends are frequent detune/modulation writes; music keeps the slow slur/vibrato filter.
+  options.captureFastPitchChanges = !music;
   auto imported = importGenesisPerformance(
       &file, options, config::GenesisVoiceKind::Pwm, std::move(pwmSamples),
       std::move(pwmNotes), std::move(pwmControls), nullptr);

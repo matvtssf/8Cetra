@@ -379,3 +379,27 @@ the latch sequence with keys 69 (tone 0x100), 69 (NF3 following tone 3), 81 (NF0
 stored /8 → true 6991 Hz).  The real Green Hill VGM now gives 5 FM + 3 PSG tracks;
 short driver captures: Sonic 1 5 tracks/31 notes, Sonic 2 9/101, Sonic 3 9/179,
 Chaotix 10/259 (PWM notes still 16 over 3 whole samples), Sonic CD 5/15.
+
+## 251.14 Sonic 1 SFX pitch bends (2026-12-27)
+
+The user report "the slurs are working but ... some pitch bends not working in the
+sound effects in Sonic 1" points at the original-driver capture, not the static walker
+(the app's SFX rows execute the ROM's own 68k driver).  The driver writes pitch
+continuously: `E1` adds a signed 8-bit detune to the frequency register word (FM
+fnum/block or PSG period), `E9` adds to the track transpose (cumulative, not an
+absolute set), and `F0 ww xx yy zz` installs modulation with wait/speed/delta/steps;
+every 60 Hz track update may write a new frequency.  The `s1disasm`
+`s1.sounddriver.asm` and `sound/_smps2asm_inc.asm` plus the SMPS-rips
+`DefCFlag.txt` were the semantics used here.
+
+The importer's segmented-note writer had a 32-canonical-tick stability filter so
+Green Hill's music vibrato would not become thousands of notes.  SFX bends land every
+4 ticks (one driver update), so the filter discarded them: the rising-transpose SFX
+`0xA8` imported as a single 35.00 note, and only 6 of 49 SFX had any slurred retune.
+`GenesisImportOptions::captureFastPitchChanges` (enabled for SFX by the Sonic
+1/2/3, Chaotix and Sonic CD driver loaders) keeps each change as a slurred retune.
+Measured after the fix: 27 of 49 SFX have slurred retunes (1,223 segments); `0xA8` is
+39 notes / 38 slurred, pitches 33.00–105.00, rendered as one attack (`started=1`) with
+every continuation retuning the same voice.  `testSonic1SfxPitchBends` in
+`tests/genesis_render.cpp` pins this; the music capture path and its slur count are
+unchanged.

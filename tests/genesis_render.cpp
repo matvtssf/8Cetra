@@ -11,6 +11,7 @@
 #include "akseq/codec/genesis/sonic_chaotix_driver.h"
 #include "akseq/codec/genesis/sonic_cd_pcm_driver.h"
 #include "akseq/codec/psx/disc_image.h"
+#include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/it/it_write.h"
 #include "akseq/project/project_file.h"
 #include "akseq/hub/document.h"
@@ -23,6 +24,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -78,6 +81,47 @@ void testGreenHill() {
   std::size_t noteCount = 0;
   for (const auto& track : projected.score.tracks) noteCount += track.notes.size();
   check(noteCount > 20, "the hub projection retains notes");
+  std::size_t slurredNotes = 0;
+  bool slurChangesPitch = false;
+  for (const auto& track : projected.score.tracks) {
+    for (std::size_t i = 0; i < track.notes.size(); ++i) {
+      if (!track.notes[i].slurred) continue;
+      ++slurredNotes;
+      if (i > 0 && std::abs(track.notes[i].pitch - track.notes[i - 1].pitch) > 0.5) {
+        slurChangesPitch = true;
+      }
+    }
+  }
+  check(slurredNotes > 0 && slurredNotes <= 24,
+        "Green Hill's SMPS hold/slur retunes project as slurred notes (vibrato is not expanded)");
+  check(slurChangesPitch, "a Green Hill slurred continuation lands on a different pitch");
+
+  std::map<std::size_t, std::set<int>> fmChannelsByTrack;
+  for (std::size_t t = 0; t < imported.value.sequence.tracks.size(); ++t) {
+    for (const auto& ev : imported.value.sequence.tracks[t].events) {
+      if (ev.category != akseq::codec::akao::Category::Control || ev.opcode != 0xA1) continue;
+      const int row = ev.operand;
+      if (row < 0 || static_cast<std::size_t>(row) >= imported.value.bank.genesisPatches.size()) continue;
+      const auto& voice = imported.value.bank.genesisPatches[static_cast<std::size_t>(row)];
+      if (voice.kind == akseq::config::GenesisVoiceKind::Fm && voice.hasFm) {
+        fmChannelsByTrack[t].insert(voice.sourceChannel);
+      }
+    }
+  }
+  bool oneChannelPerTrack = true;
+  bool reusedChannel = false;
+  std::set<int> usedFmChannels;
+  for (const auto& [track, channels] : fmChannelsByTrack) {
+    (void)track;
+    if (channels.size() != 1) oneChannelPerTrack = false;
+    for (const int channel : channels) {
+      if (!usedFmChannels.insert(channel).second) reusedChannel = true;
+    }
+  }
+  check(oneChannelPerTrack,
+        "each Green Hill FM track keeps one YM2612 channel across its patch changes");
+  check(!reusedChannel && usedFmChannels.size() >= 5,
+        "Green Hill's five FM tracks hold distinct YM2612 voice slots");
 
   const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(projected.score);
   akseq::play::GenesisRendererConfig config;
@@ -89,7 +133,7 @@ void testGreenHill() {
   check(renderer.configureFromPlan(plan, &error), "Genesis renderer configures: " + error);
   check(renderer.voiceCapacity() == 10, "Genesis VU exposes six FM + four PSG cells");
   check(renderer.plannedNotes() == planNoteCount(plan), "renderer sees every plan note");
-  constexpr std::size_t kFrames = 48000;
+  constexpr std::size_t kFrames = 4 * 48000;
   std::vector<float> left(kFrames, 0.0f);
   std::vector<float> right(kFrames, 0.0f);
   for (std::size_t at = 0; at < kFrames; at += 1024) {
@@ -117,6 +161,10 @@ void testGreenHill() {
     if (renderer.voiceView(v).active) ++active;
   }
   check(active > 0, "at least one exposed Genesis VU cell is active");
+  check(renderer.plannedNotesWithVoice() == renderer.plannedNotes(),
+        "Green Hill's renderer voices every planned note");
+  check(renderer.status().notesStarted == renderer.plannedNotes() - slurredNotes,
+        "slurred continuations retune a sounding voice instead of becoming new attacks");
 }
 
 std::size_t planNoteCount(const akseq::play::HubSchedule& plan) {
@@ -523,6 +571,17 @@ void testGenesisFmBankBakeForSampledTarget() {
   auto imported = akseq::codec::genesis::importGenesisVgm(readBytes(path), importOptions);
   check(imported.ok(), "FM bank bake source imports");
   if (!imported.ok()) return;
+  // A Genesis import has NO byte image: `length` is the AKAO byte length (0x10 + size), not a tick count.
+  // The old tick-count value made PSF export skip `layoutImageLessSequence` and fail in `akao::encode`.
+  check(imported.value.sequence.length == 0 && imported.value.sequence.size == 0,
+        "the imported Genesis sequence is image-less (length is not a tick count)");
+  {
+    akseq::codec::akao::Sequence laidOut = imported.value.sequence;
+    akseq::codec::akao::layoutImageLessSequence(laidOut);
+    auto encoded = akseq::codec::akao::encode(laidOut);
+    check(encoded.ok(), "the image-less Genesis sequence lays out and encodes for a PSF/PSX writer: " +
+                            encoded.error.detail);
+  }
   akseq::codec::genesis::GenesisBankBakeOptions bakeOptions;
   bakeOptions.sampleRate = 22050;
   bakeOptions.oversample = 1;
@@ -531,6 +590,10 @@ void testGenesisFmBankBakeForSampledTarget() {
   auto baked = akseq::codec::genesis::bakeGenesisBankForSampledTarget(imported.value.bank, bakeOptions);
   check(baked.ok(), "Genesis FM bank bakes for a sampled target");
   if (!baked.ok()) return;
+  check(akseq::codec::genesis::hasUnbakedGenesisFm(imported.value.bank),
+        "the source bank is recognised as carrying unbaked FM rows");
+  check(!akseq::codec::genesis::hasUnbakedGenesisFm(baked.value.bank),
+        "the baked bank has no unbaked FM rows left");
   check(baked.value.bakedFmRows > 0 && baked.value.skippedFmRows == 0,
         "every used Genesis FM row bakes without a failure");
   int fmSourceRows = 0;
@@ -550,6 +613,22 @@ void testGenesisFmBankBakeForSampledTarget() {
     }
   }
   check(sampled, "baked bank rows carry rendered PCM");
+  check(!baked.value.bank.samples.empty() &&
+            baked.value.bank.sampleSize == baked.value.bank.samples.size(),
+        "the baked bank carries a materialized SPU-ADPCM sample section for sample-bank writers");
+  bool validRows = true;
+  for (std::size_t i = 0; i < baked.value.bank.articulations.size() &&
+                          i < baked.value.bank.sourcePcm.size(); ++i) {
+    if (baked.value.bank.sourcePcm[i].pcm.empty()) continue;
+    const auto& art = baked.value.bank.articulations[i];
+    if (art.spuStart < baked.value.bank.spuDest ||
+        art.spuLoop < art.spuStart ||
+        art.spuStart >= baked.value.bank.spuDest + baked.value.bank.samples.size() ||
+        art.spuLoop >= baked.value.bank.spuDest + baked.value.bank.samples.size()) {
+      validRows = false;
+    }
+  }
+  check(validRows, "every encoded PCM row has a valid SPU start/loop address inside the bank's sample section");
   akseq::codec::it::ExportReport report;
   auto it = akseq::codec::it::exportItFile(imported.value.sequence, baked.value.bank,
                                             &imported.value.instrumentModel, nullptr, {}, &report,
@@ -560,6 +639,123 @@ void testGenesisFmBankBakeForSampledTarget() {
   std::cout << "Genesis FM bank bake: rows=" << baked.value.bakedFmRows
             << " itSamples=" << report.sampleCount << " itSampleBytes=" << report.sampleDataBytes
             << "\n";
+}
+
+double renderAuditionRowPeak(const akseq::driver::ImportedSong& song, int row, int key) {
+  akseq::codec::akao::Sequence one;
+  one.ppqn = akseq::codec::akao::kPpqn;
+  akseq::codec::akao::Track track;
+  akseq::codec::akao::Event pc;
+  pc.opcode = 0xA1;
+  pc.category = akseq::codec::akao::Category::Control;
+  pc.mnemonic = "ProgramChange";
+  pc.operandBytes = 1;
+  pc.raw[0] = static_cast<std::uint8_t>(row);
+  pc.operand = row;
+  pc.tick = 0;
+  track.events.push_back(pc);
+  akseq::codec::akao::Event note;
+  note.opcode = 0x80;
+  note.category = akseq::codec::akao::Category::Note;
+  note.mnemonic = "Note";
+  note.tick = 0;
+  note.key = key;
+  note.duration = 480;
+  note.deltaTime = 480;
+  track.events.push_back(note);
+  akseq::codec::akao::Event end;
+  end.opcode = 0xCE;
+  end.category = akseq::codec::akao::Category::End;
+  end.mnemonic = "End";
+  end.tick = 480;
+  track.events.push_back(end);
+  track.endTick = 480;
+  one.tracks.push_back(std::move(track));
+
+  akseq::hub::DocumentProjectionOptions options;
+  options.sourceDriver = "genesis";
+  const auto projected = akseq::hub::projectDocument(one, &song.bank, options);
+  if (!projected.projected) return 0.0;
+  const auto plan = akseq::play::scheduleFromHub(projected.score);
+  akseq::play::GenesisRendererConfig config;
+  config.sampleRate = 44100;
+  config.oversample = 2;
+  config.targetDriver = "genesis";
+  akseq::play::GenesisRenderer renderer(config, song.bank);
+  std::string error;
+  if (!renderer.configureFromPlan(plan, &error)) return 0.0;
+  std::vector<float> left(512, 0.0f);
+  std::vector<float> right(512, 0.0f);
+  double peak = 0.0;
+  int frames = 44100 / 5;
+  while (frames > 0) {
+    const int n = std::min<int>(512, frames);
+    renderer.render(left.data(), right.data(), static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+      peak = std::max(peak, std::abs(static_cast<double>(left[static_cast<std::size_t>(i)])));
+      peak = std::max(peak, std::abs(static_cast<double>(right[static_cast<std::size_t>(i)])));
+    }
+    frames -= n;
+  }
+  return peak;
+}
+
+void testGenesisSampleAudition() {
+  namespace fs = std::filesystem;
+  // The Samples / Instruments keyboard builds this exact one-note sequence and projects it with the
+  // session bank. DAC and PCM rows used to go through the generic Player and come back silent.
+  const fs::path romPath = fs::path(AKSEQ_SONIC_DIR) / "s1" / "Sonic the Hedgehog.md";
+  if (fs::exists(romPath)) {
+    const auto rom = readBytes(romPath);
+    auto imported = akseq::codec::genesis::importSonic1DriverSound(rom, 0x81, 1.0);
+    check(imported.ok(), "Sonic 1 audition source imports");
+    if (imported.ok()) {
+      int dacRow = -1;
+      int fmRow = -1;
+      for (std::size_t i = 0; i < imported.value.bank.genesisPatches.size(); ++i) {
+        const auto& voice = imported.value.bank.genesisPatches[i];
+        if (dacRow < 0 && voice.kind == akseq::config::GenesisVoiceKind::Dac && i < imported.value.bank.sourcePcm.size() &&
+            !imported.value.bank.sourcePcm[i].pcm.empty()) {
+          dacRow = static_cast<int>(i);
+        }
+        if (fmRow < 0 && voice.kind == akseq::config::GenesisVoiceKind::Fm && voice.hasFm) {
+          fmRow = static_cast<int>(i);
+        }
+      }
+      if (dacRow >= 0) {
+        const double peak = renderAuditionRowPeak(imported.value, dacRow, 69);
+        check(peak > 0.0005, "a Sonic 1 DAC row auditions as audible PCM");
+        std::cout << "Genesis audition DAC row " << dacRow << ": peak=" << peak << "\n";
+      }
+      if (fmRow >= 0) {
+        const double peak = renderAuditionRowPeak(imported.value, fmRow, 60);
+        check(peak > 0.0005, "a Sonic 1 FM row auditions through the Genesis renderer");
+        std::cout << "Genesis audition FM row " << fmRow << ": peak=" << peak << "\n";
+      }
+    }
+  }
+  const fs::path pwmPath = fs::path(AKSEQ_SONIC_DIR) / "kc" / "03 - Door Into Summer.vgz";
+  if (fs::exists(pwmPath)) {
+    akseq::codec::genesis::GenesisImportOptions options;
+    options.maxSeconds = 0.5;
+    auto imported = akseq::codec::genesis::importGenesisVgm(readBytes(pwmPath), options);
+    check(imported.ok(), "Chaotix PWM audition source imports");
+    if (imported.ok()) {
+      int pwmRow = -1;
+      for (std::size_t i = 0; i < imported.value.bank.genesisPatches.size(); ++i) {
+        if (imported.value.bank.genesisPatches[i].kind == akseq::config::GenesisVoiceKind::Pwm &&
+            i < imported.value.bank.sourcePcm.size() && !imported.value.bank.sourcePcm[i].pcm.empty()) {
+          pwmRow = static_cast<int>(i);
+          break;
+        }
+      }
+      if (pwmRow >= 0) {
+        const double peak = renderAuditionRowPeak(imported.value, pwmRow, 60);
+        check(peak > 0.0005, "a Chaotix PWM sample row auditions as audible PCM");
+        std::cout << "Genesis audition PWM row " << pwmRow << ": peak=" << peak << "\n";
+      }
+    }
+  }
 }
 
 void testPwmVgmRoundtrip() {
@@ -919,6 +1115,69 @@ void testSonic2OriginalDriver() {
   std::cout << "Sonic 2 original driver import: tracks=" << imported.value.sequence.tracks.size()
             << " notes=" << notes << " rows=" << imported.value.bank.genesisPatches.size()
             << " dacRows=" << dacRows << "\n";
+}
+
+// Sonic 1 sound effects are imported from the ORIGINAL 68k driver's register writes. Their pitch bends are the
+// driver's detune / F0 modulation / E9 transpose writes, which land every 60 Hz update (4 canonical ticks).
+// The music importer deliberately ignores pitch changes held under 32 ticks so Green Hill's vibrato does not
+// become thousands of notes; the SFX import must keep them as slurred retunes. Before this option, 0xA8
+// (the rising-pitch sweep) imported as ONE 35.00 note and only 6/49 SFX had any slurred retune at all.
+void testSonic1SfxPitchBends() {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "s1" / "Sonic the Hedgehog.md";
+  if (!fs::exists(path)) return;
+  const auto rom = readBytes(path);
+  auto imported = akseq::codec::genesis::importSonic1DriverSound(rom, 0xA8, 2.0);
+  check(imported.ok(), "Sonic 1 SFX 0xA8 imports from the original driver: " + imported.error.detail);
+  if (!imported.ok()) return;
+  akseq::hub::DocumentProjectionOptions projectionOptions;
+  projectionOptions.sourceDriver = "genesis";
+  auto projected =
+      akseq::hub::projectDocument(imported.value.sequence, &imported.value.bank, projectionOptions);
+  check(projected.projected, "Sonic 1 SFX 0xA8 projects to the hub");
+  if (!projected.projected) return;
+  int notes = 0;
+  int slurred = 0;
+  int pitchSteps = 0;
+  double minPitch = 1.0e9;
+  double maxPitch = -1.0e9;
+  for (const auto& track : projected.score.tracks) {
+    for (std::size_t i = 0; i < track.notes.size(); ++i) {
+      ++notes;
+      if (track.notes[i].slurred) {
+        ++slurred;
+        if (i > 0 && std::abs(track.notes[i].pitch - track.notes[i - 1].pitch) > 0.01) ++pitchSteps;
+      }
+      minPitch = std::min(minPitch, track.notes[i].pitch);
+      maxPitch = std::max(maxPitch, track.notes[i].pitch);
+    }
+  }
+  check(slurred >= 20, "SFX 0xA8 keeps its rapid pitch writes as slurred retunes");
+  check(pitchSteps >= 20, "SFX 0xA8's slurred continuations actually change pitch");
+  check(maxPitch - minPitch > 24.0, "SFX 0xA8 covers the driver's rising pitch sweep");
+  std::cout << "Sonic 1 SFX 0xA8 pitch sweep: notes=" << notes << " slurred=" << slurred
+            << " pitchSteps=" << pitchSteps << " range=" << minPitch << ".." << maxPitch << "\n";
+  // The render path must retune ONE sounding voice through all 38 continuations: 39 planned notes, one
+  // attack. A build that schedules each pitch write as a new key-on would report 39 started notes and click
+  // on every segment, which is exactly what the user would hear as a broken pitch bend.
+  akseq::play::GenesisRendererConfig config;
+  config.sampleRate = 44100;
+  config.oversample = 1;
+  config.targetDriver = "genesis";
+  akseq::play::GenesisRenderer renderer(config, imported.value.bank);
+  std::string error;
+  const bool configured =
+      renderer.configureFromPlan(akseq::play::scheduleFromHub(projected.score), &error);
+  check(configured, "SFX 0xA8 configures the Genesis renderer: " + error);
+  if (configured) {
+    std::vector<float> left(1024, 0.0f);
+    std::vector<float> right(1024, 0.0f);
+    for (int chunk = 0; chunk < 30; ++chunk) renderer.render(left.data(), right.data(), left.size());
+    check(renderer.plannedNotes() == static_cast<std::size_t>(notes),
+          "SFX 0xA8's slurred segments all reach the renderer");
+    check(renderer.status().notesStarted == 1,
+          "SFX 0xA8's pitch sweep attacks once and retunes the same voice");
+  }
 }
 
 void testSonic3OriginalDriver() {
@@ -1376,7 +1635,9 @@ int main() {
   testCdaSidecar();
   testFmPatchBake();
   testGenesisFmBankBakeForSampledTarget();
+  testGenesisSampleAudition();
   testSonic1SfxScan();
+  testSonic1SfxPitchBends();
   testPwmVgmRoundtrip();
   testStreamedPcmImport();
   testSegaCdPsgVgm();

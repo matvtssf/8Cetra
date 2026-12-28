@@ -16,6 +16,7 @@ enum class EnvelopeHardwareSystem {
   NdsNitroAdsr,
   GcWiiJaudio,
   N64Adsr,
+  Ym2612Adsr,
 };
 
 [[nodiscard]] EnvelopeHardwareSystem envelopeSystemForDriver(std::string_view driverId);
@@ -63,6 +64,17 @@ struct N64AdsrParams {
   std::uint8_t releaseParam = 235;     // Zelda64 adsrDecayIndex (0..255 @ 60 Hz) or SM64 releaseRate (0..255 @ 240 Hz)
 };
 
+// One YM2612 operator envelope.  A patch has four operators with independent envelopes; the hub
+// lane describes one of them (use the carrier when reducing a patch to the cross-system matrix).
+// Rates are the raw register values, not the 2x/4x internal rates the renderer derives.
+struct Ym2612AdsrParams {
+  std::uint8_t attackRate = 31;   // 0..31 (AR)
+  std::uint8_t decayRate = 0;     // 0..31 (DR)
+  std::uint8_t sustainRate = 0;   // 0..31 (SR)
+  std::uint8_t sustainLevel = 0;  // 0..15 (SL attenuation nibble)
+  std::uint8_t releaseRate = 0;   // 0..15 (RR)
+};
+
 // Pivot conversions through neutral physical HubAdsrLane values (seconds and linear sustain).
 [[nodiscard]] HubAdsrLane hubEnvelopeFromFf4Gain(std::uint8_t gainRate, std::int32_t tick = 0);
 [[nodiscard]] Ff4GainResult ff4GainFromHubEnvelope(const HubAdsrLane& lane);
@@ -93,6 +105,15 @@ struct N64AdsrParams {
 [[nodiscard]] HubAdsrLane hubEnvelopeFromN64Adsr(N64AdsrParams params, std::int32_t tick = 0) noexcept;
 [[nodiscard]] N64AdsrParams n64AdsrFromHubEnvelope(const HubAdsrLane& lane,
                                                    N64EnvelopeAbi abi = N64EnvelopeAbi::Zelda64) noexcept;
+
+// YM2612 (Genesis / Mega Drive / 32X) envelope-generator rates.  The conversions use the base
+// keycode 0 and rate scaling 0; the native renderer still applies each note's key scaling.  A rate
+// that never completes a stage is clamped to the 60 s finite hub floor (SR 0 means a held sustain
+// and maps to sustainDecaySeconds == 0).  The sustain level nibble is attenuation: SL 0 is full
+// amplitude (1.0) and SL 15 is near silence.
+[[nodiscard]] HubAdsrLane hubEnvelopeFromYm2612Adsr(Ym2612AdsrParams params,
+                                                    std::int32_t tick = 0);
+[[nodiscard]] Ym2612AdsrParams ym2612AdsrFromHubEnvelope(const HubAdsrLane& lane);
 
 // Quantizes a neutral HubAdsrLane to the hardware envelope law of targetDriverId by
 // round-tripping through that target system's register parameter space.
@@ -125,6 +146,7 @@ struct EnvelopeMatrixRow {
   NdsAdsrParams nds;
   WiiRbnkAdsrParams wii;
   N64AdsrParams n64;
+  Ym2612AdsrParams ym2612;
 };
 
 [[nodiscard]] EnvelopeMatrixRow projectEnvelopeAcrossSystems(const HubAdsrLane& lane);

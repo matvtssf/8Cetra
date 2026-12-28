@@ -60,6 +60,10 @@ struct GenesisBankBakeResult {
   std::vector<std::string> report;
 };
 
+// True when the bank carries at least one FM row that still needs sampling for a non-FM target.
+// A bank already baked by bakeGenesisBankForSampledTarget has no such rows (they become kind Dac).
+[[nodiscard]] bool hasUnbakedGenesisFm(const play::AkaoBank& bank) noexcept;
+
 [[nodiscard]] base::Result<GenesisBankBakeResult> bakeGenesisBankForSampledTarget(
     const play::AkaoBank& source, const GenesisBankBakeOptions& options = {});
 

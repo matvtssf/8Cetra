@@ -8,6 +8,18 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-12-27 (GENESIS SLURS, YM2612 MATRIX, SAMPLED CONVERSION, SFX PITCH BENDS):** Green Hill's SMPS
+hold/slur retunes now survive import as slurred hub notes (per-source-channel FM/PSG rows fix the FM3/DAC slot
+collision that truncated notes), the YM2612 envelope law is in the cross-system ADSR matrix
+(`docs/214`), and Genesis FM rows bake into a real PS1 SPU-ADPCM bank for sampled targets. `--export-it` on the
+Sonic 1 ROM wrote 38 samples / 5,463,074 B (33 baked FM samples, all non-silent); `--export-psf` to ff7 fitted
+the 1,173,568 B bake to the 483,200 B host budget (18/38 articulations, ledger in the report) and wrote a
+self-contained 717,260 B PSF that re-imports. Genesis importers are image-less (`length` no longer holds a tick
+count). DAC/PWM rows audition in the Samples/Instruments tabs through `GenesisRenderer`. Sonic 1 SFX keep
+their fast driver detune/modulation bends as slurred retunes (27/49 SFX; `0xA8` is 39 notes / 38 slurred, one
+attack in the renderer); `docs/250` §250.9 and `docs/251` §251.14 record the measurements. Core tests:
+`genesis_render` all checks passed, `envelope_matrix` 100/100.
+
 **2026-12-27 (RELEASE 0.8.23 — MEGA DRIVE / 32X / SEGA CD, KONAMI SNES, DRUM EXPORT):** Published `v0.8.23`
 (tag moved to `ebb24e2d` for the packaging fix below), notes `docs/releases/0.8.23.md`,
 <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.23>. The repository is public and the anonymous

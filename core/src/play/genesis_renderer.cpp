@@ -1,5 +1,6 @@
 #include "akseq/play/genesis_renderer.h"
 
+#include "akseq/chip/ym2612_eg.h"
 #include "akseq/config/fm_patch.h"
 #include "akseq/play/hub_schedule.h"
 
@@ -19,7 +20,6 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kYmNativeRate = 7670453.0 / 144.0;
-constexpr double kEgTickRate = kYmNativeRate / 3.0;
 constexpr int kInternalSlots = 22;
 constexpr int kFmFirst = 0;
 constexpr int kFmCount = 6;
@@ -36,33 +36,6 @@ const std::uint8_t kDetune[4][32] = {
     {1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 8, 8, 9, 10, 11, 12, 13, 14, 16, 16, 16, 16},
     {2, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 8, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 20, 22, 22, 22, 22},
 };
-
-const std::uint8_t kEgInc[19][8] = {
-    {0, 1, 0, 1, 0, 1, 0, 1}, {0, 1, 0, 1, 1, 1, 0, 1}, {0, 1, 1, 1, 0, 1, 1, 1}, {0, 1, 1, 1, 1, 1, 1, 1},
-    {1, 1, 1, 1, 1, 1, 1, 1}, {1, 1, 1, 2, 1, 1, 1, 2}, {1, 2, 1, 2, 1, 2, 1, 2}, {1, 2, 2, 2, 1, 2, 2, 2},
-    {2, 2, 2, 2, 2, 2, 2, 2}, {2, 2, 2, 4, 2, 2, 2, 4}, {2, 4, 2, 4, 2, 4, 2, 4}, {2, 4, 4, 4, 2, 4, 4, 4},
-    {4, 4, 4, 4, 4, 4, 4, 4}, {4, 4, 4, 8, 4, 4, 4, 8}, {4, 8, 4, 8, 4, 8, 4, 8}, {4, 8, 8, 8, 4, 8, 8, 8},
-    {8, 8, 8, 8, 8, 8, 8, 8}, {16, 16, 16, 16, 16, 16, 16, 16}, {0, 0, 0, 0, 0, 0, 0, 0},
-};
-
-int egRow(int rate) noexcept {
-  if (rate < 2) return 18;
-  if (rate < 4) return rate;
-  if (rate < 48) return rate & 3;
-  if (rate < 60) return 4 + (rate - 48);
-  return 16;
-}
-
-int egShift(int rate) noexcept { return rate < 48 ? 11 - (rate >> 2) : 0; }
-
-int keycode(std::uint16_t fnum, std::uint8_t block) noexcept {
-  const int n4 = (fnum >> 10) & 1;
-  const int n3 = (fnum >> 9) & 1;
-  const int n2 = (fnum >> 8) & 1;
-  const int n1 = (fnum >> 7) & 1;
-  const int note = (n4 << 1) | ((n4 & (n3 | n2 | n1)) | ((n4 ^ 1) & n3 & n2 & n1));
-  return (static_cast<int>(block) << 2) | note;
-}
 
 struct SineTables {
   std::array<std::uint16_t, 256> logsin{};
@@ -179,6 +152,7 @@ struct SlotNote {
   double pitch = 60.0;
   double velocity = 1.0;
   bool percussion = false;
+  bool slurred = false;  // retune the sounding voice instead of attacking a new one
   std::uint64_t serial = 0;
 };
 
@@ -442,7 +416,7 @@ struct GenesisRenderer::Impl {
     if (!std::isfinite(fnumDouble)) fnumDouble = 0.0;
     fm.fnum = static_cast<std::uint16_t>(std::clamp(std::lround(fnumDouble), 0L, 2047L));
     fm.block = static_cast<std::uint8_t>(block);
-    const int kc = keycode(fm.fnum, fm.block);
+    const int kc = chip::ym2612::keycode(fm.fnum, fm.block);
     for (std::size_t i = 0; i < 4; ++i) {
       const config::FmOperator& patchOp = fm.patch.operators[i];
       int dt = kDetune[patchOp.detune & 3u][kc];
@@ -541,11 +515,36 @@ struct GenesisRenderer::Impl {
     ++counters.notesStarted;
   }
 
+  // A slur retunes the voice that is already sounding. It is deliberately not startSlot(): the
+  // YM2612 envelope/phase/LFO state, the PSG divider phase, and the track gain all carry over; only
+  // the pitch and the note's end move. The importer emits these notes for SMPS hold/slur spans and
+  // for sustained VGM pitch changes, so an SMPS slur no longer becomes a fresh attack.
+  bool canSlurInto(const SlotRuntime& rt, const SlotNote& note) const noexcept {
+    if (!rt.active || rt.releasing) return false;
+    if (rt.note.trackIndex != note.trackIndex || rt.note.program != note.program) return false;
+    if (isFmKind(rt.note.kind) && isFmKind(note.kind)) return true;
+    return (note.kind == config::GenesisVoiceKind::PsgTone ||
+            note.kind == config::GenesisVoiceKind::PsgNoise) &&
+           rt.note.kind == note.kind;
+  }
+
+  void retuneSlot(int slot, const SlotNote& note) {
+    SlotRuntime& rt = runtime[static_cast<std::size_t>(slot)];
+    rt.note.endFrame = note.endFrame;
+    rt.note.endTick = note.endTick;
+    rt.note.pitch = note.pitch;
+    if (isFmKind(note.kind)) {
+      setFmFrequency(rt.fm, note.pitch);
+    } else {
+      rt.psg.frequency = midiToHz(note.pitch);
+    }
+  }
+
   void stepEnvelopes() {
     ++egCounter;
     for (SlotRuntime& rt : runtime) {
       if (!rt.active || !rt.kindFm) continue;
-      const int kc = keycode(rt.fm.fnum, rt.fm.block);
+      const int kc = chip::ym2612::keycode(rt.fm.fnum, rt.fm.block);
       bool allSilent = true;
       for (std::size_t i = 0; i < 4; ++i) {
         const config::FmOperator& patchOp = rt.fm.patch.operators[i];
@@ -560,12 +559,13 @@ struct GenesisRenderer::Impl {
         const int scaled = rate != 0
                                ? std::min(63, rate * 2 + (kc >> (3 - std::min(3, static_cast<int>(patchOp.rateScaling)))))
                                : 0;
-        const int shift = egShift(scaled);
+        const int shift = chip::ym2612::egShift(scaled);
         if (shift > 0 && (egCounter & ((1u << shift) - 1u)) != 0) {
           if (op.env < 1010) allSilent = false;
           continue;
         }
-        const int inc = kEgInc[egRow(scaled)][(egCounter >> shift) & 7u];
+        const int inc =
+            chip::ym2612::kEgInc[chip::ym2612::egRow(scaled)][(egCounter >> shift) & 7u];
         switch (op.state) {
           case 0:
             if (scaled >= 62) op.env = 0;
@@ -788,7 +788,8 @@ struct GenesisRenderer::Impl {
     if (frames == 0) return;
     const double gainBox = 1.0 / 8192.0;
     const double psgBox = 0.16;
-    const double egStep = kEgTickRate / static_cast<double>(std::max(1u, config.sampleRate));
+    const double egStep =
+        chip::ym2612::kEgTickRateHz / static_cast<double>(std::max(1u, config.sampleRate));
     const double smoothOneMs = 1.0 - std::exp(-1.0 / (0.001 * static_cast<double>(std::max(1u, config.sampleRate))));
     const int oversample = std::clamp(config.oversample, 1, 4);
 
@@ -797,7 +798,21 @@ struct GenesisRenderer::Impl {
       syncControls(tickNow);
       for (int slot = 0; slot < kInternalSlots; ++slot) {
         SlotRuntime& rt = runtime[static_cast<std::size_t>(slot)];
-        if (rt.active && !rt.releasing && frame >= rt.note.endFrame) releaseRuntime(rt);
+        if (rt.active && !rt.releasing && frame >= rt.note.endFrame) {
+          // A slurred continuation starts at this exact frame: retune the voice in the start loop
+          // below instead of releasing it here. Otherwise the release would cut the voice the slur
+          // is supposed to bend.
+          bool slurPending = false;
+          if (!suppressStarts) {
+            const auto& slotNotes = notes[static_cast<std::size_t>(slot)];
+            const std::size_t next = cursor[static_cast<std::size_t>(slot)];
+            if (next < slotNotes.size()) {
+              const SlotNote& pending = slotNotes[next];
+              slurPending = pending.slurred && pending.startFrame <= frame && canSlurInto(rt, pending);
+            }
+          }
+          if (!slurPending) releaseRuntime(rt);
+        }
         updateSlotGains(slot);
       }
       if (!suppressStarts) {
@@ -805,7 +820,12 @@ struct GenesisRenderer::Impl {
           auto& slotNotes = notes[static_cast<std::size_t>(slot)];
           std::size_t& index = cursor[static_cast<std::size_t>(slot)];
           while (index < slotNotes.size() && slotNotes[index].startFrame <= frame) {
-            startSlot(slot, slotNotes[index]);
+            SlotRuntime& rt = runtime[static_cast<std::size_t>(slot)];
+            if (slotNotes[index].slurred && canSlurInto(rt, slotNotes[index])) {
+              retuneSlot(slot, slotNotes[index]);
+            } else {
+              startSlot(slot, slotNotes[index]);
+            }
             ++index;
           }
         }
@@ -913,6 +933,9 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
   }
   impl_->lengthTicks = schedule.lengthTicks;
   std::uint64_t serial = 1;
+  // A slurred note must continue the SAME hardware voice its track was using. Remember the slot each
+  // hub track last landed on; a non-slurred note is allocated normally below.
+  std::map<int, int> lastSlotByTrack;
   const int ticksPerQuarter = std::max(1, schedule.ticksPerQuarter);
   (void)ticksPerQuarter;
   for (std::size_t trackLoop = 0; trackLoop < schedule.tracks.size(); ++trackLoop) {
@@ -935,6 +958,7 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
       slotNote.pitch = note.pitch;
       slotNote.velocity = std::clamp(note.velocity, 0.0, 1.0);
       slotNote.percussion = note.percussion || track.percussion;
+      slotNote.slurred = note.slurred;
       slotNote.serial = serial++;
       if (hasPatch) {
         slotNote.kind = patch.kind;
@@ -1023,11 +1047,20 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
       impl_->lengthTicks = std::max(impl_->lengthTicks, slotNote.endTick);
 
       int chosen = -1;
-      for (int offset = 0; offset < poolCount; ++offset) {
-        const int candidate = poolFirst + ((preferred + offset) % poolCount);
-        if (impl_->busyUntil[static_cast<std::size_t>(candidate)] <= slotNote.startFrame) {
-          chosen = candidate;
-          break;
+      if (slotNote.slurred) {
+        const auto previous = lastSlotByTrack.find(sourceTrack);
+        if (previous != lastSlotByTrack.end()) {
+          const int candidate = previous->second;
+          if (candidate >= poolFirst && candidate < poolFirst + poolCount) chosen = candidate;
+        }
+      }
+      if (chosen < 0) {
+        for (int offset = 0; offset < poolCount; ++offset) {
+          const int candidate = poolFirst + ((preferred + offset) % poolCount);
+          if (impl_->busyUntil[static_cast<std::size_t>(candidate)] <= slotNote.startFrame) {
+            chosen = candidate;
+            break;
+          }
         }
       }
       if (chosen < 0) {
@@ -1040,8 +1073,10 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
           }
         }
       }
-      impl_->busyUntil[static_cast<std::size_t>(chosen)] = slotNote.endFrame;
+      impl_->busyUntil[static_cast<std::size_t>(chosen)] =
+          std::max(impl_->busyUntil[static_cast<std::size_t>(chosen)], slotNote.endFrame);
       impl_->notes[static_cast<std::size_t>(chosen)].push_back(slotNote);
+      lastSlotByTrack[sourceTrack] = chosen;
       impl_->plannedNotesWithVoice++;
     }
   }

@@ -12276,7 +12276,7 @@ akseq::edit::ImageRewrite MainWindow::psfBankRewrite() {
   // A REPLACED BANK HAS TO TRAVEL IN THE FILE. `bankWasOverridden` is the load path's own answer to
   // "did this song play through a bank the image does not hold" - the FF4 import's Replace Soundbank.
   if (playback_.bankWasOverridden()) {
-    const std::shared_ptr<const akseq::play::AkaoBank> bank = playback_.sharedBank();
+    std::shared_ptr<const akseq::play::AkaoBank> bank = playback_.sharedBank();
     if (bank == nullptr) return {};
     // THE EXPORTED BANK IS THE PROGRAM SPAN THE SEQUENCE CAN NAME, NOT THE IN-APP BANK. An imported bank's
     // program map is deliberately larger than the FF7 host's 128-record table (max(256, programs) so the
@@ -12303,6 +12303,48 @@ akseq::edit::ImageRewrite MainWindow::psfBankRewrite() {
         }
         return false;
       };
+    }
+    // A GENESIS BANK ON THE FF7 HOST PATH MUST FIT THE HOST'S SAMPLE SECTION. The FF7 PSF container carries
+    // one fixed bank area (the Prelude host's is 483,216 bytes); `replaceBankInImage` refuses a replacement
+    // larger than it, and an FM bake (one looped PCM sample per YM2612 row) is easily over that. The same
+    // fit-and-ledger the FF8/FF9 writers apply in `writePsf` runs here, measured against the host image's own
+    // `sampleSize`, and every drop/repoint line travels to the export report. Other sources keep their
+    // existing refusal path unchanged.
+    if (!bank->genesisPatches.empty()) {
+      std::size_t room = 0;
+      const QString host = psfExportHost();
+      if (!host.isEmpty()) {
+        auto chain = akseq::psf::loadChain(akseq::ui::songPath(host));
+        if (chain.ok()) {
+          auto flat = akseq::psf::flatten(chain.value);
+          if (flat.ok()) {
+            if (const auto hostBank = akseq::play::AkaoBank::find(flat.value.image)) {
+              room = hostBank->sampleSize;
+            }
+          }
+        }
+      }
+      constexpr std::size_t kZeroMarker = 0x10;
+      if (room > kZeroMarker && bank->samples.size() > room - kZeroMarker) {
+        akseq::play::BankFitReport fit;
+        akseq::play::AkaoBank fitted = akseq::play::fitBankToSampleBudget(
+            *bank, exportSequence(), room - kZeroMarker, &fit);
+        for (const std::string& line : fit.diagnostics) {
+          psfExportDetail_.push_back("export: " + line);
+        }
+        if (!fit.fits()) {
+          const std::string reason =
+              "psf export: the Genesis FM bank cannot fit the FF7 host's " +
+              std::to_string(room) + "-byte sample section even after fitting (needs " +
+              std::to_string(fit.sampleBytesAfter) + " B)";
+          psfExportDetail_.push_back("export: " + reason);
+          return [reason](std::vector<std::uint8_t>&, std::string* error) {
+            if (error != nullptr) *error = reason;
+            return false;
+          };
+        }
+        bank = std::make_shared<const akseq::play::AkaoBank>(std::move(fitted));
+      }
     }
     const akseq::play::AkaoBank compact = akseq::play::compactBankForExport(*bank, programSpan);
     if (compact.empty()) {
@@ -12561,30 +12603,21 @@ const akseq::play::AkaoBank* MainWindow::hubMaterialBankForExport(
   // editor plays, one-for-one into sourcePcm, before its regular hub-material
   // path.  The original playback bank and its operator editor stay untouched.
   if (const std::shared_ptr<const akseq::play::AkaoBank> genesis = playback_.sharedBank();
-      genesis != nullptr && !genesis->genesisPatches.empty()) {
-    bool hasFm = false;
-    for (const auto& voice : genesis->genesisPatches) {
-      if (voice.kind == akseq::config::GenesisVoiceKind::Fm && voice.hasFm) {
-        hasFm = true;
-        break;
-      }
+      genesis != nullptr && akseq::codec::genesis::hasUnbakedGenesisFm(*genesis)) {
+    akseq::codec::genesis::GenesisBankBakeOptions bakeOptions;
+    bakeOptions.sampleRate = 44100;
+    bakeOptions.oversample = 2;
+    auto baked = akseq::codec::genesis::bakeGenesisBankForSampledTarget(*genesis, bakeOptions);
+    if (baked.ok() && baked.value.bakedFmRows > 0) {
+      for (const std::string& line : baked.value.report) notes.push_back("export: " + line);
+      const int count = baked.value.bakedFmRows;
+      keep = std::make_shared<const akseq::play::AkaoBank>(std::move(baked.value.bank));
+      notes.push_back("export: the target has no FM synth; " + std::to_string(count) +
+                      " Genesis FM row(s) were baked to PCM from the central hub's operator patches, "
+                      "so the editor and export use the same YM2612 state");
+      return keep.get();
     }
-    if (hasFm) {
-      akseq::codec::genesis::GenesisBankBakeOptions bakeOptions;
-      bakeOptions.sampleRate = 44100;
-      bakeOptions.oversample = 2;
-      auto baked = akseq::codec::genesis::bakeGenesisBankForSampledTarget(*genesis, bakeOptions);
-      if (baked.ok() && baked.value.bakedFmRows > 0) {
-        for (const std::string& line : baked.value.report) notes.push_back("export: " + line);
-        const int count = baked.value.bakedFmRows;
-        keep = std::make_shared<const akseq::play::AkaoBank>(std::move(baked.value.bank));
-        notes.push_back("export: the target has no FM synth; " + std::to_string(count) +
-                        " Genesis FM row(s) were baked to PCM from the central hub's operator patches, "
-                        "so the editor and export use the same YM2612 state");
-        return keep.get();
-      }
-      if (!baked.ok()) notes.push_back("export: Genesis FM bank bake failed: " + baked.error.detail);
-    }
+    if (!baked.ok()) notes.push_back("export: Genesis FM bank bake failed: " + baked.error.detail);
   }
   const std::shared_ptr<const akseq::play::GcNativeMaterial> material = playback_.gcNativeMaterial();
   if (sessionHubScore_.tracks.empty() || material == nullptr || material->samples.empty()) return nullptr;
@@ -13241,7 +13274,15 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   if (exportModel == nullptr) exportModel = exportSequenceForOutputTarget(std::string(driver->id()));
   request.sequence = exportModel.get();
   std::shared_ptr<const akseq::play::AkaoBank> hubBankKeep;
-  if (std::string(driver->id()) == "it") {
+  const std::string psfTargetId(driver->id());
+  const bool psfTargetIsGenesis = psfTargetId == "genesis" || psfTargetId == "genesis32x" ||
+                                  psfTargetId == "segacd";
+  const auto psfBank = playback_.sharedBank();
+  const bool psfSourceHasGenesisFm =
+      psfBank != nullptr && akseq::codec::genesis::hasUnbakedGenesisFm(*psfBank);
+  // A Genesis source targeting any non-Genesis writer needs its YM2612 rows baked to PCM first
+  // (IT already did this); the same bank the conversion plays must be the one the writer receives.
+  if (psfTargetId == "it" || (psfSourceHasGenesisFm && !psfTargetIsGenesis)) {
     request.bank = hubMaterialBankForExport(hubBankKeep, psfExportDetail_);
   }
   if (request.bank == nullptr) request.bank = playback_.sharedBank().get();
@@ -13623,7 +13664,19 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
       (driverId_ == targetId ||
        akseq::config::preferredOutputTargetForSource(driverId_) == targetId);
   if (sameSystemSourceByteWriter) request.sourceByteSequence = &seq_;
-  request.bank = playback_.sharedBank().get();
+  // THE SAME GENESIS FM -> PCM BAKE AS THE PSF/IT EXPORT ROUTES. A snapshot target (SPC/SNES) has no
+  // YM2612; without this its banks carry FM patches and no playable PCM. The native Genesis targets keep
+  // their operator rows. The baked bank is held for the lifetime of the request below.
+  std::shared_ptr<const akseq::play::AkaoBank> spcBankKeep;
+  const bool spcTargetIsGenesis = targetId == "genesis" || targetId == "genesis32x" ||
+                                  targetId == "segacd";
+  const auto spcBank = playback_.sharedBank();
+  const bool spcSourceHasGenesisFm =
+      spcBank != nullptr && akseq::codec::genesis::hasUnbakedGenesisFm(*spcBank);
+  if (spcSourceHasGenesisFm && !spcTargetIsGenesis) {
+    request.bank = hubMaterialBankForExport(spcBankKeep, psfExportDetail_);
+  }
+  if (request.bank == nullptr) request.bank = playback_.sharedBank().get();
   // THE DOCUMENT'S OWN DRIVER: the SNES writers bake a foreign model for the target before writing it, the
   // same conversion playback applies, so a converted FF7 song's drums/slurs/legato are not dropped on export.
   request.sourceDriverId = driverId_;

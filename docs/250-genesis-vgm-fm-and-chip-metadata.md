@@ -217,14 +217,26 @@ the renderer uses the same exposed order.
 3. FM-to-sample baking for non-FM target drivers is landed.  `bakeFmPatchToSample`
    renders one patch/key; `bakeGenesisBankForSampledTarget` (fm_bake.h) walks a
    Genesis bank, bakes every FM row at its unity key into `sourcePcm` and marks the
-   copied row as a Dac sample, leaving the original operator bank untouched.
+   copied row as a Dac sample, leaving the original operator bank untouched. It also
+   materializes the same PCM as a real PS1 SPU-ADPCM sample section (`bank.samples`,
+   articulation `spuStart`/`spuLoop`, 44.1 kHz, loops block-aligned with the shared
+   hardware aligner; a row with no PCM gets a valid silent placeholder), so writers
+   that read a sample bank rather than `sourcePcm` can carry the conversion too.
    `MainWindow::hubMaterialBankForExport` now takes this branch for Genesis-family
    sessions before the GC-material path, so the IT/sampled-target writer receives
-   the same YM2612 state the editor plays.  Tested through `exportItFile`: Green
+   the same YM2612 state the editor plays; `Playback::load` does the same for a
+   non-Genesis target engine.  Tested through `exportItFile`: Green
    Hill's 25 FM rows produced 177 IT samples / 1,228,132 sample bytes; the real
    `--export-it` headless UI path printed the bake report and wrote a 5,119,335-byte
    module.  The FM patch remains the native representation for the Genesis target;
-   baking happens only when a sampled target is chosen.
+   baking happens only when a sampled target is chosen.  A Genesis bank on the FF7
+   host-image path is fitted to the host's sample-section size (the Prelude host is
+   483,216 bytes; Green Hill's 1,173,568-byte bake became 467,968 bytes / 18 of 38
+   articulations, 20 dropped and 137 notes repointed) with the full fit ledger in the
+   export report; FF8/FF9 already fit in `psf_writer`.  A Genesis import is image-less
+   (`Sequence::length` is the AKAO byte length, left 0); the old importer copied a tick
+   count into it and made PSF export skip `layoutImageLessSequence`, failing with
+   "size field (0) implies a length of 16".
 4. Per-voice reconstruction from an arbitrary mixed 32X VGM stream remains open (it is
    a sum, so the pre-mix voices cannot be recovered from it).  This no longer affects
    the Chaotix ROM: its loader uses the game's original four-voice commands and
@@ -428,3 +440,26 @@ PSG track), and the 1 s Sonic 1 driver capture is 5 tracks / 31 notes; the 4 s S
 run is 9 tracks / 101 notes; the 2 s Sonic 3 run is 9 tracks / 179 notes.  The game
 driver captures are in `tests/genesis_render.cpp`, and the SN76489 synthetic register
 test is in the same executable.
+
+## 250.9 SFX pitch bends are fast pitch writes (2026-12-27)
+
+The Sonic 1 SFX rows in the app are not produced by the static SMPS walker
+(`smps68k.cpp`); `loadSonic1DriverSound` executes the ROM's original 68k driver and
+hands its register trace to `importGenesisPerformance`.  `Builder`'s segmented-note
+writer treated any pitch change held for fewer than 32 canonical ticks as music
+vibrato and dropped it.  A driver update is 1/60 s = 4 canonical ticks, so an SFX
+detune (`E1`), modulation (`F0`, with the driver's wait/speed/delta/steps law) or
+relative transpose (`E9`) bend changes pitch every 4–16 ticks and vanished: Sonic 1
+SFX `0xA8` (the rising pitch sweep) imported as ONE 35.00 note, and only 6 of 49 SFX
+had any slurred retune at all.
+
+`GenesisImportOptions::captureFastPitchChanges` keeps every sustained pitch write as
+a slurred retune (the existing `0xCC/0xCD` SlurOn/SlurOff model, no new synth path).
+The Sonic 1/2/3, Chaotix and Sonic CD driver loaders enable it for SFX queue ids only;
+music keeps the 32-tick filter that stops Green Hill's lead vibrato from becoming
+thousands of notes.  Measured on the supplied Sonic 1 ROM: 27 of 49 SFX now carry
+slurred retunes (1,223 segments total); `0xA8` is 39 notes / 38 slurred with 38 pitch
+steps spanning 33.00–105.00, and the Genesis renderer reports `planned=39 started=1
+ended=1` — one attack, all continuations retuning the same voice.  The regression
+`testSonic1SfxPitchBends` pins the note count, pitch steps, pitch span and the
+single-attack render path.

@@ -392,6 +392,9 @@ base::Result<driver::ImportedSong> importSonic1DriverSound(
   GenesisImportOptions options;
   options.maxSeconds = maxSeconds;
   options.includeDacStreams = false;
+  // SFX pitch bends are the driver's frequent detune/modulation register writes; keep them all as
+  // slurred retunes. Music keeps the slow slur/vibrato filter (Green Hill's pads only).
+  options.captureFastPitchChanges = !music;
   std::vector<GenesisPerformanceSample> dacSamples;
   std::vector<GenesisPerformanceNote> dacNotes;
   const auto driver = kosinskiDecompress(

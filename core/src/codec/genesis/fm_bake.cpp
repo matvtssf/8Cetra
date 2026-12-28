@@ -4,6 +4,7 @@
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/genesis_renderer.h"
 #include "akseq/play/hub_schedule.h"
+#include "akseq/play/loop_alignment.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,6 +15,39 @@
 #include <vector>
 
 namespace akseq::codec::genesis {
+
+namespace {
+
+// The PSX bank's own pitch law: a sample stored at `effRateHz` plays at its natural pitch when the key is
+// `baseUnity`, but the SPU's register unity is 44100 Hz. Split the correction into the integer unity key and
+// the residual cents (the same construction the GC->PSX baker uses).
+void splitUnityAndCents(int baseUnity, double referenceRateHz, double effRateHz, int& unityOut,
+                        int& centsOut) {
+  const double safeRef = referenceRateHz > 0.0 ? referenceRateHz : 44100.0;
+  const double safeEff = effRateHz > 0.0 ? effRateHz : safeRef;
+  const double unityFull = static_cast<double>(baseUnity) + 12.0 * std::log2(safeRef / safeEff);
+  int unityInt = static_cast<int>(std::lround(unityFull));
+  int fineCents = static_cast<int>(std::lround((static_cast<double>(unityInt) - unityFull) * 100.0));
+  while (fineCents > 50) {
+    --unityInt;
+    fineCents -= 100;
+  }
+  while (fineCents < -50) {
+    ++unityInt;
+    fineCents += 100;
+  }
+  unityOut = std::clamp(unityInt, 0, 127);
+  centsOut = fineCents;
+}
+
+}  // namespace
+
+bool hasUnbakedGenesisFm(const play::AkaoBank& bank) noexcept {
+  for (const auto& voice : bank.genesisPatches) {
+    if (voice.kind == config::GenesisVoiceKind::Fm && voice.hasFm) return true;
+  }
+  return false;
+}
 
 base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
                                                const FmBakeOptions& options) {
@@ -168,6 +202,97 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankForSampledTarget(
                           (result.skippedFmRows != 0
                                ? ", " + std::to_string(result.skippedFmRows) + " failed"
                                : std::string()));
+
+  // A SAMPLED TARGET DOES NOT READ `sourcePcm` ONLY. The PS1-family writers (the FF7 host splice, the
+  // FF8/FF9 collection encoders) and the PS1 -> SNES BRR transcoder read the bank's SPU-ADPCM sample section
+  // and articulation addresses; a bank carrying only `sourcePcm` makes `compactBankForExport` refuse
+  // ("the converted bank cannot be compacted to N program record(s)") and every PSF/SPC target fall back or
+  // go silent. Materialize the same source-domain PCM into that section now: resample each row to 44.1 kHz
+  // (block-aligning loops with the shared hardware aligner so a looped row keeps its frequency), encode with
+  // the shared SPU encoder, and fold the stored rate into the articulation's key/cents.
+  if (result.bank.samples.empty()) {
+    constexpr std::uint32_t kSpuDest = 0x1010;
+    result.bank.spuDest = kSpuDest;
+    result.bank.samples.clear();
+    result.bank.collections.clear();
+    int encodedRows = 0;
+    int silentRows = 0;
+    const std::size_t pcmRows = std::min(result.bank.articulations.size(),
+                                         result.bank.sourcePcm.size());
+    for (std::size_t i = 0; i < pcmRows; ++i) {
+      play::AkaoArticulation& art = result.bank.articulations[i];
+      play::AkaoBank::SourcePcm& row = result.bank.sourcePcm[i];
+      std::vector<std::int16_t> pcm;
+      std::size_t loopStart = 0;
+      bool looped = false;
+      double sourceRate = row.sampleRate > 0
+                              ? static_cast<double>(row.sampleRate)
+                              : (art.storedRateHz > 0 ? static_cast<double>(art.storedRateHz) : 44100.0);
+      double encodedRate = 44100.0;
+      int baseUnity = row.rootKey >= 0 ? row.rootKey : art.unityKey;
+      if (!row.pcm.empty()) {
+        const bool wantsLoop = row.looped && row.loopEnd > row.loopStart + 1;
+        if (wantsLoop) {
+          std::size_t end = row.pcm.size();
+          if (row.loopEnd > 0) end = std::min<std::size_t>(end, row.loopEnd);
+          loopStart = std::min<std::size_t>(row.loopStart, end > 0 ? end - 1 : 0);
+          pcm.assign(row.pcm.begin(), row.pcm.begin() + static_cast<std::ptrdiff_t>(end));
+          play::HardwareLoopAlignOptions alignOptions;
+          alignOptions.sourceRate = sourceRate;
+          alignOptions.preferredRate = 44100.0;
+          alignOptions.blockSamples = play::kPsxSamplesPerBlock;
+          alignOptions.maxCopies = 8;
+          const play::HardwareLoopAlignResult aligned =
+              play::alignLoopedPcmForHardwareBlock(pcm, loopStart, alignOptions);
+          if (!aligned.pcm.empty()) {
+            pcm = aligned.pcm;
+            loopStart = aligned.loopStart;
+            encodedRate = aligned.encodedRateHz > 0.0 ? aligned.encodedRateHz : 44100.0;
+            looped = pcm.size() > loopStart + play::kPsxSamplesPerBlock;
+          } else {
+            looped = false;
+          }
+        } else {
+          pcm = row.pcm;
+          if (std::abs(sourceRate - 44100.0) > 0.5) {
+            pcm = play::resamplePcm(pcm, sourceRate, 44100.0, -1, false);
+          }
+        }
+      }
+      if (!pcm.empty()) {
+        const play::AdpcmStream stream = play::encodeSpuAdpcm(pcm, looped ? static_cast<std::int64_t>(loopStart) : -1);
+        if (!stream.blocks.empty()) {
+          art.spuStart = kSpuDest + static_cast<std::uint32_t>(result.bank.samples.size());
+          art.spuLoop = stream.looped ? art.spuStart + static_cast<std::uint32_t>(stream.loopBlock * 16u)
+                                      : art.spuStart;
+          splitUnityAndCents(baseUnity, 44100.0, encodedRate, art.unityKey, art.fineTuneCents);
+          art.fineTuneCents += row.tuneCents;
+          art.storedRateHz = static_cast<std::uint32_t>(std::lround(encodedRate));
+          result.bank.samples.insert(result.bank.samples.end(), stream.blocks.begin(), stream.blocks.end());
+          ++encodedRows;
+          continue;
+        }
+      }
+      // A PSG tone/noise row has no PCM of its own. Give it a real silent sample record so the program
+      // table stays addressable in a sample-bank target instead of pointing at address 0 or the previous
+      // row's bytes.
+      const std::vector<std::int16_t> silence(play::kPsxSamplesPerBlock, 0);
+      const play::AdpcmStream silent = play::encodeSpuAdpcm(silence, -1);
+      art.spuStart = kSpuDest + static_cast<std::uint32_t>(result.bank.samples.size());
+      art.spuLoop = art.spuStart;
+      art.storedRateHz = 44100;
+      result.bank.samples.insert(result.bank.samples.end(), silent.blocks.begin(), silent.blocks.end());
+      ++silentRows;
+    }
+    result.bank.sampleSize = static_cast<std::uint32_t>(result.bank.samples.size());
+    result.report.push_back("FM bank bake: " + std::to_string(encodedRows) +
+                            " PCM row(s) encoded as PlayStation SPU-ADPCM, " +
+                            std::to_string(result.bank.samples.size()) + " byte(s)" +
+                            (silentRows != 0
+                                 ? "; " + std::to_string(silentRows) +
+                                       " row(s) carry no PCM and use a silent placeholder"
+                                 : std::string()));
+  }
   return {.value = std::move(result), .error = {}};
 }
 

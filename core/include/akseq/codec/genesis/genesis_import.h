@@ -19,6 +19,11 @@ struct GenesisImportOptions {
   bool includeDacStreams = true;
   bool includePwm = true;
   bool includeRf5c164 = true;
+  // A sound effect's pitch bends are often faster than the music vibrato the slur filter ignores
+  // (Sonic 1's detune/modulation updates every 60 Hz frame, i.e. every 4 canonical ticks). Keep every
+  // sustained pitch write as a slurred retune for an SFX capture; music keeps the 32-tick stability filter
+  // that stops Green Hill's lead vibrato from becoming thousands of notes.
+  bool captureFastPitchChanges = false;
 };
 
 struct GenesisImportReport {

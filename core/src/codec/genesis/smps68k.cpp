@@ -322,7 +322,7 @@ base::Result<driver::ImportedSong> importSonic1Sfx(std::span<const std::uint8_t>
   int maxTick = 0;
   for (const DecodedTrack& track : sfx.tracks) maxTick = std::max(maxTick, track.endTick);
   const std::int32_t totalTick = std::max<std::int32_t>(1, maxTick * kSfxTickScale);
-  sequence.length = static_cast<std::uint32_t>(totalTick + 16);
+  // Image-less model: `length` is an AKAO byte length, not a tick count (see genesis_import.cpp).
 
   play::AkaoBank bank;
   config::InstrumentModel model;

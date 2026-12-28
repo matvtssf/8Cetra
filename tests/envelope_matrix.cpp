@@ -1,6 +1,7 @@
 #include "akseq/hub/articulation_envelope.h"
 #include "akseq/hub/envelope_matrix.h"
 
+#include "akseq/chip/ym2612_eg.h"
 #include "akseq/codec/nds/nds_envelope.h"
 #include "akseq/codec/snes/snes_conversion_table.h"
 #include "akseq/play/psx_envelope_law.h"
@@ -265,6 +266,80 @@ int main() {
     const AkaoTargetAdsrSpec ff4Spec = akaoAdsrSpecForTarget(gcLink3Sustained, "ff4");
     check(!ff4Spec.emitModes && ff4Spec.emitRelease,
           "ff4 GAIN target omits mode commands and keeps GAIN release");
+  }
+
+  // 9. YM2612 (Genesis / Mega Drive / 32X) envelope matrix.
+  {
+    check(envelopeSystemForDriver("genesis") == EnvelopeHardwareSystem::Ym2612Adsr,
+          "genesis maps to Ym2612Adsr");
+    check(envelopeSystemForDriver("genesis32x") == EnvelopeHardwareSystem::Ym2612Adsr,
+          "genesis32x maps to Ym2612Adsr");
+    check(envelopeSystemForDriver("segacd") == EnvelopeHardwareSystem::Ym2612Adsr,
+          "segacd maps to Ym2612Adsr");
+    check(envelopeSystemForDriver("megadrive") == EnvelopeHardwareSystem::Ym2612Adsr &&
+              envelopeSystemForDriver("32x") == EnvelopeHardwareSystem::Ym2612Adsr,
+          "megadrive and 32x aliases map to Ym2612Adsr");
+
+    Ym2612AdsrParams ymIn;
+    ymIn.attackRate = 20;
+    ymIn.decayRate = 10;
+    ymIn.sustainRate = 12;
+    ymIn.sustainLevel = 6;
+    ymIn.releaseRate = 7;
+    const HubAdsrLane ymLane = hubEnvelopeFromYm2612Adsr(ymIn, 3);
+    check(ymLane.tick == 3 && ymLane.exponentialAttack && !ymLane.linearRelease,
+          "YM2612 lane keeps its tick and nonlinear attack / exponential release shape");
+    check(std::abs(ymLane.sustainLevel - 0.125) < 1e-9,
+          "YM2612 SL 6 is the 32-unit (3 dB) ladder: 18 dB down = 0.125 amplitude");
+    check(std::abs(ymLane.attackSeconds - akseq::chip::ym2612::attackSeconds(20)) < 1e-9 &&
+              std::abs(ymLane.decaySeconds - akseq::chip::ym2612::decaySeconds(10, 6)) < 1e-9 &&
+              std::abs(ymLane.releaseSeconds - akseq::chip::ym2612::releaseSeconds(7, 6)) < 1e-9,
+          "YM2612 lane carries the shared envelope-generator stage times");
+
+    const Ym2612AdsrParams ymOut = ym2612AdsrFromHubEnvelope(ymLane);
+    check(ymOut.attackRate == ymIn.attackRate && ymOut.decayRate == ymIn.decayRate &&
+              ymOut.sustainRate == ymIn.sustainRate && ymOut.sustainLevel == ymIn.sustainLevel &&
+              ymOut.releaseRate == ymIn.releaseRate,
+          "YM2612 AR/DR/SL/SR/RR round-trip through the physical hub lane");
+
+    check(akseq::chip::ym2612::attackSeconds(31) < 0.001 &&
+              akseq::chip::ym2612::attackSeconds(0) >= 59.0,
+          "YM2612 AR 31 is instant-ish and AR 0 is the 60 s hold floor");
+    check(akseq::chip::ym2612::attackSeconds(24) < akseq::chip::ym2612::attackSeconds(16),
+          "YM2612 attack time decreases as the rate number rises");
+    check(akseq::chip::ym2612::decaySeconds(24, 6) <
+              akseq::chip::ym2612::decaySeconds(12, 6),
+          "YM2612 decay time decreases as the rate number rises");
+    check(akseq::chip::ym2612::releaseSeconds(15, 6) <
+              akseq::chip::ym2612::releaseSeconds(7, 6),
+          "YM2612 release time decreases as the rate number rises");
+    check(std::abs(hubEnvelopeFromYm2612Adsr(Ym2612AdsrParams{31, 0, 0, 0, 0}).sustainLevel - 1.0) < 1e-9 &&
+              hubEnvelopeFromYm2612Adsr(Ym2612AdsrParams{31, 0, 0, 15, 0}).sustainLevel < 1.0e-4,
+          "YM2612 SL 0 is full sustain and SL 15 is near silence");
+
+    Ym2612AdsrParams held = ymIn;
+    held.sustainRate = 0;
+    check(hubEnvelopeFromYm2612Adsr(held).sustainDecaySeconds == 0.0,
+          "YM2612 SR 0 is a held sustain (zero sustainDecaySeconds)");
+    Ym2612AdsrParams slow = ymIn;
+    slow.attackRate = 0;
+    check(std::abs(hubEnvelopeFromYm2612Adsr(slow).attackSeconds - 60.0) < 1e-9,
+          "YM2612 AR 0 maps to the 60 s finite hub floor");
+
+    const EnvelopeMatrixRow row = projectEnvelopeAcrossSystems(ymLane);
+    check(row.ym2612.attackRate == ymIn.attackRate && row.ym2612.decayRate == ymIn.decayRate &&
+              row.ym2612.sustainLevel == ymIn.sustainLevel && row.ym2612.sustainRate == ymIn.sustainRate &&
+              row.ym2612.releaseRate == ymIn.releaseRate,
+          "projectEnvelopeAcrossSystems fills the YM2612 row");
+    const std::string ymSummary = projectEnvelopeMatrixSummary(ymLane);
+    check(ymSummary.find("YM2612[AR=20 DR=10 SL=6 SR=12 RR=7]") != std::string::npos,
+          "projectEnvelopeMatrixSummary emits the YM2612 row");
+
+    std::string note;
+    const HubAdsrLane quantized = quantizeHubEnvelopeForTarget(ymLane, "genesis", &note);
+    check(std::abs(quantized.attackSeconds - ymLane.attackSeconds) < 1e-6 &&
+              std::abs(quantized.releaseSeconds - ymLane.releaseSeconds) < 1e-6 && !note.empty(),
+          "quantizeHubEnvelopeForTarget to genesis keeps the quantized YM2612 stage times");
   }
 
   std::printf("envelope_matrix checks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

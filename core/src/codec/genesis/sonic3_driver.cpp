@@ -299,6 +299,8 @@ base::Result<driver::ImportedSong> importSonic3DriverSound(
   // the driver's zDACIndex triggers instead of building hundreds of clips
   // from register-timed sample bytes.
   options.includeDacStreams = false;
+  // SFX pitch bends are frequent detune/modulation writes; music keeps the slow slur/vibrato filter.
+  options.captureFastPitchChanges = !music;
   std::array<std::uint8_t, 16> delta{};
   const std::size_t deltaAt = kDacDeltaTable - kSonic3SoundDriver;
   if (deltaAt + 16 <= rom.size() - kSonic3SoundDriver) {

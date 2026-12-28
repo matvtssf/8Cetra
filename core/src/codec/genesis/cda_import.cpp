@@ -67,7 +67,7 @@ base::Result<driver::ImportedSong> importGenesisCda(std::span<const std::uint8_t
   sequence.driver = codec::akao::SourceDriver::Akao;
   sequence.ppqn = 48;
   sequence.id = 0x4344;  // "CD"
-  sequence.length = static_cast<std::uint32_t>(durationTicks + 16);
+  // Image-less model: `length` is an AKAO byte length, not a tick count (see genesis_import.cpp).
   sequence.tracks.resize(1);
   auto& track = sequence.tracks[0];
   track.voiceKind = codec::akao::VoiceKind::Melodic;

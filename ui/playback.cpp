@@ -8,6 +8,7 @@
 #include "akseq/chip/spu_adsr.h"
 #include "akseq/codec/akao/akao_track_consolidate.h"  // fold a >8-track song onto the S-DSP's eight voices
 #include "akseq/codec/nes/nes_to_akao.h"  // spuNoiseClockFor: the clock the audition's noise flag carries
+#include "akseq/codec/genesis/fm_bake.h"  // FM rows -> PCM when the target has no YM2612
 #include "akseq/codec/snes/reverb_to_echo.h"  // a foreign source's echo for an FF4/FF5/FF6 target
 #include "akseq/codec/snes/snes_export_base.h"  // the supplied target-game snapshot (PS1 -> SNES playback)
 #include "akseq/hub/document.h"  // the ONE document dispatch (docs/189 P3c-3)
@@ -245,6 +246,44 @@ constexpr int kRingOutReleaseTicks = 48;
                                                                    const std::atomic<bool>* cancel) {
         std::vector<std::int16_t> pcm(frames * 2, 0);
         bool usedN64 = false;
+        // GENESIS-FAMILY ROWS ARE NOT SPU SAMPLES. A DAC/PWM/RF5C164 row lives in
+        // `AkaoBank::sourcePcm`, and an FM row is a four-operator patch; the generic Player reads
+        // SPU-style sample bytes and would audition both as silence. Render the one-note audition
+        // through the same GenesisRenderer the sequencer uses, preserving the stereo image.
+        if (bank != nullptr && !bank->genesisPatches.empty()) {
+          akseq::hub::DocumentProjectionOptions projectionOptions;
+          projectionOptions.sourceDriver = "genesis";
+          auto projected = akseq::hub::projectDocument(seq, bank.get(), projectionOptions);
+          if (projected.projected) {
+            const auto plan = akseq::play::scheduleFromHub(projected.score);
+            akseq::play::GenesisRendererConfig config;
+            config.sampleRate = static_cast<unsigned>(std::max(1, audioRate));
+            config.oversample = 2;
+            config.targetDriver = "genesis";
+            akseq::play::GenesisRenderer renderer(config, *bank);
+            std::string error;
+            if (renderer.configureFromPlan(plan, &error)) {
+              std::vector<float> left(1024, 0.0f);
+              std::vector<float> right(1024, 0.0f);
+              std::size_t done = 0;
+              while (done < frames) {
+                if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
+                  return std::vector<std::int16_t>{};
+                }
+                const std::size_t n = std::min<std::size_t>(left.size(), frames - done);
+                renderer.render(left.data(), right.data(), n);
+                for (std::size_t i = 0; i < n; ++i) {
+                  pcm[(done + i) * 2] = static_cast<std::int16_t>(std::clamp<long long>(
+                      std::llround(static_cast<double>(left[i]) * 32767.0), -32768, 32767));
+                  pcm[(done + i) * 2 + 1] = static_cast<std::int16_t>(std::clamp<long long>(
+                      std::llround(static_cast<double>(right[i]) * 32767.0), -32768, 32767));
+                }
+                done += n;
+              }
+              return pcm;
+            }
+          }
+        }
         if (n64Target && bank != nullptr && nativeBank != nullptr && !nativeBank->samples.empty()) {
           if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) return std::vector<std::int16_t>{};
           usedN64 = renderN64AuditionPcm(
@@ -2557,6 +2596,22 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
       status_ = "playing: preview bank (source bank unavailable)";
     } else {
       bank_ = std::make_shared<const akseq::play::AkaoBank>(std::move(*found));
+    }
+  }
+
+  // GENESIS / MEGA DRIVE FM ON A SAMPLED TARGET. A YM2612 patch is operator state, not PCM: an
+  // IT/PSX/SNES/N64/software-mixer target cannot read `genesisPatches`. Bake every FM row through the
+  // same GenesisRenderer the editor plays before the Player and the native target engines are built, so
+  // a converted song keeps its FM instruments as samples instead of falling silent. The Genesis-family
+  // targets (genesis / genesis32x / segacd) keep their operator state and are NOT baked.
+  if (declaredEngine != akseq::config::PlaybackEngine::Genesis && bank_ != nullptr &&
+      akseq::codec::genesis::hasUnbakedGenesisFm(*bank_)) {
+    akseq::codec::genesis::GenesisBankBakeOptions bakeOptions;
+    bakeOptions.sampleRate = 44100;
+    bakeOptions.oversample = 2;
+    auto baked = akseq::codec::genesis::bakeGenesisBankForSampledTarget(*bank_, bakeOptions);
+    if (baked.ok() && baked.value.bakedFmRows > 0) {
+      bank_ = std::make_shared<const akseq::play::AkaoBank>(std::move(baked.value.bank));
     }
   }
 

@@ -39,6 +39,10 @@ struct DirtyNote {
   std::int32_t duration = 1;
   int program = 0;
   double pitch = 69.0;
+  // The note retunes the previous note on this track without a new attack
+  // (SMPS `smpsNoAttack` / a sustained VGM pitch write). HubNote and the Player
+  // call this `slurred`; the model spells it with 0xCC/0xCD events.
+  bool slurred = false;
 };
 
 struct DirtyControl {
@@ -107,13 +111,15 @@ struct Builder {
     return found == trackIndex.end() ? -1 : found->second;
   }
 
-  void addNote(int track, std::int32_t tick, std::int32_t duration, int program, double pitch) {
+  void addNote(int track, std::int32_t tick, std::int32_t duration, int program, double pitch,
+               bool slurred = false) {
     if (track < 0 || tick < 0) return;
     DirtyNote note;
     note.tick = tick;
     note.duration = std::max(1, duration);
     note.program = program;
     note.pitch = pitch;
+    note.slurred = slurred;
     tracks[static_cast<std::size_t>(track)].notes.push_back(note);
   }
 
@@ -142,7 +148,7 @@ struct Builder {
   int addFmRow(const config::FmPatch& patch, int sourceChannel) {
     for (std::size_t i = 0; i < rows.size(); ++i) {
       if (rows[i].genesis.kind == config::GenesisVoiceKind::Fm && rows[i].genesis.hasFm &&
-          rows[i].genesis.fm == patch) {
+          rows[i].genesis.fm == patch && rows[i].genesis.sourceChannel == sourceChannel) {
         return static_cast<int>(i);
       }
     }
@@ -160,6 +166,7 @@ struct Builder {
   int addPsgRow(config::GenesisVoiceKind kind, std::uint8_t noiseControl, int sourceChannel) {
     for (std::size_t i = 0; i < rows.size(); ++i) {
       if (rows[i].genesis.kind == kind &&
+          rows[i].genesis.sourceChannel == sourceChannel &&
           (kind == config::GenesisVoiceKind::PsgTone ||
            rows[i].genesis.psgNoiseControl == noiseControl)) {
         return static_cast<int>(i);
@@ -203,6 +210,73 @@ struct Builder {
                                             GenesisImportReport* reportOut);
 };
 
+// A pitch change while a key stays on is a SLUR only when the new pitch is then held. SMPS software
+// vibrato (e.g. Green Hill's lead late in the loop) writes a new F-number every 16-24 ticks at 240
+// ticks/s and keeps moving; a `smpsNoAttack` retune lands on the target pitch and stays there (Green
+// Hill's slurred pads hold it for 90 ticks). A sustained new pitch shorter than two 60 Hz updates is
+// treated as modulation, not as a new note. The initial pitch still sounds for its own short span
+// before the accepted retune; that is exactly the SMPS `note, smpsNoAttack next-note` shape.
+constexpr std::int32_t kSlurStableTicks = 32;
+
+void emitSegmentedNote(Builder& builder, int track, std::uint64_t startSample,
+                       std::uint64_t endSample, double startPitch, int program,
+                       const std::vector<std::pair<std::uint64_t, double>>& pitchChanges,
+                       bool keepFastChanges = false) {
+  if (track < 0) return;
+  const std::int32_t startTick = builder.tickAt(startSample);
+  const std::int32_t endTick = std::max(startTick + 1, builder.tickAt(endSample));
+  struct Change {
+    std::int32_t tick = 0;
+    double pitch = 0.0;
+  };
+  std::vector<Change> changes;
+  double firstPitch = startPitch;
+  for (const auto& entry : pitchChanges) {
+    const double pitch = entry.second;
+    if (!std::isfinite(pitch) || !(pitch > 0.0)) continue;
+    const std::int32_t tick = builder.tickAt(entry.first);
+    if (tick <= startTick) {
+      firstPitch = pitch;
+      continue;
+    }
+    if (tick >= endTick) continue;
+    if (!changes.empty() && changes.back().tick == tick) {
+      changes.back().pitch = pitch;
+      continue;
+    }
+    const double previous = changes.empty() ? firstPitch : changes.back().pitch;
+    if (std::abs(1200.0 * std::log2(pitch / previous)) < 1.0) continue;
+    changes.push_back({tick, pitch});
+  }
+  struct Boundary {
+    std::int32_t tick = 0;
+    double pitch = 0.0;
+  };
+  std::vector<Boundary> boundaries;
+  const std::int32_t minStableTicks = keepFastChanges ? 1 : kSlurStableTicks;
+  for (std::size_t i = 0; i < changes.size(); ++i) {
+    const std::int32_t nextTick = i + 1 < changes.size() ? changes[i + 1].tick : endTick;
+    if (nextTick - changes[i].tick < minStableTicks) continue;
+    if (!boundaries.empty() && changes[i].tick <= boundaries.back().tick) continue;
+    boundaries.push_back({changes[i].tick, changes[i].pitch});
+  }
+  std::int32_t segmentStart = startTick;
+  double segmentPitch = firstPitch;
+  bool slurred = false;
+  for (const Boundary& boundary : boundaries) {
+    if (boundary.tick <= segmentStart) {
+      segmentPitch = boundary.pitch;
+      continue;
+    }
+    builder.addNote(track, segmentStart, boundary.tick - segmentStart, program, segmentPitch, slurred);
+    segmentStart = boundary.tick;
+    segmentPitch = boundary.pitch;
+    slurred = true;
+  }
+  builder.addNote(track, segmentStart, std::max(1, endTick - segmentStart), program, segmentPitch,
+                  slurred);
+}
+
 config::FmOperator& logicalOperator(config::FmPatch& patch, unsigned registerSlot) noexcept {
   // YM2612 register slot order is S1, S3, S2, S4; the stored patch is S1..S4.
   static constexpr std::array<unsigned, 4> kSlotToLogical{{0, 2, 1, 3}};
@@ -233,6 +307,7 @@ struct FmChannel {
   std::uint64_t startSample = 0;
   double pitch = 69.0;
   int program = -1;
+  std::vector<std::pair<std::uint64_t, double>> pitchChanges;
 };
 
 struct FmGlobal {
@@ -248,13 +323,13 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
   auto closeNote = [&](int c, std::uint64_t atSample) {
     FmChannel& channel = channels[static_cast<std::size_t>(c)];
     if (!channel.active) return;
-    const std::int32_t start = builder.tickAt(channel.startSample);
-    const std::int32_t end = std::max(start + 1, builder.tickAt(atSample));
     const config::GenesisVoiceKind kind = config::GenesisVoiceKind::Fm;
     const int track = builder.ensureTrack(
         kind, c, "FM " + std::to_string(c + 1));
-    builder.addNote(track, start, end - start, channel.program, channel.pitch);
+    emitSegmentedNote(builder, track, channel.startSample, atSample, channel.pitch, channel.program,
+                      channel.pitchChanges, options.captureFastPitchChanges);
     channel.active = false;
+    channel.pitchChanges.clear();
   };
   auto startNote = [&](int c, std::uint64_t atSample) {
     FmChannel& channel = channels[static_cast<std::size_t>(c)];
@@ -272,6 +347,26 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
     channel.pitch = pitch;
     channel.startSample = atSample;
     channel.active = true;
+    channel.pitchChanges.clear();
+  };
+  auto notePitchWrite = [&](int c, std::uint64_t atSample) {
+    FmChannel& channel = channels[static_cast<std::size_t>(c)];
+    if (!channel.active) return;
+    const unsigned fnum =
+        (static_cast<unsigned>(channel.fnumHigh & 7u) << 8) | channel.fnumLow;
+    const unsigned block = (channel.fnumHigh >> 3) & 7u;
+    const double pitch = ymPitchFromFrequency(static_cast<std::uint16_t>(fnum), block);
+    if (!std::isfinite(pitch)) return;
+    if (!channel.pitchChanges.empty() && channel.pitchChanges.back().first == atSample) {
+      // The F-number and block are written as separate register writes at the
+      // same VGM sample; only their combined value is a pitch.
+      channel.pitchChanges.back().second = pitch;
+      return;
+    }
+    const double previous =
+        channel.pitchChanges.empty() ? channel.pitch : channel.pitchChanges.back().second;
+    if (std::abs(1200.0 * std::log2(pitch / previous)) < 1.0) return;
+    channel.pitchChanges.emplace_back(atSample, pitch);
   };
 
   for (const VgmWrite& write : file.writes) {
@@ -301,8 +396,10 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
       if (c >= 6) continue;
       if (reg >= 0xA0 && reg <= 0xA2) {
         channels[static_cast<std::size_t>(c)].fnumLow = value;
+        notePitchWrite(c, write.sample);
       } else if (reg >= 0xA4 && reg <= 0xA6) {
         channels[static_cast<std::size_t>(c)].fnumHigh = value & 0x3Fu;
+        notePitchWrite(c, write.sample);
       } else if (reg >= 0xB0 && reg <= 0xB2) {
         config::FmPatch& patch = channels[static_cast<std::size_t>(c)].patch;
         patch.feedback = static_cast<std::uint8_t>((value >> 3) & 7u);
@@ -378,6 +475,7 @@ struct PsgChannel {
   std::uint8_t activeNoise = 0;
   double pitch = 69.0;
   int program = -1;
+  std::vector<std::pair<std::uint64_t, double>> pitchChanges;
 };
 
 void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builder& builder) {
@@ -410,14 +508,14 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
   auto closeNote = [&](int c, std::uint64_t atSample) {
     PsgChannel& channel = channels[static_cast<std::size_t>(c)];
     if (!channel.active) return;
-    const std::int32_t start = builder.tickAt(channel.startSample);
-    const std::int32_t end = std::max(start + 1, builder.tickAt(atSample));
     const config::GenesisVoiceKind kind = c == 3 ? config::GenesisVoiceKind::PsgNoise
                                                  : config::GenesisVoiceKind::PsgTone;
     const int track = builder.ensureTrack(kind, c, c == 3 ? "PSG noise" : "PSG " + std::to_string(c + 1),
                                           c == 3);
-    builder.addNote(track, start, end - start, channel.program, channel.pitch);
+    emitSegmentedNote(builder, track, channel.startSample, atSample, channel.pitch, channel.program,
+                      channel.pitchChanges, options.captureFastPitchChanges);
     channel.active = false;
+    channel.pitchChanges.clear();
   };
   auto startNote = [&](int c, std::uint64_t atSample) {
     PsgChannel& channel = channels[static_cast<std::size_t>(c)];
@@ -431,6 +529,18 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
     channel.pitch = pitch;
     channel.startSample = atSample;
     channel.active = true;
+    channel.pitchChanges.clear();
+  };
+  auto recordPitch = [&](PsgChannel& channel, std::uint64_t atSample, double pitch) {
+    if (!channel.active || !std::isfinite(pitch) || !(pitch > 0.0)) return;
+    if (!channel.pitchChanges.empty() && channel.pitchChanges.back().first == atSample) {
+      channel.pitchChanges.back().second = pitch;
+      return;
+    }
+    const double previous =
+        channel.pitchChanges.empty() ? channel.pitch : channel.pitchChanges.back().second;
+    if (std::abs(1200.0 * std::log2(pitch / previous)) < 1.0) return;
+    channel.pitchChanges.emplace_back(atSample, pitch);
   };
   auto applyVolume = [&](int c, std::uint64_t atSample) {
     PsgChannel& channel = channels[static_cast<std::size_t>(c)];
@@ -468,17 +578,11 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
                                          ((static_cast<unsigned>(value) & 0x3Fu) << 4));
         }
         if (channel.period != oldPeriod && channel.volume < 15 && channel.active) {
-          const std::int32_t sinceStart =
-              builder.tickAt(write.sample) - builder.tickAt(channel.startSample);
-          if (sinceStart >= 1) startNote(channelIndex, write.sample);
-          else channel.pitch = pitchOf(channel, channelIndex);
+          recordPitch(channel, write.sample, pitchOf(channel, channelIndex));
         }
         if (channelIndex == 2 && channels[3].volume < 15 && channels[3].active &&
             (channels[3].noise & 3u) == 3u) {
-          const std::int32_t sinceNoise =
-              builder.tickAt(write.sample) - builder.tickAt(channels[3].startSample);
-          if (sinceNoise >= 1) startNote(3, write.sample);
-          else channels[3].pitch = pitchOf(channels[3], 3);
+          recordPitch(channels[3], write.sample, pitchOf(channels[3], 3));
         }
       } else {
         const std::uint8_t oldVolume = channel.volume;
@@ -494,10 +598,7 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
         if (channel.noise != noise) {
           channel.noise = noise;
           if (channel.volume < 15 && channel.active) {
-            const std::int32_t sinceStart =
-                builder.tickAt(write.sample) - builder.tickAt(channel.startSample);
-            if (sinceStart >= 1) startNote(3, write.sample);
-            else channel.pitch = pitchOf(channel, 3);
+            recordPitch(channel, write.sample, pitchOf(channel, 3));
           }
         }
       } else {
@@ -827,7 +928,10 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
   sequence.driver = codec::akao::SourceDriver::Akao;
   sequence.ppqn = 48;
   sequence.id = 0x4D44;  // "MD" as a harmless display id
-  sequence.length = static_cast<std::uint32_t>(totalTick + 16);
+  // The imported model has no source byte image: `length` is the AKAO byte length (0x10 + size), not the
+  // song's tick duration. Leaving it 0 marks the model image-less so an export lays it out with
+  // `layoutImageLessSequence` before encoding (the old tick-count value made PSF export skip the layout
+  // and fail with "size field (0) implies a length of 16, but the sequence records 21958").
 
   struct Item {
     std::int32_t tick = 0;
@@ -856,6 +960,14 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
       if (note.tick >= totalTick) continue;
       const std::int32_t duration = std::clamp(note.duration, 1, totalTick - note.tick);
       const int key = std::clamp(static_cast<int>(std::lround(note.pitch)), 0, 127);
+      if (note.slurred) {
+        codec::akao::Event on;
+        on.tick = note.tick;
+        on.opcode = 0xCC;
+        on.category = codec::akao::Category::Control;
+        on.mnemonic = "SlurOn";
+        push(note.tick, 0, on);
+      }
       if (note.program != previousProgram) {
         codec::akao::Event pc;
         pc.tick = note.tick;
@@ -878,6 +990,14 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
       ev.duration = duration;
       ev.deltaTime = duration;
       push(note.tick, 2, ev);
+      if (note.slurred) {
+        codec::akao::Event off;
+        off.tick = note.tick + duration;
+        off.opcode = 0xCD;
+        off.category = codec::akao::Category::Control;
+        off.mnemonic = "SlurOff";
+        push(off.tick, 0, off);
+      }
     }
     for (const DirtyControl& control : source.controls) {
       if (control.tick >= totalTick) continue;
