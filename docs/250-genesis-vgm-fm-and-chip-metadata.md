@@ -509,3 +509,14 @@ volume 0 for both (the correct −12 dB step, not 0.0635×). Green Hill's 4 s re
 measures PSG solo RMS 0.1976 vs FM solo RMS 0.3670 (**−5.4 dB**, up from −16.3 dB
 after the one-gain fix alone), full-mix RMS 0.3923 → 0.4313, peak still 1.0; the
 `genesis_render` Green Hill line is rms=0.443159 peak=1 active=6.
+
+**Sonic 2 Song 2.** The follow-up report ("the psg in sonic 2 Song 2 is near
+inaudible") is the app's second music row = original driver id `0x82`. Its PSG tone
+rows run at register volumes 5–7 (about −14…−18 dB) and the noise row is the loudest
+PSG part, so the old squared gain + 0.16 box buried it (a PSG solo some 28 dB below
+the FM). On the fixed mixer the measured PSG/FM solo RMS is **0.0619 / 0.2032 =
+0.305 (−10.3 dB) over the first 4 s**, and **0.0953 / 0.1806 = 0.528 (−5.6 dB) over
+8 s**; full-mix RMS 0.2305 over 8 s. `testSonic2Song2PsgLevel` in
+`tests/genesis_render.cpp` pins the first-4-s PSG RMS > 0.03 and PSG/FM > 0.20.
+Note: the normal exe was still the 5:39 PM pre-fix link while the user's 17:51
+session was running; it was relinked at 6:25 PM with both the noise and volume fixes.

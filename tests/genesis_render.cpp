@@ -1814,6 +1814,71 @@ void testPsgVolumeGain() {
             << "; noise max=" << noiseMax << " step6/max=" << noiseRatio << "\n";
 }
 
+// The user's follow-up: "the psg in sonic 2 Song 2 is near inaudible". The app's Song 2 is catalogue
+// row 2 = the original driver's music id 0x82. Its PSG tone rows run at register volumes 5..7 (about
+// -14..-18 dB) and the noise row is the loudest PSG part, so the balance is pinned over the first 4 s:
+// the PSG must contribute real RMS beside the FM, not the squared-gain/0.16-box level that buried it.
+void testSonic2Song2PsgLevel() {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "s2" / "Sonic The Hedgehog 2.md";
+  if (!fs::exists(path)) return;
+  const auto rom = readBytes(path);
+  auto imported = akseq::codec::genesis::importSonic2DriverSound(rom, 0x82, 4.0);
+  check(imported.ok(), "Sonic 2 Song 2 (id 0x82) imports from the original driver: " + imported.error.detail);
+  if (!imported.ok()) return;
+  akseq::hub::DocumentProjectionOptions projectionOptions;
+  projectionOptions.sourceDriver = "genesis";
+  auto projected =
+      akseq::hub::projectDocument(imported.value.sequence, &imported.value.bank, projectionOptions);
+  check(projected.projected, "Sonic 2 Song 2 projects to the hub");
+  if (!projected.projected) return;
+  std::uint64_t fmMask = 0;
+  std::uint64_t psgMask = 0;
+  for (std::size_t i = 0; i < projected.score.tracks.size(); ++i) {
+    const auto& track = projected.score.tracks[i];
+    const int program = track.programs.empty() ? 0 : track.programs.front().program;
+    if (program < 0 || static_cast<std::size_t>(program) >= imported.value.bank.genesisPatches.size()) continue;
+    const auto kind = imported.value.bank.genesisPatches[static_cast<std::size_t>(program)].kind;
+    if (kind == akseq::config::GenesisVoiceKind::Fm) fmMask |= (1ull << i);
+    if (kind == akseq::config::GenesisVoiceKind::PsgTone ||
+        kind == akseq::config::GenesisVoiceKind::PsgNoise) {
+      psgMask |= (1ull << i);
+    }
+  }
+  check(fmMask != 0 && psgMask != 0, "Sonic 2 Song 2 has both FM and PSG tracks");
+  const auto plan = akseq::play::scheduleFromHub(projected.score);
+  const auto soloRms = [&](std::uint64_t muted) {
+    akseq::play::GenesisRendererConfig config;
+    config.sampleRate = 44100;
+    config.oversample = 2;
+    config.targetDriver = "genesis";
+    akseq::play::GenesisRenderer renderer(config, imported.value.bank);
+    std::string error;
+    if (!renderer.configureFromPlan(plan, &error)) return 0.0;
+    renderer.setMutedTracks(muted);
+    std::vector<float> left(2048, 0.0f);
+    std::vector<float> right(2048, 0.0f);
+    double sum = 0.0;
+    std::uint64_t count = 0;
+    for (int chunk = 0; chunk < 4 * 44100 / 2048 + 1; ++chunk) {
+      renderer.render(left.data(), right.data(), left.size());
+      for (const float l : left) {
+        const double v = static_cast<double>(l);
+        sum += v * v;
+        ++count;
+      }
+    }
+    return std::sqrt(sum / std::max<std::uint64_t>(1, count));
+  };
+  const double psg = soloRms(~psgMask);
+  const double fm = soloRms(~fmMask);
+  check(psg > 0.03, "Sonic 2 Song 2 PSG solo has real level (RMS > 0.03)");
+  check(fm > 0.0 && psg / fm > 0.20,
+        "Sonic 2 Song 2 PSG is audible beside FM (PSG/FM RMS > 0.20; old squared gain/0.16 box was far lower)");
+  std::cout << "Sonic 2 Song 2 PSG level: psgRms=" << psg << " fmRms=" << fm
+            << " ratio=" << (fm > 0.0 ? psg / fm : 0.0) << "\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1840,6 +1905,7 @@ int main() {
   testSn76489RegisterDecode();
   testPsgNoiseTuning();
   testPsgVolumeGain();
+  testSonic2Song2PsgLevel();
   if (failures != 0) {
     std::cerr << failures << " genesis render check(s) failed\n";
     return 1;
