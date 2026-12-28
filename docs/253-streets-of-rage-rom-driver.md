@@ -116,9 +116,11 @@ renderer pitch modulation:
 * `--selftest-songlist-preview` — exit 0; the eight SoR preview cases cover
   SoR1 FM/DAC, SoR2 FM/DAC/PSG and SoR3 FM/DAC/PSG, each starting the original
   driver and producing non-zero audio at the output rate.
-* The packaged `dist/8Cetra/8Cetra.exe` (clean commit `613861b5`) opens each
+* The packaged `dist/8Cetra/8Cetra.exe` (clean commit `3f751962`) opens each
   ROM with its original music listed, its tracks present and its loop region
   shown: SoR1 9 tracks incl. PSG/DAC, SoR2 9 tracks incl. PSG/DAC, SoR3 5 FM
   tracks.  Its full `--selftest-songlist-preview` exits 0 with all eight SoR
-  FM/PSG/DAC preview rows passing.  The screenshots are under
-  `scratch/sor_ref/`.
+  FM/PSG/DAC preview rows passing.  The SoR3 full-song preview reports 304
+  bent notes across the song; its track 1 effect rack offers 7 tabs and
+  reports 4 active lanes.  The screenshots and the
+  packaged-run reports are under `scratch/sor_ref/`.
