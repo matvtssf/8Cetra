@@ -52,6 +52,14 @@ the maximum-rate key clamps to 127. Song 2's noise notes are now 127.00;
 `testPsgNoiseTuning` measures 22,140.5 transitions/s for NF3 period 0 (vs ~100/s before)
 and still 55.28/s for period 0x100. `genesis_render` all checks passed.
 
+**2026-12-27 (NOISE LEVEL TRIM):** after the tuning fix the user found Song 2's noise a
+bit too loud. Max-rate noise shifts at ~100 kHz, above the output sample rate; the real
+chip's band-limited RMS is sqrt(sampleRate/shiftRate) lower. psgSample now applies that
+gain (0.663 at 44.1 kHz for key-127 max NF3): normal-rate noise left peak 0.397748,
+max-rate 0.263673 (-3.6 dB). Song 2 PSG/FM solo RMS 4 s 0.305 -> 0.223 (-13.0 dB),
+8 s 0.528 -> 0.395 (-8.1 dB); tones untouched. `testPsgNoiseTuning` pins the peaks and
+ratio; `testSonic2Song2PsgLevel` still passes. Normal exe rebuilt at 6:44 PM.
+
 **2026-12-27 (RELEASE 0.8.23 — MEGA DRIVE / 32X / SEGA CD, KONAMI SNES, DRUM EXPORT):** Published `v0.8.23`
 (tag moved to `ebb24e2d` for the packaging fix below), notes `docs/releases/0.8.23.md`,
 <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.23>. The repository is public and the anonymous

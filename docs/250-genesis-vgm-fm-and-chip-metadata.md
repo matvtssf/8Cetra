@@ -502,6 +502,21 @@ as NF0..2; at maximum rate the key clamps to 127 and the renderer's ×8 phase gi
 transitions/s** (old rumble ~100/s), while NF3 with period 0x100 still gives 437 Hz /
 55.28 transitions/s. `testSonic2Song2PsgLevel` still reports PSG/FM RMS 0.0619/0.2032.
 
+**Noise level trim (after the user's "Noise is a bit too loud now").** At Song 2's
+maximum NF3 rate the LFSR shifts at ~100 kHz, above our output sample rate. The real
+chip's analog/anti-alias path retains only `sampleRate/shiftRate` of a white sequence's
+power above Nyquist, so its RMS falls by `sqrt(sampleRate/shiftRate)`. Our state-per-
+sample renderer was holding that fastest noise at full ±1, making it about 3.6 dB too
+loud beside the tones. `psgSample` now applies exactly that band-limit gain when
+`shiftHz = midiToHz(pitch) * 8 > sampleRate`: at 44.1 kHz and the key-127 max rate
+(100.3 kHz) the gain is **0.663**. Measured left peaks: normal-rate NF3 noise
+**0.397748**, max-rate noise **0.263673** (ratio 0.663). Song 2's PSG/FM solo RMS moves
+**0.0619/0.2032 = 0.305 (−10.3 dB) → 0.0452/0.2025 = 0.223 (−13.0 dB)
+over 4 s**, and **0.0953/0.1806 = 0.528 (−5.6 dB) → 0.0713/0.1806 = 0.395 (−8.1 dB)
+over 8 s**; full-mix RMS 0.2305 → 0.2208 over 8 s. Normal-rate tone/noise levels and
+the tone channels are untouched; `testPsgNoiseTuning` pins both peaks and the 0.663
+ratio, and `testSonic2Song2PsgLevel` still passes (ratio > 0.20).
+
 ## 250.11 PSG volume and mix level (2026-12-27)
 
 The user then reported "I can barely hear the PSG tones and noise". Two separate

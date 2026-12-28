@@ -735,6 +735,7 @@ struct GenesisRenderer::Impl {
     // clock, so the AKAO 7-bit key stays in a normal MIDI range; this phase scale restores the real rate.
     // NF3's maximum (tone-3 period 0) clamps the key to 127 and still renders above 100 kHz.
     const double noiseScale = 8.0;
+    const double shiftHz = psg.frequency * noiseScale;
     psg.phase += dt * noiseScale;
     if (psg.phase >= 1.0) {
       psg.phase -= std::floor(psg.phase);
@@ -748,7 +749,15 @@ struct GenesisRenderer::Impl {
               : ((psg.lfsr & 1u) ^ ((psg.lfsr >> 3) & 1u));
       psg.lfsr = static_cast<std::uint16_t>((psg.lfsr >> 1) | ((feedback & 1u) << 15));
     }
-    return (psg.lfsr & 1u) != 0 ? 1.0 : -1.0;
+    // A white-noise LFSR shifting faster than the output sample rate spreads its power above Nyquist. The
+    // real chip's analog/anti-alias path keeps only sampleRate/shiftHz of that power, so its RMS is lower
+    // by sqrt(sampleRate/shiftHz). Our state-per-sample renderer otherwise holds the fastest NF3 hi-hat
+    // (Sonic 2's tone-3 period 0) at full-scale white noise, which made it a few dB too loud beside tones.
+    const double bandLimit =
+        shiftHz > static_cast<double>(config.sampleRate)
+            ? std::sqrt(static_cast<double>(config.sampleRate) / shiftHz)
+            : 1.0;
+    return ((psg.lfsr & 1u) != 0 ? 1.0 : -1.0) * bandLimit;
   }
 
   static double readSample(const std::vector<std::int16_t>& pcm, int index) noexcept {

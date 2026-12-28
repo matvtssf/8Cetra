@@ -1662,6 +1662,7 @@ void testPsgNoiseTuning() {
     int noiseControl = -1;
     int transitions = 0;
     double rate = 0.0;
+    double peak = 0.0;
     bool rendered = false;
   };
   const auto measure = [&makeFile](std::uint8_t noiseControl, std::uint16_t tone3Period) {
@@ -1702,6 +1703,7 @@ void testPsgNoiseTuning() {
     int previous = 0;
     const std::size_t skip = 882;
     for (std::size_t i = skip; i < mono.size(); ++i) {
+      m.peak = std::max(m.peak, std::abs(static_cast<double>(mono[i])));
       const int sign = mono[i] > 0.0f ? 1 : (mono[i] < 0.0f ? -1 : 0);
       if (sign == 0) continue;
       if (previous != 0 && sign != previous) ++m.transitions;
@@ -1736,10 +1738,20 @@ void testPsgNoiseTuning() {
   check(nf3max.pitch >= 126.5, "NF3 period 0 is the maximum-rate noise (AKAO key clamps to 127)");
   check(nf3max.rate > 3000.0,
         "NF3 white noise at tone-3 period 0 runs at the Sega PSG maximum rate, not a 109 Hz rumble");
+  // White noise shifting above sampleRate has its power spread above Nyquist; a band-limited real chip
+  // keeps sampleRate/shiftHz of it, so its RMS falls by sqrt(44100/100344) = 0.663. The old full-scale
+  // state-per-sample render made the max-rate hi-hat about 3.6 dB too loud beside the tones. Normal-rate
+  // noise (NF3 period 0x100, 440 Hz shift) stays at the full 0.398 left peak.
+  check(nf3.peak > 0.38 && nf3.peak < 0.42,
+        "normal-rate NF3 noise keeps the full PSG mix level (about 0.398 left)");
+  check(nf3max.peak > 0.24 && nf3max.peak < 0.29,
+        "max-rate white noise is band-limited to sqrt(sampleRate/shiftRate): about 0.264 left, not 0.398");
+  check(nf3.peak > 0.0 && nf3max.peak / nf3.peak > 0.60 && nf3max.peak / nf3.peak < 0.72,
+        "the max-rate noise trim is the band-limit factor (about 0.66), not a tone/channel change");
   std::cout << "PSG noise tuning: NF0 periodic pitch=" << nf0.pitch << " rate=" << nf0.rate
             << " transitions/s; NF3 periodic pitch=" << nf3.pitch << " rate=" << nf3.rate
             << " transitions/s; NF3 max-rate pitch=" << nf3max.pitch << " rate=" << nf3max.rate
-            << " transitions/s\n";
+            << " transitions/s peak=" << nf3max.peak << " (normal-rate peak=" << nf3.peak << ")\n";
 }
 
 // A PSG volume step is 2 dB (gain 10^(-2*step/20)); step 6 is -12 dB = 0.251. `effectiveGain` already carries
