@@ -306,6 +306,23 @@ public static class AkseqIntegrityLabel {
 if (-not ('AkseqIntegrityLabel' -as [type])) { Add-Type -TypeDefinition $labelCheck }
 $exeLabel = [AkseqIntegrityLabel]::GetLabel($stagedExe)
 if ($exeLabel -match ';;;LW\b') {
+    # A plain copy into dist\ inherits the workspace's Low Mandatory Level label, and a non-elevated token
+    # cannot raise it with icacls (access denied). A file created under %TEMP% has the normal Medium label;
+    # moving it into place on the same volume preserves that label. Without this, packaging a valid build
+    # failed at the label check even though the build-tree executable itself was Medium.
+    $tempRoot = [System.IO.Path]::GetTempPath()
+    if ([System.IO.Path]::GetPathRoot($tempRoot) -ieq [System.IO.Path]::GetPathRoot($stagedExe)) {
+        $tempExe = Join-Path $tempRoot ("8cetra-stage-" + [guid]::NewGuid().ToString('N') + ".exe")
+        Copy-Item -LiteralPath $srcExe -Destination $tempExe
+        Move-Item -LiteralPath $tempExe -Destination $stagedExe -Force
+        try {
+            & icacls $stagedExe /setintegritylevel M 2>&1 | Out-Null
+            $global:LASTEXITCODE = 0
+        } catch {}
+        $exeLabel = [AkseqIntegrityLabel]::GetLabel($stagedExe)
+    }
+}
+if ($exeLabel -match ';;;LW\b') {
     Fail "$ExeName carries a Low Mandatory Integrity Label ($exeLabel) - Windows would block saving outside the app folder"
 }
 $iconSrc = Join-Path $repo 'ui\8Cetra.ico'
