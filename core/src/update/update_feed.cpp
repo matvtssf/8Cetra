@@ -41,6 +41,30 @@ namespace {
   return lowerAscii(text.substr(text.size() - suffix.size())) == lowerAscii(suffix);
 }
 
+// A release can carry one package per platform, and GitHub does not promise that the asset list follows
+// upload order: v0.8.23 returns the macOS zip before the Windows zip. Picking the first `.zip` therefore
+// handed a 33 MB macOS bundle to the Windows updater, which got as far as unpacking before refusing a Qt
+// framework symlink. Match the platform the running updater serves, and treat a clearly foreign package as
+// unusable rather than a generic fallback -- a static/local feed may still name its single zip anything.
+[[nodiscard]] bool isCurrentPlatformPackage(std::string_view name) {
+#if defined(_WIN32)
+  return endsWithNoCase(name, "-win64.zip");
+#elif defined(__APPLE__)
+  const std::string lowered = lowerAscii(name);
+  return endsWithNoCase(name, ".zip") && lowered.find("-macos") != std::string::npos;
+#else
+  (void)name;
+  return false;
+#endif
+}
+
+[[nodiscard]] bool isOtherPlatformPackage(std::string_view name) {
+  const std::string lowered = lowerAscii(name);
+  return lowered.find("-win64") != std::string::npos || lowered.find("-win32") != std::string::npos ||
+         lowered.find("-macos") != std::string::npos || lowered.find("-darwin") != std::string::npos ||
+         lowered.find("-linux") != std::string::npos;
+}
+
 // A version number is what a tag carries; the ceiling keeps a hostile feed from overflowing the parse.
 constexpr int kMaxVersionPart = 1000000;
 
@@ -202,15 +226,27 @@ bool ReleaseAsset::isChecksum() const { return endsWithNoCase(name, ".sha256"); 
 bool ReleaseAsset::isManifest() const { return endsWithNoCase(name, "files.json"); }
 
 const ReleaseAsset* ReleaseInfo::zipAsset() const {
+  const ReleaseAsset* onlyZip = nullptr;
+  std::size_t zipCount = 0;
   for (const ReleaseAsset& asset : assets) {
-    if (asset.isZip()) return &asset;
+    if (!asset.isZip()) continue;
+    ++zipCount;
+    onlyZip = &asset;
+    if (isCurrentPlatformPackage(asset.name)) return &asset;
   }
+  // A single unlabelled zip is the static-feed/local-package shape (`payload.zip`). More than one zip with
+  // none naming this platform is ambiguous, and a lone archive labelled for another OS is not ours.
+  if (zipCount == 1 && onlyZip != nullptr && !isOtherPlatformPackage(onlyZip->name)) return onlyZip;
   return nullptr;
 }
 
 const ReleaseAsset* ReleaseInfo::checksumAsset() const {
-  for (const ReleaseAsset& asset : assets) {
-    if (asset.isChecksum()) return &asset;
+  const ReleaseAsset* zip = zipAsset();
+  if (zip != nullptr) {
+    const std::string wanted = zip->name + ".sha256";
+    for (const ReleaseAsset& asset : assets) {
+      if (asset.isChecksum() && lowerAscii(asset.name) == lowerAscii(wanted)) return &asset;
+    }
   }
   return nullptr;
 }

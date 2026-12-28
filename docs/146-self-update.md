@@ -80,6 +80,16 @@ Step 4 is what makes an unsigned portable application self-updatable with reason
 payload is an 8Cetra build of the expected version before anything is replaced. It is not a substitute for code
 signing; see section 6.
 
+**One release carries more than one platform archive.** Since 0.8.13 the release lists both
+`8Cetra-<version>-win64.zip` and `8Cetra-<version>-macos-x86_64.zip`, and GitHub does not return assets in upload
+order — v0.8.23 listed the macOS zip first. `ReleaseInfo::zipAsset()` therefore chooses the archive for the platform
+the updater runs on (preferring `-win64.zip` on Windows; a lone unlabelled zip is accepted for static feeds, and a
+package labelled for another OS is refused), and `checksumAsset()` pairs the exact `<chosen zip>.sha256` by name.
+Taking the first `.zip` and the first `.sha256` separately downloaded the macOS bundle and its matching checksum
+into the Windows updater, which then failed at unpack time on the Qt framework symlink
+`'8Cetra.app/Contents/Frameworks/QtPrintSupport.framework/QtPrintSupport'` (the ZIP reader deliberately refuses
+symlink entries; Windows self-update has no use for a macOS bundle).
+
 ## 4. Why a swapper copy of the executable
 
 Windows keeps the running image and every loaded DLL mapped, so the process that swaps the files cannot be the

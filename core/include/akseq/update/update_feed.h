@@ -64,7 +64,11 @@ struct ReleaseInfo {
   std::uint64_t publishedUnix = 0;
   std::vector<ReleaseAsset> assets;
 
+  // The package for the platform this updater runs on. A release may list macOS and Windows archives in any
+  // order; a lone unlabelled zip is accepted for static feeds, while an archive labelled for another OS is not.
   [[nodiscard]] const ReleaseAsset* zipAsset() const;
+  // The `.sha256` belonging to `zipAsset()` by name, so a multi-platform release cannot pair a Windows zip with
+  // the macOS checksum merely because the checksum was listed first.
   [[nodiscard]] const ReleaseAsset* checksumAsset() const;
   [[nodiscard]] const ReleaseAsset* manifestAsset() const;
 };

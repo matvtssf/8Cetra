@@ -208,6 +208,57 @@ void testFeed() {
   check(windowsZip != nullptr && windowsZip->name == "payload.zip",
         "feed: a Windows path asset is named by its basename");
 
+  // A PUBLISHED RELEASE CARRIES BOTH PLATFORMS. GitHub returned the macOS archive first for v0.8.23, so a
+  // Windows updater that took the first `.zip` downloaded 8Cetra.app and failed unpacking a Qt framework
+  // symlink. The chosen package must be this platform's, and its checksum must be the matching `.sha256`.
+  const std::string multiPlatform = R"({
+    "tag_name": "v9.9.9",
+    "assets": [
+      {"name": "8Cetra-9.9.9-macos-x86_64.zip",
+       "browser_download_url": "https://example.invalid/8Cetra-9.9.9-macos-x86_64.zip",
+       "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+      {"name": "8Cetra-9.9.9-macos-x86_64.zip.sha256",
+       "browser_download_url": "https://example.invalid/8Cetra-9.9.9-macos-x86_64.zip.sha256"},
+      {"name": "8Cetra-9.9.9-win64.zip",
+       "browser_download_url": "https://example.invalid/8Cetra-9.9.9-win64.zip",
+       "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+      {"name": "8Cetra-9.9.9-win64.zip.sha256",
+       "browser_download_url": "https://example.invalid/8Cetra-9.9.9-win64.zip.sha256"},
+      {"name": "files.json",
+       "browser_download_url": "https://example.invalid/files.json"}
+    ]
+  })";
+  akseq::update::ReleaseInfo mixed;
+  check(akseq::update::parseReleaseFeed(multiPlatform, &mixed, &error),
+        "feed: a multi-platform release parses");
+  const akseq::update::ReleaseAsset* picked = mixed.zipAsset();
+  check(picked != nullptr, "feed: a platform package is chosen from both archives");
+#if defined(_WIN32)
+  check(picked != nullptr && picked->name == "8Cetra-9.9.9-win64.zip",
+        "feed: Windows picks the win64 archive even when macOS is listed first");
+#elif defined(__APPLE__)
+  check(picked != nullptr && picked->name == "8Cetra-9.9.9-macos-x86_64.zip",
+        "feed: macOS picks the macOS archive even when win64 is listed first");
+#endif
+  const akseq::update::ReleaseAsset* pickedChecksum = mixed.checksumAsset();
+  check(picked != nullptr && pickedChecksum != nullptr &&
+            pickedChecksum->name == picked->name + ".sha256",
+        "feed: the checksum belongs to the chosen package");
+
+#if defined(_WIN32)
+  const std::string macOnly = R"({
+    "tag_name": "v9.9.9",
+    "assets": [
+      {"name": "8Cetra-9.9.9-macos-x86_64.zip",
+       "browser_download_url": "https://example.invalid/8Cetra-9.9.9-macos-x86_64.zip"}
+    ]
+  })";
+  akseq::update::ReleaseInfo foreign;
+  check(akseq::update::parseReleaseFeed(macOnly, &foreign, &error),
+        "feed: a macOS-only release parses");
+  check(foreign.zipAsset() == nullptr, "feed: Windows refuses a macOS-only release package");
+#endif
+
   akseq::update::ReleaseInfo newer;
   check(akseq::update::parseReleaseFeed(github, &newer, &error), "feed: newer release re-parses");
   check(akseq::update::decideUpdate(current, newer, false, "") == akseq::update::UpdateDecision::Newer,
