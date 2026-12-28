@@ -85,9 +85,9 @@ renderer pitch modulation:
 * `--selftest-songlist-preview` — exit 0; the eight SoR preview cases cover
   SoR1 FM/DAC, SoR2 FM/DAC/PSG and SoR3 FM/DAC/PSG, each starting the original
   driver and producing non-zero audio at the output rate.
-* The development build opens each ROM with its original music listed and its
-  tracks present (SoR1 9 tracks incl. PSG/DAC, SoR2 9 tracks incl. PSG/DAC,
-  SoR3 5 FM tracks); the screenshots are under `scratch/sor_ref/`.
-
-The final user-facing check is the packaged `dist/8Cetra/8Cetra.exe` opening
-each of the three ROMs, not only the development executable.
+* The packaged `dist/8Cetra/8Cetra.exe` (clean commit `613861b5`) opens each
+  ROM with its original music listed, its tracks present and its loop region
+  shown: SoR1 9 tracks incl. PSG/DAC, SoR2 9 tracks incl. PSG/DAC, SoR3 5 FM
+  tracks.  Its full `--selftest-songlist-preview` exits 0 with all eight SoR
+  FM/PSG/DAC preview rows passing.  The screenshots are under
+  `scratch/sor_ref/`.
