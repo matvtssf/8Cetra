@@ -8,6 +8,28 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-12-28 (RELEASE 0.8.25 — SNES SPC EXPORT AFTER ARRANGE TO DRIVER):** Published `v0.8.25` = `69f59e4a`,
+notes `docs/releases/0.8.25.md`, <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.25>. The release ships the
+one code commit since v0.8.24 (`9d1adb8a`): fixing SNES SPC export after Arrange to Driver (FF4->FF6 and
+cross-driver arrangements) by tracking target bank image provenance, populating unmapped used programs, clearing
+stale source BRR/dir offsets on bank import, writing per-slot tuning/ADSR tables via `writeTargetSlotTables`,
+skipping FF4 GAIN->ADSR bake for non-FF4 banks, and supporting supplied-base/transcode fallbacks with regression
+tests in `testArrangedTargetBankExport()`. Windows users on 0.8.24 can update in-app via Help -> Check for Updates
+(0.8.23 and earlier still need one manual Windows ZIP install). The anonymous `releases/latest` returned v0.8.25
+with five assets; all five were downloaded again and matched both local files and GitHub's SHA-256 digests.
+Windows `8Cetra-0.8.25-win64.zip` is 27,147,848 B, SHA-256
+`a68e63d523e50b51905cda5fb6525cd7205d5e588eef990e9ec9ec2fa10e9a02`, 61 entries / 60 files / 24 library files,
+with a 59-entry `files.json` (9,814 B, SHA-256
+`f82ca47cb63bb49459ff0a9329cd87d02c2c54f42b1f7adef4cf2ffa7447ce2c`); macOS `8Cetra-0.8.25-macos-x86_64.zip` is
+33,749,414 B, SHA-256 `f0bd91414683f20acaf8b649fae021c8d5ce203ce2fadd982465610583eb97c7`, 111 entries / 71 files /
+24 library files, no legacy `banks/` copy. The Windows package passed all isolated checks (import audit, launch +
+screenshot, `--selftest-edit`, `--selftest-ui`, en/ja `--ui-strings` 497/497, instrument catalogue), reports
+`8Cetra 0.8.25`, and exported FF4 SPC -> FF6 Arrange to a 65,920 B `.spc` that reopened cleanly; the macOS bundle
+built on the Ventura VM reports 0.8.25 (binary and `Info.plist`), 497/497 UI strings in both locales, its
+instrument catalogue check passed and the zip passes `unzip -t`. The packaged Windows exe's live update check
+prints `package=.../8Cetra-0.8.25-win64.zip` and `decision=up-to-date` (exit 3) while the live asset order still
+lists macOS first. Full release record in `docs/146-self-update.md` section 8; tag `v0.8.25` at `69f59e4a`.
+
 **2026-12-27 (RELEASE 0.8.24 — STREETS OF RAGE 1-3, GENESIS FIXES, WINDOWS UPDATER FIX):** Published `v0.8.24`
 = `8d367970`, notes `docs/releases/0.8.24.md`, <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.24>. The
 release covers the 16 commits since v0.8.23: Streets of Rage 1-3 original-driver import with music/SFX catalogues,

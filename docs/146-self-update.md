@@ -445,6 +445,37 @@ https://api.github.com/repos/matvtssf/8Cetra/releases/latest` reports `decision=
 The VM was saved afterwards. The packaging fix `6d200147` (stage the exe through `%TEMP%` when the inherited
 Low Mandatory Integrity label defeats `icacls`) is what let this workspace produce the verified package.
 
+**Done for 0.8.25 (2026-12-28) — steps 1-4 ran; the GitHub release IS published with both platforms.**
+Step 1: `kPatch` 24→25 in `core/include/akseq/version.h` (`kString`/`kDisplayString` 0.8.25, `kStage` empty)
+with `docs/releases/0.8.25.md` as the changelog — the SNES SPC export fix after Arrange to Driver (`9d1adb8a`:
+FF4→FF6 and cross-driver arrangements, target ROM BRR transplant with provenance tracking, `writeTargetSlotTables`
+for FF6 `$1A00`/`$1A80`, FF4 `$FF00`, and FF5 `$1A00` slot tables, supplied-base/transcode fallbacks, and
+`testArrangedTargetBankExport()`). Step 2: the release-prep commit `69f59e4a` is on `origin/main`; tag `v0.8.25`
+points at `69f59e4a52388ec6db9e309ba2b865be9dcd791e`. Steps 3-4 ran as `tools/publish_release.ps1 -NotesFile
+docs/releases/0.8.25.md -MacPackage scratch/release-0.8.25/8Cetra-0.8.25-macos-x86_64.zip -UseExistingPackage`
+(after a clean `-DryRun`). The Windows package was built from `69f59e4a` with `tools/package_dist.ps1 -BuildDir
+build-ui -NoZip` (58 files, 58.7 MB, zero warnings in `ui/`; isolated checks: import audit, launch + screenshot,
+`--selftest-edit`, `--selftest-ui`, en/ja `--ui-strings` 497/497, instrument catalogue all PASS; `--version`
+prints `8Cetra 0.8.25`; end-to-end FF4 SPC → FF6 Arrange exported 65,920 B with 6 per-slot tuning/envelope entries
+and reopened cleanly). The release created `dist\8Cetra-0.8.25-win64.zip` (27,147,848 B, SHA-256
+`a68e63d523e50b51905cda5fb6525cd7205d5e588eef990e9ec9ec2fa10e9a02`; 61 entries / 60 files / 24 library files;
+59 manifest entries, `files.json` 9,814 B, SHA-256
+`f82ca47cb63bb49459ff0a9329cd87d02c2c54f42b1f7adef4cf2ffa7447ce2c`). The macOS package was built on the Ventura
+VM (12.7.6, x86_64, Apple Clang 14, Qt 6.7.3) from `69f59e4a` — reconfigure `cmake ~/build-mac` +
+`cmake --build ~/build-mac --target akseq-qt` 327/327 targets, then `sh tools/package_mac_release.sh`:
+`8Cetra.app` reports `8Cetra 0.8.25`, `Info.plist` 0.8.25, `--ui-strings` 497/497 in both locales, instrument
+catalogue from the bundle PASS, zip passes `unzip -t`. The zip is 33,749,414 B, SHA-256
+`f0bd91414683f20acaf8b649fae021c8d5ce203ce2fadd982465610583eb97c7` (111 entries / 71 files / 24 library files, no
+legacy `banks/` copy); it was transferred over mac_bridge in 3 MB base64 chunks to `scratch/release-0.8.25/` and
+the hash matched before upload; the VM was saved afterwards. The release is
+<https://github.com/matvtssf/8Cetra/releases/tag/v0.8.25>; the anonymous `releases/latest` returned `v0.8.25`
+(not draft, not prerelease) with five assets and a body exactly matching `docs/releases/0.8.25.md` (2,705 chars).
+All five assets were downloaded again anonymously and matched the local files and GitHub's `digest` field. The
+live v0.8.25 asset order still lists `8Cetra-0.8.25-macos-x86_64.zip` and its checksum before the Windows assets;
+the packaged `dist\8Cetra\8Cetra.exe --check-updates --update-source
+https://api.github.com/repos/matvtssf/8Cetra/releases/latest` reports `decision=up-to-date available=0.8.25` and
+`package=.../8Cetra-0.8.25-win64.zip` (exit 3).
+
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 
 The updater was proved on a real pair of builds, not just unit tests: **0.8.2 updated itself in place to 0.8.3**
