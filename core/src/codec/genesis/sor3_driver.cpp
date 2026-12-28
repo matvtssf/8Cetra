@@ -451,6 +451,11 @@ base::Result<driver::ImportedSong> importSor3DriverSound(
   file.header.sn76489Feedback = 9;
   file.header.sn76489ShiftWidth = 16;
   file.writes = machine.takeWrites();
+  if (runReport.looped && runReport.loopEndSample > runReport.loopStartSample) {
+    file.header.loopOffset = 1;
+    file.header.loopSamples =
+        static_cast<std::uint32_t>(runReport.loopEndSample - runReport.loopStartSample);
+  }
   if (report != nullptr) *report = runReport;
   GenesisImportOptions options;
   options.maxSeconds = maxSeconds;

@@ -77,7 +77,7 @@ thousands of fast pitch-change notes:
 loaders, music and effect playback, LFO event projection, loop capture and
 renderer pitch modulation:
 
-* `sor_driver` — 78/78 checks passed.
+* `sor_driver` — 80/80 checks passed.
 * `AKSEQ_SOR_SWEEP=music` — 79/79 rows imported with notes or DAC samples.
 * `AKSEQ_SOR_SWEEP=sfx` — 303/303 rows imported with notes or DAC samples.
 * `AKSEQ_SOR_LOOP=300` — full-song loop found for the first music row of every

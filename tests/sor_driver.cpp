@@ -431,6 +431,25 @@ int main() {
       check(report.fmRegisterWrites > 100 && report.psgRegisterWrites > 0,
             "SoR3 driver emitted YM2612 and PSG register writes");
     }
+    SorDriverRunReport loopReport;
+    auto loopSong = importSor3DriverSound(sor3, 0x100, 130.0, &loopReport);
+    check(loopSong.ok() && loopReport.looped,
+          "SoR3 music 0x100 captures its full-song loop by 130 s");
+    if (loopSong.ok() && loopReport.looped) {
+      int loopStarts = 0;
+      int loopAgains = 0;
+      for (const auto& track : loopSong.value.sequence.tracks) {
+        for (const auto& event : track.events) {
+          if (event.opcode == 0xC8) ++loopStarts;
+          if (event.opcode == 0xCA) ++loopAgains;
+        }
+      }
+      std::cout << "SoR3 0x100 loop: start=" << loopReport.loopStartSample
+                << " end=" << loopReport.loopEndSample
+                << " LoopStart=" << loopStarts << " LoopAgain=" << loopAgains << '\n';
+      check(loopStarts > 0 && loopAgains > 0,
+            "SoR3 full-song loop reaches the AKAO LoopStart/LoopAgain events");
+    }
     SorDriverRunReport lfoReport;
     auto lfoSong = importSor3DriverSound(sor3, 0x101, 4.0, &lfoReport);
     check(lfoSong.ok(), "SoR3 music 0x101 runs from the original driver: " + lfoSong.error.detail);
