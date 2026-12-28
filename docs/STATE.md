@@ -29,6 +29,16 @@ the AKAO semitone grid), NF3 periodic 442.3 -> 55.28/s (tone-3 period 0x100). NF
 still store shift-rate/8 pitch and the renderer still applies the ×8 phase scale; the two
 cancel. See docs/250 §250.10.
 
+**2026-12-27 (PSG VOLUME/MIX):** GenesisRenderer squared every PSG/sample channel gain
+(it copied `effectiveGain` into the per-sample smoothed envelope while also carrying it in
+`leftGain`), turning the SN76489's 2 dB volume steps into 4 dB steps, and PSG used an
+arbitrary 0.16 full-scale box against the YM2612's 14-bit full scale. The smoothed envelope
+is now a 0..1 fade only, and `psgBox` is 4608/8192 = 0.5625 (one SN76489 channel at volume
+0 against the YM2612's 14-bit clip; Picodrive's mix reference). `testPsgVolumeGain`:
+volume-0 left peak 0.397748, volume-6/volume-0 = 0.251969 for both tone and noise. Green
+Hill 4 s PSG/FM solo RMS = -5.4 dB (was -16.3 dB after only the double-gain fix), full-mix
+RMS 0.3923 -> 0.4313, peak 1.0. See docs/250 §250.11.
+
 **2026-12-27 (RELEASE 0.8.23 — MEGA DRIVE / 32X / SEGA CD, KONAMI SNES, DRUM EXPORT):** Published `v0.8.23`
 (tag moved to `ebb24e2d` for the packaging fix below), notes `docs/releases/0.8.23.md`,
 <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.23>. The repository is public and the anonymous

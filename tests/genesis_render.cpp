@@ -1732,6 +1732,88 @@ void testPsgNoiseTuning() {
             << " transitions/s\n";
 }
 
+// A PSG volume step is 2 dB (gain 10^(-2*step/20)); step 6 is -12 dB = 0.251. `effectiveGain` already carries
+// the track volume (the importer puts the chip's 4-bit attenuation there) into rt.leftGain/rightGain, so the
+// per-note smoothed envelope must be a 0..1 attack/release fade only. It used to copy effectiveGain as well,
+// squaring the channel gain (step 6 became -24 dB, step 12 -48 dB) — the "barely hear PSG tones and noise"
+// report. These rendered peaks pin the one-gain law for both a tone and the noise channel.
+void testPsgVolumeGain() {
+  const auto renderPeak = [](bool noise, int volume) {
+    akseq::codec::genesis::VgmFile file;
+    file.header.version = 0x171;
+    file.header.totalSamples = 15000;
+    file.header.sn76489Clock = 3579545;
+    file.header.sn76489Feedback = 9;
+    file.header.sn76489ShiftWidth = 16;
+    const auto psg = [&file](std::uint64_t at, std::uint8_t value) {
+      akseq::codec::genesis::VgmWrite write;
+      write.sample = at;
+      write.kind = akseq::codec::genesis::VgmWriteKind::Sn76489;
+      write.value = value;
+      file.writes.push_back(write);
+    };
+    psg(0, 0x9F);
+    psg(0, 0xBF);
+    psg(0, 0xDF);
+    psg(0, 0xFF);
+    if (noise) {
+      // NF3 white noise needs a tone-3 period; keep channel 3 (tone 2 on the chip) silent at volume 15.
+      psg(50, 0xC0);
+      psg(50, 0x10);  // period 0x100
+      psg(100, 0xE7);  // NF3, white noise
+      psg(100, static_cast<std::uint8_t>(0xF0 | (volume & 0x0F)));
+      psg(15000, 0xFF);
+    } else {
+      psg(50, 0x80);
+      psg(50, 0x10);  // channel 0 period 0x100
+      psg(100, static_cast<std::uint8_t>(0x90 | (volume & 0x0F)));
+      psg(15000, 0x9F);
+    }
+    akseq::codec::genesis::GenesisImportOptions options;
+    options.maxSeconds = 1.0;
+    auto imported = akseq::codec::genesis::importGenesisVgmFile(file, options, nullptr);
+    if (!imported.ok()) return 0.0;
+    akseq::hub::DocumentProjectionOptions projectionOptions;
+    projectionOptions.sourceDriver = "genesis";
+    auto projected = akseq::hub::projectDocument(imported.value.sequence, &imported.value.bank,
+                                                 projectionOptions);
+    if (!projected.projected) return 0.0;
+    akseq::play::GenesisRendererConfig config;
+    config.sampleRate = 44100;
+    config.oversample = 1;
+    config.targetDriver = "genesis";
+    akseq::play::GenesisRenderer renderer(config, imported.value.bank);
+    std::string error;
+    if (!renderer.configureFromPlan(akseq::play::scheduleFromHub(projected.score), &error)) return 0.0;
+    std::vector<float> left(4410, 0.0f);
+    std::vector<float> right(4410, 0.0f);
+    double peak = 0.0;
+    for (int chunk = 0; chunk < 2; ++chunk) {
+      renderer.render(left.data(), right.data(), left.size());
+      for (const float v : left) peak = std::max(peak, std::abs(static_cast<double>(v)));
+    }
+    return peak;
+  };
+  const double toneMax = renderPeak(false, 0);
+  const double tone6 = renderPeak(false, 6);
+  const double noiseMax = renderPeak(true, 0);
+  const double noise6 = renderPeak(true, 6);
+  // One PSG channel at volume 0 is 4608 against the YM2612's 14-bit 8192 full scale; centre-panned left is
+  // 0.5625 * 0.7071 = 0.398. The old 0.16 box produced 0.113 (about 11 dB low) even after the one-gain fix.
+  check(toneMax > 0.35 && toneMax < 0.45,
+        "PSG tone volume 0 sits at the SN76489/YM2612 hardware mix level (about 0.398 left)");
+  check(noiseMax > 0.35 && noiseMax < 0.45,
+        "PSG noise volume 0 sits at the SN76489/YM2612 hardware mix level (about 0.398 left)");
+  const double toneRatio = toneMax > 0.0 ? tone6 / toneMax : 0.0;
+  const double noiseRatio = noiseMax > 0.0 ? noise6 / noiseMax : 0.0;
+  check(toneRatio > 0.22 && toneRatio < 0.29,
+        "PSG tone volume 6 is -12 dB (0.251x) from volume 0, not squared to 0.063x");
+  check(noiseRatio > 0.22 && noiseRatio < 0.29,
+        "PSG noise volume 6 is -12 dB (0.251x) from volume 0, not squared to 0.063x");
+  std::cout << "PSG volume gain: tone max=" << toneMax << " step6/max=" << toneRatio
+            << "; noise max=" << noiseMax << " step6/max=" << noiseRatio << "\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1757,6 +1839,7 @@ int main() {
   testSonicLoopCaptures();
   testSn76489RegisterDecode();
   testPsgNoiseTuning();
+  testPsgVolumeGain();
   if (failures != 0) {
     std::cerr << failures << " genesis render check(s) failed\n";
     return 1;

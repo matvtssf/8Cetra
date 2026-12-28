@@ -792,7 +792,12 @@ struct GenesisRenderer::Impl {
     if (left == nullptr || right == nullptr) return;
     if (frames == 0) return;
     const double gainBox = 1.0 / 8192.0;
-    const double psgBox = 0.16;
+    // PSG full scale relative to the YM2612's 14-bit full scale. Picodrive's SN76496 core puts one PSG
+    // channel at volume 0 at MAX_OUTPUT/4 = 4608 and the YM2612 clip() at +-8191; the same mix reference
+    // makes one PSG channel 4608/8192 = 0.5625 of a full-scale FM channel. The old 0.16 box was another
+    // ~11 dB below that, which (with the squared channel gain fixed below) left PSG tones/noise barely
+    // audible under five FM voices.
+    const double psgBox = 4608.0 / 8192.0;
     const double egStep =
         chip::ym2612::kEgTickRateHz / static_cast<double>(std::max(1u, config.sampleRate));
     const double smoothOneMs = 1.0 - std::exp(-1.0 / (0.001 * static_cast<double>(std::max(1u, config.sampleRate))));
@@ -859,7 +864,11 @@ struct GenesisRenderer::Impl {
         if (rt.note.kind == config::GenesisVoiceKind::PsgTone ||
             rt.note.kind == config::GenesisVoiceKind::PsgNoise) {
           const double wave = psgSample(rt);
-          const double target = rt.psg.releasing ? 0.0 : effectiveGain(rt.note.trackIndex, rt.note.velocity);
+          // This is the attack/release FADE (0..1), not the channel gain: rt.leftGain/rightGain already carry
+          // effectiveGain(track volume * expression * velocity * mute). Multiplying effectiveGain in here too
+          // squared every PSG channel gain, turning the chip's 2 dB volume steps into 4 dB steps and making
+          // ordinary PSG levels (and the noise channel) almost inaudible.
+          const double target = rt.psg.releasing ? 0.0 : 1.0;
           rt.psg.smoothedGain += (target - rt.psg.smoothedGain) * smoothOneMs;
           if (rt.psg.releasing && rt.psg.smoothedGain < 1.0e-4) {
             rt.active = false;
@@ -871,7 +880,8 @@ struct GenesisRenderer::Impl {
           continue;
         }
         const double wave = sampleVoice(rt);
-        const double target = rt.sample.releasing ? 0.0 : effectiveGain(rt.note.trackIndex, rt.note.velocity);
+        // Same fade-only convention as PSG: the channel gain lives in rt.leftGain/rightGain, once.
+        const double target = rt.sample.releasing ? 0.0 : 1.0;
         rt.sample.smoothedGain += (target - rt.sample.smoothedGain) * smoothOneMs;
         if (rt.sample.releasing && rt.sample.smoothedGain < 1.0e-4) {
           rt.active = false;

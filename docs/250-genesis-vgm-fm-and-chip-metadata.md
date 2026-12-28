@@ -484,3 +484,28 @@ The stored /8 pitch convention for NF0..2 and the ×8 renderer phase scale are
 unchanged and cancel: the shift clock itself is correct (7040 Hz at key 81 is the
 nearest semitone to the hardware 6991.3 Hz, a 12-cent AKAO note-grid quantisation,
 not a rate error).
+
+## 250.11 PSG volume and mix level (2026-12-27)
+
+The user then reported "I can barely hear the PSG tones and noise". Two separate
+gain errors caused it:
+
+1. **Double channel gain.** `GenesisRenderer` put the track/velocity gain into each
+   slot's `leftGain`/`rightGain` (`updateSlotGains`), then the PSG and sample branches
+   also copied `effectiveGain` into their per-sample smoothed envelope and multiplied
+   by both. Every PSG and sample channel gain was therefore squared: the chip's
+   2 dB volume steps became 4 dB steps (volume 6 is 0.251, but 0.063 when squared;
+   volume 12 is 0.063, but 0.004 when squared). The smoothed envelope is now a 0..1
+   attack/release fade only; `leftGain` carries the channel gain exactly once.
+2. **PSG box level.** FM is normalised by `1/8192` (the 14-bit YM2612 output), but
+   PSG used an arbitrary `0.16` full-scale box. Picodrive's SN76496 core puts one
+   PSG channel at volume 0 at `MAX_OUTPUT/4 = 4608` against the YM2612's 14-bit clip
+   at 8191, so one PSG channel full-scale is `4608/8192 = 0.5625` of a full-scale
+   FM channel. The old box was about 11 dB low. `psgBox` is now 0.5625.
+
+`testPsgVolumeGain` pins both: a PSG tone and the noise channel at volume 0 peak at
+0.3977 in the left channel (0.5625 × pan 0.7071 ≈ 0.398), and volume 6 is 0.251969×
+volume 0 for both (the correct −12 dB step, not 0.0635×). Green Hill's 4 s render
+measures PSG solo RMS 0.1976 vs FM solo RMS 0.3670 (**−5.4 dB**, up from −16.3 dB
+after the one-gain fix alone), full-mix RMS 0.3923 → 0.4313, peak still 1.0; the
+`genesis_render` Green Hill line is rms=0.443159 peak=1 active=6.
