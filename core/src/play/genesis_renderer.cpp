@@ -119,7 +119,9 @@ struct PsgRuntime {
   double phase = 0.0;
   double frequency = 440.0;
   double noiseClock = 0.0;
-  std::uint16_t lfsr = 0x4000;
+  // Sega VDP's SN76489: a 16-bit shift register reset to 0x8000 by a noise-control write; white noise
+  // feedback taps are 0x0009 (bits 0 and 3), periodic noise rotates through bit 15.
+  std::uint16_t lfsr = 0x8000;
   bool noise = false;
   bool periodicNoise = false;
   double smoothedGain = 0.0;
@@ -486,7 +488,7 @@ struct GenesisRenderer::Impl {
       rt.psg.periodicNoise = (note.psgNoise & 4u) != 0;  // SN76489 bit 2 = white noise
       rt.psg.periodicNoise = !rt.psg.periodicNoise;
       rt.psg.noiseClock = 0.0;
-      rt.psg.lfsr = 0x4000;
+      rt.psg.lfsr = 0x8000;
       rt.psg.smoothedGain = 0.0;
       rt.psg.releasing = false;
     } else {
@@ -736,12 +738,15 @@ struct GenesisRenderer::Impl {
     psg.phase += dt * noiseScale;
     if (psg.phase >= 1.0) {
       psg.phase -= std::floor(psg.phase);
-      if (psg.periodicNoise) {
-        psg.lfsr ^= 1u;
-      } else {
-        const std::uint16_t bit = static_cast<std::uint16_t>((psg.lfsr & 1u) ^ ((psg.lfsr >> 1) & 1u));
-        psg.lfsr = static_cast<std::uint16_t>((psg.lfsr >> 1) | (bit << 14));
-      }
+      // The shift register is 16 bits. A periodic-noise write rotates it (one pulse every 16 shifts, so
+      // shift-rate/16); white noise feeds back the Sega VDP taps 0x0009 (bit 0 xor bit 3). The old code
+      // toggled bit 0 every shift for periodic noise, making it a square at shift-rate/2: three octaves
+      // (8x) too high on the periodic modes.
+      const unsigned feedback =
+          psg.periodicNoise
+              ? (psg.lfsr & 1u)
+              : ((psg.lfsr & 1u) ^ ((psg.lfsr >> 3) & 1u));
+      psg.lfsr = static_cast<std::uint16_t>((psg.lfsr >> 1) | ((feedback & 1u) << 15));
     }
     return (psg.lfsr & 1u) != 0 ? 1.0 : -1.0;
   }

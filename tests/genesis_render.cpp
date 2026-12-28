@@ -1624,6 +1624,114 @@ void testSn76489RegisterDecode() {
   }
 }
 
+// The SN76489 noise generator is a shift register, not a tone oscillator. NF 0..2 shift at clock/(512<<NF), NF=3
+// follows tone generator 3; the register is 16 bits wide and the Sega VDP PSG's white-noise taps are 0x0009.
+// "Periodic" mode (noise-control bit 2 = 0) rotates that 16-bit register, so its output is one pulse per SIXTEEN
+// shifts (shift-rate/16), not a bit that toggles on every shift (shift-rate/2, three octaves too high). These
+// two checks measure the RENDERED transition rate of a solo noise note; the old toggle produced ~8x the rate.
+void testPsgNoiseTuning() {
+  auto makeFile = [](std::uint8_t noiseControl, std::uint16_t tone3Period) {
+    akseq::codec::genesis::VgmFile file;
+    file.header.version = 0x171;
+    file.header.totalSamples = 22050;
+    file.header.sn76489Clock = 3579545;
+    file.header.sn76489Feedback = 9;
+    file.header.sn76489ShiftWidth = 16;
+    const auto psg = [&file](std::uint64_t at, std::uint8_t value) {
+      akseq::codec::genesis::VgmWrite write;
+      write.sample = at;
+      write.kind = akseq::codec::genesis::VgmWriteKind::Sn76489;
+      write.value = value;
+      file.writes.push_back(write);
+    };
+    psg(0, 0x9F);  // tone 0 volume off
+    psg(0, 0xBF);  // tone 1 volume off
+    psg(0, 0xDF);  // tone 2 (tone 3 on the chip) volume off
+    psg(0, 0xFF);  // noise volume off
+    if (tone3Period != 0) {
+      psg(50, 0xC0);  // tone 3 period low nibble 0
+      psg(50, static_cast<std::uint8_t>((tone3Period >> 4) & 0x3F));  // high six bits, bit 7 clear
+    }
+    psg(100, static_cast<std::uint8_t>(0xE0 | (noiseControl & 0x0F)));
+    psg(100, 0xF0);  // noise volume 0 = note on
+    psg(21000, 0xFF);  // noise off
+    return file;
+  };
+  struct Measurement {
+    double pitch = 0.0;
+    int noiseControl = -1;
+    int transitions = 0;
+    double rate = 0.0;
+    bool rendered = false;
+  };
+  const auto measure = [&makeFile](std::uint8_t noiseControl, std::uint16_t tone3Period) {
+    Measurement m;
+    auto file = makeFile(noiseControl, tone3Period);
+    akseq::codec::genesis::GenesisImportOptions options;
+    options.maxSeconds = 1.0;
+    auto imported = akseq::codec::genesis::importGenesisVgmFile(file, options, nullptr);
+    if (!imported.ok()) return m;
+    for (const auto& patch : imported.value.bank.genesisPatches) {
+      if (patch.kind == akseq::config::GenesisVoiceKind::PsgNoise) m.noiseControl = patch.psgNoiseControl;
+    }
+    akseq::hub::DocumentProjectionOptions projectionOptions;
+    projectionOptions.sourceDriver = "genesis";
+    auto projected = akseq::hub::projectDocument(imported.value.sequence, &imported.value.bank,
+                                                 projectionOptions);
+    if (!projected.projected) return m;
+    for (const auto& track : projected.score.tracks) {
+      for (const auto& note : track.notes) {
+        if (m.pitch == 0.0) m.pitch = note.pitch;
+      }
+    }
+    akseq::play::GenesisRendererConfig config;
+    config.sampleRate = 44100;
+    config.oversample = 1;
+    config.targetDriver = "genesis";
+    akseq::play::GenesisRenderer renderer(config, imported.value.bank);
+    std::string error;
+    if (!renderer.configureFromPlan(akseq::play::scheduleFromHub(projected.score), &error)) return m;
+    std::vector<float> left(1024, 0.0f);
+    std::vector<float> right(1024, 0.0f);
+    std::vector<float> mono;
+    for (int chunk = 0; chunk < 18; ++chunk) {
+      renderer.render(left.data(), right.data(), left.size());
+      mono.insert(mono.end(), left.begin(), left.end());
+    }
+    // Skip the first 20 ms (gain ramp); count sign changes over the steady noise.
+    int previous = 0;
+    const std::size_t skip = 882;
+    for (std::size_t i = skip; i < mono.size(); ++i) {
+      const int sign = mono[i] > 0.0f ? 1 : (mono[i] < 0.0f ? -1 : 0);
+      if (sign == 0) continue;
+      if (previous != 0 && sign != previous) ++m.transitions;
+      previous = sign;
+    }
+    const double seconds = static_cast<double>(mono.size() - skip) / 44100.0;
+    m.rate = seconds > 0.0 ? static_cast<double>(m.transitions) / seconds : 0.0;
+    m.rendered = true;
+    return m;
+  };
+  // NF0 periodic: shift clock = 3579545/512 = 6991.3 Hz. Stored at 1/8 pitch (key 81 => 880 Hz; the AKAO model's
+  // semitone grid), rendered phase x8 = 7040 Hz; periodic rotation emits one pulse per 16 shifts, so two sign
+  // changes per 440 Hz pulse cycle = 880 transitions/s. The old per-shift toggle gave 7040/s.
+  const Measurement nf0 = measure(0, 0);
+  check(nf0.rendered, "NF0 periodic noise renders");
+  check(nf0.noiseControl == 0, "NF0 periodic noise keeps its noise-control byte");
+  check(nf0.rate > 800.0 && nf0.rate < 960.0,
+        "NF0 periodic noise runs at the shift clock/16 (about 880 sign transitions/s), not shift clock/2");
+  // NF3 periodic follows tone 3: period 0x100 = 437.07 Hz; pulse = one per 16 shifts => 55 transitions/s
+  // at the semitone-quantised 440 Hz. The old toggle gave 880/s.
+  const Measurement nf3 = measure(3, 0x100);
+  check(nf3.rendered, "NF3 periodic noise renders");
+  check(nf3.noiseControl == 3, "NF3 periodic noise keeps its noise-control byte");
+  check(nf3.rate > 45.0 && nf3.rate < 70.0,
+        "NF3 periodic noise follows tone 3 at shift clock/16, not shift clock/2");
+  std::cout << "PSG noise tuning: NF0 periodic pitch=" << nf0.pitch << " rate=" << nf0.rate
+            << " transitions/s; NF3 periodic pitch=" << nf3.pitch << " rate=" << nf3.rate
+            << " transitions/s\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1648,6 +1756,7 @@ int main() {
   testSonicCdPcmOriginalDriver();
   testSonicLoopCaptures();
   testSn76489RegisterDecode();
+  testPsgNoiseTuning();
   if (failures != 0) {
     std::cerr << failures << " genesis render check(s) failed\n";
     return 1;

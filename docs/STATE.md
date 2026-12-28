@@ -20,6 +20,15 @@ their fast driver detune/modulation bends as slurred retunes (27/49 SFX; `0xA8` 
 attack in the renderer); `docs/250` §250.9 and `docs/251` §251.14 record the measurements. Core tests:
 `genesis_render` all checks passed, `envelope_matrix` 100/100.
 
+**2026-12-27 (PSG NOISE TUNING):** the SN76489 noise LFSR was a 15-bit 0/1 LFSR and its
+periodic mode toggled one bit per shift (a square at shift-rate/2). The Sega VDP PSG is a
+16-bit register reset to 0x8000; white noise feeds back taps 0x0009 (bit 0 XOR bit 3) and
+periodic noise rotates it (one pulse per 16 shifts). `testPsgNoiseTuning` measures the
+rendered transition rate: NF0 periodic 7040.9 -> 882 transitions/s (about 880 expected on
+the AKAO semitone grid), NF3 periodic 442.3 -> 55.28/s (tone-3 period 0x100). NF0..2
+still store shift-rate/8 pitch and the renderer still applies the ×8 phase scale; the two
+cancel. See docs/250 §250.10.
+
 **2026-12-27 (RELEASE 0.8.23 — MEGA DRIVE / 32X / SEGA CD, KONAMI SNES, DRUM EXPORT):** Published `v0.8.23`
 (tag moved to `ebb24e2d` for the packaging fix below), notes `docs/releases/0.8.23.md`,
 <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.23>. The repository is public and the anonymous

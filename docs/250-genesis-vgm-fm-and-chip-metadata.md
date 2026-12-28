@@ -463,3 +463,24 @@ steps spanning 33.00–105.00, and the Genesis renderer reports `planned=39 star
 ended=1` — one attack, all continuations retuning the same voice.  The regression
 `testSonic1SfxPitchBends` pins the note count, pitch steps, pitch span and the
 single-attack render path.
+
+## 250.10 SN76489 noise tuning (2026-12-27)
+
+The user asked to double-check the PSG noise tuning. The SN76489 noise generator is a 16-bit
+shift register: NF 0..2 shift at `clock/(512 << NF)` (6991.3 / 3495.6 / 1747.8 Hz at
+3.579545 MHz), NF=3 is shifted by tone generator 3's output frequency
+`clock/(32*period)`, and the noise-control bit 2 selects white noise (1) or periodic
+noise (0). The Sega VDP PSG's white-noise feedback taps are 0x0009 (bit 0 XOR bit 3) and
+periodic noise rotates the register, emitting one pulse every 16 shifts.
+
+`GenesisRenderer` was wrong on both details: it used a 15-bit LFSR with taps 0/1, and
+periodic noise toggled bit 0 on every shift — a square at shift-rate/2 instead of
+shift-rate/16, three octaves (8x) too high. `testPsgNoiseTuning` pins the rendered
+transition rate: NF0 periodic measured **7,040.9 transitions/s before, 882/s after**
+(the shift rate 6991.3/16 = 437 Hz pulse becomes 880/s on the AKAO semitone grid,
+key 81 = 880 Hz, ×8 = 7040 Hz); NF3 periodic with tone-3 period 0x100 measured
+**442.3/s before, 55.28/s after** (440/16 = 27.5 Hz pulse → 55 sign changes/s).
+The stored /8 pitch convention for NF0..2 and the ×8 renderer phase scale are
+unchanged and cancel: the shift clock itself is correct (7040 Hz at key 81 is the
+nearest semitone to the hardware 6991.3 Hz, a 12-cent AKAO note-grid quantisation,
+not a rate error).
