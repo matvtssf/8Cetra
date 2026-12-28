@@ -4,9 +4,9 @@ namespace akseq::version {
 
 inline constexpr int kMajor = 0;
 inline constexpr int kMinor = 8;
-inline constexpr int kPatch = 23;
-inline constexpr const char* kString = "0.8.23";
+inline constexpr int kPatch = 24;
+inline constexpr const char* kString = "0.8.24";
 inline constexpr const char* kStage = "";
-inline constexpr const char* kDisplayString = "0.8.23";
+inline constexpr const char* kDisplayString = "0.8.24";
 
 }  // namespace akseq::version

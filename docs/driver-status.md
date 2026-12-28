@@ -12,6 +12,7 @@ Updated 2026-12-20: Parasite Eve targets FF9 and Xenogears targets its own xgpsx
 Updated 2026-12-22: added Star Wars: Rogue Squadron (Factor 5 MusyX) under Nintendo 64.
 Updated 2026-12-23: added The Legend of Zelda: A Link to the Past (N-SPC ROM + 116 multi-voice SFX) and fixed Super Metroid / ALttP / SMW N-SPC tempo laws.
 Updated 2026-12-27: added the Sega Mega Drive / Sega CD / 32X family — Sonic 1/2/3 & Knuckles, Knuckles' Chaotix, Sonic CD ISO and Genesis VGM/VGZ — and the original-driver Streets of Rage 1–3 music/SFX catalogues with software/hardware LFO and PSG vibrato support. The 32X VU strip is 14 cells (6 FM + 4 PSG + 4 PWM).
+Updated 2026-12-27: fixed Streets of Rage 3's 60 Hz driver cadence and 10 kHz DAC rate, Genesis PSG noise/volume, SMPS slurs/SFX pitch bends, and driver pitch/volume automation.
 
 ## Sega Mega Drive / Sega CD / 32X
 

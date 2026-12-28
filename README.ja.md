@@ -24,12 +24,12 @@ NDS/Nitro 2SF、そして Impulse Tracker モジュールです。**8 はオク�
 
 ## ダウンロード
 
-**8Cetra 0.8.23** (2026-12-27 リリース)。リリースページから取得し、隣の `.sha256` で検証してください:
+**8Cetra 0.8.24** (2026-12-27 リリース)。リリースページから取得し、隣の `.sha256` で検証してください:
 
-- **Windows:** `8Cetra-0.8.23-win64.zip` (または `dist/8Cetra` のポータブルフォルダ) — 解凍して `8Cetra.exe` を実行してください (署名なしのため SmartScreen の警告が 1 回表示されます)。
-- **macOS (x86_64):** `8Cetra-0.8.23-macos-x86_64.zip` — 解凍して `8Cetra.app` を開いてください (未署名バンドルのため、初回は右クリック ▸ 開く)。
+- **Windows:** `8Cetra-0.8.24-win64.zip` (または `dist/8Cetra` のポータブルフォルダ) — 解凍して `8Cetra.exe` を実行してください (署名なしのため SmartScreen の警告が 1 回表示されます)。
+- **macOS (x86_64):** `8Cetra-0.8.24-macos-x86_64.zip` — 解凍して `8Cetra.app` を開いてください (未署名バンドルのため、初回は右クリック ▸ 開く)。
 
-リリースノート: [docs/releases/0.8.23.md](docs/releases/0.8.23.md)、自動更新 (Windows): ヘルプ ▸ Check for Updates (docs/146)。macOS 版には自動インストーラーがないため、更新は手動ダウンロードになります。
+リリースノート: [docs/releases/0.8.24.md](docs/releases/0.8.24.md)、自動更新 (Windows): ヘルプ ▸ Check for Updates (docs/146)。macOS 版には自動インストーラーがないため、更新は手動ダウンロードになります。
 
 ## バグ報告と機能リクエスト
 
@@ -58,7 +58,7 @@ SNES・NES・N64・メガドライブ/32X/セガCD・GameCube/Wii・PS1・PS2・
 
 | | |
 |---|---|
-| **読み込み** | PSF1 コンテナ、`_lib` チェーン、オーバーレイの平坦化、AKAO のデコード (PSX VERSION_1_0/2/3_1/3_2、SNES V1/V3/V4、NES FF1–FF3)、PlayStation ディスクイメージ (ISO9660 `.iso`/`.bin`/`.cue`/`.img`)、N64 Audioseq/MML (`.n64` ROM、`.miniusf`/USF セット)、メガドライブ / 32X ROM (`.md`/`.32x`: ゲーム自身の SMPS 68k/Z80 ドライバー、曲＋効果音カタログ、実 DAC サンプル)、Sonic CD `.iso` (SNCBNK バンク、元の SMPS-PCM ドライバーと PCM 効果音)、明示的な VGM/VGZ 取り込み、GameCube/Wii JAudio (GameCube ディスク: `.gcset`、展開済みツリー、ISO/GCM/RVZ)、PSF2/SPU2 (FFX)、2SF/SDAT (NDS)、SMD/WDS (Xenogears、Final Fantasy Tactics)、MIDI、Impulse Tracker、RSN/RAR/ZIP 形式 SPC アーカイブ、バイト単位で正確なラウンドトリップ |
+| **読み込み** | PSF1 コンテナ、`_lib` チェーン、オーバーレイの平坦化、AKAO のデコード (PSX VERSION_1_0/2/3_1/3_2、SNES V1/V3/V4、NES FF1–FF3)、PlayStation ディスクイメージ (ISO9660 `.iso`/`.bin`/`.cue`/`.img`)、N64 Audioseq/MML (`.n64` ROM、`.miniusf`/USF セット)、メガドライブ / 32X ROM (`.md`/`.32x`: ゲーム自身の SMPS・MUCOM・Mucom-MD・Ancient 68k/Z80 ドライバー — ソニック 1/2/3 & ナックルズ、カオティクス、ベア・ナックル 1–3 — 曲＋効果音カタログ、実 DAC サンプル)、Sonic CD `.iso` (SNCBNK バンク、元の SMPS-PCM ドライバーと PCM 効果音)、明示的な VGM/VGZ 取り込み、GameCube/Wii JAudio (GameCube ディスク: `.gcset`、展開済みツリー、ISO/GCM/RVZ)、PSF2/SPU2 (FFX)、2SF/SDAT (NDS)、SMD/WDS (Xenogears、Final Fantasy Tactics)、MIDI、Impulse Tracker、RSN/RAR/ZIP 形式 SPC アーカイブ、バイト単位で正確なラウンドトリップ |
 | **インポート** | FF4–FF6 は SNES ROM または `.spc` から、FF1–FF3 は NES ROM から、FF8/FF9 は各 PSF セットから、N64 は ROM または USF セットから、GameCube/Wii は展開済みツリー・`.gcset`・ディスクイメージから。さらに上記 **読み込み** の形式 |
 | **再生** | 選択中の出力ドライバ自身のエンジン — PS1 SPU、SNES S-DSP、NES 2A03、N64 RSP、GameCube DSP、PS2 SPU2、メガドライブ YM2612/PSG、セガCD RF5C164、32X PWM、あるいは NDS/IT のソフトウェアミキサ — と実サンプルバンク、曲ごとのテンポマップ、回数指定ループ、ビブラート、トレモロ、トラックごとのエコーとシーケンス自身のリバーブプリセット、ファイル自身が持つ `length` と `fade` |
 | **編集** | ノートをドラッグして音高を変更、端をドラッグして長さを変更、トラックまたは曲単位の移調、ノートの挿入と削除、拍子の変更、テンポの設定、無制限の undo/redo |

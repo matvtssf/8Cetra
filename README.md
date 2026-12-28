@@ -23,12 +23,12 @@ original bytes exactly, so an untouched song round-trips byte-for-byte.
 
 ## Download
 
-**8Cetra 0.8.23** (released 2026-12-27). Download from the release page and verify with the sibling `.sha256`:
+**8Cetra 0.8.24** (released 2026-12-27). Download from the release page and verify with the sibling `.sha256`:
 
-- **Windows:** `8Cetra-0.8.23-win64.zip` (or the portable folder in `dist/8Cetra`) — unzip and run `8Cetra.exe`. Portable, unsigned (Windows shows one SmartScreen warning on first run).
-- **macOS (x86_64):** `8Cetra-0.8.23-macos-x86_64.zip` — unzip and open `8Cetra.app` (unsigned bundle: right-click ▸ Open on first run).
+- **Windows:** `8Cetra-0.8.24-win64.zip` (or the portable folder in `dist/8Cetra`) — unzip and run `8Cetra.exe`. Portable, unsigned (Windows shows one SmartScreen warning on first run).
+- **macOS (x86_64):** `8Cetra-0.8.24-macos-x86_64.zip` — unzip and open `8Cetra.app` (unsigned bundle: right-click ▸ Open on first run).
 
-Release notes: [docs/releases/0.8.23.md](docs/releases/0.8.23.md); self-update (Windows): Help ▸ Check for Updates (docs/146). The macOS bundle has no in-app installer, so macOS updates are manual downloads.
+Release notes: [docs/releases/0.8.24.md](docs/releases/0.8.24.md); self-update (Windows): Help ▸ Check for Updates (docs/146). The macOS bundle has no in-app installer, so macOS updates are manual downloads.
 
 ## Help wanted: bug hunting
 
@@ -63,7 +63,7 @@ GameCube/Wii, PS1, PS2, NDS and tracker format listed. Each family's own referen
 
 | | |
 |---|---|
-| **Read** | PSF1 container, `_lib` chain, overlay flattening, AKAO decode (PSX VERSION_1_0/2/3_1/3_2, SNES V1/V3/V4, NES FF1–FF3), PlayStation disc images (ISO9660 `.iso`/`.bin`/`.cue`/`.img`: FF7 AKAO and TOSE SNTp discs open, and AKAO V1_0/V3.x, Sony SEQ+VAB and SNTp streams are detected on any disc), N64 Audioseq/MML (`.n64` ROM, `.miniusf`/USF set), Mega Drive / 32X ROMs (`.md`/`.32x`: the game's own SMPS 68k/Z80 driver, music + SFX catalogue, true DAC samples), Sonic CD `.iso` (SNCBNK banks, original SMPS-PCM driver and PCM SFX), explicit VGM/VGZ imports, GameCube/Wii JAudio (GameCube discs: `.gcset`, extracted tree, ISO/GCM/RVZ), PSF2/SPU2 (FFX), 2SF/SDAT (NDS), SMD/WDS (Xenogears, Final Fantasy Tactics), MIDI, Impulse Tracker, RSN/RAR/ZIP SPC archives, byte-exact round-trip |
+| **Read** | PSF1 container, `_lib` chain, overlay flattening, AKAO decode (PSX VERSION_1_0/2/3_1/3_2, SNES V1/V3/V4, NES FF1–FF3), PlayStation disc images (ISO9660 `.iso`/`.bin`/`.cue`/`.img`: FF7 AKAO and TOSE SNTp discs open, and AKAO V1_0/V3.x, Sony SEQ+VAB and SNTp streams are detected on any disc), N64 Audioseq/MML (`.n64` ROM, `.miniusf`/USF set), Mega Drive / 32X ROMs (`.md`/`.32x`: the game's own SMPS, MUCOM, Mucom-MD or Ancient 68k/Z80 driver — Sonic 1/2/3 & Knuckles, Chaotix and Streets of Rage 1–3 — music + SFX catalogue, true DAC samples), Sonic CD `.iso` (SNCBNK banks, original SMPS-PCM driver and PCM SFX), explicit VGM/VGZ imports, GameCube/Wii JAudio (GameCube discs: `.gcset`, extracted tree, ISO/GCM/RVZ), PSF2/SPU2 (FFX), 2SF/SDAT (NDS), SMD/WDS (Xenogears, Final Fantasy Tactics), MIDI, Impulse Tracker, RSN/RAR/ZIP SPC archives, byte-exact round-trip |
 | **Import** | FF4–FF6 from an SNES ROM or `.spc`, FF1–FF3 from an NES ROM, FF8/FF9 from their PSF sets, N64 from a ROM or a USF set, GameCube/Wii from an extracted tree, a `.gcset` or a disc image, plus the formats under **Read** |
 | **Play** | The selected output driver's own engine — PS1 SPU, SNES S-DSP, NES 2A03, N64 RSP, GameCube DSP, PS2 SPU2, Mega Drive YM2612/PSG, Sega CD RF5C164, 32X PWM, or the NDS/IT software mixer — with the real sample bank, per-song tempo map, counted loops, vibrato, tremolo, per-track echo and the sequence's own reverb preset, the file's own `length` and `fade` |
 | **Edit** | Drag a note to change pitch; drag its edge to change duration; transpose a track or the song; insert and delete notes; change the meter; set the tempo; unlimited undo/redo |
