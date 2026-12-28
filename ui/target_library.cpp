@@ -344,6 +344,9 @@ TargetLibraryChoice snesAkaoLibrary(std::string_view id, const TargetLibrarySear
   BankPtr bank;
   std::string detail;
   std::string ff5Title;
+  std::filesystem::path sourceImagePath;
+  std::string sourceImageKind;
+  bool sourceImageIsSuppliedBase = false;
   // WHY THE CARTRIDGE ROUTE DID NOT ANSWER. The fallback below used to overwrite `detail` with its own story,
   // so "the app-supplied export base" was the ONLY thing a user or a check could see even when a cartridge had
   // been found and its bank builder had refused with a precise reason. The FF4 -> FF6 arrangement report
@@ -385,6 +388,9 @@ TargetLibraryChoice snesAkaoLibrary(std::string_view id, const TargetLibrarySear
         id, rom, {}, songTitle.empty() ? nullptr : songTitle.c_str(), &buildDetail);
     if (built != nullptr && !built->empty()) {
       bank = std::move(built);
+      sourceImagePath = cartridge;
+      sourceImageKind = "rom";
+      sourceImageIsSuppliedBase = false;
       detail = "the " + target + " cartridge \"" + cartridge.filename().string() + "\", " +
                std::to_string(bank->articulationCount()) + " articulation(s)";
       if (!songTitle.empty()) {
@@ -405,6 +411,9 @@ TargetLibraryChoice snesAkaoLibrary(std::string_view id, const TargetLibrarySear
       BankPtr built = akseq::play::buildSnesAutoBankForImport({}, supplied, &buildDetail);
       if (built != nullptr && !built->empty()) {
         bank = std::move(built);
+        sourceImagePath.clear();
+        sourceImageKind = "spc";
+        sourceImageIsSuppliedBase = true;
         detail = "the app-supplied " + target + " export base (a complete reference .spc; " + buildDetail + ")";
         detail += " [cartridge candidate(s) read: " + std::to_string(cartridgesSeen) + "]";
         if (!cartridgeTried.empty()) {
@@ -446,6 +455,9 @@ TargetLibraryChoice snesAkaoLibrary(std::string_view id, const TargetLibrarySear
   }
   choice.detail = detail;
   choice.built = true;
+  choice.sourceImagePath = std::move(sourceImagePath);
+  choice.sourceImageKind = std::move(sourceImageKind);
+  choice.sourceImageIsSuppliedBase = sourceImageIsSuppliedBase;
   choice.offerConvertOriginal = true;
   return choice;
 }

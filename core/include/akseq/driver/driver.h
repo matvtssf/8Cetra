@@ -352,6 +352,11 @@ struct OutputRequest {
   // transcode that cannot be done FAILS the export with its reason; there is no target-library fallback and
   // the old "translate model programs onto the target snapshot's own DIR slots" path is not taken.
   bool transcodeSourceSamples = false;
+  // TRUE when the user arranged the song onto the TARGET driver's own sound library ("Arrange to Driver").
+  // Tells the SNES writers to carry the arranged target samples (transplanting from `sourceSampleImage`
+  // when the library came from the target ROM, translating to `sourceDirSlot` when it came from the
+  // supplied base snapshot, or transcoding via BRR if the user also imported an input sample into the bank).
+  bool arrangedTargetBank = false;
   // OPTIONAL: THE TARGET'S PROGRAM NUMBER FOR EACH PROGRAM IN THE MODEL. The SNES writers address the
   // base snapshot's OWN sample slots (FF4/FF5's sample-directory id, FF6's SRCN), while an import that
   // went through the mapping modal carries FF7 program numbers. The shell fills this with the reverse of

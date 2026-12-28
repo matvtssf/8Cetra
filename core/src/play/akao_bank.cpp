@@ -2391,6 +2391,8 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     // read; the export copies `lengthBytes` from `offset` verbatim rather than decoding and re-encoding.
     articulation.sourceBrrOffset = static_cast<std::uint32_t>(instrument.brrAt);
     articulation.sourceBrrLoop = instrument.loopBytes;
+    articulation.sourceTuningWord = instrument.tuning;
+    articulation.hasSourceTuningWord = true;
     // THE SNAPSHOT'S DIRECTORY SLOT for this sample, when there is a snapshot: the PS1 -> SNES SPC export keeps
     // the supplied snapshot's bank, so the sequence's program operands must name its DIR entries (the FF4 driver
     // spelling is the DIR index itself, i.e. 0x40+k for the song window). A cartridge-only bank has no directory,
@@ -2668,6 +2670,7 @@ std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8
 // at all. Changing the DEFAULT cannot move a row the song does load: those are all set from their own slot.
 std::vector<int> tuningUnityKey(static_cast<std::size_t>(snes::kFf5LibrarySampleCount), 69);
 std::vector<int> tuningFineCents(static_cast<std::size_t>(snes::kFf5LibrarySampleCount), 0);
+std::vector<std::uint16_t> tuningWords(static_cast<std::size_t>(snes::kFf5LibrarySampleCount), 0);
 std::vector<bool> tuningApplied(static_cast<std::size_t>(snes::kFf5LibrarySampleCount), false);
 std::size_t tuningSlotsUsed = 0;
 if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf5SlotMapRows) {
@@ -2682,6 +2685,7 @@ if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf
     akaoSnesTuningFromWord(slots[slot].tuning, unity, fine);
     tuningUnityKey[static_cast<std::size_t>(libIndex)] = unity;
     tuningFineCents[static_cast<std::size_t>(libIndex)] = fine;
+    tuningWords[static_cast<std::size_t>(libIndex)] = slots[slot].tuning;
     tuningApplied[static_cast<std::size_t>(libIndex)] = true;
     ++tuningSlotsUsed;
   }
@@ -3056,6 +3060,8 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
     // articulation keeps offset 0 and the cross-SNES export names the row instead of copying from offset 0.
     art.sourceBrrOffset = snes::kFf5LibrarySamples[i].romAddress;
     art.sourceBrrLoop = snes::kFf5LibrarySamples[i].loopOffset;
+    art.sourceTuningWord = tuningWords[static_cast<std::size_t>(i)];
+    art.hasSourceTuningWord = tuningApplied[static_cast<std::size_t>(i)];
     if (isLooped) {
       ++looped;
     }
@@ -3727,7 +3733,10 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     // one. `scratch/ff6/gau_audit.exe 5` prints the per-program comparison.
     int sampleUnityKey = 69;
     int sampleFineCents = 0;
-    akaoSnesTuningFromWord(snes::ff6SampleTuningWord(i), sampleUnityKey, sampleFineCents);
+    const std::uint16_t ff6TuningWord = snes::ff6SampleTuningWord(i);
+    akaoSnesTuningFromWord(ff6TuningWord, sampleUnityKey, sampleFineCents);
+    art.sourceTuningWord = ff6TuningWord;
+    art.hasSourceTuningWord = true;
     // ================================================================================================
     // THE STORED RATE'S OFFSET, WHICH IS NOW THE ONLY CORRECTION LEFT ON THIS ROW
     // ================================================================================================
@@ -4036,6 +4045,11 @@ ImportedArticulation importArticulationFromBank(AkaoBank& target, const AkaoBank
   target.sampleSize = static_cast<std::uint32_t>(target.samples.size());
 
   AkaoArticulation imported = sourceArt;
+  // The imported sample's bytes now live in `target.samples` at `imported.spuStart`, not in the target's
+  // source ROM/SPC image; clear the source-image location so an arranged export transcodes this row.
+  imported.sourceBrrOffset = 0;
+  imported.sourceBrrLoop = 0;
+  imported.sourceDirSlot = 0xFFFF;
   imported.spuStart = spuStart;
   imported.spuLoop =
       looped ? spuStart + static_cast<std::uint32_t>(encoded.loopBlock) * 16u : spuStart;

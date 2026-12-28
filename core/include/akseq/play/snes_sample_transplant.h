@@ -81,6 +81,11 @@ struct SnesTransplantOptions {
   // The most tracks the writer will carry (the S-DSP's eight voices). Programs used only by tracks beyond
   // this are not transplanted, because they are not written either.
   int maxTracks = 8;
+  // TRUE for arranged target-bank exports: also populate the target driver's per-slot tuning / envelope
+  // tables (FF6 `$1A00`/`$1A80`, FF4 `$FF00`, FF5 `$1A00`) for every transplanted slot so slots outside the
+  // base snapshot's original song window do not inherit `$FFFF` tuning or `0xFF/0xFF` instant-silence ADSR.
+  // Default false keeps existing cross-SNES and same-game ROM exports byte-identical to their base tables.
+  bool writeTargetSlotTables = false;
 };
 
 struct SnesTransplantResult {

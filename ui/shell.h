@@ -3075,6 +3075,9 @@ class MainWindow : public QMainWindow {
   std::string targetBankFallbackDetail_;
   bool targetBankModalOffered_ = false;
   bool targetBankMapApplied_ = false;
+  std::filesystem::path targetBankImagePath_;
+  std::string targetBankImageKind_;
+  bool targetBankImageIsSuppliedBase_ = false;
   std::vector<std::string> targetBankModalListing_;
   std::vector<std::string> targetBankImportLines_;
 

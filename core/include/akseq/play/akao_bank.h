@@ -182,6 +182,11 @@ struct AkaoArticulation {
   // The FF4 snapshot builder now resolves each record's cartridge id BY CONTENT
   // (`snes::ff4SampleIdForBrr`), so the id travels here and every sample-keyed join reads it.
   std::int16_t sourceSampleId = -1;
+  // RAW SNES PER-SAMPLE / PER-SLOT TUNING WORD when the builder read one (FF4: 8-bit `$FF00` byte in the
+  // low byte; FF5/FF6: 16-bit LE `$1A00` word). Used by arranged target-bank SPC exports so transplanted
+  // samples keep their hardware pitch instead of inheriting the base snapshot's `$FFFF` sentinel.
+  std::uint16_t sourceTuningWord = 0;
+  bool hasSourceTuningWord = false;
   // THE RATE THIS ARTICULATION'S SAMPLE BYTES ARE STORED AT, in Hz. 44100 (the SPU's own) for every bank
   // read out of a PSF image and for FF4's and FF5's builds, which resample to it.
   //

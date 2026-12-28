@@ -309,7 +309,9 @@ TargetBakeResult bakeFf6Sequence(const codec::akao::Sequence& sequence,
   // the shared rule writes it as explicit V4 ADSR field commands right after each $DC program change, so the
   // handler's table is overridden before the note starts.
   // PLACED BEFORE STEP 4 so the inserted events get their offsets renumbered with everything else.
-  if (sourceDriverId == "ff4") {
+  const bool sourceIsFf4Bank =
+      targetBank == nullptr || targetBank->sourceDriverId.empty() || targetBank->sourceDriverId == "ff4";
+  if (sourceDriverId == "ff4" && sourceIsFf4Bank) {
     const int adsrCommands = bakeFf4EnvelopesAsAdsr(baked, targetBank, report);
     if (adsrCommands > 0) {
       report.diagnostics.push_back(

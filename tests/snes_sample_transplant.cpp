@@ -47,6 +47,7 @@
 #include "akseq/codec/snes/akao_snes_v4_convert.h"  // Ff6ConvertOptions
 #include "akseq/codec/snes/akao_snes_v4_rom.h"      // decodeFf6RomSongToFf7
 #include "akseq/codec/snes/ff6_spc_encode.h"        // decodeFf6SpcToFf7
+#include "akseq/codec/snes/ff6_tuning_generated.h"  // ff6SampleTuningWord
 #include "akseq/codec/snes/snes_export_base.h"
 #include "akseq/codec/snes/snes_spc.h"
 #include "akseq/driver/driver.h"
@@ -2065,6 +2066,252 @@ void testChronoTriggerExports() {
   }
 }
 
+// =============================================================================
+// 6. ARRANGED TARGET-BANK EXPORTS (fixture-free + real-cartridge FF4 -> FF6)
+// =============================================================================
+void testArrangedTargetBankExport() {
+  const auto ff6Base = snes::suppliedSnesExportBase("ff6");
+  check(!ff6Base.empty(), "arranged target bank: supplied FF6 export base is missing");
+  if (ff6Base.empty()) return;
+
+  // (a) Fixture-free: arranged onto FF6 supplied base (no target ROM). Programs 64..67 (FF4-style) are mapped
+  //     onto the supplied base's real directory slots; encoded $DC operands must match those sourceDirSlots.
+  {
+    std::string bankDetail;
+    const std::shared_ptr<const akseq::play::AkaoBank> autoBank =
+        akseq::play::buildSnesAutoBankForImport({}, ff6Base, &bankDetail);
+    check(autoBank != nullptr && !autoBank->empty(),
+          "arranged target bank (supplied base): auto bank failed to build: " + bankDetail);
+    if (autoBank != nullptr && !autoBank->empty()) {
+      akseq::play::AkaoBank arrangedBank = *autoBank;
+      std::vector<std::size_t> validArts;
+      for (std::size_t i = 0; i < arrangedBank.articulations.size(); ++i) {
+        if (arrangedBank.articulations[i].sourceDirSlot != 0xFFFFu &&
+            arrangedBank.articulations[i].sourceDirSlot >= 8u &&
+            arrangedBank.articulations[i].sourceDirSlot <= 47u) {
+          validArts.push_back(i);
+        }
+      }
+      check(validArts.size() >= 4, "arranged target bank (supplied base): fewer than 4 DIR-slotted rows");
+      if (validArts.size() >= 4) {
+        const std::vector<int> srcPrograms = {64, 65, 66, 67};
+        arrangedBank.programMap.assign(128, -1);
+        std::set<int> expectedSlots;
+        for (std::size_t i = 0; i < srcPrograms.size(); ++i) {
+          arrangedBank.programMap[static_cast<std::size_t>(srcPrograms[i])] =
+              static_cast<std::int32_t>(validArts[i]);
+          expectedSlots.insert(static_cast<int>(arrangedBank.articulations[validArts[i]].sourceDirSlot));
+        }
+        const Sequence song = makeSequence(srcPrograms);
+        akseq::driver::OutputRequest request;
+        request.sequence = &song;
+        request.bank = &arrangedBank;
+        request.sourceDriverId = "ff4";
+        request.sourceGameId = "ff6";
+        request.driverBase = ff6Base;
+        request.arrangedTargetBank = true;
+        request.title = "FF4->FF6 arranged (supplied base)";
+        const akseq::driver::OutputDriver* writer = akseq::driver::outputDriverById("ff6");
+        check(writer != nullptr, "arranged target bank (supplied base): ff6 writer not registered");
+        if (writer != nullptr) {
+          auto encoded = writer->encode(request);
+          check(encoded.ok(), "arranged target bank (supplied base) encode failed: " + encoded.error.detail);
+          if (encoded.ok()) {
+            check(encoded.value.bytes.size() == snes::kSpcSnapshotSize,
+                  "arranged target bank (supplied base): output size is not 65920");
+            auto snap = snes::SpcSnapshot::fromBytes(encoded.value.bytes);
+            check(snap.ok(), "arranged target bank (supplied base): output is not a valid .spc");
+            if (snap.ok()) {
+              auto reread = snes::decodeFf6SpcToFf7(snap.value, snes::Ff6ConvertOptions{});
+              check(reread.ok(), "arranged target bank (supplied base): re-decode failed: " + reread.error.detail);
+              if (reread.ok()) {
+                std::set<int> actualSlots;
+                for (const auto& track : reread.value.tracks) {
+                  for (const auto& ev : track.events) {
+                    if (ev.opcode == 0xA1) actualSlots.insert(static_cast<int>(ev.raw[0]));
+                  }
+                }
+                check(actualSlots == expectedSlots,
+                      "arranged target bank (supplied base): emitted $DC operands do not match mapped sourceDirSlots");
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // (b) Fixture-free: writeTargetSlotTables writes FF6 $1A00 tuning and $1A80 (0xFF, 0xE0) ADSR.
+  {
+    auto sourceParsed = snes::SpcSnapshot::fromBytes(ff6Base);
+    check(sourceParsed.ok(), "arranged target tables: supplied FF6 base failed to parse");
+    if (sourceParsed.ok()) {
+      const auto srcAram = sourceParsed.value.aram();
+      akseq::play::AkaoBank bank;
+      bank.programMap.assign(128, -1);
+      const std::uint16_t kTestTune = 0x1234u;
+      const DirEntry entry = readDirEntry(sourceParsed.value, 32);
+      const std::vector<std::uint8_t> payload = walkBrr(srcAram, entry.start);
+      check(!payload.empty(), "arranged target tables: slot 32 BRR empty");
+      if (!payload.empty()) {
+        akseq::play::AkaoArticulation row;
+        row.sourceBrrOffset = static_cast<std::uint32_t>(snes::kSpcAramOffset) + entry.start;
+        row.sourceBrrBytes = static_cast<std::uint32_t>(payload.size());
+        row.sourceBrrLoop = (entry.loop > entry.start && entry.loop < entry.start + payload.size())
+                                ? static_cast<std::uint32_t>(entry.loop - entry.start)
+                                : 0u;
+        row.sourceTuningWord = kTestTune;
+        row.hasSourceTuningWord = true;
+        bank.articulations.push_back(row);
+        bank.programMap[64] = 0;
+
+        const Sequence song = makeSequence({64});
+        akseq::play::SnesTransplantOptions options;
+        options.targetDriverId = "ff6";
+        options.sourceGameId = "ff6";
+        options.sourceImage = ff6Base;
+        options.sourceImageKind = "spc";
+        options.sourceBank = &bank;
+        options.writeTargetSlotTables = true;
+        const auto tx = akseq::play::transplantSnesSamples(ff6Base, song, options);
+        check(tx.ok(), "arranged target tables: transplant failed: " + tx.error);
+        if (tx.ok()) {
+          const auto mapped = tx.programMap.find(64);
+          check(mapped != tx.programMap.end(), "arranged target tables: program 64 missing in map");
+          if (mapped != tx.programMap.end()) {
+            const int slot = mapped->second;
+            const std::uint16_t gotTune =
+                readU16(tx.baseSpc, static_cast<std::size_t>(snes::kSpcAramOffset) + 0x1A00u + 2u * slot);
+            const std::uint8_t gotA1 =
+                tx.baseSpc[static_cast<std::size_t>(snes::kSpcAramOffset) + 0x1A80u + 2u * slot];
+            const std::uint8_t gotA2 =
+                tx.baseSpc[static_cast<std::size_t>(snes::kSpcAramOffset) + 0x1A80u + 2u * slot + 1u];
+            check(gotTune == kTestTune, "arranged target tables: $1A00 tuning word mismatch");
+            check(gotA1 == 0xFFu && gotA2 == 0xE0u,
+                  "arranged target tables: $1A80 ADSR is not 0xFF/0xE0");
+          }
+        }
+      }
+    }
+  }
+
+  // (c) Real cartridges: FF4 song arranged onto FF6 ROM bank exports cleanly with FF6 ROM BRR + $1A00/$1A80.
+  std::vector<std::uint8_t> ff4Rom;
+  std::vector<std::uint8_t> ff6Rom;
+  if (readFile(std::string(AKSEQ_FF4_DIR) + "/Final Fantasy IV (Japan).sfc", &ff4Rom) &&
+      readFile(std::string(AKSEQ_FF6_DIR) + "/Final Fantasy VI (Japan).sfc", &ff6Rom)) {
+    snes::SnesConvertOptions convert;
+    convert.replaceSoundbank = true;
+    const auto ff4Model = snes::decodeSnesSongToFf7(ff4Rom, 1 /* Prologue */, convert);
+    std::string bankDetail;
+    const std::shared_ptr<const akseq::play::AkaoBank> ff6BankBase =
+        akseq::play::akaoSnesBankForImport("ff6", ff6Rom, {}, snes::kFf6RomSongs[0].title, &bankDetail);
+    check(ff4Model.ok() && ff6BankBase != nullptr,
+          "arranged FF4->FF6 ROM: decode/bank failed: " + ff4Model.error.detail + " " + bankDetail);
+    if (ff4Model.ok() && ff6BankBase != nullptr) {
+      akseq::play::AkaoBank mappedBank = *ff6BankBase;
+      // Map all used FF4 programs onto FF6 ROM articulations with known non-zero sourceBrrOffset.
+      std::vector<int> usedPrograms;
+      for (const auto& track : ff4Model.value.tracks) {
+        for (const auto& ev : track.events) {
+          if (ev.opcode == 0xA1) usedPrograms.push_back(static_cast<int>(ev.raw[0]));
+        }
+      }
+      std::sort(usedPrograms.begin(), usedPrograms.end());
+      usedPrograms.erase(std::unique(usedPrograms.begin(), usedPrograms.end()), usedPrograms.end());
+      std::vector<std::size_t> candidateArts;
+      for (std::size_t i = 0; i < mappedBank.articulations.size(); ++i) {
+        if (mappedBank.articulations[i].sourceBrrOffset > 0 &&
+            mappedBank.articulations[i].sourceBrrBytes >= 18u) {
+          candidateArts.push_back(i);
+        }
+      }
+      mappedBank.programMap.assign(128, -1);
+      for (std::size_t i = 0; i < usedPrograms.size() && i < candidateArts.size(); ++i) {
+        mappedBank.programMap[static_cast<std::size_t>(usedPrograms[i])] =
+            static_cast<std::int32_t>(candidateArts[i]);
+      }
+
+      akseq::driver::OutputRequest request;
+      request.sequence = &ff4Model.value;
+      request.bank = &mappedBank;
+      request.sourceDriverId = "ff4";
+      request.sourceGameId = "ff6";
+      request.sourceSampleImage = ff6Rom;
+      request.sourceSampleKind = "rom";
+      request.driverBase = ff6Base;
+      request.arrangedTargetBank = true;
+      request.title = "FF4->FF6 arranged (ROM)";
+      const akseq::driver::OutputDriver* writer = akseq::driver::outputDriverById("ff6");
+      if (writer != nullptr) {
+        auto encoded = writer->encode(request);
+        check(encoded.ok(), "arranged FF4->FF6 ROM encode failed: " + encoded.error.detail + "\n" +
+                                joinDiagnostics(encoded.value.report.diagnostics));
+        if (encoded.ok()) {
+          check(encoded.value.bytes.size() == snes::kSpcSnapshotSize,
+                "arranged FF4->FF6 ROM: output size is not 65920");
+          auto snap = snes::SpcSnapshot::fromBytes(encoded.value.bytes);
+          check(snap.ok(), "arranged FF4->FF6 ROM: output is not a valid .spc");
+          if (snap.ok()) {
+            const auto outAram = snap.value.aram();
+            akseq::play::TargetBakeResult baked =
+                akseq::play::bakeForTargetDriver(ff4Model.value,
+                                                 std::make_shared<const akseq::play::AkaoBank>(mappedBank),
+                                                 "ff6", "ff4");
+            akseq::play::SnesTransplantOptions txOpts;
+            txOpts.targetDriverId = "ff6";
+            txOpts.sourceGameId = "ff6";
+            txOpts.sourceImage = ff6Rom;
+            txOpts.sourceImageKind = "rom";
+            txOpts.sourceBank = &mappedBank;
+            txOpts.writeTargetSlotTables = true;
+            const auto tx = akseq::play::transplantSnesSamples(
+                ff6Base, baked.report.baked ? baked.sequence : ff4Model.value, txOpts);
+            check(tx.ok(), "arranged FF4->FF6 ROM transplant mirror failed: " + tx.error);
+            if (tx.ok()) {
+              for (const auto& sample : tx.samples) {
+                const DirEntry de = readDirEntry(snap.value, sample.targetSlot);
+                const bool brrMatch =
+                    static_cast<std::size_t>(de.start) + sample.bytes <= outAram.size() &&
+                    std::memcmp(outAram.data() + de.start, ff6Rom.data() + sample.sourceOffset,
+                                sample.bytes) == 0;
+                check(brrMatch, "arranged FF4->FF6 ROM: slot " + dec(sample.targetSlot) +
+                                    " does not hold FF6 ROM BRR bytes");
+                const std::size_t artIdx = mappedBank.articulationForProgram(sample.program);
+                const std::uint16_t expectedTune =
+                    mappedBank.articulations[artIdx].hasSourceTuningWord
+                        ? mappedBank.articulations[artIdx].sourceTuningWord
+                        : 0x0000u;
+                const std::uint16_t gotTune =
+                    readU16(outAram, 0x1A00u + 2u * static_cast<std::size_t>(sample.targetSlot));
+                const std::uint8_t gotA1 =
+                    outAram[0x1A80u + 2u * static_cast<std::size_t>(sample.targetSlot)];
+                const std::uint8_t gotA2 =
+                    outAram[0x1A80u + 2u * static_cast<std::size_t>(sample.targetSlot) + 1u];
+                check(gotTune == expectedTune,
+                      "arranged FF4->FF6 ROM: slot " + dec(sample.targetSlot) + " $1A00 tuning mismatch");
+                check(gotA1 == 0xFFu && gotA2 == 0xE0u,
+                      "arranged FF4->FF6 ROM: slot " + dec(sample.targetSlot) + " $1A80 ADSR is not 0xFF/0xE0");
+              }
+            }
+            auto reread = snes::decodeFf6SpcToFf7(snap.value, snes::Ff6ConvertOptions{});
+            check(reread.ok(), "arranged FF4->FF6 ROM: re-decode failed: " + reread.error.detail);
+            if (reread.ok()) {
+              std::size_t outNotes = 0;
+              for (const auto& t : reread.value.tracks) {
+                for (const auto& ev : t.events) {
+                  if (ev.category == Category::Note) ++outNotes;
+                }
+              }
+              check(outNotes > 0, "arranged FF4->FF6 ROM: re-decoded song has no notes");
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2076,6 +2323,7 @@ int main() {
   testSameGameExportUntouched();
   testRealCartridges();
   testChronoTriggerExports();
+  testArrangedTargetBankExport();
   // PS1 -> SNES program map: the model's FF7 programs must become the target snapshot's DIR slots. Gated on the
   // FF7 fixture set; when it is absent the section says so and the rest of the file still runs.
   bool ps1MapRan = false;

@@ -242,6 +242,7 @@ struct SourceSample {
   std::uint32_t length = 0;      // payload bytes, copied verbatim
   std::uint32_t loopOffset = 0;  // BRR byte offset of the loop start inside the payload
   bool loopRecorded = false;     // the source recorded where the loop begins
+  int bankArticulation = -1;     // source bank articulation index when resolved via bank
   std::string provenance;        // where it was read from, for the report
 };
 
@@ -313,6 +314,7 @@ BankResolution resolveViaBank(const SnesTransplantOptions& options, int program,
   out->length = row.sourceBrrBytes;
   out->loopOffset = row.sourceBrrLoop;
   out->loopRecorded = row.sourceBrrLoop > 0 && row.sourceBrrLoop < row.sourceBrrBytes;
+  out->bankArticulation = static_cast<int>(articulation);
   out->provenance = "the source bank's row for the program";
   result.resolved = true;
   return result;
@@ -720,6 +722,44 @@ SnesTransplantResult transplantSnesSamples(std::span<const std::uint8_t> targetB
     edited[entry + 3u] = static_cast<std::uint8_t>((sample.loopAddress >> 8) & 0xFFu);
   }
 
+  // For arranged target-bank exports, populate per-slot tuning / envelope tables so newly assigned slots
+  // do not inherit the base snapshot's `$FFFF` tuning or `0xFF/0xFF` (SR=31) instant-decay ADSR.
+  std::size_t targetTableEntriesWritten = 0;
+  if (options.writeTargetSlotTables && options.sourceBank != nullptr) {
+    for (const PlannedSample& sample : planned) {
+      if (sample.source.bankArticulation < 0 ||
+          static_cast<std::size_t>(sample.source.bankArticulation) >=
+              options.sourceBank->articulations.size()) {
+        continue;
+      }
+      const AkaoArticulation& art =
+          options.sourceBank->articulations[static_cast<std::size_t>(sample.source.bankArticulation)];
+      if (options.targetDriverId == "ff6") {
+        const std::uint16_t tune = art.hasSourceTuningWord ? art.sourceTuningWord : 0x0000u;
+        const std::size_t tuneAt = aramBase + 0x1A00u + 2u * static_cast<std::size_t>(sample.targetSlot);
+        edited[tuneAt] = static_cast<std::uint8_t>(tune & 0xFFu);
+        edited[tuneAt + 1u] = static_cast<std::uint8_t>((tune >> 8) & 0xFFu);
+        const std::size_t adsrAt = aramBase + 0x1A80u + 2u * static_cast<std::size_t>(sample.targetSlot);
+        edited[adsrAt] = 0xFFu;
+        edited[adsrAt + 1u] = 0xE0u;
+        ++targetTableEntriesWritten;
+      } else if (options.targetDriverId == "ff4") {
+        const std::uint8_t tune =
+            art.hasSourceTuningWord ? static_cast<std::uint8_t>(art.sourceTuningWord & 0xFFu) : 0x00u;
+        const std::size_t tuneAt = aramBase + 0xFF00u + static_cast<std::size_t>(sample.targetSlot);
+        edited[tuneAt] = tune;
+        ++targetTableEntriesWritten;
+      } else if (options.targetDriverId == "ff5") {
+        if (art.hasSourceTuningWord) {
+          const std::size_t tuneAt = aramBase + 0x1A00u + 2u * static_cast<std::size_t>(sample.targetSlot);
+          edited[tuneAt] = static_cast<std::uint8_t>(art.sourceTuningWord & 0xFFu);
+          edited[tuneAt + 1u] = static_cast<std::uint8_t>((art.sourceTuningWord >> 8) & 0xFFu);
+          ++targetTableEntriesWritten;
+        }
+      }
+    }
+  }
+
   // THE TARGET'S OWN SAMPLES, NOT JUST ITS BYTES. Every assignable slot the sequence did not name is pointed
   // at nothing once the base's song bank is partly overwritten: leaving a stale entry there would let a
   // program the song never writes still select one of the target game's samples (or a half-overwritten one).
@@ -843,6 +883,10 @@ SnesTransplantResult transplantSnesSamples(std::span<const std::uint8_t> targetB
                        facts.label + ", echo ring at " + aramText(layout->echoBase) + ", " +
                        dec(availableBytes) + " byte(s) usable for a bank";
     result.diagnostics.push_back(std::move(line));
+  }
+  if (targetTableEntriesWritten > 0) {
+    result.diagnostics.push_back("sample transplant tables: wrote " + dec(targetTableEntriesWritten) +
+                                 " per-slot tuning/envelope table entr(y/ies) for " + facts.label);
   }
 
   result.baseSpc = std::move(edited);

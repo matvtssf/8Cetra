@@ -66,6 +66,11 @@ struct TargetLibraryChoice {
   // WHY it was built or refused, in one printable sentence. Always non-empty.
   std::string detail;
   bool built = false;
+  // Provenance of the image that built `bank`, used by arranged SPC exports to locate original BRR bytes
+  // or know when the library came from the app-supplied base snapshot.
+  std::filesystem::path sourceImagePath;
+  std::string sourceImageKind;  // "rom", "spc", or empty
+  bool sourceImageIsSuppliedBase = false;
   // Whether the modal should offer "Convert Original" beside the mapping. TRUE for every output writer that
   // can carry a KEPT source bank through the conversion: the SNES AKAO writers (the used samples are
   // transcoded to BRR into the .spc snapshot), ff7 (the bank is spliced into the host image), ff9 (the

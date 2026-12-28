@@ -13686,76 +13686,108 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
   const bool sameSystem = driverId_ == targetId;
   const bool sourceIsSnesWriter = akseq::config::isSnesWriterDriverId(driverId_);
   const bool targetIsSnesWriter = akseq::config::isSnesWriterDriverId(targetId);
-  // A CONVERTED PS1 SESSION WRITES ITS OWN SAMPLE MANIFEST. "Convert Original" keeps the source bank, so the
-  // export must carry the USED source samples - decoded from PSX-ADPCM, resampled and encoded as BRR - into
-  // the target snapshot's directory (the transcode in `encodeSnesSnapshot`). It must NOT translate the
-  // model's programs onto the target snapshot's own library, which is what `rememberedSnesMapping_` does and
-  // what produced the "jumbled" file the user reported: 128 operands below 0x40 selected resident boot
-  // samples instead of the song's instruments.
-  const bool convertingSourceSamples =
-      sourceConvertActive_ && !sourceIsSnesWriter && targetIsSnesWriter && !sameSystem;
-  if (convertingSourceSamples) {
-    request.transcodeSourceSamples = true;
-    psfExportDetail_.push_back(
-        "spc export: CONVERT - only the USED " + driverId_ + " samples are decoded, resampled to 32 kHz and "
-        "encoded as BRR into the " + targetId + " snapshot's own directory; the target game's sample library "
-        "is not written");
-  } else {
-    // THE MODEL'S PROGRAM SPACE VS THE SNAPSHOT'S SAMPLE SLOTS (docs/87 §6). The converters keep the game's
-    // own program numbers when no mapping was applied — the normal import — but an import that went through
-    // the mapping modal carries FF7 program numbers while the SPC writer addresses the base's own sample
-    // slots. `rememberedSnesMapping_` is the modal's forward answer (source slot -> FF7 program), so the
-    // writer gets its INVERSE. A cross-system export (an FF7 song written with the FF5 driver) has no such
-    // mapping and says so: the snapshot's slots then receive numbers chosen against another bank.
-    for (const auto& [sourceSlot, mappedProgram] : rememberedSnesMapping_) {
-      request.programMap[mappedProgram] = sourceSlot;
-    }
-  }
-  // SAME-GAME BUT FROM A CARTRIDGE (the user's "importing from FF4 and then exporting back out to FF4"):
-  // the writer's base is 8Cetra's supplied reference snapshot of ANOTHER song of that game, so its sample
-  // bank is not this song's (measured before this: of the Final Battle's 7 used samples only 1 was present,
-  // and 6 slots played the reference base's samples). The used source samples are therefore transplanted
-  // from the cartridge into the target game's snapshot too. A same-game `.spc`/snapshot import needs no
-  // transplant: there the loaded snapshot IS the song's own document and the writer copies it untouched,
-  // which is the byte-identity contract the ff4/ff5 free-space and sample-byte gates keep.
-  const bool sameGameRomSource = sameSystem && sourceIsSnesWriter && !romBytes_.empty();
-  if ((sourceIsSnesWriter && targetIsSnesWriter && !sameSystem) || sameGameRomSource) {
-    if (!romBytes_.empty()) {
-      request.sourceSampleImage = std::span<const std::uint8_t>(romBytes_.data(), romBytes_.size());
-      request.sourceSampleKind = "rom";
-    } else if (!sourceSpcBytes_.empty()) {
-      request.sourceSampleImage = std::span<const std::uint8_t>(sourceSpcBytes_.data(), sourceSpcBytes_.size());
-      request.sourceSampleKind = "spc";
-    } else {
-      // NO SOURCE IMAGE, NO TRANSPLANT. Say it and stop: shipping the target game's samples in place of the
-      // source's is the exact silent substitution this rule exists to prevent.
-      if (error != nullptr) {
-        *error = QStringLiteral("SPC export: the %1 song's own sample image is not loaded, so the %2 "
-                                "driver's snapshot cannot carry its samples (open the source ROM/snapshot "
-                                "in this session and export again)")
-                     .arg(QString::fromStdString(driverId_), driverId);
+  std::vector<std::uint8_t> arrangedTargetImageBytes;
+  const bool arrangedToTarget = targetBankMapApplied_ && !sourceConvertActive_ && targetIsSnesWriter;
+  if (arrangedToTarget) {
+    request.arrangedTargetBank = true;
+    request.sourceGameId = targetId;
+    std::filesystem::path targetImgPath = targetBankImagePath_;
+    std::string targetImgKind = targetBankImageKind_;
+    bool targetImgIsSupplied = targetBankImageIsSuppliedBase_;
+    if (targetImgPath.empty() && !targetImgIsSupplied) {
+      const akseq::ui::TargetLibraryChoice resolved = targetBankForMapping(targetId);
+      if (resolved.built) {
+        targetImgPath = resolved.sourceImagePath;
+        targetImgKind = resolved.sourceImageKind;
+        targetImgIsSupplied = resolved.sourceImageIsSuppliedBase;
       }
-      return false;
     }
-    request.sourceGameId = driverId_;
-    char transplantLine[320];
-    std::snprintf(transplantLine, sizeof(transplantLine),
-                  "spc export: %s sample transplant: source %s (%s image, %zu byte(s)) -> target %s; "
-                  "the writer copies only the USED samples' original BRR bytes and refuses rather than "
-                  "substituting the target library",
-                  sameSystem ? "same-game ROM" : "cross-SNES", driverId_.c_str(),
-                  request.sourceSampleKind.c_str(), request.sourceSampleImage.size(), targetId.c_str());
-    psfExportDetail_.push_back(transplantLine);
-  }
-  if (!sameSystem && !(sourceIsSnesWriter && targetIsSnesWriter) && !convertingSourceSamples) {
-    // A PS1 -> SNES export writes the model's (mapped) programs into the TARGET snapshot's own slots, so the
-    // cross-bank mismatch really is possible there. A SNES -> SNES export does NOT: the writer transplants the
-    // used source samples and re-addresses every program (the "cross-SNES sample transplant" line above), so
-    // the old warning would describe the defect the transplant removes. A CONVERTED export is the third case:
-    // it writes its own sample bank and its own program map, so the warning does not describe it either.
-    psfExportDetail_.push_back(
-        "spc export: this song came from '" + driverId_ + "' and is being written by the '" + targetId +
-        "' driver; the snapshot's sample slots may not match another bank's instruments (docs/87 §6)");
+    if (!targetImgPath.empty() && !targetImgIsSupplied &&
+        akseq::play::readFileBytes(targetImgPath, arrangedTargetImageBytes) &&
+        !arrangedTargetImageBytes.empty()) {
+      request.sourceSampleImage =
+          std::span<const std::uint8_t>(arrangedTargetImageBytes.data(), arrangedTargetImageBytes.size());
+      request.sourceSampleKind = targetImgKind;
+      psfExportDetail_.push_back(
+          "spc export: arranged target bank (" + targetId + " " + targetImgKind +
+          " image); exporting the arranged " + targetId + " samples into the " + targetId + " snapshot");
+    } else {
+      psfExportDetail_.push_back(
+          "spc export: arranged target bank (" + targetId +
+          " supplied base); mapping arranged programs onto the base snapshot's sample slots");
+    }
+  } else {
+    // A CONVERTED PS1 SESSION WRITES ITS OWN SAMPLE MANIFEST. "Convert Original" keeps the source bank, so the
+    // export must carry the USED source samples - decoded from PSX-ADPCM, resampled and encoded as BRR - into
+    // the target snapshot's directory (the transcode in `encodeSnesSnapshot`). It must NOT translate the
+    // model's programs onto the target snapshot's own library, which is what `rememberedSnesMapping_` does and
+    // what produced the "jumbled" file the user reported: 128 operands below 0x40 selected resident boot
+    // samples instead of the song's instruments.
+    const bool convertingSourceSamples =
+        sourceConvertActive_ && !sourceIsSnesWriter && targetIsSnesWriter && !sameSystem;
+    if (convertingSourceSamples) {
+      request.transcodeSourceSamples = true;
+      psfExportDetail_.push_back(
+          "spc export: CONVERT - only the USED " + driverId_ + " samples are decoded, resampled to 32 kHz and "
+          "encoded as BRR into the " + targetId + " snapshot's own directory; the target game's sample library "
+          "is not written");
+    } else {
+      // THE MODEL'S PROGRAM SPACE VS THE SNAPSHOT'S SAMPLE SLOTS (docs/87 §6). The converters keep the game's
+      // own program numbers when no mapping was applied — the normal import — but an import that went through
+      // the mapping modal carries FF7 program numbers while the SPC writer addresses the base's own sample
+      // slots. `rememberedSnesMapping_` is the modal's forward answer (source slot -> FF7 program), so the
+      // writer gets its INVERSE. A cross-system export (an FF7 song written with the FF5 driver) has no such
+      // mapping and says so: the snapshot's slots then receive numbers chosen against another bank.
+      for (const auto& [sourceSlot, mappedProgram] : rememberedSnesMapping_) {
+        request.programMap[mappedProgram] = sourceSlot;
+      }
+    }
+    // SAME-GAME BUT FROM A CARTRIDGE (the user's "importing from FF4 and then exporting back out to FF4"):
+    // the writer's base is 8Cetra's supplied reference snapshot of ANOTHER song of that game, so its sample
+    // bank is not this song's (measured before this: of the Final Battle's 7 used samples only 1 was present,
+    // and 6 slots played the reference base's samples). The used source samples are therefore transplanted
+    // from the cartridge into the target game's snapshot too. A same-game `.spc`/snapshot import needs no
+    // transplant: there the loaded snapshot IS the song's own document and the writer copies it untouched,
+    // which is the byte-identity contract the ff4/ff5 free-space and sample-byte gates keep.
+    const bool sameGameRomSource = sameSystem && sourceIsSnesWriter && !romBytes_.empty();
+    if ((sourceIsSnesWriter && targetIsSnesWriter && !sameSystem) || sameGameRomSource) {
+      if (!romBytes_.empty()) {
+        request.sourceSampleImage = std::span<const std::uint8_t>(romBytes_.data(), romBytes_.size());
+        request.sourceSampleKind = "rom";
+      } else if (!sourceSpcBytes_.empty()) {
+        request.sourceSampleImage = std::span<const std::uint8_t>(sourceSpcBytes_.data(), sourceSpcBytes_.size());
+        request.sourceSampleKind = "spc";
+      } else {
+        // NO SOURCE IMAGE, NO TRANSPLANT. Say it and stop: shipping the target game's samples in place of the
+        // source's is the exact silent substitution this rule exists to prevent.
+        if (error != nullptr) {
+          *error = QStringLiteral("SPC export: the %1 song's own sample image is not loaded, so the %2 "
+                                  "driver's snapshot cannot carry its samples (open the source ROM/snapshot "
+                                  "in this session and export again)")
+                       .arg(QString::fromStdString(driverId_), driverId);
+        }
+        return false;
+      }
+      request.sourceGameId = driverId_;
+      char transplantLine[320];
+      std::snprintf(transplantLine, sizeof(transplantLine),
+                    "spc export: %s sample transplant: source %s (%s image, %zu byte(s)) -> target %s; "
+                    "the writer copies only the USED samples' original BRR bytes and refuses rather than "
+                    "substituting the target library",
+                    sameSystem ? "same-game ROM" : "cross-SNES", driverId_.c_str(),
+                    request.sourceSampleKind.c_str(), request.sourceSampleImage.size(), targetId.c_str());
+      psfExportDetail_.push_back(transplantLine);
+    }
+    if (!sameSystem && !(sourceIsSnesWriter && targetIsSnesWriter) && !convertingSourceSamples) {
+      // A PS1 -> SNES export writes the model's (mapped) programs into the TARGET snapshot's own slots, so the
+      // cross-bank mismatch really is possible there. A SNES -> SNES export does NOT: the writer transplants the
+      // used source samples and re-addresses every program (the "cross-SNES sample transplant" line above), so
+      // the old warning would describe the defect the transplant removes. A CONVERTED export is the third case:
+      // it writes its own sample bank and its own program map, so the warning does not describe it either.
+      psfExportDetail_.push_back(
+          "spc export: this song came from '" + driverId_ + "' and is being written by the '" + targetId +
+          "' driver; the snapshot's sample slots may not match another bank's instruments (docs/87 §6)");
+    }
   }
   if (!driver->canEncode(request)) {
     if (error != nullptr) {
@@ -16779,6 +16811,14 @@ void MainWindow::onDriverChange(const QString& driverId) {
   convertedTargetDriverId_.clear();
   convertedBankSummary_.clear();
   convertedBankDrumRows_ = 0;
+  if (picked == driverId_) {
+    targetBankMapApplied_ = false;
+    targetBankImagePath_.clear();
+    targetBankImageKind_.clear();
+    targetBankImageIsSuppliedBase_ = false;
+    targetBankPlaybackOverride_.reset();
+    mappedTargetArticulations_.clear();
+  }
   const akseq::config::MusicSystemDriver* known = akseq::config::driverById(picked);
   if (known == nullptr || known->status != akseq::config::DriverStatus::Current) return;
   // EVERY ENTRY THE DIALOG CAN OFFER IS PLAYABLE (`driver_change_dialog.h` offers only `Current` rows), so
@@ -36730,6 +36770,9 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
   targetBankAutoAttempted_ = true;
   targetBankModalOffered_ = false;
   targetBankMapApplied_ = false;
+  targetBankImagePath_.clear();
+  targetBankImageKind_.clear();
+  targetBankImageIsSuppliedBase_ = false;
   targetBankModalListing_.clear();
   targetBankImportLines_.clear();
   targetBankPlaybackOverride_.reset();
@@ -36905,6 +36948,23 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
         "FAIL: the modal's answer mapped no row, so nothing would play through the target's samples";
     return false;
   }
+  // Fill any remaining used program that was not explicitly in `mapping` with the bank's own resolution
+  // so downstream exporters (`transplantSnesSamples`) see the exact articulation playback already sounds.
+  if (targetArticulations > 0) {
+    for (const int usedProgram : programsUsedBySequence()) {
+      if (usedProgram < 0) continue;
+      if (static_cast<std::size_t>(usedProgram) < playbackBank->programMap.size() &&
+          playbackBank->programMap[static_cast<std::size_t>(usedProgram)] >= 0) {
+        continue;
+      }
+      const std::size_t resolved = playbackBank->articulationForProgram(usedProgram);
+      if (resolved >= targetArticulations) continue;
+      if (playbackBank->programMap.size() <= static_cast<std::size_t>(usedProgram)) {
+        playbackBank->programMap.resize(static_cast<std::size_t>(usedProgram) + 1, -1);
+      }
+      playbackBank->programMap[static_cast<std::size_t>(usedProgram)] = static_cast<std::int32_t>(resolved);
+    }
+  }
   if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
     const akseq::hub::AdaptationAnalysis preArrangeAnalysis =
         akseq::hub::analyzeAdaptation(sessionHubScore_, playbackBank.get(), target);
@@ -36991,6 +37051,9 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
   applyMixer();
   applyMuteSolo();
   targetBankMapApplied_ = true;
+  targetBankImagePath_ = choice.sourceImagePath;
+  targetBankImageKind_ = choice.sourceImageKind;
+  targetBankImageIsSuppliedBase_ = choice.sourceImageIsSuppliedBase;
   char summary[704];
   std::snprintf(summary, sizeof(summary),
                 "applied (%s): %s -> %s; %zu row(s) mapped onto the target library's own articulations, "
@@ -37870,6 +37933,9 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
   // not translate programs through `rememberedSnesMapping_` (the transcode writes its own map, and the
   // PSX/PS2 writers carry the kept bank's own program space).
   targetBankMapApplied_ = false;
+  targetBankImagePath_.clear();
+  targetBankImageKind_.clear();
+  targetBankImageIsSuppliedBase_ = false;
   targetBankPlaybackOverride_.reset();
   mappedTargetArticulations_.clear();
   targetBankModalOffered_ = false;
@@ -43911,6 +43977,12 @@ void MainWindow::clearLoadedDocument() {
   // ...and with no document there is no "samples came from this file" claim either.
   psfSelfContained_ = false;
   hexNeedsRefresh_ = true;
+  targetBankMapApplied_ = false;
+  targetBankImagePath_.clear();
+  targetBankImageKind_.clear();
+  targetBankImageIsSuppliedBase_ = false;
+  targetBankPlaybackOverride_.reset();
+  mappedTargetArticulations_.clear();
 }
 
 // THE STATUS-BAR NOTICE FOR A SONG OPENED FROM ONE FILE (docs/108). Shown while the loaded document's
