@@ -20,8 +20,8 @@ body:
     id: version
     attributes:
       label: 8Cetra version
-      description: "Help > About 8Cetra shows it, for example 0.8.24. A report without a version usually cannot be reproduced."
-      placeholder: "0.8.24"
+      description: "Help > About 8Cetra shows it, for example 0.8.25. A report without a version usually cannot be reproduced."
+      placeholder: "0.8.25"
     validations:
       required: true
 
