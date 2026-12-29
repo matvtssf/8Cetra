@@ -119,6 +119,8 @@ struct FmRuntime {
   std::uint8_t block = 0;
   std::int32_t fbPrev[2] = {0, 0};
   std::int32_t memory = 0;
+  std::int32_t prevSample = 0;
+  std::int32_t curSample = 0;
   double lfoPhase = 0.0;
   double lfoHz = 0.0;
   double vibratoPhase = 0.0;
@@ -194,8 +196,9 @@ struct SlotRuntime {
   double slideStartPitch = 60.0;
   double slideBasePitch = 60.0;
   double slideFactor = 1.0;
-  double leftGain = 0.70710678;
-  double rightGain = 0.70710678;
+  double channelGain = 1.0;
+  double leftPan = 1.0;
+  double rightPan = 1.0;
 };
 
 struct TempoSegment {
@@ -232,7 +235,8 @@ struct GenesisRenderer::Impl {
   std::uint64_t serial = 1;
   std::uint64_t mutedMask = 0;
   std::int32_t lengthTicks = 0;
-  double egPhase = 0.0;
+  double ymPhase = 0.0;
+  int ymEgDiv = 0;
   std::uint32_t egCounter = 0;
   bool suppressStarts = false;
   RendererStatus counters{};
@@ -355,7 +359,8 @@ struct GenesisRenderer::Impl {
     runtime = {};
     cursor = {};
     frame = 0;
-    egPhase = 0.0;
+    ymPhase = 0.0;
+    ymEgDiv = 0;
     egCounter = 0;
     suppressStarts = false;
     counters = {};
@@ -419,11 +424,10 @@ struct GenesisRenderer::Impl {
 
   void updateSlotGains(int slot) noexcept {
     SlotRuntime& rt = runtime[static_cast<std::size_t>(slot)];
-    const double gain = effectiveGain(rt.note.trackIndex, rt.note.velocity);
+    rt.channelGain = effectiveGain(rt.note.trackIndex, rt.note.velocity);
     const double pan = effectivePan(rt.note.trackIndex);
-    const double theta = (pan + 1.0) * kPi * 0.25;
-    rt.leftGain = std::cos(theta) * gain;
-    rt.rightGain = std::sin(theta) * gain;
+    rt.leftPan = std::clamp(1.0 - pan, 0.0, 1.0);
+    rt.rightPan = std::clamp(1.0 + pan, 0.0, 1.0);
   }
 
   config::FmPatch resolveFm(int row, int trackIndex) const {
@@ -451,10 +455,12 @@ struct GenesisRenderer::Impl {
   void setFmFrequency(FmRuntime& fm, double pitch) {
     const double hz = midiToHz(pitch);
     const double value = hz * 1048576.0 / kYmNativeRate;
-    int block = 0;
-    if (value > 0.0) block = static_cast<int>(std::floor(std::log2(value))) - 8;
-    block = std::clamp(block, 0, 7);
+    int block = std::clamp(static_cast<int>(std::floor(pitch / 12.0)) - 1, 0, 7);
     double fnumDouble = value / std::ldexp(1.0, block - 1);
+    while (fnumDouble > 2047.0 && block < 7) {
+      ++block;
+      fnumDouble *= 0.5;
+    }
     if (!std::isfinite(fnumDouble)) fnumDouble = 0.0;
     fm.fnum = static_cast<std::uint16_t>(std::clamp(std::lround(fnumDouble), 0L, 2047L));
     fm.block = static_cast<std::uint8_t>(block);
@@ -465,10 +471,7 @@ struct GenesisRenderer::Impl {
       if ((patchOp.detune & 4u) != 0) dt = -dt;
       const std::int32_t base = (static_cast<std::int32_t>(fm.fnum) << fm.block) >> 1;
       const std::int32_t inc20 = patchOp.mul != 0 ? (base + dt) * patchOp.mul : (base + dt) >> 1;
-      const double nativePerHost = kYmNativeRate /
-                                   (static_cast<double>(config.sampleRate) *
-                                    static_cast<double>(std::max(1, config.oversample)));
-      fm.op[i].increment = static_cast<double>(inc20) / 1048576.0 * nativePerHost;
+      fm.op[i].increment = static_cast<double>(inc20) / 1048576.0;
     }
   }
 
@@ -477,6 +480,8 @@ struct GenesisRenderer::Impl {
     rt.fm.released = false;
     rt.fm.fbPrev[0] = rt.fm.fbPrev[1] = 0;
     rt.fm.memory = 0;
+    rt.fm.prevSample = 0;
+    rt.fm.curSample = 0;
     rt.fm.lfoPhase = 0.0;
     rt.fm.lfoHz = rt.fm.patch.lfoEnabled ? kLfoHz[rt.fm.patch.lfoRate & 7u] : 0.0;
     rt.fm.vibratoPhase = 0.0;
@@ -495,17 +500,25 @@ struct GenesisRenderer::Impl {
         const int delayTicks = std::max(0, active->delayTicks);
         const std::uint64_t startFrame = frameAtTick(rt.note.startTick);
         const std::uint64_t delayedFrame = frameAtTick(rt.note.startTick + delayTicks);
-        rt.fm.vibratoDelaySteps = static_cast<int>(
-            std::min<std::uint64_t>(delayedFrame > startFrame ? delayedFrame - startFrame : 0,
-                                    1000000000u)) *
-                                  std::clamp(config.oversample, 1, 4);
+        const std::uint64_t delayFrames = delayedFrame > startFrame ? delayedFrame - startFrame : 0;
+        const double delayNative = static_cast<double>(delayFrames) * kYmNativeRate /
+                                   static_cast<double>(std::max(1u, config.sampleRate));
+        rt.fm.vibratoDelaySteps = static_cast<int>(std::min<double>(delayNative, 1000000000.0));
       }
     }
     setFmFrequency(rt.fm, rt.note.pitch);
+    const int kc = chip::ym2612::keycode(rt.fm.fnum, rt.fm.block);
     for (std::size_t i = 0; i < 4; ++i) {
+      const config::FmOperator& patchOp = rt.fm.patch.operators[i];
+      const int arScaled = chip::ym2612::effectiveRate(patchOp.attackRate, kc, patchOp.rateScaling);
       rt.fm.op[i].phase = 0.0;
-      rt.fm.op[i].env = 1023;
-      rt.fm.op[i].state = 0;
+      if (patchOp.attackRate != 0 && arScaled >= 62) {
+        rt.fm.op[i].env = 0;
+        rt.fm.op[i].state = patchOp.sustainLevel == 0 ? 2 : 1;
+      } else {
+        rt.fm.op[i].env = 1023;
+        rt.fm.op[i].state = 0;
+      }
       rt.fm.op[i].key = true;
     }
   }
@@ -580,13 +593,10 @@ struct GenesisRenderer::Impl {
     rt.releasing = true;
     if (isFmKind(rt.note.kind)) {
       rt.fm.released = true;
-      bool allZeroRelease = true;
       for (std::size_t i = 0; i < 4; ++i) {
         rt.fm.op[i].key = false;
         rt.fm.op[i].state = 3;
-        if (rt.fm.patch.operators[i].releaseRate != 0) allZeroRelease = false;
       }
-      if (allZeroRelease) rt.active = false;
     } else if (rt.note.kind == config::GenesisVoiceKind::PsgTone ||
                rt.note.kind == config::GenesisVoiceKind::PsgNoise) {
       rt.psg.releasing = true;
@@ -699,6 +709,10 @@ struct GenesisRenderer::Impl {
       for (std::size_t i = 0; i < 4; ++i) {
         const config::FmOperator& patchOp = rt.fm.patch.operators[i];
         OpRuntime& op = rt.fm.op[i];
+        const int sl = patchOp.sustainLevel == 15 ? 0x3E0 : static_cast<int>(patchOp.sustainLevel) << 5;
+        if (op.state == 1 && op.env >= sl) {
+          op.state = 2;
+        }
         int rate = 0;
         switch (op.state) {
           case 0: rate = patchOp.attackRate; break;
@@ -722,15 +736,13 @@ struct GenesisRenderer::Impl {
             else op.env += ((~op.env) * inc) >> 4;
             if (op.env <= 0) {
               op.env = 0;
-              op.state = 1;
+              op.state = patchOp.sustainLevel == 0 ? 2 : 1;
             }
             break;
-          case 1: {
+          case 1:
             op.env += inc;
-            const int sl = patchOp.sustainLevel == 15 ? 0x3E0 : static_cast<int>(patchOp.sustainLevel) << 5;
             if (op.env >= sl) op.state = 2;
             break;
-          }
           default:
             op.env += inc;
             break;
@@ -769,10 +781,8 @@ struct GenesisRenderer::Impl {
 
   std::int32_t fmSample(SlotRuntime& rt, int& amOffset) noexcept {
     FmRuntime& fm = rt.fm;
-    const double hostSteps = static_cast<double>(config.sampleRate) *
-                             static_cast<double>(std::max(1, config.oversample));
     if (fm.lfoHz > 0.0) {
-      fm.lfoPhase += fm.lfoHz / hostSteps;
+      fm.lfoPhase += fm.lfoHz / kYmNativeRate;
       if (fm.lfoPhase >= 1.0) fm.lfoPhase -= std::floor(fm.lfoPhase);
     }
     const double tri = 1.0 - 4.0 * std::abs(fm.lfoPhase - 0.5);  // -1..+1
@@ -798,7 +808,7 @@ struct GenesisRenderer::Impl {
           wave = std::sin(2.0 * kPi * fm.vibratoPhase);
         }
         vibratoFactor = std::pow(2.0, (fm.vibratoDepthCents * 0.5 * wave) / 1200.0);
-        fm.vibratoPhase += fm.vibratoHz / hostSteps;
+        fm.vibratoPhase += fm.vibratoHz / kYmNativeRate;
         if (fm.vibratoPhase >= 1.0) fm.vibratoPhase -= std::floor(fm.vibratoPhase);
       }
     }
@@ -878,7 +888,7 @@ struct GenesisRenderer::Impl {
         acc = o1 + o2 + o3 + o4;
         break;
     }
-    return std::clamp(acc, -8192, 8191);
+    return acc;
   }
 
   static double polyBlep(double t, double dt) noexcept {
@@ -987,17 +997,14 @@ struct GenesisRenderer::Impl {
   void render(float* left, float* right, std::size_t frames) noexcept {
     if (left == nullptr || right == nullptr) return;
     if (frames == 0) return;
-    const double gainBox = 1.0 / 8192.0;
-    // PSG full scale relative to the YM2612's 14-bit full scale. Picodrive's SN76496 core puts one PSG
-    // channel at volume 0 at MAX_OUTPUT/4 = 4608 and the YM2612 clip() at +-8191; the same mix reference
-    // makes one PSG channel 4608/8192 = 0.5625 of a full-scale FM channel. The old 0.16 box was another
-    // ~11 dB below that, which (with the squared channel gain fixed below) left PSG tones/noise barely
-    // audible under five FM voices.
-    const double psgBox = 4608.0 / 8192.0;
-    const double egStep =
-        chip::ym2612::kEgTickRateHz / static_cast<double>(std::max(1u, config.sampleRate));
+    constexpr double kMasterScale = 0.5;
+    const double fmScale = kMasterScale / 8192.0;
+    // PicoDrive's SN76496 outputs unipolar 0..4608 (AC peak +-2304) against the YM2612's +-8191 full scale.
+    // On a bipolar [-1, +1] wave, one PSG channel at volume 0 is 2304/8192 = 0.28125 of a full-scale FM voice.
+    const double psgBox = 2304.0 / 8192.0;
+    const double psgScale = kMasterScale * psgBox;
+    const double ymStep = kYmNativeRate / static_cast<double>(std::max(1u, config.sampleRate));
     const double smoothOneMs = 1.0 - std::exp(-1.0 / (0.001 * static_cast<double>(std::max(1u, config.sampleRate))));
-    const int oversample = std::clamp(config.oversample, 1, 4);
 
     for (std::size_t frameOffset = 0; frameOffset < frames; ++frameOffset) {
       const double tickNow = tickAtFrameF(static_cast<double>(frame));
@@ -1036,10 +1043,25 @@ struct GenesisRenderer::Impl {
           }
         }
       }
-      egPhase += egStep;
-      if (egPhase >= 1.0) {
-        egPhase -= std::floor(egPhase);
-        stepEnvelopes();
+      for (int slot = 0; slot < kInternalSlots; ++slot) {
+        SlotRuntime& rt = runtime[static_cast<std::size_t>(slot)];
+        if (!rt.active) continue;
+        syncSlides(rt, tickNow);
+      }
+      ymPhase += ymStep;
+      while (ymPhase >= 1.0) {
+        ymPhase -= 1.0;
+        if (++ymEgDiv >= 3) {
+          ymEgDiv = 0;
+          stepEnvelopes();
+        }
+        for (int slot = 0; slot < kInternalSlots; ++slot) {
+          SlotRuntime& rt = runtime[static_cast<std::size_t>(slot)];
+          if (!rt.active || !rt.kindFm) continue;
+          rt.fm.prevSample = rt.fm.curSample;
+          int dummyAm = 0;
+          rt.fm.curSample = fmSample(rt, dummyAm);
+        }
       }
 
       double sumLeft = 0.0;
@@ -1047,46 +1069,40 @@ struct GenesisRenderer::Impl {
       for (int slot = 0; slot < kInternalSlots; ++slot) {
         SlotRuntime& rt = runtime[static_cast<std::size_t>(slot)];
         if (!rt.active) continue;
-        syncSlides(rt, tickNow);
         if (rt.kindFm) {
-          double mono = 0.0;
-          int dummyAm = 0;
-          for (int sub = 0; sub < oversample; ++sub) mono += static_cast<double>(fmSample(rt, dummyAm));
-          mono /= static_cast<double>(oversample);
-          const double value = mono * gainBox;
-          sumLeft += value * rt.leftGain;
-          sumRight += value * rt.rightGain;
+          const double mono = static_cast<double>(rt.fm.prevSample) +
+                              (static_cast<double>(rt.fm.curSample) -
+                               static_cast<double>(rt.fm.prevSample)) *
+                                  ymPhase;
+          const double value = std::clamp(mono * rt.channelGain, -8192.0, 8191.0) * fmScale;
+          sumLeft += value * rt.leftPan;
+          sumRight += value * rt.rightPan;
           continue;
         }
         if (rt.note.kind == config::GenesisVoiceKind::PsgTone ||
             rt.note.kind == config::GenesisVoiceKind::PsgNoise) {
           const double wave = psgSample(rt);
-          // This is the attack/release FADE (0..1), not the channel gain: rt.leftGain/rightGain already carry
-          // effectiveGain(track volume * expression * velocity * mute). Multiplying effectiveGain in here too
-          // squared every PSG channel gain, turning the chip's 2 dB volume steps into 4 dB steps and making
-          // ordinary PSG levels (and the noise channel) almost inaudible.
           const double target = rt.psg.releasing ? 0.0 : 1.0;
           rt.psg.smoothedGain += (target - rt.psg.smoothedGain) * smoothOneMs;
           if (rt.psg.releasing && rt.psg.smoothedGain < 1.0e-4) {
             rt.active = false;
             ++counters.notesEnded;
           }
-          const double value = wave * psgBox * rt.psg.smoothedGain;
-          sumLeft += value * rt.leftGain;
-          sumRight += value * rt.rightGain;
+          const double value = wave * psgScale * rt.psg.smoothedGain * rt.channelGain;
+          sumLeft += value * rt.leftPan;
+          sumRight += value * rt.rightPan;
           continue;
         }
         const double wave = sampleVoice(rt);
-        // Same fade-only convention as PSG: the channel gain lives in rt.leftGain/rightGain, once.
         const double target = rt.sample.releasing ? 0.0 : 1.0;
         rt.sample.smoothedGain += (target - rt.sample.smoothedGain) * smoothOneMs;
         if (rt.sample.releasing && rt.sample.smoothedGain < 1.0e-4) {
           rt.active = false;
           ++counters.notesEnded;
         }
-        const double value = wave * rt.sample.smoothedGain;
-        sumLeft += value * rt.leftGain;
-        sumRight += value * rt.rightGain;
+        const double value = wave * kMasterScale * rt.sample.smoothedGain * rt.channelGain;
+        sumLeft += value * rt.leftPan;
+        sumRight += value * rt.rightPan;
       }
       left[frameOffset] = static_cast<float>(std::clamp(sumLeft, -1.0, 1.0));
       right[frameOffset] = static_cast<float>(std::clamp(sumRight, -1.0, 1.0));

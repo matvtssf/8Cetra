@@ -1765,14 +1765,13 @@ void testPsgNoiseTuning() {
   check(nf3max.pitch >= 126.5, "NF3 period 0 is the maximum-rate noise (AKAO key clamps to 127)");
   check(nf3max.rate > 3000.0,
         "NF3 white noise at tone-3 period 0 runs at the Sega PSG maximum rate, not a 109 Hz rumble");
-  // White noise shifting above sampleRate has its power spread above Nyquist; a band-limited real chip
-  // keeps sampleRate/shiftHz of it, so its RMS falls by sqrt(44100/100344) = 0.663. The old full-scale
-  // state-per-sample render made the max-rate hi-hat about 3.6 dB too loud beside the tones. Normal-rate
-  // noise (NF3 period 0x100, 440 Hz shift) stays at the full 0.398 left peak.
-  check(nf3.peak > 0.38 && nf3.peak < 0.42,
-        "normal-rate NF3 noise keeps the full PSG mix level (about 0.398 left)");
-  check(nf3max.peak > 0.24 && nf3max.peak < 0.29,
-        "max-rate white noise is band-limited to sqrt(sampleRate/shiftRate): about 0.264 left, not 0.398");
+  // With bipolar PSG scaling (2304/8192 = 0.28125), master scale 0.5, and linear pan (1, 1 at center):
+  // normal-rate NF3 noise peaks at 0.5 * 0.28125 = 0.140625 left; max-rate white noise scales by
+  // sqrt(44100/100344) = 0.663 to ~0.0932 left.
+  check(nf3.peak > 0.125 && nf3.peak < 0.155,
+        "normal-rate NF3 noise keeps the calibrated PSG mix level (about 0.141 left)");
+  check(nf3max.peak > 0.080 && nf3max.peak < 0.105,
+        "max-rate white noise is band-limited to sqrt(sampleRate/shiftRate): about 0.093 left");
   check(nf3.peak > 0.0 && nf3max.peak / nf3.peak > 0.60 && nf3max.peak / nf3.peak < 0.72,
         "the max-rate noise trim is the band-limit factor (about 0.66), not a tone/channel change");
   std::cout << "PSG noise tuning: NF0 periodic pitch=" << nf0.pitch << " rate=" << nf0.rate
@@ -1847,12 +1846,12 @@ void testPsgVolumeGain() {
   const double tone6 = renderPeak(false, 6);
   const double noiseMax = renderPeak(true, 0);
   const double noise6 = renderPeak(true, 6);
-  // One PSG channel at volume 0 is 4608 against the YM2612's 14-bit 8192 full scale; centre-panned left is
-  // 0.5625 * 0.7071 = 0.398. The old 0.16 box produced 0.113 (about 11 dB low) even after the one-gain fix.
-  check(toneMax > 0.35 && toneMax < 0.45,
-        "PSG tone volume 0 sits at the SN76489/YM2612 hardware mix level (about 0.398 left)");
-  check(noiseMax > 0.35 && noiseMax < 0.45,
-        "PSG noise volume 0 sits at the SN76489/YM2612 hardware mix level (about 0.398 left)");
+  // One PSG channel at volume 0 has bipolar AC peak 2304 against YM2612 +-8191 full scale; with master
+  // scale 0.5 and linear pan (1, 1 at center), left peak is 0.5 * 2304/8192 = 0.140625.
+  check(toneMax > 0.125 && toneMax < 0.155,
+        "PSG tone volume 0 sits at the bipolar SN76489/YM2612 mix level (about 0.141 left)");
+  check(noiseMax > 0.125 && noiseMax < 0.155,
+        "PSG noise volume 0 sits at the bipolar SN76489/YM2612 mix level (about 0.141 left)");
   const double toneRatio = toneMax > 0.0 ? tone6 / toneMax : 0.0;
   const double noiseRatio = noiseMax > 0.0 ? noise6 / noiseMax : 0.0;
   check(toneRatio > 0.22 && toneRatio < 0.29,
@@ -1921,9 +1920,9 @@ void testSonic2Song2PsgLevel() {
   };
   const double psg = soloRms(~psgMask);
   const double fm = soloRms(~fmMask);
-  check(psg > 0.03, "Sonic 2 Song 2 PSG solo has real level (RMS > 0.03)");
-  check(fm > 0.0 && psg / fm > 0.20,
-        "Sonic 2 Song 2 PSG is audible beside FM (PSG/FM RMS > 0.20; old squared gain/0.16 box was far lower)");
+  check(psg > 0.01, "Sonic 2 Song 2 PSG solo has real level (RMS > 0.01)");
+  check(fm > 0.0 && psg / fm > 0.10 && psg / fm < 0.35,
+        "Sonic 2 Song 2 PSG is balanced beside FM (0.10 < PSG/FM RMS < 0.35)");
   std::cout << "Sonic 2 Song 2 PSG level: psgRms=" << psg << " fmRms=" << fm
             << " ratio=" << (fm > 0.0 ? psg / fm : 0.0) << "\n";
 }
@@ -1981,6 +1980,233 @@ void testGenesisBpmVariation() {
   }
 }
 
+void testYm2612MultiCarrierAndSl0() {
+  // 1) Multi-carrier alg=6 with normalized carrier TL=0 and trackVolume=0.211 must scale linearly (~3x vs 1
+  // carrier) instead of hard-clipping the summed carriers to +-8191 before applying channelGain.
+  const auto renderAlg6Peak = [](bool threeCarriers) {
+    akseq::play::AkaoBank bank;
+    akseq::config::GenesisPatch patch;
+    patch.kind = akseq::config::GenesisVoiceKind::Fm;
+    patch.hasFm = true;
+    patch.sourceChannel = 0;
+    patch.fm.algorithm = 6;
+    patch.fm.feedback = 0;
+    for (int i = 0; i < 4; ++i) {
+      patch.fm.operators[static_cast<std::size_t>(i)].mul = 1;
+      patch.fm.operators[static_cast<std::size_t>(i)].attackRate = 31;
+      patch.fm.operators[static_cast<std::size_t>(i)].decayRate = 0;
+      patch.fm.operators[static_cast<std::size_t>(i)].sustainRate = 0;
+      patch.fm.operators[static_cast<std::size_t>(i)].sustainLevel = 0;
+      patch.fm.operators[static_cast<std::size_t>(i)].releaseRate = 8;
+      patch.fm.operators[static_cast<std::size_t>(i)].totalLevel = 127;
+    }
+    patch.fm.operators[1].totalLevel = 0;
+    if (threeCarriers) {
+      patch.fm.operators[2].totalLevel = 0;
+      patch.fm.operators[3].totalLevel = 0;
+    }
+    bank.genesisPatches.push_back(patch);
+    bank.programMap.push_back(0);
+    akseq::play::HubSchedule schedule;
+    schedule.ticksPerQuarter = 48;
+    schedule.lengthTicks = 48;
+    akseq::play::ScheduleTrack track;
+    track.id = 0;
+    akseq::hub::HubControlPoint vol;
+    vol.tick = 0;
+    vol.param = akseq::hub::HubLevelParam::Volume;
+    vol.value = 0.211;
+    track.controls.push_back(vol);
+    akseq::play::ScheduleNote note;
+    note.track = 0;
+    note.program = 0;
+    note.startTick = 0;
+    note.durationTicks = 48;
+    note.pitch = 69.0;
+    note.velocity = 1.0;
+    track.notes.push_back(note);
+    schedule.tracks.push_back(track);
+    akseq::play::GenesisRendererConfig config;
+    config.sampleRate = 44100;
+    config.oversample = 1;
+    config.targetDriver = "genesis";
+    akseq::play::GenesisRenderer renderer(config, bank);
+    std::string error;
+    if (!renderer.configureFromPlan(schedule, &error)) return 0.0;
+    std::vector<float> left(2205, 0.0f);
+    std::vector<float> right(2205, 0.0f);
+    renderer.render(left.data(), right.data(), left.size());
+    double peak = 0.0;
+    for (const float v : left) peak = std::max(peak, std::abs(static_cast<double>(v)));
+    return peak;
+  };
+  const double oneCarrier = renderAlg6Peak(false);
+  const double threeCarrier = renderAlg6Peak(true);
+  const double carrierRatio = oneCarrier > 0.0 ? threeCarrier / oneCarrier : 0.0;
+  std::cout << "YM2612 alg=6 carrier peaks: 1=" << oneCarrier << " 3=" << threeCarrier
+            << " ratio=" << carrierRatio << "\n";
+  check(oneCarrier > 0.08 && oneCarrier < 0.13, "YM2612 alg=6 single carrier level is ~0.105");
+  check(carrierRatio > 2.75 && carrierRatio < 3.15,
+        "YM2612 alg=6 three carriers scale linearly (~3x) without pre-gain clipping");
+
+  // 2) AR=31, DR=0, SL=0, SR=9 must enter Sustain immediately and decay within 50 ms instead of stalling.
+  {
+    akseq::play::AkaoBank bank;
+    akseq::config::GenesisPatch patch;
+    patch.kind = akseq::config::GenesisVoiceKind::Fm;
+    patch.hasFm = true;
+    patch.sourceChannel = 0;
+    patch.fm.algorithm = 7;
+    patch.fm.feedback = 0;
+    for (int i = 0; i < 4; ++i) {
+      patch.fm.operators[static_cast<std::size_t>(i)].mul = 1;
+      patch.fm.operators[static_cast<std::size_t>(i)].totalLevel = 127;
+      patch.fm.operators[static_cast<std::size_t>(i)].attackRate = 31;
+      patch.fm.operators[static_cast<std::size_t>(i)].releaseRate = 8;
+    }
+    patch.fm.operators[3].totalLevel = 0;
+    patch.fm.operators[3].decayRate = 0;
+    patch.fm.operators[3].sustainLevel = 0;
+    patch.fm.operators[3].sustainRate = 9;
+    bank.genesisPatches.push_back(patch);
+    bank.programMap.push_back(0);
+    akseq::play::HubSchedule schedule;
+    schedule.ticksPerQuarter = 48;
+    schedule.lengthTicks = 96;
+    akseq::play::ScheduleTrack track;
+    track.id = 0;
+    akseq::play::ScheduleNote note;
+    note.track = 0;
+    note.program = 0;
+    note.startTick = 0;
+    note.durationTicks = 96;
+    note.pitch = 69.0;
+    note.velocity = 1.0;
+    track.notes.push_back(note);
+    schedule.tracks.push_back(track);
+    akseq::play::GenesisRendererConfig config;
+    config.sampleRate = 44100;
+    config.oversample = 1;
+    config.targetDriver = "genesis";
+    akseq::play::GenesisRenderer renderer(config, bank);
+    std::string error;
+    check(renderer.configureFromPlan(schedule, &error), "SL=0 decay test configures");
+    auto rmsWindow = [&](std::size_t frames) {
+      std::vector<float> l(frames, 0.0f);
+      std::vector<float> r(frames, 0.0f);
+      renderer.render(l.data(), r.data(), frames);
+      double sum = 0.0;
+      for (const float v : l) sum += static_cast<double>(v) * static_cast<double>(v);
+      return std::sqrt(sum / std::max<std::size_t>(1, frames));
+    };
+    const double earlyRms = rmsWindow(441);   // 0..10 ms
+    (void)rmsWindow(3969);                    // skip to 100 ms
+    const double lateRms = rmsWindow(441);    // 100..110 ms
+    std::cout << "YM2612 SL=0 DR=0 SR=9 RMS: early=" << earlyRms << " at100ms=" << lateRms
+              << " ratio=" << (earlyRms > 0.0 ? lateRms / earlyRms : 0.0) << "\n";
+    check(earlyRms > 0.1 && lateRms < earlyRms * 0.90,
+          "YM2612 AR=31/DR=0/SL=0/SR=9 enters sustain immediately and decays within 100 ms");
+  }
+
+  // 3) Green Hill Zone renders without hard-clipping (peak < 0.99) and emits 0xD8 Tuning events.
+  namespace fs = std::filesystem;
+  const fs::path ghzPath = fs::path(AKSEQ_SONIC_DIR) / "s1" / "02 Green Hill Zone.vgz";
+  if (fs::exists(ghzPath)) {
+    akseq::codec::genesis::GenesisImportOptions options;
+    options.maxSeconds = 6.0;
+    auto imported = akseq::codec::genesis::importGenesisVgm(readBytes(ghzPath), options);
+    check(imported.ok(), "Green Hill Zone imports for YM2612 tuning/headroom check");
+    if (imported.ok()) {
+      int tuningEvents = 0;
+      for (const auto& track : imported.value.sequence.tracks) {
+        for (const auto& ev : track.events) {
+          if (ev.opcode == 0xD8) ++tuningEvents;
+        }
+      }
+      akseq::hub::DocumentProjectionOptions projectionOptions;
+      projectionOptions.sourceDriver = "genesis";
+      auto projected = akseq::hub::projectDocument(imported.value.sequence, &imported.value.bank,
+                                                   projectionOptions);
+      check(projected.projected, "Green Hill Zone projects for headroom check");
+      if (projected.projected) {
+        const auto plan = akseq::play::scheduleFromHub(projected.score);
+        std::uint64_t fmMask = 0, psgMask = 0, dacMask = 0;
+        for (std::size_t i = 0; i < projected.score.tracks.size(); ++i) {
+          const auto& track = projected.score.tracks[i];
+          const int program = track.programs.empty() ? 0 : track.programs.front().program;
+          if (program < 0 || static_cast<std::size_t>(program) >= imported.value.bank.genesisPatches.size()) continue;
+          const auto kind = imported.value.bank.genesisPatches[static_cast<std::size_t>(program)].kind;
+          if (kind == akseq::config::GenesisVoiceKind::Fm) fmMask |= (1ull << i);
+          else if (kind == akseq::config::GenesisVoiceKind::PsgTone ||
+                   kind == akseq::config::GenesisVoiceKind::PsgNoise) psgMask |= (1ull << i);
+          else dacMask |= (1ull << i);
+        }
+        auto measurePeak = [&](std::uint64_t muted, double& rmsOut, std::uint64_t& clipsOut) {
+          akseq::play::GenesisRendererConfig config;
+          config.sampleRate = 44100;
+          config.oversample = 1;
+          config.targetDriver = "genesis";
+          akseq::play::GenesisRenderer renderer(config, imported.value.bank);
+          std::string error;
+          if (!renderer.configureFromPlan(plan, &error)) return 0.0;
+          renderer.setMutedTracks(muted);
+          std::vector<float> left(2048, 0.0f);
+          std::vector<float> right(2048, 0.0f);
+          double peak = 0.0;
+          double sumSq = 0.0;
+          std::uint64_t count = 0;
+          std::uint64_t clips = 0;
+          for (int chunk = 0; chunk < 6 * 44100 / 2048 + 1; ++chunk) {
+            renderer.render(left.data(), right.data(), left.size());
+            for (std::size_t i = 0; i < left.size(); ++i) {
+              const double lv = static_cast<double>(left[i]);
+              const double rv = static_cast<double>(right[i]);
+              const double m = std::max(std::abs(lv), std::abs(rv));
+              if (m >= 0.999) ++clips;
+              peak = std::max(peak, m);
+              sumSq += 0.5 * (lv * lv + rv * rv);
+              ++count;
+            }
+          }
+          rmsOut = std::sqrt(sumSq / std::max<std::uint64_t>(1, count));
+          clipsOut = clips;
+          return peak;
+        };
+        double rms = 0.0, fmRms = 0.0, psgRms = 0.0, dacRms = 0.0;
+        std::uint64_t clips = 0, fmClips = 0, psgClips = 0, dacClips = 0;
+        const double peak = measurePeak(0, rms, clips);
+        const double fmPeak = measurePeak(~fmMask, fmRms, fmClips);
+        const double psgPeak = measurePeak(~psgMask, psgRms, psgClips);
+        const double dacPeak = measurePeak(~dacMask, dacRms, dacClips);
+        std::cout << "Green Hill Zone 6s: peak=" << peak << " rms=" << rms << " clips=" << clips
+                  << " | fm=" << fmPeak << "/" << fmRms << " psg=" << psgPeak << "/" << psgRms
+                  << " dac=" << dacPeak << "/" << dacRms
+                  << " tuningEvents=" << tuningEvents << "\n";
+        check(fmPeak < 0.99 && fmClips == 0, "Green Hill Zone FM bus renders with zero clipping (fmPeak < 0.99)");
+        check(clips * 1000 < 264600, "Green Hill Zone combined FM+PSG+DAC clips < 0.1% of samples");
+        check(tuningEvents > 0, "Green Hill Zone emits 0xD8 micro-tuning events");
+      }
+    }
+  }
+  const fs::path iceCapPath = fs::path(AKSEQ_SONIC_DIR) / "s3" / "11 IceCap Zone Act 1.vgz";
+  if (fs::exists(iceCapPath)) {
+    akseq::codec::genesis::GenesisImportOptions options;
+    options.maxSeconds = 6.0;
+    auto imported = akseq::codec::genesis::importGenesisVgm(readBytes(iceCapPath), options);
+    check(imported.ok(), "IceCap Zone Act 1 imports for 0xD8 micro-tuning check");
+    if (imported.ok()) {
+      int nonzeroTuning = 0;
+      for (const auto& track : imported.value.sequence.tracks) {
+        for (const auto& ev : track.events) {
+          if (ev.opcode == 0xD8 && static_cast<std::int8_t>(ev.raw[0]) != 0) ++nonzeroTuning;
+        }
+      }
+      std::cout << "IceCap Zone Act 1 6s: nonzeroTuningEvents=" << nonzeroTuning << "\n";
+      check(nonzeroTuning > 0, "IceCap Zone Act 1 emits nonzero 0xD8 micro-tuning events");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2008,6 +2234,7 @@ int main() {
   testPsgNoiseTuning();
   testPsgVolumeGain();
   testSonic2Song2PsgLevel();
+  testYm2612MultiCarrierAndSl0();
   testGenesisBpmVariation();
   if (failures != 0) {
     std::cerr << failures << " genesis render check(s) failed\n";

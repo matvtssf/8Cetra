@@ -472,7 +472,8 @@ double normalizeFmCarrierLevels(config::FmPatch& patch,
       relativeTl[i] = static_cast<std::uint8_t>(absoluteTl[i] - minimum);
       patch.operators[i].totalLevel = relativeTl[i];
     } else {
-      relativeTl[i] = patch.operators[i].totalLevel;
+      patch.operators[i].totalLevel = absoluteTl[i];
+      relativeTl[i] = absoluteTl[i];
     }
   }
   return std::pow(10.0, -0.75 * static_cast<double>(minimum) / 20.0);
@@ -696,12 +697,12 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
     const std::uint8_t port = write.port & 1u;
     const std::uint8_t reg = write.reg;
     const std::uint8_t value = static_cast<std::uint8_t>(write.value & 0xFFu);
-    if (reg == 0x22) {
+    if (port == 0 && reg == 0x22) {
       global.lfoEnabled = (value & 8u) != 0;
       global.lfoRate = value & 7u;
       continue;
     }
-    if (reg == 0x28) {
+    if (port == 0 && reg == 0x28) {
       int c = static_cast<int>(value & 3u);
       if ((value & 4u) != 0) c += 3;
       if (c < 0 || c >= 6) continue;
@@ -1091,6 +1092,10 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
         applyVolume(channelIndex, write.sample);
         if (oldVolume >= 15 && channel.volume < 15) startNote(channelIndex, write.sample);
         else if (oldVolume < 15 && channel.volume >= 15) closeNote(channelIndex, write.sample);
+        else if (oldVolume < 15 && channel.volume < 15 && channel.volume + 2 <= oldVolume &&
+                 channel.period != 0) {
+          startNote(channelIndex, write.sample);
+        }
       }
     } else {
       PsgChannel& channel = channels[3];
@@ -1495,12 +1500,16 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
       items.push_back(std::move(item));
     };
     int previousProgram = -1;
+    int previousTuning = 0;
     for (const DirtyNote& note : source.notes) {
       const std::int32_t noteTick = tickAt(note.startSample);
       if (noteTick >= totalTick) continue;
       const std::int32_t endTick = std::max(noteTick + 1, tickAt(note.endSample));
       const std::int32_t duration = std::clamp(endTick - noteTick, 1, totalTick - noteTick);
       const int key = std::clamp(static_cast<int>(std::lround(note.pitch)), 0, 127);
+      const int tuning = std::clamp(
+          static_cast<int>(std::lround((note.pitch - static_cast<double>(key)) * 128.0 / 12.0)),
+          -128, 127);
       if (note.slurred) {
         codec::akao::Event on;
         on.tick = noteTick;
@@ -1521,6 +1530,18 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
         pc.raw[0] = static_cast<std::uint8_t>(note.program);
         push(noteTick, 1, pc);
         previousProgram = note.program;
+      }
+      if (tuning != previousTuning) {
+        codec::akao::Event tune;
+        tune.tick = noteTick;
+        tune.opcode = 0xD8;
+        tune.category = codec::akao::Category::Control;
+        tune.mnemonic = "Tuning";
+        tune.operandBytes = 1;
+        tune.raw = {static_cast<std::uint8_t>(static_cast<std::int8_t>(tuning)), 0, 0};
+        tune.operand = static_cast<std::uint8_t>(static_cast<std::int8_t>(tuning));
+        push(noteTick, 1, tune);
+        previousTuning = tuning;
       }
       codec::akao::Event ev;
       ev.tick = noteTick;

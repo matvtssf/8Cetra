@@ -22,7 +22,7 @@ inline constexpr std::uint8_t kEgInc[19][8] = {
 
 inline int egRow(int rate) noexcept {
   if (rate < 2) return 18;
-  if (rate < 4) return rate;
+  if (rate < 4) return rate - 2;
   if (rate < 48) return rate & 3;
   if (rate < 60) return 4 + (rate - 48);
   return 16;
