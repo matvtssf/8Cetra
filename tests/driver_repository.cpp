@@ -115,7 +115,8 @@ int main() {
 
   // READ-ONLY OUTPUT DRIVERS (Export audit): the exact set whose native writer does not exist in this
   // build. A real writer that merely needs a base must never be classified read-only.
-  for (const char* id : {"gc", "xgpsx", "capcomv3"}) {
+  for (const char* id : {"gc", "xgpsx", "capcomv3", "konaminspc", "konamisnes",
+                         "genesis", "segacd", "genesis32x"}) {
     const std::string label = std::string("driverIsReadOnly(") + id + ") is true";
     check(akseq::driver::driverIsReadOnly(id), label.c_str());
   }

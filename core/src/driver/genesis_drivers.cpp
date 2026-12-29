@@ -1,11 +1,8 @@
 #include "akseq/driver/genesis_drivers.h"
 
 #include "akseq/codec/genesis/genesis_import.h"
-#include "akseq/codec/genesis/genesis_export.h"
 #include "akseq/codec/genesis/cda_import.h"
 #include "akseq/driver/driver.h"
-#include "akseq/hub/document.h"
-#include "akseq/play/hub_schedule.h"
 
 #include <array>
 #include <cstdint>
@@ -72,9 +69,9 @@ class GenesisInputDriver final : public InputDriver {
   }
 };
 
-// The VGM/VGZ writer is the target's own format; its codec is declared with
-// the other genesis codecs and wired in this adapter so the three catalogue
-// targets (genesis, segacd, genesis32x) share one encoder.
+// The three Genesis-family catalogue targets (genesis, segacd, genesis32x) are
+// playback-only in this build: VGM/native export is disabled until a real driver
+// output decision is made.
 class GenesisOutputDriver final : public OutputDriver {
  public:
   explicit GenesisOutputDriver(std::string_view id) : id_(id) {}
@@ -87,43 +84,16 @@ class GenesisOutputDriver final : public OutputDriver {
     return config::ChannelAllocation::OneToOne;
   }
   [[nodiscard]] bool wantsDriverBase() const noexcept override { return false; }
-  [[nodiscard]] bool canEncode(const OutputRequest& request) const noexcept override {
-    return request.sequence != nullptr && request.bank != nullptr;
-  }
+  [[nodiscard]] bool isReadOnly() const noexcept override { return true; }
+  [[nodiscard]] bool canEncode(const OutputRequest&) const noexcept override { return false; }
 
-  [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest& request) const override {
+  [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest&) const override {
     OutputResult result;
-    result.form = OutputForm::ModuleFile;
-    if (!canEncode(request)) {
-      return {.value = std::move(result),
-              .error = {base::Code::UnsupportedValue,
-                        "the Genesis VGM writer needs a sequence and the song's voice bank"}};
-    }
-    akseq::play::HubSchedule plan;
-    if (request.hub != nullptr && !request.hub->tracks.empty()) {
-      plan = akseq::play::scheduleFromHub(*request.hub);
-    } else {
-      akseq::hub::DocumentProjectionOptions projectionOptions;
-      projectionOptions.sourceDriver = request.sourceDriverId.empty() ? std::string(id())
-                                                                       : request.sourceDriverId;
-      auto projection = akseq::hub::projectDocument(*request.sequence, request.bank, projectionOptions);
-      if (!projection.projected) {
-        return {.value = std::move(result),
-                .error = {base::Code::NoSequence,
-                          "the Genesis writer could not project the sequence: " + projection.reason}};
-      }
-      plan = akseq::play::scheduleFromHub(projection.score);
-    }
-    akseq::codec::genesis::GenesisExportOptions options;
-    options.title = request.title;
-    auto exported = akseq::codec::genesis::exportGenesisVgm(
-        plan, *request.bank, request.instrumentModel, options);
-    if (!exported.ok()) return {.value = std::move(result), .error = exported.error};
-    result.bytes = std::move(exported.value.bytes);
-    result.report.identity = exported.value.fmNotes + exported.value.psgNotes;
-    result.report.dropped = exported.value.skippedNotes;
-    result.report.diagnostics = std::move(exported.value.diagnostics);
-    return {.value = std::move(result), .error = {}};
+    result.report.diagnostics.emplace_back(
+        std::string(id_) + " output: Genesis-family targets are playback-only in this build (VGM/native export disabled)");
+    return {.value = std::move(result),
+            .error = {.code = base::Code::UnsupportedValue,
+                      .detail = "Sega Genesis / Sega CD / 32X native export is disabled (playback-only)"}};
   }
 
  private:

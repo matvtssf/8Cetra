@@ -451,7 +451,8 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
     : QDialog(parent),
       theme_(theme),
       outputDriverId_(outputDriverId),
-      readOnly_(akseq::driver::driverIsReadOnly(outputDriverId.toStdString())),
+      readOnly_(akseq::driver::driverIsReadOnly(outputDriverId.toStdString()) ||
+                akseq::driver::outputDriverById(outputDriverId.toStdString()) == nullptr),
       hubScore_(hubScore),
       midiSf2Options_(midiOptions) {
   setWindowTitle(text("export.title"));

@@ -264,6 +264,10 @@ int main(int argc, char** argv) {
   testDriver(theme, "n64", true, systemOnly, shotDir);
   testDriver(theme, "gc", false, systemOnly, shotDir, QString(),
              QStringLiteral("export_gc_mid.png"));
+  testDriver(theme, "genesis", false, systemOnly, shotDir);
+  testDriver(theme, "segacd", false, systemOnly, shotDir);
+  testDriver(theme, "genesis32x", false, systemOnly, shotDir);
+  testDriver(theme, "ff1", false, systemOnly, shotDir);
 
   if (gFailures == 0) {
     std::printf("gate_export_dialog: ALL PASSED\n");
