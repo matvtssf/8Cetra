@@ -473,6 +473,69 @@ int main() {
     lufia.driver = akseq::codec::akao::SourceDriver::LufiaSnes;
     check(akseq::edit::slurSpans(lufia).empty(), "LufiaSnes excludes 0xCC..0xCD slur spans");
   }
+  {
+    // Sample Offset (0xF2) inserted on a track starting with tick-0 0xA1 must land AFTER 0xA1 so
+    // the initial program change does not immediately cancel Sample Offset at tick 0.
+    using akseq::edit::EffectKind;
+    auto hasSampleOffsetState = [](const Sequence& s, bool* inUseOut, bool* onOut) {
+      *inUseOut = false;
+      *onOut = false;
+      for (const auto& row : akseq::edit::effectRack(s, 0)) {
+        if (row.kind == EffectKind::SampleOffset) {
+          *inUseOut = row.inUse;
+          *onOut = row.on;
+          return;
+        }
+      }
+    };
+    const auto events = akseq::edit::effectInsertEvents(EffectKind::SampleOffset, 5);
+    check(events.size() == 1 && events[0].opcode == 0xF2 && events[0].operands[0] == 5,
+          "effectInsertEvents(SampleOffset, 5) produces 0xF2 5");
+
+    // Contrast: inserting before tick-0 0xA1 leaves Sample Offset immediately turned OFF.
+    Sequence beforeA1 = song();
+    beforeA1.tracks[0].events.push_back(control(0xA1, 0, 0x10, 1, 5, 0, "ProgramChange"));
+    beforeA1.tracks[0].events.push_back(noteEvent(0, 24, 0x12));
+    std::vector<Shift> shifts;
+    auto insBad = akseq::edit::insertControlEventBytes(
+        beforeA1, 0, 0, events[0].opcode,
+        std::span<const std::uint8_t>(events[0].operands, events[0].count), events[0].mnemonic,
+        &shifts);
+    check(insBad.ok(), "control insert before tick-0 0xA1 succeeded");
+    bool badInUse = false;
+    bool badOn = false;
+    hasSampleOffsetState(beforeA1, &badInUse, &badOn);
+    check(badInUse && !badOn,
+          "inserting 0xF2 before tick-0 0xA1 leaves SampleOffset cancelled (on == false)");
+
+    // Fixed order: inserting after tick-0 0xA1 keeps Sample Offset ON, and deleting removes only 0xF2.
+    Sequence afterA1 = song();
+    afterA1.tracks[0].events.push_back(control(0xA1, 0, 0x10, 1, 5, 0, "ProgramChange"));
+    afterA1.tracks[0].events.push_back(noteEvent(0, 24, 0x12));
+    auto insOk = akseq::edit::insertControlEventBytes(
+        afterA1, 0, 1, events[0].opcode,
+        std::span<const std::uint8_t>(events[0].operands, events[0].count), events[0].mnemonic,
+        &shifts);
+    check(insOk.ok(), "control insert after tick-0 0xA1 succeeded");
+    bool okInUse = false;
+    bool okOn = false;
+    hasSampleOffsetState(afterA1, &okInUse, &okOn);
+    check(okInUse && okOn,
+          "inserting 0xF2 after tick-0 0xA1 keeps SampleOffset active (inUse == true, on == true)");
+    const auto offsets = akseq::edit::effectEventOffsets(afterA1, 0, EffectKind::SampleOffset);
+    check(offsets.size() == 1, "SampleOffset delete offsets contain only the 0xF2 event");
+    if (offsets.size() == 1) {
+      auto del = akseq::edit::deleteControlEvent(afterA1, 0, offsets[0], &shifts);
+      check(del.ok() && del.value.deleted, "deleting SampleOffset removed 0xF2");
+      bool afterDelInUse = false;
+      bool afterDelOn = false;
+      hasSampleOffsetState(afterA1, &afterDelInUse, &afterDelOn);
+      check(!afterDelInUse && !afterDelOn, "SampleOffset is no longer in use after delete");
+      check(afterA1.tracks[0].events.size() >= 1 && afterA1.tracks[0].events[0].opcode == 0xA1 &&
+                afterA1.tracks[0].events[0].raw[0] == 5,
+            "deleting SampleOffset preserved the original tick-0 0xA1 5 event");
+    }
+  }
 
   std::printf("checks: %d passed, %d failed\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

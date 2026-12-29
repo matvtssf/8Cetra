@@ -488,8 +488,9 @@ class EffectRackView : public QWidget {
 // are defined in the .cpp, so the shell cannot name them; these factories hand back the same dialogs the + and
 // trash buttons open, which is the only honest subject for a photograph of those modals. See `dialogForCheck`
 // in shell.cpp.
-[[nodiscard]] QDialog* makeAddEffectDialogForCheck(const Theme& theme, QWidget* parent,
-                                                   const QString& driverId = QStringLiteral("ff7"));
+[[nodiscard]] QDialog* makeAddEffectDialogForCheck(
+    const Theme& theme, QWidget* parent, const QString& driverId = QStringLiteral("ff7"),
+    akseq::edit::EffectNameFamily family = akseq::edit::EffectNameFamily::PlayStation);
 [[nodiscard]] QDialog* makeConfirmDeleteEffectDialogForCheck(const Theme& theme, QWidget* parent);
 
 }  // namespace akseq::ui

@@ -7716,13 +7716,32 @@ void MainWindow::addEffectToTrack(int track, akseq::edit::EffectKind kind) {
     return;
   }
 
+  // When inserting Sample Offset (0xF2 ProgramChangeNoAttack) at tick 0, place it AFTER any
+  // tick-0 0xA1/0xF2 program change so the track's initial 0xA1 does not immediately cancel it.
+  std::size_t insertIndex = 0;
+  std::int32_t lookupTick = 0;
+  if (kind == akseq::edit::EffectKind::SampleOffset) {
+    const auto& trackEvents = seq_.tracks[static_cast<std::size_t>(track)].events;
+    std::size_t lastProgAtZero = static_cast<std::size_t>(-1);
+    for (std::size_t i = 0; i < trackEvents.size(); ++i) {
+      if (trackEvents[i].tick > 0) break;
+      if (trackEvents[i].opcode == 0xA1 || trackEvents[i].opcode == 0xF2) {
+        lastProgAtZero = i;
+      }
+    }
+    if (lastProgAtZero != static_cast<std::size_t>(-1)) {
+      insertIndex = lastProgAtZero + 1;
+      lookupTick = insertIndex < trackEvents.size() ? trackEvents[insertIndex].tick : 0;
+    }
+  }
+
   // NES IMPORTS: CONVERTED MODEL, MODEL-FIELD INSERT. The context-menu insert (below) splices bytes by offset;
   // a converted NES model has no byte stream those offsets name, so the effect would be refused or lost. The
   // same EffectEvent table is inserted as model events at tick 0 instead, which is what the player and the
   // re-conversion path read.
   if (isNesConvertedDocument()) {
     const int program = static_cast<int>(
-        akseq::edit::programInForce(seq_, static_cast<std::uint8_t>(track), 0));
+        akseq::edit::programInForce(seq_, static_cast<std::uint8_t>(track), lookupTick));
     const auto events = akseq::edit::effectInsertEvents(kind, program);
     if (events.empty()) {
       statusBar()->showMessage(uiText("effect.add.noCommand", {{"effect", effectName.toStdString()}}));
@@ -7743,7 +7762,7 @@ void MainWindow::addEffectToTrack(int track, akseq::edit::EffectKind kind) {
         event.raw[i] = it->operands[i];
       }
       event.operand = it->count > 0 ? event.raw[0] : 0;
-      out.insert(out.begin(), event);
+      out.insert(out.begin() + static_cast<std::ptrdiff_t>(insertIndex), event);
     }
     applyModelChange(uiText("effect.add.dialog.confirm").toStdString().c_str());
     return;
@@ -7755,7 +7774,7 @@ void MainWindow::addEffectToTrack(int track, akseq::edit::EffectKind kind) {
   // that was never applied. The events, their operand widths and the articulation the program-carrying ones
   // re-assert all come from the core's table now.
   const int program = static_cast<int>(
-      akseq::edit::programInForce(seq_, static_cast<std::uint8_t>(track), 0));
+      akseq::edit::programInForce(seq_, static_cast<std::uint8_t>(track), lookupTick));
   const auto events = akseq::edit::effectInsertEvents(kind, program);
   if (events.empty()) {
     statusBar()->showMessage(uiText("effect.add.noCommand", {{"effect", effectName.toStdString()}}));
@@ -7784,7 +7803,7 @@ void MainWindow::addEffectToTrack(int track, akseq::edit::EffectKind kind) {
   std::vector<akseq::edit::Shift> dryShifts;
   for (auto it = events.rbegin(); it != events.rend(); ++it) {
     auto r = akseq::edit::insertControlEventBytes(
-        probe, static_cast<std::size_t>(track), 0, it->opcode,
+        probe, static_cast<std::size_t>(track), insertIndex, it->opcode,
         std::span<const std::uint8_t>(it->operands, it->count), it->mnemonic, &dryShifts);
     if (!r.ok()) {
       statusBar()->showMessage(
@@ -7795,7 +7814,7 @@ void MainWindow::addEffectToTrack(int track, akseq::edit::EffectKind kind) {
   std::vector<akseq::edit::Shift> shifts;
   for (auto it = events.rbegin(); it != events.rend(); ++it) {
     auto r = akseq::edit::insertControlEventBytes(
-        seq_, static_cast<std::size_t>(track), 0, it->opcode,
+        seq_, static_cast<std::size_t>(track), insertIndex, it->opcode,
         std::span<const std::uint8_t>(it->operands, it->count), it->mnemonic, &shifts);
     if (!r.ok()) {
       applyModelChange(uiText("effect.add.dialog.confirm").toStdString().c_str(), std::move(shifts));
@@ -25813,7 +25832,17 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     return makeLfoPickerDialogForCheck(6, theme_, this);
   }
   if (which == QLatin1String("addeffect")) {
-    return makeAddEffectDialogForCheck(theme_, this);
+    QDialog* dlg = makeAddEffectDialogForCheck(
+        theme_, this, QString::fromStdString(std::string(runningDriver().id)), effectNameFamily());
+    if (QListWidget* list = dlg->findChild<QListWidget*>()) {
+      QStringList items;
+      items.reserve(list->count());
+      for (int i = 0; i < list->count(); ++i) items.push_back(list->item(i)->text());
+      std::printf("addeffect items (%d): %s\n", list->count(),
+                  items.join(QStringLiteral(" | ")).toUtf8().constData());
+      std::fflush(stdout);
+    }
+    return dlg;
   }
   if (which == QLatin1String("deleteconfirm")) {
     return makeConfirmDeleteEffectDialogForCheck(theme_, this);

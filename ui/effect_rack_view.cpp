@@ -6880,6 +6880,15 @@ class AddEffectDialog : public QDialog {
            driverId == QStringLiteral("ff9"))) {
         candidates.push_back(EffectKind::Crossfade);
       }
+      if (family == akseq::edit::EffectNameFamily::PlayStation &&
+          (driverId == QStringLiteral("ff7") || driverId == QStringLiteral("ff8") ||
+           driverId == QStringLiteral("ff9") || driverId == QStringLiteral("it"))) {
+        candidates.push_back(EffectKind::SampleOffset);
+      }
+      if (family == akseq::edit::EffectNameFamily::PlayStation &&
+          driverId == QStringLiteral("ff7")) {
+        candidates.push_back(EffectKind::Sustaining);
+      }
       if (family == akseq::edit::EffectNameFamily::SuperFamicom) {
         candidates.push_back(EffectKind::PitchMod);
       }
@@ -8187,10 +8196,11 @@ double EffectRackView::lastPaintMs() const {
   return worst;
 }
 
-QDialog* makeAddEffectDialogForCheck(const Theme& theme, QWidget* parent, const QString& driverId) {
-  // The capture has no session track, so the Photoshop vocabulary and no existing kinds: the dialog's LIST is
+QDialog* makeAddEffectDialogForCheck(const Theme& theme, QWidget* parent, const QString& driverId,
+                                     akseq::edit::EffectNameFamily family) {
+  // The capture has no session track, so no existing kinds: the dialog's LIST is
   // what the photograph is for, and it is the same widget `openAddEffectDialog` builds.
-  return new AddEffectDialog(theme, akseq::edit::EffectNameFamily::PlayStation, {}, parent, true, driverId);
+  return new AddEffectDialog(theme, family, {}, parent, true, driverId);
 }
 
 QDialog* makeConfirmDeleteEffectDialogForCheck(const Theme& theme, QWidget* parent) {
