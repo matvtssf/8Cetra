@@ -3062,6 +3062,11 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
     art.sourceBrrLoop = snes::kFf5LibrarySamples[i].loopOffset;
     art.sourceTuningWord = tuningWords[static_cast<std::size_t>(i)];
     art.hasSourceTuningWord = tuningApplied[static_cast<std::size_t>(i)];
+    if (rowAdsr[0] != 0 || rowAdsr[1] != 0) {
+      art.sourceAdsr1 = rowAdsr[0];
+      art.sourceAdsr2 = rowAdsr[1];
+      art.hasSourceAdsr = true;
+    }
     if (isLooped) {
       ++looped;
     }
@@ -3709,6 +3714,9 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     const std::array<std::uint8_t, 8> neutralEnvelope = akaoSnesEnvelopeFor(ff6Adsr1, ff6Adsr2);
     art.adsrFields = neutralEnvelope;
     art.adsr = adsrFromFields(neutralEnvelope.data());
+    art.sourceAdsr1 = ff6Adsr1;
+    art.sourceAdsr2 = ff6Adsr2;
+    art.hasSourceAdsr = true;
     // UNITY KEY 72 IS GONE: IT WAS THE DEFECT THE USER HEARD AS "Gau's theme's samples are completely out of
     // tune", AND EVERY FF6 INSTRUMENT CARRIED IT.
     //
@@ -4050,6 +4058,11 @@ ImportedArticulation importArticulationFromBank(AkaoBank& target, const AkaoBank
   imported.sourceBrrOffset = 0;
   imported.sourceBrrLoop = 0;
   imported.sourceDirSlot = 0xFFFF;
+  imported.sourceTuningWord = 0;
+  imported.hasSourceTuningWord = false;
+  imported.sourceAdsr1 = 0xFF;
+  imported.sourceAdsr2 = 0xE0;
+  imported.hasSourceAdsr = false;
   imported.spuStart = spuStart;
   imported.spuLoop =
       looped ? spuStart + static_cast<std::uint32_t>(encoded.loopBlock) * 16u : spuStart;

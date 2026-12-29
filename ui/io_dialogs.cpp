@@ -2225,6 +2225,13 @@ void InstrumentMappingDialog::performImportFromInput(int snesId) {
     combo->setCurrentIndex(0);
     return;
   }
+  if (targetBankOutput_ && !editableTargetBank_->programMap.empty()) {
+    if (editableTargetBank_->programMap.size() <= imported.articulation) {
+      editableTargetBank_->programMap.resize(imported.articulation + 1u, -1);
+    }
+    editableTargetBank_->programMap[imported.articulation] =
+        static_cast<std::int32_t>(imported.articulation);
+  }
   ++importedSampleCount_;
   // THE OUTPUT PREVIEW AFTER AN IMPORT MUST PLAY THE NEW SAMPLE: the modal's target bank becomes the copy
   // that holds it (the member is a shared_ptr<const>, and the editable copy keeps ownership).

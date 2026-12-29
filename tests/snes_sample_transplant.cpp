@@ -2310,6 +2310,177 @@ void testArrangedTargetBankExport() {
       }
     }
   }
+  // (d) Cross-driver SNES windows & slot tables for CT (32..63), RD (32..47), and FF5 ($1A00/$1AC0),
+  //     plus CT ROM same-game export preserving PWM slot 16 and FF4->FF5 Arrange skipping GAIN->ADSR bake.
+  {
+    int firstSlot = 0;
+    int slotCount = 0;
+    check(akseq::play::snesTargetDirectoryWindow("ct", &firstSlot, &slotCount) &&
+              firstSlot == 32 && slotCount == 32,
+          "ct target directory window should be 32..63");
+    check(akseq::play::snesTargetDirectoryWindow("rd", &firstSlot, &slotCount) &&
+              firstSlot == 32 && slotCount == 16,
+          "rd target directory window should be 32..47");
+
+    const std::span<const std::uint8_t> ctBase = snes::suppliedSnesExportBase("ct");
+    const std::span<const std::uint8_t> rdBase = snes::suppliedSnesExportBase("rd");
+    const std::span<const std::uint8_t> ff5Base = snes::suppliedSnesExportBase("ff5");
+    check(!ctBase.empty() && !rdBase.empty() && !ff5Base.empty(),
+          "supplied CT/RD/FF5 export bases missing");
+
+    const auto checkTableTarget = [&](const char* target, std::span<const std::uint8_t> targetBase,
+                                      std::size_t tunePage, std::size_t adsrPage, int adsrOffset) {
+      auto parsed = snes::SpcSnapshot::fromBytes(targetBase);
+      check(parsed.ok(), std::string(target) + " supplied base failed to parse");
+      if (!parsed.ok()) return;
+      const auto aram = parsed.value.aram();
+      const DirEntry entry = readDirEntry(parsed.value, 32);
+      const std::vector<std::uint8_t> payload = walkBrr(aram, entry.start);
+      check(!payload.empty(), std::string(target) + " slot 32 BRR empty");
+      if (payload.empty()) return;
+
+      akseq::play::AkaoBank bank;
+      bank.programMap.assign(128, -1);
+      akseq::play::AkaoArticulation row;
+      row.sourceBrrOffset = static_cast<std::uint32_t>(snes::kSpcAramOffset) + entry.start;
+      row.sourceBrrBytes = static_cast<std::uint32_t>(payload.size());
+      row.sourceTuningWord = 0x2345u;
+      row.hasSourceTuningWord = true;
+      row.sourceAdsr1 = 0xFEu;
+      row.sourceAdsr2 = 0xE7u;
+      row.hasSourceAdsr = true;
+      bank.articulations.push_back(row);
+      bank.programMap[32] = 0;
+
+      const Sequence song = makeSequence({32});
+      akseq::play::SnesTransplantOptions options;
+      options.targetDriverId = target;
+      options.sourceGameId = target;
+      options.sourceImage = targetBase;
+      options.sourceImageKind = "spc";
+      options.sourceBank = &bank;
+      options.writeTargetSlotTables = true;
+      const auto tx = akseq::play::transplantSnesSamples(targetBase, song, options);
+      check(tx.ok(), std::string(target) + " table transplant failed: " + tx.error);
+      if (!tx.ok()) return;
+      const int slot = tx.programMap.at(32);
+      check(slot == 32, std::string(target) + " program 32 did not keep slot 32");
+      const std::size_t aramOff = static_cast<std::size_t>(snes::kSpcAramOffset);
+      check(readU16(tx.baseSpc, aramOff + tunePage + 2u * static_cast<std::size_t>(slot)) == 0x2345u,
+            std::string(target) + " tuning word mismatch");
+      const std::size_t adsrAt =
+          aramOff + adsrPage + 2u * static_cast<std::size_t>(slot - adsrOffset);
+      check(tx.baseSpc[adsrAt] == 0xFEu && tx.baseSpc[adsrAt + 1u] == 0xE7u,
+            std::string(target) + " ADSR pair mismatch");
+    };
+
+    checkTableTarget("ct", ctBase, 0x1F00u, 0x1F80u, 0);
+    checkTableTarget("rd", rdBase, 0x2300u, 0x2380u, 0);
+    checkTableTarget("ff5", ff5Base, 0x1A00u, 0x1AC0u, 32);
+
+    // CT/RD PWM slot 16 passthrough on same-game ROM export.
+    {
+      akseq::play::AkaoBank pwmBank;
+      pwmBank.programMap.assign(128, -1);
+      akseq::play::AkaoArticulation pwmRow;
+      pwmRow.sourceDirSlot = 16u;
+      pwmRow.sourceBrrOffset = 0u;
+      pwmRow.sourceBrrBytes = 45u;
+      pwmBank.articulations.push_back(pwmRow);
+      pwmBank.programMap[16] = 0;
+      const Sequence pwmSong = makeSequence({16});
+      akseq::play::SnesTransplantOptions options;
+      options.targetDriverId = "ct";
+      options.sourceGameId = "ct";
+      options.sourceImage = ctBase;
+      options.sourceImageKind = "spc";
+      options.sourceBank = &pwmBank;
+      options.writeTargetSlotTables = true;
+      const auto tx = akseq::play::transplantSnesSamples(ctBase, pwmSong, options);
+      check(tx.ok(), "CT PWM slot 16 passthrough failed: " + tx.error);
+      if (tx.ok()) {
+        check(tx.programMap.count(16) == 1 && tx.programMap.at(16) == 16,
+              "CT PWM slot 16 was not mapped to resident slot 16");
+      }
+    }
+
+    // FF4->FF5 Arrange (bank already belongs to FF5) must skip FF4 GAIN->ADSR bake.
+    {
+      auto ff5Bank = std::make_shared<akseq::play::AkaoBank>();
+      ff5Bank->sourceDriverId = "ff5";
+      ff5Bank->articulations.emplace_back();
+      const Sequence ff4Song = makeSequence({64});
+      const auto baked = akseq::play::bakeForTargetDriver(ff4Song, ff5Bank, "ff5", "ff4");
+      check(baked.report.gainToAdsrInstruments == 0,
+            "FF4->FF5 with an FF5 bank should skip FF4 GAIN->ADSR bake");
+    }
+
+    // Group A: bridged non-AKAO SNES bank (sparse/empty programMap) resolves via articulationForProgram.
+    {
+      const std::span<const std::uint8_t> ff6BaseA = snes::suppliedSnesExportBase("ff6");
+      auto parsed = snes::SpcSnapshot::fromBytes(ff6BaseA);
+      check(parsed.ok(), "ff6 supplied base failed to parse for Group A test");
+      if (parsed.ok()) {
+        const DirEntry entry = readDirEntry(parsed.value, 32);
+        const std::vector<std::uint8_t> payload = walkBrr(parsed.value.aram(), entry.start);
+        check(!payload.empty(), "ff6 slot 32 BRR empty for Group A test");
+        if (!payload.empty()) {
+          akseq::play::AkaoBank bridgedBank;
+          bridgedBank.sourceDriverId = "lufia2";
+          akseq::play::AkaoArticulation row;
+          row.sourceBrrOffset = static_cast<std::uint32_t>(snes::kSpcAramOffset) + entry.start;
+          row.sourceBrrBytes = static_cast<std::uint32_t>(payload.size());
+          bridgedBank.articulations.push_back(row);
+          // Leave programMap empty to mimic bridged non-AKAO SNES banks.
+          const Sequence song = makeSequence({7});
+          akseq::play::SnesTransplantOptions options;
+          options.targetDriverId = "ff6";
+          options.sourceGameId = "lufia2";
+          options.sourceImage = ff6BaseA;
+          options.sourceImageKind = "spc";
+          options.sourceBank = &bridgedBank;
+          const auto tx = akseq::play::transplantSnesSamples(ff6BaseA, song, options);
+          check(tx.ok() && tx.samples.size() == 1 && tx.programMap.count(7) == 1,
+                "Group A bridged non-AKAO SNES transplant failed: " + tx.error);
+        }
+      }
+    }
+
+    // Group B: same-game RD Arrange mapping onto a synthetic noise-key-split row passes through resident slot 4.
+    {
+      akseq::play::AkaoBank noiseBank;
+      noiseBank.sourceDriverId = "rd";
+      noiseBank.programMap.assign(65, -1);
+      akseq::play::AkaoArticulation baseRow;
+      baseRow.sourceDirSlot = 4u;
+      baseRow.sourceBrrOffset = 0u;
+      baseRow.sourceBrrBytes = 0u;
+      noiseBank.articulations.push_back(baseRow);
+      akseq::play::AkaoArticulation midRow;
+      midRow.sourceDirSlot = 0xFFFFu;
+      midRow.sourceBrrOffset = 0u;
+      midRow.sourceBrrBytes = 0u;
+      noiseBank.articulations.push_back(midRow);
+      akseq::play::AkaoBank::NoiseKeySplit split;
+      split.baseArticulation = 0;
+      split.midArticulation = 1;
+      split.lowArticulation = 1;
+      noiseBank.noiseKeySplits.push_back(split);
+      noiseBank.programMap[64] = 1;
+
+      const Sequence song = makeSequence({64});
+      akseq::play::SnesTransplantOptions options;
+      options.targetDriverId = "rd";
+      options.sourceGameId = "rd";
+      options.sourceImage = rdBase;
+      options.sourceImageKind = "spc";
+      options.sourceBank = &noiseBank;
+      options.writeTargetSlotTables = true;
+      const auto tx = akseq::play::transplantSnesSamples(rdBase, song, options);
+      check(tx.ok() && tx.programMap.count(64) == 1 && tx.programMap.at(64) == 4,
+            "Group B RD noise-key-split passthrough failed: " + tx.error);
+    }
+  }
 }
 
 }  // namespace

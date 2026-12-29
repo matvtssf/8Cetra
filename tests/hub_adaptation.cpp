@@ -549,6 +549,115 @@ void testSameDriverItNnaDoesNotTriggerAdaptation() {
   check(!analysis.needsAnyAdaptation, "it->it: same-driver IT open needs no adaptation modal");
 }
 
+void testFf7ArrangedToFf4AdaptationPlaysAudibleAudio() {
+  using namespace akseq::hub;
+  // Simulate an FF4-like bank (1-based sparse/shifted programMap) mapped with FF7 programs {20, 44}.
+  auto bank = std::make_shared<akseq::play::AkaoBank>();
+  bank->spuDest = 0x1010u;
+  bank->sourceDriverId = "ff4";
+  for (int i = 0; i < 8; ++i) {
+    const std::vector<std::int16_t> pcm = makeSineSamples(28u * 600u, 80.0 + i * 25.0);
+    const auto enc = akseq::play::encodeSpuAdpcm(pcm, 28 * 100);
+    akseq::play::AkaoArticulation art;
+    art.spuStart = bank->spuDest + static_cast<std::uint32_t>(bank->samples.size());
+    art.spuLoop = art.spuStart + static_cast<std::uint32_t>(enc.loopBlock * 16u);
+    art.adsrFields = akseq::play::ff4AdsrFields();
+    art.adsr = akseq::play::adsrFromFields(art.adsrFields.data());
+    art.unityKey = 60;
+    art.storedRateHz = 44100u;
+    bank->articulations.push_back(art);
+    bank->articulationNames.push_back("FF4_" + std::to_string(i));
+    bank->samples.insert(bank->samples.end(), enc.blocks.begin(), enc.blocks.end());
+  }
+  bank->sampleSize = static_cast<std::uint32_t>(bank->samples.size());
+  // Mirror FF4's 1-based shifted map (program 7 -> art 6, program 3 -> art 2) plus arranged mappings 20->3, 44->7.
+  bank->programMap.assign(64, -1);
+  for (int i = 1; i <= 8; ++i) bank->programMap[static_cast<std::size_t>(i)] = i - 1;
+  bank->programMap[20] = 3;
+  bank->programMap[44] = 7;
+
+  akseq::codec::akao::Sequence seq;
+  seq.ppqn = 48;
+  seq.driver = akseq::codec::akao::SourceDriver::Akao;
+  auto makeProg = [](std::int32_t tick, std::uint8_t prog) {
+    akseq::codec::akao::Event e;
+    e.category = akseq::codec::akao::Category::Control;
+    e.opcode = 0xA1;
+    e.mnemonic = "ProgramChange";
+    e.tick = tick;
+    e.operandBytes = 1;
+    e.raw[0] = prog;
+    e.operand = prog;
+    return e;
+  };
+  auto makeNote = [](std::int32_t tick, int key, int dur) {
+    akseq::codec::akao::Event e;
+    e.category = akseq::codec::akao::Category::Note;
+    e.opcode = 0x80;
+    e.tick = tick;
+    e.key = key;
+    e.duration = dur;
+    e.operand = key;
+    return e;
+  };
+  akseq::codec::akao::Track t0;
+  t0.events.push_back(makeProg(0, 20));
+  t0.events.push_back(makeNote(0, 60, 48));
+  t0.events.push_back(makeNote(48, 64, 48));
+  akseq::codec::akao::Track t1;
+  t1.events.push_back(makeProg(0, 44));
+  t1.events.push_back(makeNote(0, 55, 48));
+  t1.events.push_back(makeNote(48, 59, 48));
+  akseq::codec::akao::Track tDefault;
+  tDefault.events.push_back(makeNote(0, 67, 48));  // default program 0 must not be stripped
+  seq.tracks.push_back(std::move(t0));
+  seq.tracks.push_back(std::move(t1));
+  seq.tracks.push_back(std::move(tDefault));
+
+  const auto projected = akseq::driver::projectToHub(seq, bank.get(), "ff7", "test.iso");
+  check(projected.projected && !projected.score.tracks.empty(), "ff7->ff4: projected to hub");
+
+  AdaptationOptions opts;
+  opts.samples.enabled = true;
+  opts.samples.stripUnusedSamples = true;
+  opts.samples.autoFitTargetRam = true;
+  opts.samples.buildOptimizedBank = true;
+  const AdaptationResult res = applyAdaptation(projected.score, bank.get(), "ff4", opts);
+  check(res.optimizedBank.has_value(), "ff7->ff4: adaptation rebuilt optimized bank");
+  if (!res.optimizedBank.has_value()) return;
+
+  // Program 0 (default track with no 0xA1) must have been kept, not stripped.
+  check(res.sampleSummaries.size() >= 1 && res.sampleSummaries[0].kept,
+        "ff7->ff4: default program 0 sample kept when track has notes before any 0xA1");
+
+  PsxRealizeOptions rOpts;
+  rOpts.sourceDriverId = "ff7";
+  rOpts.targetDriverId = "ff4";
+  const PsxRealizeResult realized = realizePsxSequence(res.score, rOpts);
+  check(realized.ok, "ff7->ff4: realizePsxSequence succeeded");
+
+  // Normalize programMap to identity [0..N-1] (the fix in shell.cpp) before playback.
+  auto fixedBank = std::make_shared<akseq::play::AkaoBank>(*res.optimizedBank);
+  fixedBank->programMap.resize(fixedBank->articulationCount());
+  for (std::size_t i = 0; i < fixedBank->articulationCount(); ++i) {
+    fixedBank->programMap[i] = static_cast<std::int32_t>(i);
+  }
+  akseq::play::PlayerOptions pOpts;
+  pOpts.bank = fixedBank;
+  pOpts.sampleRate = 44100u;
+  akseq::play::Player player(realized.sequence, pOpts);
+  std::vector<std::int16_t> buf(4410u * 2u, 0);
+  player.render(buf.data(), 4410u);
+  int peak = 0;
+  for (const std::int16_t s : buf) peak = std::max(peak, std::abs(static_cast<int>(s)));
+  check(peak > 100, "ff7->ff4: adapted sequence renders audible (non-silent) audio with identity programMap");
+
+  // Contrast check: with FF4's un-normalized 1-based programMap, realized 0xA1=7 resolves to stripped art 6!
+  auto brokenBank = std::make_shared<akseq::play::AkaoBank>(*res.optimizedBank);
+  check(brokenBank->articulationForProgram(7) == 6 && !res.sampleSummaries[6].kept,
+        "ff7->ff4: regression guard - un-normalized FF4 map routes 0xA1=7 to stripped art 6");
+}
+
 }  // namespace
 
 int main() {
@@ -560,6 +669,7 @@ int main() {
   testHardwareDowngradeGating();
   testSplitLaneReanchorsPitchSlides();
   testSameDriverItNnaDoesNotTriggerAdaptation();
+  testFf7ArrangedToFf4AdaptationPlaysAudibleAudio();
 
   std::printf("hub_adaptation: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

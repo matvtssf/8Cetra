@@ -478,9 +478,9 @@ int main() {
     const akseq::driver::OutputDriver* ff7Target = akseq::driver::outputTargetForSource("ff7");
     Check(ff7Target != nullptr && std::string_view(ff7Target->id()) == "ff7",
           "FF7 keeps targeting ff7 (unchanged)");
-    // CT CARTRIDGE SONGS ARE REFUSED BY NAME: their samples are the cartridge's and the supplied CT base
-    // is another song's capture; the V4-CT sample window for that transplant is not measured. Writing it
-    // anyway would silently play the base song's samples, which is the §9 rule against substitution.
+    // CT CARTRIDGE SONGS NOW TRANSPLANT THROUGH V4-CT's MEASURED 32..63 WINDOW. A fake/empty cartridge
+    // image is still accepted by `canEncode` and refused by `transplantSnesSamples` rather than silently
+    // substituting the base song's samples.
     Sequence cartridgeModel = buildSyntheticModel(false);
     akseq::driver::OutputRequest cartridgeRequest;
     cartridgeRequest.sequence = &cartridgeModel;
@@ -489,12 +489,11 @@ int main() {
     cartridgeRequest.sourceSampleKind = "rom";
     static const std::vector<std::uint8_t> kFakeRom(0x100000, 0);
     cartridgeRequest.sourceSampleImage = kFakeRom;
-    Check(!ct->canEncode(cartridgeRequest),
-          "canEncode refuses a CT song whose samples come from the CARTRIDGE (transplant not measured)");
+    Check(ct->canEncode(cartridgeRequest),
+          "canEncode accepts a CT song whose samples come from the cartridge (32..63 window measured)");
     auto refused = ct->encode(cartridgeRequest);
-    Check(!refused.ok() && refused.error.detail.find("CARTRIDGE") != std::string::npos &&
-              refused.error.detail.find("snapshot") != std::string::npos,
-          "the refusal NAMES the reason (cartridge sample transplant) and the route that works: " +
+    Check(!refused.ok() && refused.error.detail.find("sample transplant") != std::string::npos,
+          "a zeroed/unsourceable CT cartridge is refused by sample transplant: " +
               refused.error.detail);
   }
 

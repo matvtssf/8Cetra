@@ -328,7 +328,10 @@ TargetBakeResult bakeFf5Sequence(const Sequence& sequence, std::shared_ptr<const
   // V3's own per-slot `$1AC0` table. The SOURCE BANK's articulation is the measured GAIN -> PSX-ADSR
   // approximation, and the shared rule writes it as explicit V3 ADSR field commands right after each `$EA`
   // program change (so they override what the handler loaded).
-  if (sourceDriverId == "ff4") {
+  const bool sourceIsFf4Bank =
+      result.bank == nullptr || result.bank->sourceDriverId.empty() ||
+      result.bank->sourceDriverId == "ff4";
+  if (sourceDriverId == "ff4" && sourceIsFf4Bank) {
     const int adsrCommands = bakeFf4EnvelopesAsAdsr(baked, result.bank.get(), report);
     if (adsrCommands > 0) {
       report.diagnostics.push_back(

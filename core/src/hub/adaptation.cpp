@@ -195,10 +195,24 @@ struct RawAdpcmSlice {
   if (bank.articulations.empty()) return used;
   std::set<int> referencedPrograms;
   for (const HubTrack& track : score.tracks) {
+    int earliestNoteTick = std::numeric_limits<int>::max();
+    for (const HubNote& note : track.notes) {
+      earliestNoteTick = std::min(earliestNoteTick, note.startTick);
+    }
+    int earliestProgramTick = std::numeric_limits<int>::max();
     for (const HubProgramChange& pc : track.programs) {
       int p = pc.program;
       if (p < 0 && !pc.instrumentId.empty()) p = parseTrailingInt(pc.instrumentId);
-      if (p >= 0) referencedPrograms.insert(p);
+      if (p >= 0) {
+        referencedPrograms.insert(p);
+        earliestProgramTick = std::min(earliestProgramTick, pc.tick);
+      }
+    }
+    // A track with notes before its first program change (or with none at all) sounds default program 0.
+    if (!track.notes.empty() &&
+        (earliestProgramTick == std::numeric_limits<int>::max() ||
+         earliestNoteTick < earliestProgramTick)) {
+      referencedPrograms.insert(0);
     }
   }
   if (referencedPrograms.empty()) {

@@ -1170,17 +1170,45 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
   // one game's palette for another is exactly the kind of plausible-looking wrong answer this builder is
   // written to avoid -- so the driver variant gates it, not the hash alone.
   bool ctImage = false;
+  std::string detectedDriverId;
   if (!rom.empty()) {
     const snes::Ff6RomProbe v4 = snes::probeFf6Rom(rom);
-    ctImage = v4.isFf6Rom && v4.variant == snes::Ff6Variant::ChronoTrigger;
+    if (v4.isFf6Rom) {
+      if (v4.variant == snes::Ff6Variant::ChronoTrigger) {
+        ctImage = true;
+        detectedDriverId = "ct";
+      } else if (v4.variant == snes::Ff6Variant::FinalFantasy6) {
+        detectedDriverId = "ff6";
+      } else if (v4.variant == snes::Ff6Variant::BsGame) {
+        detectedDriverId = "rd";
+      }
+    }
   } else if (!spc.empty()) {
     const auto snapshot = snes::SpcSnapshot::fromBytes(spc);
     if (snapshot.ok()) {
       const snes::Ff6AramProbe v4 = snes::probeFf6SpcAram(snapshot.value.aram());
-      ctImage = v4.isFf6 && v4.variant == snes::Ff6Variant::ChronoTrigger;
+      if (v4.isFf6) {
+        if (v4.variant == snes::Ff6Variant::ChronoTrigger) {
+          ctImage = true;
+          detectedDriverId = "ct";
+        } else if (v4.variant == snes::Ff6Variant::FinalFantasy6) {
+          detectedDriverId = "ff6";
+        } else if (v4.variant == snes::Ff6Variant::BsGame) {
+          detectedDriverId = "rd";
+        }
+      }
+    }
+    if (detectedDriverId.empty()) {
+      if (const auto spcFile = snes::loadSpc(spc); spcFile.ok()) {
+        if (snes::probeSd2Spc(*spcFile).isSd2) {
+          detectedDriverId = "sd2";
+        } else if (snes::probeFf5Spc(*spcFile).isFf5) {
+          detectedDriverId = "ff5";
+        }
+      }
     }
   }
-  if (ctImage) bank.sourceDriverId = "ct";
+  if (!detectedDriverId.empty()) bank.sourceDriverId = std::move(detectedDriverId);
   // THE SNAPSHOT'S OWN DIRECTORY SLOTS, keyed by the ARAM address each entry starts at. The PS1 -> SNES SPC
   // export needs an articulation's SLOT rather than its address: the exported file keeps the supplied
   // snapshot's bank, so the sequence's program-change operands must name these DIR entries
@@ -1594,6 +1622,26 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   AkaoBank bank;
   bank.spuDest = base;
   bank.sourceDriverId = source->sourceDriverId;
+  if (bank.sourceDriverId.empty()) {
+    if (probe.isFf6) {
+      if (probe.variant == snes::Ff6Variant::ChronoTrigger) {
+        bank.sourceDriverId = "ct";
+      } else if (probe.variant == snes::Ff6Variant::FinalFantasy6) {
+        bank.sourceDriverId = "ff6";
+      } else if (probe.variant == snes::Ff6Variant::BsGame) {
+        bank.sourceDriverId = "rd";
+      }
+    }
+    if (bank.sourceDriverId.empty() && spc.size() >= kMinSpcBytes) {
+      if (const auto spcFile = snes::loadSpc(spc); spcFile.ok()) {
+        if (snes::probeSd2Spc(*spcFile).isSd2) {
+          bank.sourceDriverId = "sd2";
+        } else if (snes::probeFf5Spc(*spcFile).isFf5) {
+          bank.sourceDriverId = "ff5";
+        }
+      }
+    }
+  }
   std::uint32_t cursor = base;
   std::vector<std::int32_t> programMap(static_cast<std::size_t>(pieces.back().slot) + 1u, -1);
   std::size_t tuned = 0;
@@ -1654,6 +1702,8 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
         const RateTuningShift shift = rateTuningShift(static_cast<double>(art.storedRateHz));
         art.unityKey = unity - shift.semitones;
         art.fineTuneCents += cents;
+        art.sourceTuningWord = word;
+        art.hasSourceTuningWord = true;
         ++tuned;
       } else {
         ++untuned;
@@ -1724,6 +1774,9 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
         if (snes::ff6CtSlotEnvelopePresent(adsr1, adsr2)) {
           art.adsrFields = akaoSnesEnvelopeFor(adsr1, adsr2);
           art.adsr = adsrFromFields(art.adsrFields.data());
+          art.sourceAdsr1 = adsr1;
+          art.sourceAdsr2 = adsr2;
+          art.hasSourceAdsr = true;
           ++envelopeRows;
           // The $FF/$E0 pair IS the family default, so it is counted apart from the shaped pairs: a
           // report that called 8 default rows "the cartridge's envelope" would overstate what a listener
@@ -2599,6 +2652,9 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
     if (hasEnvelope) {
       art.adsrFields = akaoSnesEnvelopeFor(ctAdsr1, ctAdsr2);
       art.adsr = adsrFromFields(art.adsrFields.data());
+      art.sourceAdsr1 = ctAdsr1;
+      art.sourceAdsr2 = ctAdsr2;
+      art.hasSourceAdsr = true;
       ++envelopeRows;
     }
     // THE TUNING LAW IS THE FORMAT'S, and the rate/loop correction is folded in exactly as the `.spc` slot
@@ -2611,6 +2667,8 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
       snesTuningKeyForWord(entry.tuningWord, unity, cents);
       art.unityKey = unity - shift.semitones;
       art.fineTuneCents = shift.cents + transcoded.loopPitchCorrectionCents + cents;
+      art.sourceTuningWord = entry.tuningWord;
+      art.hasSourceTuningWord = true;
       ++tuned;
     } else {
       art.unityKey = 72 - shift.semitones;

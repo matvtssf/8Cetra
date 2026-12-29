@@ -95,19 +95,32 @@ struct TargetFacts {
   int slotCount = 0;
   std::uint32_t songFloor = 0;
   const char* label = "";
+  int residentSlotCount = 8;
 };
 
 bool targetFactsFor(std::string_view id, TargetFacts* out) {
   if (id == "ff4") {
-    *out = {0x40, 16, 0x2000u, "FF4 (AKAO SNES V1)"};
+    *out = {0x40, 16, 0x2000u, "FF4 (AKAO SNES V1)", 8};
     return true;
   }
   if (id == "ff5") {
-    *out = {8, 34, 0x1C00u, "FF5 (AKAO SNES V3)"};
+    *out = {8, 34, 0x1C00u, "FF5 (AKAO SNES V3)", 8};
     return true;
   }
   if (id == "ff6") {
-    *out = {8, 40, 0x1C24u, "FF6 (AKAO SNES V4)"};
+    *out = {8, 40, 0x1C24u, "FF6 (AKAO SNES V4)", 8};
+    return true;
+  }
+  if (id == "ct") {
+    // Measured across 92 CT SPCs: resident slots 0..8 at $4700..$4901, slot 16 PWM at $1DC2 untouched,
+    // assignable song slots 32..63, free ARAM $4901..$C900.
+    *out = {32, 32, 0x2024u, "Chrono Trigger (AKAO SNES V4-CT)", 9};
+    return true;
+  }
+  if (id == "rd") {
+    // Measured across 24 RD SPCs: resident slots 0..6 at $3F00..$475E, slot 16 PWM at $204C and garbage
+    // slot 48 at $00FF both avoided, assignable song slots 32..47, free ARAM $475E..$B900.
+    *out = {32, 16, 0x2424u, "Radical Dreamers (AKAO SNES V4-BSGAME)", 8};
     return true;
   }
   return false;
@@ -258,11 +271,16 @@ struct BankResolution {
   std::string why;  // why the bank could not answer
 };
 
+bool isAkaoSnesGameId(std::string_view id) {
+  return id == "ff4" || id == "ff5" || id == "ff6" || id == "ct" || id == "rd";
+}
+
 BankResolution resolveViaBank(const SnesTransplantOptions& options, int program, SourceSample* out) {
   BankResolution result;
   const AkaoBank* bank = options.sourceBank;
   if (bank == nullptr) return result;
-  if (bank->programMap.empty()) {
+  const bool strictAkaoMap = options.sourceGameId.empty() || isAkaoSnesGameId(options.sourceGameId);
+  if (bank->programMap.empty() && strictAkaoMap) {
     result.why = "the source bank carries no program map";
     return result;
   }
@@ -270,6 +288,10 @@ BankResolution resolveViaBank(const SnesTransplantOptions& options, int program,
   std::int32_t articulation = -1;
   if (program >= 0 && static_cast<std::size_t>(program) < bank->programMap.size()) {
     articulation = bank->programMap[static_cast<std::size_t>(program)];
+  }
+  if ((articulation < 0 || static_cast<std::size_t>(articulation) >= bank->articulations.size()) &&
+      !strictAkaoMap && !bank->articulations.empty()) {
+    articulation = static_cast<std::int32_t>(bank->articulationForProgram(program));
   }
   if (articulation < 0 || static_cast<std::size_t>(articulation) >= bank->articulations.size()) {
     result.why = "the source bank's program map has no row for program " + dec(static_cast<std::size_t>(program));
@@ -331,7 +353,7 @@ BankResolution resolveViaSnapshotDirectory(const SnesTransplantOptions& options,
     result.why = "the source image is not a snapshot";
     return result;
   }
-  if (sourceGame != "ff5" && sourceGame != "ff6") {
+  if (sourceGame != "ff5" && sourceGame != "ff6" && sourceGame != "ct" && sourceGame != "rd") {
     result.why = std::string(sourceGame) +
                  " sequence programs are sample ids, not directory slots, so a snapshot cannot say which "
                  "slot holds a program's sample; the source game's cartridge is required";
@@ -443,7 +465,7 @@ std::optional<BaseLayout> readBaseLayout(const snes::SpcSnapshot& base, const Ta
   // they are neither "occupied" nor "free": ignoring them is what keeps a stale entry from shrinking the
   // region, and walking them is what would let one claim the driver image is free.
   std::vector<int> trusted;
-  for (int slot = 0; slot < static_cast<int>(kResidentSampleSlots); ++slot) trusted.push_back(slot);
+  for (int slot = 0; slot < facts.residentSlotCount; ++slot) trusted.push_back(slot);
   for (int slot = facts.firstSlot; slot < facts.firstSlot + facts.slotCount; ++slot) trusted.push_back(slot);
 
   std::vector<WalkedSample> walked;
@@ -453,7 +475,7 @@ std::optional<BaseLayout> readBaseLayout(const snes::SpcSnapshot& base, const Ta
     if (!walkAramSample(aram, start, layout.stop, &sample)) continue;
     walked.push_back(sample);
     AddressRange range{sample.start, sample.start + sample.length};
-    if (slot < static_cast<int>(kResidentSampleSlots)) {
+    if (slot < facts.residentSlotCount) {
       layout.occupied.push_back(range);
     } else {
       layout.targetSamples.push_back(range);
@@ -505,7 +527,7 @@ SnesTransplantResult transplantSnesSamples(std::span<const std::uint8_t> targetB
   TargetFacts facts;
   if (!targetFactsFor(options.targetDriverId, &facts)) {
     return fail("sample transplant: '" + std::string(options.targetDriverId) +
-                "' is not one of the three SNES output drivers this can carry a source bank into");
+                "' is not a supported AKAO SNES output driver (ff4, ff5, ff6, ct, rd)");
   }
   const auto baseParsed = snes::SpcSnapshot::fromBytes(targetBaseSpc);
   if (!baseParsed.ok()) {
@@ -552,6 +574,42 @@ SnesTransplantResult transplantSnesSamples(std::span<const std::uint8_t> targetB
   std::size_t unsourceable = 0;
 
   for (const auto& [program, notes] : usage.notesByProgram) {
+    // CT and RD keep their driver-resident PWM pulse at slot 16 outside the assignable song window;
+    // on same-game ROM exports the base snapshot already holds that live slot, so leave it intact.
+    if (options.sourceGameId == options.targetDriverId &&
+        (options.targetDriverId == "ct" || options.targetDriverId == "rd") && program == 16 &&
+        options.sourceBank != nullptr) {
+      const std::size_t artIdx = options.sourceBank->articulationForProgram(program);
+      if (artIdx < options.sourceBank->articulations.size()) {
+        const AkaoArticulation& art = options.sourceBank->articulations[artIdx];
+        if (art.sourceDirSlot == 16u && art.sourceBrrOffset == 0) {
+          result.programMap[16] = 16;
+          continue;
+        }
+      }
+    }
+    // Same-game Arrange/ROM exports: synthetic noise-key-split rows carry no BRR offset (they hold
+    // a 50 KB playback WAV). Pass them straight through to the base row's resident DIR slot instead.
+    if (options.sourceGameId == options.targetDriverId && options.sourceBank != nullptr) {
+      const std::size_t artIdx = options.sourceBank->articulationForProgram(program);
+      const int splitIdx = options.sourceBank->noiseSplitIndexForArticulation(artIdx);
+      if (splitIdx >= 0 &&
+          static_cast<std::size_t>(splitIdx) < options.sourceBank->noiseKeySplits.size()) {
+        const AkaoBank::NoiseKeySplit& split =
+            options.sourceBank->noiseKeySplits[static_cast<std::size_t>(splitIdx)];
+        if (split.baseArticulation >= 0 &&
+            static_cast<std::size_t>(split.baseArticulation) <
+                options.sourceBank->articulations.size()) {
+          const std::uint16_t baseSlot =
+              options.sourceBank->articulations[static_cast<std::size_t>(split.baseArticulation)]
+                  .sourceDirSlot;
+          if (baseSlot != 0xFFFFu && baseSlot < static_cast<std::uint16_t>(facts.residentSlotCount)) {
+            result.programMap[program] = static_cast<int>(baseSlot);
+            continue;
+          }
+        }
+      }
+    }
     SourceSample source;
     const BankResolution viaBank = resolveViaBank(options, program, &source);
     BankResolution viaSnapshot;
@@ -578,10 +636,13 @@ SnesTransplantResult transplantSnesSamples(std::span<const std::uint8_t> targetB
     PlannedSample sample;
     sample.source = source;
     sample.firstProgram = program;
-    // THE SOURCE SLOT NUMBER, when the model's programs ARE the source game's slots (FF5/FF6). FF4's model
+    // THE SOURCE SLOT NUMBER, when the model's programs ARE the source game's slots (FF5/FF6/CT/RD). FF4's model
     // programs are sample ids resolved through the song's manifest, so there is no slot number to keep and
     // the report says so.
-    sample.sourceSlot = (options.sourceGameId == "ff5" || options.sourceGameId == "ff6") ? program : -1;
+    sample.sourceSlot = (options.sourceGameId == "ff5" || options.sourceGameId == "ff6" ||
+                         options.sourceGameId == "ct" || options.sourceGameId == "rd")
+                            ? program
+                            : -1;
     planned.push_back(std::move(sample));
     plannedIndexByProgram[program] = planned.size() - 1u;
     bySourcePayload.emplace(key, planned.size() - 1u);
@@ -722,40 +783,62 @@ SnesTransplantResult transplantSnesSamples(std::span<const std::uint8_t> targetB
     edited[entry + 3u] = static_cast<std::uint8_t>((sample.loopAddress >> 8) & 0xFFu);
   }
 
-  // For arranged target-bank exports, populate per-slot tuning / envelope tables so newly assigned slots
-  // do not inherit the base snapshot's `$FFFF` tuning or `0xFF/0xFF` (SR=31) instant-decay ADSR.
+  // For arranged target-bank / CT / RD exports, populate per-slot tuning / envelope tables so newly
+  // assigned slots do not inherit the base snapshot's `$FFFF` tuning or filler envelope bytes.
   std::size_t targetTableEntriesWritten = 0;
-  if (options.writeTargetSlotTables && options.sourceBank != nullptr) {
+  if (options.writeTargetSlotTables) {
     for (const PlannedSample& sample : planned) {
-      if (sample.source.bankArticulation < 0 ||
-          static_cast<std::size_t>(sample.source.bankArticulation) >=
+      const AkaoArticulation* art = nullptr;
+      if (options.sourceBank != nullptr && sample.source.bankArticulation >= 0 &&
+          static_cast<std::size_t>(sample.source.bankArticulation) <
               options.sourceBank->articulations.size()) {
-        continue;
+        art = &options.sourceBank->articulations[static_cast<std::size_t>(sample.source.bankArticulation)];
       }
-      const AkaoArticulation& art =
-          options.sourceBank->articulations[static_cast<std::size_t>(sample.source.bankArticulation)];
+      const std::uint16_t tune =
+          (art != nullptr && art->hasSourceTuningWord) ? art->sourceTuningWord : 0x0000u;
+      const std::uint8_t adsr1 =
+          (art != nullptr && art->hasSourceAdsr) ? art->sourceAdsr1 : 0xFFu;
+      const std::uint8_t adsr2 =
+          (art != nullptr && art->hasSourceAdsr) ? art->sourceAdsr2 : 0xE0u;
       if (options.targetDriverId == "ff6") {
-        const std::uint16_t tune = art.hasSourceTuningWord ? art.sourceTuningWord : 0x0000u;
         const std::size_t tuneAt = aramBase + 0x1A00u + 2u * static_cast<std::size_t>(sample.targetSlot);
         edited[tuneAt] = static_cast<std::uint8_t>(tune & 0xFFu);
         edited[tuneAt + 1u] = static_cast<std::uint8_t>((tune >> 8) & 0xFFu);
         const std::size_t adsrAt = aramBase + 0x1A80u + 2u * static_cast<std::size_t>(sample.targetSlot);
-        edited[adsrAt] = 0xFFu;
-        edited[adsrAt + 1u] = 0xE0u;
+        edited[adsrAt] = adsr1;
+        edited[adsrAt + 1u] = adsr2;
         ++targetTableEntriesWritten;
       } else if (options.targetDriverId == "ff4") {
-        const std::uint8_t tune =
-            art.hasSourceTuningWord ? static_cast<std::uint8_t>(art.sourceTuningWord & 0xFFu) : 0x00u;
         const std::size_t tuneAt = aramBase + 0xFF00u + static_cast<std::size_t>(sample.targetSlot);
-        edited[tuneAt] = tune;
+        edited[tuneAt] = static_cast<std::uint8_t>(tune & 0xFFu);
         ++targetTableEntriesWritten;
       } else if (options.targetDriverId == "ff5") {
-        if (art.hasSourceTuningWord) {
-          const std::size_t tuneAt = aramBase + 0x1A00u + 2u * static_cast<std::size_t>(sample.targetSlot);
-          edited[tuneAt] = static_cast<std::uint8_t>(art.sourceTuningWord & 0xFFu);
-          edited[tuneAt + 1u] = static_cast<std::uint8_t>((art.sourceTuningWord >> 8) & 0xFFu);
-          ++targetTableEntriesWritten;
+        const std::size_t tuneAt = aramBase + 0x1A00u + 2u * static_cast<std::size_t>(sample.targetSlot);
+        edited[tuneAt] = static_cast<std::uint8_t>(tune & 0xFFu);
+        edited[tuneAt + 1u] = static_cast<std::uint8_t>((tune >> 8) & 0xFFu);
+        if (sample.targetSlot >= 32 && sample.targetSlot <= 41) {
+          const std::size_t adsrAt =
+              aramBase + 0x1AC0u + 2u * static_cast<std::size_t>(sample.targetSlot - 32);
+          edited[adsrAt] = adsr1;
+          edited[adsrAt + 1u] = adsr2;
         }
+        ++targetTableEntriesWritten;
+      } else if (options.targetDriverId == "ct") {
+        const std::size_t tuneAt = aramBase + 0x1F00u + 2u * static_cast<std::size_t>(sample.targetSlot);
+        edited[tuneAt] = static_cast<std::uint8_t>(tune & 0xFFu);
+        edited[tuneAt + 1u] = static_cast<std::uint8_t>((tune >> 8) & 0xFFu);
+        const std::size_t adsrAt = aramBase + 0x1F80u + 2u * static_cast<std::size_t>(sample.targetSlot);
+        edited[adsrAt] = adsr1;
+        edited[adsrAt + 1u] = adsr2;
+        ++targetTableEntriesWritten;
+      } else if (options.targetDriverId == "rd") {
+        const std::size_t tuneAt = aramBase + 0x2300u + 2u * static_cast<std::size_t>(sample.targetSlot);
+        edited[tuneAt] = static_cast<std::uint8_t>(tune & 0xFFu);
+        edited[tuneAt + 1u] = static_cast<std::uint8_t>((tune >> 8) & 0xFFu);
+        const std::size_t adsrAt = aramBase + 0x2380u + 2u * static_cast<std::size_t>(sample.targetSlot);
+        edited[adsrAt] = adsr1;
+        edited[adsrAt + 1u] = adsr2;
+        ++targetTableEntriesWritten;
       }
     }
   }

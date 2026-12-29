@@ -2799,6 +2799,82 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // its FF7-shaped model against Chrono Trigger's own library rows. Measured 2026-12-06 on Xenogears
   // `103 Bonds of Sea and Fire`: `target bake target=ct source=xgpsx baked=no`, while the same song on
   // `ff6` reported `baked=yes`. `rd` was missing from this chain too, although core already baked it.
+  // ---- SOURCE-DIALECT PLAYBACK BRIDGES (run BEFORE the target bake so foreign opcodes like N-SPC 0xE0
+  // ProgramChange are translated into AKAO 0xA1 before the bake sees them) ---------------------------
+  if (ninSpcBridge_.has_value()) {
+    const akseq::codec::akao::Sequence& source =
+        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
+    if (source.driver == akseq::codec::akao::SourceDriver::NinSnes) {
+      akseq::codec::snes::NinSpcTargetSong bridged = akseq::codec::snes::ninspcToAkao(source, *ninSpcBridge_);
+      if (!bridged.sequence.tracks.empty()) {
+        ninspcBridgeTally_ = std::move(bridged.tally);
+        bridgedPlaybackCopy_ = true;
+        playbackSequence_ =
+            std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
+      }
+    }
+  }
+
+  if (suzukiBridge_.has_value()) {
+    const akseq::codec::akao::Sequence& source =
+        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
+    if (source.driver == akseq::codec::akao::SourceDriver::SuzukiSnes) {
+      akseq::codec::snes::SuzukiTargetSong bridged =
+          akseq::codec::snes::suzukiToAkao(source, *suzukiBridge_);
+      if (!bridged.sequence.tracks.empty()) {
+        suzukiBridgeTally_ = std::move(bridged.tally);
+        bridgedPlaybackCopy_ = true;
+        playbackSequence_ =
+            std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
+      }
+    }
+  }
+
+  if (lufiaBridge_.has_value()) {
+    const akseq::codec::akao::Sequence& source =
+        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
+    if (source.driver == akseq::codec::akao::SourceDriver::LufiaSnes) {
+      akseq::codec::snes::LufiaTargetSong bridged =
+          akseq::codec::snes::lufiaToAkao(source, *lufiaBridge_);
+      if (!bridged.sequence.tracks.empty()) {
+        lufiaBridgeTally_ = std::move(bridged.tally);
+        bridgedPlaybackCopy_ = true;
+        playbackSequence_ =
+            std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
+      }
+    }
+  }
+
+  if (mmx2Bridge_.has_value()) {
+    const akseq::codec::akao::Sequence& source =
+        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
+    if (source.driver == akseq::codec::akao::SourceDriver::CapcomSnes) {
+      akseq::codec::snes::Mmx2TargetSong bridged =
+          akseq::codec::snes::mmx2ToAkao(source, *mmx2Bridge_);
+      if (!bridged.sequence.tracks.empty()) {
+        mmx2BridgeTally_ = std::move(bridged.tally);
+        bridgedPlaybackCopy_ = true;
+        playbackSequence_ =
+            std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
+      }
+    }
+  }
+
+  if (konamiSnesBridge_.has_value()) {
+    const akseq::codec::akao::Sequence& source =
+        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
+    if (source.driver == akseq::codec::akao::SourceDriver::KonamiSnes) {
+      akseq::codec::snes::KonamiSnesTargetSong bridged =
+          akseq::codec::snes::konamiSnesToAkao(source, *konamiSnesBridge_);
+      if (!bridged.sequence.tracks.empty()) {
+        konamiSnesBridgeTally_ = std::move(bridged.tally);
+        bridgedPlaybackCopy_ = true;
+        playbackSequence_ =
+            std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
+      }
+    }
+  }
+
   const bool snesPlaybackTarget = akseq::play::isAkaoSnesBakeTarget(playbackTargetDriverId_);
   std::shared_ptr<const akseq::play::AkaoBank> playerBank = bank_;
   // WHETHER THE PLAYER ENDS UP HOLDING A TARGET GAME'S BANK DERIVED FOR A PS1 SOURCE (see the block below).
@@ -2841,8 +2917,10 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
     // THE BAKE, ON THE COPY. `bakeForTargetDriver` itself skips a same-game pair, but the gate is also
     // checked here so the rule files are not even entered for a native SNES document.
     if (playbackSourceDriverId_ != playbackTargetDriverId_) {
+      const akseq::codec::akao::Sequence& bakeInput =
+          playbackSequence_ != nullptr ? *playbackSequence_ : seq;
       akseq::play::TargetBakeResult baked = akseq::play::bakeForTargetDriver(
-          seq, bakeBank, playbackTargetDriverId_, playbackSourceDriverId_);
+          bakeInput, bakeBank, playbackTargetDriverId_, playbackSourceDriverId_);
       if (baked.report.baked) {
         bakeReport_ = baked.report;
         playbackSequence_ =
@@ -2883,96 +2961,6 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
     playbackSequence_ =
         std::make_shared<const akseq::codec::akao::Sequence>(std::move(prepared));
     options.bank = playerBank;
-  }
-
-  // ---- THE N-SPC PLAYBACK BRIDGE (docs/132 section 4) -------------------------------------------
-  //
-  // An N-SPC document carries its own driver's bytes; the Player speaks the AKAO-shaped model and
-  // nothing else. The bridge (`ninspcToAkao`, the `nesToAkao` seam) produces the PLAYBACK COPY —
-  // every approximation it makes is counted in its tally and appended to the session report
-  // channel through the same diagnostics the bake uses. The DOCUMENT is untouched: the editor,
-  // the digests and the N-SPC output writers read the source-byte model.
-  if (ninSpcBridge_.has_value()) {
-    const akseq::codec::akao::Sequence& source =
-        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
-    if (source.driver == akseq::codec::akao::SourceDriver::NinSnes) {
-      akseq::codec::snes::NinSpcTargetSong bridged = akseq::codec::snes::ninspcToAkao(source, *ninSpcBridge_);
-      if (!bridged.sequence.tracks.empty()) {
-        ninspcBridgeTally_ = std::move(bridged.tally);
-        bridgedPlaybackCopy_ = true;
-        playbackSequence_ =
-            std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
-      }
-    }
-  }
-
-  // ---- THE SUZUKI PLAYBACK BRIDGE (docs/134 section 6) ---------------------------------------------
-  //
-  // The same seam as the N-SPC block above, for `SourceDriver::SuzukiSnes` documents: the
-  // Player speaks the AKAO-shaped model, so `suzukiToAkao` produces the PLAYBACK COPY and its
-  // tally is appended to the same diagnostics channel. The DOCUMENT is untouched. Each bridge
-  // fires only for its own driver id, so neither can convert the other family's song.
-  if (suzukiBridge_.has_value()) {
-    const akseq::codec::akao::Sequence& source =
-        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
-    if (source.driver == akseq::codec::akao::SourceDriver::SuzukiSnes) {
-      akseq::codec::snes::SuzukiTargetSong bridged =
-          akseq::codec::snes::suzukiToAkao(source, *suzukiBridge_);
-      if (!bridged.sequence.tracks.empty()) {
-        suzukiBridgeTally_ = std::move(bridged.tally);
-        bridgedPlaybackCopy_ = true;
-        playbackSequence_ =
-            std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
-      }
-    }
-  }
-
-  // ---- THE LUFIA PLAYBACK BRIDGE (docs/179) --------------------------------------------------------
-  if (lufiaBridge_.has_value()) {
-    const akseq::codec::akao::Sequence& source =
-        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
-    if (source.driver == akseq::codec::akao::SourceDriver::LufiaSnes) {
-      akseq::codec::snes::LufiaTargetSong bridged =
-          akseq::codec::snes::lufiaToAkao(source, *lufiaBridge_);
-      if (!bridged.sequence.tracks.empty()) {
-        lufiaBridgeTally_ = std::move(bridged.tally);
-        bridgedPlaybackCopy_ = true;
-        playbackSequence_ =
-            std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
-      }
-    }
-  }
-
-  // ---- THE MEGA MAN X2 PLAYBACK BRIDGE (docs/237) --------------------------------------------------
-  if (mmx2Bridge_.has_value()) {
-    const akseq::codec::akao::Sequence& source =
-        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
-    if (source.driver == akseq::codec::akao::SourceDriver::CapcomSnes) {
-      akseq::codec::snes::Mmx2TargetSong bridged =
-          akseq::codec::snes::mmx2ToAkao(source, *mmx2Bridge_);
-      if (!bridged.sequence.tracks.empty()) {
-        mmx2BridgeTally_ = std::move(bridged.tally);
-        bridgedPlaybackCopy_ = true;
-        playbackSequence_ =
-            std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
-      }
-    }
-  }
-
-  // ---- THE KONAMI SNES (V1-V6) PLAYBACK BRIDGE (docs/252) ------------------------------------------
-  if (konamiSnesBridge_.has_value()) {
-    const akseq::codec::akao::Sequence& source =
-        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
-    if (source.driver == akseq::codec::akao::SourceDriver::KonamiSnes) {
-      akseq::codec::snes::KonamiSnesTargetSong bridged =
-          akseq::codec::snes::konamiSnesToAkao(source, *konamiSnesBridge_);
-      if (!bridged.sequence.tracks.empty()) {
-        konamiSnesBridgeTally_ = std::move(bridged.tally);
-        bridgedPlaybackCopy_ = true;
-        playbackSequence_ =
-            std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
-      }
-    }
   }
 
   // ---- PER-NOTE VELOCITY: THE RENDER-ONLY EXPANSION (docs/138 §4.6) --------------------------------

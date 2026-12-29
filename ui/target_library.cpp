@@ -479,6 +479,9 @@ TargetLibraryChoice ctLibrary(const TargetLibrarySearch& search) {
   }
   BankPtr bank;
   std::string detail;
+  std::filesystem::path sourceImagePath;
+  std::string sourceImageKind;
+  bool sourceImageIsSuppliedBase = false;
   for (const fs::path& cartridge : cartridges) {
     std::vector<std::uint8_t> rom;
     if (!readFileBytes(cartridge, &rom) || rom.size() < 0x100000) continue;
@@ -487,6 +490,9 @@ TargetLibraryChoice ctLibrary(const TargetLibrarySearch& search) {
       BankPtr built = akseq::play::buildSnesRomSlotBankForImport(rom, static_cast<int>(song), &buildDetail);
       if (built != nullptr && !built->empty()) {
         bank = std::move(built);
+        sourceImagePath = cartridge;
+        sourceImageKind = "rom";
+        sourceImageIsSuppliedBase = false;
         detail = "the Chrono Trigger cartridge \"" + cartridge.filename().string() +
                  "\" slot-keyed from its recorded plan for ROM song " + std::to_string(song) + ", " +
                  std::to_string(bank->articulationCount()) + " articulation(s)";
@@ -503,9 +509,26 @@ TargetLibraryChoice ctLibrary(const TargetLibrarySearch& search) {
       BankPtr built = akseq::play::buildSnesSpcSlotBankForImport(spc, &buildDetail);
       if (built != nullptr && !built->empty()) {
         bank = std::move(built);
+        sourceImagePath = snapshot;
+        sourceImageKind = "spc";
+        sourceImageIsSuppliedBase = false;
         detail = "the Chrono Trigger snapshot \"" + snapshot.filename().string() + "\", " +
                  std::to_string(bank->articulationCount()) + " articulation(s)";
         break;
+      }
+    }
+  }
+  if (bank == nullptr) {
+    const std::span<const std::uint8_t> supplied = akseq::codec::snes::suppliedSnesExportBase("ct");
+    if (!supplied.empty()) {
+      std::string buildDetail;
+      BankPtr built = akseq::play::buildSnesSpcSlotBankForImport(supplied, &buildDetail);
+      if (built != nullptr && !built->empty()) {
+        bank = std::move(built);
+        sourceImagePath.clear();
+        sourceImageKind = "spc";
+        sourceImageIsSuppliedBase = true;
+        detail = "the app-supplied ct export base (a complete reference .spc; " + buildDetail + ")";
       }
     }
   }
@@ -518,6 +541,9 @@ TargetLibraryChoice ctLibrary(const TargetLibrarySearch& search) {
   choice.rowNames = bankRowNames(*bank);
   choice.detail = detail;
   choice.built = true;
+  choice.sourceImagePath = std::move(sourceImagePath);
+  choice.sourceImageKind = std::move(sourceImageKind);
+  choice.sourceImageIsSuppliedBase = sourceImageIsSuppliedBase;
   choice.offerConvertOriginal = true;
   return choice;
 }
@@ -537,6 +563,9 @@ TargetLibraryChoice rdLibrary(const TargetLibrarySearch& search) {
   }
   BankPtr bank;
   std::string detail;
+  std::filesystem::path sourceImagePath;
+  std::string sourceImageKind;
+  bool sourceImageIsSuppliedBase = false;
   for (const fs::path& snapshot : snapshots) {
     std::vector<std::uint8_t> spc;
     if (!readFileBytes(snapshot, &spc)) continue;
@@ -544,6 +573,9 @@ TargetLibraryChoice rdLibrary(const TargetLibrarySearch& search) {
     BankPtr built = akseq::play::buildSnesSpcSlotBankForImport(spc, &buildDetail);
     if (built != nullptr && !built->empty()) {
       bank = std::move(built);
+      sourceImagePath = snapshot;
+      sourceImageKind = "spc";
+      sourceImageIsSuppliedBase = false;
       detail = "the Radical Dreamers snapshot \"" + snapshot.filename().string() + "\", " +
                std::to_string(bank->articulationCount()) + " articulation(s)";
       break;
@@ -557,9 +589,26 @@ TargetLibraryChoice rdLibrary(const TargetLibrarySearch& search) {
       BankPtr built = akseq::play::buildSnesAutoBankForImport(rom, {}, &buildDetail);
       if (built != nullptr && !built->empty()) {
         bank = std::move(built);
+        sourceImagePath = romFile;
+        sourceImageKind = "rom";
+        sourceImageIsSuppliedBase = false;
         detail = "the Radical Dreamers cartridge \"" + romFile.filename().string() + "\" auto bank, " +
                  std::to_string(bank->articulationCount()) + " articulation(s); " + buildDetail;
         break;
+      }
+    }
+  }
+  if (bank == nullptr) {
+    const std::span<const std::uint8_t> supplied = akseq::codec::snes::suppliedSnesExportBase("rd");
+    if (!supplied.empty()) {
+      std::string buildDetail;
+      BankPtr built = akseq::play::buildSnesSpcSlotBankForImport(supplied, &buildDetail);
+      if (built != nullptr && !built->empty()) {
+        bank = std::move(built);
+        sourceImagePath.clear();
+        sourceImageKind = "spc";
+        sourceImageIsSuppliedBase = true;
+        detail = "the app-supplied rd export base (a complete reference .spc; " + buildDetail + ")";
       }
     }
   }
@@ -572,6 +621,9 @@ TargetLibraryChoice rdLibrary(const TargetLibrarySearch& search) {
   choice.rowNames = bankRowNames(*bank);
   choice.detail = detail;
   choice.built = true;
+  choice.sourceImagePath = std::move(sourceImagePath);
+  choice.sourceImageKind = std::move(sourceImageKind);
+  choice.sourceImageIsSuppliedBase = sourceImageIsSuppliedBase;
   choice.offerConvertOriginal = true;
   return choice;
 }

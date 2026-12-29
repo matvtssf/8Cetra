@@ -86,6 +86,7 @@ std::string aramText(std::uint32_t address) {
 struct TargetFacts {
   const char* label = "";
   std::uint32_t songFloor = 0;
+  int residentSlotCount = 8;
 };
 
 // THE TARGET DRIVER'S NATURAL-RATE KEY (Kref): the note key at which its pitch register reads 4096, so a
@@ -139,15 +140,23 @@ std::optional<int> tuningByteForScale(double scale) {
 
 bool targetFactsFor(std::string_view id, TargetFacts* out) {
   if (id == "ff4") {
-    *out = {"FF4 (AKAO SNES V1)", 0x2000u};
+    *out = {"FF4 (AKAO SNES V1)", 0x2000u, 8};
     return true;
   }
   if (id == "ff5") {
-    *out = {"FF5 (AKAO SNES V3)", 0x1C00u};
+    *out = {"FF5 (AKAO SNES V3)", 0x1C00u, 8};
     return true;
   }
   if (id == "ff6") {
-    *out = {"FF6 (AKAO SNES V4)", 0x1C24u};
+    *out = {"FF6 (AKAO SNES V4)", 0x1C24u, 8};
+    return true;
+  }
+  if (id == "ct") {
+    *out = {"Chrono Trigger (AKAO SNES V4-CT)", 0x2024u, 9};
+    return true;
+  }
+  if (id == "rd") {
+    *out = {"Radical Dreamers (AKAO SNES V4-BSGAME)", 0x2424u, 8};
     return true;
   }
   return false;
@@ -385,7 +394,7 @@ std::optional<BaseLayout> readBaseLayout(const snes::SpcSnapshot& base, const Ta
   // whatever the driver left there - most point into the echo ring - so they are neither "occupied" nor
   // "free": ignoring them is what keeps a stale entry from shrinking the region.
   std::vector<int> trusted;
-  for (int slot = 0; slot < static_cast<int>(kResidentSampleSlots); ++slot) trusted.push_back(slot);
+  for (int slot = 0; slot < facts.residentSlotCount; ++slot) trusted.push_back(slot);
   for (int slot = firstSlot; slot < firstSlot + slotCount; ++slot) trusted.push_back(slot);
 
   std::vector<WalkedSample> walked;
@@ -394,7 +403,7 @@ std::optional<BaseLayout> readBaseLayout(const snes::SpcSnapshot& base, const Ta
     if (!walkAramSample(aram, entryStart(slot), layout.stop, &sample)) continue;
     walked.push_back(sample);
     const AddressRange range{sample.start, sample.start + sample.length};
-    if (slot < static_cast<int>(kResidentSampleSlots)) {
+    if (slot < facts.residentSlotCount) {
       layout.occupied.push_back(range);
     } else {
       layout.targetSamples.push_back(range);
@@ -464,7 +473,7 @@ Ps1TranscodeResult transcodePs1SamplesToBrr(const Ps1TranscodeOptions& options) 
   if (!targetFactsFor(options.targetDriverId, &facts) ||
       !snesTargetDirectoryWindow(options.targetDriverId, &firstSlot, &slotCount)) {
     return fail("PS1 -> SNES sample transcode: '" + std::string(options.targetDriverId) +
-                "' is not one of the three SNES output drivers this can encode samples into");
+                "' is not a supported AKAO SNES output driver (ff4, ff5, ff6, ct, rd)");
   }
   if (options.sequence == nullptr) {
     return fail("PS1 -> SNES sample transcode: no baked sequence was supplied, so there is no program set to "

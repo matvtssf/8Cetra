@@ -509,6 +509,11 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
     // recognise them as Super Famicom targets rather than treating them as PSX ones.
     return id == "ff4" || id == "ff5" || id == "ff6" || id == "ct" || id == "rd";
   };
+  const auto isAnySnesSourceId = [&isSnesDriverId](std::string_view id) {
+    return isSnesDriverId(id) || config::isSnesWriterDriverId(id) || id == "smas" || id == "mmx1" ||
+           id == "mmx2" || id == "mmx3" || id == "capcomv3" || id == "konamisnes" ||
+           id == "konaminspc" || id == "ctpsx";
+  };
 
   // ---- PS1 -> SNES CONVERT: THE USED SOURCE SAMPLES, ENCODED AS BRR INTO THE TARGET SNAPSHOT --------------
   //
@@ -522,9 +527,27 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
   // A transcode that cannot be done FAILS the export with its reason; falling back to the target's samples
   // is exactly the defect this route exists to prevent.
   const std::string sourceGame = request.sourceGameId.empty() ? request.sourceDriverId : request.sourceGameId;
+  const auto residentNoiseBaseSlot = [](const play::AkaoBank& bank, std::size_t artIdx,
+                                        std::string_view targetId) -> std::uint16_t {
+    const int splitIdx = bank.noiseSplitIndexForArticulation(artIdx);
+    if (splitIdx < 0 || static_cast<std::size_t>(splitIdx) >= bank.noiseKeySplits.size()) {
+      return 0xFFFFu;
+    }
+    const play::AkaoBank::NoiseKeySplit& split =
+        bank.noiseKeySplits[static_cast<std::size_t>(splitIdx)];
+    if (split.baseArticulation < 0 ||
+        static_cast<std::size_t>(split.baseArticulation) >= bank.articulations.size()) {
+      return 0xFFFFu;
+    }
+    const std::uint16_t baseSlot =
+        bank.articulations[static_cast<std::size_t>(split.baseArticulation)].sourceDirSlot;
+    const std::uint16_t residentCount = (targetId == "ct") ? 9u : 8u;
+    return (baseSlot != 0xFFFFu && baseSlot < residentCount) ? baseSlot : 0xFFFFu;
+  };
   const auto allUsedProgramsHaveBrrOffsets =
-      [](const codec::akao::Sequence& seq, const play::AkaoBank* bank,
-         std::span<const std::uint8_t> image) -> bool {
+      [&residentNoiseBaseSlot](const codec::akao::Sequence& seq, const play::AkaoBank* bank,
+                               std::span<const std::uint8_t> image,
+                               std::string_view allowResidentNoiseForTarget) -> bool {
     if (bank == nullptr || bank->articulations.empty() || image.empty()) return false;
     constexpr int kMaxSpcTracks = 8;
     const std::size_t tracks = std::min<std::size_t>(seq.tracks.size(),
@@ -540,7 +563,13 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
         const std::size_t artIdx = bank->articulationForProgram(currentProgram);
         if (artIdx >= bank->articulations.size()) return false;
         const play::AkaoArticulation& art = bank->articulations[artIdx];
-        if (art.sourceBrrOffset == 0 || art.sourceBrrBytes < 18u) return false;
+        if (art.sourceBrrOffset == 0 || art.sourceBrrBytes < 18u) {
+          if (!allowResidentNoiseForTarget.empty() &&
+              residentNoiseBaseSlot(*bank, artIdx, allowResidentNoiseForTarget) != 0xFFFFu) {
+            continue;
+          }
+          return false;
+        }
         if (static_cast<std::uint64_t>(art.sourceBrrOffset) + art.sourceBrrBytes > image.size()) {
           return false;
         }
@@ -549,7 +578,8 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
     return true;
   };
   const auto allUsedProgramsHaveDirSlots =
-      [](const codec::akao::Sequence& seq, const play::AkaoBank* bank) -> bool {
+      [&residentNoiseBaseSlot](const codec::akao::Sequence& seq, const play::AkaoBank* bank,
+                               std::string_view targetId) -> bool {
     if (bank == nullptr || bank->articulations.empty()) return false;
     constexpr int kMaxSpcTracks = 8;
     const std::size_t tracks = std::min<std::size_t>(seq.tracks.size(),
@@ -559,26 +589,38 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
         if (event.opcode != 0xA1) continue;
         const std::size_t artIdx = bank->articulationForProgram(static_cast<int>(event.raw[0]));
         if (artIdx >= bank->articulations.size()) return false;
-        if (bank->articulations[artIdx].sourceDirSlot == 0xFFFFu) return false;
+        if (bank->articulations[artIdx].sourceDirSlot == 0xFFFFu &&
+            residentNoiseBaseSlot(*bank, artIdx, targetId) == 0xFFFFu) {
+          return false;
+        }
       }
     }
     return true;
   };
-  const bool targetSupportsTransplant =
-      (driverId == "ff4" || driverId == "ff5" || driverId == "ff6");
+  const bool targetSupportsTransplant = isSnesDriverId(driverId);
   const bool arrangedTargetTransplant =
       request.arrangedTargetBank && targetSupportsTransplant && !request.sourceSampleImage.empty() &&
       sourceGame == driverId && request.bank != nullptr &&
-      allUsedProgramsHaveBrrOffsets(*toWrite, request.bank, request.sourceSampleImage);
+      allUsedProgramsHaveBrrOffsets(*toWrite, request.bank, request.sourceSampleImage, driverId);
   const bool arrangedNeedsTranscode =
       request.arrangedTargetBank && targetSupportsTransplant && !arrangedTargetTransplant &&
       request.bank != nullptr && !request.bank->articulations.empty() &&
-      !allUsedProgramsHaveDirSlots(*toWrite, request.bank);
+      (!request.sourceSampleImage.empty() ||
+       !allUsedProgramsHaveDirSlots(*toWrite, request.bank, driverId));
+  const bool crossSnesCandidate =
+      !request.arrangedTargetBank && targetSupportsTransplant &&
+      isAnySnesSourceId(request.sourceDriverId) && request.sourceDriverId != driverId;
+  const bool crossSnesCanTransplant =
+      crossSnesCandidate && !request.sourceSampleImage.empty() &&
+      (isSnesDriverId(request.sourceDriverId) ||
+       allUsedProgramsHaveBrrOffsets(*toWrite, request.bank, request.sourceSampleImage, {}));
+  const bool crossSnesNeedsTranscode =
+      crossSnesCandidate && !crossSnesCanTransplant &&
+      request.bank != nullptr && !request.bank->articulations.empty();
   std::vector<std::uint8_t> transcodedBase;  // outlives `baseForWriter` only inside this call
   bool transcodedNow = false;
-  if ((request.transcodeSourceSamples && isSnesDriverId(driverId) &&
-       !isSnesDriverId(request.sourceDriverId)) ||
-      arrangedNeedsTranscode) {
+  if ((request.transcodeSourceSamples && targetSupportsTransplant && !crossSnesCanTransplant) ||
+      arrangedNeedsTranscode || crossSnesNeedsTranscode) {
     // THE BANK THE BAKE PRODUCED IS AUTHORITATIVE when there is one: the FF4 GAIN bake returns a copy whose
     // articulation records differ from the input bank's while sharing its sample addresses, so the
     // transcoder must read the BAKED articulations (their spuStart/spuLoop/envelope are what the exported
@@ -609,22 +651,60 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
               .error = {.code = base::Code::UnsupportedValue, .detail = reason}};
     }
     transcodedBase = std::move(transcoded.baseSpc);
-    if (arrangedNeedsTranscode && driverId == "ff6" && transcodedBase.size() >= codec::snes::kSpcSnapshotSize) {
+    const bool writeTranscodeTables = arrangedNeedsTranscode || crossSnesNeedsTranscode ||
+                                      driverId == "ct" || driverId == "rd";
+    if (writeTranscodeTables && transcodedBase.size() >= codec::snes::kSpcSnapshotSize) {
       constexpr std::size_t kAramBase = 0x100u;
       for (const auto& [program, slot] : transcoded.programMap) {
-        if (slot < 0 || slot >= 64) continue;
+        if (slot < 0) continue;
         std::uint16_t tune = 0x0000u;
-        const std::size_t artIdx = transcodeBank->articulationForProgram(program);
-        if (artIdx < transcodeBank->articulations.size() &&
-            transcodeBank->articulations[artIdx].hasSourceTuningWord) {
-          tune = transcodeBank->articulations[artIdx].sourceTuningWord;
+        std::uint8_t adsr1 = 0xFFu;
+        std::uint8_t adsr2 = 0xE0u;
+        if (arrangedNeedsTranscode) {
+          const std::size_t artIdx = transcodeBank->articulationForProgram(program);
+          if (artIdx < transcodeBank->articulations.size()) {
+            const play::AkaoArticulation& art = transcodeBank->articulations[artIdx];
+            if (art.hasSourceTuningWord) tune = art.sourceTuningWord;
+            if (art.hasSourceAdsr) {
+              adsr1 = art.sourceAdsr1;
+              adsr2 = art.sourceAdsr2;
+            }
+          }
         }
-        const std::size_t tuneAt = kAramBase + 0x1A00u + 2u * static_cast<std::size_t>(slot);
-        transcodedBase[tuneAt] = static_cast<std::uint8_t>(tune & 0xFFu);
-        transcodedBase[tuneAt + 1u] = static_cast<std::uint8_t>((tune >> 8) & 0xFFu);
-        const std::size_t adsrAt = kAramBase + 0x1A80u + 2u * static_cast<std::size_t>(slot);
-        transcodedBase[adsrAt] = 0xFFu;
-        transcodedBase[adsrAt + 1u] = 0xE0u;
+        if (driverId == "ff6" && slot < 64) {
+          const std::size_t tuneAt = kAramBase + 0x1A00u + 2u * static_cast<std::size_t>(slot);
+          transcodedBase[tuneAt] = static_cast<std::uint8_t>(tune & 0xFFu);
+          transcodedBase[tuneAt + 1u] = static_cast<std::uint8_t>((tune >> 8) & 0xFFu);
+          const std::size_t adsrAt = kAramBase + 0x1A80u + 2u * static_cast<std::size_t>(slot);
+          transcodedBase[adsrAt] = adsr1;
+          transcodedBase[adsrAt + 1u] = adsr2;
+        } else if (driverId == "ff4" && arrangedNeedsTranscode && slot < 256) {
+          transcodedBase[kAramBase + 0xFF00u + static_cast<std::size_t>(slot)] =
+              static_cast<std::uint8_t>(tune & 0xFFu);
+        } else if (driverId == "ff5" && slot < 64) {
+          const std::size_t tuneAt = kAramBase + 0x1A00u + 2u * static_cast<std::size_t>(slot);
+          transcodedBase[tuneAt] = static_cast<std::uint8_t>(tune & 0xFFu);
+          transcodedBase[tuneAt + 1u] = static_cast<std::uint8_t>((tune >> 8) & 0xFFu);
+          if (slot >= 32 && slot <= 41) {
+            const std::size_t adsrAt = kAramBase + 0x1AC0u + 2u * static_cast<std::size_t>(slot - 32);
+            transcodedBase[adsrAt] = adsr1;
+            transcodedBase[adsrAt + 1u] = adsr2;
+          }
+        } else if (driverId == "ct" && slot < 64) {
+          const std::size_t tuneAt = kAramBase + 0x1F00u + 2u * static_cast<std::size_t>(slot);
+          transcodedBase[tuneAt] = static_cast<std::uint8_t>(tune & 0xFFu);
+          transcodedBase[tuneAt + 1u] = static_cast<std::uint8_t>((tune >> 8) & 0xFFu);
+          const std::size_t adsrAt = kAramBase + 0x1F80u + 2u * static_cast<std::size_t>(slot);
+          transcodedBase[adsrAt] = adsr1;
+          transcodedBase[adsrAt + 1u] = adsr2;
+        } else if (driverId == "rd" && slot < 64) {
+          const std::size_t tuneAt = kAramBase + 0x2300u + 2u * static_cast<std::size_t>(slot);
+          transcodedBase[tuneAt] = static_cast<std::uint8_t>(tune & 0xFFu);
+          transcodedBase[tuneAt + 1u] = static_cast<std::uint8_t>((tune >> 8) & 0xFFu);
+          const std::size_t adsrAt = kAramBase + 0x2380u + 2u * static_cast<std::size_t>(slot);
+          transcodedBase[adsrAt] = adsr1;
+          transcodedBase[adsrAt + 1u] = adsr2;
+        }
       }
     }
     for (const std::string& line : transcoded.diagnostics) {
@@ -663,7 +743,10 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
         ++unknownCount;
         continue;
       }
-      const std::uint16_t slot = request.bank->articulations[articulation].sourceDirSlot;
+      std::uint16_t slot = request.bank->articulations[articulation].sourceDirSlot;
+      if (slot == 0xFFFFu) {
+        slot = residentNoiseBaseSlot(*request.bank, articulation, driverId);
+      }
       if (slot == 0xFFFFu) {
         unknownPrograms += " " + std::to_string(program);
         ++unknownCount;
@@ -711,13 +794,15 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
   const bool sourceImageIsRom =
       request.sourceSampleKind == "rom" ||
       (request.sourceSampleKind.empty() && request.sourceSampleImage.size() >= 0x100000u);
-  const bool crossSnesExport = !request.arrangedTargetBank && !request.sourceSampleImage.empty() &&
-                               isSnesDriverId(driverId) && isSnesDriverId(request.sourceDriverId) &&
-                               request.sourceDriverId != driverId;
-  const bool sameGameRomExport = !request.sourceSampleImage.empty() && isSnesDriverId(driverId) &&
-                                 request.sourceDriverId == driverId && sourceImageIsRom;
+  const bool sameGameRomExport =
+      !request.sourceSampleImage.empty() && isSnesDriverId(driverId) &&
+      request.sourceDriverId == driverId &&
+      (sourceImageIsRom ||
+       request.sourceSampleImage.size() != request.driverBase.size() ||
+       !std::equal(request.sourceSampleImage.begin(), request.sourceSampleImage.end(),
+                   request.driverBase.begin()));
   std::vector<std::uint8_t> transplantedBase;  // outlives `baseForWriter` only inside this call
-  if (!transcodedNow && (crossSnesExport || sameGameRomExport || arrangedTargetTransplant)) {
+  if (!transcodedNow && (crossSnesCanTransplant || sameGameRomExport || arrangedTargetTransplant)) {
     play::SnesTransplantOptions transplantOptions;
     transplantOptions.targetDriverId = driverId;
     transplantOptions.sourceGameId = sourceGame;
@@ -728,7 +813,8 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
     // image's BRR records.
     transplantOptions.sourceBank = request.bank;
     transplantOptions.programMap = request.programMap;
-    transplantOptions.writeTargetSlotTables = arrangedTargetTransplant;
+    transplantOptions.writeTargetSlotTables =
+        arrangedTargetTransplant || (driverId == "ct" || driverId == "rd");
     play::SnesTransplantResult transplanted =
         play::transplantSnesSamples(request.driverBase, *toWrite, transplantOptions);
     if (!transplanted.ok()) {
@@ -760,14 +846,19 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
   // Honest wording about the samples: a transplanted export did NOT keep the base's bank, it replaced the
   // target's own song bank with the SOURCE game's used samples; the PS1 -> SNES Convert route replaced it
   // with the used PS1 samples encoded as BRR; the plain path did keep it.
-  const bool transplantedNow = crossSnesExport || sameGameRomExport || arrangedTargetTransplant;
+  const bool transplantedNow =
+      !transcodedNow && (crossSnesCanTransplant || sameGameRomExport || arrangedTargetTransplant);
   const char* samplesLine =
       arrangedTargetTransplant
           ? "driver kept; arranged target samples transplanted from the target game's image"
           : transplantedNow
                 ? "driver kept; samples transplanted from the source game's image"
                 : transcodedNow
-                      ? "driver kept; used PS1 samples decoded, resampled and encoded as BRR into the snapshot"
+                      ? (arrangedNeedsTranscode
+                             ? "driver kept; arranged target samples transcoded to BRR into the snapshot"
+                             : crossSnesNeedsTranscode
+                                   ? "driver kept; used source samples transcoded to BRR into the snapshot"
+                                   : "driver kept; used PS1 samples decoded, resampled and encoded as BRR into the snapshot")
                       : "driver and samples kept";
   result.report.diagnostics.push_back(
       std::string(driverId) + " snapshot: " + std::to_string(exported.value.tracksWritten) +
@@ -957,40 +1048,11 @@ class CtOutputDriver final : public OutputDriver {
   [[nodiscard]] bool wantsDriverBase() const noexcept override { return true; }
 
   [[nodiscard]] bool canEncode(const OutputRequest& request) const noexcept override {
-    if (!snesReadiness(request).ok) return false;
-    // A CT SONG READ FROM THE CARTRIDGE CANNOT BE WRITTEN YET, and the refusal is a fact about measured
-    // state rather than caution: the supplied CT base is ANOTHER song's snapshot, so the used samples must
-    // be transplanted from the cartridge into that base's sample window, and the V4-CT window is not
-    // measured. Writing it without the transplant would silently play the base song's samples (§9's rule:
-    // name the loss, never substitute).
-    if (isCtRomSource(request)) return false;
-    return true;
+    return snesReadiness(request).ok && !request.driverBase.empty();
   }
 
   [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest& request) const override {
-    if (isCtRomSource(request)) {
-      OutputResult result;
-      const std::string reason =
-          "ct output: a Chrono Trigger song read from the CARTRIDGE needs its own samples transplanted into "
-          "the supplied CT base snapshot (a different song of the game), and the V4-CT sample window for "
-          "that transplant is not measured yet, so this export would silently play the base song's samples. "
-          "Open the song from its Chrono Trigger .spc capture and export that instead: a snapshot IS its "
-          "song's own driver base, so its samples are already in place.";
-      result.report.diagnostics.push_back(reason);
-      return {.value = std::move(result),
-              .error = {.code = base::Code::UnsupportedValue, .detail = reason}};
-    }
     return encodeSnesSnapshot(request, id(), OutputForm::SpcSnapshot);
-  }
-
- private:
-  // A CT model whose samples came from the cartridge: the caller supplies the ROM as `sourceSampleImage`
-  // because the supplied CT base belongs to another song. (A `.spc` source supplies no image: the loaded
-  // snapshot is the song's own base and the writer copies it untouched.)
-  [[nodiscard]] static bool isCtRomSource(const OutputRequest& request) noexcept {
-    if (request.sourceDriverId != "ct" || request.sourceSampleImage.empty()) return false;
-    if (request.sourceSampleKind == "rom") return true;
-    return request.sourceSampleKind.empty() && request.sourceSampleImage.size() >= 0x100000u;
   }
 };
 

@@ -12087,19 +12087,25 @@ void MainWindow::onExportDialog() {
 }
 
 void MainWindow::onExportPsf() {
+  const QString exportLabel =
+      akseq::config::isSnesWriterDriverId(psfOutputDriverId_) ? QStringLiteral("SPC export")
+      : psfOutputDriverId_ == "it" ? QStringLiteral("IT export")
+      : psfOutputDriverId_ == "n64" ? QStringLiteral("N64 export")
+      : psfOutputDriverId_ == "ffx" ? QStringLiteral("PSF2 export")
+                                    : uiText("io.psf.export");
   QString error;
   if (!exportPsfInteractive(&error)) {
     // An EMPTY error is a cancel, per the io convention `reportIoResult` documents: the user closed the
     // save dialog, so there is nothing to report and nothing to write.
     if (error.isEmpty()) {
       statusBar()->showMessage(
-          uiText("status.export.cancelled", {{"what", uiText("io.psf.export").toStdString()}}), 4000);
+          uiText("status.export.cancelled", {{"what", exportLabel.toStdString()}}), 4000);
     } else {
-      reportIoResult(this, statusBar(), false, error, uiText("io.psf.export"));
+      reportIoResult(this, statusBar(), false, error, exportLabel);
     }
     return;
   }
-  reportIoResult(this, statusBar(), true, error, uiText("io.psf.export"));
+  reportIoResult(this, statusBar(), true, error, exportLabel);
 }
 
 bool MainWindow::exportPsfInteractive(QString* error) {
@@ -12108,19 +12114,10 @@ bool MainWindow::exportPsfInteractive(QString* error) {
     if (error != nullptr) *error = QStringLiteral("no song is loaded");
     return false;
   }
-  // A DISC-IMAGE SONG HAS NO PSF DRIVER BASE (docs/124 W4). Its `flattened_` is the synthetic playback
-  // image assembled from the disc's INSTR tables - it carries the sequence and the samples but NOT the
-  // PS-X EXE driver a PSF container's `_lib` supplies. Writing it as a PSF would produce a file that opens
-  // to silence, so the export is REFUSED with what to do instead: open the same row from a PSF set (whose
-  // psflib has the driver) and export from there. Better a sentence than a broken artefact.
-  if (isIsoDiscOpen()) {
-    if (error != nullptr) *error = uiText("export.iso.noDriverBase");
-    return false;
-  }
 
   // A PLUGIN OUTPUT DRIVER DOES NOT PATCH AN FF7 HOST, so it must not ask for one: it writes its own
   // container and its own driver base (asked for inside `exportPsfWithOutputDriver`). Routing here, before
-  // the host resolution, is what keeps the user from seeing a pointless FF7 prompt first.
+  // the host resolution AND before the FF7 disc-image guard, lets an ISO song export to SPC/IT/N64/FF8/FF9/FFX.
   if (psfOutputDriverId_ != "ff7") {
     QString pluginStem = QFileInfo(songPath_).completeBaseName();
     if (pluginStem.startsWith(QLatin1Char('['))) {
@@ -12203,6 +12200,12 @@ bool MainWindow::exportPsfInteractive(QString* error) {
     }
     if (pluginPath.isEmpty()) return false;
     return exportPsfWithOutputDriver(QString::fromStdString(psfOutputDriverId_), pluginPath, error);
+  }
+  // A DISC-IMAGE SONG HAS NO FF7 PSF DRIVER BASE (docs/124 W4). Non-FF7 output drivers returned above,
+  // so only an FF7 PSF export hits this refusal.
+  if (isIsoDiscOpen()) {
+    if (error != nullptr) *error = uiText("export.iso.noDriverBase");
+    return false;
   }
   QString hostPsf = psfExportHost();
   if (hostPsf.isEmpty()) {
@@ -12408,12 +12411,6 @@ akseq::edit::ImageRewrite MainWindow::psfBankRewrite() {
 }
 
 bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QString* error) {
-  // A DISC-IMAGE SONG HAS NO PSF DRIVER BASE (docs/124 W4); see `exportPsfInteractive` for the full
-  // reason. Refused here too, because the headless export takes this path without the modal.
-  if (isIsoDiscOpen()) {
-    if (error != nullptr) *error = uiText("export.iso.noDriverBase");
-    return false;
-  }
   // THE OUTPUT DRIVER DECIDES WHICH WRITER RUNS (docs/83 §6). FF7 patches a host image, as this path has
   // always done; every other registered output driver writes its own container through `driver::writePsf`.
   // A driver that is not registered cannot be selected, so an unknown id is a caller error, not a fallback.
@@ -12421,6 +12418,12 @@ bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QSt
       akseq::driver::outputDriverById(psfOutputDriverId_);
   if (outputDriver != nullptr && outputDriver->id() != "ff7") {
     return exportPsfWithOutputDriver(QString::fromStdString(psfOutputDriverId_), outPath, error);
+  }
+  // A DISC-IMAGE SONG HAS NO FF7 PSF DRIVER BASE (docs/124 W4); see `exportPsfInteractive` for the full
+  // reason. Non-FF7 output drivers returned above, so only an FF7 PSF export hits this refusal.
+  if (isIsoDiscOpen()) {
+    if (error != nullptr) *error = uiText("export.iso.noDriverBase");
+    return false;
   }
 
   if (error != nullptr) error->clear();
@@ -13552,8 +13555,11 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
   // headless export answered "no .spc driver-base snapshot was chosen" for a document that IS a
   // complete snapshot). The id->target mapping is the catalogue's own kSourceOutputTargets row, the
   // same fact the session's output target was resolved with at load.
+  const bool targetHasSuppliedBase =
+      !akseq::codec::snes::suppliedSnesExportBase(driverId.toStdString()).empty();
   const bool loadedSnapshotServes =
       !sourceSpcBytes_.empty() &&
+      !(sourceSpcFromRom_ && targetHasSuppliedBase) &&
       (sourceSpcDriverId_ == driverId.toStdString() ||
        akseq::config::preferredOutputTargetForSource(sourceSpcDriverId_) == driverId.toStdString());
   if (loadedSnapshotServes) {
@@ -13579,6 +13585,13 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
       baseLabel = QStringLiteral("supplied by 8Cetra (%1)").arg(driverId);
       baseFromSupplied = true;
     }
+  }
+  if (baseBytes.empty() && suppressModals_) {
+    if (error != nullptr) {
+      *error = QStringLiteral("no .spc driver-base snapshot is available for %1 (modal suppressed)")
+                   .arg(driverId);
+    }
+    return false;
   }
   if (baseBytes.empty()) {
     // THE INTERACTIVE ROUTE RESOLVED THIS BEFORE THE SAVE PICKER (`ensureOutputDriverBase`); this fallback
@@ -13749,9 +13762,16 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
     // from the cartridge into the target game's snapshot too. A same-game `.spc`/snapshot import needs no
     // transplant: there the loaded snapshot IS the song's own document and the writer copies it untouched,
     // which is the byte-identity contract the ff4/ff5 free-space and sample-byte gates keep.
+    const bool sourceIsSnesSampleSource =
+        sourceIsSnesWriter || driverId_ == "smas" || driverId_ == "mmx1" || driverId_ == "mmx2" ||
+        driverId_ == "mmx3" || driverId_ == "konamisnes" || driverId_ == "konaminspc";
     const bool sameGameRomSource = sameSystem && sourceIsSnesWriter && !romBytes_.empty();
-    if ((sourceIsSnesWriter && targetIsSnesWriter && !sameSystem) || sameGameRomSource) {
-      if (!romBytes_.empty()) {
+    if ((sourceIsSnesSampleSource && targetIsSnesWriter && !sameSystem) || sameGameRomSource) {
+      if (sourceSpcFromRom_ && !sourceSpcBytes_.empty() && driverId_ == "rd") {
+        request.sourceSampleImage =
+            std::span<const std::uint8_t>(sourceSpcBytes_.data(), sourceSpcBytes_.size());
+        request.sourceSampleKind = "spc";
+      } else if (!romBytes_.empty()) {
         request.sourceSampleImage = std::span<const std::uint8_t>(romBytes_.data(), romBytes_.size());
         request.sourceSampleKind = "rom";
       } else if (!sourceSpcBytes_.empty()) {
@@ -36338,7 +36358,15 @@ std::unique_ptr<akseq::ui::InstrumentMappingDialog> MainWindow::buildTargetBankM
   if (preview.sourceBank == nullptr) {
     preview.sourceBank = lockedFf7ProjectBank(flattened_, playback_, "target-bank mapping");
   }
-  preview.targetBank = std::make_shared<akseq::play::AkaoBank>(*choice.bank);
+  // Target-library dropdown items carry articulation indices (0..N-1) in Qt::UserRole, while the game's
+  // own bank may carry a 1-based or sparse programMap (e.g. FF4 maps 1..22 -> 0..21). Audition through an
+  // identity programMap so clicking a row plays the exact sample matching its displayed name.
+  auto targetPreviewBank = std::make_shared<akseq::play::AkaoBank>(*choice.bank);
+  targetPreviewBank->programMap.resize(targetPreviewBank->articulationCount());
+  for (std::size_t art = 0; art < targetPreviewBank->articulationCount(); ++art) {
+    targetPreviewBank->programMap[art] = static_cast<std::int32_t>(art);
+  }
+  preview.targetBank = std::move(targetPreviewBank);
   preview.image = flattened_;
   // HOW MANY TRACKS THE TARGET CAN SOUND. Only an S-DSP-STYLE target has the eight-voice ceiling this
   // checkbox exists for; the other targets' voice rules are their own (dynamic PSX allocation, the N64's 16
@@ -36543,6 +36571,25 @@ bool MainWindow::maybeAdaptHubForTarget(akseq::hub::HubScore& hubScore,
   return true;
 }
 
+static bool hubUsesPsxArtIds(const akseq::hub::HubScore& score) {
+  for (const akseq::hub::HubTrack& track : score.tracks) {
+    for (const akseq::hub::HubProgramChange& pc : track.programs) {
+      if (pc.instrumentId.rfind("psx:art:", 0) == 0) return true;
+    }
+  }
+  return false;
+}
+
+static std::shared_ptr<akseq::play::AkaoBank> bankWithIdentityProgramMap(
+    const akseq::play::AkaoBank& source) {
+  auto copy = std::make_shared<akseq::play::AkaoBank>(source);
+  copy->programMap.resize(copy->articulationCount());
+  for (std::size_t i = 0; i < copy->articulationCount(); ++i) {
+    copy->programMap[i] = static_cast<std::int32_t>(i);
+  }
+  return copy;
+}
+
 bool MainWindow::applyAdaptedHubToSession(akseq::hub::HubScore adaptedHub,
                                           std::shared_ptr<const akseq::play::AkaoBank> adaptedBank,
                                           const std::string& target,
@@ -36609,9 +36656,36 @@ bool MainWindow::applyAdaptedHubToSession(akseq::hub::HubScore adaptedHub,
 
   std::shared_ptr<const akseq::play::AkaoBank> bankToLoad = std::move(adaptedBank);
   if (bankToLoad == nullptr) {
-    bankToLoad = (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty())
-                     ? loadedSourceBank_
-                     : playback_.sharedBank();
+    if (targetBankMapApplied_ && targetBankPlaybackOverride_ != nullptr &&
+        !targetBankPlaybackOverride_->empty()) {
+      bankToLoad = targetBankPlaybackOverride_;
+    } else if (sourceConvertActive_ && convertedSourceBank_ != nullptr &&
+               !convertedSourceBank_->empty()) {
+      bankToLoad = convertedSourceBank_;
+    } else if (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) {
+      bankToLoad = loadedSourceBank_;
+    } else {
+      bankToLoad = playback_.sharedBank();
+    }
+  }
+  const bool identityRemapped =
+      realized.ok && hubUsesPsxArtIds(sessionHubScore_) && bankToLoad != nullptr &&
+      !bankToLoad->programMap.empty();
+  if (identityRemapped) {
+    bankToLoad = bankWithIdentityProgramMap(*bankToLoad);
+  }
+  if (targetBankMapApplied_ && bankToLoad != nullptr && !bankToLoad->empty()) {
+    targetBankPlaybackOverride_ = bankToLoad;
+    if (identityRemapped) {
+      mappedTargetArticulations_.clear();
+      for (const int prog : programsUsedBySequence()) {
+        if (prog >= 0 && static_cast<std::size_t>(prog) < bankToLoad->articulationCount()) {
+          mappedTargetArticulations_[prog] = prog;
+        }
+      }
+    }
+  } else if (sourceConvertActive_ && bankToLoad != nullptr && !bankToLoad->empty()) {
+    convertedSourceBank_ = bankToLoad;
   }
   if (bankToLoad != nullptr || keepGcNative != nullptr || keepN64Native != nullptr) {
     std::string loadError;
@@ -36635,9 +36709,23 @@ bool MainWindow::applyAdaptedHubToSession(akseq::hub::HubScore adaptedHub,
 void MainWindow::maybeOfferTargetAdaptation(const char* reason) {
   if (!hasSong()) return;
   if (adaptationOfferedInCurrentChange_) return;
-  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) {
+  const auto activeBankForAdaptation = [this]() -> std::shared_ptr<const akseq::play::AkaoBank> {
+    if (targetBankMapApplied_ && targetBankPlaybackOverride_ != nullptr &&
+        !targetBankPlaybackOverride_->empty()) {
+      return targetBankPlaybackOverride_;
+    }
+    if (sourceConvertActive_ && convertedSourceBank_ != nullptr && !convertedSourceBank_->empty()) {
+      return convertedSourceBank_;
+    }
+    if (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) {
+      return loadedSourceBank_;
+    }
+    return playback_.sharedBank();
+  };
+  std::shared_ptr<const akseq::play::AkaoBank> bank = activeBankForAdaptation();
+  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty() || targetBankMapApplied_) {
     const akseq::driver::HubCarrierResult projected =
-        akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_),
+        akseq::driver::projectToHub(seq_, bank.get(), driverId_, songPathString(songPath_),
                                     velocities_.get());
     if (projected.projected && !projected.score.tracks.empty()) {
       sessionHubScore_ = projected.score;
@@ -36657,9 +36745,6 @@ void MainWindow::maybeOfferTargetAdaptation(const char* reason) {
         "skipped: n64musyx shares the n64 output family and its driver hub is authoritative (PASS)";
     return;
   }
-  std::shared_ptr<const akseq::play::AkaoBank> bank =
-      (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_
-                                                                   : playback_.sharedBank();
   const akseq::hub::AdaptationAnalysis analysis =
       akseq::hub::analyzeAdaptation(sessionHubScore_, bank.get(), target);
 
@@ -36704,9 +36789,23 @@ void MainWindow::maybeOfferTargetAdaptation(const char* reason) {
 
 void MainWindow::openAdaptationDialog() {
   if (!hasSong()) return;
-  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) {
+  const auto activeBankForAdaptation = [this]() -> std::shared_ptr<const akseq::play::AkaoBank> {
+    if (targetBankMapApplied_ && targetBankPlaybackOverride_ != nullptr &&
+        !targetBankPlaybackOverride_->empty()) {
+      return targetBankPlaybackOverride_;
+    }
+    if (sourceConvertActive_ && convertedSourceBank_ != nullptr && !convertedSourceBank_->empty()) {
+      return convertedSourceBank_;
+    }
+    if (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) {
+      return loadedSourceBank_;
+    }
+    return playback_.sharedBank();
+  };
+  std::shared_ptr<const akseq::play::AkaoBank> bank = activeBankForAdaptation();
+  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty() || targetBankMapApplied_) {
     const akseq::driver::HubCarrierResult projected =
-        akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_),
+        akseq::driver::projectToHub(seq_, bank.get(), driverId_, songPathString(songPath_),
                                     velocities_.get());
     if (projected.projected && !projected.score.tracks.empty()) {
       sessionHubScore_ = projected.score;
@@ -36721,9 +36820,6 @@ void MainWindow::openAdaptationDialog() {
   }
   captureOrRestoreUnarrangedBase();
   akseq::hub::HubScore workingHub = sessionHubScore_;
-  std::shared_ptr<const akseq::play::AkaoBank> bank =
-      (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_
-                                                                   : playback_.sharedBank();
   const std::shared_ptr<const akseq::play::AkaoBank> origBank = bank;
   if (!maybeAdaptHubForTarget(workingHub, bank, currentDriverId_, true, true)) return;
   const bool bankOptimized = (bank != origBank);
@@ -36950,15 +37046,46 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
   }
   // Fill any remaining used program that was not explicitly in `mapping` with the bank's own resolution
   // so downstream exporters (`transplantSnesSamples`) see the exact articulation playback already sounds.
+  // Never auto-fill onto a synthetic noise-key-split mid/low row (50 KB playback WAV with no BRR offset).
   if (targetArticulations > 0) {
+    const auto isSyntheticNoiseZone = [](const akseq::play::AkaoBank& bank, std::size_t artIdx) {
+      const int splitIdx = bank.noiseSplitIndexForArticulation(artIdx);
+      if (splitIdx < 0 || static_cast<std::size_t>(splitIdx) >= bank.noiseKeySplits.size()) {
+        return false;
+      }
+      const auto& split = bank.noiseKeySplits[static_cast<std::size_t>(splitIdx)];
+      const bool isZone =
+          static_cast<std::int32_t>(artIdx) == split.midArticulation ||
+          static_cast<std::int32_t>(artIdx) == split.lowArticulation;
+      if (!isZone) return false;
+      const auto& art = bank.articulations[artIdx];
+      return art.sourceDirSlot == 0xFFFFu && art.sourceBrrOffset == 0;
+    };
     for (const int usedProgram : programsUsedBySequence()) {
       if (usedProgram < 0) continue;
       if (static_cast<std::size_t>(usedProgram) < playbackBank->programMap.size() &&
           playbackBank->programMap[static_cast<std::size_t>(usedProgram)] >= 0) {
         continue;
       }
-      const std::size_t resolved = playbackBank->articulationForProgram(usedProgram);
+      std::size_t resolved = playbackBank->articulationForProgram(usedProgram);
       if (resolved >= targetArticulations) continue;
+      if (isSyntheticNoiseZone(*playbackBank, resolved)) {
+        const int splitIdx = playbackBank->noiseSplitIndexForArticulation(resolved);
+        const auto& split = playbackBank->noiseKeySplits[static_cast<std::size_t>(splitIdx)];
+        if (split.baseArticulation >= 0 &&
+            static_cast<std::size_t>(split.baseArticulation) < targetArticulations &&
+            !isSyntheticNoiseZone(*playbackBank, static_cast<std::size_t>(split.baseArticulation))) {
+          resolved = static_cast<std::size_t>(split.baseArticulation);
+        } else {
+          for (std::size_t cand = 0; cand < targetArticulations; ++cand) {
+            const auto& art = playbackBank->articulations[cand];
+            if (art.sourceDirSlot != 0xFFFFu || art.sourceBrrOffset != 0) {
+              resolved = cand;
+              break;
+            }
+          }
+        }
+      }
       if (playbackBank->programMap.size() <= static_cast<std::size_t>(usedProgram)) {
         playbackBank->programMap.resize(static_cast<std::size_t>(usedProgram) + 1, -1);
       }
@@ -36966,13 +37093,20 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
     }
   }
   if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
+    akseq::hub::HubScore arrangeHub = sessionHubScore_;
+    const akseq::driver::HubCarrierResult reprojected =
+        akseq::driver::projectToHub(seq_, playbackBank.get(), source, songPathString(songPath_),
+                                    velocities_.get());
+    if (reprojected.projected && !reprojected.score.tracks.empty()) {
+      arrangeHub = reprojected.score;
+    }
     const akseq::hub::AdaptationAnalysis preArrangeAnalysis =
-        akseq::hub::analyzeAdaptation(sessionHubScore_, playbackBank.get(), target);
+        akseq::hub::analyzeAdaptation(arrangeHub, playbackBank.get(), target);
     const bool shouldAdapt =
         suppressModals_ ? preArrangeAnalysis.needsChordAdaptation
                         : preArrangeAnalysis.needsAnyAdaptation;
     if (shouldAdapt) {
-      akseq::hub::HubScore adaptedHub = sessionHubScore_;
+      akseq::hub::HubScore adaptedHub = arrangeHub;
       std::shared_ptr<const akseq::play::AkaoBank> arrangeBank = playbackBank;
       if (maybeAdaptHubForTarget(adaptedHub, arrangeBank, target, !suppressModals_, false)) {
         if (arrangeBank != nullptr && arrangeBank != playbackBank) {
@@ -36987,6 +37121,16 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
             akseq::hub::realizePsxSequence(adaptedHub, realizeOpts);
         if (realized.ok) {
           seq_ = realized.sequence;
+          targetAdaptationApplied_ = true;
+          if (hubUsesPsxArtIds(adaptedHub) && !playbackBank->programMap.empty()) {
+            playbackBank = bankWithIdentityProgramMap(*playbackBank);
+            mappedTargetArticulations_.clear();
+            for (const int prog : programsUsedBySequence()) {
+              if (prog >= 0 && static_cast<std::size_t>(prog) < playbackBank->articulationCount()) {
+                mappedTargetArticulations_[prog] = prog;
+              }
+            }
+          }
         }
       }
     }

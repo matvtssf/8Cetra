@@ -187,6 +187,12 @@ struct AkaoArticulation {
   // samples keep their hardware pitch instead of inheriting the base snapshot's `$FFFF` sentinel.
   std::uint16_t sourceTuningWord = 0;
   bool hasSourceTuningWord = false;
+  // RAW SNES PER-SLOT ENVELOPE (ADSR1/ADSR2) when the builder read one (FF5 `$1AC0`, FF6 `$1A80`,
+  // CT `$1F80`, RD `$2380`). Used by arranged/cross-driver SPC exports so newly assigned slots keep
+  // their hardware envelope instead of inheriting base-snapshot filler.
+  std::uint8_t sourceAdsr1 = 0xFF;
+  std::uint8_t sourceAdsr2 = 0xE0;
+  bool hasSourceAdsr = false;
   // THE RATE THIS ARTICULATION'S SAMPLE BYTES ARE STORED AT, in Hz. 44100 (the SPU's own) for every bank
   // read out of a PSF image and for FF4's and FF5's builds, which resample to it.
   //
