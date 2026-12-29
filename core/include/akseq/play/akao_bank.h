@@ -662,6 +662,11 @@ struct AkaoBank {
   // FF4 or FF7 does it" -- 15 rows of the 71 the bank actually holds. With this flag the interface lists the
   // LIBRARY instead, which is what the bank is.
   bool programMapIsPerSong = false;
+  // True when `programMap` maps SOURCE-DIALECT program bytes to articulation rows (N-SPC / Suzuki / Lufia /
+  // MMX2 / Konami SNES), while the AKAO playback bridge emits bank row indices directly in `0xA1`. Consumers
+  // walking a bridged AKAO sequence must wrap the bank with `bankForBridgedAkao` so row indices do not collide
+  // with source-dialect entries in `programMap`.
+  bool programMapIsSourceDialect = false;
 
   [[nodiscard]] std::size_t articulationCount() const noexcept { return articulations.size(); }
 
@@ -1476,6 +1481,15 @@ struct BankSplice {
 // kept: the export is the sample bank, not a guess at which samples are referenced. Returns an empty bank
 // when `programs` is 0 or exceeds the host table size.
 [[nodiscard]] AkaoBank compactBankForExport(const AkaoBank& bank, std::size_t programs);
+
+// Returns a copy of `source` adapted for a bridged AKAO playback/export sequence whose `0xA1` operands are
+// bank row indices rather than source-dialect program bytes:
+//   * `programMap` becomes the identity map `[0..articulationCount()-1]` and `programMapIsSourceDialect = false`.
+//   * When `normalizeLowDrumUnityTo60` is true (Konami SNES, whose percussion notes are 0..11 with shifted
+//     unityKey), each drum articulation with `drumUnityKey >= 0` is shifted so `drumUnityKey == 60` while
+//     preserving `noteKey - unityKey` within `[0, 127]`.
+[[nodiscard]] std::shared_ptr<const AkaoBank> bankForBridgedAkao(
+    const AkaoBank& source, bool normalizeLowDrumUnityTo60);
 
 // =============================================================================
 // FIT A BANK INTO A TARGET'S SAMPLE-RAM BUDGET (plan 122 §122.2.8, the P4 ff9 downsize)

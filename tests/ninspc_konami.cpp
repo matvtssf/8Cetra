@@ -178,6 +178,63 @@ int testCorpus(const std::filesystem::path& dir) {
         check(sfxSpc.ok() && decodeNinSpcSpc(sfxSpc.value).ok(), "TMNT4 SFX[0] decodes");
       }
     }
+
+    // Regression: bridged N-SPC drum 0xA1 rows (e.g. 65..70 in TMNT4 04 Big Apple, 3 A.M.) must
+    // resolve to drum articulations (not collide with melodic entries in the source-dialect programMap).
+    if (isTmnt && p.filename().string() == "04 Big Apple, 3 A.M..spc") {
+      play::NinSpcBankMaps maps;
+      auto bank = play::buildNinSpcBankForImport(bytes, res.value, &maps);
+      check(bank != nullptr && !bank->articulations.empty(), "TMNT4 04 bank built");
+      if (bank != nullptr) {
+        check(bank->programMapIsSourceDialect, "TMNT4 04 bank marks programMapIsSourceDialect");
+        NinSpcTargetOptions topts;
+        topts.logicalForByte = res.value.logicalForByte;
+        topts.programMap = &maps.programMap;
+        topts.slotToArticulation = &maps.slotToArticulation;
+        topts.panTable = res.value.probe.panTable;
+        topts.volumeTable = res.value.probe.volumeTable;
+        topts.percussionStatusMin = res.value.probe.percussionStatusMin;
+        auto bridged = ninspcToAkao(res.value.sequence, topts);
+        check(bridged.sequence.noteCount > 0, "TMNT4 04 bridged has notes");
+
+        std::set<int> drumRows;
+        for (const int r : maps.slotToArticulation) {
+          if (r >= 0 && r < 128) drumRows.insert(r);
+        }
+        std::set<int> usedDrumA1;
+        int maxA1 = -1;
+        for (const auto& tr : bridged.sequence.tracks) {
+          for (const auto& ev : tr.events) {
+            if (ev.category == codec::akao::Category::Control && ev.opcode == 0xA1 &&
+                ev.operandBytes >= 1) {
+              const int pVal = static_cast<int>(ev.raw[0]);
+              maxA1 = std::max(maxA1, pVal);
+              if (drumRows.count(pVal) != 0) usedDrumA1.insert(pVal);
+            }
+          }
+        }
+        check(!usedDrumA1.empty(), "TMNT4 04 bridged sequence emits drum 0xA1 rows");
+        const auto bridgedBank =
+            play::bankForBridgedAkao(*bank, /*normalizeLowDrumUnityTo60=*/false);
+        check(!bridgedBank->programMapIsSourceDialect,
+              "TMNT4 04 bridged bank clears programMapIsSourceDialect");
+        for (const int r : usedDrumA1) {
+          const std::size_t artIdx = bridgedBank->articulationForProgram(r);
+          check(artIdx == static_cast<std::size_t>(r) &&
+                    bridgedBank->articulations[artIdx].drumUnityKey >= 0,
+                "TMNT4 04 bridged bank maps drum 0xA1 " + std::to_string(r) + " to drum row");
+        }
+        const auto compact =
+            play::compactBankForExport(*bridgedBank, static_cast<std::size_t>(std::max(maxA1, 0) + 1));
+        check(!compact.empty(), "TMNT4 04 compactBankForExport succeeds");
+        for (const int r : usedDrumA1) {
+          const std::size_t cArt = compact.articulationForProgram(r);
+          check(cArt < compact.articulations.size() &&
+                    compact.articulations[cArt].drumUnityKey >= 0,
+                "TMNT4 04 compact bank preserves drum row " + std::to_string(r));
+        }
+      }
+    }
   }
 
   // SCIV ROM check.

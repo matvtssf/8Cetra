@@ -4309,6 +4309,24 @@ AkaoBank compactBankForExport(const AkaoBank& bank, std::size_t programs) {
   return out;
 }
 
+std::shared_ptr<const AkaoBank> bankForBridgedAkao(const AkaoBank& source,
+                                                   bool normalizeLowDrumUnityTo60) {
+  auto copy = std::make_shared<AkaoBank>(source);
+  const std::size_t count = copy->articulations.size();
+  copy->programMap.resize(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    copy->programMap[i] = static_cast<std::int32_t>(i);
+    if (normalizeLowDrumUnityTo60 && copy->articulations[i].drumUnityKey >= 0) {
+      const int shift = 60 - copy->articulations[i].drumUnityKey;
+      copy->articulations[i].unityKey =
+          std::clamp(copy->articulations[i].unityKey + shift, 0, 127);
+      copy->articulations[i].drumUnityKey = 60;
+    }
+  }
+  copy->programMapIsSourceDialect = false;
+  return copy;
+}
+
 // =============================================================================
 // FIT A BANK INTO A TARGET'S SAMPLE-RAM BUDGET (see akako_bank.h; plan 122 §122.2.8's ff9 trim)
 // =============================================================================

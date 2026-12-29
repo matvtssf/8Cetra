@@ -538,6 +538,11 @@ class Playback {
   [[nodiscard]] const std::shared_ptr<const akseq::play::AkaoBank>& sharedBank() const {
     return bank_;
   }
+  // Bank adapted for bridged AKAO playback/export sequences (identity `programMap` and Konami drum unity
+  // normalized to 60). Falls back to `bank_` when no source-dialect bridge is active.
+  [[nodiscard]] const std::shared_ptr<const akseq::play::AkaoBank>& sharedBankForAkaoExport() const {
+    return bridgedPlaybackBank_ != nullptr ? bridgedPlaybackBank_ : bank_;
+  }
   [[nodiscard]] const std::shared_ptr<const akseq::codec::n64::N64NativeBank>& n64NativeBank() const noexcept {
     return n64NativeBank_;
   }
@@ -1369,6 +1374,7 @@ void triggerMetronomeClick(int sound);
   // table is UI-thread state and the expansion is per-load.
   std::shared_ptr<const akseq::edit::NoteVelocities> noteVelocities_;
   std::shared_ptr<const akseq::play::AkaoBank> bakedBank_;
+  std::shared_ptr<const akseq::play::AkaoBank> bridgedPlaybackBank_;
   akseq::play::TargetBakeReport bakeReport_;
   std::string foldReport_;
   std::uint64_t mutedMask_ = 0;

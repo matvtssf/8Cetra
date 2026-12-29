@@ -2547,6 +2547,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // bends / L2 instruments wrong in the sequencer, preview is kind of OK" and "SMRPG drums play as sawtooth".
   // Set in each bridge block below; a bake/velocity copy is NOT a bridge and keeps its current route.
   bridgedPlaybackCopy_ = false;
+  bridgedPlaybackBank_.reset();
   bakedBank_.reset();
   bakeReport_ = akseq::play::TargetBakeReport{};
   // KEEP THE OUTGOING ENGINE'S POSITION BEFORE IT IS REPLACED: a reload while playing continues the engine where it
@@ -2877,6 +2878,12 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
 
   const bool snesPlaybackTarget = akseq::play::isAkaoSnesBakeTarget(playbackTargetDriverId_);
   std::shared_ptr<const akseq::play::AkaoBank> playerBank = bank_;
+  if (bridgedPlaybackCopy_ && playerBank != nullptr && playerBank->programMapIsSourceDialect) {
+    bridgedPlaybackBank_ = akseq::play::bankForBridgedAkao(
+        *playerBank, seq.driver == akseq::codec::akao::SourceDriver::KonamiSnes);
+    playerBank = bridgedPlaybackBank_;
+    options.bank = playerBank;
+  }
   // WHETHER THE PLAYER ENDS UP HOLDING A TARGET GAME'S BANK DERIVED FOR A PS1 SOURCE (see the block below).
   // Declared out here because the transport's bank label is written after the Player is built.
   bool derivedTargetBankUsed = false;
@@ -3016,7 +3023,10 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // THE BANK THE PLAYER ACTUALLY HOLDS. A bake may return a modified bank (FF4's GAIN envelopes are
   // written into a copy, target_bake.h); the transport and a later reload must describe and hand back THAT
   // bank, not the caller's pre-bake pointer.
-  if (snesPlaybackTarget && playerBank != nullptr) bank_ = playerBank;
+  if (snesPlaybackTarget && (bakedBank_ != nullptr || derivedTargetBankUsed) &&
+      playerBank != nullptr) {
+    bank_ = playerBank;
+  }
   // THE NATIVE S-DSP ENGINE, FROM THE SESSION'S OWN DOCUMENT (docs/189 P3c-3): built at the same funnel as the Player
   // so every load path (open, reverb reload, target change, edit) gives the engine the same material. IT RUNS AFTER
   // THE BANK IS FINAL - the SNES-target block above can replace `bank_` with the target's derived/baked bank, and an

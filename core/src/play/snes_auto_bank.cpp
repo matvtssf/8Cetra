@@ -4274,6 +4274,7 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
       bank.programMap[static_cast<std::size_t>(byte)] = maps->programMap[static_cast<std::size_t>(logical)];
     }
   }
+  bank.programMapIsSourceDialect = true;
   bank.percussionFirstRow = melodicRows;
   bank.percussionRows = bank.articulations.size() - melodicRows;
 
@@ -4670,6 +4671,7 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
   // instrument/SRCN values, not row ordinals, so without this map `articulationForProgram` answered
   // `program % rows` and every note sounded the wrong row (docs/198 §6b, SMRPG/SD3 "all the samples wrong").
   bank.programMap = maps->programMap;
+  bank.programMapIsSourceDialect = true;
   bank.percussionFirstRow = melodicRows;
   bank.percussionRows = bank.articulations.size() - melodicRows;
 
@@ -4872,6 +4874,7 @@ std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
   // fallback and the interface's program naming) reads THIS member, which the Lufia builder never filled -
   // the fallback `program % articulations` only agreed while rows are one-per-program in order.
   bank.programMap = maps->programMap;
+  bank.programMapIsSourceDialect = true;
   if (detail != nullptr) {
     *detail = "Lufia bank (" + std::string(snes::lufiaVersionName(song.version)) + "): " +
               std::to_string(bank.articulations.size()) + " row(s), " + std::to_string(skipped) +
@@ -5046,6 +5049,7 @@ std::shared_ptr<const AkaoBank> buildMmx2SpcBankForImport(
     return nullptr;
   }
   bank.programMap = *programMap;
+  bank.programMapIsSourceDialect = true;
   if (detail != nullptr) {
     *detail = "MMX2 bank: " + std::to_string(bank.articulations.size()) + " row(s), " +
               std::to_string(skipped) + " skipped, " + std::to_string(bank.samples.size()) +
@@ -5180,17 +5184,45 @@ std::shared_ptr<const AkaoBank> buildKonamiSnesSpcBankForImport(
     return rowIdx;
   };
 
+  // Emit rows in 3 passes so all used melodic instruments AND all percussion rows sit below 0x80:
+  //   1) melodic programs actually referenced by the sequence,
+  //   2) percussion rows,
+  //   3) remaining unused valid melodic instruments.
+  std::vector<bool> usedMelodic(song.instruments.size(), false);
+  for (const auto& track : song.sequence.tracks) {
+    for (const auto& ev : track.events) {
+      if (ev.category != codec::akao::Category::Control || ev.mnemonic == nullptr) continue;
+      const std::string_view mn(ev.mnemonic);
+      if (mn == "ProgramChange" && ev.operandBytes >= 1) {
+        if (ev.raw[0] < usedMelodic.size()) usedMelodic[ev.raw[0]] = true;
+      } else if (mn == "ProgramChangeVol" && ev.operandBytes >= 2) {
+        if (ev.raw[1] < usedMelodic.size()) usedMelodic[ev.raw[1]] = true;
+      }
+    }
+  }
   for (std::size_t prog = 0; prog < song.instruments.size(); ++prog) {
+    if (!usedMelodic[prog]) continue;
     const auto& ins = song.instruments[prog];
     if (!ins.valid) continue;
     (*progMap)[prog] = addRow(ins, "Instrument " + std::to_string(prog), false, -1);
   }
+  const std::size_t percFirst = bank.articulations.size();
   for (const auto& p : song.percussion) {
     if (p.note < 0x60u) {
       (*percMap)[p.note] = addRow(p.instr, "Drum " + std::to_string(p.note), true, p.note);
     }
   }
+  bank.percussionFirstRow = percFirst;
+  bank.percussionRows = bank.articulations.size() - percFirst;
+  for (std::size_t prog = 0; prog < song.instruments.size(); ++prog) {
+    if (usedMelodic[prog]) continue;
+    const auto& ins = song.instruments[prog];
+    if (!ins.valid) continue;
+    (*progMap)[prog] = addRow(ins, "Instrument " + std::to_string(prog), false, -1);
+  }
+  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
   bank.programMap = *progMap;
+  bank.programMapIsSourceDialect = true;
 
   if (bank.articulations.empty()) {
     if (detail != nullptr) {

@@ -12148,6 +12148,13 @@ bool MainWindow::exportPsfInteractive(QString* error) {
     if (pluginStem.isEmpty()) pluginStem = QStringLiteral("song");
     const akseq::driver::OutputDriver* pluginDriver =
         akseq::driver::outputDriverById(psfOutputDriverId_);
+    if (pluginDriver == nullptr || pluginDriver->isReadOnly()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("%1 is a playback-only driver (native export is disabled)")
+                     .arg(QString::fromStdString(psfOutputDriverId_));
+      }
+      return false;
+    }
     const bool selfContained =
         psfExportSelfContained_ ||
         (pluginDriver != nullptr && pluginDriver->version() == akseq::config::AkaoVersion::V3_2);
@@ -12299,7 +12306,7 @@ akseq::edit::ImageRewrite MainWindow::psfBankRewrite() {
   // A REPLACED BANK HAS TO TRAVEL IN THE FILE. `bankWasOverridden` is the load path's own answer to
   // "did this song play through a bank the image does not hold" - the FF4 import's Replace Soundbank.
   if (playback_.bankWasOverridden()) {
-    std::shared_ptr<const akseq::play::AkaoBank> bank = playback_.sharedBank();
+    std::shared_ptr<const akseq::play::AkaoBank> bank = playback_.sharedBankForAkaoExport();
     if (bank == nullptr) return {};
     // THE EXPORTED BANK IS THE PROGRAM SPAN THE SEQUENCE CAN NAME, NOT THE IN-APP BANK. An imported bank's
     // program map is deliberately larger than the FF7 host's 128-record table (max(256, programs) so the
@@ -13060,6 +13067,12 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
     if (error != nullptr) *error = QStringLiteral("no such output driver: %1").arg(driverId);
     return false;
   }
+  if (driver->isReadOnly()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("%1 is a playback-only driver (native export is disabled)").arg(driverId);
+    }
+    return false;
+  }
 
   // A MODULE IS A COMPLETE FILE, NOT A PSF (docs/138 §4.9): the bytes ARE the file, so they are written
   // verbatim and never wrapped — the same rule the SPC snapshot branch below follows. This sits BEFORE the
@@ -13300,7 +13313,7 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   const std::string psfTargetId(driver->id());
   const bool psfTargetIsGenesis = psfTargetId == "genesis" || psfTargetId == "genesis32x" ||
                                   psfTargetId == "segacd";
-  const auto psfBank = playback_.sharedBank();
+  const auto psfBank = playback_.sharedBankForAkaoExport();
   const bool psfSourceHasGenesisFm =
       psfBank != nullptr && akseq::codec::genesis::hasUnbakedGenesisFm(*psfBank);
   // A Genesis source targeting any non-Genesis writer needs its YM2612 rows baked to PCM first
@@ -13308,7 +13321,7 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   if (psfTargetId == "it" || (psfSourceHasGenesisFm && !psfTargetIsGenesis)) {
     request.bank = hubMaterialBankForExport(hubBankKeep, psfExportDetail_);
   }
-  if (request.bank == nullptr) request.bank = playback_.sharedBank().get();
+  if (request.bank == nullptr) request.bank = playback_.sharedBankForAkaoExport().get();
   // THE CENTRAL DOCUMENT TRAVELS WITH THE REQUEST (2026-12-01). A target bank can be unable to state a source
   // fact — a GameCube/Wii PS1 fallback bake applies the transparent envelope by design, because the JAS
   // envelope is a volume oscillator and not an S-DSP register (docs/194 §194.11). The hub holds the lane the
@@ -13549,6 +13562,12 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
       akseq::driver::outputDriverById(driverId.toStdString());
   if (driver == nullptr) {
     if (error != nullptr) *error = QStringLiteral("no such output driver: %1").arg(driverId);
+    return false;
+  }
+  if (driver->isReadOnly()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("%1 is a playback-only driver (native export is disabled)").arg(driverId);
+    }
     return false;
   }
 
@@ -31607,6 +31626,13 @@ bool MainWindow::openKonamiSnesSpc(std::vector<std::uint8_t>& bytes, QString* er
   snes::KonamiSnesTargetOptions bridge;
   bridge.programMap = std::move(programMap);
   bridge.percMap = std::move(percMap);
+  bridge.percPan.assign(0x60, -1);
+  for (const auto& p : song.percussion) {
+    if (p.note < bridge.percPan.size()) {
+      bridge.percPan[p.note] =
+          static_cast<std::int16_t>(snes::konamiSnesMidiPan(song.probe.version, p.instr.pan));
+    }
+  }
   bridge.version = song.probe.version;
   bridge.loopStartTick = song.loopStartTick;
   bridge.loopEndTick = song.loopEndTick;
@@ -36223,18 +36249,22 @@ std::vector<int> MainWindow::programsUsedBySequence() const {
   const auto collect = [&programs](const akseq::codec::akao::Sequence& sequence) {
     for (const auto& track : sequence.tracks) {
       for (const auto& event : track.events) {
-        if (event.opcode != 0xA1 || event.operandBytes < 1) continue;
+        if (event.category != akseq::codec::akao::Category::Control || event.opcode != 0xA1 ||
+            event.operandBytes < 1) {
+          continue;
+        }
         programs.push_back(event.raw[0]);
       }
     }
   };
-  collect(seq_);
-  // THE LANDED DOCUMENT IS NOT ALWAYS THE PLAYED MODEL. The N-SPC, Suzuki and Lufia imports land the
-  // DECODED song (their dialect) and let `Playback::load` bridge it to the AKAO vocabulary for playback; the
-  // bridge is what emits the 0xA1 program changes (docs/150's "the bridge emits the bank's ROW INDEX in the
-  // 0xA1 operand"). Reading only `seq_` therefore found ZERO programs for those sources, which left the
-  // mapping modal with no input rows at all. The playback sequence is the same music and is the model the
-  // user hears, so its programs are the honest row set when the landed one names none.
+  if (seq_.driver == akseq::codec::akao::SourceDriver::Akao) {
+    collect(seq_);
+  }
+  // THE LANDED DOCUMENT IS NOT ALWAYS THE PLAYED MODEL. The N-SPC, Suzuki, Lufia, Capcom and Konami SNES
+  // imports land the DECODED song (their dialect) and let `Playback::load` bridge it to the AKAO vocabulary
+  // for playback; the bridge is what emits the 0xA1 program changes (docs/150's "the bridge emits the bank's
+  // ROW INDEX in the 0xA1 operand"). Raw source dialects can reuse byte 0xA1 for notes (e.g. Konami SNES),
+  // so only AKAO sequences are scanned directly above and bridged sources always come from `playbackSequence()`.
   if (programs.empty()) {
     if (const akseq::codec::akao::Sequence* played = playback_.playbackSequence();
         played != nullptr && played != &seq_) {
@@ -36353,8 +36383,13 @@ std::unique_ptr<akseq::ui::InstrumentMappingDialog> MainWindow::buildTargetBankM
   // it, so a label can never disagree with what that row's INPUT audition sounds. The project model fills the
   // rows a bank leaves unnamed (an FF7 image bank carries no articulation names by contract), and it is also
   // where the source name looks right for the sources whose own bank is silent about them.
-  const std::shared_ptr<const akseq::play::AkaoBank>& sourceBank =
+  std::shared_ptr<const akseq::play::AkaoBank> sourceBank =
       loadedSourceBank_ != nullptr ? loadedSourceBank_ : playback_.sharedBank();
+  if (sourceBank != nullptr && sourceBank->programMapIsSourceDialect &&
+      seq_.driver != akseq::codec::akao::SourceDriver::Akao) {
+    sourceBank = akseq::play::bankForBridgedAkao(
+        *sourceBank, seq_.driver == akseq::codec::akao::SourceDriver::KonamiSnes);
+  }
   std::map<int, std::string> names;
   std::map<int, int> gmPatches;
   std::map<int, akseq::config::InstrumentKind> kinds;
@@ -36380,10 +36415,7 @@ std::unique_ptr<akseq::ui::InstrumentMappingDialog> MainWindow::buildTargetBankM
   // library from the INPUT column. `loadedSourceBank_` is the document's own bank (the FF7 PSF bank); it is
   // what Convert Original keeps and what the input column must sound.
   akseq::ui::ImportPreviewBanks preview;
-  preview.sourceBank = loadedSourceBank_;
-  if (preview.sourceBank == nullptr) {
-    preview.sourceBank = playback_.sharedBank();
-  }
+  preview.sourceBank = sourceBank;
   if (preview.sourceBank == nullptr) {
     preview.sourceBank = lockedFf7ProjectBank(flattened_, playback_, "target-bank mapping");
   }
@@ -36872,7 +36904,9 @@ std::size_t MainWindow::applyProgramTransposeToSequence(
     }
     int currentProgram = -1;
     for (auto& event : track.events) {
-      if (event.opcode == 0xA1 && event.operandBytes >= 1) {
+      if (seq.driver == akseq::codec::akao::SourceDriver::Akao &&
+          event.category == akseq::codec::akao::Category::Control &&
+          event.opcode == 0xA1 && event.operandBytes >= 1) {
         currentProgram = static_cast<int>(event.raw[0]);
         continue;
       }

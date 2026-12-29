@@ -16,6 +16,8 @@ struct KonamiSnesTargetOptions {
   std::vector<std::int32_t> programMap;
   // Percussion note (0..0x5F) -> bank articulation row (-1 = none).
   std::vector<std::int32_t> percMap;
+  // Percussion note (0..0x5F) -> MIDI pan 0..127 (-1 = keep track pan).
+  std::vector<std::int16_t> percPan;
   KonamiSnesVersion version = KonamiSnesVersion::V1;
   std::int32_t loopStartTick = -1;
   std::int32_t loopEndTick = -1;

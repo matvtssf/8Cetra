@@ -504,10 +504,99 @@ int testCorpus(const std::filesystem::path& dir) {
     KonamiSnesTargetOptions topts;
     topts.programMap = progMap;
     topts.percMap = percMap;
+    topts.percPan.assign(0x60, -1);
+    for (const auto& pi : res.value.percussion) {
+      if (pi.note < topts.percPan.size()) {
+        topts.percPan[pi.note] =
+            static_cast<std::int16_t>(konamiSnesMidiPan(res.value.probe.version, pi.instr.pan));
+      }
+    }
     topts.version = res.value.probe.version;
     topts.headTempoPeriod = konamiSnesTempoPeriodFor(res.value.probe.version, res.value.headTempo);
     auto bridged = konamiSnesToAkao(res.value.sequence, topts);
     check(bridged.sequence.noteCount > 0, p.filename().string() + ": bridged has notes");
+
+    // Regression: PSF bridge/bank contract for Konami SNES (drums < 128, key 60, identity map,
+    // normalized drum unityKey, no melodic collision on compactBankForExport).
+    const std::string bfn = p.filename().string();
+    if (bfn == "dx-03.spc" || bfn == "02 Ground Zero.spc") {
+      check(bank->programMapIsSourceDialect, bfn + ": raw bank marks programMapIsSourceDialect");
+      check(bank->sampleSize == bank->samples.size(), bfn + ": bank.sampleSize populated");
+      check(bank->percussionRows > 0, bfn + ": bank.percussionRows > 0");
+
+      std::set<int> expectedRows;
+      std::set<int> expectedDrumRows;
+      for (const auto& tr : res.value.sequence.tracks) {
+        for (const auto& ev : tr.events) {
+          if (ev.category == codec::akao::Category::Control && ev.mnemonic != nullptr) {
+            const std::string_view mn(ev.mnemonic);
+            if (mn == "ProgramChange" && ev.operandBytes >= 1 &&
+                ev.raw[0] < progMap.size() && progMap[ev.raw[0]] >= 0) {
+              expectedRows.insert(progMap[ev.raw[0]]);
+            } else if (mn == "ProgramChangeVol" && ev.operandBytes >= 2 &&
+                       ev.raw[1] < progMap.size() && progMap[ev.raw[1]] >= 0) {
+              expectedRows.insert(progMap[ev.raw[1]]);
+            }
+          } else if (ev.category == codec::akao::Category::Note && ev.mnemonic != nullptr &&
+                     std::string_view(ev.mnemonic) == "Percussion") {
+            if (ev.key >= 0 && static_cast<std::size_t>(ev.key) < percMap.size() &&
+                percMap[static_cast<std::size_t>(ev.key)] >= 0) {
+              const int r = percMap[static_cast<std::size_t>(ev.key)];
+              expectedRows.insert(r);
+              expectedDrumRows.insert(r);
+            }
+          }
+        }
+      }
+      for (const int r : expectedRows) {
+        check(r >= 0 && r < 128, bfn + ": used row " + std::to_string(r) + " < 128");
+      }
+      check(!expectedDrumRows.empty(), bfn + ": has used drum rows");
+
+      std::set<int> bridgedA1;
+      int maxA1 = -1;
+      for (std::size_t ti = 0; ti < bridged.sequence.tracks.size(); ++ti) {
+        const auto& tr = bridged.sequence.tracks[ti];
+        int curProg = -1;
+        for (const auto& ev : tr.events) {
+          if (ev.category == codec::akao::Category::Control && ev.opcode == 0xA1 &&
+              ev.operandBytes >= 1) {
+            curProg = static_cast<int>(ev.raw[0]);
+            bridgedA1.insert(curProg);
+            maxA1 = std::max(maxA1, curProg);
+          } else if (ev.category == codec::akao::Category::Note &&
+                     expectedDrumRows.count(curProg) != 0) {
+            check(ev.key == 60, bfn + ": drum note emitted at key 60 (got " +
+                                    std::to_string(ev.key) + ")");
+          }
+        }
+      }
+      for (const int r : expectedRows) {
+        check(bridgedA1.count(r) != 0,
+              bfn + ": bridged sequence emits 0xA1 for row " + std::to_string(r));
+      }
+
+      const auto bridgedBank = play::bankForBridgedAkao(*bank, /*normalizeLowDrumUnityTo60=*/true);
+      check(!bridgedBank->programMapIsSourceDialect, bfn + ": bridged bank clears source-dialect flag");
+      for (const int r : expectedDrumRows) {
+        const std::size_t resolved = bridgedBank->articulationForProgram(r);
+        check(resolved == static_cast<std::size_t>(r),
+              bfn + ": bridged bank maps drum 0xA1 " + std::to_string(r) + " to itself");
+        const auto& art = bridgedBank->articulations[resolved];
+        check(art.drumUnityKey == 60, bfn + ": bridged drum unityKey normalized (drumUnityKey=60)");
+        check(art.unityKey >= 0 && art.unityKey <= 127,
+              bfn + ": bridged drum unityKey in [0,127] (got " + std::to_string(art.unityKey) + ")");
+      }
+      const std::size_t span = static_cast<std::size_t>(std::max(maxA1, 0) + 1);
+      const auto compact = play::compactBankForExport(*bridgedBank, span);
+      check(!compact.empty(), bfn + ": compactBankForExport succeeds for span " + std::to_string(span));
+      for (const int r : expectedDrumRows) {
+        const std::size_t cArt = compact.articulationForProgram(r);
+        check(cArt < compact.articulations.size() &&
+                  compact.articulations[cArt].drumUnityKey == 60,
+              bfn + ": compact bank preserves drum row " + std::to_string(r));
+      }
+    }
 
     // Resident SFX check (once per game).
     const auto aram = std::span<const std::uint8_t>(bytes.data() + 0x100, 0x10000);

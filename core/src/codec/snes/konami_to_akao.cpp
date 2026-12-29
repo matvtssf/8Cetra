@@ -123,12 +123,15 @@ KonamiSnesTargetSong konamiSnesToAkao(const Sequence& landed,
   out.tracks.assign(landed.tracks.size(), Track{});
 
   std::size_t totalNotes = 0;
+  std::size_t unmappedPercHits = 0;
   for (std::size_t t = 0; t < landed.tracks.size(); ++t) {
     Track& trk = out.tracks[t];
     std::int32_t tick = 0;
     int octave = -1;
     int curProg = -1;
     int melodicProg = -1;
+    int curPan = -1;
+    int melodicPan = -1;
     int curExpr = -1;
 
     auto push = [&](std::uint8_t op, Category cat, const char* mn,
@@ -173,23 +176,49 @@ KonamiSnesTargetSong konamiSnesToAkao(const Sequence& landed,
           push(0xA8, Category::Control, "Expression", {static_cast<std::uint8_t>(expr)});
           curExpr = expr;
         }
-        int targetProg = curProg;
-        if (isPerc && src.key >= 0 && static_cast<std::size_t>(src.key) < options.percMap.size()) {
-          targetProg = options.percMap[static_cast<std::size_t>(src.key)];
-        } else if (!isPerc && melodicProg >= 0) {
-          targetProg = melodicProg;
+        const int span = std::max(1, src.deltaTime);
+        int key = std::clamp(src.key, 0, 127);
+        if (isPerc) {
+          const int targetProg =
+              (src.key >= 0 && static_cast<std::size_t>(src.key) < options.percMap.size())
+                  ? options.percMap[static_cast<std::size_t>(src.key)]
+                  : -1;
+          if (targetProg < 0 || targetProg > 0x7F) {
+            const int bi = nearestDeltaIndex(span);
+            if (span <= 255 && static_cast<int>(kV1Delta[static_cast<std::size_t>(bi)]) != span) {
+              push(0xA2, Category::Control, "NextNoteLength", {static_cast<std::uint8_t>(span)});
+            }
+            push(static_cast<std::uint8_t>(13 * 11 + bi), Category::Rest, "Rest", {}, span);
+            ++unmappedPercHits;
+            continue;
+          }
+          if (targetProg != curProg) {
+            push(0xA1, Category::Control, "ProgramChange", {static_cast<std::uint8_t>(targetProg)});
+            curProg = targetProg;
+          }
+          if (static_cast<std::size_t>(src.key) < options.percPan.size()) {
+            const int pPan = options.percPan[static_cast<std::size_t>(src.key)];
+            if (pPan >= 0 && pPan != curPan) {
+              push(0xAA, Category::Control, "Pan", {static_cast<std::uint8_t>(std::clamp(pPan, 0, 127))});
+              curPan = pPan;
+            }
+          }
+          key = 60;  // Middle C; bankForBridgedAkao normalizes drum unityKey to match
+        } else {
+          if (melodicProg >= 0 && melodicProg <= 0x7F && melodicProg != curProg) {
+            push(0xA1, Category::Control, "ProgramChange", {static_cast<std::uint8_t>(melodicProg)});
+            curProg = melodicProg;
+          }
+          if (melodicPan >= 0 && curPan != melodicPan) {
+            push(0xAA, Category::Control, "Pan", {static_cast<std::uint8_t>(melodicPan)});
+            curPan = melodicPan;
+          }
         }
-        if (targetProg >= 0 && targetProg <= 0x7F && targetProg != curProg) {
-          push(0xA1, Category::Control, "ProgramChange", {static_cast<std::uint8_t>(targetProg)});
-          curProg = targetProg;
-        }
-        const int key = std::clamp(src.key, 0, 127);
         const int oct = key / 12;
         if (oct != octave) {
           push(0xA5, Category::Control, "Octave", {static_cast<std::uint8_t>(oct)});
           octave = oct;
         }
-        const int span = std::max(1, src.deltaTime);
         const int dur = std::clamp(src.duration, 1, span);
         const int bi = nearestDeltaIndex(dur + 2);
         if (span <= 255 && static_cast<int>(kV1Delta[static_cast<std::size_t>(bi)]) != span) {
@@ -242,7 +271,10 @@ KonamiSnesTargetSong konamiSnesToAkao(const Sequence& landed,
         } else if (mn == "Volume" && src.operandBytes >= 1) {
           push(0xA3, Category::Control, "Volume", {static_cast<std::uint8_t>(src.raw[0] >> 1)});
         } else if (mn == "Pan" && src.operandBytes >= 1) {
-          push(0xAA, Category::Control, "Pan", {konamiSnesMidiPan(options.version, src.raw[0])});
+          const int p = static_cast<int>(konamiSnesMidiPan(options.version, src.raw[0]));
+          melodicPan = p;
+          curPan = p;
+          push(0xAA, Category::Control, "Pan", {static_cast<std::uint8_t>(p)});
         } else if (mn == "Echo" && src.operandBytes >= 3) {
           const bool on = src.raw[0] != 0 && t < 8 && ((src.raw[0] >> t) & 1u) != 0;
           push(on ? 0xC2 : 0xC3, Category::Control, on ? "ReverbOn" : "ReverbOff", {});
@@ -257,6 +289,10 @@ KonamiSnesTargetSong konamiSnesToAkao(const Sequence& landed,
     trk.loops = landed.tracks[t].loops;
   }
 
+  if (unmappedPercHits > 0) {
+    result.tally.push_back("silenced " + std::to_string(unmappedPercHits) +
+                           " unmapped Konami percussion hit(s)");
+  }
   out.noteCount = static_cast<int>(totalNotes);
   return result;
 }
