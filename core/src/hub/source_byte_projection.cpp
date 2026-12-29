@@ -604,6 +604,104 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   codec::akao::SnesEchoState snesModEchoRuntime = sequence.snesEcho;
   std::vector<HubEchoVolumePoint> snesModEchoVolumePoints;
 
+  // THE S-DSP NOISE ROUTING (docs/254).  The SNESMOD snapshots carry no live DSP registers, so the only
+  // source of NON (which voices output the noise generator) and FLG.NCK (its one clock) is the decoded
+  // command stream: S09/S0A arrive as NoiseOn / NoiseOff per voice, S0B/S0C as all-on / all-off (which
+  // the decoder expands to every voice), S1x/S2x as NoiseClock with the S-DSP NCK in bit 7.  Build one
+  // chip-level lane from every track; the fixed-slot S-DSP engine applies mask bits to the same-numbered
+  // voice slots.  A source with no noise commands gets no lane.
+  std::optional<hub::HubNoiseState> snesModNoise;
+  std::optional<hub::HubPitchModState> snesModPitchMod;
+  if (driver == SourceDriver::SnesMod) {
+    struct NoiseCommand {
+      std::int32_t tick = 0;
+      int order = 0;
+      int kind = 0;  // 0 = mask off, 1 = mask on, 2 = clock
+      std::uint8_t value = 0;
+    };
+    std::vector<NoiseCommand> commands;
+    struct PitchModCommand {
+      std::int32_t tick = 0;
+      int order = 0;
+      int track = 0;
+      int value = 0;  // 0 = mask off, 1 = mask on
+    };
+    std::vector<PitchModCommand> pitchModCommands;
+    int order = 0;
+    for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
+      for (const codec::akao::Event& event : sequence.tracks[trackIndex].events) {
+        if (event.category != Category::Control) continue;
+        const std::string_view mn = mnemonicOf(event);
+        if (mn == "NoiseOn" || mn == "NoiseOff") {
+          commands.push_back(NoiseCommand{event.tick, order++, mn == "NoiseOn" ? 1 : 0,
+                                          static_cast<std::uint8_t>(trackIndex & 0x7Fu)});
+        } else if (mn == "NoiseClock" && event.operandBytes >= 1) {
+          commands.push_back(NoiseCommand{event.tick, order++, 2,
+                                          static_cast<std::uint8_t>(event.raw[0] & 0x1Fu)});
+        } else if (mn == "PitchModOn" || mn == "PitchModOff") {
+          pitchModCommands.push_back(PitchModCommand{
+              event.tick, order++, static_cast<int>(trackIndex), mn == "PitchModOn" ? 1 : 0});
+        }
+      }
+    }
+    if (!commands.empty()) {
+      std::stable_sort(commands.begin(), commands.end(),
+                       [](const NoiseCommand& a, const NoiseCommand& b) {
+                         if (a.tick != b.tick) return a.tick < b.tick;
+                         return a.order < b.order;
+                       });
+      hub::HubNoiseState noise;
+      std::uint8_t mask = 0;
+      int clock = 0;
+      for (const NoiseCommand& command : commands) {
+        if (command.kind == 2) {
+          const int nextClock = static_cast<int>(command.value) & 0x1F;
+          if (nextClock != clock) {
+            clock = nextClock;
+            noise.clockPoints.push_back(hub::HubNoiseClockPoint{command.tick,
+                                                                static_cast<std::uint8_t>(clock)});
+          }
+          continue;
+        }
+        if (command.value >= 8u) continue;  // the S-DSP has eight voices; nothing else can be audible
+        const std::uint8_t bit = static_cast<std::uint8_t>(1u << command.value);
+        const std::uint8_t nextMask =
+            command.kind == 1 ? static_cast<std::uint8_t>(mask | bit)
+                              : static_cast<std::uint8_t>(mask & ~bit);
+        if (nextMask != mask) {
+          mask = nextMask;
+          noise.maskPoints.push_back(hub::HubNoiseMaskPoint{command.tick, mask});
+        }
+      }
+      if (!noise.maskPoints.empty() || !noise.clockPoints.empty()) {
+        snesModNoise = std::move(noise);
+      }
+    }
+    if (!pitchModCommands.empty()) {
+      std::stable_sort(pitchModCommands.begin(), pitchModCommands.end(),
+                       [](const PitchModCommand& a, const PitchModCommand& b) {
+                         if (a.tick != b.tick) return a.tick < b.tick;
+                         return a.order < b.order;
+                       });
+      hub::HubPitchModState pmon;
+      std::uint8_t mask = 0;
+      for (const PitchModCommand& command : pitchModCommands) {
+        if (command.track < 0 || command.track >= 8) continue;
+        const std::uint8_t bit = static_cast<std::uint8_t>(1u << command.track);
+        const std::uint8_t nextMask =
+            command.value != 0 ? static_cast<std::uint8_t>(mask | bit)
+                               : static_cast<std::uint8_t>(mask & ~bit);
+        if (nextMask != mask) {
+          mask = nextMask;
+          pmon.maskPoints.push_back(hub::HubPitchModMaskPoint{command.tick, mask});
+        }
+      }
+      if (!pmon.maskPoints.empty()) {
+        snesModPitchMod = std::move(pmon);
+      }
+    }
+  }
+
   for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
     const Track& source = sequence.tracks[trackIndex];
     HubTrack track;
@@ -683,6 +781,10 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
       return hwSpan;
     };
     double tuningSemitones = 0.0;
+    // SNESMOD's Tuning events are per-tick pitch offsets relative to the sounding note (pitch slides,
+    // vibrato, arpeggio, glissando).  They are the transient pitch lane; the note's own pitch stays
+    // the pattern key, and this list becomes the hub's HubPitchSlide lane below.
+    std::vector<std::pair<std::int32_t, double>> snesModTuningPoints;
     int lastGlobalTranspose = 0;
     double konamiSeqTuningSt = 0.0;
     double konamiLoopPitchSt = 0.0;
@@ -877,7 +979,8 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           const double noteCurve =
               isRd1NinSpc ? static_cast<double>(codec::snes::ninSpcRd1NoteCurve256(event.key - 24)) / 256.0
                           : 0.0;
-          note.pitch = static_cast<double>(event.key) + (isPercussionHit ? 0.0 : tuningSemitones) +
+          note.pitch = static_cast<double>(event.key) +
+                       ((isPercussionHit || driver == SourceDriver::SnesMod) ? 0.0 : tuningSemitones) +
                        noteCurve;
           // A FIXED-PITCH PERCUSSION ROW IGNORES THE NOTE KEY (MMX2's cymbal family, docs/237). The live
           // DSP PITCH stays at unity across keys 77-90; key-tracking it is what made the same cymbal sound
@@ -1417,6 +1520,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             if (mn == "Tuning" && event.operandBytes >= 2) {
               const int tuning64 = static_cast<std::int16_t>(event.raw[0] | (event.raw[1] << 8));
               tuningSemitones = static_cast<double>(tuning64) / 64.0;
+              snesModTuningPoints.emplace_back(event.tick, tuningSemitones);
               break;
             }
             if (mn == "Adsr1" && event.operandBytes >= 1) {
@@ -1947,6 +2051,26 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
         ++controlPoints;
       }
     }
+    // SNESMOD's per-tick tuning becomes the hub's pitch lane.  A one-tick ramp per point reproduces
+    // the driver's step (each tick is ~16.7 ms); the engine resets the delta at every new note and
+    // ramps to the next point, so vibrato, arpeggio and slides sound as the driver wrote them.
+    if (driver == SourceDriver::SnesMod && !snesModTuningPoints.empty()) {
+      std::stable_sort(snesModTuningPoints.begin(), snesModTuningPoints.end(),
+                       [](const auto& a, const auto& b) { return a.first < b.first; });
+      for (const auto& point : snesModTuningPoints) {
+        const HubNote* active = nullptr;
+        for (const HubNote& note : track.notes) {
+          if (note.startTick > point.first) break;
+          active = &note;
+        }
+        if (active == nullptr) continue;
+        HubPitchSlide slide;
+        slide.tick = point.first;
+        slide.durationTicks = 1;
+        slide.endPitch = active->pitch + point.second;
+        track.slides.push_back(slide);
+      }
+    }
     std::stable_sort(track.controls.begin(), track.controls.end(),
                      [](const HubControlPoint& a, const HubControlPoint& b) { return a.tick < b.tick; });
     std::stable_sort(track.envelopes.begin(), track.envelopes.end(),
@@ -2057,6 +2181,12 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
       }
     }
     score.echo = echo;
+  }
+  if (snesModNoise.has_value()) {
+    score.noise = std::move(*snesModNoise);
+  }
+  if (snesModPitchMod.has_value()) {
+    score.pitchModulation = std::move(*snesModPitchMod);
   }
 
   // ---- the bank -------------------------------------------------------------------------------------

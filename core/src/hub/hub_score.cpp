@@ -375,6 +375,46 @@ Json writeEcho(const HubEchoState& echo) {
   return object;
 }
 
+Json writeNoise(const HubNoiseState& noise) {
+  std::vector<Json> maskPoints;
+  maskPoints.reserve(noise.maskPoints.size());
+  for (const HubNoiseMaskPoint& point : noise.maskPoints) {
+    maskPoints.push_back(Json::objectValue({
+        {"tick", integer(point.tick)},
+        {"voice_mask", integer(point.voiceMask)},
+    }));
+  }
+  std::vector<Json> clockPoints;
+  clockPoints.reserve(noise.clockPoints.size());
+  for (const HubNoiseClockPoint& point : noise.clockPoints) {
+    clockPoints.push_back(Json::objectValue({
+        {"tick", integer(point.tick)},
+        {"clock", integer(point.clock)},
+    }));
+  }
+  return Json::objectValue({
+      {"voice_mask", integer(noise.voiceMask)},
+      {"clock", integer(noise.clock)},
+      {"mask_points", Json::arrayValue(std::move(maskPoints))},
+      {"clock_points", Json::arrayValue(std::move(clockPoints))},
+  });
+}
+
+Json writePitchModulation(const HubPitchModState& pmon) {
+  std::vector<Json> maskPoints;
+  maskPoints.reserve(pmon.maskPoints.size());
+  for (const HubPitchModMaskPoint& point : pmon.maskPoints) {
+    maskPoints.push_back(Json::objectValue({
+        {"tick", integer(point.tick)},
+        {"voice_mask", integer(point.voiceMask)},
+    }));
+  }
+  return Json::objectValue({
+      {"voice_mask", integer(pmon.voiceMask)},
+      {"mask_points", Json::arrayValue(std::move(maskPoints))},
+  });
+}
+
 // ---- readers --------------------------------------------------------------------------------
 
 bool readProvenance(const Json& object, const std::string& path, HubProvenance* out,
@@ -542,6 +582,93 @@ bool readEcho(const Json& value, const std::string& path, std::optional<HubEchoS
     }
   }
   *out = std::move(echo);
+  return true;
+}
+
+bool readNoise(const Json& value, const std::string& path, std::optional<HubNoiseState>* out,
+               std::string* error) {
+  if (value.type == Json::Type::Null) {
+    out->reset();
+    return true;
+  }
+  if (value.type != Json::Type::Object) return fail(error, path, "expected an object or null");
+  HubNoiseState noise;
+  std::int64_t integerValue = 0;
+  if (!readInt(member(value, "voice_mask", path, error), path + ".voice_mask", &integerValue, error, 0, 255)) {
+    return false;
+  }
+  noise.voiceMask = static_cast<std::uint8_t>(integerValue);
+  if (!readInt(member(value, "clock", path, error), path + ".clock", &integerValue, error, 0, 31)) {
+    return false;
+  }
+  noise.clock = static_cast<std::uint8_t>(integerValue);
+  const Json* maskPoints = member(value, "mask_points", path, error);
+  if (!readArray(maskPoints, path + ".mask_points", error)) return false;
+  for (std::size_t i = 0; i < maskPoints->array.size(); ++i) {
+    const std::string itemPath = path + ".mask_points[" + std::to_string(i) + "]";
+    HubNoiseMaskPoint point;
+    std::int64_t tickValue = 0;
+    if (!readInt(member(maskPoints->array[i], "tick", itemPath, error), itemPath + ".tick",
+                 &tickValue, error, 0, (1ll << 40)) ||
+        !readInt(member(maskPoints->array[i], "voice_mask", itemPath, error), itemPath + ".voice_mask",
+                 &integerValue, error, 0, 255)) {
+      return false;
+    }
+    point.tick = static_cast<std::int32_t>(tickValue);
+    point.voiceMask = static_cast<std::uint8_t>(integerValue);
+    noise.maskPoints.push_back(point);
+  }
+  const Json* clockPoints = member(value, "clock_points", path, error);
+  if (!readArray(clockPoints, path + ".clock_points", error)) return false;
+  for (std::size_t i = 0; i < clockPoints->array.size(); ++i) {
+    const std::string itemPath = path + ".clock_points[" + std::to_string(i) + "]";
+    HubNoiseClockPoint point;
+    std::int64_t tickValue = 0;
+    if (!readInt(member(clockPoints->array[i], "tick", itemPath, error), itemPath + ".tick",
+                 &tickValue, error, 0, (1ll << 40)) ||
+        !readInt(member(clockPoints->array[i], "clock", itemPath, error), itemPath + ".clock",
+                 &integerValue, error, 0, 31)) {
+      return false;
+    }
+    point.tick = static_cast<std::int32_t>(tickValue);
+    point.clock = static_cast<std::uint8_t>(integerValue);
+    noise.clockPoints.push_back(point);
+  }
+  *out = std::move(noise);
+  return true;
+}
+
+bool readPitchModulation(const Json& value, const std::string& path,
+                         std::optional<HubPitchModState>* out, std::string* error) {
+  if (value.type == Json::Type::Null) {
+    out->reset();
+    return true;
+  }
+  if (value.type != Json::Type::Object) return fail(error, path, "expected an object or null");
+  HubPitchModState pmon;
+  std::int64_t integerValue = 0;
+  if (!readInt(member(value, "voice_mask", path, error), path + ".voice_mask", &integerValue, error, 0,
+               255)) {
+    return false;
+  }
+  pmon.voiceMask = static_cast<std::uint8_t>(integerValue);
+  const Json* maskPoints = member(value, "mask_points", path, error);
+  if (!readArray(maskPoints, path + ".mask_points", error)) return false;
+  for (std::size_t i = 0; i < maskPoints->array.size(); ++i) {
+    const std::string itemPath = path + ".mask_points[" + std::to_string(i) + "]";
+    HubPitchModMaskPoint point;
+    std::int64_t tickValue = 0;
+    if (!readInt(member(maskPoints->array[i], "tick", itemPath, error), itemPath + ".tick",
+                 &tickValue, error, 0, (1ll << 40)) ||
+        !readInt(member(maskPoints->array[i], "voice_mask", itemPath, error), itemPath + ".voice_mask",
+                 &integerValue, error, 0, 255)) {
+      return false;
+    }
+    point.tick = static_cast<std::int32_t>(tickValue);
+    point.voiceMask = static_cast<std::uint8_t>(integerValue);
+    pmon.maskPoints.push_back(point);
+  }
+  *out = std::move(pmon);
   return true;
 }
 
@@ -1057,6 +1184,14 @@ std::optional<std::string> hubScoreToJson(const HubScore& score, std::string* er
   if (score.velocitySquared) {
     rootFields.emplace_back("velocity_squared", Json::booleanValue(true));
   }
+  // Written only when the source states an S-DSP noise routing, so every existing hub document keeps
+  // its exact byte image (the field is optional in the reader too).
+  if (score.noise.has_value()) {
+    rootFields.emplace_back("noise", writeNoise(*score.noise));
+  }
+  if (score.pitchModulation.has_value()) {
+    rootFields.emplace_back("pitch_modulation", writePitchModulation(*score.pitchModulation));
+  }
   const Json root = Json::objectValue(std::move(rootFields));
   return detail::writeJson(root);
 }
@@ -1094,6 +1229,15 @@ std::optional<HubScore> hubScoreFromJson(const std::string& json, std::string* e
   const Json* echo = member(*parsed, "echo", "root", error);
   if (echo == nullptr) return std::nullopt;
   if (!readEcho(*echo, "echo", &score.echo, error)) return std::nullopt;
+  if (const Json* noise = parsed->find("noise"); noise != nullptr && noise->type != Json::Type::Null) {
+    if (!readNoise(*noise, "noise", &score.noise, error)) return std::nullopt;
+  }
+  if (const Json* pmon = parsed->find("pitch_modulation");
+      pmon != nullptr && pmon->type != Json::Type::Null) {
+    if (!readPitchModulation(*pmon, "pitch_modulation", &score.pitchModulation, error)) {
+      return std::nullopt;
+    }
+  }
   const Json* tracks = member(*parsed, "tracks", "root", error);
   if (!readArray(tracks, "tracks", error)) return std::nullopt;
   for (std::size_t i = 0; i < tracks->array.size(); ++i) {

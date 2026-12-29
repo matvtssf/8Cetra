@@ -254,7 +254,7 @@ struct Pattern {
   sample.sourceAram = ptr;
   sample.defaultVolume = static_cast<std::uint8_t>(std::min<unsigned>(aram[ptr], 64u));
   sample.globalVolume = static_cast<std::uint8_t>(std::min<unsigned>(aram[ptr + 1u], 64u));
-  sample.pitchBase = rd16Le(aram + ptr + 2u);
+  sample.pitchBase = static_cast<std::int16_t>(rd16Le(aram + ptr + 2u));
   sample.directoryIndex = aram[ptr + 4u];
   const std::uint8_t rawPan = aram[ptr + 5u];
   sample.setPanEnabled = (rawPan & 0x80u) == 0u;
@@ -385,7 +385,28 @@ struct DecChannel {
   std::int32_t noteStartTick = 0;
   std::size_t noteEventIndex = 0;
   int noteBasePitch64 = 0;
+  // Gxy: the driver updates ch_note to the row's target while leaving ch_pitch on the sounding note;
+  // Command_Glissando then walks ch_pitch toward this target on the row's non-zero ticks.
   int pitch64 = 0;
+  int glissTargetPitch64 = 0;
+  // TRANSIENT pitch offset for this tick (vibrato Hxy/Kxy and arpeggio Jxy).  The driver copies
+  // ch_pitch into t_pitch every tick and lets the LFO commands modify only t_pitch, so these offsets
+  // must never accumulate into pitch64: pitch64 is the persistent pitch (note + E/F/G slides).
+  int tickPitchOffset64 = 0;
+  // Command memory (sm_spc.asm Channel_ProcessCommandMemory).  Single-param commands recall the last
+  // non-zero parameter when they receive 0 (E/F share one cell, G and J their own); Hxy/Kxy's vibrato
+  // parameters use a nibble memory whose zero nibbles are filled from the previous value.
+  std::uint8_t memPitchSlide = 0;
+  std::uint8_t memGliss = 0;
+  std::uint8_t memVibrato = 0;
+  std::uint8_t memArpeggio = 0;
+  std::uint8_t memVolSlide = 0;
+  std::uint8_t memS = 0;
+  // Vibrato oscillator state (ch_cmem = phase shared with arpeggio; ch_env_vib = S3x waveform;
+  // ch_vib_wav = the driver's waveform history byte).
+  std::uint8_t cmem = 0;
+  std::uint8_t vibWave = 0;
+  std::uint8_t vibWaveState = 0;
   int currentInstrument = -1;
   int currentSample = -1;
   int lastEmittedProgram = -1;
@@ -417,6 +438,107 @@ struct DecChannel {
   bool echoing = false;
 };
 
+// The Super SNESMOD driver's quarter-wave "fine sine" table (IT_FineSineData, sm_spc.asm), 128
+// unsigned entries 0..64.  The vibrato routine at Command_Vibrato indexes it by the 8-bit phase in
+// ch_cmem (positive half) and by its history byte in the negative half.
+constexpr std::uint8_t kSnesModFineSine[128] = {
+    0,  2,  3,  5,  6,  8,  9,  11, 12, 14, 16, 17, 19, 20, 22, 23,
+    24, 26, 27, 29, 30, 32, 33, 34, 36, 37, 38, 39, 41, 42, 43, 44,
+    45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 56, 57, 58, 59,
+    59, 60, 60, 61, 61, 62, 62, 62, 63, 63, 63, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 63, 63, 63, 62, 62, 62, 61, 61, 60, 60,
+    59, 59, 58, 57, 56, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46,
+    45, 44, 43, 42, 41, 39, 38, 37, 36, 34, 33, 32, 30, 29, 27, 26,
+    24, 23, 22, 20, 19, 17, 16, 14, 12, 11, 9,  8,  6,  5,  3,  2};
+
+std::uint8_t snesModMergeDoubleMemory(std::uint8_t memory, std::uint8_t param) noexcept {
+  std::uint8_t merged = memory;
+  if ((param & 0xF0u) != 0u) merged = static_cast<std::uint8_t>((merged & 0x0Fu) | (param & 0xF0u));
+  if ((param & 0x0Fu) != 0u) merged = static_cast<std::uint8_t>((merged & 0xF0u) | (param & 0x0Fu));
+  return merged;
+}
+
+// One tick of Super SNESMOD's Command_Vibrato waveform.  Returns the signed wave value (the same
+// `a` the SPC700 code feeds to MUL YA) and advances ch_cmem/ch_vib_wav exactly as the driver does.
+// The quirks are deliberate: the driver's negative sine half steps the history byte instead of the
+// phase, and its square/saw/triangle modes evolve the history byte from the phase test.  A faithful
+// port is what makes the app's LFO match the snapshot's own driver.
+int snesModVibratoWaveform(DecChannel& c) noexcept {
+  const std::uint8_t phase = c.cmem;
+  int m1 = static_cast<std::int8_t>(c.vibWaveState);
+  int a = 0;
+  const auto store = [&](int value) {
+    c.vibWaveState = static_cast<std::uint8_t>(value & 0xFF);
+  };
+  switch (c.vibWave) {
+    case 1: {  // ramp down
+      if (phase == 0u) m1 = 0x40;
+      if ((m1 & 0xFF) == 0xBF) m1 = 0x40;
+      --m1;
+      a = m1;
+      store(a);
+      break;
+    }
+    case 2: {  // square
+      a = phase >= 0x80u ? 0x00 : 0x40;
+      store(a);
+      break;
+    }
+    case 4: {  // triangle
+      if (phase >= 0xC0u) {
+        ++m1;
+      } else if (phase >= 0x40u) {
+        --m1;
+      } else {
+        m1 = phase >= 0x80u ? 0x00 : 0x40;
+      }
+      a = m1;
+      store(a);
+      break;
+    }
+    case 6: {  // square 2
+      if (phase >= 0xC0u) m1 = 0x40;
+      else if (phase >= 0x80u) m1 = 0x00;
+      else if (phase >= 0x40u) m1 = 0x40;
+      else m1 = 0x00;
+      a = m1;
+      store(a);
+      break;
+    }
+    default: {  // sine (0) — and the driver falls through to here for any unassigned mode
+      if (phase == 0x80u) m1 = 0;
+      if (phase >= 0x80u) {
+        const int index = m1 & 0xFF;
+        const int value = index < 128 ? kSnesModFineSine[index] : 0;
+        ++m1;
+        a = -value;
+        store(m1);
+      } else {
+        a = kSnesModFineSine[phase];
+        store(a);
+      }
+      break;
+    }
+  }
+  return a;
+}
+
+// Runs one tick of Command_Vibrato with the resolved xy parameter: speed is the high nibble (phase
+// step = high * 4), depth the low nibble.  The amplitude is (|wave| * depth) >> 4 in 1/64-semitone
+// units (t_pitch units), added to or subtracted from the transient offset.
+void snesModApplyVibrato(DecChannel& c, std::uint8_t param) noexcept {
+  const int depth = param & 0x0F;
+  c.cmem = static_cast<std::uint8_t>(c.cmem + (((param >> 2) & 0x3Cu) & 0xFF));
+  const int wave = snesModVibratoWaveform(c);
+  const int magnitude = wave >= 0 ? wave : -wave;
+  const int amount = (magnitude * depth) >> 4;
+  if (wave >= 0) {
+    c.tickPitchOffset64 += amount;
+  } else {
+    c.tickPitchOffset64 -= amount;
+  }
+}
+
 [[nodiscard]] int clampVolume(int value) noexcept { return std::clamp(value, 0, 64); }
 
 }  // namespace
@@ -435,13 +557,21 @@ const char* snesModVariantName(SnesModVariant variant) noexcept {
 double snesModBpmFor(std::uint8_t tempo, std::uint32_t tickNumerator) noexcept {
   if (tempo == 0u || tickNumerator == 0u) return 0.0;
   std::uint32_t target = tickNumerator / static_cast<std::uint32_t>(tempo);
-  if (target == 0u) target = 256u;  // a zero target is the SPC700's 256-tick period
-  if (target > 256u) {
-    // The timer target is an 8-bit register on the SPC700.
-    target = 256u;
-  }
+  // Module_ChangeTempo does `DIV YA,X` then `MOV SPC_TIMER0,A`: only the low byte is written to the
+  // timer target register.  A written 0 is the SPC700's 256-clock period.
+  target &= 0xFFu;
+  if (target == 0u) target = 256u;
   const double tickRate = 8000.0 / static_cast<double>(target);
   return 2.5 * tickRate;  // PPQN 24: BPM = tickRate * 60 / 24
+}
+
+std::uint8_t snesModTempoAfterCommand(std::uint8_t tempo, std::uint8_t param) noexcept {
+  if (param >= 0x20u) return param < 0x80u ? static_cast<std::uint8_t>(0x80u) : param;
+  if (param >= 0x10u) {
+    return static_cast<std::uint8_t>(tempo + (param & 0x0Fu));
+  }
+  const std::uint8_t next = static_cast<std::uint8_t>(tempo - param);
+  return next < 0x80u ? static_cast<std::uint8_t>(0x80u) : next;
 }
 
 SnesModProbe probeSnesModSpc(std::span<const std::uint8_t> aram,
@@ -815,6 +945,7 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
     for (int ch = 0; ch < kSnesModChannels; ++ch) {
       DecChannel& c = channels[static_cast<std::size_t>(ch)];
       Track& track = seq.tracks[static_cast<std::size_t>(ch)];
+      c.tickPitchOffset64 = 0;  // transient LFO offset is per-tick, never accumulated
       const bool hasData =
           pattern->data[static_cast<std::size_t>(row)].cells[static_cast<std::size_t>(ch)].present;
       // On non-zero ticks the driver processes every channel whose row flag was set, whether or not
@@ -827,10 +958,10 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
         rowChannelPresent =
             pattern->data[static_cast<std::size_t>(row)].cells[static_cast<std::size_t>(ch)].present;
       }
-      if (!rowChannelPresent) continue;
-
       bool noteStarted = false;
+      bool glissandoNoteReset = false;
       int startedNote = -1;
+      if (rowChannelPresent) {
       if (tickInRow == 0) {
         // Note column.  A delayed note (SDy) is remembered and started on its tick below.
         const bool noteFlag = (c.flags & 0x01u) != 0u;
@@ -853,11 +984,16 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
           } else if (note < 120u) {
             const bool glissando = c.patCmd == 7u;
             if (glissando && c.noteActive) {
-              c.pitch64 = static_cast<int>(note) * 64;
-              c.noteBasePitch64 = c.pitch64;
+              // Channel_ProcessData skips Channel_StartNewNote on a note+G row; ch_note becomes the
+              // target, while ch_pitch keeps the sounding pitch and Command_Glissando walks it toward
+              // the target on the row's non-zero ticks.  The driver still falls through to
+              // Channel_ResetVolume, so the software envelope restarts on that row.
+              c.glissTargetPitch64 = static_cast<int>(note) * 64;
+              glissandoNoteReset = true;
             } else {
               finishNote(c, tick);
               c.noteBasePitch64 = static_cast<int>(note) * 64;
+              c.glissTargetPitch64 = c.noteBasePitch64;
               c.pitch64 = c.noteBasePitch64;
               c.noteActive = true;
               c.noteStartTick = tick;
@@ -898,14 +1034,16 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
             }
           }
         }
-        if (noteStarted) {
+        if (noteStarted || glissandoNoteReset || (instrFlag && c.everStarted)) {
           c.fadeout = 255;
           c.envNode = 0;
           c.envTick = 0;
           c.envY = 0;
           c.keyOn = true;
           c.fade = false;
+          c.cmem = 0;  // Channel_ResetVolume resets the arpeggio/vibrato phase
         }
+        if (instrFlag) c.cmem = 0;
       }
 
       // Volume column (active every tick while CF_VCMD is set).
@@ -914,13 +1052,15 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
         if (v <= 64) {
           if (tickInRow == 0) c.volume = clampVolume(v);
         } else if (v < 75) {
-          if (tickInRow == 0) c.volume = clampVolume(c.volume + (v - 64));
+          // The driver's SBC/ADC pairs use the carry from the preceding CMP, so every range's
+          // effective rate is `value - rangeStart` (65, 75, 85, 95): 0x41/0x4B/0x55/0x5F are no-ops.
+          if (tickInRow == 0) c.volume = clampVolume(c.volume + (v - 65));
         } else if (v < 85) {
-          if (tickInRow == 0) c.volume = clampVolume(c.volume - (v - 74));
+          if (tickInRow == 0) c.volume = clampVolume(c.volume - (v - 75));
         } else if (v < 95) {
-          if (tickInRow != 0) c.volume = clampVolume(c.volume + (v - 84));
+          if (tickInRow != 0) c.volume = clampVolume(c.volume + (v - 85));
         } else if (v < 105) {
-          if (tickInRow != 0) c.volume = clampVolume(c.volume - (v - 94));
+          if (tickInRow != 0) c.volume = clampVolume(c.volume - (v - 95));
         } else if (v >= 128 && v < 193) {
           if (tickInRow == 0) {
             c.panning = clampVolume(v - 128);
@@ -933,8 +1073,45 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
       // every row still lands a descriptive Control event so no tracker command silently disappears.
       if ((c.flags & 0x08u) != 0u && c.patCmd != 0u) {
         const std::uint8_t cmd = c.patCmd;
-        const std::uint8_t param = c.patParam;
+        std::uint8_t param = c.patParam;
         const bool tick0 = tickInRow == 0;
+        if (tick0) {
+          // Channel_ProcessCommandMemory (sm_spc.asm), the subset the implemented pitch/LFO
+          // commands use.  The resolved parameter is kept in ch_param for the row's other ticks.
+          switch (cmd) {
+            case 4:   // Dxy volume slide
+            case 11:  // Kxy vibrato + volume slide
+            case 14:  // Nxy channel volume slide
+            case 16:  // Pxy panning slide
+              c.memVolSlide = snesModMergeDoubleMemory(c.memVolSlide, param);
+              param = c.memVolSlide;
+              break;
+            case 5:  // Exy
+            case 6:  // Fxy
+              if (param == 0u) param = c.memPitchSlide;
+              else c.memPitchSlide = param;
+              break;
+            case 7:  // Gxx
+              if (param == 0u) param = c.memGliss;
+              else c.memGliss = param;
+              break;
+            case 8:  // Hxy
+              c.memVibrato = snesModMergeDoubleMemory(c.memVibrato, param);
+              param = c.memVibrato;
+              break;
+            case 10:  // Jxy
+              if (param == 0u) param = c.memArpeggio;
+              else c.memArpeggio = param;
+              break;
+            case 19:  // Sxy
+              if (param == 0u) param = c.memS;
+              else c.memS = param;
+              break;
+            default:
+              break;
+          }
+          c.patParam = param;
+        }
         switch (cmd) {
           case 1:  // Axx SetSpeed
             if (tick0) {
@@ -975,15 +1152,42 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
             }
             break;
           }
-          case 7:  // Gxy Glissando
+          case 7: {  // Gxy Glissando: on ticks > 0 slide the persistent pitch toward the note base by xx*4
+            if (!tick0 && c.noteActive) {
+              const int amount = static_cast<int>(param) * 4;
+              if (amount > 0) {
+                if (c.pitch64 < c.glissTargetPitch64) {
+                  c.pitch64 = std::min(c.glissTargetPitch64, c.pitch64 + amount);
+                } else if (c.pitch64 > c.glissTargetPitch64) {
+                  c.pitch64 = std::max(c.glissTargetPitch64, c.pitch64 - amount);
+                }
+              }
+            }
             if (tick0) pushTrackEvent(ch, effectEvent(tick, 0xA7u, "Glissando", {param}));
             break;
-          case 8:  // Hxy Vibrato
+          }
+          case 8:  // Hxy Vibrato: an it-style tick LFO on the transient pitch; speed/depth from memory
+            snesModApplyVibrato(c, c.memVibrato);
             if (tick0) {
               pushTrackEvent(ch, effectEvent(tick, 0xA8u, "Vibrato", {param}));
             }
             break;
-          case 11:  // Kxy Vibrato + volume slide
+          case 10:  // Jxy Arpeggio: x semitones / y semitones on the next two ticks, then base
+            if (tick0) {
+              c.cmem = 0;
+              pushTrackEvent(ch, effectEvent(tick, 0xAFu, "Arpeggio", {param}));
+            } else if (c.noteActive) {
+              const int phase = static_cast<int>((c.cmem + 1u) % 3u);
+              c.cmem = static_cast<std::uint8_t>(phase);
+              if (phase == 1) {
+                c.tickPitchOffset64 += static_cast<int>((param >> 4) & 0x0Fu) * 64;
+              } else if (phase == 2) {
+                c.tickPitchOffset64 += static_cast<int>(param & 0x0Fu) * 64;
+              }
+            }
+            break;
+          case 11:  // Kxy Vibrato (H memory) + volume slide (its own xy)
+            snesModApplyVibrato(c, c.memVibrato);
             c.volume = clampVolume(volumeSlide(c.volume, 64, param, tickInRow));
             if (tick0) pushTrackEvent(ch, effectEvent(tick, 0xABu, "VibratoVolumeSlide", {param}));
             break;
@@ -1015,7 +1219,7 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
             if (tick0) pushTrackEvent(ch, effectEvent(tick, 0xB0u, "PanSlide", {param}));
             break;
           }
-          case 18:  // Rxy Retrigger
+          case 17:  // Qxy Retrigger (the driver's Rxy/tremolo is deliberately unimplemented)
             if (tick0) pushTrackEvent(ch, effectEvent(tick, 0xB2u, "Retrigger", {param}));
             break;
           case 19: {  // Sxy extended
@@ -1037,11 +1241,49 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
                     song.hasEchoCommands = true;
                     updateEchoRouting(tick, 0x00u);
                   } else if (value >= 5 && value <= 8) {
+                    // S05/S06/S07/S08 (Super SNESMOD): PMON ON for this voice, PMON OFF for this
+                    // voice, PMON ON for all voices, PMON OFF for all voices.  As with noise, the
+                    // driver's CLRC + SBC #3 subtracts 4 and lands on the same 1/2/3/4 dispatch.
                     song.hasPitchModulation = true;
-                    pushTrackEvent(ch, effectEvent(tick, 0xB3u, "PitchMod", {param}));
+                    if (value == 5) {
+                      pushTrackEvent(ch, controlEvent(tick, 0xC6u, "PitchModOn", {}));
+                    } else if (value == 6) {
+                      pushTrackEvent(ch, controlEvent(tick, 0xC7u, "PitchModOff", {}));
+                    } else if (value == 7) {
+                      for (int t = 0; t < kSnesModChannels; ++t) {
+                        pushTrackEvent(t, controlEvent(tick, 0xC6u, "PitchModOn", {}));
+                      }
+                    } else {
+                      for (int t = 0; t < kSnesModChannels; ++t) {
+                        pushTrackEvent(t, controlEvent(tick, 0xC7u, "PitchModOff", {}));
+                      }
+                    }
                   } else if (value >= 9 && value <= 12) {
-                    song.hasNoise = true;
-                    pushTrackEvent(ch, effectEvent(tick, 0xB3u, "Noise", {param}));
+                    // S09/S0A/S0B/S0C (Super SNESMOD): noise ON for this channel, noise OFF for this
+                    // channel, noise ON for all, noise OFF for all.  The SPC700's CLRC followed by
+                    // SBC #7 subtracts EIGHT (borrow-in is 1), landing on 1/2/3/4 in SCommand_EPN's
+                    // enable_one / disable_one / enable_all / disable_all dispatch.  These act on the
+                    // S-DSP NON register (one bit per voice).  The model spells them as the standard
+                    // NoiseOff/NoiseOn controls so the effect rack, the hub and the Player bridge all
+                    // see the same switch; "all" is stated on every track because that is exactly what
+                    // the register does.
+                    if (value == 9) {
+                      song.hasNoise = true;
+                      pushTrackEvent(ch, controlEvent(tick, 0xC4u, "NoiseOn", {}));
+                    } else if (value == 10) {
+                      song.hasNoise = true;
+                      pushTrackEvent(ch, controlEvent(tick, 0xC5u, "NoiseOff", {}));
+                    } else if (value == 11) {
+                      song.hasNoise = true;
+                      for (int t = 0; t < kSnesModChannels; ++t) {
+                        pushTrackEvent(t, controlEvent(tick, 0xC4u, "NoiseOn", {}));
+                      }
+                    } else if (value == 12) {
+                      song.hasNoise = true;
+                      for (int t = 0; t < kSnesModChannels; ++t) {
+                        pushTrackEvent(t, controlEvent(tick, 0xC5u, "NoiseOff", {}));
+                      }
+                    }
                   } else if (value >= 13 && value <= 15) {
                     song.hasEchoCommands = true;
                     if (value == 13) updateEchoDelay(tick, headerEcho.delay);
@@ -1050,6 +1292,17 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
                     pushTrackEvent(ch, effectEvent(tick, 0xB3u, "EchoReset", {param}));
                   }
                   pushTrackEvent(ch, effectEvent(tick, 0xB3u, "SCmd", {param}));
+                  break;
+                }
+                case 1:
+                case 2: {
+                  // S1x / S2x: the chip-wide S-DSP noise clock (FLG bits 0..4).  S1x sets x, S2x sets
+                  // x + 16.  0xAC carries the S-DSP NCK with bit 7, the convention every SNES converter
+                  // and the Player use (without bit 7 the Player would read the value as a PS1 clock).
+                  const int nck = (sub == 2 ? 16 : 0) + value;
+                  song.hasNoise = true;
+                  pushTrackEvent(ch, controlEvent(tick, 0xACu, "NoiseClock",
+                                                  {static_cast<std::uint8_t>(0x80u | (nck & 0x1F))}));
                   break;
                 }
                 case 4: {  // S4x: echo sweep, swing, wavetable cycle, noise sweep
@@ -1073,7 +1326,12 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
                   pushTrackEvent(ch, effectEvent(tick, 0xB5u, "PanbrelloNoiseSweep", {param}));
                   break;
                 case 3: {  // S3x echo write enable and global echo/filter reset
-                  if (value == 7) {
+                  if (value <= 6) {
+                    // S30..S36 select the Hxy vibrato waveform (sine / ramp / square / triangle / square2)
+                    // and reset the driver's waveform history byte.
+                    c.vibWave = static_cast<std::uint8_t>(value);
+                    c.vibWaveState = 0;
+                  } else if (value == 7) {
                     song.hasEchoCommands = true;
                     updateEchoEnable(tick, false);
                   } else if (value == 8) {
@@ -1147,16 +1405,8 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
           }
           case 20: {  // Txx tempo
             if (tick0) {
-              int next = tempo;
-              if (param >= 0x20u) {
-                next = std::max<int>(next, 0x80);
-                next = std::clamp(static_cast<int>(param), 0x80, 200);
-              } else if (param >= 0x10u) {
-                next = std::min(200, tempo + static_cast<int>(param & 0x0Fu));
-              } else if (param != 0u) {
-                next = tempo - static_cast<int>(param);
-                if (next < 0x80) next = 0x80;
-              }
+              const int next = static_cast<int>(snesModTempoAfterCommand(
+                  static_cast<std::uint8_t>(tempo), param));
               if (next != tempo) {
                 tempo = next;
                 seq.tracks[0].events.push_back(tempoEvent(tick, static_cast<std::uint8_t>(tempo)));
@@ -1247,6 +1497,7 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
         finishNote(c, tick);
         c.delayNotePending = false;
         c.noteBasePitch64 = static_cast<int>(c.patNote) * 64;
+        c.glissTargetPitch64 = c.noteBasePitch64;
         c.pitch64 = c.noteBasePitch64;
         c.noteActive = true;
         c.noteStartTick = tick;
@@ -1257,6 +1508,7 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
         c.envY = 0;
         c.keyOn = true;
         c.fade = false;
+        c.cmem = 0;
         noteStarted = true;
         startedNote = static_cast<int>(c.patNote);
       }
@@ -1273,8 +1525,15 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
         pushTrackEvent(ch, controlEvent(tick, 0xAAu, "Pan", {static_cast<std::uint8_t>(pan7)}));
         c.lastEmittedPan = pan7;
       }
+      }  // rowChannelPresent
+
+      // THE PITCH LANE (persistent slides/glissando plus this tick's transient vibrato/arpeggio offset).
+      // It is emitted for every tick after the first note, not only for rows carrying a pattern cell:
+      // when a vibrato row ends the driver's t_pitch returns to the unmodified ch_pitch, and the engine
+      // must see that reset or the last LFO offset would stick.
       if (c.everStarted) {
-        const int tuning64 = std::clamp(c.pitch64 - c.noteBasePitch64, -32768, 32767);
+        const int tuning64 = std::clamp(
+            (c.pitch64 - c.noteBasePitch64) + c.tickPitchOffset64, -32768, 32767);
         if (!c.tuningEmitted || tuning64 != c.lastEmittedTuning) {
           pushTrackEvent(ch, controlEvent(tick, 0xA4u, "Tuning",
                                           {static_cast<std::uint8_t>(tuning64 & 0xFF),
@@ -1284,6 +1543,14 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
         }
       }
 
+      // THE DRIVER'S AUDIO STAGE RUNS EVERY TICK FOR EVERY CHANNEL, not only for the channels whose
+      // row carries a pattern cell (sm_spc.asm Module_UpdateChannels calls Channel_CopyTemps +
+      // Channel_ProcessAudio for all eight channels every tick).  The software envelope, the key-off
+      // fade and the GAIN product therefore advance on a channel even while its rows are empty.  The
+      // old early `continue` froze them on every row without a cell: envelope levels stayed high, the
+      // fade never ran out, and the track sustained where the driver would have decayed (measured
+      // against spcplay on Sonic 1 Green Hill, 2026-12-28).
+      if (c.everStarted) {
       // Software envelope, key-off fade and the exact volume product for this tick.
       int envelope255 = 255;
       const SnesModInstrument* ins = nullptr;
@@ -1352,6 +1619,7 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
           c.lastEmittedVolume = gain7;
         }
       }
+      }  // everStarted
 
       if (noteStarted && startedNote >= 0) {
         Event note = noteEvent(tick, startedNote, 0x01u);

@@ -263,6 +263,20 @@ SnesModTargetSong snesModToAkao(const Sequence& landed, const SnesModTargetOptio
           curAdsr1 = 0;
           curAdsr2 = 0xE0;
           haveAdsrFields = false;
+        } else if (mn == "NoiseOn") {
+          // Super SNESMOD S09 / effect-rack noise switch: the S-DSP NON bit for this track's voice.
+          pushCue(src.tick, 0xC4u, "NoiseOn", {});
+        } else if (mn == "NoiseOff") {
+          pushCue(src.tick, 0xC5u, "NoiseOff", {});
+        } else if (mn == "NoiseClock" && src.operandBytes >= 1) {
+          // FLG.NCK: 0xAC carries the S-DSP NCK with bit 7 so the Player uses the S-DSP generator's rate
+          // rather than reading the number as a PS1 SPUCNT clock.
+          pushCue(src.tick, 0xACu, "NoiseClock",
+                  {static_cast<std::uint8_t>(0x80u | (src.raw[0] & 0x1Fu))});
+        } else if (mn == "PitchModOn") {
+          pushCue(src.tick, 0xC6u, "PitchModOn", {});
+        } else if (mn == "PitchModOff") {
+          pushCue(src.tick, 0xC7u, "PitchModOff", {});
         } else if ((mn == "EchoOn" || mn == "EchoOff") && src.operandBytes >= 1) {
           const bool on = src.raw[0] != 0;
           pushCue(src.tick, on ? 0xC2u : 0xC3u, on ? "ReverbOn" : "ReverbOff", {});

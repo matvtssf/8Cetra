@@ -29,7 +29,9 @@ target = floor(numerator / tempo)       numerator $4E00 (extended) or $5000 (ups
 ```
 
 The SPC700 timer target n has a period of n ticks of the 8 kHz input (target 0 is the 256-tick wrap),
-so the driver tick rate is `8000 / max(1, target)` Hz.  At the model's **PPQN 24**,
+so the driver tick rate is `8000 / (target ? target : 256)` Hz.  `Module_ChangeTempo` divides into
+`YA = $4E00` (or `$5000` in an upstream driver) and writes **only A**, the low byte, to `SPC_TIMER0`:
+`target = (numerator / tempo) & 0xFF`.  At the model's **PPQN 24**,
 `BPM = 2.5 * tickRate = 20000 / target`.
 
 Measured against the IT timing the converter was given:
@@ -40,9 +42,17 @@ Measured against the IT timing the converter was given:
 | 140 | 19968 | 142 | 56.34 Hz | 140.85 |
 | 238 | 19968 | 83 | 96.39 Hz | 240.96 |
 
-The tiny differences are the driver's integer division (and its `Txx` clamp to `$80..$C8`).
+The tiny differences are the driver's integer division and 8-bit timer write.
 The older `8000/(256-target)` reading of this driver family is not the law SNESMOD's own
 `DIV` was written for.
+
+`Txx` follows the driver's exact branches:
+
+* `T20..T7F` becomes exactly `$80`;
+* `T80..TFF` sets the tempo byte directly (there is no `$C8` ceiling in the driver);
+* `T10..T1F` adds the low nibble to the current tempo (8-bit arithmetic);
+* `T01..T0F` subtracts with a `$80` floor.  `T00` is in the down branch too, so it raises a tempo
+  below `$80` to `$80` and otherwise leaves it alone.
 
 The decoder carries `Sequence::snesModTickNumerator`; the hub projection, the editor's
 `findTempo`, and the playback bridge all call the one `snesModBpmFor()` law.
@@ -102,14 +112,17 @@ end, then 4-byte nodes from `+8`: level `0..64`, duration ticks, signed interval
 point).  `$FF` in the sustain/loop bytes disables that edge.  The software envelope is stepped by
 the driver; its level is part of the GAIN chain below.
 
-Sample payload: `+0` default volume (`0..64`), `+1` global volume (`0..64`), `+2..3` pitch base
-little-endian (64 units per semitone relative to 8363 Hz at IT C-5), `+4` DIR entry index,
+Sample payload: `+0` default volume (`0..64`), `+1` global volume (`0..64`), `+2..3` **signed**
+16-bit pitch base, little-endian (64 units per semitone relative to 8363 Hz at IT C-5), `+4` DIR entry index,
 `+5` pan with bit 7 = ignore.
 
-The sample directory is at `DIR << 8` (normally `$0200`); each four-byte entry is start/loop
+The sample directory is at `DIR << 8` (usually `$0200`); each four-byte entry is start/loop
 absolute ARAM.  The bank builder walks BRR until its END block and passes it through the shared
 `decodeBrr -> transcodeSnesBrrSample` path, recording the DIR slot, source BRR offset and loop for
 the native engine and future SPC export.
+The corpus snapshots were taken before the driver writes the DSP registers, so the snapshot's
+`DIR` byte is zero.  The probe, the bank builder and both playback paths therefore use page 2
+whenever the captured `DIR` is zero (the value the driver's `SETDSP(DSP_DIR, 2)` installs).
 
 The row tuning is derived, not guessed:
 
@@ -119,6 +132,11 @@ baseUnityKey = 72 - 12*log2(c5 / 32000)  S-DSP unity is 32 kHz
 unityKey = round(baseUnityKey) - rateTuningShift(storedRate).semitones
 fineTuneCents = residual + rateTuningShift(storedRate).cents + loopPitchCorrectionCents
 ```
+
+`pitchBase` is `int16_t`, not an unsigned field.  A sample whose C5Speed is below 8363 Hz stores a
+negative value (for example `0xFF4E = -178` on Act Clear); reading it unsigned makes the computed
+C5 frequency astronomically large and gives the bank row a nonsense unity key, which is heard as an
+arbitrary off-pitch instrument.
 
 The rows use direct-gain mode (`driverGain = $7F`): the software volume envelope is already baked
 into the hub `Volume` lane, so the hardware row itself must not add a second envelope.  Hardware
@@ -140,6 +158,42 @@ once.  The decoder implements this chain and emits a `Volume` control whenever t
 Key-on resets fade/env state; key-off starts the fade when no envelope (or a looped envelope) applies;
 a held envelope node stops at the sustain offset.
 
+The driver's volume column is per-tick state, not a note property:
+
+* `00..40` sets the channel/sample volume on tick 0;
+* `41..4A` fine volume up, `4B..54` fine volume down (tick 0 only);
+* `55..5E` volume slide up, `5F..68` volume slide down (ticks > 0);
+* `80..C0` sets panning.
+
+The slide rates are `value - 0x41`, `value - 0x4B`, `value - 0x55`, `value - 0x5F`; the SPC700's
+`CLRC` + `SBC` / carry-using `ADC` pairs account for the one-unit offsets.  The volume column is
+only processed on rows whose update bit includes that channel.  In `sdrel.spc` the note's volume
+slide runs through rows 3..7 and then stops at a nonzero value when later rows omit channel 4; a
+decoder that keeps sliding on empty rows or uses the off-by-one rate fades the noise to silence.
+
+## Pitch effects and glissando
+
+The extended driver implements the tracker pitch commands on `t_pitch`, the transient copy of the
+persistent `ch_pitch` made at the start of every tick:
+
+* `Exy`/`Fxy` slide the persistent pitch down/up (normal `xx*4` on ticks > 0, `Fx` fine and `Ex`
+  extra-fine on tick 0);
+* `Gxx` on a note row updates `ch_note` to the target but **does not retrigger the note**: sample
+  and persistent pitch stay where they are and ticks > 0 pull `ch_pitch` toward `target * 64` by
+  `xx*4`.  The row still calls `Channel_ResetVolume`, so the software envelope restarts even though
+  there is no new DSP key-on or sample start.  `Gxy` on a row without the note column targets the
+  current `ch_note`;
+* `Hxy`/`Kxy` vibrato, `Jxy` arpeggio and `S3x` waveform selection are tick LFOs.  They modify only
+  the transient pitch and must not accumulate into the persistent pitch; `Hxy` uses the driver's
+  128-entry fine-sine table and its history-byte quirks for the negative half and other waveforms;
+* `E/F`, `G`, `H`, `J`, `K`, `N`, `P` and `S` parameters share the driver's command memory rules
+  (single-parameter recall on a zero parameter, two nibbles remembered independently).
+
+The decoder emits the persistent + transient pitch as a signed 1/64-semitone `Tuning` control on
+every tick where it changes.  The hub projection keeps the pattern key as `HubNote::pitch` and turns
+those points into one-tick `HubPitchSlide` events, so both the native S-DSP engine and the Player
+path render bends, vibrato, arpeggio and glissando without re-defining the note.
+
 ## Effects and the extended Super SNESMOD commands
 
 The extended driver adds M/Z and S commands beyond upstream `sm_spc.asm`.  Decoded state that lands
@@ -153,8 +207,15 @@ in the hub or bridge:
   that mode; the decoder preserves the command as an event and applies the model-visible changes.
 * `S01/S02` toggle one channel's EON bit; `S03/S04` enable/disable all; `S0D..S0F` reset echo
   delay/volume/feedback; `S37/S38` disable/enable echo writes; `S39` resets echo/filter settings.
-* `S48/S49` enable/disable the wavetable cycle; `S05..S08` pitch modulation on/off,
-  `S09..S0C` noise on/off, `S4A..S4F` noise sweep, `S54..S5F` noise sweep start.
+* `S48/S49` enable/disable the wavetable cycle.
+* `S05..S08` are PMON (pitch modulation): `S05` enables PMON on the current voice, `S06` disables
+  the current voice, `S07` enables all voices and `S08` disables all.  `S09..S0C` are NON (noise):
+  `S09` enables noise on the current voice, `S0A` disables the current voice, `S0B` enables all and
+  `S0C` disables all.  The SPC700 dispatch does `CLRC` + `SBC #3` / `SBC #7`, which subtracts 4 / 8
+  (borrow-in), landing on the driver's `enable_one` / `disable_one` / `enable_all` / `disable_all`.
+  Early SNESMOD documentation had the S09/S0A polarity backwards; the source, the SPC binaries and
+  the 186-second noise reference for `sdrel.spc` all agree that `S09` turns noise ON.
+* `S1x/S2x` set the shared noise clock to `x` / `x+16`; `S4A..S4F` and `S54..S5F` are noise sweeps.
 * The upstream `S3x/S4x/S5x` waveform and swing commands are preserved as controls.
 
 ## Echo
@@ -199,25 +260,42 @@ The hub projection (`projectSourceByteSequence`) maps:
 * hardware ADSR commands to `HubAdsrLane` via `envelopeLaneFromSdspRegisters`, with `AdsrOff`
   restoring the bank row's constant-gain envelope;
 * echo routing to per-track ReverbSend and EVOL commands to `HubEchoVolumePoint`s;
-* tempo to the measured timer law and the caller-supplied loop edges.
+* tempo to the measured timer law and the caller-supplied loop edges;
+* `NoiseOn/Off` and `NoiseClock` to `HubNoiseState` (chip-wide NON mask and FLG.NCK);
+* `PitchModOn/Off` to `HubPitchModState` (PMON mask);
+* per-tick `Tuning` to `HubPitchSlide` events.
 
 The AKAO playback bridge (`snesModToAkao`) emits `0xA1` ProgramChange (through `programMap`,
 instrument index -> sample row), AKAO notes with exact `0xA2 NextNoteLength` cues where needed,
 `0xA8 Expression` for the Volume lane, `0xAA Pan`, `0xC2/0xC3` echo routing, `0xE8` tempo periods,
-raw ADSR field opcodes (`0xAD..0xBF`) and `0xC0` for coarse pitch-slide tuning.
+raw ADSR field opcodes (`0xAD..0xBF`), `0xC0` for coarse pitch-slide tuning, `0xC4/0xC5` noise
+on/off, `0xAC` noise clock, and `0xC6/0xC7` pitch-modulation on/off.
+
+The native S-DSP engine applies both the 8-bit NON and PMON masks dynamically, with the snapshot's
+captured values as the initial state when no hub lane is present.  They are separate from the
+track-level noise switches: the mask is the actual register state and therefore survives moves of a
+track's voice.
 
 ## Verification
 
 `tests/snesmod_spc.cpp` (target `snesmod_spc`) checks:
 
-* timer law values (125.79 / 246.91 BPM);
+* timer law values (125.79 / 246.91 BPM, 8-bit target wrap and `Txx` range mapping);
 * `test.spc`, `firtest.spc` (EDL 5, EFB 80, EVOL 40/40, EON 3, S99 + ZMODE), `sdrel.spc`, Sandopolis
   (872 notes, loop 768..3072, 17 instruments, 16 samples, 32 envelope nodes, S48);
 * bank building, every row's DIR slot, the 31-frame CT PWM law and instrument 16 -> PWM row;
 * hub projection: 8 tracks, PPQN 24, timer BPM, loop, Volume controls, ProgramChanges, envelope
-  lanes and echo state;
+  lanes, echo state, noise and PMON mask lanes;
 * bridge: 8 tracks, note count, ordered events, Program/Expression/Pan/Tempo, PWM row mapping;
 * synthetic M80-FF/Zxx ADSR and EchoVolume/EchoOn projection;
+* `sdrel.spc`'s S09 noise and S2x clock lane: the native render keeps sustained noise energy after
+  the short note envelope (spcplay's reference runs noise for the full 186 s capture);
+* Sonic Boom's S05/S06 PMON lane: a with/without-lane native render differs (RMS 0.073), proving
+  the mask changes reach the voice loop;
+* signed sample tuning: Act Clear's negative `pitchBase` row has a playable unity key, and the
+  corpus sweep finds 0 out-of-range unity keys across 481 bank rows;
+* Gxy glissando: Drowning's Gxy rows produce 321 hub pitch-slide points with nonzero per-tick
+  tuning;
 * a **49/49 corpus sweep**: every `.spc` under the fixture directory probes, decodes and builds a
   bank (0 failures as of this document);
 * refusals for zero-length and random ARAM.
@@ -239,10 +317,9 @@ also reports `snesmod` instead of falling through to the V4/V5 probes.
   SNES rows, so export refuses by name.
 * Software envelope shapes are baked into the hub Volume lane at decoder tick resolution, not
   stored as a separate articulation envelope.
-* Pitch slides are represented as tuning controls; the hub uses them on following notes, and the
-  AKAO bridge quantizes them to 1/16 semitone.  Mid-note hub slides are not yet emitted as
-  `HubPitchSlide` points.
-* ZMODE filter sweeps, EON-style sweep automation, noise frequency sweeps and pitch modulation are
-  preserved as controls and reported, but the native S-DSP engine does not yet render them.
+* The AKAO bridge quantizes `Tuning` to 1/16 semitone; the native S-DSP path keeps the decoder's
+  1/64-semitone points.
+* ZMODE filter sweeps and EON-style sweep automation are preserved as controls and reported, but
+  their time-varying behaviour is not fully rendered by the native S-DSP engine.
 * S48 songs fall back to the bridged Player because the native S-DSP engine does not yet animate
   the wavetable row; the bank itself carries the same CT `PwmPulse` model either way.

@@ -65,7 +65,7 @@ struct SnesModSample {
   bool present = false;
   std::uint8_t defaultVolume = 64;
   std::uint8_t globalVolume = 64;
-  std::uint16_t pitchBase = 0;     // 64 units per semitone, relative to 8363 Hz at C-5
+  std::int16_t pitchBase = 0;      // signed 16-bit; 64 units per semitone, relative to 8363 Hz at C-5
   std::uint8_t directoryIndex = 0;
   bool setPanEnabled = false;
   std::uint8_t pan = 32;
@@ -122,6 +122,11 @@ struct SnesModSong {
 // (nonzero timer target; 0 is 256).  At PPQN 24 the model BPM is 2.5 * tickRate.
 [[nodiscard]] double snesModBpmFor(std::uint8_t tempo,
                                    std::uint32_t tickNumerator = kSnesModModifiedTickNumerator) noexcept;
+
+// The byte Command_Tempo (Txx) stores in the module, following the driver's exact branches:
+// 0x20..0x7F -> 0x80, 0x80..0xFF -> the byte, 0x10..0x1F -> tempo + low nibble (8-bit),
+// 0x00..0x0F -> tempo - byte with a 0x80 floor (T00 still raises a tempo below 0x80 to 0x80).
+[[nodiscard]] std::uint8_t snesModTempoAfterCommand(std::uint8_t tempo, std::uint8_t param) noexcept;
 
 [[nodiscard]] const char* snesModVariantName(SnesModVariant variant) noexcept;
 

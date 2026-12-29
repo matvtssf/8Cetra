@@ -6,12 +6,14 @@
 #include "akseq/codec/snes/snesmod_spc.h"
 #include "akseq/codec/snes/snesmod_to_akao.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
+#include "akseq/chip/spu_adpcm.h"
 #include "akseq/hub/document.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
 #include "akseq/play/session_build.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -59,6 +61,45 @@ bool hasMnemonic(const akseq::codec::akao::Sequence& sequence, const char* wante
   return false;
 }
 
+// Decode one bank row's SPU-ADPCM bytes. The row runs to the next distinct start or the section end,
+// the same rule the Samples view uses.
+std::vector<std::int16_t> bankRowDecodedPcm(const akseq::play::AkaoBank& bank, std::size_t row) {
+  std::vector<std::int16_t> pcm;
+  if (row >= bank.articulations.size()) return pcm;
+  const akseq::play::AkaoArticulation& art = bank.articulations[row];
+  const akseq::play::AkaoSampleCollection* coll = bank.collectionForArticulation(row);
+  const std::uint8_t* bytes = coll ? coll->samples.data() : bank.samples.data();
+  const std::size_t size = coll ? coll->samples.size() : bank.samples.size();
+  const std::uint32_t dest = coll ? coll->spuDest : bank.spuDest;
+  if (art.spuStart < dest) return pcm;
+  const std::size_t offset = art.spuStart - dest;
+  if (offset >= size) return pcm;
+  std::size_t extent = size - offset;
+  for (std::size_t i = 0; i < bank.articulations.size(); ++i) {
+    if (i == row) continue;
+    if (bank.collectionForArticulation(i) != coll) continue;
+    const std::uint32_t other = bank.articulations[i].spuStart;
+    if (other <= art.spuStart || other < dest) continue;
+    extent = std::min<std::size_t>(extent, other - art.spuStart);
+  }
+  akseq::chip::spu::History history;
+  for (std::size_t at = 0; at + akseq::chip::spu::kBlockBytes <= extent;
+       at += akseq::chip::spu::kBlockBytes) {
+    akseq::chip::spu::Block block;
+    akseq::chip::spu::decodeBlock(bytes + offset + at, block, history);
+    pcm.insert(pcm.end(), block.samples.begin(), block.samples.end());
+  }
+  return pcm;
+}
+
+// The peak absolute sample of one bank row. Zero means the row's bytes are absent or entirely silent.
+int bankRowDecodedPeak(const akseq::play::AkaoBank& bank, std::size_t row) {
+  const std::vector<std::int16_t> pcm = bankRowDecodedPcm(bank, row);
+  int peak = 0;
+  for (std::int16_t sample : pcm) peak = std::max(peak, std::abs(static_cast<int>(sample)));
+  return peak;
+}
+
 }  // namespace
 
 int main() {
@@ -68,6 +109,22 @@ int main() {
         "timer law: modified numerator, tempo 125 -> about 125.8 BPM at 24 PPQN");
   check(std::abs(snesModBpmFor(250, kSnesModUpstreamTickNumerator) - 246.91) < 0.2,
         "timer law: upstream numerator, tempo 250 -> about 246.9 BPM");
+  check(std::abs(snesModBpmFor(1, kSnesModModifiedTickNumerator) - 78.125) < 0.001,
+        "timer law: DIV $4E00/$01 leaves a zero low byte, written as a 256-clock period (78.125 BPM)");
+  check(std::abs(snesModBpmFor(255, kSnesModModifiedTickNumerator) - 256.41) < 0.05,
+        "timer law: tempo 255 yields the 78-clock target (about 256.4 BPM)");
+  check(snesModTempoAfterCommand(0x7F, 0x00) == 0x80,
+        "T00 is in the down branch and still raises a tempo below 0x80 to 0x80");
+  check(snesModTempoAfterCommand(0x80, 0x00) == 0x80,
+        "T00 leaves a tempo at or above 0x80 unchanged");
+  check(snesModTempoAfterCommand(0x63, 0x52) == 0x80,
+        "Txx 0x20..0x7F becomes exactly 0x80");
+  check(snesModTempoAfterCommand(0x63, 0xEF) == 0xEF,
+        "TEF stays 0xEF; the driver has no 200 ceiling");
+  check(snesModTempoAfterCommand(0x80, 0x13) == 0x83,
+        "T10..T1F adds the low nibble to the current tempo");
+  check(snesModTempoAfterCommand(0x85, 0x05) == 0x80,
+        "T01..T0F subtracts with a 0x80 floor");
 
   const std::filesystem::path corpus(AKSEQ_SNESMOD_DIR);
   const std::filesystem::path testSpc = corpus / "test.spc";
@@ -94,6 +151,38 @@ int main() {
             "notes are Category::Note");
       check(hasMnemonic(s.sequence, "ProgramChange"), "instrument changes land as ProgramChange");
       check(hasMnemonic(s.sequence, "Volume"), "the computed GAIN value lands as Volume controls");
+
+      // S07/S08 ("all voices") expand to one control event per voice.  test.spc has one S05
+      // command; patch only that parameter in an in-memory copy and check the decoded fan-out.
+      const std::vector<std::uint8_t> needle{0x88u, 0x13u, 0x05u};
+      const auto found = std::search(bytes.begin() + 0x100, bytes.end(), needle.begin(), needle.end());
+      check(found != bytes.end(), "test.spc contains the S05 cell used for the all-voices check");
+      if (found != bytes.end()) {
+        const std::size_t parameterIndex = static_cast<std::size_t>(found - bytes.begin()) + 2u;
+        for (const std::uint8_t value : {std::uint8_t{7}, std::uint8_t{8}}) {
+          std::vector<std::uint8_t> patched = bytes;
+          patched[parameterIndex] = value;
+          const akseq::base::Result<SnesModSong> allSong = decodeSnesModSpc(patched);
+          check(allSong.ok(), "patched S0x module decodes");
+          if (!allSong.ok()) continue;
+          int onPerTrack[8] = {};
+          int offPerTrack[8] = {};
+          for (int tr = 0; tr < 8; ++tr) {
+            for (const auto& ev : allSong->sequence.tracks[static_cast<std::size_t>(tr)].events) {
+              if (ev.mnemonic == nullptr) continue;
+              if (std::string_view(ev.mnemonic) == "PitchModOn") ++onPerTrack[tr];
+              if (std::string_view(ev.mnemonic) == "PitchModOff") ++offPerTrack[tr];
+            }
+          }
+          bool allEight = true;
+          for (int tr = 0; tr < 8; ++tr) {
+            allEight = allEight &&
+                       (value == 7u ? onPerTrack[tr] > 0 : offPerTrack[tr] > 0);
+          }
+          check(allEight, value == 7u ? "S07 expands PMON-on to all eight voices"
+                                      : "S08 expands PMON-off to all eight voices");
+        }
+      }
     }
   }
 
@@ -390,6 +479,176 @@ int main() {
         const std::shared_ptr<const akseq::play::AkaoBank> bank =
             akseq::play::buildSnesModSpcBankForImport(bytes, song.value, nullptr, &detail);
         check(bank != nullptr && !bank->empty(), "sdrel.spc builds a playable bank: " + detail);
+        int noiseOn = 0;
+        int noiseOff = 0;
+        int noiseClock = 0;
+        for (const auto& trk : song->sequence.tracks) {
+          for (const auto& ev : trk.events) {
+            if (ev.mnemonic == nullptr) continue;
+            const std::string_view mn = ev.mnemonic;
+            if (mn == "NoiseOn") ++noiseOn;
+            else if (mn == "NoiseOff") ++noiseOff;
+            else if (mn == "NoiseClock") ++noiseClock;
+          }
+        }
+        std::printf("sdrel.spc events: NoiseOn=%d NoiseOff=%d NoiseClock=%d\n", noiseOn, noiseOff,
+                    noiseClock);
+        check(noiseOn > 0, "S09 lands a standard NoiseOn event (S09 enables NON on this channel)");
+        check(noiseClock > 0, "S1x/S2x noise frequency lands a standard NoiseClock event");
+        akseq::hub::DocumentProjectionOptions noiseOptions;
+        noiseOptions.sourceDriver = "snesmod";
+        const akseq::hub::DocumentProjectionResult noiseProjected =
+            akseq::hub::projectDocument(song->sequence, bank.get(), noiseOptions);
+        check(noiseProjected.projected, "sdrel hub projects");
+        check(noiseProjected.score.noise.has_value(), "sdrel carries a hub S-DSP noise state");
+        if (noiseProjected.score.noise.has_value()) {
+          const akseq::hub::HubNoiseState& noise = *noiseProjected.score.noise;
+          std::printf("sdrel.spc noise lane: mask %u (%zu point(s)), clock %u (%zu point(s))\n",
+                      unsigned(noise.voiceMask), noise.maskPoints.size(), unsigned(noise.clock),
+                      noise.clockPoints.size());
+          check(!noise.clockPoints.empty(), "the noise frequency command lands a clock point");
+        }
+        {
+          // S09 is the polarity gate.  The IT pattern has S09 on channel 4 at row 0, a note on
+          // channel 4 at row 3, and S2F..S21 over the following rows.  Our render must keep sounding
+          // noise-like energy after the note's own short envelope, as the spcplay reference does
+          // (its noise runs for the whole 186-second capture).  Reset the hub noise lane for the
+          // control render; the two renders must differ.
+          const akseq::base::Result<akseq::codec::snes::SpcFile> loaded =
+              akseq::codec::snes::loadSpc(bytes);
+          if (loaded.ok() && noiseProjected.score.noise.has_value() && bank != nullptr) {
+            akseq::play::SdspSessionRequest request;
+            request.plan.hubCarrier = &noiseProjected.score;
+            request.plan.bank = bank.get();
+            request.plan.sourceDriverId = "snesmod";
+            request.material.aram = loaded.value.aram;
+            request.material.directoryPage = song->probe.directoryPage;
+            request.material.dspRegisters.assign(loaded.value.dsp.begin(), loaded.value.dsp.end());
+            request.sampleRate = 44100.0;
+            request.targetDriverId = "snesmod";
+            akseq::play::SdspSessionBuild withNoise = akseq::play::buildSdspSession(request);
+            akseq::hub::HubScore withoutNoiseScore = noiseProjected.score;
+            withoutNoiseScore.noise.reset();
+            request.plan.hubCarrier = &withoutNoiseScore;
+            akseq::play::SdspSessionBuild withoutNoise = akseq::play::buildSdspSession(request);
+            check(withNoise.refusal.empty(), "sdrel noise session builds: " + withNoise.refusal);
+            check(withoutNoise.refusal.empty(),
+                  "sdrel no-noise control session builds: " + withoutNoise.refusal);
+            if (withNoise.renderer != nullptr && withoutNoise.renderer != nullptr) {
+              constexpr std::size_t kFrames = 44100u * 4u;
+              std::vector<float> leftA(kFrames, 0.0f), rightA(kFrames, 0.0f);
+              std::vector<float> leftB(kFrames, 0.0f), rightB(kFrames, 0.0f);
+              withNoise.renderer->render(leftA.data(), rightA.data(), kFrames);
+              withoutNoise.renderer->render(leftB.data(), rightB.data(), kFrames);
+              double diffEnergy = 0.0;
+              double tailEnergyA = 0.0;
+              const std::size_t tail = 44100u * 2u;
+              for (std::size_t i = 0; i < kFrames; ++i) {
+                const double dl = static_cast<double>(leftA[i] - leftB[i]);
+                const double dr = static_cast<double>(rightA[i] - rightB[i]);
+                diffEnergy += dl * dl + dr * dr;
+                if (i >= tail) {
+                  tailEnergyA += static_cast<double>(leftA[i]) * leftA[i] +
+                                 static_cast<double>(rightA[i]) * rightA[i];
+                }
+              }
+              const double diffRms = std::sqrt(diffEnergy / static_cast<double>(kFrames * 2u));
+              const double tailRmsA =
+                  std::sqrt(tailEnergyA / static_cast<double>((kFrames - tail) * 2u));
+              std::printf("sdrel noise render: difference RMS=%.6f, tail RMS=%.6f\n", diffRms,
+                          tailRmsA);
+              check(diffRms > 1e-4, "sdrel's S09 noise lane changes the native render");
+              check(tailRmsA > 1e-4, "sdrel's S09 noise remains audible after the short note tail");
+            }
+          }
+        }
+      }
+    }
+  }
+
+  {
+    // S-DSP NOISE GENERATOR, POSITIVE CASE: Lava Reef's Super SNESMOD driver enables NON on voices early
+    // (NoiseOn at tick 22) and sweeps FLG.NCK.  Render the same snapshot twice through the native session, with and
+    // without the hub noise lane; the noise lane must CHANGE the audio (a wiring that only decoded the
+    // events but never reached the engine would leave the two renders identical).
+    const std::vector<std::uint8_t> bytes =
+        readFile(corpus / "Completed" / "34_BOSS_SonicK_Lava_Reef_1.spc");
+    if (!bytes.empty()) {
+      const akseq::base::Result<SnesModSong> song = decodeSnesModSpc(bytes);
+      check(song.ok(), "Lava Reef decodes");
+      if (song.ok()) {
+        std::string detail;
+        const std::shared_ptr<const akseq::play::AkaoBank> bank =
+            akseq::play::buildSnesModSpcBankForImport(bytes, song.value, nullptr, &detail);
+        check(bank != nullptr && !bank->empty(), "Lava Reef builds a playable bank: " + detail);
+        akseq::hub::DocumentProjectionOptions options;
+        options.sourceDriver = "snesmod";
+        const akseq::hub::DocumentProjectionResult projected =
+            akseq::hub::projectDocument(song.value.sequence, bank.get(), options);
+        check(projected.projected, "Lava Reef projects into the hub");
+        check(projected.score.noise.has_value(), "Lava Reef carries a hub S-DSP noise state");
+        if (projected.score.noise.has_value()) {
+          const akseq::hub::HubNoiseState& noise = *projected.score.noise;
+          std::printf("Lava Reef noise lane: initial mask %u clock %u; %zu mask point(s), %zu clock point(s)",
+                      unsigned(noise.voiceMask), unsigned(noise.clock), noise.maskPoints.size(),
+                      noise.clockPoints.size());
+          if (!noise.maskPoints.empty()) {
+            std::printf(", first mask tick %d -> %u", noise.maskPoints.front().tick,
+                        unsigned(noise.maskPoints.front().voiceMask));
+          }
+          if (!noise.clockPoints.empty()) {
+            std::printf(", first clock tick %d -> %u", noise.clockPoints.front().tick,
+                        unsigned(noise.clockPoints.front().clock));
+          }
+          std::printf("\n");
+          check(!noise.maskPoints.empty(), "the song's NoiseOn commands land NON mask points");
+          check(!noise.clockPoints.empty(), "the song's noise clock commands land FLAG.NCK points");
+        }
+        const akseq::base::Result<akseq::codec::snes::SpcFile> loaded =
+            akseq::codec::snes::loadSpc(bytes);
+        if (loaded.ok() && bank != nullptr) {
+          akseq::play::SdspSessionRequest request;
+          request.plan.document = &song.value.sequence;
+          request.plan.bank = bank.get();
+          request.plan.sourceDriverId = "snesmod";
+          request.material.aram = loaded.value.aram;
+          request.material.directoryPage = song.value.probe.directoryPage;
+          request.material.dspRegisters.assign(loaded.value.dsp.begin(), loaded.value.dsp.end());
+          request.sampleRate = 44100.0;
+          request.targetDriverId = "snesmod";
+          const akseq::play::SdspSessionBuild withNoise = akseq::play::buildSdspSession(request);
+          check(withNoise.refusal.empty(), "Lava Reef noise session builds: " + withNoise.refusal);
+          akseq::hub::HubScore withoutNoiseScore = projected.score;
+          withoutNoiseScore.noise.reset();
+          akseq::play::SdspSessionRequest noNoiseRequest = request;
+          noNoiseRequest.plan.document = nullptr;
+          noNoiseRequest.plan.hubCarrier = &withoutNoiseScore;
+          const akseq::play::SdspSessionBuild withoutNoise =
+              akseq::play::buildSdspSession(noNoiseRequest);
+          check(withoutNoise.refusal.empty(),
+                "Lava Reef no-noise control session builds: " + withoutNoise.refusal);
+          if (withNoise.renderer != nullptr && withoutNoise.renderer != nullptr) {
+            constexpr std::size_t kFrames = 44100u * 8u;
+            std::vector<float> leftA(kFrames, 0.0f), rightA(kFrames, 0.0f);
+            std::vector<float> leftB(kFrames, 0.0f), rightB(kFrames, 0.0f);
+            withNoise.renderer->render(leftA.data(), rightA.data(), kFrames);
+            withoutNoise.renderer->render(leftB.data(), rightB.data(), kFrames);
+            double diffEnergy = 0.0;
+            float peakA = 0.0f, peakB = 0.0f;
+            for (std::size_t i = 0; i < kFrames; ++i) {
+              peakA = std::max(peakA, std::max(std::abs(leftA[i]), std::abs(rightA[i])));
+              peakB = std::max(peakB, std::max(std::abs(leftB[i]), std::abs(rightB[i])));
+              const double dl = static_cast<double>(leftA[i] - leftB[i]);
+              const double dr = static_cast<double>(rightA[i] - rightB[i]);
+              diffEnergy += dl * dl + dr * dr;
+            }
+            const double diffRms = std::sqrt(diffEnergy / static_cast<double>(kFrames * 2u));
+            std::printf("Lava Reef noise render: peak with=%.5f without=%.5f; difference RMS=%.6f\n",
+                        static_cast<double>(peakA), static_cast<double>(peakB), diffRms);
+            check(peakA > 0.0005f, "Lava Reef native render is audible");
+            check(diffRms > 1e-4, "the S-DSP noise generator changes the Lava Reef audio");
+          }
+        }
       }
     }
   }
@@ -412,6 +671,224 @@ int main() {
   }
 
   {
+    // S05-S08 (PMON): Sonic Boom's Super SNESMOD driver toggles the pitch-modulation register.  The
+    // native S-DSP engine used to read PMON only once from the all-zero snapshot, so these changes
+    // vanished.  The hub lane must carry the mask changes, and the engine must sound a different mix
+    // when the lane is present.
+    const std::vector<std::uint8_t> bytes =
+        readFile(corpus / "Completed" / "21_BOSS_SonicCD_Sonic_Boom.spc");
+    if (!bytes.empty()) {
+      const akseq::base::Result<SnesModSong> song = decodeSnesModSpc(bytes);
+      check(song.ok(), "Sonic Boom decodes");
+      if (song.ok()) {
+        int pmonEvents = 0;
+        for (std::size_t ti = 0; ti < song->sequence.tracks.size(); ++ti) {
+          for (const auto& ev : song->sequence.tracks[ti].events) {
+            if (ev.mnemonic == nullptr) continue;
+            const std::string_view mn = ev.mnemonic;
+            if (mn == "PitchModOn" || mn == "PitchModOff") {
+              ++pmonEvents;
+            }
+          }
+        }
+        check(pmonEvents > 0, "S05-S08 land PitchModOn/Off control events");
+        std::string detail;
+        const std::shared_ptr<const akseq::play::AkaoBank> bank =
+            akseq::play::buildSnesModSpcBankForImport(bytes, song.value, nullptr, &detail);
+        check(bank != nullptr && !bank->empty(), "Sonic Boom builds a playable bank: " + detail);
+        akseq::hub::DocumentProjectionOptions options;
+        options.sourceDriver = "snesmod";
+        const akseq::hub::DocumentProjectionResult projected =
+            akseq::hub::projectDocument(song->sequence, bank.get(), options);
+        check(projected.projected, "Sonic Boom projects into the hub");
+        if (projected.score.pitchModulation.has_value()) {
+          const akseq::hub::HubPitchModState& pmon = *projected.score.pitchModulation;
+          std::printf("Sonic Boom PMON lane: mask %u, %zu point(s)\n", unsigned(pmon.voiceMask),
+                      pmon.maskPoints.size());
+          check(!pmon.maskPoints.empty(), "S05-S08 become hub PMON mask points");
+          std::string jsonError;
+          const auto json = akseq::hub::hubScoreToJson(projected.score, &jsonError);
+          const auto reparsed = json ? akseq::hub::hubScoreFromJson(*json, &jsonError) : std::nullopt;
+          check(reparsed.has_value() && reparsed->pitchModulation.has_value() &&
+                    reparsed->pitchModulation->maskPoints.size() == pmon.maskPoints.size(),
+                "the hub PMON lane survives a hub JSON round trip");
+        } else {
+          check(false, "Sonic Boom carries a hub PMON state");
+        }
+        const akseq::base::Result<akseq::codec::snes::SpcFile> loaded =
+            akseq::codec::snes::loadSpc(bytes);
+        if (loaded.ok() && bank != nullptr) {
+          akseq::play::SdspSessionRequest request;
+          request.plan.hubCarrier = &projected.score;
+          request.plan.bank = bank.get();
+          request.plan.sourceDriverId = "snesmod";
+          request.material.aram = loaded.value.aram;
+          request.material.directoryPage = song->probe.directoryPage;
+          request.material.dspRegisters.assign(loaded.value.dsp.begin(), loaded.value.dsp.end());
+          request.sampleRate = 44100.0;
+          request.targetDriverId = "snesmod";
+          akseq::play::SdspSessionBuild withPmon = akseq::play::buildSdspSession(request);
+          akseq::hub::HubScore withoutPmonScore = projected.score;
+          withoutPmonScore.pitchModulation.reset();
+          request.plan.hubCarrier = &withoutPmonScore;
+          akseq::play::SdspSessionBuild withoutPmon = akseq::play::buildSdspSession(request);
+          check(withPmon.refusal.empty(), "Sonic Boom PMON session builds: " + withPmon.refusal);
+          check(withoutPmon.refusal.empty(),
+                "Sonic Boom no-PMON control session builds: " + withoutPmon.refusal);
+          if (withPmon.renderer != nullptr && withoutPmon.renderer != nullptr) {
+            constexpr std::size_t kFrames = 44100u * 8u;
+            std::vector<float> leftA(kFrames, 0.0f), rightA(kFrames, 0.0f);
+            std::vector<float> leftB(kFrames, 0.0f), rightB(kFrames, 0.0f);
+            withPmon.renderer->render(leftA.data(), rightA.data(), kFrames);
+            withoutPmon.renderer->render(leftB.data(), rightB.data(), kFrames);
+            double diffEnergy = 0.0;
+            for (std::size_t i = 0; i < kFrames; ++i) {
+              const double dl = static_cast<double>(leftA[i] - leftB[i]);
+              const double dr = static_cast<double>(rightA[i] - rightB[i]);
+              diffEnergy += dl * dl + dr * dr;
+            }
+            const double diffRms = std::sqrt(diffEnergy / static_cast<double>(kFrames * 2u));
+            std::printf("Sonic Boom PMON render: difference RMS=%.6f\n", diffRms);
+            check(diffRms > 1e-4, "the dynamic PMON lane changes the native render");
+          }
+        }
+      }
+    }
+  }
+
+  {
+    // SIGNED PITCH BASE: Act Clear has a sample whose C5Speed is below the 8363 Hz reference, so the
+    // driver stores its pitchBase as a negative 16-bit value (0xFF4E = -178).  Reading it as unsigned
+    // made c5Hz astronomically large and the bank row's unity key nonsense, which is how a whole
+    // instrument ends up "randomly" off pitch.  The bank row's unity key must stay in the playable
+    // range and its cents must remain a small correction.
+    const std::vector<std::uint8_t> bytes =
+        readFile(corpus / "Completed" / "06_BOSS_Sonic12_Act_Clear.spc");
+    if (!bytes.empty()) {
+      const akseq::base::Result<SnesModSong> song = decodeSnesModSpc(bytes);
+      check(song.ok(), "Act Clear decodes");
+      if (song.ok()) {
+        const auto& samples = song->samples;
+        const auto negIt = std::find_if(samples.begin(), samples.end(), [](const SnesModSample& sample) {
+          return sample.present && sample.pitchBase < 0;
+        });
+        check(negIt != samples.end(), "Act Clear carries a sample with a negative pitch base");
+        int instrumentForNegative = -1;
+        if (negIt != samples.end()) {
+          const int sampleIndex = static_cast<int>(negIt - samples.begin());
+          for (std::size_t i = 0; i < song->instruments.size(); ++i) {
+            if (song->instruments[i].present && song->instruments[i].sampleIndex == sampleIndex) {
+              instrumentForNegative = static_cast<int>(i);
+              break;
+            }
+          }
+        }
+        check(instrumentForNegative >= 0, "the negative-pitch sample is assigned to an instrument");
+        std::string detail;
+        const std::shared_ptr<const akseq::play::AkaoBank> bank =
+            akseq::play::buildSnesModSpcBankForImport(bytes, song.value, nullptr, &detail);
+        check(bank != nullptr && !bank->empty(), "Act Clear builds a playable bank: " + detail);
+        if (bank != nullptr) {
+          bool saneKeys = true;
+          for (std::size_t row = 0; row < bank->articulations.size(); ++row) {
+            const akseq::play::AkaoArticulation& art = bank->articulations[row];
+            if (art.unityKey < 0 || art.unityKey > 127 || std::abs(art.fineTuneCents) > 1200) {
+              saneKeys = false;
+              std::printf("Act Clear out-of-range row %zu: unityKey=%d fine=%d\n", row,
+                          int(art.unityKey), int(art.fineTuneCents));
+            }
+          }
+          check(saneKeys, "every Act Clear bank row has a sane unity key and fine tuning");
+          if (instrumentForNegative >= 0 &&
+              static_cast<std::size_t>(instrumentForNegative) < bank->programMap.size()) {
+            const std::int32_t row = bank->programMap[static_cast<std::size_t>(instrumentForNegative)];
+            check(row >= 0 && static_cast<std::size_t>(row) < bank->articulations.size(),
+                  "the negative-pitch instrument resolves to a bank row");
+            if (row >= 0 && static_cast<std::size_t>(row) < bank->articulations.size()) {
+              const akseq::play::AkaoArticulation& art =
+                  bank->articulations[static_cast<std::size_t>(row)];
+              std::printf("Act Clear negative-pitch row: unityKey=%d fineTuneCents=%d storedRate=%u\n",
+                          int(art.unityKey), int(art.fineTuneCents), unsigned(art.storedRateHz));
+              check(art.unityKey >= 90 && art.unityKey <= 106 && std::abs(art.fineTuneCents) < 300,
+                    "a negative pitch base maps to a playable unity key in the expected range");
+            }
+          }
+        }
+      }
+    }
+  }
+
+  {
+    // Gxx GLISSANDO: Drowning uses Gxy throughout.  Gxy is a per-tick pull of the persistent pitch
+    // toward the current note's base (the driver runs it only on ticks > 0), so a Glissando row must
+    // produce nonzero Tuning events and those must reach the hub as pitch slides.  Without the Gxy
+    // command implemented the decoder would emit only the initial zero tuning and the lane would be
+    // empty.
+    const std::vector<std::uint8_t> bytes =
+        readFile(corpus / "Completed" / "08_BOSS_Sonic12_Drowning.spc");
+    if (!bytes.empty()) {
+      const akseq::base::Result<SnesModSong> song = decodeSnesModSpc(bytes);
+      check(song.ok(), "Drowning decodes");
+      if (song.ok()) {
+        std::array<bool, 256> tempoBytes{};
+        for (const auto& trk : song->sequence.tracks) {
+          for (const auto& ev : trk.events) {
+            if (ev.category == akseq::codec::akao::Category::Tempo && ev.operandBytes >= 1) {
+              tempoBytes[ev.raw[0]] = true;
+            }
+          }
+        }
+        check(tempoBytes[0x80] && tempoBytes[0x83] && tempoBytes[0x94] && tempoBytes[0xAA] &&
+                  tempoBytes[0xB5],
+              "Drowning's T63/T83/T94/TAA/TB5 commands land the driver's tempo bytes");
+        std::size_t glissandoTrack = song->sequence.tracks.size();
+        std::size_t glissandoEvents = 0;
+        for (std::size_t ti = 0; ti < song->sequence.tracks.size(); ++ti) {
+          int count = 0;
+          for (const auto& ev : song->sequence.tracks[ti].events) {
+            if (ev.mnemonic != nullptr && std::string_view(ev.mnemonic) == "Glissando") ++count;
+          }
+          if (count > static_cast<int>(glissandoEvents)) {
+            glissandoEvents = static_cast<std::size_t>(count);
+            glissandoTrack = ti;
+          }
+        }
+        check(glissandoEvents > 0, "Drowning lands Glissando effect events");
+        if (glissandoTrack < song->sequence.tracks.size()) {
+          int nonzeroTuning = 0;
+          for (const auto& ev : song->sequence.tracks[glissandoTrack].events) {
+            if (ev.mnemonic == nullptr) continue;
+            const std::string_view mn = ev.mnemonic;
+            if (mn == "Tuning" && ev.operandBytes >= 2) {
+              const int value = static_cast<std::int16_t>(ev.raw[0] | (ev.raw[1] << 8));
+              if (value != 0) ++nonzeroTuning;
+            }
+          }
+          check(nonzeroTuning > 0,
+                "Gxy moves the persistent pitch and emits nonzero per-tick Tuning events");
+          std::string detail;
+          const std::shared_ptr<const akseq::play::AkaoBank> bank =
+              akseq::play::buildSnesModSpcBankForImport(bytes, song.value, nullptr, &detail);
+          check(bank != nullptr && !bank->empty(), "Drowning builds a playable bank: " + detail);
+          if (bank != nullptr) {
+            akseq::hub::DocumentProjectionOptions options;
+            options.sourceDriver = "snesmod";
+            const akseq::hub::DocumentProjectionResult projected =
+                akseq::hub::projectDocument(song->sequence, bank.get(), options);
+            check(projected.projected, "Drowning projects into the hub");
+            if (glissandoTrack < projected.score.tracks.size()) {
+              const auto& hubTrack = projected.score.tracks[glissandoTrack];
+              std::printf("Drowning glissando hub lane: track %zu has %zu pitch slide(s), %d nonzero tuning point(s)\n",
+                          glissandoTrack, hubTrack.slides.size(), nonzeroTuning);
+              check(hubTrack.slides.size() >= 2, "Gxy tuning reaches the hub pitch lane");
+            }
+          }
+        }
+      }
+    }
+  }
+
+  {
     // A REAL NON-S48 SONG ON THE NATIVE S-DSP PATH (the open path's normal route).
     const std::vector<std::uint8_t> bytes =
         readFile(corpus / "Completed" / "02_BOSS_Sonic1_Green_Hill.spc");
@@ -423,8 +900,88 @@ int main() {
         const std::shared_ptr<const akseq::play::AkaoBank> bank =
             akseq::play::buildSnesModSpcBankForImport(bytes, song.value, nullptr, &detail);
         check(bank != nullptr && !bank->empty(), "Green Hill builds a playable bank: " + detail);
+        {
+          akseq::hub::DocumentProjectionOptions debugOptions;
+          debugOptions.sourceDriver = "snesmod";
+          const akseq::hub::DocumentProjectionResult dbg =
+              akseq::hub::projectDocument(song.value.sequence, bank.get(), debugOptions);
+          if (dbg.projected && !dbg.score.tracks.empty()) {
+            check(dbg.score.tracks[0].slides.size() > 100,
+                  "Green Hill vibrato/arpeggio/slide tuning becomes hub pitch slides");
+            check(!dbg.score.tracks[0].notes.empty() &&
+                      std::abs(dbg.score.tracks[0].notes.front().pitch - 81.0) < 1e-6,
+                  "SNESMOD note pitch stays on its pattern key; transient tuning lives in the pitch lane");
+          }
+        }
         const akseq::base::Result<akseq::codec::snes::SpcFile> loaded =
             akseq::codec::snes::loadSpc(bytes);
+        // SAMPLE CONTENT CHECK: for every one-shot row, decode the SOURCE BRR from the snapshot and the
+        // bank's SPU-ADPCM row and compare them sample for sample. If the bank transcoder or the DIR-slot
+        // mapping were wrong, the waveform would be garbage even though the row count is right.
+        if (bank != nullptr) {
+          const akseq::base::Result<akseq::codec::snes::SpcFile> greenLoaded =
+              akseq::codec::snes::loadSpc(bytes);
+          if (greenLoaded.ok()) {
+            const std::uint32_t dirBase = static_cast<std::uint32_t>(song->probe.directoryPage) << 8;
+            const std::vector<std::uint8_t>& aram = greenLoaded.value.aram;
+            for (std::size_t row = 0; row < bank->articulations.size(); ++row) {
+              const akseq::play::AkaoArticulation& art = bank->articulations[row];
+              const std::size_t at = dirBase + 4u * art.sourceDirSlot;
+              if (at + 2u > aram.size()) continue;
+              const std::uint32_t start =
+                  static_cast<std::uint32_t>(aram[at]) | (static_cast<std::uint32_t>(aram[at + 1u]) << 8);
+              if (start >= aram.size()) continue;
+              const akseq::play::BrrStream src =
+                  akseq::play::decodeBrr(std::span<const std::uint8_t>(aram.data() + start, aram.size() - start));
+              const std::vector<std::int16_t> pcm = bankRowDecodedPcm(*bank, row);
+              // The loop rows may be resampled from the S-DSP's 32000 Hz to the stored rate; bring the
+              // source to the same rate with simple linear interpolation before comparing.
+              std::vector<std::int16_t> reference;
+              const double ratio = static_cast<double>(art.storedRateHz) / 32000.0;
+              if (std::abs(ratio - 1.0) < 1e-6) {
+                reference = src.pcm;
+              } else {
+                const std::size_t outN =
+                    static_cast<std::size_t>(std::ceil(static_cast<double>(src.pcm.size()) * ratio));
+                reference.resize(outN);
+                for (std::size_t i = 0; i < outN; ++i) {
+                  const double pos = static_cast<double>(i) / ratio;
+                  const std::size_t i0 = static_cast<std::size_t>(pos);
+                  if (i0 + 1 >= src.pcm.size()) {
+                    reference[i] = src.pcm.empty() ? 0 : src.pcm.back();
+                    continue;
+                  }
+                  const double f = pos - static_cast<double>(i0);
+                  reference[i] = static_cast<std::int16_t>(std::llround(
+                      (1.0 - f) * src.pcm[i0] + f * src.pcm[i0 + 1]));
+                }
+              }
+              const std::size_t n = std::min(reference.size(), pcm.size());
+              double sumA = 0, sumB = 0, sumAB = 0, sumAA = 0, sumBB = 0;
+              for (std::size_t i = 0; i < n; ++i) {
+                const double a = static_cast<double>(reference[i]);
+                const double b = static_cast<double>(pcm[i]);
+                sumA += a;
+                sumB += b;
+                sumAB += a * b;
+                sumAA += a * a;
+                sumBB += b * b;
+              }
+              const double meanA = n > 0 ? sumA / static_cast<double>(n) : 0.0;
+              const double meanB = n > 0 ? sumB / static_cast<double>(n) : 0.0;
+              const double cov = n > 0 ? sumAB / static_cast<double>(n) - meanA * meanB : 0.0;
+              const double varA = n > 0 ? sumAA / static_cast<double>(n) - meanA * meanA : 0.0;
+              const double varB = n > 0 ? sumBB / static_cast<double>(n) - meanB * meanB : 0.0;
+              const double corr = (varA > 0.0 && varB > 0.0) ? cov / std::sqrt(varA * varB) : 0.0;
+              std::printf("Green Hill row %zu: looped=%d storedRate=%u source BRR %zu samples, bank %zu "
+                          "samples, peak %d, corr %.4f\n",
+                          row, int(art.spuLoop != art.spuStart), art.storedRateHz, src.pcm.size(),
+                          pcm.size(), bankRowDecodedPeak(*bank, row), corr);
+              check(corr > 0.95, "Green Hill bank row " + std::to_string(row) +
+                                     " matches the source BRR sample (corr " + std::to_string(corr) + ")");
+            }
+          }
+        }
         if (bank != nullptr && loaded.ok()) {
           akseq::play::SdspSessionRequest request;
           request.plan.document = &song->sequence;
@@ -440,6 +997,7 @@ int main() {
           check(built.refusal.empty(), "Green Hill native S-DSP session builds: " + built.refusal);
           check(built.renderer != nullptr, "Green Hill native S-DSP renderer exists");
           if (built.renderer != nullptr) {
+            built.renderer->reset();
             std::vector<float> left(44100u * 2u, 0.0f);
             std::vector<float> right(44100u * 2u, 0.0f);
             built.renderer->render(left.data(), right.data(), left.size());
@@ -463,7 +1021,15 @@ int main() {
     // build a source-BRR bank.  The sweep reports the first file that fails rather than only a count.
     int swept = 0;
     int failed = 0;
+    std::size_t totalRows = 0;
+    std::size_t silentRows = 0;
+    std::size_t emptyRows = 0;
+    std::size_t outOfRangeTuning = 0;
+    int silentSongs = 0;
     std::string firstFailure;
+    std::string firstSilent;
+    std::string firstBadTuning;
+    std::string firstSilentSong;
     std::error_code ec;
     for (std::filesystem::recursive_directory_iterator it(corpus, ec), end;
          !ec && it != end; it.increment(ec)) {
@@ -487,12 +1053,94 @@ int main() {
         if (firstFailure.empty()) {
           firstFailure = it->path().filename().string() + ": " + detail;
         }
+        continue;
+      }
+      std::size_t mappedInstruments = 0;
+      for (std::int32_t row : bank->programMap) {
+        if (row >= 0) ++mappedInstruments;
+      }
+      (void)mappedInstruments;
+      // THE PLAYBACK SWEEP: the same two routes the application picks between. A bank that decodes
+      // correctly proves nothing if the song renders silence through the native engine or the bridge.
+      float playbackPeak = 0.0f;
+      int playbackPeakInt = 0;
+      if (song.value.wavetableCycleEnabled) {
+        akseq::codec::snes::SnesModTargetOptions bridgeOptions;
+        bridgeOptions.programMap = bank->programMap;
+        const akseq::codec::snes::SnesModTargetSong bridged =
+            akseq::codec::snes::snesModToAkao(song.value.sequence, bridgeOptions);
+        akseq::play::PlayerOptions options;
+        options.sampleRate = 44100;
+        options.bank = akseq::play::bankForBridgedAkao(*bank, false);
+        options.loop = true;
+        options.hardwareVoices = 8;
+        options.snesEchoFromModel = true;
+        options.pitchRange = akseq::play::PitchRange::WrapSnes;
+        akseq::play::Player player(bridged.sequence, options);
+        std::vector<std::int16_t> pcm(44100u * 2u * 2u, 0);
+        player.render(pcm.data(), 44100u * 2u);
+        for (std::int16_t sample : pcm) playbackPeakInt = std::max(playbackPeakInt, std::abs(static_cast<int>(sample)));
+      } else {
+        const akseq::base::Result<akseq::codec::snes::SpcFile> loaded =
+            akseq::codec::snes::loadSpc(bytes);
+        if (loaded.ok()) {
+          akseq::play::SdspSessionRequest request;
+          request.plan.document = &song.value.sequence;
+          request.plan.bank = bank.get();
+          request.plan.sourceDriverId = "snesmod";
+          request.plan.requireTempo = true;
+          request.material.aram = loaded.value.aram;
+          request.material.directoryPage = song.value.probe.directoryPage;
+          request.material.dspRegisters.assign(loaded.value.dsp.begin(), loaded.value.dsp.end());
+          request.sampleRate = 44100.0;
+          request.targetDriverId = "snesmod";
+          akseq::play::SdspSessionBuild built = akseq::play::buildSdspSession(request);
+          if (built.renderer != nullptr) {
+            std::vector<float> left(44100u * 2u, 0.0f);
+            std::vector<float> right(44100u * 2u, 0.0f);
+            built.renderer->render(left.data(), right.data(), left.size());
+            for (std::size_t i = 0; i < left.size(); ++i) {
+              playbackPeak = std::max(playbackPeak, std::max(std::abs(left[i]), std::abs(right[i])));
+            }
+          }
+        }
+      }
+      if (playbackPeak <= 0.0005f && playbackPeakInt <= 300) {
+        ++silentSongs;
+        if (firstSilentSong.empty()) firstSilentSong = it->path().filename().string();
+      }
+      for (std::size_t row = 0; row < bank->articulations.size(); ++row) {
+        ++totalRows;
+        if (bankRowDecodedPeak(*bank, row) == 0) {
+          ++silentRows;
+          if (firstSilent.empty()) {
+            firstSilent = it->path().filename().string() + " row " + std::to_string(row) + " (" +
+                          bank->nameForArticulation(row) + ")";
+          }
+        }
+        if (bank->articulations[row].spuStart >= bank->spuDest + bank->samples.size()) ++emptyRows;
+        const akseq::play::AkaoArticulation& art = bank->articulations[row];
+        if (art.unityKey < 0 || art.unityKey > 127 || std::abs(art.fineTuneCents) > 1200) {
+          ++outOfRangeTuning;
+          if (firstBadTuning.empty()) {
+            firstBadTuning = it->path().filename().string() + " row " + std::to_string(row) +
+                             " unityKey=" + std::to_string(int(art.unityKey)) +
+                             " fine=" + std::to_string(int(art.fineTuneCents));
+          }
+        }
       }
     }
-    std::printf("corpus sweep: %d SPC(s), %d failure(s)%s%s\n", swept, failed,
-                firstFailure.empty() ? "" : "; first: ", firstFailure.c_str());
+    std::printf("corpus sweep: %d SPC(s), %d failure(s), %zu bank row(s), %zu silent row(s), "
+                "%zu out-of-range row(s), %zu out-of-range tuning row(s), %d silent song(s)%s%s%s%s%s%s%s%s\n",
+                swept, failed, totalRows, silentRows, emptyRows, outOfRangeTuning, silentSongs,
+                firstFailure.empty() ? "" : "; first: ", firstFailure.c_str(),
+                firstSilent.empty() ? "" : "; first silent row: ", firstSilent.c_str(),
+                firstSilentSong.empty() ? "" : "; first silent song: ", firstSilentSong.c_str(),
+                firstBadTuning.empty() ? "" : "; first out-of-range tuning: ", firstBadTuning.c_str());
     check(swept >= 4, "the fixture directory holds the expected SNESMOD SPC corpora");
     check(failed == 0, "every SNESMOD SPC decodes and builds a bank");
+    check(outOfRangeTuning == 0,
+          "every SNESMOD bank row has an in-range unity key and fine tuning (signed pitch base)");
   }
 
   {

@@ -84,6 +84,8 @@ struct HubSchedule {
   // The source's velocity-to-gain law, carried from the hub: true = square HubNote::velocity before gain.
   bool velocitySquared = false;
   std::optional<hub::HubEchoState> echo;
+  std::optional<hub::HubNoiseState> noise;
+  std::optional<hub::HubPitchModState> pitchModulation;
   std::vector<ScheduleTrack> tracks;
   // THE MATERIAL the engine must sound: instruments/samples in the hub's own identities and SOURCE encodings
   // (`HubSample::encoding`). A renderer decodes the encodings it can sound and converts only what it cannot

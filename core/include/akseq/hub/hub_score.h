@@ -315,6 +315,50 @@ struct HubEchoState {
   std::vector<HubEchoVolumePoint> volumePoints;
 };
 
+// THE S-DSP NOISE GENERATOR STATE (docs/254, the Super SNESMOD driver).
+//
+// One 15-bit LFSR is shared by all eight voices; NON ($3D) selects which voices output it instead of their
+// BRR sample, and FLG.NCK ($6C bits 0..4) gives the one clock.  The SNESMOD Snapshots store no live DSP
+// registers (their block is all zeros), so the state is driven only by the decoded commands:
+//   S09       noise ON for the current voice    (NON bit set)
+//   S0A       noise OFF for the current voice   (NON bit clear)
+//   S0B/S0C   noise ON / OFF for all voices     (NON = $FF / $00)
+//   S1x/S2x   noise clock x / x+16              (FLG.NCK)
+// The voice mask bits are the S-DSP voice slots, which for the fixed-slot S-DSP session are the plan
+// track ids.  An absent state means the source stated no noise routing (every other family).
+struct HubNoiseMaskPoint {
+  std::int32_t tick = 0;
+  std::uint8_t voiceMask = 0;
+};
+struct HubNoiseClockPoint {
+  std::int32_t tick = 0;
+  std::uint8_t clock = 0;  // FLG.NCK, 0..31
+};
+struct HubNoiseState {
+  std::uint8_t voiceMask = 0;  // initial NON
+  std::uint8_t clock = 0;      // initial FLG.NCK (0 = generator stopped)
+  std::vector<HubNoiseMaskPoint> maskPoints;
+  std::vector<HubNoiseClockPoint> clockPoints;
+};
+
+// THE S-DSP PMON ROUTING STATE (docs/254, Super SNESMOD S05-S08).
+//
+// PMON ($2D) is one bit per voice: bit v makes voice v's pitch follow voice v-1's output (bit 0 is
+// ignored).  The SNESMOD snapshots store no live DSP registers, so S05-S08 are the only source:
+//   S05       PMON ON for the current voice     (bit set)
+//   S06       PMON OFF for the current voice    (bit clear)
+//   S07/S08   PMON ON / OFF for all voices      (PMON = $FF / $00)
+// The bits are the fixed S-DSP voice slots, the same voice ids as the noise state.  Absent = the source
+// stated no pitch-modulation routing.
+struct HubPitchModMaskPoint {
+  std::int32_t tick = 0;
+  std::uint8_t voiceMask = 0;
+};
+struct HubPitchModState {
+  std::uint8_t voiceMask = 0;  // initial PMON
+  std::vector<HubPitchModMaskPoint> maskPoints;
+};
+
 struct HubScore {
   int schemaVersion = kHubSchemaVersion;
   HubProvenance provenance;
@@ -325,6 +369,10 @@ struct HubScore {
   // the velocity into a voice gain. False = linear (Conker's compact engine and every other source's default).
   bool velocitySquared = false;
   std::optional<HubEchoState> echo;  // null when the source has no S-DSP echo (every PlayStation source)
+  // null when the source states no S-DSP noise routing (every family except SNESMOD today)
+  std::optional<HubNoiseState> noise;
+  // null when the source states no S-DSP PMON routing
+  std::optional<HubPitchModState> pitchModulation;
   std::vector<HubTrack> tracks;
   std::vector<HubInstrument> instruments;
   std::vector<HubSample> samples;

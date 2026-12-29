@@ -572,6 +572,34 @@ class SdspEngine {
   chip::SnesEcho echo_{};
   chip::snes::SdspNoise noise_{};
   double noiseClock_ = 0.0;  // host-rate accumulator for the 32 kHz noise clock
+  // THE S-DSP NOISE ROUTING LANE (HubNoiseState, docs/254): NON (per-voice mask) and FLG.NCK (the one
+  // shared rate).  The snapshot's captured registers are only the initial state; a source whose DSP
+  // block was not captured (SNESMOD) drives both from the decoded commands instead.
+  struct NoiseMaskEvent {
+    std::uint64_t frame = 0;
+    std::uint8_t mask = 0;
+  };
+  struct NoiseClockEvent {
+    std::uint64_t frame = 0;
+    int clock = 0;
+  };
+  std::vector<NoiseMaskEvent> noiseMaskEvents_;
+  std::vector<NoiseClockEvent> noiseClockEvents_;
+  std::size_t nextNoiseMask_ = 0;
+  std::size_t nextNoiseClock_ = 0;
+  std::uint8_t noiseMask_ = 0;
+  std::uint8_t initialNoiseMask_ = 0;
+  int initialNoiseClock_ = 0;
+  // THE S-DSP PMON ROUTING LANE (HubPitchModState, docs/254): S05-S08 set/clear PMON's per-voice mask.
+  // A snapshot's captured PMON is the initial state; SNESMOD's all-zero DSP block supplies the lane.
+  struct PitchModMaskEvent {
+    std::uint64_t frame = 0;
+    std::uint8_t mask = 0;
+  };
+  std::vector<PitchModMaskEvent> pitchModMaskEvents_;
+  std::size_t nextPitchModMask_ = 0;
+  std::uint8_t pitchModMask_ = 0;
+  std::uint8_t initialPitchModMask_ = 0;
   bool echoConfigured_ = false;
   bool planEchoEnabled_ = false;  // the plan's own FLG echo-write enable, restored when solo/bypass let go
   double echoWetEnergy_ = 0.0;

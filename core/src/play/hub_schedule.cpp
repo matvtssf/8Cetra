@@ -37,6 +37,8 @@ HubSchedule scheduleFromHub(const akseq::hub::HubScore& score) {
   schedule.meterMap = score.timing.meterMap;
   schedule.loop = score.timing.loop;
   schedule.echo = score.echo;
+  schedule.noise = score.noise;
+  schedule.pitchModulation = score.pitchModulation;
   schedule.instruments = score.instruments;
   schedule.samples = score.samples;
   // Instrument kind by id, built once: a note's percussion flag follows the instrument its program resolved to.

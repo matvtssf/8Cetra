@@ -20222,6 +20222,27 @@ static std::string spcPreviewSourceId(const std::filesystem::path& path) {
   return {};
 }
 
+// THE S-DSP SAMPLE DIRECTORY PAGE OF A SNAPSHOT.
+//
+// The `.spc` header carries the DSP register block, but the SNESMOD converter writes that block as
+// ALL ZEROS: its driver sets DIR (and the other DSP registers) itself when it boots.  Reading
+// `dsp[0x5D]` then yields page 0, which is not a valid DIR table - every bank row's named DIR slot
+// resolved to a zero start address and the engine walked the zero page to the first byte with bit 0
+// set, playing one garbage BRR stream for every sample (the "buzzing" report, 2026-12-28).  The
+// SNESMOD probe already states the true page (2 unless the snapshot's own DIR is non-zero); use that
+// fallback whenever the captured DIR is zero.  Every other family's snapshot has a real DIR register,
+// so this leaves their material unchanged.
+static int sdspDirectoryPageForSnapshot(std::span<const std::uint8_t> aram,
+                                        std::span<const std::uint8_t> dsp) {
+  int page = dsp.size() > 0x5Du ? static_cast<int>(dsp[0x5Du]) : 0;
+  if (page == 0) {
+    const akseq::codec::snes::SnesModProbe snesmod =
+        akseq::codec::snes::probeSnesModSpc(aram, dsp);
+    if (snesmod.isSnesMod) page = static_cast<int>(snesmod.directoryPage);
+  }
+  return page;
+}
+
 bool MainWindow::startSdspPreviewEngine(const akseq::codec::akao::Sequence& sequence,
                                         const std::shared_ptr<const akseq::play::AkaoBank>& bank,
                                         const std::string& sourceDriverId,
@@ -20245,7 +20266,8 @@ bool MainWindow::startSdspPreviewEngine(const akseq::codec::akao::Sequence& sequ
   request.plan.sourceDriverId = sourceDriverId;
   request.plan.requireTempo = true;
   request.material.aram.assign(snapshot.value.aram().begin(), snapshot.value.aram().end());
-  request.material.directoryPage = static_cast<int>(snapshot.value.dspReg(0x5D));
+  request.material.directoryPage =
+      sdspDirectoryPageForSnapshot(snapshot.value.aram(), snapshot.value.dsp());
   request.material.dspRegisters.assign(snapshot.value.dsp().begin(), snapshot.value.dsp().end());
   request.sampleRate = sampleRate;
   akseq::play::SdspSessionBuild built = akseq::play::buildSdspSession(request);
@@ -30233,7 +30255,7 @@ bool MainWindow::captureSdspMaterialFromSnapshot(std::span<const std::uint8_t> b
   if (!loaded.ok()) return false;
   const akseq::codec::snes::SpcFile& spc = loaded.value;
   playback_.setSdspMaterial(std::vector<std::uint8_t>(spc.aram.begin(), spc.aram.end()),
-                            static_cast<int>(spc.dsp[0x5D]),
+                            sdspDirectoryPageForSnapshot(spc.aram, spc.dsp),
                             std::vector<std::uint8_t>(spc.dsp.begin(), spc.dsp.end()));
   return true;
 }

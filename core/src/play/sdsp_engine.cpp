@@ -505,9 +505,55 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   }
 
   // ---- the echo output stage: the hub's S-DSP state -> the chip unit -------------------------------------
+  // THE NOISE ROUTING LANE (docs/254).  A snapshot's captured NON/FLG are the initial state for every
+  // family; a source whose DSP block was not captured (SNESMOD's all-zero block) states the routing in
+  // its command stream, so the hub's lane supplies both the initial value and the mid-song changes.
+  initialNoiseMask_ = config_.noiseMask;
+  initialNoiseClock_ = config_.noiseRate;
+  noiseMaskEvents_.clear();
+  noiseClockEvents_.clear();
+  nextNoiseMask_ = 0;
+  nextNoiseClock_ = 0;
+  if (schedule_.noise.has_value()) {
+    const hub::HubNoiseState& noiseState = *schedule_.noise;
+    initialNoiseMask_ = noiseState.voiceMask;
+    initialNoiseClock_ = static_cast<int>(noiseState.clock) & 0x1F;
+    noiseMaskEvents_.reserve(noiseState.maskPoints.size());
+    for (const hub::HubNoiseMaskPoint& point : noiseState.maskPoints) {
+      noiseMaskEvents_.push_back(NoiseMaskEvent{frameAtTick(point.tick), point.voiceMask});
+    }
+    noiseClockEvents_.reserve(noiseState.clockPoints.size());
+    for (const hub::HubNoiseClockPoint& point : noiseState.clockPoints) {
+      noiseClockEvents_.push_back(
+          NoiseClockEvent{frameAtTick(point.tick), static_cast<int>(point.clock) & 0x1F});
+    }
+    std::stable_sort(noiseMaskEvents_.begin(), noiseMaskEvents_.end(),
+                     [](const NoiseMaskEvent& a, const NoiseMaskEvent& b) { return a.frame < b.frame; });
+    std::stable_sort(noiseClockEvents_.begin(), noiseClockEvents_.end(),
+                     [](const NoiseClockEvent& a, const NoiseClockEvent& b) { return a.frame < b.frame; });
+  }
+  noiseMask_ = initialNoiseMask_;
   noise_.reset();
-  noise_.configure(config_.noiseRate);
+  noise_.configure(initialNoiseClock_);
   noiseClock_ = 0.0;
+  // THE PITCH-MODULATION ROUTING LANE (docs/254): PMON is one bit per voice; bit 0 is ignored.
+  initialPitchModMask_ = static_cast<std::uint8_t>(config_.pitchModulationMask & 0xFEu);
+  pitchModMaskEvents_.clear();
+  nextPitchModMask_ = 0;
+  if (schedule_.pitchModulation.has_value()) {
+    const hub::HubPitchModState& pmon = *schedule_.pitchModulation;
+    initialPitchModMask_ = static_cast<std::uint8_t>(pmon.voiceMask & 0xFEu);
+    pitchModMaskEvents_.reserve(pmon.maskPoints.size());
+    for (const hub::HubPitchModMaskPoint& point : pmon.maskPoints) {
+      pitchModMaskEvents_.push_back(
+          PitchModMaskEvent{frameAtTick(point.tick), static_cast<std::uint8_t>(point.voiceMask & 0xFEu)});
+    }
+    std::stable_sort(pitchModMaskEvents_.begin(), pitchModMaskEvents_.end(),
+                     [](const PitchModMaskEvent& a, const PitchModMaskEvent& b) {
+                       return a.frame < b.frame;
+                     });
+  }
+  pitchModMask_ = initialPitchModMask_;
   echoConfigured_ = false;
   dryGain_ = 1.0;
   echoRoutingMask_ = 0;
@@ -989,9 +1035,14 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
 
 void SdspEngine::reset() noexcept {
   for (Voice& voice : voices_) voice = Voice{};
+  noiseMask_ = initialNoiseMask_;
   noise_.reset();
-  noise_.configure(config_.noiseRate);
+  noise_.configure(initialNoiseClock_);
   noiseClock_ = 0.0;
+  nextNoiseMask_ = 0;
+  nextNoiseClock_ = 0;
+  pitchModMask_ = initialPitchModMask_;
+  nextPitchModMask_ = 0;
   nextNoteOn_ = 0;
   nextNoteOff_ = 0;
   nextControl_ = 0;
@@ -1511,6 +1562,24 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
     echo_.setVolumeFromDepth(static_cast<std::uint16_t>(std::llround(scaled)));
     ++nextEchoVolume_;
   }
+  // THE NOISE ROUTING LANE (docs/254): NON's per-voice mask and FLG.NCK's one shared clock.  The mask is
+  // read per voice in the render loop; the clock reconfigures the one generator, which is the hardware's
+  // chip-wide register (changing it while a noise voice sounds takes effect on the next sample).
+  while (nextNoiseMask_ < noiseMaskEvents_.size() &&
+         noiseMaskEvents_[nextNoiseMask_].frame <= frameLimit) {
+    noiseMask_ = noiseMaskEvents_[nextNoiseMask_].mask;
+    ++nextNoiseMask_;
+  }
+  while (nextNoiseClock_ < noiseClockEvents_.size() &&
+         noiseClockEvents_[nextNoiseClock_].frame <= frameLimit) {
+    noise_.configure(noiseClockEvents_[nextNoiseClock_].clock);
+    ++nextNoiseClock_;
+  }
+  while (nextPitchModMask_ < pitchModMaskEvents_.size() &&
+         pitchModMaskEvents_[nextPitchModMask_].frame <= frameLimit) {
+    pitchModMask_ = pitchModMaskEvents_[nextPitchModMask_].mask;
+    ++nextPitchModMask_;
+  }
   // THE PITCH-SLIDE LANE: a lane point sets the semitone delta for every sounding voice of its track (and every
   // note that starts later inherits it through `trackPitchDelta_` in render).
   while (nextPitchSlide_ < pitchSlideEvents_.size() &&
@@ -1984,7 +2053,7 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       // PMON: Step' = (Step * ((OUTX(x-1) SAR 4) + 0x400)) SAR 10, with Step in the chip's 14-bit pitch domain.
       // The previous voice's OUTX is this frame's already-rendered output, as the hardware's signal path shows.
       double step = voice.step;
-      if (slot > 0 && slot < outx.size() && (config_.pitchModulationMask & (1u << slot)) != 0u) {
+      if (slot > 0 && slot < outx.size() && (pitchModMask_ & (1u << slot)) != 0u) {
         const int outxPrev = static_cast<int>(std::clamp(outx[slot - 1], -1.0f, 1.0f) * 16384.0f);
         // SAR 4 on a signed value floors toward negative infinity, which is what an arithmetic shift does.
         const int shifted = outxPrev >= 0 ? (outxPrev >> 4) : -(((-outxPrev) + 15) >> 4);
@@ -2063,7 +2132,7 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       if (!renderSample(voice, &value)) continue;
       // NON: the voice still keeps its BRR cursor running (so an End+Mute block still ends it, as the hardware note
       // says), but the sample going into the envelope is the shared noise generator's 15-bit level instead.
-      if (slot < 32 && (config_.noiseMask & (1u << slot)) != 0u) {
+      if (slot < 32 && (noiseMask_ & (1u << slot)) != 0u) {
         value = static_cast<float>(noise_.level() / 16384.0);
       }
       // THE CUTOFF IS NOT RE-DERIVED PER SAMPLE, because the driver does not: `__n_cspRefreshFilter` recomputes
