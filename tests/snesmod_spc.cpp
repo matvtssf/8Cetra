@@ -5,8 +5,11 @@
 
 #include "akseq/codec/snes/snesmod_spc.h"
 #include "akseq/codec/snes/snesmod_to_akao.h"
+#include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/hub/document.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/player.h"
+#include "akseq/play/session_build.h"
 
 #include <algorithm>
 #include <cmath>
@@ -110,6 +113,10 @@ int main() {
         check(s.echo.enableMask == 0x03u, "firtest header EON is channels 0 and 1");
         check(hasMnemonic(s.sequence, "SetZMode"), "firtest's S99/S97 ZMODE commands are preserved");
         check(hasMnemonic(s.sequence, "MasterVolume"), "firtest's ZMODE master-volume command lands");
+        std::string detail;
+        const std::shared_ptr<const akseq::play::AkaoBank> bank =
+            akseq::play::buildSnesModSpcBankForImport(bytes, s, nullptr, &detail);
+        check(bank != nullptr && !bank->empty(), "firtest builds a playable bank: " + detail);
       }
     }
   }
@@ -248,6 +255,28 @@ int main() {
                 "bridge emits ProgramChange / Expression / Pan / Tempo");
           check(sawPwmProgram, "bridge routes an S48 instrument to the PWM pulse row");
 
+          // THE PLAYER PATH MUST ACTUALLY SOUND.  The user reported "no sound upon playback" while the
+          // samples auditioned: render the bridged sequence against the bridged bank and demand a non-zero
+          // signal, so a silent bridge (wrong program map, all-zero Volume lane, missing notes) fails here.
+          {
+            const std::shared_ptr<const akseq::play::AkaoBank> playerBank =
+                akseq::play::bankForBridgedAkao(*bank, false);
+            akseq::play::PlayerOptions options;
+            options.sampleRate = 44100;
+            options.bank = playerBank;
+            options.loop = true;
+            options.hardwareVoices = 8;
+            options.snesEchoFromModel = true;
+            options.pitchRange = akseq::play::PitchRange::WrapSnes;
+            akseq::play::Player player(bridged.sequence, options);
+            std::vector<std::int16_t> pcm(44100u * 2u * 2u, 0);
+            player.render(pcm.data(), 44100u * 2u);
+            std::int32_t peak = 0;
+            for (std::int16_t sample : pcm) peak = std::max(peak, std::abs(static_cast<int>(sample)));
+            std::printf("Sandopolis Player render peak: %d\n", static_cast<int>(peak));
+            check(peak > 300, "bridged SNESMOD Player render is audible (not silent)");
+          }
+
           // A SYNTHETIC ADSR / ECHO MZ COMMAND SEQUENCE: M80-FF and Zxx must produce hub ADSR lanes from the
           // raw S-DSP registers, EchoVolume must produce an EVOL automation point, and EchoOn must reach
           // the per-track ReverbSend lane.
@@ -378,6 +407,53 @@ int main() {
                     song->sequence.noteCount, int(song->hasAdsrCommands), int(song->hasEchoCommands));
         check(song->hasAdsrCommands, "Mystic Cave's Zxx ADSR2 commands are recognised");
         check(hasMnemonic(song->sequence, "Adsr2"), "Zxx lands an Adsr2 control event");
+      }
+    }
+  }
+
+  {
+    // A REAL NON-S48 SONG ON THE NATIVE S-DSP PATH (the open path's normal route).
+    const std::vector<std::uint8_t> bytes =
+        readFile(corpus / "Completed" / "02_BOSS_Sonic1_Green_Hill.spc");
+    if (!bytes.empty()) {
+      const akseq::base::Result<SnesModSong> song = decodeSnesModSpc(bytes);
+      check(song.ok(), "Sonic 1 Green Hill decodes");
+      if (song.ok()) {
+        std::string detail;
+        const std::shared_ptr<const akseq::play::AkaoBank> bank =
+            akseq::play::buildSnesModSpcBankForImport(bytes, song.value, nullptr, &detail);
+        check(bank != nullptr && !bank->empty(), "Green Hill builds a playable bank: " + detail);
+        const akseq::base::Result<akseq::codec::snes::SpcFile> loaded =
+            akseq::codec::snes::loadSpc(bytes);
+        if (bank != nullptr && loaded.ok()) {
+          akseq::play::SdspSessionRequest request;
+          request.plan.document = &song->sequence;
+          request.plan.bank = bank.get();
+          request.plan.sourceDriverId = "snesmod";
+          request.plan.requireTempo = true;
+          request.material.aram = loaded.value.aram;
+          request.material.directoryPage = song->probe.directoryPage;
+          request.material.dspRegisters.assign(loaded.value.dsp.begin(), loaded.value.dsp.end());
+          request.sampleRate = 44100.0;
+          request.targetDriverId = "snesmod";
+          akseq::play::SdspSessionBuild built = akseq::play::buildSdspSession(request);
+          check(built.refusal.empty(), "Green Hill native S-DSP session builds: " + built.refusal);
+          check(built.renderer != nullptr, "Green Hill native S-DSP renderer exists");
+          if (built.renderer != nullptr) {
+            std::vector<float> left(44100u * 2u, 0.0f);
+            std::vector<float> right(44100u * 2u, 0.0f);
+            built.renderer->render(left.data(), right.data(), left.size());
+            float peak = 0.0f;
+            for (std::size_t i = 0; i < left.size(); ++i) {
+              peak = std::max(peak, std::max(std::abs(left[i]), std::abs(right[i])));
+            }
+            std::printf("Green Hill native S-DSP render peak: %.5f (notes %zu, with sample %zu, "
+                        "sample rows %zu, resolved %zu)\n",
+                        static_cast<double>(peak), built.planNotes, built.planNotesWithSample,
+                        built.sampleRows, built.dirSamples);
+            check(peak > 0.0005f, "Green Hill native S-DSP render is audible (not silent)");
+          }
+        }
       }
     }
   }

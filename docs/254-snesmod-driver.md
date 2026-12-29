@@ -224,7 +224,14 @@ raw ADSR field opcodes (`0xAD..0xBF`) and `0xC0` for coarse pitch-slide tuning.
 
 The application was run on `33_BOSS_SonicK_Sandopolis_1.spc` (872 drawn notes, 8 tracks, engine
 fallback named for the PWM row) and on `firtest.spc` (native S-DSP material resolved, 9 notes, no
-engine refusal).
+engine refusal).  A real non-S48 song (`02_BOSS_Sonic1_Green_Hill.spc`) renders through the native
+S-DSP session with peak 0.726, and Sandopolis's bridged Player renders with peak 9278; the live
+app snapshot during Sandopolis playback shows nonzero sounding-voice masks.
+
+The Song List preview is wired through `previewSpcBytesCore` with the same decode/bank/native-engine
+or bridge split as Open.  `--folder ... --preview-song` was verified for a normal SNESMOD row and
+for the S48 Sandopolis row (preview playing, VU-strip feed PASS); the Song List driver detection
+also reports `snesmod` instead of falling through to the V4/V5 probes.
 
 ## Known limits
 

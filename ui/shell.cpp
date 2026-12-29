@@ -20061,6 +20061,7 @@ void MainWindow::applyPreviewOutputTarget(
       case akseq::config::AkaoVersion::NinSpcSpc700:
       case akseq::config::AkaoVersion::SuzukiSnes:
       case akseq::config::AkaoVersion::LufiaSnes:
+      case akseq::config::AkaoVersion::SnesMod:
         // JOINED 2026-11-07: the Suzuki drivers' own code carries the S-DSP echo (the $FC
         // handler writes EDL/ESA/EFB/EVOL; $FA/$FB write EON) and the 14-bit pitch register
         // (ui/playback.cpp has the measured facts). An sd3/smrpg target plays the snapshot's
@@ -20912,6 +20913,46 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
       options.image = flattened_;
       options.loop = true;
       applyPreviewOutputTarget(options, targetDriver);
+      auto player = std::make_unique<akseq::play::Player>(sequence, options);
+      playback_.playSandbox(std::move(player));
+      previewPlaying_ = true;
+      if (transport_ != nullptr) transport_->setHasSong(false);
+      songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+      if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+      return true;
+    }
+  }
+  // ---- A SNESMOD SNAPSHOT PREVIEWS THROUGH ITS OWN READER AND BANK (docs/254) ------------------------
+  // The preview is the same decode -> source bank -> bridge/engine split the open path uses: non-S48 songs
+  // first try the native S-DSP preview engine through the hub projection; S48 wavetable songs use the
+  // bridged Player so the bank's Chrono Trigger-style PwmPulse animation sounds in the audition.
+  {
+    const snes::SnesModProbe snesmod = snes::probeSnesModSpc(spc.value.aram, spc.value.dsp);
+    if (snesmod.isSnesMod) {
+      base::Result<snes::SnesModSong> decoded = snes::decodeSnesModSpc(bytes);
+      if (!decoded.ok()) return false;
+      snes::SnesModSong song = std::move(decoded.value);
+      std::vector<std::int32_t> programMap;
+      bank = akseq::play::buildSnesModSpcBankForImport(bytes, song, &programMap, &bankDetail);
+      if (bank == nullptr || bank->empty()) return false;
+      if (!song.wavetableCycleEnabled &&
+          startSdspPreviewEngine(song.sequence, bank, "snesmod", bytes, sampleRate)) {
+        return true;
+      }
+      snes::SnesModTargetOptions bridge;
+      bridge.programMap = std::move(programMap);
+      snes::SnesModTargetSong bridged = snes::snesModToAkao(song.sequence, bridge);
+      if (bridged.sequence.tracks.empty()) return false;
+      sequence = std::move(bridged.sequence);
+      akseq::play::PlayerOptions options;
+      options.sampleRate = sampleRate;
+      options.bank = bank;
+      options.image = flattened_;
+      options.loop = true;
+      applyPreviewOutputTarget(options, targetDriver, /*sourceIsSnesNative=*/true);
+      const std::string previewTargetId =
+          targetDriver != nullptr ? std::string(targetDriver->id) : previewTargetDriverId_;
+      applySourcePitchPolicy(options, previewTargetId, "snesmod");
       auto player = std::make_unique<akseq::play::Player>(sequence, options);
       playback_.playSandbox(std::move(player));
       previewPlaying_ = true;

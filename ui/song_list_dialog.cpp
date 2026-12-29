@@ -24,6 +24,7 @@
 #include "akseq/codec/snes/lufia_spc.h"        // probeLufiaSpc: Lufia 1/2 folder rows
 #include "akseq/codec/snes/konami_spc.h"       // probeKonamiSnesSpc: Konami V1-V6 folder rows (docs/252)
 #include "akseq/codec/snes/mmx2_spc.h"         // probeMmx2Spc: Mega Man X2 folder rows (docs/237)
+#include "akseq/codec/snes/snesmod_spc.h"     // probeSnesModSpc: SNESMOD Impulse Tracker SPC rows (docs/254)
 #include "akseq/config/driver.h"
 #include "akseq/driver/driver_repository.h"
 #include "akseq/driver/registry.h"  // outputDrivers(): the writer list is the plugin registry's, not a literal
@@ -1240,6 +1241,12 @@ void SongListDialog::onRowChanged(int row) {
               const auto konami = akseq::codec::snes::probeKonamiSnesSpc(aram, spc.value.dsp);
               if (konami.isKonami) {
                 sourceId = "konamisnes";
+              }
+            }
+            if (sourceId.empty()) {
+              const auto snesmod = akseq::codec::snes::probeSnesModSpc(aram, spc.value.dsp);
+              if (snesmod.isSnesMod) {
+                sourceId = "snesmod";
               }
             }
             if (sourceId.empty()) {
