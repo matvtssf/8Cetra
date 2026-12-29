@@ -3,6 +3,7 @@
 
 #include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/snes/ninspc_to_akao.h"  // ninSpcTempoPeriodFor: the N-SPC tempo law (findTempo)
+#include "akseq/codec/snes/snesmod_spc.h"     // snesModBpmFor: the SNESMOD timer law (findTempo)
 #include "akseq/edit/source_control.h"        // the source-byte dialect's own control-event edits
 #include "akseq/edit/source_notes.h"          // the source-byte dialect's own note edits
 #include "akseq/psf/psf_file.h"
@@ -1783,6 +1784,25 @@ bool findTempo(const Sequence& seq, std::uint16_t* period, double* bpm) {
     if (modelPeriod == 0) return false;
     if (period != nullptr) *period = modelPeriod;
     if (bpm != nullptr) *bpm = bpmForPeriod(modelPeriod, ppqn);
+    return true;
+  }
+  if (seq.driver == codec::akao::SourceDriver::SnesMod) {
+    const Event* head = nullptr;
+    for (const auto& track : seq.tracks) {
+      for (const auto& e : track.events) {
+        if (e.category != Category::Tempo || e.mnemonic == nullptr || e.operandBytes < 1) continue;
+        if (std::string_view(e.mnemonic) != "Tempo") continue;
+        if (head == nullptr || e.tick < head->tick) head = &e;
+      }
+    }
+    if (head == nullptr) return false;
+    const double rate = codec::snes::snesModBpmFor(
+        head->raw[0], seq.snesModTickNumerator != 0u ? seq.snesModTickNumerator
+                                                     : codec::snes::kSnesModModifiedTickNumerator);
+    const std::uint16_t modelPeriod = periodForBpm(rate, ppqn);
+    if (modelPeriod == 0) return false;
+    if (period != nullptr) *period = modelPeriod;
+    if (bpm != nullptr) *bpm = rate;
     return true;
   }
   for (const auto& track : seq.tracks) {

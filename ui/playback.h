@@ -23,6 +23,7 @@
 #include "akseq/codec/snes/lufia_to_akao.h"
 #include "akseq/codec/snes/mmx2_to_akao.h"
 #include "akseq/codec/snes/ninspc_to_akao.h"
+#include "akseq/codec/snes/snesmod_to_akao.h"
 #include "akseq/codec/snes/suzuki_to_akao.h"
 #include "akseq/config/driver.h"
 #include "akseq/edit/effect_lanes.h"  // NoteVelocities / expandVelocityForPlayback (docs/138 §4.6)
@@ -379,6 +380,17 @@ class Playback {
   }
   [[nodiscard]] const std::vector<std::string>& konamiSnesBridgeTally() const {
     return konamiSnesBridgeTally_;
+  }
+  // THE SNESMOD PLAYBACK BRIDGE (docs/254), the same contract for Impulse Tracker modules in an SPC.
+  void setSnesModBridge(const akseq::codec::snes::SnesModTargetOptions& options) {
+    snesModBridge_ = options;
+  }
+  void clearSnesModBridge() { snesModBridge_.reset(); }
+  [[nodiscard]] const std::optional<akseq::codec::snes::SnesModTargetOptions>& snesModBridge() const {
+    return snesModBridge_;
+  }
+  [[nodiscard]] const std::vector<std::string>& snesModBridgeTally() const {
+    return snesModBridgeTally_;
   }
   // The prepared sequence's track count (0 when the Player was built from the caller's sequence unchanged)
   // and the bank's articulation count. Read by a check so "the bake ran" is a number rather than an
@@ -1356,6 +1368,8 @@ void triggerMetronomeClick(int sound);
   std::vector<std::string> mmx2BridgeTally_;
   std::optional<akseq::codec::snes::KonamiSnesTargetOptions> konamiSnesBridge_;
   std::vector<std::string> konamiSnesBridgeTally_;
+  std::optional<akseq::codec::snes::SnesModTargetOptions> snesModBridge_;
+  std::vector<std::string> snesModBridgeTally_;
   // THE PREPARED COPY HANDED TO THE PLAYER, when the target needed one (a SNES writer). Null for
   // ff7/ff8/ff9, whose Player is built from the caller's sequence exactly as before - that is what keeps
   // the PS1 paths byte-identical.

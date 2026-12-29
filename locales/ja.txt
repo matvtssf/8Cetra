@@ -581,6 +581,7 @@ driver.title.mmx1 = ロックマンX (カプコンV3)
 driver.title.capcomv3 = カプコンSNES V3 (ロックマンXシリーズ)
 driver.title.konaminspc = コナミ N-SPC (悪魔城ドラキュラ / タートルズ)
 driver.title.konamisnes = コナミ SPC700 (魂斗羅スピリッツ / 悪魔城ドラキュラXX)
+driver.title.snesmod = SNESMOD (インパルス トラッカー / SPC700)
 driver.title.lufia1 = エストポリス伝記
 driver.title.lufia2 = エストポリス伝記II
 driver.title.smw = スーパーマリオワールド (N-SPC)

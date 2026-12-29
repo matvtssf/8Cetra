@@ -651,6 +651,7 @@ driver.title.mmx1 = MEGA MAN X (CAPCOM V3)
 driver.title.capcomv3 = CAPCOM SNES V3 (MEGA MAN X SERIES)
 driver.title.konaminspc = KONAMI N-SPC (CASTLEVANIA IV / TMNT IV)
 driver.title.konamisnes = KONAMI SPC700 (CONTRA III / DRACULA X)
+driver.title.snesmod = SNESMOD (IMPULSE TRACKER TO S-DSP)
 driver.title.lufia1 = LUFIA & THE FORTRESS OF DOOM
 driver.title.lufia2 = LUFIA II: RISE OF THE SINISTRALS
 driver.title.smw = SUPER MARIO WORLD (N-SPC)

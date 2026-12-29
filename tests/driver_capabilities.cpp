@@ -170,8 +170,8 @@ int main() {
         "GC/XG/Capcom V3/Konami/Genesis are playback-only drivers, not FF7-stream fallbacks");
   check(wordFor("ff1") == "noEncoder" && wordFor("pe") == "noEncoder" && wordFor("nds") == "noEncoder",
         "drivers without a writer are noEncoder");
-  check(writableWriters == 20 && readOnlyWriters == 8 && noWriter == 18,
-        "writer counts match the registry (20 writable, 8 read-only, 18 without a writer)");
+  check(writableWriters == 20 && readOnlyWriters == 9 && noWriter == 18,
+        "writer counts match the registry (20 writable, 9 read-only, 18 without a writer)");
   for (const config::MusicSystemDriver& d : drivers) {
     const driver::OutputDriver* writer = driver::outputDriverById(d.id);
     if (writer != nullptr && !writer->isReadOnly()) {

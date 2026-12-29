@@ -15,6 +15,7 @@
 #include "akseq/codec/snes/konami_spc.h"
 #include "akseq/codec/snes/konami_to_akao.h"
 #include "akseq/codec/snes/mmx2_to_akao.h"  // mmx2VolumeScalarFor: the driver's own volume curve
+#include "akseq/codec/snes/snesmod_spc.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/chip/snes_gain.h"
 #include "akseq/hub/articulation_envelope.h"
@@ -57,6 +58,7 @@ const char* familyLabel(SourceDriver driver) noexcept {
     case SourceDriver::LufiaSnes: return "lufia";
     case SourceDriver::CapcomSnes: return "mmx2";
     case SourceDriver::KonamiSnes: return "konamisnes";
+    case SourceDriver::SnesMod: return "snesmod";
     case SourceDriver::Nes: return "nes";
     case SourceDriver::Akao: return "akao";
   }
@@ -71,6 +73,7 @@ const char* familyNamespace(SourceDriver driver) noexcept {
     case SourceDriver::LufiaSnes: return "lufia";
     case SourceDriver::CapcomSnes: return "mmx2";
     case SourceDriver::KonamiSnes: return "konamisnes";
+    case SourceDriver::SnesMod: return "snesmod";
     case SourceDriver::Nes: return "nes";
     case SourceDriver::Akao: return "akao";
   }
@@ -108,6 +111,10 @@ double tempoBpmFor(const Sequence& sequence, const codec::akao::Event& event) no
                            : codec::snes::KonamiSnesVersion::V1;
       return codec::snes::konamiBpmFor(ver, event.raw[0]);
     }
+    case SourceDriver::SnesMod:
+      return codec::snes::snesModBpmFor(
+          event.raw[0], sequence.snesModTickNumerator != 0u ? sequence.snesModTickNumerator
+                                                            : codec::snes::kSnesModModifiedTickNumerator);
     default:
       return 0.0;
   }
@@ -433,7 +440,8 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   score.provenance.nativeAnchor = options.nativeAnchor;
 
   if (driver != SourceDriver::NinSnes && driver != SourceDriver::SuzukiSnes &&
-      driver != SourceDriver::CapcomSnes && driver != SourceDriver::KonamiSnes) {
+      driver != SourceDriver::CapcomSnes && driver != SourceDriver::KonamiSnes &&
+      driver != SourceDriver::SnesMod) {
     result.report.push_back(label +
                             " projection: REFUSED - the source-byte adapter covers N-SPC, Suzuki and "
                             "Mega Man X2 documents; driver id " +
@@ -591,6 +599,11 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   std::stable_sort(preKonamiTempoMap.begin(), preKonamiTempoMap.end(),
                    [](const auto& a, const auto& b) { return a.first < b.first; });
 
+  // SNESMOD's runtime echo state and its EVOL automation, folded from the decoder's own replayable
+  // EchoVolume/Feedback/Delay/Routing controls below.  It starts from the model's echo state.
+  codec::akao::SnesEchoState snesModEchoRuntime = sequence.snesEcho;
+  std::vector<HubEchoVolumePoint> snesModEchoVolumePoints;
+
   for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
     const Track& source = sequence.tracks[trackIndex];
     HubTrack track;
@@ -689,6 +702,9 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     std::uint8_t konamiAdsr2 = 0xE0u;
     std::uint8_t konamiReleaseGain = 0u;
     bool konamiHasEnvState = false;
+    bool snesModAdsrActive = false;
+    std::uint8_t snesModAdsr1 = 0;
+    std::uint8_t snesModAdsr2 = 0xE0u;
     const auto konamiTempoByteAt = [&](std::int32_t atTick) -> std::uint8_t {
       if (preKonamiTempoMap.empty()) return konamiTempoByte;
       bool found = false;
@@ -907,8 +923,10 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
                               ? 1.0  // the driver has no velocity events: fixed 127
                               : (driver == SourceDriver::KonamiSnes
                                      ? 1.0  // computed below using full VOL_TABLE + chanVol + insVol
-                                     : ninSpcVelocityGain(velocityIndex, isEarlierNinSpc,
-                                                          isRd1NinSpc));
+                                     : (driver == SourceDriver::SnesMod
+                                            ? 1.0  // the Volume lane carries the whole tracker gain
+                                            : ninSpcVelocityGain(velocityIndex, isEarlierNinSpc,
+                                                                 isRd1NinSpc)));
           if (driver == SourceDriver::KonamiSnes) {
             konamiAdvanceFadeTo(evTick, /*emitSteps=*/!track.notes.empty());
             const int effVel = event.velocity > 0 ? event.velocity : 127;
@@ -1374,6 +1392,99 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             ++controlPoints;
             break;
           }
+          if (driver == SourceDriver::SnesMod) {
+            if (mn == "Volume" && event.operandBytes >= 1) {
+              // The decoder already multiplied the driver's whole V*CV*SV*GV*VEV*FADE chain into the
+              // 7-bit GAIN value, so this is the full track level (velocity is fixed at 1.0).
+              HubControlPoint point;
+              point.tick = evTick;
+              point.param = HubLevelParam::Volume;
+              point.value = std::clamp(static_cast<double>(event.raw[0]) / 127.0, 0.0, 1.0);
+              track.controls.push_back(point);
+              ++controlPoints;
+              break;
+            }
+            if (mn == "Pan" && event.operandBytes >= 1) {
+              HubControlPoint point;
+              point.tick = evTick;
+              point.param = HubLevelParam::Pan;
+              point.value =
+                  std::clamp(static_cast<double>(event.raw[0]) / 127.0 * 2.0 - 1.0, -1.0, 1.0);
+              track.controls.push_back(point);
+              ++controlPoints;
+              break;
+            }
+            if (mn == "Tuning" && event.operandBytes >= 2) {
+              const int tuning64 = static_cast<std::int16_t>(event.raw[0] | (event.raw[1] << 8));
+              tuningSemitones = static_cast<double>(tuning64) / 64.0;
+              break;
+            }
+            if (mn == "Adsr1" && event.operandBytes >= 1) {
+              snesModAdsr1 = event.raw[0];
+              snesModAdsrActive = (snesModAdsr1 & 0x80u) != 0u;
+              if (snesModAdsrActive) {
+                upsertAdsrLane(track.envelopes, evTick,
+                               hub::envelopeLaneFromSdspRegisters(snesModAdsr1, snesModAdsr2));
+                ++envelopePoints;
+              }
+              break;
+            }
+            if (mn == "Adsr2" && event.operandBytes >= 1) {
+              snesModAdsr2 = event.raw[0];
+              if (snesModAdsrActive) {
+                upsertAdsrLane(track.envelopes, evTick,
+                               hub::envelopeLaneFromSdspRegisters(snesModAdsr1, snesModAdsr2));
+                ++envelopePoints;
+              }
+              break;
+            }
+            if (mn == "AdsrOff") {
+              snesModAdsrActive = false;
+              std::size_t row = 0;
+              if (trackProgram >= 0 && resolveBankRow(bank, trackProgram, &row) &&
+                  row < bank->articulations.size()) {
+                upsertEnvelopeLane(track.envelopes, evTick, bank->articulations[row]);
+              }
+              break;
+            }
+            if ((mn == "EchoOn" || mn == "EchoOff") && event.operandBytes >= 1) {
+              HubControlPoint point;
+              point.tick = evTick;
+              point.param = HubLevelParam::ReverbSend;
+              point.value = event.raw[0] != 0 ? 1.0 : 0.0;
+              track.controls.push_back(point);
+              ++controlPoints;
+              break;
+            }
+            if (mn == "EchoRouting" && event.operandBytes >= 1) {
+              snesModEchoRuntime.routingMask = event.raw[0];
+              break;
+            }
+            if (mn == "EchoEnable" && event.operandBytes >= 1) {
+              snesModEchoRuntime.enabled = event.raw[0] != 0;
+              break;
+            }
+            if (mn == "EchoVolume" && event.operandBytes >= 2) {
+              const std::int8_t left = static_cast<std::int8_t>(event.raw[0]);
+              const std::int8_t right = static_cast<std::int8_t>(event.raw[1]);
+              snesModEchoRuntime.volumeLeft = left;
+              snesModEchoRuntime.volumeRight = right;
+              snesModEchoRuntime.volumeSplit = left != right;
+              snesModEchoRuntime.volume = static_cast<std::uint8_t>(std::min<int>(
+                  127, std::max(std::abs(static_cast<int>(left)), std::abs(static_cast<int>(right)))));
+              snesModEchoVolumePoints.push_back(
+                  HubEchoVolumePoint{evTick, static_cast<double>(snesModEchoRuntime.volume) / 127.0});
+              break;
+            }
+            if (mn == "EchoFeedback" && event.operandBytes >= 1) {
+              snesModEchoRuntime.feedback = event.raw[0];
+              break;
+            }
+            if (mn == "EchoDelay" && event.operandBytes >= 1) {
+              snesModEchoRuntime.delay = event.raw[0] & 0x0Fu;
+              break;
+            }
+          }
           if (driver == SourceDriver::CapcomSnes && mn == "Volume" && event.operandBytes >= 1) {
             HubControlPoint point;
             point.tick = evTick;
@@ -1648,6 +1759,13 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
                 konamiHasEnvState = true;
                 upsertAdsrLane(track.envelopes, evTick,
                                hubAdsrLaneForKonamiState(konamiAdsr1, konamiAdsr2, konamiReleaseGain));
+              } else if (driver == SourceDriver::SnesMod) {
+                if (snesModAdsrActive) {
+                  upsertAdsrLane(track.envelopes, evTick,
+                                 hub::envelopeLaneFromSdspRegisters(snesModAdsr1, snesModAdsr2));
+                } else {
+                  upsertEnvelopeLane(track.envelopes, event.tick, bank->articulations[row]);
+                }
               } else {
                 upsertEnvelopeLane(track.envelopes, event.tick, bank->articulations[row]);
               }
@@ -1712,7 +1830,9 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     // snapshot's EON routing, vibrato/tremolo as the arm command's depth operand, pitch as the source's own
     // ramp. The hub gets the families whose units are established; the rest are counted and named below.
     const std::vector<edit::EffectLane> lanes =
-        edit::effectLanes(sequence, static_cast<std::uint8_t>(trackIndex));
+        driver == SourceDriver::SnesMod
+            ? std::vector<edit::EffectLane>{}
+            : edit::effectLanes(sequence, static_cast<std::uint8_t>(trackIndex));
     for (const edit::EffectLane& lane : lanes) {
       switch (lane.kind) {
         case edit::EffectKind::Volume:
@@ -1878,26 +1998,35 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   }
 
   // ---- the captured S-DSP echo state ----------------------------------------------------------------
-  if (sequence.snesEcho.present) {
+  const codec::akao::SnesEchoState& echoState =
+      driver == SourceDriver::SnesMod ? snesModEchoRuntime : sequence.snesEcho;
+  if (echoState.present) {
     HubEchoState echo;
-    echo.enabled = sequence.snesEcho.enabled;
-    echo.delayUnits16Ms = sequence.snesEcho.delay;
-    echo.feedbackSigned = static_cast<int>(static_cast<std::int8_t>(sequence.snesEcho.feedback));
+    echo.enabled = echoState.enabled;
+    echo.delayUnits16Ms = echoState.delay;
+    echo.feedbackSigned = static_cast<int>(static_cast<std::int8_t>(echoState.feedback));
     // THE EVOL LEVEL IS A SIGNED REGISTER (echo_units.h): a raw `/127` published SD3's -36 as 1.732 and the engine
     // clamped it to full-scale wet. The magnitude is the hub's carrier; a negative register's wet-phase inversion
     // is counted and named below rather than lost silently.
-    echo.volume = hubEchoVolumeFromEvol(sequence.snesEcho.volume);
-    if (sequence.snesEcho.volumeSplit) {
+    echo.volume = hubEchoVolumeFromEvol(echoState.volume);
+    if (echoState.volumeSplit) {
       echo.volumeSplit = true;
-      echo.volumeLeft = std::clamp(static_cast<double>(sequence.snesEcho.volumeLeft) / 127.0, -1.0, 1.0);
-      echo.volumeRight = std::clamp(static_cast<double>(sequence.snesEcho.volumeRight) / 127.0, -1.0, 1.0);
+      echo.volumeLeft = std::clamp(static_cast<double>(echoState.volumeLeft) / 127.0, -1.0, 1.0);
+      echo.volumeRight = std::clamp(static_cast<double>(echoState.volumeRight) / 127.0, -1.0, 1.0);
     }
-    if (hubEchoVolumeInverted(sequence.snesEcho.volume)) ++invertedEchoVolumes;
+    if (hubEchoVolumeInverted(echoState.volume)) ++invertedEchoVolumes;
     for (std::size_t i = 0; i < echo.fir.size(); ++i) {
-      echo.fir[i] = static_cast<int>(static_cast<std::int8_t>(sequence.snesEcho.fir[i]));
+      echo.fir[i] = static_cast<int>(static_cast<std::int8_t>(echoState.fir[i]));
     }
-    echo.routingMask = sequence.snesEcho.routingMask;
-    echo.source = sequence.snesEcho.source;
+    echo.routingMask = echoState.routingMask;
+    echo.source = echoState.source;
+    if (driver == SourceDriver::SnesMod) {
+      std::stable_sort(snesModEchoVolumePoints.begin(), snesModEchoVolumePoints.end(),
+                       [](const HubEchoVolumePoint& a, const HubEchoVolumePoint& b) {
+                         return a.tick < b.tick;
+                       });
+      echo.volumePoints = snesModEchoVolumePoints;
+    }
     if (!echo.enabled || echo.volume <= 0.0) {
       for (const Track& source : sequence.tracks) {
         for (const codec::akao::Event& event : source.events) {
@@ -1970,6 +2099,20 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     result.report.push_back(
         label + " projection: tempo uses BPM = 60e6/(48*125*timerFreq)*(tempo/256), "
                 "timerFreq=32 (V1) or 64 (V2-V6)");
+  } else if (driver == SourceDriver::SnesMod) {
+    result.report.push_back(
+        label + " projection: velocity is fixed at 1.0; the tracker's complete GAIN chain "
+                "(channel volume, sample/instrument/module volume, software envelope and fade) lands as "
+                "the Volume lane");
+    result.report.push_back(
+        label + " projection: tempo uses BPM = 2.5 * 8000 / max(1, floor(numerator/tempo)), numerator "
+                "0x4E00 (extended SMCONV) or 0x5000 (upstream), PPQN 24");
+    result.report.push_back(
+        label + " projection: hardware ADSR commands M80-FF/Zxx land as HubAdsrLane points from the raw "
+                "S-DSP ADSR1/ADSR2 registers; M7F/direct gain restores the bank row's constant-gain lane");
+    result.report.push_back(
+        label + " projection: echo routing is per-track ReverbSend (EON bit 0..7) plus the static "
+                "HubEchoState; EVOL changes land as HubEchoVolumePoint ticks");
   } else {
     result.report.push_back(label + " projection: " + std::to_string(velocityNotes) +
                             " note(s) carry the note param's velocity nibble through the driver's 16-entry table "

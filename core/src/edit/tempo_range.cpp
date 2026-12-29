@@ -73,6 +73,8 @@ double maxTempoFor(config::AkaoVersion version) noexcept {
       // Mega Man X2 sessions play the bridged model the same way (docs/237).
     case AkaoVersion::KonamiSnes:
       // Konami SNES V1-V6 sessions play the bridged model the same way (docs/252).
+    case AkaoVersion::SnesMod:
+      // SNESMOD sessions play the bridged model the same way (docs/254).
     case AkaoVersion::ImpulseTracker:
     case AkaoVersion::Genesis:
       // An Impulse Tracker session plays the imported model through the Player (docs/138): the editor

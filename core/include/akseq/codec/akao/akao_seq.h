@@ -267,6 +267,10 @@ enum class SourceDriver : std::uint8_t {
   // (V4-V5), Castlevania: Dracula X / Animaniacs (V6). See docs/252-konami-snes-driver.md §252.4.
   // `Event::raw` on notes carries {durationRate, slurred, isTie, velocity7, isPercussion}.
   KonamiSnes = 6,
+  // SNESMOD -- Impulse Tracker modules converted to a Super Famicom SPC700 program.  `Event::opcode`
+  // is the module's own command byte (IT effect letter/number); categories and mnemonics classify the
+  // decoded event for the hub and the playback bridge.
+  SnesMod = 7,
 };
 
 struct SequenceMarker {
@@ -386,6 +390,10 @@ struct Sequence {
   // The S-DSP echo state when this model came from (or is destined for) the SNES family; `present` is
   // false for every PlayStation source, so nothing existing changes. See `SnesEchoState` above.
   SnesEchoState snesEcho;
+  // SNESMOD's timer numerator (0x4E00 in the extended SMCONV build, 0x5000 upstream): the driver computes
+  // timer target = floor(numerator / IT tempo).  Carried on the model so every tempo reader
+  // (hub projection, editor tempo display, playback bridge) uses the same measured timer law.
+  std::uint32_t snesModTickNumerator = 0;
   // ---- A SOURCE DRIVER'S REGISTER-SPACE PITCH-SLIDE TRAJECTORY, when the driver computes its own target
   // instead of gliding by a semitone ratio. Empty for every AKAO/PSX/NES source, so every existing path is
   // untouched. See `DriverPitchSlide` above.

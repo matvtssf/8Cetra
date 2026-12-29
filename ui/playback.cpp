@@ -2876,6 +2876,21 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
     }
   }
 
+  if (snesModBridge_.has_value()) {
+    const akseq::codec::akao::Sequence& source =
+        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
+    if (source.driver == akseq::codec::akao::SourceDriver::SnesMod) {
+      akseq::codec::snes::SnesModTargetSong bridged =
+          akseq::codec::snes::snesModToAkao(source, *snesModBridge_);
+      if (!bridged.sequence.tracks.empty()) {
+        snesModBridgeTally_ = std::move(bridged.tally);
+        bridgedPlaybackCopy_ = true;
+        playbackSequence_ =
+            std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
+      }
+    }
+  }
+
   const bool snesPlaybackTarget = akseq::play::isAkaoSnesBakeTarget(playbackTargetDriverId_);
   std::shared_ptr<const akseq::play::AkaoBank> playerBank = bank_;
   if (bridgedPlaybackCopy_ && playerBank != nullptr && playerBank->programMapIsSourceDialect) {

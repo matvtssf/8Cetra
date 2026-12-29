@@ -876,6 +876,9 @@ class MainWindow : public QMainWindow {
   // KONAMI SNES V1-V6 (docs/252): Contra III / Dracula X snapshots.
   bool openKonamiSnesSpc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
                          bool fromRom = false);
+  // SNESMOD (docs/254): Impulse Tracker modules converted into S-DSP SPCs.
+  bool openSnesModSpc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
+                      bool fromRom = false);
 
   // WHAT THE LAST FF5 IMPORT ACTUALLY LOADED, as printable lines.
   //

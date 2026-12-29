@@ -135,6 +135,7 @@
 #include "akseq/codec/snes/mmx2_spc.h"       // Mega Man X2 (Capcom SNES V3) SPC probe & decoder (docs/237)
 #include "akseq/codec/snes/mmx1_spc.h"       // Mega Man X (Capcom SNES V3) SPC/ROM reader (docs/238)
 #include "akseq/codec/snes/konami_spc.h"     // Konami SNES V1-V6 (Contra III / Dracula X) reader (docs/252)
+#include "akseq/codec/snes/snesmod_spc.h"   // SNESMOD (Impulse Tracker -> SPC700) reader (docs/254)
 #include "akseq/codec/snes/lufia_rom.h"      // Neverland SNES (Lufia 1/2 / Estpolis Denki 1/2) ROM loader (docs/179)
 #include "akseq/codec/snes/lufia_to_akao.h"  // Neverland SNES -> AKAO playback bridge (docs/179)
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
@@ -20198,6 +20199,8 @@ static std::string spcPreviewSourceId(const std::filesystem::path& path) {
   if (mmx1.isMmx1) return "mmx1";
   const auto konami = snes::probeKonamiSnesSpc(spc.value.aram, spc.value.dsp);
   if (konami.isKonami) return "konamisnes";
+  const auto snesmod = snes::probeSnesModSpc(spc.value.aram, spc.value.dsp);
+  if (snesmod.isSnesMod) return "snesmod";
   const auto v4 = snes::probeFf6SpcAram(spc.value.aram);
   if (v4.isFf6) {
     // THE V4 FAMILY HAS THREE MINORS NOW (docs/94, docs/137), and this id is what the Song List's target
@@ -30395,6 +30398,17 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     }
   }
 
+  // ---- A SNESMOD SNAPSHOT: IMPULSE TRACKER MODULES CONVERTED TO SPC700 (docs/254) --------------------
+  {
+    const akseq::codec::snes::SnesModProbe snesmod =
+        akseq::codec::snes::probeSnesModSpc(spc.aram, spc.dsp);
+    if (snesmod.isSnesMod) {
+      return finish(openSnesModSpc(bytes, error,
+                                   label.isEmpty() ? QString::fromStdString(spc.title) : label,
+                                   fromRom));
+    }
+  }
+
   // ---- WHICH GAME? ASK THE DRIVER, NOT THE FILENAME -------------------------------------------------
   //
   // The extension cannot answer this: `.spc` is a CONTAINER, and the same container holds FF4's music and
@@ -31868,6 +31882,112 @@ bool MainWindow::openKonamiSnesSpc(std::vector<std::uint8_t>& bytes, QString* er
   std::printf("konamisnes: route landed seq tracks=%zu bank rows=%s sfx=%zu\n", seq_.tracks.size(),
               bank != nullptr ? std::to_string(bank->articulationCount()).c_str() : "0",
               spcResidentSfx_.size());
+  std::fflush(stdout);
+  return true;
+}
+
+bool MainWindow::openSnesModSpc(std::vector<std::uint8_t>& bytes, QString* error,
+                                const QString& label, bool fromRom) {
+  namespace snes = akseq::codec::snes;
+  auto decoded = snes::decodeSnesModSpc(bytes);
+  if (!decoded.ok()) {
+    if (error) {
+      *error = QStringLiteral("SNESMOD decode: %1")
+                   .arg(QString::fromStdString(decoded.error.detail));
+    }
+    return false;
+  }
+  snes::SnesModSong song = std::move(decoded.value);
+  std::string title = label.isEmpty() ? std::string() : label.toStdString();
+  if (title.empty()) title = song.songName;
+  const std::string driverId = "snesmod";
+  const bool needsPwmPlayer = song.wavetableCycleEnabled;
+
+  std::string bankDetail;
+  std::vector<std::int32_t> programMap;
+  std::shared_ptr<const akseq::play::AkaoBank> bank =
+      akseq::play::buildSnesModSpcBankForImport(bytes, song, &programMap, &bankDetail);
+  snesBankDetail_ = bankDetail;
+  replaceSnesBank_ = bank != nullptr && !bank->empty();
+  snesForceReplaceBank_ = false;
+  rememberedSnesMapping_.clear();
+  rememberedSnesTranspose_.clear();
+  rememberedSnesReverb_ = -1;
+
+  seq_ = std::move(song.sequence);
+  driverId_ = driverId;
+  snesMappingDecision_ = "skipped: SNESMOD -> its own driver needs no translation (PASS)";
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
+
+  snes::SnesModTargetOptions bridge;
+  bridge.programMap = std::move(programMap);
+  playback_.setSnesModBridge(bridge);
+
+  // THE S48 WAVETABLE SONG PLAYS THROUGH THE BRIDGED AKAO PLAYER, as the Chrono Trigger pulse row does: the
+  // pulse is a bank-owned PwmPulse animation (`AkaoBank::pwmPulse`) and the native S-DSP engine has no
+  // animated-wavetable path yet.  Clearing this session's S-DSP material makes the existing Player fallback
+  // the renderer, so the duty cycle, software Volume lane, hardware ADSR field changes and echo routing sound
+  // from one model.  Every other SNESMOD song keeps the native S-DSP engine via the hub projection.
+  if (needsPwmPlayer) playback_.clearSdspMaterialForOpen();
+
+  if (flattened_.empty()) {
+    std::filesystem::path defaultPsf = songFolder_.empty()
+                                           ? std::filesystem::path()
+                                           : (songFolder_ / "101 The Prelude.minipsf");
+    if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
+      defaultPsf = fallbackFf7HostPsf();
+    }
+    if (std::filesystem::exists(defaultPsf)) {
+      auto hostChain = akseq::psf::loadChain(defaultPsf);
+      if (hostChain.ok()) {
+        auto hostFlat = akseq::psf::flatten(hostChain.value);
+        if (hostFlat.ok()) flattened_ = hostFlat.value.image;
+      }
+    }
+  }
+
+  std::string playError;
+  std::string bankLabel;
+  if (bank != nullptr && !bank->empty()) {
+    bankLabel = "SNESMOD sample bank (" + std::to_string(bank->articulationCount()) +
+                " articulation" + (bank->articulationCount() == 1 ? "" : "s") +
+                ", from this snapshot)";
+    loadedSourceBank_ = bank;
+  } else {
+    loadedSourceBank_.reset();
+  }
+  clearUnarrangedBase();
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
+    statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
+  }
+
+  if (!fromRom) {
+    spcResidentSfx_.clear();
+    spcResidentSfxBase_.clear();
+    spcResidentSfxDriverId_.clear();
+    spcResidentSfxSourceName_.clear();
+    activeResidentSfxRow_ = -1;
+  }
+
+  undo_.reset(seq_);
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  refreshEditActions();
+  resetReverbPlaybackState();
+  songDisplayTitle_ = title;
+  songPath_ = QStringLiteral("[%1] %2")
+                  .arg(songSourceLabel_.isEmpty() ? QString::fromStdString(title) : songSourceLabel_)
+                  .arg(QString::fromStdString(title));
+  setLoadedDocument(bytes, label, "spc");
+  sourceSpcFromRom_ = fromRom;
+  refreshFromModel();
+
+  sourceSpcBytes_ = bytes;
+  sourceSpcDriverId_ = driverId;
+  hexSequenceMatchesImage_ = false;
+  std::printf("snesmod: route landed seq tracks=%zu notes=%zu bank rows=%s\n", seq_.tracks.size(),
+              seq_.noteCount,
+              bank != nullptr ? std::to_string(bank->articulationCount()).c_str() : "0");
   std::fflush(stdout);
   return true;
 }

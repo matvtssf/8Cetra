@@ -728,6 +728,16 @@ target_compile_definitions(konami_spc PRIVATE
 add_test(NAME konami_spc COMMAND konami_spc)
 set_tests_properties(konami_spc PROPERTIES SKIP_RETURN_CODE 3)
 
+# SNESMOD (Impulse Tracker modules converted to S-DSP SPCs, docs/254).  Fixture-gated on the
+# user's SNESMOD SPC corpus; the timer law and decoder checks run whenever it is present.
+add_executable(snesmod_spc snesmod_spc.cpp)
+target_link_libraries(snesmod_spc PRIVATE akseq_core)
+target_compile_options(snesmod_spc PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(snesmod_spc PRIVATE
+    "AKSEQ_SNESMOD_DIR=\"I:/music work/gen/boss\"")
+add_test(NAME snesmod_spc COMMAND snesmod_spc)
+set_tests_properties(snesmod_spc PROPERTIES SKIP_RETURN_CODE 3)
+
 # KONAMI N-SPC (Super Castlevania IV / TMNT IV, docs/252).
 add_executable(ninspc_konami ninspc_konami.cpp)
 target_link_libraries(ninspc_konami PRIVATE akseq_core)

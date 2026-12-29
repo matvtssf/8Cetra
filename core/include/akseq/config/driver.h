@@ -192,6 +192,9 @@ enum class AkaoVersion : std::uint8_t {
   // KONAMI SNES (V1-V6) — Contra III, Dracula X, etc. (docs/252): Konami's proprietary SPC700
   // driver. Not an AKAO version (family None); S-DSP hardware predicate answers true.
   KonamiSnes = 50,
+  // SNESMOD: Impulse Tracker modules converted into a Super Famicom SPC700 program (SMCONV v0.1.6
+  // extended driver). Not an AKAO version; S-DSP hardware predicate answers true.
+  SnesMod = 51,
 };
 
 // WHICH VERSION SERIES A VALUE BELONGS TO. One predicate, so the range comparisons below cannot silently
@@ -233,6 +236,7 @@ enum class AkaoVersionFamily : std::uint8_t {
     case AkaoVersion::JAudio:
     case AkaoVersion::CapcomSnesV3:
     case AkaoVersion::KonamiSnes:
+    case AkaoVersion::SnesMod:
     case AkaoVersion::Genesis:
       // Not AKAO at all (docs/100-105, docs/118, docs/121, docs/123, docs/134, docs/138, docs/194,
       // docs/237): their imported songs carry their own source bytes, so the family predicate answers
@@ -264,6 +268,7 @@ enum class AkaoVersionFamily : std::uint8_t {
     case AkaoVersion::LufiaSnes:
     case AkaoVersion::CapcomSnesV3:
     case AkaoVersion::KonamiSnes:
+    case AkaoVersion::SnesMod:
       return true;
     default:
       // The PlayStation/PS2/N64/IT/2A03 rows and Unknown.
@@ -805,6 +810,12 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"konamisnes", "driver.title.konamisnes", AkaoVersion::KonamiSnes, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, false},  // Contra III 1992-02-28, Dracula X 1995-07-21
 
+    // SNESMOD (docs/254): Impulse Tracker modules converted to S-DSP SPCs by the extended SMCONV
+    // lineage (module header at ARAM $1AC1, Super SNESMOD NoFX driver) and upstream SMCONV ($1A00).
+    // Source-only: the pending output writer records the target until a native SPC encoder exists.
+    {"snesmod", "driver.title.snesmod", AkaoVersion::SnesMod, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, false},
+
     // FF5 IS `Current` NOW, and the entry's own numbers were already right.
     //
     // The three numbers are FACTS ABOUT THE HARDWARE rather than claims about our code: the SPC700 has eight
@@ -1311,6 +1322,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::LufiaSnes:
     case AkaoVersion::CapcomSnesV3:
     case AkaoVersion::KonamiSnes: return "SFC/SNES";
+    case AkaoVersion::SnesMod: return "SFC/SNES";
     case AkaoVersion::V1_0:
     case AkaoVersion::V1_2:
     case AkaoVersion::V2:
@@ -1444,6 +1456,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::LufiaSnes: return "NEVERLAND SPC700";
     case AkaoVersion::CapcomSnesV3: return "CAPCOM SPC700 (V3)";
     case AkaoVersion::KonamiSnes: return "KONAMI SPC700";
+    case AkaoVersion::SnesMod: return "SNESMOD";
     case AkaoVersion::Genesis: return "SEGA GENESIS / MEGA DRIVE";
     case AkaoVersion::ImpulseTracker: return "IMPULSE TRACKER IT2";
     case AkaoVersion::Unknown: break;
@@ -1485,6 +1498,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::LufiaSnes: return "NEVERLAND SPC700";
     case AkaoVersion::CapcomSnesV3: return "CAPCOM SPC700 (V3)";
     case AkaoVersion::KonamiSnes: return "KONAMI SPC700";
+    case AkaoVersion::SnesMod: return "SNESMOD";
     case AkaoVersion::Genesis: return "SEGA GENESIS / MEGA DRIVE";
     case AkaoVersion::ImpulseTracker: return "IMPULSE TRACKER IT2";
     case AkaoVersion::Unknown: break;

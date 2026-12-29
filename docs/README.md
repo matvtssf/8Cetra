@@ -304,6 +304,10 @@ Every factual claim in this dossier is tagged, because the difference between "t
   ROM support: MUCOM/Mucom-MD/Ancient driver entry points, music and SFX IDs,
   software and YM2612 hardware LFO handling, PSG vibrato, DAC sample tables,
   full-song loops and verification.
+- **[254](254-snesmod-driver.md)** — SNESMOD: Impulse Tracker modules converted to S-DSP SPCs.
+  Module header at ARAM `$1AC1` (upstream `$1A00`), packed pattern grammar, measured timer law,
+  software GAIN/envelope chain, extended M/Z ADSR and S echo/ZMODE commands, source-BRR bank rows
+  with CT-style PWM wavetable, hub projection and AKAO playback bridge; 49/49 corpus sweep.
 
 ## Konami SNES family
 

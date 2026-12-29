@@ -942,7 +942,8 @@ struct CtPwmPulseRow {
 };
 
 CtPwmPulseRow appendCtPwmPulseRow(AkaoBank& bank, std::uint32_t& cursor, std::uint32_t sourceBrrOffset,
-                                  std::uint32_t sourceBrrBytes) {
+                                  std::uint32_t sourceBrrBytes, std::uint16_t sourceDirSlot = 16u,
+                                  const char* name = "PWM pulse (instrument 16)") {
   CtPwmPulseRow out;
   std::vector<std::int16_t> pwmPcm(kCtPwmAttackSamples + kCtPwmLoopSamples, 0);
   std::vector<std::vector<std::uint8_t>> frames;
@@ -973,7 +974,7 @@ CtPwmPulseRow appendCtPwmPulseRow(AkaoBank& bank, std::uint32_t& cursor, std::ui
   art.sourceBrrBytes = sourceBrrBytes;
   art.sourceBrrOffset = sourceBrrOffset;
   art.sourceBrrLoop = 9u;
-  art.sourceDirSlot = 16u;
+  art.sourceDirSlot = sourceDirSlot;
   const std::array<std::uint8_t, 8> neutral = ff4AdsrFields();
   art.adsrFields = neutral;
   art.adsr = adsrFromFields(neutral.data());
@@ -1003,7 +1004,7 @@ CtPwmPulseRow appendCtPwmPulseRow(AkaoBank& bank, std::uint32_t& cursor, std::ui
   art.storedRateHz = static_cast<std::uint32_t>(kCtPwmRateHz);
   bank.samples.insert(bank.samples.end(), frames.front().begin(), frames.front().end());
   bank.articulations.push_back(art);
-  bank.articulationNames.emplace_back("PWM pulse (instrument 16)");
+  bank.articulationNames.emplace_back(name);
   out.appended = true;
   out.frames = frames.size();
   // THE MEASURED LAW travels with the frames: triangle, one step per emulated frame, 19.716-frame period,
@@ -5235,6 +5236,170 @@ std::shared_ptr<const AkaoBank> buildKonamiSnesSpcBankForImport(
     *detail = "Konami SNES bank: " + std::to_string(bank.articulations.size()) + " row(s), " +
               std::to_string(skipped) + " skipped, " + std::to_string(bank.samples.size()) +
               " bytes SPU-ADPCM";
+  }
+  return std::make_shared<const AkaoBank>(std::move(bank));
+}
+
+// ---------------------------------------------------------------------------
+// SNESMOD (Impulse Tracker -> SPC700; docs/254): one row per module sample.
+// ---------------------------------------------------------------------------
+std::shared_ptr<const AkaoBank> buildSnesModSpcBankForImport(
+    std::span<const std::uint8_t> spc, const codec::snes::SnesModSong& song,
+    std::vector<std::int32_t>* programMapOut, std::string* detail) {
+  namespace snes = akseq::codec::snes;
+  const auto parsed = snes::SpcSnapshot::fromBytes(spc);
+  if (!parsed.ok()) {
+    if (detail != nullptr) *detail = "SNESMOD bank: invalid .spc (" + parsed.error.detail + ")";
+    return nullptr;
+  }
+  const std::span<const std::uint8_t> aram = parsed.value.aram();
+  const std::uint32_t dirPage = static_cast<std::uint32_t>(song.probe.directoryPage) << 8;
+  if (dirPage == 0u || dirPage + 0x100u > aram.size()) {
+    if (detail != nullptr) *detail = "SNESMOD bank: DIR page is zero or outside ARAM";
+    return nullptr;
+  }
+
+  AkaoBank bank;
+  bank.spuDest = 0x1000u;
+  std::uint32_t cursor = bank.spuDest;
+  std::vector<std::int32_t> progStorage;
+  std::vector<std::int32_t>* progMap = programMapOut != nullptr ? programMapOut : &progStorage;
+  progMap->assign(64u, -1);
+  std::vector<std::int32_t> sampleRows(64u, -1);
+
+  const auto dirEntry = [&](std::uint8_t index, std::uint32_t* start, std::uint32_t* loop) {
+    if (index >= 64u) return false;
+    const std::size_t at = dirPage + 4u * index;
+    if (at + 4u > aram.size()) return false;
+    *start = static_cast<std::uint32_t>(aram[at]) | (static_cast<std::uint32_t>(aram[at + 1u]) << 8);
+    *loop = static_cast<std::uint32_t>(aram[at + 2u]) | (static_cast<std::uint32_t>(aram[at + 3u]) << 8);
+    return true;
+  };
+
+  std::size_t skipped = 0;
+  bool pwmAppended = false;
+  // THE WAVETABLE SAMPLE IS THE PULSE-WIDTH-MODULATION VOICE (the user's "treat it like Chrono Trigger").
+  // S48 turns the driver's first sample into a wavetable cycle; its 32-sample 16744 Hz pulse is the same
+  // role as CT's driver-resident slot-16 pulse, so the row uses the shared CT duty/frame law verbatim.
+  if (song.wavetableCycleEnabled && song.samples[0].present) {
+    std::uint32_t start = 0;
+    std::uint32_t loop = 0;
+    std::uint32_t sourceOffset = 0;
+    std::uint32_t sourceBytes = 0;
+    if (dirEntry(song.samples[0].directoryIndex, &start, &loop) && start < aram.size()) {
+      const BrrStream decoded = decodeBrr(aram.subspan(start));
+      sourceOffset = 0x100u + start;
+      sourceBytes = static_cast<std::uint32_t>(decoded.blocks) * 9u;
+    }
+    const CtPwmPulseRow row = appendCtPwmPulseRow(
+        bank, cursor, sourceOffset, sourceBytes,
+        static_cast<std::uint16_t>(song.samples[0].directoryIndex),
+        "PWM pulse (wavetable sample 1)");
+    if (row.appended) {
+      sampleRows[0] = static_cast<std::int32_t>(bank.articulations.size() - 1u);
+      pwmAppended = true;
+    }
+  }
+
+  for (int s = 0; s < static_cast<int>(song.samples.size()); ++s) {
+    if (s == 0 && pwmAppended) continue;
+    const snes::SnesModSample& sample = song.samples[static_cast<std::size_t>(s)];
+    if (!sample.present) continue;
+    std::uint32_t start = 0;
+    std::uint32_t loop = 0;
+    if (!dirEntry(sample.directoryIndex, &start, &loop) || start < 0x100u || start >= aram.size() ||
+        loop > aram.size()) {
+      ++skipped;
+      continue;
+    }
+    if (loop > start && (loop - start) % 9u != 0u) {
+      ++skipped;
+      continue;
+    }
+    const BrrStream decoded = decodeBrr(aram.subspan(start));
+    if (!decoded.ended || decoded.pcm.empty()) {
+      ++skipped;
+      continue;
+    }
+    const bool isLooped = decoded.looped;
+    const std::size_t sourceLoop =
+        !isLooped ? decoded.pcm.size() : (loop > start ? (loop - start) / 9u * 16u : 0u);
+    const SnesTranscodedSample transcoded =
+        transcodeSnesBrrSample(decoded, isLooped, sourceLoop, /*keepLoopStart=*/true);
+    if (transcoded.status != SnesTranscodeStatus::ok) {
+      ++skipped;
+      continue;
+    }
+
+    AkaoArticulation art;
+    art.spuStart = cursor;
+    art.spuLoop = transcoded.looped
+                      ? cursor + static_cast<std::uint32_t>(transcoded.loopBlock) * 16u
+                      : cursor;
+    art.sourceBrrBytes = static_cast<std::uint32_t>(decoded.blocks) * 9u;
+    art.sourceBrrOffset = 0x100u + start;
+    art.sourceBrrLoop = loop > start ? loop - start : 0u;
+    art.sourceDirSlot = sample.directoryIndex;
+    art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
+    // The driver's default is direct GAIN: the instrument's software envelope is already baked into the
+    // Volume lane, so the hardware row itself must be a constant full-level envelope.  (Hardware ADSR
+    // commands M80-FF/Zxx override this lane later through the hub ADSR lane.)
+    const std::array<std::uint8_t, 8> neutral = ff4AdsrFields();
+    art.adsrFields = neutral;
+    art.adsr = adsrFromFields(neutral.data());
+    art.driverGain = 0x7Fu;
+    art.driverAdsr1 = 0;
+    art.driverAdsr2 = 0;
+
+    // IT's C-5 (model key 72) plays at c5 = 8363 * 2^(pitchBase/768) Hz.  S-DSP unity (key 72 in this
+    // model's law) is 32000 Hz, so the row's base unity key is 72 - 12*log2(c5/32000); the transcoder's
+    // stored-rate shift is folded in exactly as every other SNES builder here does.
+    const double c5Hz = 8363.0 * std::pow(2.0, static_cast<double>(sample.pitchBase) / 768.0);
+    const double unityBase = 72.0 - 12.0 * std::log2(c5Hz / 32000.0);
+    const int unityRound = static_cast<int>(std::llround(unityBase));
+    const double unityFracCents = (unityBase - static_cast<double>(unityRound)) * 100.0;
+    const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
+    art.unityKey = unityRound - shift.semitones;
+    art.fineTuneCents = static_cast<int>(std::lround(unityFracCents)) + shift.cents +
+                        transcoded.loopPitchCorrectionCents;
+    art.loopPitchCorrectionCents = transcoded.loopPitchCorrectionCents;
+    art.sourceVolume = 127;  // unity: the module's own Volume lane carries every level
+
+    const std::string name = "Sample " + std::to_string(s);
+    const std::int32_t rowIndex = static_cast<std::int32_t>(bank.articulations.size());
+    appendSingleSampleInstrument(bank, name, /*drum=*/false, /*pan=*/64, /*kitKey=*/-1);
+    bank.articulations.push_back(art);
+    bank.articulationNames.push_back(name);
+    bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
+    cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
+    sampleRows[static_cast<std::size_t>(s)] = rowIndex;
+  }
+
+  int mappedInstruments = 0;
+  for (std::size_t i = 0; i < song.instruments.size(); ++i) {
+    const snes::SnesModInstrument& ins = song.instruments[i];
+    if (!ins.present) continue;
+    if (ins.sampleIndex < sampleRows.size() && sampleRows[ins.sampleIndex] >= 0) {
+      (*progMap)[i] = sampleRows[ins.sampleIndex];
+      ++mappedInstruments;
+    }
+  }
+  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+  bank.programMap = *progMap;
+  bank.programMapIsSourceDialect = true;
+
+  if (bank.articulations.empty()) {
+    if (detail != nullptr) *detail = "SNESMOD bank: no playable BRR samples decoded (DIR $" +
+                                     std::to_string(dirPage) + ")";
+    return nullptr;
+  }
+  if (detail != nullptr) {
+    *detail = "SNESMOD bank: " + std::to_string(bank.articulations.size()) + " row(s), " +
+              std::to_string(mappedInstruments) + "/64 instrument(s) mapped, " + std::to_string(skipped) +
+              " sample(s) skipped, " + std::to_string(bank.samples.size()) + " bytes SPU-ADPCM" +
+              (pwmAppended ? ", Chrono Trigger-style PWM pulse row appended (31 duty frames, 33/64..63/64, "
+                             "3.048 Hz triangular LFO, 60.0988 Hz update)"
+                           : ", no wavetable PWM row (S48 absent or sample 0 unreadable)");
   }
   return std::make_shared<const AkaoBank>(std::move(bank));
 }

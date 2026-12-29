@@ -512,7 +512,7 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
   const auto isAnySnesSourceId = [&isSnesDriverId](std::string_view id) {
     return isSnesDriverId(id) || config::isSnesWriterDriverId(id) || id == "smas" || id == "mmx1" ||
            id == "mmx2" || id == "mmx3" || id == "capcomv3" || id == "konamisnes" ||
-           id == "konaminspc" || id == "ctpsx";
+           id == "konaminspc" || id == "snesmod" || id == "ctpsx";
   };
 
   // ---- PS1 -> SNES CONVERT: THE USED SOURCE SAMPLES, ENCODED AS BRR INTO THE TARGET SNAPSHOT --------------
@@ -1609,6 +1609,7 @@ const LufiaOutputDriver kLufia2Output{"lufia2", config::AkaoVersion::LufiaSnes};
 const PendingSnesOutputDriver kCapcomV3Output{"capcomv3", "Capcom SNES V3", config::AkaoVersion::CapcomSnesV3};
 const PendingSnesOutputDriver kKonamiNinSpcOutput{"konaminspc", "Konami N-SPC", config::AkaoVersion::NinSpcSpc700};
 const PendingSnesOutputDriver kKonamiSnesOutput{"konamisnes", "Konami SNES", config::AkaoVersion::KonamiSnes};
+const PendingSnesOutputDriver kSnesModOutput{"snesmod", "SNESMOD", config::AkaoVersion::SnesMod};
 
 }  // namespace
 
@@ -1689,7 +1690,7 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
                                                  &kFfxOutput, &kActraiserOutput, &kActraiser2Output,
                                                  &kSmwOutput, &kAlttpOutput, &kKonamiNinSpcOutput, &kSd2Output, &kSd3Output,
                                                  &kSmrpgOutput, &kLufia1Output, &kLufia2Output,
-                                                 &kCapcomV3Output, &kKonamiSnesOutput,
+                                                 &kCapcomV3Output, &kKonamiSnesOutput, &kSnesModOutput,
                                                  builtinItOutputDriver(),
                                                  // NINTENDO 64 (docs/165-170): the sequence writer + anchor
                                                  // passthrough. Appended last, so the lowest-target fallback

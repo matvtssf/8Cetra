@@ -454,7 +454,7 @@ int main() {
   // reorder has to change this array on purpose, which is exactly what should be true of a list the user
   // asked to fix.
   constexpr const char* kExpectedOrder[] = {
-      "ff1",   "ff2",  "ff3",  "smw",  "actraiser", "ff4", "konaminspc", "alttp", "konamisnes", "ff5",  "lufia1", "smas",  "sd2",
+      "ff1",   "ff2",  "ff3",  "smw",  "actraiser", "ff4", "konaminspc", "alttp", "konamisnes", "snesmod", "ff5", "lufia1", "smas", "sd2",
       "actraiser2", "supermetroid", "ff6", "mmx2", "mmx1", "capcomv3", "lufia2", "ct", "sd3", "rd",
       "smrpg", "ff7", "xgpsx", "fftpsx",
       "ff5psx", "pe", "ff8", "ff6psx",
@@ -484,7 +484,8 @@ int main() {
   constexpr ExpectedSystem kExpectedSystems[] = {
       {"ff1", "NES"},       {"ff2", "NES"},         {"ff3", "NES"},
       {"smw", "SFC/SNES"},  {"actraiser", "SFC/SNES"}, {"ff4", "SFC/SNES"},
-      {"konaminspc", "SFC/SNES"}, {"alttp", "SFC/SNES"}, {"konamisnes", "SFC/SNES"}, {"ff5", "SFC/SNES"},
+      {"konaminspc", "SFC/SNES"}, {"alttp", "SFC/SNES"}, {"konamisnes", "SFC/SNES"}, {"snesmod", "SFC/SNES"},
+      {"ff5", "SFC/SNES"},
       {"lufia1", "SFC/SNES"}, {"smas", "SFC/SNES"}, {"sd2", "SFC/SNES"},    {"actraiser2", "SFC/SNES"}, {"ff6", "SFC/SNES"},
       {"supermetroid", "SFC/SNES"}, {"mmx2", "SFC/SNES"}, {"mmx1", "SFC/SNES"}, {"capcomv3", "SFC/SNES"},
       {"lufia2", "SFC/SNES"}, {"ct", "SFC/SNES"},   {"sd3", "SFC/SNES"},    {"rd", "SFC/SNES"},   {"smrpg", "SFC/SNES"},

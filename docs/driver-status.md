@@ -138,6 +138,12 @@ ja: 動作します。既存 N-SPC リーダーのコナミプロファイル（
 en: working. Konami proprietary SPC700 driver V1–V6 (`konamisnes`): Contra III (V1: 15 snapshots, USA LoROM cartridge with 20 song scripts, 93 resident SFX at `$03E6`) and Dracula X (V6: 20 snapshots, `(5,5,2)` vcmd widths, 77 resident SFX at `$0CF2`). Uses version-specific volume/pan/tempo tables and S-DSP echo. Open: no .spc writer (playback-only pending target), Dracula X ROM route, listening audit.
 ja: 動作します。コナミ独自 SPC700 ドライバー V1〜V6（`konamisnes`）に対応します（魂斗羅スピリッツ V1: 15 スナップショット、USA LoROM の 20 曲スクリプト、`$03E6` の常駐効果音 93 件、悪魔城ドラキュラXX V6: 20 スナップショット、`(5,5,2)` コマンド幅、`$0CF2` の常駐効果音 77 件）。バージョン別の音量/パン/テンポ表と S-DSP エコーを使用。残項目: .spc 書き出しなし（再生専用の保留対象）、悪魔城ドラキュラXX の ROM 経路、聴き比べ監査。
 
+## SNESMOD
+
+### Impulse Tracker modules converted to S-DSP SPCs — Impulse Tracker モジュールの SPC700 変換
+en: working. SNESMOD (`snesmod`) reads the extended SMCONV v0.1.6 lineage (module at ARAM `$1AC1`; upstream `$1A00`): 49/49 corpus SPCs probe, decode and build source-BRR banks. The decoder implements the packed pattern grammar, measured timer law (numerator `$4E00`/`$5000`, PPQN 24), software GAIN/envelope chain, M/Z hardware ADSR, header and command echo, and the S48 wavetable. S48 sample 0 uses the shared Chrono Trigger PwmPulse row (31 duty frames, 33/64..63/64, 3.048 Hz LFO, 60.0988 Hz update); non-PWM songs use the native S-DSP engine through the hub projection, PWM songs the bridged Player. Open: no .spc writer (playback-only pending target), ZMODE filter/noise/pitchmod rendering, mid-note hub pitch slides, listening audit.
+ja: 動作します。SNESMOD（`snesmod`）は拡張 SMCONV v0.1.6 系の SPC を読みます（モジュールは ARAM `$1AC1`、上流は `$1A00`）。コーパス 49/49 本すべてで検出・デコード・ソース BRR バンク構築が成功します。パック済みパターン文法、実測タイマー則（分子 `$4E00`/`$5000`、PPQN 24）、ソフトウェア GAIN/エンベロープ連鎖、M/Z のハードウェア ADSR、ヘッダーおよびコマンドのエコー、S48 ウェーブテーブルを実装しました。S48 のサンプル 0 はクロノ・トリガーと共通の PwmPulse 行（31 デューティフレーム、33/64〜63/64、3.048 Hz LFO、60.0988 Hz 更新）を使い、非 PWM 曲はハブ投影経由のネイティブ S-DSP エンジン、PWM 曲はブリッジ Player で再生します。残項目: .spc 書き出しなし（再生専用の保留対象）、ZMODE フィルター/ノイズ/ピッチモジュレーションの描画、音符途中のハブ・ピッチスライド、聴き比べ監査。
+
 ## Neverland SNES
 
 ### Lufia & the Fortress of Doom SNES — エストポリス伝記 SNES

@@ -294,6 +294,7 @@ int main() {
   {
     Sequence sfx = makeNinSpcSequence();
     sfx.headTempoPeriod = 33764;
+    sfx.headTempoOverridesStream = true;  // the authoritative SFX clock (release 0.8.20 flag)
     const SourceByteProjectionResult sfxProjection = projectSourceByteSequence(sfx, &bank, options);
     check(sfxProjection.score.timing.tempoMap.size() == 1 &&
               std::abs(sfxProjection.score.timing.tempoMap[0].bpm - 157.043) < 0.01,

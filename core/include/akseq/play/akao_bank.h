@@ -37,6 +37,7 @@
 #include "akseq/codec/snes/lufia_spc.h"
 #include "akseq/codec/snes/konami_spc.h"
 #include "akseq/codec/snes/mmx2_spc.h"
+#include "akseq/codec/snes/snesmod_spc.h"
 #include "akseq/codec/snes/suzuki_spc.h"
 #include "akseq/config/instrument_layout.h"
 #include "akseq/config/fm_patch.h"
@@ -1289,6 +1290,15 @@ struct LufiaBankMaps {
     std::vector<std::int32_t>* programMapOut = nullptr,
     std::vector<std::int32_t>* percMapOut = nullptr,
     std::string* detail = nullptr);
+
+// SNESMOD (Impulse Tracker -> SPC700): one row per module sample, mapped by the module's own 1-based
+// instrument table.  The S48 wavetable sample 0 is the Chrono Trigger-style PWM pulse row (the shared
+// `appendCtPwmPulseRow` model: triangle LFO at 3.048 Hz, one duty step per 60.0988 Hz frame, 33/64..63/64);
+// its row is mapped to the instruments that name sample 0.  `programMapOut` receives instrument index ->
+// row (-1 = no playable sample).
+[[nodiscard]] std::shared_ptr<const AkaoBank> buildSnesModSpcBankForImport(
+    std::span<const std::uint8_t> spc, const codec::snes::SnesModSong& song,
+    std::vector<std::int32_t>* programMapOut = nullptr, std::string* detail = nullptr);
 
 // THE SLOT-KEYED FORM FOR A CARTRIDGE WHOSE PER-SONG SLOT TABLE THE SNAPSHOTS PROVED: Chrono Trigger.
 //

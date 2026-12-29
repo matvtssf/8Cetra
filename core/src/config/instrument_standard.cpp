@@ -690,9 +690,25 @@ constexpr DriverInstrumentProfile kGc = makeProfile(
 constexpr DriverInstrumentProfile kKonamiSnes = makeProfile(
     "konamisnes", false, kMelodicNinSpc, kMelodicNinSpc);
 
+// ---- SNESMOD: IMPULSE TRACKER MODULES ON THE S-DSP (docs/254) ----------------------------------------
+// The module's own tables are the instrument data (64 instruments / 64 samples).  Its software volume
+// envelope is baked per tick into the hub Volume lane; hardware ADSR commands (M80-FF / Zxx) edit the
+// S-DSP ADSR1/ADSR2 registers directly and ride the hub ADSR lane; echo routing is EON.
+constexpr Methods kSnesModMethods{
+    baked("Mxx / Dxy / Nxy / volume-column levels baked into the hub Volume lane"),
+    baked("Xxx / S8x / Pxy / volume-column pan"),
+    baked("S01-S04 and S37-S38 echo routing; module header echo is the S-DSP register state"),
+    baked("M80-FF hardware ADSR1, Zxx ADSR2 through the hub ADSR lane"),
+    baked("Zxx writes the S-DSP ADSR2 sustain rate/level register through the hub ADSR lane"),
+    baked("M7F direct-gain mode restores the bank row's constant-gain envelope"),
+    baked("M80-FF / Zxx raw ADSR1/ADSR2 (the driver's release is the S-DSP ADSR2 rate)"),
+    baked("ProgramChange from the module instrument index to its sample row")};
+constexpr DriverInstrumentProfile kSnesMod = makeProfile("snesmod", false, kSnesModMethods, kSnesModMethods);
+
 constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf1,    kFf2,
                                                  kFf3,    kFf4,     kFf5,    kFf6,    kMmx2,    kMmx1,    kCapcomV3,
                                                  kKonamiSnes,
+                                                 kSnesMod,
                                                  kCt,
                                                  kRd,     kFf5Psx,  kFf1Psx, kFf6Psx, kCtPsx,
                                                  kXgPsx,  kFftPsx, kPe,     kFfx,    kCtDs,   kFf3Ds,  kFf4Ds,
