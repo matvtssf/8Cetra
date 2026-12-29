@@ -41,6 +41,7 @@ set(AKSEQ_CORE_SOURCES
   src/codec/genesis/sonic3_driver.cpp
   src/codec/genesis/sonic_chaotix_driver.cpp
   src/codec/genesis/sonic_cd_pcm_driver.cpp
+  src/codec/genesis/sonic_cd_fm_driver.cpp
   src/codec/genesis/sor1_driver.cpp
   src/codec/genesis/sor2_driver.cpp
   src/codec/genesis/sor3_driver.cpp

@@ -14,6 +14,7 @@ Updated 2026-12-23: added The Legend of Zelda: A Link to the Past (N-SPC ROM + 1
 Updated 2026-12-27: added the Sega Mega Drive / Sega CD / 32X family — Sonic 1/2/3 & Knuckles, Knuckles' Chaotix, Sonic CD ISO and Genesis VGM/VGZ — and the original-driver Streets of Rage 1–3 music/SFX catalogues with software/hardware LFO and PSG vibrato support. The 32X VU strip is 14 cells (6 FM + 4 PSG + 4 PWM).
 Updated 2026-12-27: fixed Streets of Rage 3's 60 Hz driver cadence and 10 kHz DAC rate, Genesis PSG noise/volume, SMPS slurs/SFX pitch bends, and driver pitch/volume automation.
 Updated 2026-12-28: fixed SNES SPC export after Arrange to Driver (FF4->FF6 and cross-driver arrangements, target ROM BRR transplant, supplied-base slot mapping, and per-slot tuning/ADSR tables).
+Updated 2026-12-28: Sonic CD ISO now also includes the 78 non-blank FM sound effects from MDINIT.MMD, executed through the original SMPS FM Z80 driver with their individual FM sequence tracks.
 
 ## Sega Mega Drive / Sega CD / 32X
 
@@ -30,8 +31,8 @@ en: working. `.32x` ROM executes its literal Z80 driver; the four 32X PWM voices
 ja: 動作します。`.32x` ROM のリテラル Z80 ドライバーを実行し、32X PWM の 4 ボイスが ROM テーブルのサンプル全体を、音符・レート（基準 11,000 Hz）・左右音量・パン付きで再生します（混合ドラムループのキャプチャはしません）。全曲ループ、4/4 拍子、14 VU セルに対応。
 
 ### Sonic CD — ソニック・ザ・ヘッジホッグCD
-en: working. `.iso` root `SNCBNK*.BIN` banks: all 9 banks' music and 70/70 real PCM SFX rows run through the original 68k SMPS-PCM driver. The ISO is detected before the PSX scanner; music and SFX preview in the modal.
-ja: 動作します。`.iso` の `SNCBNK*.BIN` バンクは 9 バンクすべての曲と 70/70 の実 PCM 効果音行を元の 68k SMPS-PCM ドライバーで実行します。ISO は PSX スキャナより先に判定され、曲と効果音をモーダルでプレビューできます。
+en: working. `.iso` root `SNCBNK*.BIN` banks: all 9 banks' music and 70/70 real PCM SFX rows run through the original 68k SMPS-PCM driver. `MDINIT.MMD` also supplies 78/78 non-blank FM SFX rows (90h–DFh), executed by the original SMPS FM Z80 driver with their FM sequence tracks. The ISO is detected before the PSX scanner; music, PCM SFX and FM SFX preview in the modal.
+ja: 動作します。`.iso` の `SNCBNK*.BIN` バンクは 9 バンクすべての曲と 70/70 の実 PCM 効果音行を元の 68k SMPS-PCM ドライバーで実行します。さらに `MDINIT.MMD` から 78/78 の実 FM 効果音行（90h–DFh）を元の SMPS FM Z80 ドライバーで実行し、FM シーケンストラックも取り込みます。ISO は PSX スキャナより先に判定され、曲・PCM 効果音・FM 効果音をモーダルでプレビューできます。
 
 ### Genesis-family VGM/VGZ import — Genesis 系 VGM/VGZ 取り込み
 en: working. Explicit VGM/VGZ opens import YM2612 FM/DAC, SN76489 PSG, RF5C164 and 32X PWM; game ROM paths never read VGM. Open: listening audit and reusable-sample segmentation for VGM-only sources.

@@ -552,3 +552,25 @@ the FM). On the fixed mixer the measured PSG/FM solo RMS is **0.0619 / 0.2032 =
 `tests/genesis_render.cpp` pins the first-4-s PSG RMS > 0.03 and PSG/FM > 0.20.
 Note: the normal exe was still the 5:39 PM pre-fix link while the user's 17:51
 session was running; it was relinked at 6:25 PM with both the noise and volume fixes.
+
+## 250.12 Sonic CD FM sound effects and sequence tracks (2026-12-28)
+
+The PCM banks were not the whole of Sonic CD's sound driver. The main-CPU boot
+program `MDINIT.MMD` embeds the game's SMPS FM Z80 sound-effect driver and its
+80-entry SFX index (`90h..DFh`). The driver image is located by its literal
+68000 load sequence and executed at its native Z80 entry (including its own
+YM2612 timer-B polling loop); it is not replaced by a static note table.
+
+All 78 non-blank effects import through that driver. `A9h` and `ABh` are
+immediate-stop placeholders in the original data and are omitted from the
+catalogue, matching the PCM path's omission of blank/placeholder rows. Each
+used FM channel becomes a normal sequence track with its own patch, notes,
+effects and pitch-bend/slur data; SFX `91h`, for example, yields two FM tracks
+and renders audibly through the `segacd` target (`testSonicCdFmOriginalDriver`,
+rms 0.236 / peak 0.655 on its first second). The 78-effect sweep imports every
+non-blank row with non-empty FM tracks.
+
+The Sonic CD picker encodes FM rows with bit 16 of `sourceIndex` and reads
+`MDINIT.MMD` from the user's ISO on demand. `--selftest-songlist-preview` now
+checks the real catalogue has 78 FM rows, loads SFX `91h` through the original
+driver, and previews both PCM and FM rows through the Sega CD preview engine.

@@ -91,8 +91,9 @@
 #include "akseq/codec/genesis/sonic3_driver.h"  // execute Sonic 3's literal-upload SMPS Z80 Type 2 driver
 #include "akseq/codec/genesis/sonic_chaotix_driver.h"  // execute Chaotix's original Z80 driver + PWM FIFO
 #include "akseq/codec/genesis/sonic_cd_pcm_driver.h"  // execute Sonic CD's original SMPS-PCM 68k driver
+#include "akseq/codec/genesis/sonic_cd_fm_driver.h"   // execute Sonic CD's SMPS FM Z80 sound-effect driver
 #include "akseq/codec/genesis/sor_driver.h"  // Streets of Rage 1-3 original music/SFX drivers
-#include "akseq/codec/psx/disc_image.h"            // read SNCBNK*.BIN banks from a Sonic CD ISO
+#include "akseq/codec/psx/disc_image.h"            // read SNCBNK*.BIN / MDINIT.MMD files from a Sonic CD ISO
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/level_nodes.h"
@@ -463,9 +464,12 @@ bool waitForProcessPumping(QProcess& process, int timeoutMs) {
   return false;
 }
 
+constexpr int kSonicCdFmSourceFlag = 0x10000;
+
 // Sonic CD's Sega CD data disc carries its nine PCM banks as ordinary
-// SNCBNK*.BIN files (the ISO9660 tree the PSX reader already walks).  A bank
-// is read from the user's image on demand; nothing is copied into the build.
+// SNCBNK*.BIN files and the main-CPU FM sound-effect program as MDINIT.MMD
+// (both in the ISO9660 tree the PSX reader already walks).  Each file is read
+// from the user's image on demand; nothing is copied into the build.
 bool readSonicCdPcmBank(const std::filesystem::path& isoPath, int bankIndex,
                         std::vector<std::uint8_t>& bytes, QString* error = nullptr) {
   bytes.clear();
@@ -504,6 +508,36 @@ bool readSonicCdPcmBank(const std::filesystem::path& isoPath, int bankIndex,
   return true;
 }
 
+bool readSonicCdMmd(const std::filesystem::path& isoPath, std::vector<std::uint8_t>& bytes,
+                    QString* error = nullptr) {
+  bytes.clear();
+  auto disc = akseq::codec::psx::openDiscImage(isoPath);
+  if (!disc.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Sonic CD ISO: %1")
+                   .arg(QString::fromStdString(disc.error.detail));
+    }
+    return false;
+  }
+  const auto index = akseq::codec::psx::findDiscFile(disc.value.files, "MDINIT.MMD");
+  if (!index.has_value()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Sonic CD ISO: MDINIT.MMD is not on this disc");
+    }
+    return false;
+  }
+  auto read = akseq::codec::psx::readDiscFile(disc.value, *index, 2u * 1024u * 1024u);
+  if (!read.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Sonic CD ISO: MDINIT.MMD: %1")
+                   .arg(QString::fromStdString(read.error.detail));
+    }
+    return false;
+  }
+  bytes = std::move(read.value);
+  return true;
+}
+
 bool isSonicCdIso(const std::filesystem::path& isoPath) {
   auto disc = akseq::codec::psx::openDiscImage(isoPath);
   if (!disc.ok()) return false;
@@ -511,6 +545,76 @@ bool isSonicCdIso(const std::filesystem::path& isoPath) {
     if (akseq::codec::psx::findDiscFile(disc.value.files, bank.fileName).has_value()) return true;
   }
   return false;
+}
+
+bool buildSonicCdCatalog(const std::filesystem::path& isoPath,
+                         akseq::collection::SongCatalog& catalog, int& firstSourceIndex,
+                         QString* error = nullptr) {
+  firstSourceIndex = -1;
+  auto disc = akseq::codec::psx::openDiscImage(isoPath);
+  if (!disc.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Sonic CD ISO: %1")
+                   .arg(QString::fromStdString(disc.error.detail));
+    }
+    return false;
+  }
+  catalog = {};
+  catalog.driverId = "segacd";
+  catalog.sourceName = "Sonic CD (Sega CD)";
+  const auto banks = akseq::codec::genesis::sonicCdPcmBanks();
+  for (int i = 0; i < static_cast<int>(banks.size()); ++i) {
+    const auto fileIndex = akseq::codec::psx::findDiscFile(
+        disc.value.files, banks[static_cast<std::size_t>(i)].fileName);
+    if (!fileIndex.has_value()) continue;
+    auto bytes = akseq::codec::psx::readDiscFile(disc.value, *fileIndex, 4u * 1024u * 1024u);
+    if (!bytes.ok() || !akseq::codec::genesis::isSonicCdPcmBank(bytes.value)) continue;
+    akseq::collection::CatalogSong music;
+    music.kind = akseq::collection::SongKind::Music;
+    music.title = std::string(banks[static_cast<std::size_t>(i)].title) + " PCM music";
+    music.sourceIndex = (i << 8) | 0x81;
+    music.verified = true;
+    music.sourceDriverId = "segacd";
+    if (firstSourceIndex < 0) firstSourceIndex = music.sourceIndex;
+    catalog.music.push_back(std::move(music));
+    for (const int id : akseq::codec::genesis::sonicCdPcmBankSfxIds(bytes.value)) {
+      akseq::collection::CatalogSong sfx;
+      sfx.kind = akseq::collection::SongKind::SoundEffect;
+      char idText[16];
+      std::snprintf(idText, sizeof idText, "%02X", id);
+      sfx.title = std::string(banks[static_cast<std::size_t>(i)].title) + " PCM SFX " + idText;
+      sfx.sourceIndex = (i << 8) | id;
+      sfx.verified = true;
+      sfx.sourceDriverId = "segacd";
+      catalog.soundEffects.push_back(std::move(sfx));
+    }
+  }
+  std::vector<std::uint8_t> mmd;
+  QString mmdError;
+  if (readSonicCdMmd(isoPath, mmd, &mmdError) &&
+      akseq::codec::genesis::isSonicCdFmMmd(mmd)) {
+    for (const int id : akseq::codec::genesis::sonicCdFmSfxIds(mmd)) {
+      akseq::collection::CatalogSong sfx;
+      sfx.kind = akseq::collection::SongKind::SoundEffect;
+      char idText[16];
+      std::snprintf(idText, sizeof idText, "%02X", id);
+      sfx.title = std::string("Sonic CD FM SFX ") + idText;
+      sfx.sourceIndex = kSonicCdFmSourceFlag | id;
+      sfx.verified = true;
+      sfx.sourceDriverId = "segacd";
+      catalog.soundEffects.push_back(std::move(sfx));
+    }
+  }
+  if (catalog.music.empty() || firstSourceIndex < 0) {
+    if (error != nullptr) {
+      *error = mmdError.isEmpty()
+                   ? QStringLiteral("Sonic CD ISO: no SNCBNK*.BIN PCM banks were found")
+                   : QStringLiteral("Sonic CD ISO: no SNCBNK*.BIN PCM banks were found (%1)")
+                         .arg(mmdError);
+    }
+    return false;
+  }
+  return true;
 }
 
 }  // namespace
@@ -21155,26 +21259,38 @@ void MainWindow::previewPlaySongImpl(int row) {
     return true;
   };
 
-  // SONIC CD ISO ROWS: the bank file is read from the user's disc image and the
-  // bank's own SMPS-PCM 68k driver schedules the notes; the same engine plays
-  // it as the loaded song (source driver `segacd`, RF5C164 sample rows).
+  // SONIC CD ISO ROWS: PCM rows read their bank file and execute its SMPS-PCM
+  // 68k driver; FM rows read MDINIT.MMD and execute the game's SMPS FM Z80
+  // driver.  Both use the same Sega CD preview engine as the loaded song.
   const auto previewSonicCdIso = [&](const std::filesystem::path& isoPath,
                                      int requestedSourceIndex) -> bool {
+    const bool fm = (requestedSourceIndex & kSonicCdFmSourceFlag) != 0;
     const int bankIndex = (requestedSourceIndex >> 8) & 0xFF;
     const int soundId = requestedSourceIndex & 0xFF;
-    std::vector<std::uint8_t> bank;
+    std::vector<std::uint8_t> sourceBytes;
     QString readError;
-    if (!readSonicCdPcmBank(isoPath, bankIndex, bank, &readError)) {
-      songListPane_->setPreviewStatus(
-          false, readError.isEmpty() ? uiText("songlist.preview.status.error") : readError);
-      if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(false);
-      return false;
-    }
-    const bool music = soundId == 0x81;
-    auto imported = akseq::codec::genesis::importSonicCdPcmSound(
-        bank, soundId, music ? 300.0 : 4.0);
+    auto imported = [&]() -> akseq::base::Result<akseq::driver::ImportedSong> {
+      if (fm) {
+        if (!readSonicCdMmd(isoPath, sourceBytes, &readError)) {
+          return {.value = {},
+                  .error = {akseq::base::Code::Io,
+                            readError.toStdString()}};
+        }
+        return akseq::codec::genesis::importSonicCdFmSound(sourceBytes, soundId, 4.0);
+      }
+      if (!readSonicCdPcmBank(isoPath, bankIndex, sourceBytes, &readError)) {
+        return {.value = {},
+                .error = {akseq::base::Code::Io,
+                          readError.toStdString()}};
+      }
+      const bool music = soundId == 0x81;
+      return akseq::codec::genesis::importSonicCdPcmSound(
+          sourceBytes, soundId, music ? 300.0 : 4.0);
+    }();
     if (!imported.ok()) {
-      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      const QString detail = QString::fromStdString(imported.error.detail);
+      songListPane_->setPreviewStatus(
+          false, detail.isEmpty() ? uiText("songlist.preview.status.error") : detail);
       if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(false);
       return false;
     }
@@ -24631,11 +24747,11 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
     (void)folderBefore;
   }
 
-  // ---- SONIC CD ISO: A MODAL MUSIC ROW AND AN SFX ROW PREVIEW FROM THE DISC'S OWN BANK ----
+  // ---- SONIC CD ISO: MODAL PCM AND FM ROWS PREVIEW FROM THE DISC'S OWN DATA ----
   //
-  // The picker lists each SNCBNK file's music (81h) and its real PCM effects
-  // (B1h..BAh when present).  Both row kinds must reach the Sega CD RF5C164
-  // preview through the bank's original SMPS-PCM driver, not the PSX scanner.
+  // The picker lists each SNCBNK file's music (81h), its real PCM effects and
+  // MDINIT.MMD's FM effects (90h..DFh).  Every row reaches the Sega CD preview
+  // through its original driver, not the PSX scanner.
   // The SFX tab is also the modal one-shot preview path the user asked for.
   if (std::filesystem::exists("Sonic123Gen/scd/Sonic CD.iso")) {
     const std::filesystem::path isoPath("Sonic123Gen/scd/Sonic CD.iso");
@@ -24647,6 +24763,7 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
     const SonicCdCase sonicCdCases[] = {
         {"music", akseq::collection::SongKind::Music, (0 << 8) | 0x81},
         {"sfx", akseq::collection::SongKind::SoundEffect, (0 << 8) | 0xB1},
+        {"fm-sfx", akseq::collection::SongKind::SoundEffect, kSonicCdFmSourceFlag | 0x91},
     };
     for (const SonicCdCase& testCase : sonicCdCases) {
       akseq::collection::SongCatalog catalog;
@@ -24681,12 +24798,48 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                     "songlist preview sonic-cd-iso %s: started=%d peak=%d target=\"%s\" "
                     "renderer=\"%s\" -> %s",
                     testCase.label, started, peak, target.c_str(), renderer.c_str(),
-                    pass ? "PASS: the Sonic CD bank row previews through its original SMPS-PCM "
-                           "driver (RF5C164)"
-                         : "FAIL: the Sonic CD modal row did not reach the Sega CD PCM preview "
+                    pass ? "PASS: the Sonic CD row previews through its original driver "
+                           "(SMPS-PCM RF5C164 or SMPS FM)"
+                         : "FAIL: the Sonic CD modal row did not reach the Sega CD preview "
                            "(or rendered silence)");
       out.push_back(line);
     }
+  }
+
+  // The real Sonic CD ISO catalogue must contain the FM rows as well as the PCM
+  // rows, and selecting an FM row must load through the original Z80 driver.
+  if (std::filesystem::exists("Sonic123Gen/scd/Sonic CD.iso")) {
+    const std::filesystem::path isoPath("Sonic123Gen/scd/Sonic CD.iso");
+    akseq::collection::SongCatalog catalog;
+    int firstSourceIndex = -1;
+    QString catalogError;
+    const bool catalogBuilt =
+        buildSonicCdCatalog(isoPath, catalog, firstSourceIndex, &catalogError);
+    int fmRows = 0;
+    bool hasFm91 = false;
+    for (const auto& row : catalog.soundEffects) {
+      if ((row.sourceIndex & kSonicCdFmSourceFlag) == 0) continue;
+      ++fmRows;
+      if ((row.sourceIndex & 0xFF) == 0x91) hasFm91 = true;
+    }
+    const bool previousSuppress = suppressModals_;
+    suppressModals_ = true;
+    QString loadError;
+    const bool loaded =
+        loadSonicCdFmSound(isoPath, 0x91, akseq::ui::pathText(isoPath), &loadError);
+    suppressModals_ = previousSuppress;
+    const bool pass = catalogBuilt && fmRows == 78 && hasFm91 && loaded &&
+                      driverId_ == "segacd" && !seq_.tracks.empty();
+    char line[768];
+    std::snprintf(line, sizeof(line),
+                  "sonic-cd-iso catalogue: built=%d fmRows=%d has91=%d loaded=%d "
+                  "driver=\"%s\" tracks=%zu -> %s",
+                  catalogBuilt ? 1 : 0, fmRows, hasFm91 ? 1 : 0, loaded ? 1 : 0,
+                  driverId_.c_str(), seq_.tracks.size(),
+                  pass ? "PASS: the picker lists 78 Sonic CD FM effects and loads them through "
+                         "the original SMPS FM driver"
+                       : "FAIL: the Sonic CD FM catalogue or its load path is incomplete");
+    out.push_back(line);
   }
 
   // ---- THE FOUR ROM FAMILIES' SOUND-EFFECTS TAB ALSO PREVIEWS THROUGH THEIR DRIVER ----
@@ -39713,53 +39866,32 @@ bool MainWindow::loadSonicCdPcmSound(const std::filesystem::path& isoPath, int b
                                  : QStringLiteral("genesis-driver-sfx"));
 }
 
+bool MainWindow::loadSonicCdFmSound(const std::filesystem::path& isoPath, int soundId,
+                                    const QString& path, QString* error) {
+  playback_.clearSdspMaterialForOpen();
+  std::vector<std::uint8_t> mmd;
+  QString readError;
+  if (!readSonicCdMmd(isoPath, mmd, &readError)) {
+    if (error != nullptr) *error = readError;
+    return false;
+  }
+  auto imported = akseq::codec::genesis::importSonicCdFmSound(mmd, soundId, 4.0);
+  if (!imported.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Sonic CD original SMPS FM driver: %1")
+                   .arg(QString::fromStdString(imported.error.detail));
+    }
+    return false;
+  }
+  return adoptImportedSong(imported, mmd, error, path, QFileInfo(path).fileName(),
+                           QStringLiteral("genesis-driver-sfx"));
+}
+
 bool MainWindow::openSonicCdIso(const QString& path, QString* error) {
   const std::filesystem::path fsPath = akseq::ui::songPath(path);
-  auto disc = akseq::codec::psx::openDiscImage(fsPath);
-  if (!disc.ok()) {
-    if (error != nullptr) {
-      *error = QStringLiteral("Sonic CD ISO: %1")
-                   .arg(QString::fromStdString(disc.error.detail));
-    }
-    return false;
-  }
   akseq::collection::SongCatalog catalog;
-  catalog.driverId = "segacd";
-  catalog.sourceName = "Sonic CD (Sega CD)";
   int firstSourceIndex = -1;
-  const auto banks = akseq::codec::genesis::sonicCdPcmBanks();
-  for (int i = 0; i < static_cast<int>(banks.size()); ++i) {
-    const auto fileIndex =
-        akseq::codec::psx::findDiscFile(disc.value.files, banks[static_cast<std::size_t>(i)].fileName);
-    if (!fileIndex.has_value()) continue;
-    auto bytes = akseq::codec::psx::readDiscFile(disc.value, *fileIndex, 4u * 1024u * 1024u);
-    if (!bytes.ok() || !akseq::codec::genesis::isSonicCdPcmBank(bytes.value)) continue;
-    akseq::collection::CatalogSong music;
-    music.kind = akseq::collection::SongKind::Music;
-    music.title = std::string(banks[static_cast<std::size_t>(i)].title) + " PCM music";
-    music.sourceIndex = (i << 8) | 0x81;
-    music.verified = true;
-    music.sourceDriverId = "segacd";
-    if (firstSourceIndex < 0) firstSourceIndex = music.sourceIndex;
-    catalog.music.push_back(std::move(music));
-    for (const int id : akseq::codec::genesis::sonicCdPcmBankSfxIds(bytes.value)) {
-      akseq::collection::CatalogSong sfx;
-      sfx.kind = akseq::collection::SongKind::SoundEffect;
-      char idText[16];
-      std::snprintf(idText, sizeof idText, "%02X", id);
-      sfx.title = std::string(banks[static_cast<std::size_t>(i)].title) + " PCM SFX " + idText;
-      sfx.sourceIndex = (i << 8) | id;
-      sfx.verified = true;
-      sfx.sourceDriverId = "segacd";
-      catalog.soundEffects.push_back(std::move(sfx));
-    }
-  }
-  if (catalog.music.empty() || firstSourceIndex < 0) {
-    if (error != nullptr) {
-      *error = QStringLiteral("Sonic CD ISO: no SNCBNK*.BIN PCM banks were found");
-    }
-    return false;
-  }
+  if (!buildSonicCdCatalog(fsPath, catalog, firstSourceIndex, error)) return false;
   int pickedSourceIndex = firstSourceIndex;
   if (!suppressModals_) {
     stopSongListPreview();
@@ -39786,6 +39918,9 @@ bool MainWindow::openSonicCdIso(const QString& path, QString* error) {
     stopSongListPreview();
   }
   songFolderFilePath_ = akseq::ui::pathText(fsPath);
+  if ((pickedSourceIndex & kSonicCdFmSourceFlag) != 0) {
+    return loadSonicCdFmSound(fsPath, pickedSourceIndex & 0xFF, path, error);
+  }
   return loadSonicCdPcmSound(fsPath, (pickedSourceIndex >> 8) & 0xFF,
                              pickedSourceIndex & 0xFF, path, error);
 }

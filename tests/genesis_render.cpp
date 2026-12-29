@@ -10,6 +10,7 @@
 #include "akseq/codec/genesis/sonic3_driver.h"
 #include "akseq/codec/genesis/sonic_chaotix_driver.h"
 #include "akseq/codec/genesis/sonic_cd_pcm_driver.h"
+#include "akseq/codec/genesis/sonic_cd_fm_driver.h"
 #include "akseq/codec/psx/disc_image.h"
 #include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/it/it_write.h"
@@ -1495,6 +1496,105 @@ void testSonicCdPcmOriginalDriver() {
             << " sfx=" << sfxOk << "/" << sfxTotal << "\n";
 }
 
+void testSonicCdFmOriginalDriver() {
+  namespace fs = std::filesystem;
+  const fs::path isoPath = fs::path(AKSEQ_SONIC_DIR) / "scd" / "Sonic CD.iso";
+  if (!fs::exists(isoPath)) return;
+  auto disc = akseq::codec::psx::openDiscImage(isoPath);
+  check(disc.ok(), "Sonic CD ISO opens for the FM driver: " + disc.error.detail);
+  if (!disc.ok()) return;
+  const auto mmdIndex = akseq::codec::psx::findDiscFile(disc.value.files, "MDINIT.MMD");
+  check(mmdIndex.has_value(), "Sonic CD ISO contains MDINIT.MMD");
+  if (!mmdIndex.has_value()) return;
+  auto mmd = akseq::codec::psx::readDiscFile(disc.value, *mmdIndex, 2u * 1024u * 1024u);
+  check(mmd.ok(), "Sonic CD MDINIT.MMD reads from the ISO: " + mmd.error.detail);
+  if (!mmd.ok()) return;
+  check(akseq::codec::genesis::isSonicCdFmMmd(mmd.value),
+        "Sonic CD MDINIT.MMD embeds the original SMPS FM Z80 driver");
+  const auto ids = akseq::codec::genesis::sonicCdFmSfxIds(mmd.value);
+  check(ids.size() == 78,
+        "Sonic CD lists 78 non-blank FM sound effects (90h..DFh minus A9h/ABh)");
+  check(std::find(ids.begin(), ids.end(), 0x91) != ids.end() &&
+            std::find(ids.begin(), ids.end(), 0xA9) == ids.end() &&
+            std::find(ids.begin(), ids.end(), 0xAB) == ids.end(),
+        "Sonic CD FM SFX list keeps real rows and omits immediate-stop placeholders");
+  akseq::codec::genesis::SonicCdFmRunReport runReport;
+  auto imported =
+      akseq::codec::genesis::importSonicCdFmSound(mmd.value, 0x91, 2.0, &runReport);
+  check(imported.ok(), "Sonic CD original FM driver executes SFX 91h: " + imported.error.detail);
+  if (!imported.ok()) return;
+  check(runReport.completed && runReport.activity && runReport.ended,
+        "Sonic CD FM driver runs the effect to its stop and adds a release tail");
+  check(runReport.ymRegisterWrites > 20 && runReport.notes > 0 && runReport.tracks >= 2,
+        "Sonic CD FM driver writes decode into multiple FM sequence tracks");
+  check(imported.value.sourceDriverId == "segacd" &&
+            imported.value.sequence.tracks.size() == static_cast<std::size_t>(runReport.tracks),
+        "Sonic CD FM effect is imported as a Sega CD song with its own tracks");
+  bool allFm = !imported.value.bank.genesisPatches.empty();
+  for (const auto& patch : imported.value.bank.genesisPatches) {
+    if (patch.kind != akseq::config::GenesisVoiceKind::Fm || !patch.hasFm) allFm = false;
+  }
+  check(allFm, "Sonic CD FM effect banks carry YM2612 patches, not sampled stand-ins");
+  std::cout << "Sonic CD FM original driver: updates=" << runReport.updates
+            << " writes=" << runReport.ymRegisterWrites << " tracks=" << runReport.tracks
+            << " patches=" << runReport.patches << " notes=" << runReport.notes
+            << " samples=" << runReport.capturedSamples << "\n";
+
+  akseq::hub::DocumentProjectionOptions projectionOptions;
+  projectionOptions.sourceDriver = "segacd";
+  const auto projected =
+      akseq::hub::projectDocument(imported.value.sequence, &imported.value.bank, projectionOptions);
+  check(projected.projected, "Sonic CD FM effect projects to the hub: " + projected.reason);
+  if (projected.projected) {
+    const auto plan = akseq::play::scheduleFromHub(projected.score);
+    akseq::play::GenesisRendererConfig config;
+    config.sampleRate = 44100;
+    config.oversample = 1;
+    config.targetDriver = "segacd";
+    akseq::play::GenesisRenderer renderer(config, imported.value.bank);
+    std::string error;
+    check(renderer.configureFromPlan(plan, &error),
+          "Sonic CD FM GenesisRenderer configures: " + error);
+    std::vector<float> left(22050, 0.0f);
+    std::vector<float> right(22050, 0.0f);
+    for (std::size_t at = 0; at < left.size(); at += 1024) {
+      renderer.render(left.data() + at, right.data() + at,
+                      std::min<std::size_t>(1024, left.size() - at));
+    }
+    double peak = 0.0;
+    double energy = 0.0;
+    bool finite = true;
+    for (std::size_t i = 0; i < left.size(); ++i) {
+      finite = finite && std::isfinite(left[i]) && std::isfinite(right[i]);
+      peak = std::max(peak, std::max(std::abs(static_cast<double>(left[i])),
+                                     std::abs(static_cast<double>(right[i]))));
+      energy += static_cast<double>(left[i]) * left[i] +
+                static_cast<double>(right[i]) * right[i];
+    }
+    check(finite && peak > 0.001 && energy > 0.01,
+          "Sonic CD FM original-driver render is finite and audible");
+    std::cout << "  Sonic CD FM render: rms=" << std::sqrt(energy / (2.0 * left.size()))
+              << " peak=" << peak << "\n";
+  }
+
+  int sweepOk = 0;
+  for (const int id : ids) {
+    akseq::codec::genesis::SonicCdFmRunReport sweepReport;
+    auto sweep = akseq::codec::genesis::importSonicCdFmSound(mmd.value, id, 4.0, &sweepReport);
+    if (sweep.ok() && !sweep.value.sequence.tracks.empty() && sweepReport.notes > 0 &&
+        sweepReport.tracks > 0) {
+      ++sweepOk;
+    } else {
+      std::cout << "  Sonic CD FM sfx 0x" << std::hex << id << std::dec
+                << " miss: " << sweep.error.detail << " updates=" << sweepReport.updates
+                << " writes=" << sweepReport.ymRegisterWrites << "\n";
+    }
+  }
+  check(sweepOk == static_cast<int>(ids.size()),
+        "every non-blank Sonic CD FM sound effect imports with its FM sequence tracks");
+  std::cout << "  Sonic CD FM sweep: sfx=" << sweepOk << "/" << ids.size() << "\n";
+}
+
 void testSonicLoopCaptures() {
   namespace fs = std::filesystem;
   const auto loopTicks = [](const akseq::codec::akao::Sequence& sequence) {
@@ -2229,6 +2329,7 @@ int main() {
   testSonic3OriginalDriver();
   testChaotixOriginalDriver();
   testSonicCdPcmOriginalDriver();
+  testSonicCdFmOriginalDriver();
   testSonicLoopCaptures();
   testSn76489RegisterDecode();
   testPsgNoiseTuning();
