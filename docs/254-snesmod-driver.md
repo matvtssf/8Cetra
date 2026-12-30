@@ -130,13 +130,21 @@ The row tuning is derived, not guessed:
 c5 = 8363 * 2^(pitchBase / 768)          Hz at model key 72 (IT C-5)
 baseUnityKey = 72 - 12*log2(c5 / 32000)  S-DSP unity is 32 kHz
 unityKey = round(baseUnityKey) - rateTuningShift(storedRate).semitones
-fineTuneCents = residual + rateTuningShift(storedRate).cents + loopPitchCorrectionCents
+fineTuneCents = (round(baseUnityKey) - baseUnityKey) * 100
+              + rateTuningShift(storedRate).cents + loopPitchCorrectionCents
 ```
 
 `pitchBase` is `int16_t`, not an unsigned field.  A sample whose C5Speed is below 8363 Hz stores a
 negative value (for example `0xFF4E = -178` on Act Clear); reading it unsigned makes the computed
 C5 frequency astronomically large and gives the bank row a nonsense unity key, which is heard as an
 arbitrary off-pitch instrument.
+
+The cents residual goes **from the rounded key back to the exact key** (`round - exact`).  Writing
+`exact - round` doubles the rounding error: a sample whose exact unity key is 70.44 gets key 70 plus
+-44.7 cents, while the wrong sign gives +44.7 cents, leaving it about 89 cents sharp.  This affected
+every sample whose unity key fell between semitones and was the remaining "some SPCs are out of
+tune" defect after the signed-pitch fix.  The corpus sweep recomputes this law from each module
+sample and checks all 481 bank rows.
 
 The rows use direct-gain mode (`driverGain = $7F`): the software volume envelope is already baked
 into the hub `Volume` lane, so the hardware row itself must not add a second envelope.  Hardware
@@ -294,6 +302,9 @@ track's voice.
   the mask changes reach the voice loop;
 * signed sample tuning: Act Clear's negative `pitchBase` row has a playable unity key, and the
   corpus sweep finds 0 out-of-range unity keys across 481 bank rows;
+* rounded-key cents sign: Star Light sample 6 must land at `unityKey=78, fineTuneCents=-29`
+  (the old sign doubled the residual in the opposite direction); the corpus sweep recomputes the
+  exact law from every module sample and checks all 481 bank rows;
 * Gxy glissando: Drowning's Gxy rows produce 321 hub pitch-slide points with nonzero per-tick
   tuning;
 * a **49/49 corpus sweep**: every `.spc` under the fixture directory probes, decodes and builds a
@@ -305,6 +316,13 @@ fallback named for the PWM row) and on `firtest.spc` (native S-DSP material reso
 engine refusal).  A real non-S48 song (`02_BOSS_Sonic1_Green_Hill.spc`) renders through the native
 S-DSP session with peak 0.726, and Sandopolis's bridged Player renders with peak 9278; the live
 app snapshot during Sandopolis playback shows nonzero sounding-voice masks.
+
+After the tuning-residual fix, Star Light's SPC render and the `.it` original's software-mixer
+render have matching spectral partials (for example the isolated track 4 notes at 1177.8, 1572.2,
+3533.3, 4716.7, 5888.9 and 7861.1 Hz in both), where the old sign put every partial about 85
+cents sharp.  The SPC's converter-adjusted looped samples (Star Light sample 4, Green Hill sample
+12) retain SMConv's loop-padding pitch compensation; their loop repetition frequency matches the
+IT loop, so those are not tuning errors in the decoder.
 
 The Song List preview is wired through `previewSpcBytesCore` with the same decode/bank/native-engine
 or bridge split as Open.  `--folder ... --preview-song` was verified for a normal SNESMOD row and

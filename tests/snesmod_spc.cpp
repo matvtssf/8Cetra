@@ -9,6 +9,7 @@
 #include "akseq/chip/spu_adpcm.h"
 #include "akseq/hub/document.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/loop_alignment.h"
 #include "akseq/play/player.h"
 #include "akseq/play/session_build.h"
 
@@ -819,6 +820,55 @@ int main() {
   }
 
   {
+    // THE UNITY-KEY CENTS SIGN.  Star Light's square-lead sample 6 has an exact unity key between
+    // semitones (the old builder added +44.7c where the rounded key needed -44.7c, doubling the
+    // error to about +89c).  Check the row against the exact law recomputed from the module sample.
+    const std::vector<std::uint8_t> bytes =
+        readFile(corpus / "Completed" / "05_BOSS_Sonic1_Star_Light.spc");
+    if (!bytes.empty()) {
+      const akseq::base::Result<SnesModSong> song = decodeSnesModSpc(bytes);
+      check(song.ok(), "Star Light decodes");
+      if (song.ok() && song->samples.size() > 6u && song->samples[6].present) {
+        std::string detail;
+        const std::shared_ptr<const akseq::play::AkaoBank> bank =
+            akseq::play::buildSnesModSpcBankForImport(bytes, song.value, nullptr, &detail);
+        check(bank != nullptr && !bank->empty(), "Star Light builds a playable bank: " + detail);
+        int instrument = -1;
+        for (std::size_t i = 0; i < song->instruments.size(); ++i) {
+          if (song->instruments[i].present && song->instruments[i].sampleIndex == 6u) {
+            instrument = static_cast<int>(i);
+            break;
+          }
+        }
+        if (bank != nullptr && instrument >= 0 &&
+            static_cast<std::size_t>(instrument) < bank->programMap.size()) {
+          const std::int32_t row = bank->programMap[static_cast<std::size_t>(instrument)];
+          if (row >= 0 && static_cast<std::size_t>(row) < bank->articulations.size()) {
+            const akseq::play::AkaoArticulation& art =
+                bank->articulations[static_cast<std::size_t>(row)];
+            const double c5Hz =
+                8363.0 * std::pow(2.0, static_cast<double>(song->samples[6].pitchBase) / 768.0);
+            const double unityBase = 72.0 - 12.0 * std::log2(c5Hz / 32000.0);
+            const int unityRound = static_cast<int>(std::llround(unityBase));
+            const akseq::play::RateTuningShift shift =
+                akseq::play::rateTuningShift(static_cast<double>(art.storedRateHz));
+            const int expectedUnity = unityRound - shift.semitones;
+            const int expectedFine =
+                static_cast<int>(std::lround((static_cast<double>(unityRound) - unityBase) * 100.0)) +
+                shift.cents + art.loopPitchCorrectionCents;
+            std::printf("Star Light sample 6 tuning: unityKey=%d fineTuneCents=%d (expected %d/%d)\n",
+                        int(art.unityKey), int(art.fineTuneCents), expectedUnity, expectedFine);
+            check(art.unityKey == expectedUnity,
+                  "Star Light sample 6 uses the rounded unity key");
+            check(std::abs(art.fineTuneCents - expectedFine) <= 1,
+                  "the fine tuning is the residual from the ROUNDED unity key back to the exact key");
+          }
+        }
+      }
+    }
+  }
+
+  {
     // Gxx GLISSANDO: Drowning uses Gxy throughout.  Gxy is a per-tick pull of the persistent pitch
     // toward the current note's base (the driver runs it only on ticks > 0), so a Glissando row must
     // produce nonzero Tuning events and those must reach the hub as pitch slides.  Without the Gxy
@@ -1025,6 +1075,7 @@ int main() {
     std::size_t silentRows = 0;
     std::size_t emptyRows = 0;
     std::size_t outOfRangeTuning = 0;
+    std::size_t tuningLawMismatches = 0;
     int silentSongs = 0;
     std::string firstFailure;
     std::string firstSilent;
@@ -1128,6 +1179,43 @@ int main() {
                              " fine=" + std::to_string(int(art.fineTuneCents));
           }
         }
+        // Every sample row must use the exact residual sign: the rounded key plus its cents
+        // correction is the exact unity key computed from the module's signed pitchBase.
+        if (bank->articulationNames[row].rfind("Sample ", 0) == 0) {
+          const std::string sampleNumberText = bank->articulationNames[row].substr(7);
+          int namedSample = -1;
+          if (!sampleNumberText.empty() && sampleNumberText.size() <= 3u &&
+              std::all_of(sampleNumberText.begin(), sampleNumberText.end(),
+                          [](char ch) { return ch >= '0' && ch <= '9'; })) {
+            namedSample = std::stoi(sampleNumberText);
+          }
+          const SnesModSample* matchedSample =
+              namedSample >= 0 && static_cast<std::size_t>(namedSample) < song.value.samples.size() &&
+                      song.value.samples[static_cast<std::size_t>(namedSample)].present
+                  ? &song.value.samples[static_cast<std::size_t>(namedSample)]
+                  : nullptr;
+          if (matchedSample != nullptr) {
+            const double c5Hz =
+                8363.0 * std::pow(2.0, static_cast<double>(matchedSample->pitchBase) / 768.0);
+            const double unityBase = 72.0 - 12.0 * std::log2(c5Hz / 32000.0);
+            const int unityRound = static_cast<int>(std::llround(unityBase));
+            const akseq::play::RateTuningShift shift =
+                akseq::play::rateTuningShift(static_cast<double>(art.storedRateHz));
+            const int expectedUnity = unityRound - shift.semitones;
+            const int expectedFine =
+                static_cast<int>(std::lround((static_cast<double>(unityRound) - unityBase) * 100.0)) +
+                shift.cents + art.loopPitchCorrectionCents;
+            if (art.unityKey != expectedUnity || std::abs(art.fineTuneCents - expectedFine) > 1) {
+              ++tuningLawMismatches;
+              if (firstBadTuning.empty()) {
+                firstBadTuning = it->path().filename().string() + " row " + std::to_string(row) +
+                                 " tuning " + std::to_string(int(art.unityKey)) + "/" +
+                                 std::to_string(int(art.fineTuneCents)) + " expected " +
+                                 std::to_string(expectedUnity) + "/" + std::to_string(expectedFine);
+              }
+            }
+          }
+        }
       }
     }
     std::printf("corpus sweep: %d SPC(s), %d failure(s), %zu bank row(s), %zu silent row(s), "
@@ -1141,6 +1229,8 @@ int main() {
     check(failed == 0, "every SNESMOD SPC decodes and builds a bank");
     check(outOfRangeTuning == 0,
           "every SNESMOD bank row has an in-range unity key and fine tuning (signed pitch base)");
+    check(tuningLawMismatches == 0,
+          "every SNESMOD sample row carries the exact rounded-key cents correction");
   }
 
   {

@@ -5357,7 +5357,11 @@ std::shared_ptr<const AkaoBank> buildSnesModSpcBankForImport(
     const double c5Hz = 8363.0 * std::pow(2.0, static_cast<double>(sample.pitchBase) / 768.0);
     const double unityBase = 72.0 - 12.0 * std::log2(c5Hz / 32000.0);
     const int unityRound = static_cast<int>(std::llround(unityBase));
-    const double unityFracCents = (unityBase - static_cast<double>(unityRound)) * 100.0;
+    // The row plays at `32000 * 2^((note - unityKey)/12) * 2^(fineTune/1200)`.  We store the
+    // rounded unityKey, so the cents correction goes from that rounded key BACK to the exact
+    // key: (rounded - exact), not (exact - rounded).  The old sign doubled the rounding error
+    // (up to a semitone sharp/flat) on every sample whose unity key fell between semitones.
+    const double unityFracCents = (static_cast<double>(unityRound) - unityBase) * 100.0;
     const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
     art.unityKey = unityRound - shift.semitones;
     art.fineTuneCents = static_cast<int>(std::lround(unityFracCents)) + shift.cents +
