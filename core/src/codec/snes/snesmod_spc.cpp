@@ -370,6 +370,25 @@ struct ProbeSearch {
   return out;
 }
 
+// The actual Command_Tempo build in the SPC:
+// CMP A,#$20 / BCC / CMP A,#floor / BCS / MOV A,#floor / BRA.  SMConv writes unsuffixed
+// immediates in decimal, so the supplied source's `cmp a,#80` is decimal 80 = $50; all 48
+// corpus drivers encode $50.  Reading the byte from the driver image keeps the decoder tied to
+// the sequence's actual clamp, and also accepts a $80 build.
+[[nodiscard]] std::uint8_t findTempoFloor(std::span<const std::uint8_t> aram) noexcept {
+  const std::size_t limit = std::min(aram.size(), kSnesModDriverSearchEnd);
+  for (std::size_t i = kSnesModDriverStart; i + 12u <= limit; ++i) {
+    if (aram[i] != 0x68u || aram[i + 1u] != 0x20u || aram[i + 2u] != 0x90u ||
+        aram[i + 4u] != 0x68u || aram[i + 6u] != 0xB0u || aram[i + 8u] != 0xE8u ||
+        aram[i + 9u] != aram[i + 5u]) {
+      continue;
+    }
+    const std::uint8_t floor = aram[i + 5u];
+    if (floor == 0x50u || floor == 0x80u) return floor;
+  }
+  return 0x80u;
+}
+
 struct DecChannel {
   // Persistent pattern fields.
   std::uint8_t patNote = 0;
@@ -419,6 +438,7 @@ struct DecChannel {
   int envY = 0;         // signed 8.8 level (level * 256 + fraction)
   bool keyOn = false;
   bool fade = false;
+  bool muted = false;  // S92/S93: CF_MUTE zeroes this channel's output without stopping its envelope
   bool surround = false;
   bool hardwareAdsr = false;
   std::uint8_t adsr1 = 0;
@@ -565,13 +585,20 @@ double snesModBpmFor(std::uint8_t tempo, std::uint32_t tickNumerator) noexcept {
   return 2.5 * tickRate;  // PPQN 24: BPM = tickRate * 60 / 24
 }
 
-std::uint8_t snesModTempoAfterCommand(std::uint8_t tempo, std::uint8_t param) noexcept {
-  if (param >= 0x20u) return param < 0x80u ? static_cast<std::uint8_t>(0x80u) : param;
+std::uint8_t snesModTempoAfterCommand(std::uint8_t tempo, std::uint8_t param,
+                                      std::uint8_t floor) noexcept {
+  if (param >= 0x20u) return param < floor ? floor : param;
   if (param >= 0x10u) {
     return static_cast<std::uint8_t>(tempo + (param & 0x0Fu));
   }
   const std::uint8_t next = static_cast<std::uint8_t>(tempo - param);
-  return next < 0x80u ? static_cast<std::uint8_t>(0x80u) : next;
+  return next < floor ? floor : next;
+}
+
+int snesModPitchSlideUnits(std::uint8_t param, int tick) noexcept {
+  if (param >= 0xF0u) return tick == 0 ? (param & 0x0Fu) * 4 : 0;
+  if (param >= 0xE0u) return tick == 0 ? (param & 0x0Fu) : 0;
+  return tick == 0 ? 0 : static_cast<int>(param) * 4;
 }
 
 SnesModProbe probeSnesModSpc(std::span<const std::uint8_t> aram,
@@ -609,6 +636,7 @@ SnesModProbe probeSnesModSpc(std::span<const std::uint8_t> aram,
   out.moduleAram = base;
   out.driverAram = static_cast<std::uint16_t>(sig.signatureOffset != 0u ? kSnesModDriverStart : 0u);
   out.tickNumerator = sig.numerator != 0u ? sig.numerator : kSnesModUpstreamTickNumerator;
+  out.tempoFloor = findTempoFloor(aram);
   if (sig.numerator == kSnesModModifiedTickNumerator) {
     out.variant = SnesModVariant::SuperNoFx;
   } else if (sig.numerator == kSnesModUpstreamTickNumerator) {
@@ -829,19 +857,6 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
     return current;
   };
 
-  const auto pitchSlideAmount = [](std::uint8_t param, int tick) -> int {
-    if (param >= 0xF0u) {
-      if (tick != 0) return 0;
-      return (param & 0x0Fu) * 4;
-    }
-    if (param >= 0xE0u) {
-      if (tick != 0) return 0;
-      return param & 0x0Fu;
-    }
-    if (tick == 0) return 0;
-    return static_cast<int>(param) * 4;
-  };
-
   int position = 0;
   int row = 0;
   int tick = 0;
@@ -966,6 +981,13 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
         // Note column.  A delayed note (SDy) is remembered and started on its tick below.
         const bool noteFlag = (c.flags & 0x01u) != 0u;
         const bool instrFlag = (c.flags & 0x02u) != 0u;
+        std::uint8_t resolvedS = (c.flags & 0x08u) != 0u && c.patCmd == 19u
+                                     ? (c.patParam == 0u ? c.memS : c.patParam)
+                                     : 0u;
+        const bool delayedNoteCommand =
+            (c.flags & 0x08u) != 0u && c.patCmd == 19u && (resolvedS >> 4) == 13u &&
+            (resolvedS & 0x0Fu) != 0u;
+        if (!delayedNoteCommand) c.delayNotePending = false;
         if (noteFlag) {
           const std::uint8_t note = c.patNote;
           if (note == 254u) {
@@ -983,7 +1005,13 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
             // lane carries that shape.
           } else if (note < 120u) {
             const bool glissando = c.patCmd == 7u;
-            if (glissando && c.noteActive) {
+            if (delayedNoteCommand) {
+              // SCommand_NoteDelay suppresses TF_START until mod_tick == y.  The previous note must
+              // keep sounding through the wait; emit the new note only at its delayed tick.
+              c.delayNotePending = true;
+              c.delayNoteTicks = static_cast<int>(resolvedS & 0x0Fu);
+              c.delayNotePitch = static_cast<int>(note);
+            } else if (glissando && c.noteActive) {
               // Channel_ProcessData skips Channel_StartNewNote on a note+G row; ch_note becomes the
               // target, while ch_pitch keeps the sounding pitch and Command_Glissando walks it toward
               // the target on the row's non-zero ticks.  The driver still falls through to
@@ -1138,7 +1166,7 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
             break;
           case 5:  // Exy Pitch slide down
           case 6: {  // Fxy Pitch slide up
-            const int amount = pitchSlideAmount(param, tickInRow);
+            const int amount = snesModPitchSlideUnits(param, tickInRow);
             if (amount > 0) {
               if (cmd == 5u) {
                 c.pitch64 = std::max(0, c.pitch64 - amount);
@@ -1354,12 +1382,15 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
                   pushTrackEvent(ch, effectEvent(tick, 0xB6u, "SetPanCoarse", {param}));
                   break;
                 }
-                case 9: {  // S9x surround / pitchmod mute / ZMODE
+                case 9: {  // S9x surround / mute / ZMODE
                   if (value == 1) {
                     c.surround = true;
                     c.panning = 32;
                   } else if (value == 2 || value == 3) {
-                    pushTrackEvent(ch, effectEvent(tick, 0xB7u, "PitchModMute", {param}));
+                    c.muted = (value == 2);
+                    pushTrackEvent(ch, effectEvent(tick, 0xB7u,
+                                                   value == 2 ? "MuteChannel" : "UnmuteChannel",
+                                                   {param}));
                   } else if (value >= 6) {
                     c.zMode = static_cast<std::uint8_t>(0x90u + value);
                     if (c.zMode == 0x96u) {
@@ -1379,13 +1410,13 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
                   pushTrackEvent(ch, effectEvent(tick, 0xB3u, "SCmd", {param}));
                   break;
                 case 12: {  // SCx note cut on tick x
-                  pushTrackEvent(ch, effectEvent(tick, 0xB3u, "NoteCut", {param}));
                   break;
                 }
                 case 13: {  // SDx note delay
                   if (value > 0) {
                     c.delayNotePending = true;
                     c.delayNoteTicks = value;
+                    c.delayNotePitch = static_cast<int>(c.patNote);
                   }
                   pushTrackEvent(ch, effectEvent(tick, 0xB3u, "NoteDelay", {param}));
                   break;
@@ -1406,7 +1437,7 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
           case 20: {  // Txx tempo
             if (tick0) {
               const int next = static_cast<int>(snesModTempoAfterCommand(
-                  static_cast<std::uint8_t>(tempo), param));
+                  static_cast<std::uint8_t>(tempo), param, probe.tempoFloor));
               if (next != tempo) {
                 tempo = next;
                 seq.tracks[0].events.push_back(tempoEvent(tick, static_cast<std::uint8_t>(tempo)));
@@ -1491,12 +1522,21 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
         }
       }
 
+      // SCommand_NoteCut zeroes t_volume/ch_volume when mod_tick == x.  It is not a key-off:
+      // the envelope and voice continue, which is what creates the short percussive rests.
+      if ((c.flags & 0x08u) != 0u && c.patCmd == 19u && (c.patParam >> 4) == 12u &&
+          tickInRow == static_cast<int>(c.patParam & 0x0Fu)) {
+        c.volume = 0;
+        pushTrackEvent(ch, effectEvent(tick, 0xB3u, "NoteCut", {c.patParam}));
+      }
+
       // Delayed note start (SDy): the driver turns TF_START on when mod_tick == y.  We defer the key-on
       // to that tick, keeping the row's other state changes at tick 0.
-      if (tickInRow > 0 && c.delayNotePending && tickInRow == c.delayNoteTicks && c.patNote < 120u) {
+      if (tickInRow > 0 && c.delayNotePending && tickInRow == c.delayNoteTicks &&
+          c.delayNotePitch >= 0 && c.delayNotePitch < 120) {
         finishNote(c, tick);
         c.delayNotePending = false;
-        c.noteBasePitch64 = static_cast<int>(c.patNote) * 64;
+        c.noteBasePitch64 = static_cast<int>(c.delayNotePitch) * 64;
         c.glissTargetPitch64 = c.noteBasePitch64;
         c.pitch64 = c.noteBasePitch64;
         c.noteActive = true;
@@ -1510,7 +1550,7 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
         c.fade = false;
         c.cmem = 0;
         noteStarted = true;
-        startedNote = static_cast<int>(c.patNote);
+        startedNote = c.delayNotePitch;
       }
 
       // Emit the program change before the note so the bank row is resolved first.
@@ -1610,10 +1650,11 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
       if (c.fade) c.fadeout = std::max(0, c.fadeout - instrumentFadeout);
 
       if (c.everStarted) {
-        const int gain7 = snesModGain7(
-            c.volume, c.cvolume, sample != nullptr ? sample->globalVolume : 64,
-            ins != nullptr ? ins->globalVolume : 128, moduleGlobalVolume, envelope255, c.fadeout,
-            moduleVolume);
+        const int gain7 =
+            c.muted ? 0
+                    : snesModGain7(c.volume, c.cvolume, sample != nullptr ? sample->globalVolume : 64,
+                                   ins != nullptr ? ins->globalVolume : 128, moduleGlobalVolume,
+                                   envelope255, c.fadeout, moduleVolume);
         if (gain7 != c.lastEmittedVolume) {
           pushTrackEvent(ch, controlEvent(tick, 0xA8u, "Volume", {static_cast<std::uint8_t>(gain7)}));
           c.lastEmittedVolume = gain7;

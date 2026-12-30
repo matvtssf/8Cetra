@@ -38,6 +38,10 @@ struct SnesModProbe {
   std::uint16_t driverAram = 0;
   std::uint32_t tickNumerator = kSnesModUpstreamTickNumerator;
   std::uint8_t directoryPage = 2;
+  // Command_Tempo's lower tempo clamp / up-slide floor in this driver build.  SMConv writes
+  // unsuffixed immediates in decimal, so the supplied source's `#80` is $50 (all 48 corpus
+  // drivers encode $50).  The probe also accepts a $80 build.
+  std::uint8_t tempoFloor = 0x80;
   std::string reason;
 };
 
@@ -124,9 +128,15 @@ struct SnesModSong {
                                    std::uint32_t tickNumerator = kSnesModModifiedTickNumerator) noexcept;
 
 // The byte Command_Tempo (Txx) stores in the module, following the driver's exact branches:
-// 0x20..0x7F -> 0x80, 0x80..0xFF -> the byte, 0x10..0x1F -> tempo + low nibble (8-bit),
-// 0x00..0x0F -> tempo - byte with a 0x80 floor (T00 still raises a tempo below 0x80 to 0x80).
-[[nodiscard]] std::uint8_t snesModTempoAfterCommand(std::uint8_t tempo, std::uint8_t param) noexcept;
+// 0x20..floor-1 -> the floor, floor..0xFF -> the byte,
+// 0x10..0x1F -> tempo + low nibble (8-bit), 0x00..0x0F -> tempo - byte with the same
+// floor (T00 raises a tempo below the floor to the floor).
+[[nodiscard]] std::uint8_t snesModTempoAfterCommand(std::uint8_t tempo, std::uint8_t param,
+                                                     std::uint8_t floor = 0x50) noexcept;
+
+// Super SNESMOD's PitchSlide_Load: normal Exy/Fxy moves xx*4 on ticks > 0; Fx fine moves
+// xy*4 on tick 0; Ex extra-fine moves xy on tick 0.  The caller's E/F letter supplies the sign.
+[[nodiscard]] int snesModPitchSlideUnits(std::uint8_t param, int tick) noexcept;
 
 [[nodiscard]] const char* snesModVariantName(SnesModVariant variant) noexcept;
 

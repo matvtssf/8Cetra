@@ -2173,7 +2173,11 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
         }
       }
       const float level = static_cast<float>(voice.envelope * shapedGain * tremoloGain * bsGameSongGain);
-      if (slot < outx.size()) outx[slot] = level;
+      // PMON reads the voice's envelope-stage output BEFORE VxVOL/EXPRESSION.  That is why a
+      // modulator can be inaudible (S92 mute sets its volume to zero) and still pitch-modulate the
+      // next voice (S05 on that carrier).  Feeding the post-volume `level` here silenced the
+      // modulation whenever the modulator was muted — the 12 Continue Earned failure.
+      if (slot < outx.size()) outx[slot] = static_cast<float>(value * voice.envelope * bsGameSongGain);
       const int mixerPan = trackPanOverride(voice.track);
       const double mixerPanNorm = mixerPan >= 0
                                       ? (static_cast<double>(std::clamp(mixerPan, 0, 127)) - 64.0) / 64.0

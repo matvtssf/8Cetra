@@ -114,18 +114,30 @@ int main() {
         "timer law: DIV $4E00/$01 leaves a zero low byte, written as a 256-clock period (78.125 BPM)");
   check(std::abs(snesModBpmFor(255, kSnesModModifiedTickNumerator) - 256.41) < 0.05,
         "timer law: tempo 255 yields the 78-clock target (about 256.4 BPM)");
-  check(snesModTempoAfterCommand(0x7F, 0x00) == 0x80,
-        "T00 is in the down branch and still raises a tempo below 0x80 to 0x80");
-  check(snesModTempoAfterCommand(0x80, 0x00) == 0x80,
-        "T00 leaves a tempo at or above 0x80 unchanged");
-  check(snesModTempoAfterCommand(0x63, 0x52) == 0x80,
-        "Txx 0x20..0x7F becomes exactly 0x80");
+  check(snesModTempoAfterCommand(0x40, 0x00) == 0x50,
+        "T00 is in the down branch and raises a tempo below the corpus $50 floor to $50");
+  check(snesModTempoAfterCommand(0x50, 0x00) == 0x50,
+        "T00 leaves a tempo at or above the floor unchanged");
+  check(snesModTempoAfterCommand(0x63, 0x23) == 0x50,
+        "Txx 0x20..0x4F becomes the $50 floor in the corpus driver");
+  check(snesModTempoAfterCommand(0x63, 0x63) == 0x63,
+        "T63 is kept when the driver's floor is $50");
   check(snesModTempoAfterCommand(0x63, 0xEF) == 0xEF,
         "TEF stays 0xEF; the driver has no 200 ceiling");
   check(snesModTempoAfterCommand(0x80, 0x13) == 0x83,
         "T10..T1F adds the low nibble to the current tempo");
-  check(snesModTempoAfterCommand(0x85, 0x05) == 0x80,
-        "T01..T0F subtracts with a 0x80 floor");
+  check(snesModTempoAfterCommand(0x55, 0x05) == 0x50,
+        "T01..T0F subtracts with the $50 floor");
+  check(snesModTempoAfterCommand(0x63, 0x63, 0x80) == 0x80,
+        "a $80-floor driver build clamps T63 to $80");
+  check(snesModTempoAfterCommand(0x85, 0x05, 0x80) == 0x80,
+        "a $80-floor driver build subtracts with an $80 floor");
+  check(snesModPitchSlideUnits(0x05, 0) == 0 && snesModPitchSlideUnits(0x05, 1) == 20,
+        "E/F normal slide moves xx*4 on ticks > 0 only");
+  check(snesModPitchSlideUnits(0xF5, 0) == 20 && snesModPitchSlideUnits(0xF5, 1) == 0,
+        "fine E/F slide moves xy*4 on tick 0 only");
+  check(snesModPitchSlideUnits(0xE5, 0) == 5 && snesModPitchSlideUnits(0xE5, 1) == 0,
+        "extra-fine E/F slide moves xy units on tick 0 only");
 
   const std::filesystem::path corpus(AKSEQ_SNESMOD_DIR);
   const std::filesystem::path testSpc = corpus / "test.spc";
@@ -223,6 +235,52 @@ int main() {
                     int(s.hasVolumeEnvelope));
         for (const std::string& line : s.report) std::printf("  %s\n", line.c_str());
         check(s.wavetableCycleEnabled, "Sandopolis S48 wavetable cycle flag is set");
+        check(s.sequence.noteCount == 815u,
+              "Sandopolis delayed notes are emitted once (815 audible note starts)");
+        check(hasMnemonic(s.sequence, "NoteCut") &&
+                  hasMnemonic(s.sequence, "NoteDelay"),
+              "Sandopolis carries SCx note-cut and SDx note-delay controls");
+        {
+          int cutsWithZeroVolume = 0;
+          int cutsTotal = 0;
+          for (const auto& track : s.sequence.tracks) {
+            for (const auto& cut : track.events) {
+              if (cut.mnemonic == nullptr || std::string_view(cut.mnemonic) != "NoteCut") continue;
+              ++cutsTotal;
+              for (const auto& volume : track.events) {
+                if (volume.tick == cut.tick && volume.mnemonic != nullptr &&
+                    std::string_view(volume.mnemonic) == "Volume" && volume.operandBytes >= 1 &&
+                    volume.raw[0] == 0) {
+                  ++cutsWithZeroVolume;
+                  break;
+                }
+              }
+            }
+          }
+          check(cutsTotal > 0 && cutsWithZeroVolume == cutsTotal,
+                "every SCx cut carries a Volume-zero point at its cut tick");
+          int delaysTotal = 0;
+          int delayedNotesMatched = 0;
+          for (const auto& track : s.sequence.tracks) {
+            for (const auto& delay : track.events) {
+              if (delay.mnemonic == nullptr || std::string_view(delay.mnemonic) != "NoteDelay" ||
+                  delay.operandBytes < 1) {
+                continue;
+              }
+              ++delaysTotal;
+              const int delayTicks = delay.raw[0] & 0x0F;
+              for (const auto& note : track.events) {
+                if (note.tick == delay.tick + delayTicks && note.mnemonic != nullptr &&
+                    std::string_view(note.mnemonic) == "Note") {
+                  ++delayedNotesMatched;
+                  break;
+                }
+              }
+            }
+          }
+          check(delaysTotal > 0 && delayedNotesMatched == delaysTotal,
+                "every SDx delay moves its note event to the delayed tick");
+        }
         check(hasMnemonic(s.sequence, "WavetableCycle"), "S48 lands a WavetableCycle control");
         check(s.instruments[6].present && s.instruments[6].envelope.size() == 3u,
               "Sandopolis instrument 6 has its 3-node software envelope");
@@ -314,6 +372,12 @@ int main() {
           bridgeOptions.programMap = bank->programMap;
           const akseq::codec::snes::SnesModTargetSong bridged =
               akseq::codec::snes::snesModToAkao(s.sequence, bridgeOptions);
+          const bool kickRowMapped =
+              bank->programMap.size() > 0 && bank->programMap[0] >= 0 &&
+              static_cast<std::size_t>(bank->programMap[0]) < bank->articulationNames.size() &&
+              bank->articulationNames[static_cast<std::size_t>(bank->programMap[0])] == "Sample 15" &&
+              bankRowDecodedPeak(*bank, static_cast<std::size_t>(bank->programMap[0])) > 300;
+          check(kickRowMapped, "Sandopolis kick instrument 0 maps to the audible sample-15 row");
           check(bridged.sequence.driver == akseq::codec::akao::SourceDriver::Akao,
                 "bridge lands an AKAO-shaped sequence for the Player");
           check(bridged.sequence.tracks.size() == 8u, "bridge keeps 8 tracks");
@@ -365,6 +429,20 @@ int main() {
             for (std::int16_t sample : pcm) peak = std::max(peak, std::abs(static_cast<int>(sample)));
             std::printf("Sandopolis Player render peak: %d\n", static_cast<int>(peak));
             check(peak > 300, "bridged SNESMOD Player render is audible (not silent)");
+            {
+              akseq::play::Player solo(bridged.sequence, options);
+              solo.setMutedTracks(0xFFull ^ (1ull << 5));
+              std::vector<std::int16_t> kickPcm(44100u * 2u * 2u, 0);
+              solo.render(kickPcm.data(), 44100u * 2u);
+              std::int32_t kickPeak = 0;
+              double kickEnergy = 0.0;
+              for (std::int16_t sample : kickPcm) {
+                kickPeak = std::max(kickPeak, std::abs(static_cast<int>(sample)));
+                kickEnergy += static_cast<double>(sample) * sample;
+              }
+              check(kickPeak > 300 && kickEnergy > 0.0,
+                    "the kick track renders through the bridged Player");
+            }
           }
 
           // A SYNTHETIC ADSR / ECHO MZ COMMAND SEQUENCE: M80-FF and Zxx must produce hub ADSR lanes from the
@@ -667,6 +745,27 @@ int main() {
                     song->sequence.noteCount, int(song->hasAdsrCommands), int(song->hasEchoCommands));
         check(song->hasAdsrCommands, "Mystic Cave's Zxx ADSR2 commands are recognised");
         check(hasMnemonic(song->sequence, "Adsr2"), "Zxx lands an Adsr2 control event");
+        check(song->sequence.noteCount == 1187u,
+              "Mystic Cave delayed notes land once (1187 audible note starts)");
+        check(hasMnemonic(song->sequence, "Glissando") &&
+                  hasMnemonic(song->sequence, "NoteDelay") &&
+                  hasMnemonic(song->sequence, "NoteCut"),
+              "Mystic Cave carries Gxx slurs, SDx delays and SCx cuts");
+        std::string detail;
+        const std::shared_ptr<const akseq::play::AkaoBank> bank =
+            akseq::play::buildSnesModSpcBankForImport(bytes, song.value, nullptr, &detail);
+        check(bank != nullptr && !bank->empty(), "Mystic Cave builds a playable bank: " + detail);
+        if (bank != nullptr) {
+          akseq::hub::DocumentProjectionOptions options;
+          options.sourceDriver = "snesmod";
+          const akseq::hub::DocumentProjectionResult projected =
+              akseq::hub::projectDocument(song->sequence, bank.get(), options);
+          check(projected.projected, "Mystic Cave projects into the hub");
+          std::size_t totalSlides = 0;
+          for (const auto& track : projected.score.tracks) totalSlides += track.slides.size();
+          std::printf("Mystic Cave hub pitch slides: %zu\n", totalSlides);
+          check(totalSlides > 100, "Mystic Cave's Gxx slurs reach the hub pitch-slide lane");
+        }
       }
     }
   }
@@ -693,6 +792,9 @@ int main() {
           }
         }
         check(pmonEvents > 0, "S05-S08 land PitchModOn/Off control events");
+        check(hasMnemonic(song->sequence, "MuteChannel") &&
+                  hasMnemonic(song->sequence, "UnmuteChannel"),
+              "Sonic Boom's S92/S93 land MuteChannel and UnmuteChannel controls");
         std::string detail;
         const std::shared_ptr<const akseq::play::AkaoBank> bank =
             akseq::play::buildSnesModSpcBankForImport(bytes, song.value, nullptr, &detail);
@@ -751,6 +853,94 @@ int main() {
             const double diffRms = std::sqrt(diffEnergy / static_cast<double>(kFrames * 2u));
             std::printf("Sonic Boom PMON render: difference RMS=%.6f\n", diffRms);
             check(diffRms > 1e-4, "the dynamic PMON lane changes the native render");
+          }
+        }
+      }
+    }
+  }
+
+  {
+    // S92/S93 MUTE + PMON TOGETHER: Continue Earned mutes tracks 2/4/6 with S92 and enables PMON on
+    // tracks 3/5/7 with S05.  The muted modulator voices must still feed PMON (the S-DSP takes the
+    // pre-volume envelope output), otherwise the carriers have no modulation and the audio is
+    // identical with the PMON lane removed.
+    const std::vector<std::uint8_t> bytes =
+        readFile(corpus / "Completed" / "12_BOSS_Sonic123K_Continue_Earned.spc");
+    if (!bytes.empty()) {
+      const akseq::base::Result<SnesModSong> song = decodeSnesModSpc(bytes);
+      check(song.ok(), "Continue Earned decodes");
+      if (song.ok()) {
+        check(hasMnemonic(song->sequence, "MuteChannel"),
+              "S92 lands a MuteChannel control");
+        std::string detail;
+        const std::shared_ptr<const akseq::play::AkaoBank> bank =
+            akseq::play::buildSnesModSpcBankForImport(bytes, song.value, nullptr, &detail);
+        check(bank != nullptr && !bank->empty(),
+              "Continue Earned builds a playable bank: " + detail);
+        akseq::hub::DocumentProjectionOptions options;
+        options.sourceDriver = "snesmod";
+        const akseq::hub::DocumentProjectionResult projected =
+            akseq::hub::projectDocument(song->sequence, bank.get(), options);
+        check(projected.projected, "Continue Earned projects into the hub");
+        check(projected.score.pitchModulation.has_value(),
+              "Continue Earned carries a hub PMON state");
+        if (projected.score.pitchModulation.has_value()) {
+          const auto& pmon = *projected.score.pitchModulation;
+          std::uint8_t tickZeroMask = 0;
+          for (const auto& point : pmon.maskPoints) {
+            if (point.tick == 0) tickZeroMask = point.voiceMask;
+          }
+          check(!pmon.maskPoints.empty() && pmon.maskPoints.front().tick == 0 &&
+                    (tickZeroMask & 0xA8u) == 0xA8u,
+                "S05 on tracks 3/5/7 lands PMON bits 3/5/7 at tick zero");
+        }
+        int mutedVolumeZero = 0;
+        for (std::size_t ti : {std::size_t{2}, std::size_t{4}, std::size_t{6}}) {
+          if (ti >= projected.score.tracks.size()) continue;
+          for (const auto& control : projected.score.tracks[ti].controls) {
+            if (control.param == akseq::hub::HubLevelParam::Volume && control.value == 0.0) {
+              ++mutedVolumeZero;
+              break;
+            }
+          }
+        }
+        check(mutedVolumeZero == 3, "S92 zeroes the three muted tracks' Volume lanes");
+        const akseq::base::Result<akseq::codec::snes::SpcFile> loaded =
+            akseq::codec::snes::loadSpc(bytes);
+        if (loaded.ok() && bank != nullptr) {
+          akseq::play::SdspSessionRequest request;
+          request.plan.hubCarrier = &projected.score;
+          request.plan.bank = bank.get();
+          request.plan.sourceDriverId = "snesmod";
+          request.material.aram = loaded.value.aram;
+          request.material.directoryPage = song->probe.directoryPage;
+          request.material.dspRegisters.assign(loaded.value.dsp.begin(), loaded.value.dsp.end());
+          request.sampleRate = 44100.0;
+          request.targetDriverId = "snesmod";
+          akseq::play::SdspSessionBuild withPmon = akseq::play::buildSdspSession(request);
+          akseq::hub::HubScore withoutPmonScore = projected.score;
+          withoutPmonScore.pitchModulation.reset();
+          request.plan.hubCarrier = &withoutPmonScore;
+          akseq::play::SdspSessionBuild withoutPmon = akseq::play::buildSdspSession(request);
+          check(withPmon.refusal.empty(), "Continue Earned PMON session builds: " + withPmon.refusal);
+          check(withoutPmon.refusal.empty(),
+                "Continue Earned no-PMON control session builds: " + withoutPmon.refusal);
+          if (withPmon.renderer != nullptr && withoutPmon.renderer != nullptr) {
+            constexpr std::size_t kFrames = 44100u * 8u;
+            std::vector<float> leftA(kFrames, 0.0f), rightA(kFrames, 0.0f);
+            std::vector<float> leftB(kFrames, 0.0f), rightB(kFrames, 0.0f);
+            withPmon.renderer->render(leftA.data(), rightA.data(), kFrames);
+            withoutPmon.renderer->render(leftB.data(), rightB.data(), kFrames);
+            double diffEnergy = 0.0;
+            for (std::size_t i = 0; i < kFrames; ++i) {
+              const double dl = static_cast<double>(leftA[i] - leftB[i]);
+              const double dr = static_cast<double>(rightA[i] - rightB[i]);
+              diffEnergy += dl * dl + dr * dr;
+            }
+            const double diffRms = std::sqrt(diffEnergy / static_cast<double>(kFrames * 2u));
+            std::printf("Continue Earned mute+PMON render: difference RMS=%.6f\n", diffRms);
+            check(diffRms > 1e-4,
+                  "muted modulator tracks still pitch-modulate through the PMON lane");
           }
         }
       }
@@ -888,9 +1078,9 @@ int main() {
             }
           }
         }
-        check(tempoBytes[0x80] && tempoBytes[0x83] && tempoBytes[0x94] && tempoBytes[0xAA] &&
+        check(tempoBytes[0x63] && tempoBytes[0x83] && tempoBytes[0x94] && tempoBytes[0xAA] &&
                   tempoBytes[0xB5],
-              "Drowning's T63/T83/T94/TAA/TB5 commands land the driver's tempo bytes");
+              "Drowning's T63/T83/T94/TAA/TB5 commands land the corpus driver's $50-floor tempo bytes");
         std::size_t glissandoTrack = song->sequence.tracks.size();
         std::size_t glissandoEvents = 0;
         for (std::size_t ti = 0; ti < song->sequence.tracks.size(); ++ti) {
@@ -926,6 +1116,20 @@ int main() {
             const akseq::hub::DocumentProjectionResult projected =
                 akseq::hub::projectDocument(song->sequence, bank.get(), options);
             check(projected.projected, "Drowning projects into the hub");
+            check(song->probe.tempoFloor == 0x50u,
+                  "Drowning's driver has the corpus $50 tempo floor");
+            bool tempo63 = false, tempo83 = false, tempo94 = false, tempoAa = false,
+                 tempoB5 = false, tempoBack = false;
+            for (const auto& point : projected.score.timing.tempoMap) {
+              if (point.tick == 128 && std::abs(point.bpm - 131.579) < 0.05) tempo83 = true;
+              if (point.tick == 256 && std::abs(point.bpm - 149.254) < 0.05) tempo94 = true;
+              if (point.tick == 384 && std::abs(point.bpm - 170.940) < 0.05) tempoAa = true;
+              if (point.tick == 512 && std::abs(point.bpm - 181.818) < 0.05) tempoB5 = true;
+              if (point.tick == 0 && std::abs(point.bpm - 99.502) < 0.05) tempo63 = true;
+              if (point.tick == 640 && std::abs(point.bpm - 99.502) < 0.05) tempoBack = true;
+            }
+            check(tempo63 && tempo83 && tempo94 && tempoAa && tempoB5 && tempoBack,
+                  "Drowning's T63/T83/T94/TAA/TB5/T63 changes land at ticks 0/128/256/384/512/640 with the $50-floor values");
             if (glissandoTrack < projected.score.tracks.size()) {
               const auto& hubTrack = projected.score.tracks[glissandoTrack];
               std::printf("Drowning glissando hub lane: track %zu has %zu pitch slide(s), %d nonzero tuning point(s)\n",

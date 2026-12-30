@@ -46,13 +46,22 @@ The tiny differences are the driver's integer division and 8-bit timer write.
 The older `8000/(256-target)` reading of this driver family is not the law SNESMOD's own
 `DIV` was written for.
 
-`Txx` follows the driver's exact branches:
+`Txx` follows the driver's exact branches.  The real `Command_Tempo` image is read from the SPC.
+The supplied SMConv source writes unsuffixed immediates in decimal, so its `cmp a,#80` is 80
+(**`$50`**), not `#80h` (128); all 48 corpus drivers encode `$50`.  Reading the byte from the
+driver keeps the decoder tied to the image's actual clamp.  It detects the literal `CMP A,#$20 /
+CMP A,#floor / MOV A,#floor` sequence and carries `SnesModProbe::tempoFloor`; a `$80`-floor build is
+also accepted.
 
-* `T20..T7F` becomes exactly `$80`;
-* `T80..TFF` sets the tempo byte directly (there is no `$C8` ceiling in the driver);
+* `T20..T(floor-1)` becomes exactly the floor (`$50` in the corpus);
+* `T(floor)..TFF` sets the tempo byte directly (there is no `$C8` ceiling in the driver);
 * `T10..T1F` adds the low nibble to the current tempo (8-bit arithmetic);
-* `T01..T0F` subtracts with a `$80` floor.  `T00` is in the down branch too, so it raises a tempo
-  below `$80` to `$80` and otherwise leaves it alone.
+* `T01..T0F` subtracts with the same floor.  `T00` is in the down branch too, so it raises a tempo
+  below the floor to the floor and otherwise leaves it alone.
+
+Drowning's header tempo is `$63` and its `T63/T83/T94/TAA/TB5/T63` stream stays at 99.5 BPM for
+`T63`; the old decoder treated the source's `#80` as `$80`, which made the early and final sections
+run at 128 BPM instead of the driver's actual timing.
 
 The decoder carries `Sequence::snesModTickNumerator`; the hub projection, the editor's
 `findTempo`, and the playback bridge all call the one `snesModBpmFor()` law.
@@ -191,6 +200,11 @@ persistent `ch_pitch` made at the start of every tick:
   `xx*4`.  The row still calls `Channel_ResetVolume`, so the software envelope restarts even though
   there is no new DSP key-on or sample start.  `Gxy` on a row without the note column targets the
   current `ch_note`;
+* `SCx` zeroes `t_volume`/`ch_volume` when `mod_tick == x`; it is not a key-off and the envelope and
+  voice keep running.  `SDx` with `x > 0` suppresses `TF_START` until `mod_tick == x`: the previous
+  note keeps sounding through the wait and the new note/key-on lands at tick `x`.  The old decoder
+  emitted both an immediate and a second delayed note, which is what broke Sandopolis's short
+  percussive rests and made notes double-attack;
 * `Hxy`/`Kxy` vibrato, `Jxy` arpeggio and `S3x` waveform selection are tick LFOs.  They modify only
   the transient pitch and must not accumulate into the persistent pitch; `Hxy` uses the driver's
   128-entry fine-sine table and its history-byte quirks for the negative half and other waveforms;
@@ -216,6 +230,10 @@ in the hub or bridge:
 * `S01/S02` toggle one channel's EON bit; `S03/S04` enable/disable all; `S0D..S0F` reset echo
   delay/volume/feedback; `S37/S38` disable/enable echo writes; `S39` resets echo/filter settings.
 * `S48/S49` enable/disable the wavetable cycle.
+* `S91/S92/S93` are channel surround, mute and unmute.  `S92/S93` alter `CF_MUTE`, which makes
+  `Channel_ProcessAudio` write zero output for the channel without stopping its envelope.  The
+  decoder folds this into the per-track `Volume` lane (0 while muted, the computed GAIN again on
+  unmute), so both the native engine and the AKAO Player path honour it.
 * `S05..S08` are PMON (pitch modulation): `S05` enables PMON on the current voice, `S06` disables
   the current voice, `S07` enables all voices and `S08` disables all.  `S09..S0C` are NON (noise):
   `S09` enables noise on the current voice, `S0A` disables the current voice, `S0B` enables all and
@@ -223,6 +241,9 @@ in the hub or bridge:
   (borrow-in), landing on the driver's `enable_one` / `disable_one` / `enable_all` / `disable_all`.
   Early SNESMOD documentation had the S09/S0A polarity backwards; the source, the SPC binaries and
   the 186-second noise reference for `sdrel.spc` all agree that `S09` turns noise ON.
+  A muted modulator voice (S92) still drives PMON: on the S-DSP the PMON input is the previous
+  voice's envelope-stage output **before VxVOL/expression**.  The native engine therefore takes its
+  PMON `outx` before `voice.volume`; feeding post-volume output made the S92+S05 combination silent.
 * `S1x/S2x` set the shared noise clock to `x` / `x+16`; `S4A..S4F` and `S54..S5F` are noise sweeps.
 * The upstream `S3x/S4x/S5x` waveform and swing commands are preserved as controls.
 
@@ -290,7 +311,8 @@ track's voice.
 
 * timer law values (125.79 / 246.91 BPM, 8-bit target wrap and `Txx` range mapping);
 * `test.spc`, `firtest.spc` (EDL 5, EFB 80, EVOL 40/40, EON 3, S99 + ZMODE), `sdrel.spc`, Sandopolis
-  (872 notes, loop 768..3072, 17 instruments, 16 samples, 32 envelope nodes, S48);
+  (815 notes after delayed notes are emitted once, loop 768..3072, 17 instruments, 16 samples,
+  32 envelope nodes, S48);
 * bank building, every row's DIR slot, the 31-frame CT PWM law and instrument 16 -> PWM row;
 * hub projection: 8 tracks, PPQN 24, timer BPM, loop, Volume controls, ProgramChanges, envelope
   lanes, echo state, noise and PMON mask lanes;
@@ -300,6 +322,15 @@ track's voice.
   the short note envelope (spcplay's reference runs noise for the full 186 s capture);
 * Sonic Boom's S05/S06 PMON lane: a with/without-lane native render differs (RMS 0.073), proving
   the mask changes reach the voice loop;
+* Continue Earned's S92-muted/S05-modulated voices: the with/without-PMON render differs (RMS
+  0.049), proving muted modulator voices still feed the carriers and the mute lanes are not
+  ignored;
+* Drowning's `$50`-floor tempo stream: the projected map is checked at ticks
+  0/128/256/384/512/640 and the app timing correlates at 0.965 with spcplay at a constant 0.60 s
+  startup lag;
+* Sandopolis: 44 SCx cut events all carry a zero-Volume lane point at the cut tick, all 57 SDx
+  delays place their note event at the delayed tick, and the kick instrument maps to its audible
+  Sample 15 row and renders through the bridged Player;
 * signed sample tuning: Act Clear's negative `pitchBase` row has a playable unity key, and the
   corpus sweep finds 0 out-of-range unity keys across 481 bank rows;
 * rounded-key cents sign: Star Light sample 6 must land at `unityKey=78, fineTuneCents=-29`
@@ -307,14 +338,15 @@ track's voice.
   exact law from every module sample and checks all 481 bank rows;
 * Gxy glissando: Drowning's Gxy rows produce 321 hub pitch-slide points with nonzero per-tick
   tuning;
+* Mystic Cave carries Gxx slides, SDx delays and SCx cuts and projects 1547 hub pitch-slide points;
 * a **49/49 corpus sweep**: every `.spc` under the fixture directory probes, decodes and builds a
   bank (0 failures as of this document);
 * refusals for zero-length and random ARAM.
 
-The application was run on `33_BOSS_SonicK_Sandopolis_1.spc` (872 drawn notes, 8 tracks, engine
+The application was run on `33_BOSS_SonicK_Sandopolis_1.spc` (815 drawn notes, 8 tracks, engine
 fallback named for the PWM row) and on `firtest.spc` (native S-DSP material resolved, 9 notes, no
 engine refusal).  A real non-S48 song (`02_BOSS_Sonic1_Green_Hill.spc`) renders through the native
-S-DSP session with peak 0.726, and Sandopolis's bridged Player renders with peak 9278; the live
+S-DSP session with peak 0.726, and Sandopolis's bridged Player renders with peak 8823; the live
 app snapshot during Sandopolis playback shows nonzero sounding-voice masks.
 
 After the tuning-residual fix, Star Light's SPC render and the `.it` original's software-mixer
