@@ -1574,7 +1574,13 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
       if (c.everStarted) {
         const int tuning64 = std::clamp(
             (c.pitch64 - c.noteBasePitch64) + c.tickPitchOffset64, -32768, 32767);
-        if (!c.tuningEmitted || tuning64 != c.lastEmittedTuning) {
+        // A new note resets the sounding pitch to its own base in Channel_StartNewNote.  Any
+        // detune/arpeggio/vibrato offset still in force at that note (for example Continue
+        // Earned's repeated EF1 fine detune) must therefore be re-emitted even when its value
+        // equals the previous note's last tuning; otherwise the hub pitch lane keeps the old
+        // slide and the new note loses the offset after the first note.
+        if (!c.tuningEmitted || tuning64 != c.lastEmittedTuning ||
+            (noteStarted && tuning64 != 0)) {
           pushTrackEvent(ch, controlEvent(tick, 0xA4u, "Tuning",
                                           {static_cast<std::uint8_t>(tuning64 & 0xFF),
                                            static_cast<std::uint8_t>((tuning64 >> 8) & 0xFF)}));

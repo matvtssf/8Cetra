@@ -24,6 +24,14 @@ namespace {
 constexpr double kSdspRate = 32000.0;
 constexpr int kDefaultRootKey = 60;
 
+// The hardware question, shared by the note-pitch clamp and the PMON step ceiling.  An empty id
+// keeps the engine's own default S-DSP shape, as the pitch clamp has always done.
+[[nodiscard]] bool isSdspHardwareDriverId(const std::string& id) {
+  if (id.empty()) return true;
+  const config::MusicSystemDriver* driver = config::driverById(id);
+  return driver == nullptr || config::isSdspHardwareVersion(driver->akaoVersion);
+}
+
 // Bit-exact S-DSP BRR decode step (matching core/src/play/akao_bank.cpp::brrDecodeStep):
 // half-scale filters, 16-bit clamp, then doubling wrap in a 16-bit register.
 [[nodiscard]] inline std::int32_t sdspBrrDecodeStep(std::int32_t nibble, int shift, int filter,
@@ -1357,13 +1365,8 @@ void SdspEngine::applyNotePitchToVoice(Voice& voice, const NoteOn& note) noexcep
                     isCapcomSnesDriver(schedule_.sourceDriver);
   const bool konamiNinSpc = config_.targetDriver == "konaminspc" ||
                             schedule_.sourceDriver == "konaminspc";
-  const auto isSdspHardwareDriver = [](const std::string& id) {
-    if (id.empty()) return true;  // the engine's own default plan is the S-DSP shape
-    const config::MusicSystemDriver* driver = config::driverById(id);
-    return driver == nullptr || config::isSdspHardwareVersion(driver->akaoVersion);
-  };
-  const bool sdspHardware = isSdspHardwareDriver(config_.targetDriver) ||
-                            isSdspHardwareDriver(schedule_.sourceDriver);
+  const bool sdspHardware = isSdspHardwareDriverId(config_.targetDriver) ||
+                            isSdspHardwareDriverId(schedule_.sourceDriver);
   double baseStep32k = step * (config_.sampleRate / 32000.0);
   if (mmx2) {
     baseStep32k = std::max(1.0 / 4096.0, baseStep32k);
@@ -2018,6 +2021,8 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       schedule_.sourceDriver == "rd" || schedule_.sourceDriver == "ct";
   const bool isMmx2 = isCapcomSnesDriver(config_.targetDriver) ||
                       isCapcomSnesDriver(schedule_.sourceDriver);
+  const bool sdspHardware = isSdspHardwareDriverId(config_.targetDriver) ||
+                            isSdspHardwareDriverId(schedule_.sourceDriver);
   const double bsGameSongGain = isBsGameGlobal ? config_.songMasterGain : 1.0;
   // A LANE STEP IS NOT A GAIN STEP. The IT import bakes its volume envelope into a 0xA3 event on almost
   // every tick; assigning `voice.volume` directly made every one of those a discontinuity in the waveform,
@@ -2058,10 +2063,14 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
         // SAR 4 on a signed value floors toward negative infinity, which is what an arithmetic shift does.
         const int shifted = outxPrev >= 0 ? (outxPrev >> 4) : -(((-outxPrev) + 15) >> 4);
         const int factor = std::clamp(shifted + 0x400, 0, 0x7FF);  // 0.00 .. 1.99
+        // The S-DSP's 14-bit pitch register has unity at 0x1000, not 0x4000: P = step32k * 4096.
+        // This branch scaled by 16384 and clamped at 0x3FFF, so every note above the sample's root
+        // key (baseStep32k > 1) collapsed to root pitch whenever PMON was enabled.  That made
+        // Continue Earned's PMON tracks play one tone at C5 instead of their written melody.
         const int pitchRegister = std::clamp(
-            static_cast<int>(std::llround(voice.baseStep32k * 16384.0)), 0, 0x3FFF);
+            static_cast<int>(std::llround(voice.baseStep32k * 4096.0)), 0, 0x3FFF);
         const int modulated = (pitchRegister * factor) >> 10;
-        step = (static_cast<double>(modulated) / 16384.0) * (32000.0 / config_.sampleRate);
+        step = (static_cast<double>(modulated) / 4096.0) * (32000.0 / config_.sampleRate);
       }
       // THE TRACK'S VIBRATO (the hub vibrato lane - the projected Lufia II LFO): the sounding voice's pitch
       // swings depth/2 cents either side of its base step at rate Hz, sine-shaped, phase continuous from the
@@ -2127,6 +2136,15 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
         const std::uint16_t reg14 = static_cast<std::uint16_t>(rawReg & 0x3FF0u);
         step = (std::max(1.0, static_cast<double>(reg14)) / 4096.0) *
                (32000.0 / static_cast<double>(config_.sampleRate));
+      }
+      // THE S-DSP DECODES AT MOST ONE BRR GROUP (4 SOURCE SAMPLES) PER 32 kHz TICK.  PMON
+      // multiplies the carrier's pitch by up to 1.99, so a high note plus a loud modulator can
+      // otherwise exceed the 14-bit register's 4x-unity ceiling.  The hardware does not advance
+      // past 4 samples/tick; clamp there on S-DSP hardware sessions only (software mixers keep
+      // their own maxPitchStep).
+      if (sdspHardware) {
+        const double maxStep = 4.0 * (32000.0 / config_.sampleRate);
+        if (step > maxStep) step = maxStep;
       }
       float value = 0.0f;
       if (!renderSample(voice, &value)) continue;

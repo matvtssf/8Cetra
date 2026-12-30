@@ -42,6 +42,25 @@ std::vector<std::uint8_t> readFile(const std::filesystem::path& path) {
                                    std::istreambuf_iterator<char>());
 }
 
+double toneMagnitude(const std::vector<float>& audio, std::size_t begin, std::size_t end,
+                     double frequency, double sampleRate) {
+  if (begin >= end || end > audio.size() || sampleRate <= 0.0) return 0.0;
+  const double pi = 3.14159265358979323846;
+  const std::size_t count = end - begin;
+  double real = 0.0;
+  double imag = 0.0;
+  for (std::size_t i = 0; i < count; ++i) {
+    const double window =
+        count > 1 ? 0.5 - 0.5 * std::cos(2.0 * pi * static_cast<double>(i) /
+                                         static_cast<double>(count - 1))
+                  : 1.0;
+    const double angle = 2.0 * pi * frequency * static_cast<double>(begin + i) / sampleRate;
+    real += static_cast<double>(audio[begin + i]) * window * std::cos(angle);
+    imag += static_cast<double>(audio[begin + i]) * window * std::sin(angle);
+  }
+  return std::sqrt(real * real + imag * imag) / static_cast<double>(count);
+}
+
 int countCategory(const akseq::codec::akao::Sequence& sequence,
                   akseq::codec::akao::Category category) {
   int n = 0;
@@ -882,6 +901,24 @@ int main() {
         const akseq::hub::DocumentProjectionResult projected =
             akseq::hub::projectDocument(song->sequence, bank.get(), options);
         check(projected.projected, "Continue Earned projects into the hub");
+        if (projected.score.tracks.size() > 7) {
+          std::size_t detunedNoteStarts = 0;
+          std::size_t matchedDetuneSlides = 0;
+          for (std::size_t ti : {std::size_t{4}, std::size_t{5}, std::size_t{6}, std::size_t{7}}) {
+            for (const auto& note : projected.score.tracks[ti].notes) {
+              ++detunedNoteStarts;
+              for (const auto& slide : projected.score.tracks[ti].slides) {
+                if (slide.tick == note.startTick &&
+                    std::abs(slide.endPitch - (note.pitch - 4.0 / 64.0)) < 1e-4) {
+                  ++matchedDetuneSlides;
+                  break;
+                }
+              }
+            }
+          }
+          check(detunedNoteStarts == 40 && matchedDetuneSlides == detunedNoteStarts,
+                "Continue Earned re-applies EF1's -4/64-semitone detune at every note start");
+        }
         check(projected.score.pitchModulation.has_value(),
               "Continue Earned carries a hub PMON state");
         if (projected.score.pitchModulation.has_value()) {
@@ -941,6 +978,32 @@ int main() {
             std::printf("Continue Earned mute+PMON render: difference RMS=%.6f\n", diffRms);
             check(diffRms > 1e-4,
                   "muted modulator tracks still pitch-modulate through the PMON lane");
+          }
+          // PMON's pitch register uses the S-DSP's 14-bit unity 0x1000 (step32k * 4096), not
+          // 0x4000.  Solo the carrier track so the modulator is silent, then demand that its
+          // second note (76, above sample root 72) sounds at 659 Hz rather than clamping to C5.
+          request.plan.hubCarrier = &projected.score;
+          akseq::play::SdspSessionBuild pmonSolo = akseq::play::buildSdspSession(request);
+          check(pmonSolo.refusal.empty(),
+                "Continue Earned solo PMON session builds: " + pmonSolo.refusal);
+          if (pmonSolo.renderer != nullptr) {
+            pmonSolo.renderer->setMutedTracks(0xFFull ^ (1ull << 3));
+            constexpr std::size_t kSoloFrames = 44100u;
+            std::vector<float> soloLeft(kSoloFrames, 0.0f), soloRight(kSoloFrames, 0.0f);
+            pmonSolo.renderer->render(soloLeft.data(), soloRight.data(), kSoloFrames);
+            const std::uint64_t noteStart = pmonSolo.renderer->frameAtTick(8);
+            const std::uint64_t noteEnd = pmonSolo.renderer->frameAtTick(16);
+            const std::size_t begin = static_cast<std::size_t>(noteStart + 1000);
+            const std::size_t end = static_cast<std::size_t>(
+                noteEnd > 500 ? noteEnd - 500 : noteEnd);
+            const double rootPower =
+                toneMagnitude(soloLeft, begin, end, 523.2511306, 44100.0);
+            const double fourthPower =
+                toneMagnitude(soloLeft, begin, end, 659.2551138, 44100.0);
+            std::printf("Continue Earned PMON solo note 76: 523Hz=%.6f 659Hz=%.6f\n",
+                        rootPower, fourthPower);
+            check(fourthPower > rootPower * 2.0,
+                  "PMON keeps notes above the root key at their written pitch (no 0x3FFF clamp)");
           }
         }
       }

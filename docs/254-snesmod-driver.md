@@ -216,6 +216,12 @@ every tick where it changes.  The hub projection keeps the pattern key as `HubNo
 those points into one-tick `HubPitchSlide` events, so both the native S-DSP engine and the Player
 path render bends, vibrato, arpeggio and glissando without re-defining the note.
 
+A new note resets the sounding pitch to its own base in `Channel_StartNewNote`, so a tuning offset
+still in force must be emitted again at that note's start even when its value equals the previous
+note's last offset.  Continue Earned repeats `EF1` (-4/64 semitone, fine pitch-down 1) on its
+tracks 4-7 note rows: without the re-emission the first note detunes and every later note loses the
+offset.  The decoder now forces a `Tuning` event at each note start whenever the offset is nonzero.
+
 ## Effects and the extended Super SNESMOD commands
 
 The extended driver adds M/Z and S commands beyond upstream `sm_spc.asm`.  Decoded state that lands
@@ -244,6 +250,14 @@ in the hub or bridge:
   A muted modulator voice (S92) still drives PMON: on the S-DSP the PMON input is the previous
   voice's envelope-stage output **before VxVOL/expression**.  The native engine therefore takes its
   PMON `outx` before `voice.volume`; feeding post-volume output made the S92+S05 combination silent.
+  The PMON pitch register is 14-bit with unity at `0x1000`: `P = baseStep32k * 4096`, and PMON
+  multiplies that register by its factor.  The engine had scaled this register by `16384` and
+  clamped it at `0x3FFF`, so any carrier note above its sample's root key (base step > 1) collapsed
+  to the root pitch.  That was Continue Earned's single-tone fault: every PMON carrier was folded
+  onto C5.  Using `4096` restores the written melody while keeping PMON's 0..1.99 factor.  The
+  final step is then capped at 4 source samples per 32 kHz tick on S-DSP hardware sessions (the
+  chip decodes at most one BRR group per tick), so PMON cannot advance past the hardware ceiling;
+  software mixers keep their own `maxPitchStep`.
 * `S1x/S2x` set the shared noise clock to `x` / `x+16`; `S4A..S4F` and `S54..S5F` are noise sweeps.
 * The upstream `S3x/S4x/S5x` waveform and swing commands are preserved as controls.
 
@@ -323,8 +337,12 @@ track's voice.
 * Sonic Boom's S05/S06 PMON lane: a with/without-lane native render differs (RMS 0.073), proving
   the mask changes reach the voice loop;
 * Continue Earned's S92-muted/S05-modulated voices: the with/without-PMON render differs (RMS
-  0.049), proving muted modulator voices still feed the carriers and the mute lanes are not
-  ignored;
+  0.030476), proving muted modulator voices still feed the carriers and the mute lanes are not
+  ignored; its solo PMON carrier's second note (76, above sample root 72) has 659 Hz power
+  0.012137 against 523 Hz 0.000044, and the full native render's melody matches the reference
+  instead of clamping to one tone at C5;
+* Continue Earned's repeated EF1 detune: all 40 note starts on tracks 4-7 carry the -4/64-semitone
+  slide at the new note's tick, not only the first note;
 * Drowning's `$50`-floor tempo stream: the projected map is checked at ticks
   0/128/256/384/512/640 and the app timing correlates at 0.965 with spcplay at a constant 0.60 s
   startup lag;
