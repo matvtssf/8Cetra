@@ -1,0 +1,159 @@
+#pragma once
+
+#include "akseq/codec/genesis/fm_bake.h"
+#include "akseq/play/akao_bank.h"
+#include "theme.h"
+
+#include <QDialog>
+#include <QPoint>
+#include <QString>
+
+#include <cstddef>
+#include <functional>
+#include <string>
+#include <vector>
+
+class QCheckBox;
+class QComboBox;
+class QDoubleSpinBox;
+class QLabel;
+class QLineEdit;
+class QMouseEvent;
+class QPushButton;
+class QSlider;
+class QSpinBox;
+class QTableWidget;
+
+namespace akseq::codec::akao {
+struct Sequence;
+}
+
+namespace akseq::ui {
+
+class FmRamMeterWidget;
+class FmWaveformPreviewWidget;
+
+// Per-instrument YM2612 FM -> Sample conversion modal.
+// Supports the real-world SNESMOD / PS1 sample-saving techniques observed in the
+// "Best of Super Sonic" soundtrack:
+//   1. Trimmed start / ultra-short single-cycle loops
+//   2. Movable short loop position (attack transient + short loop)
+//   3. Decimation / reduced sample rate for ARAM
+//   4. Oversample options (1x / 2x / 4x / 8x)
+//   5. Matching target ADSR + carrier decay flattening
+//   6. Detune handling (strip, record phase cycle, Sonic 1 Green Hill volume envelope mimic)
+//   7. Chord sampling (intervals baked into one channel)
+class FmToSampleDialog : public QDialog {
+  Q_OBJECT
+
+ public:
+  using AuditionOriginalFn =
+      std::function<void(std::size_t rowIndex, int key, const std::vector<int>& chordIntervals)>;
+  using AuditionConvertedFn =
+      std::function<void(const akseq::codec::genesis::FmBakeResult& baked, int key)>;
+  using StopAuditionFn = std::function<void()>;
+
+  FmToSampleDialog(const Theme& theme,
+                   const akseq::play::AkaoBank& sourceBank,
+                   const akseq::codec::akao::Sequence* sequence,
+                   std::string targetDriverId,
+                   const akseq::codec::genesis::GenesisBankBakePlan* initialPlan = nullptr,
+                   QWidget* parent = nullptr);
+  ~FmToSampleDialog() override;
+
+  void setAuditionOriginalCallback(AuditionOriginalFn cb) { auditionOriginal_ = std::move(cb); }
+  void setAuditionConvertedCallback(AuditionConvertedFn cb) { auditionConverted_ = std::move(cb); }
+  void setStopAuditionCallback(StopAuditionFn cb) { stopAudition_ = std::move(cb); }
+
+  [[nodiscard]] const akseq::codec::genesis::GenesisBankBakePlan& plan() const noexcept {
+    return plan_;
+  }
+  [[nodiscard]] const akseq::codec::genesis::GenesisBankBakeResult& result() const noexcept {
+    return result_;
+  }
+  [[nodiscard]] QString summary() const;
+
+ protected:
+  void mousePressEvent(QMouseEvent* event) override;
+  void mouseMoveEvent(QMouseEvent* event) override;
+  void mouseReleaseEvent(QMouseEvent* event) override;
+
+ private:
+  void buildUi();
+  void populateInstrumentTable();
+  void rebakeAll();
+  void rebakeItem(int index);
+  void selectItem(int index);
+  void syncControlsFromItem(int index);
+  void readControlsIntoItem(int index);
+  void updateTableRow(int index);
+  void updateRamSummary();
+  void updatePreviewAndInfo(int index);
+  void applyPresetToAll();
+  void onAutoFitRam();
+  void onApplyClicked();
+
+  Theme theme_;
+  akseq::play::AkaoBank sourceBank_;
+  std::string targetDriverId_;
+  akseq::codec::genesis::GenesisBankBakePlan plan_;
+  akseq::codec::genesis::GenesisBankBakeResult result_;
+  std::vector<akseq::codec::genesis::FmBakeResult> cachedBakes_;
+  std::uint32_t nonFmBytes_ = 0;
+  int selectedIndex_ = -1;
+  bool syncLock_ = false;
+
+  AuditionOriginalFn auditionOriginal_;
+  AuditionConvertedFn auditionConverted_;
+  StopAuditionFn stopAudition_;
+
+  // Header & toolbar
+  QLabel* targetBadge_ = nullptr;
+  FmRamMeterWidget* ramMeter_ = nullptr;
+  QLabel* ramReadoutLabel_ = nullptr;
+  QComboBox* presetCombo_ = nullptr;
+  QComboBox* globalOversampleCombo_ = nullptr;
+
+  // Left table
+  QTableWidget* table_ = nullptr;
+
+  // Right inspector
+  QLabel* instTitleLabel_ = nullptr;
+  QLabel* instAnalysisLabel_ = nullptr;
+  FmWaveformPreviewWidget* waveform_ = nullptr;
+  QLabel* statsLabel_ = nullptr;
+  QPushButton* playOrigBtn_ = nullptr;
+  QPushButton* playConvBtn_ = nullptr;
+  QPushButton* stopBtn_ = nullptr;
+
+  // Controls
+  QComboBox* loopModeCombo_ = nullptr;
+  QSlider* loopPosSlider_ = nullptr;
+  QDoubleSpinBox* loopPosSpin_ = nullptr;
+  QSpinBox* loopCyclesSpin_ = nullptr;
+  QSpinBox* crossfadeSpin_ = nullptr;
+  QComboBox* baseRateCombo_ = nullptr;
+  QComboBox* decimationCombo_ = nullptr;
+  QLabel* effRateLabel_ = nullptr;
+  QComboBox* oversampleCombo_ = nullptr;
+  QComboBox* blockAlignCombo_ = nullptr;
+  QComboBox* detuneModeCombo_ = nullptr;
+  QSpinBox* maxPhaseSpin_ = nullptr;
+  QCheckBox* matchAdsrCheck_ = nullptr;
+  QCheckBox* flattenCarrierCheck_ = nullptr;
+  QCheckBox* normalizeCheck_ = nullptr;
+  QComboBox* chordPresetCombo_ = nullptr;
+  QLineEdit* chordIntervalsEdit_ = nullptr;
+  QSpinBox* rootKeySpin_ = nullptr;
+  QLabel* chordCostLabel_ = nullptr;
+  QLabel* diagnosticLabel_ = nullptr;
+
+  // Footer
+  QLabel* footerSummaryLabel_ = nullptr;
+  QPushButton* applyBtn_ = nullptr;
+
+  bool dragging_ = false;
+  QPoint dragOffset_;
+};
+
+}  // namespace akseq::ui

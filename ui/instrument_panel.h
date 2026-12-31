@@ -236,6 +236,7 @@ class InstrumentPanel : public QWidget {
   // per-note delay seconds - not as a track command. This is the editable form of that setting: the shell
   // writes the three values onto the articulation and reloads, the way an instrument tuning edit does.
   void instrumentVibratoEdited(int program, int sampleId, double rateHz, double depthCents, double delaySeconds);
+  void fmToSamplesRequested();
 
  private:
   void rebuildList();

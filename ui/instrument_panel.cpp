@@ -2244,6 +2244,11 @@ void InstrumentPanel::buildFmSection(QWidget* details) {
   auto* fmExport = new QToolButton(fmSection_);
   fmExport->setText(QString::fromStdString(akseq::loc::tr("instrument.fm.export")));
   fmExport->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.fm.export.hint")));
+  auto* fmConvert = new QToolButton(fmSection_);
+  fmConvert->setText(QString::fromStdString(akseq::loc::tr("instrument.fm.convertToSamples")));
+  fmConvert->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.fm.convertToSamples.hint")));
+  connect(fmConvert, &QToolButton::clicked, this, &InstrumentPanel::fmToSamplesRequested);
+  grid->addWidget(fmConvert, 0, 8, 1, 2);
   grid->addWidget(fmImport, 0, 10, 1, 1);
   grid->addWidget(fmExport, 0, 11, 1, 1);
   connect(fmImport, &QToolButton::clicked, this, [this]() {

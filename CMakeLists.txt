@@ -378,6 +378,10 @@ set(AKSEQ_UI_SOURCES
   export_dialog.cpp
   adaptation_dialog.h
   adaptation_dialog.cpp
+  fm_to_sample_dialog.h
+  fm_to_sample_dialog.cpp
+  sample_to_fm_dialog.h
+  sample_to_fm_dialog.cpp
   help_dialogs.h
   help_dialogs.cpp
   piano_roll_view.h

@@ -44,6 +44,7 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/akao/akao_source_instruments.h"  // the FF8/FF9 import's own instrument set
 #include "akseq/codec/akao/akao_track_consolidate.h"  // `ConsolidateReport`: the export modal's merge report
+#include "akseq/codec/genesis/fm_bake.h"
 #include "akseq/codec/nes/nes_rom.h"  // NesRomProbe / decodeNesRomSong — the NES ROM import path
 #include "akseq/codec/nes/nes_bank.h"  // NesBankVoiceSpec: the shared bank builder's input (docs/124 W2)
 #include "akseq/codec/nes/nes_sfx.h"  // the NES Sound Effects tab's list/decode (docs/124 W2)
@@ -2269,6 +2270,8 @@ class MainWindow : public QMainWindow {
   // The New Song dialog, shared by the File menu and the Song panel's button so they cannot diverge.
   void openNewSongDialog();
   void openAdaptationDialog();
+  void openFmToSampleDialog();
+  void openSampleToFmDialog();
   void openPreferencesDialog();
  public:
   // `--mcp-port N` PUSHES THE FLAG THROUGH THE SAME TWO MEMBERS THE PANE SETS, so there is one path to
@@ -2978,6 +2981,10 @@ class MainWindow : public QMainWindow {
   // The FF7/FF8/FF9 bank the LOADED document carries, captured at load time (before any target-bank mapping
   // replaced the playback bank). Null for a song with no source sample set of its own.
   std::shared_ptr<const akseq::play::AkaoBank> loadedSourceBank_;
+  // User-configured FM-to-Sample conversion plan and resulting baked bank/envelopes for the current song.
+  std::optional<akseq::codec::genesis::GenesisBankBakePlan> customFmBakePlan_;
+  std::shared_ptr<const akseq::play::AkaoBank> customFmBakedBank_;
+  std::map<std::size_t, akseq::config::TrackerEnvelope> customFmEnvelopes_;
   // SNAPSHOT OF THE SOURCE DOCUMENT BEFORE ANY TARGET-DRIVER ARRANGE TRANSPOSE MUTATES `seq_`, so
   // re-opening the mapping modal, changing transpose, or switching to Convert Original always starts from
   // the un-transposed source pitches rather than compounding semitone shifts.

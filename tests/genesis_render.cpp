@@ -2354,6 +2354,194 @@ void testYm2612MultiCarrierAndSl0() {
   }
 }
 
+void testFmToSampleAdvancedModes() {
+  using namespace akseq::codec::genesis;
+  // Synthetic detuned 2-carrier patch (Alg 4: OP1->OP2, OP3->OP4) modeled after Sonic 1 Green Hill lead.
+  akseq::config::FmPatch detunedLead;
+  detunedLead.algorithm = 4;
+  detunedLead.feedback = 5;
+  detunedLead.operators[0] = {.mul = 1, .detune = 0, .totalLevel = 22, .rateScaling = 0, .attackRate = 31, .decayRate = 10, .sustainRate = 0, .releaseRate = 7, .sustainLevel = 4};
+  detunedLead.operators[1] = {.mul = 1, .detune = 2, .totalLevel = 0, .rateScaling = 0, .attackRate = 31, .decayRate = 8, .sustainRate = 4, .releaseRate = 7, .sustainLevel = 4};
+  detunedLead.operators[2] = {.mul = 2, .detune = 0, .totalLevel = 28, .rateScaling = 0, .attackRate = 31, .decayRate = 12, .sustainRate = 0, .releaseRate = 7, .sustainLevel = 5};
+  detunedLead.operators[3] = {.mul = 1, .detune = 6, .totalLevel = 0, .rateScaling = 0, .attackRate = 31, .decayRate = 8, .sustainRate = 4, .releaseRate = 7, .sustainLevel = 4};
+
+  const FmPatchAnalysis info = analyzeFmPatchForSample(detunedLead, 67, "snesmod");
+  check(info.carrierCount == 2 && info.hasDetune && info.hasCarrierDetune,
+        "FM analyzer detects 2 carriers and carrier detune");
+  check(info.estimatedBeatHz > 0.2 && info.estimatedPhaseCycleMs > 0.0,
+        "FM analyzer estimates detune beat Hz and period");
+
+  // 1. TrimmedSingleCycle
+  FmBakeOptions trimOpt;
+  trimOpt.useSmartLoop = true;
+  trimOpt.loopMode = FmLoopMode::TrimmedSingleCycle;
+  trimOpt.detuneMode = FmDetuneMode::StripForCleanLoop;
+  trimOpt.blockAlign = FmBlockAlignTarget::None;
+  trimOpt.sampleRate = 22050;
+  trimOpt.key = 67;
+  trimOpt.loopCycles = 1;
+  auto trimRes = bakeFmPatchToSample(detunedLead, trimOpt);
+  check(trimRes.ok(), "TrimmedSingleCycle bakes: " + trimRes.error.detail);
+  if (trimRes.ok()) {
+    check(trimRes.value.looped && trimRes.value.loopStart == 0 && trimRes.value.brrBytes <= 256,
+          "TrimmedSingleCycle produces tiny zero-lead looped sample");
+    check(trimRes.value.peak > 0.01, "TrimmedSingleCycle is non-silent");
+  }
+
+  // 2. Movable AttackPlusShortLoop position
+  FmBakeOptions atkShort = trimOpt;
+  atkShort.loopMode = FmLoopMode::AttackPlusShortLoop;
+  atkShort.loopPositionMs = 40.0;
+  auto atk40 = bakeFmPatchToSample(detunedLead, atkShort);
+  atkShort.loopPositionMs = 180.0;
+  auto atk180 = bakeFmPatchToSample(detunedLead, atkShort);
+  check(atk40.ok() && atk180.ok() && atk180.value.loopStart > atk40.value.loopStart &&
+            atk180.value.pcm.size() > atk40.value.pcm.size(),
+        "AttackPlusShortLoop moves loopStart and grows length when loopPositionMs increases");
+
+  // 3. Decimation & Oversample (1x, 2x, 4x, 8x)
+  FmBakeOptions dec1 = atkShort;
+  dec1.loopPositionMs = 120.0;
+  dec1.sampleRate = 32000;
+  dec1.decimationFactor = 1;
+  auto d1 = bakeFmPatchToSample(detunedLead, dec1);
+  FmBakeOptions dec2 = dec1;
+  dec2.decimationFactor = 2;
+  auto d2 = bakeFmPatchToSample(detunedLead, dec2);
+  check(d1.ok() && d2.ok() && d2.value.sampleRate == 16000 && d2.value.pcm.size() < (d1.value.pcm.size() * 65) / 100,
+        "decimationFactor=2 halves effective rate and sample size");
+  for (int os : {1, 2, 4, 8}) {
+    FmBakeOptions osOpt = trimOpt;
+    osOpt.oversample = os;
+    auto osRes = bakeFmPatchToSample(detunedLead, osOpt);
+    check(osRes.ok() && osRes.value.peak > 0.01, "oversample=" + std::to_string(os) + " succeeds and is audible");
+  }
+
+  // 4. Matching ADSR + carrier decay flattening on a fast-decaying FM voice
+  akseq::config::FmPatch decaying = detunedLead;
+  decaying.operators[1].decayRate = 20;
+  decaying.operators[1].sustainLevel = 15;
+  decaying.operators[3].decayRate = 20;
+  decaying.operators[3].sustainLevel = 15;
+  FmBakeOptions flatOpt = trimOpt;
+  flatOpt.loopMode = FmLoopMode::AttackPlusShortLoop;
+  flatOpt.loopPositionMs = 200.0;
+  flatOpt.matchAdsr = true;
+  flatOpt.flattenCarrierEnvelope = true;
+  auto flatRes = bakeFmPatchToSample(decaying, flatOpt);
+  check(flatRes.ok() && flatRes.value.hasMatchedAdsr && flatRes.value.looped,
+        "Matched ADSR + carrier flatten succeeds");
+  if (flatRes.ok() && flatRes.value.loopEnd > flatRes.value.loopStart) {
+    int loopMax = 0;
+    for (std::size_t i = flatRes.value.loopStart; i < flatRes.value.loopEnd; ++i) {
+      loopMax = std::max(loopMax, std::abs(static_cast<int>(flatRes.value.pcm[i])));
+    }
+    check(loopMax > 1000, "Carrier flatten keeps loop body loud instead of decaying to silence");
+  }
+
+  // 5. Detune modes: RecordPhaseCycle (clamp + full cycle) & MimicWithVolumeEnvelope (Sonic 1 Green Hill trick)
+  FmBakeOptions phaseClampOpt = trimOpt;
+  phaseClampOpt.loopMode = FmLoopMode::PhaseCycleLoop;
+  phaseClampOpt.detuneMode = FmDetuneMode::RecordPhaseCycle;
+  phaseClampOpt.maxPhaseCycleMs = 250.0;
+  phaseClampOpt.loopPositionMs = 0.0;
+  auto phaseClampRes = bakeFmPatchToSample(detunedLead, phaseClampOpt);
+  check(phaseClampRes.ok() && phaseClampRes.value.looped && !phaseClampRes.value.notes.empty(),
+        "RecordPhaseCycle clamps overly long detune cycles and emits a diagnostic note");
+
+  FmBakeOptions phaseOpt = trimOpt;
+  phaseOpt.loopMode = FmLoopMode::PhaseCycleLoop;
+  phaseOpt.detuneMode = FmDetuneMode::RecordPhaseCycle;
+  phaseOpt.maxPhaseCycleMs = 2500.0;
+  phaseOpt.loopPositionMs = 0.0;
+  auto phaseRes = bakeFmPatchToSample(detunedLead, phaseOpt);
+  check(phaseRes.ok() && phaseRes.value.looped &&
+            (phaseRes.value.loopEnd - phaseRes.value.loopStart) >
+                (trimRes.ok() ? (trimRes.value.loopEnd - trimRes.value.loopStart) * 2u : 100u),
+        "RecordPhaseCycle captures a longer detune beating loop than single-cycle trim");
+
+  FmBakeOptions mimicOpt = trimOpt;
+  mimicOpt.loopMode = FmLoopMode::ShortLoopWithPhaseEnvelope;
+  mimicOpt.detuneMode = FmDetuneMode::MimicWithVolumeEnvelope;
+  auto mimicRes = bakeFmPatchToSample(detunedLead, mimicOpt);
+  check(mimicRes.ok() && mimicRes.value.phaseEnvelopeSynthesized &&
+            mimicRes.value.volumeEnvelope.enabled && mimicRes.value.volumeEnvelope.loop &&
+            mimicRes.value.volumeEnvelope.points.size() >= 4u,
+        "MimicWithVolumeEnvelope produces tiny wave loop + looping phase-mimic volume envelope");
+  if (mimicRes.ok() && mimicRes.value.phaseEnvelopeSynthesized) {
+    int mn = 64, mx = 0;
+    for (const auto& pt : mimicRes.value.volumeEnvelope.points) {
+      mn = std::min(mn, pt.value);
+      mx = std::max(mx, pt.value);
+    }
+    check(mx > mn, "Synthesized phase-mimic volume envelope captures real beating variation");
+  }
+
+  // 6. Chord sampling
+  FmBakeOptions chordOpt = trimOpt;
+  chordOpt.loopMode = FmLoopMode::AttackPlusShortLoop;
+  chordOpt.loopPositionMs = 60.0;
+  chordOpt.chordIntervals = {0, 4, 7};
+  auto singleRes = bakeFmPatchToSample(detunedLead, [&]() {
+    auto o = chordOpt;
+    o.chordIntervals = {0};
+    return o;
+  }());
+  auto chordRes = bakeFmPatchToSample(detunedLead, chordOpt);
+  check(chordRes.ok() && chordRes.value.peak > 0.01 &&
+            singleRes.ok() && chordRes.value.pcm != singleRes.value.pcm,
+        "Chord sampling ({0, 4, 7}) produces distinct audible waveform");
+
+  // 7. Hardware block alignment (16 for SNES BRR, 28 for PSX SPU)
+  FmBakeOptions brrOpt = trimOpt;
+  brrOpt.blockAlign = FmBlockAlignTarget::SnesBrr16;
+  auto brrRes = bakeFmPatchToSample(detunedLead, brrOpt);
+  check(brrRes.ok() && (brrRes.value.loopStart % 16u == 0u) && (brrRes.value.pcm.size() % 16u == 0u),
+        "SnesBrr16 aligns both loopStart and total length to 16-sample BRR blocks");
+
+  FmBakeOptions spuOpt = trimOpt;
+  spuOpt.blockAlign = FmBlockAlignTarget::PsxSpu28;
+  auto spuRes = bakeFmPatchToSample(detunedLead, spuOpt);
+  check(spuRes.ok() && (spuRes.value.loopStart % 28u == 0u) && (spuRes.value.pcm.size() % 28u == 0u),
+        "PsxSpu28 aligns both loopStart and total length to 28-sample SPU blocks");
+
+  // 8. Bank plan, Auto-Fit RAM budget, and bakeGenesisBankWithPlan -> IT export
+  akseq::play::AkaoBank bank;
+  for (int i = 0; i < 4; ++i) {
+    akseq::play::AkaoArticulation art;
+    art.unityKey = 48 + i * 7;
+    art.storedRateHz = 44100;
+    art.sourceDirSlot = 0xFFFF;
+    bank.articulations.push_back(art);
+    bank.articulationNames.push_back("FM Voice " + std::to_string(i + 1));
+    bank.programMap.push_back(i);
+    akseq::config::GenesisPatch g;
+    g.kind = akseq::config::GenesisVoiceKind::Fm;
+    g.hasFm = true;
+    g.fm = detunedLead;
+    g.sourceChannel = i;
+    bank.genesisPatches.push_back(g);
+  }
+  GenesisBankBakePlan plan = buildDefaultFmBakePlan(bank, nullptr, "snesmod", FmConversionPreset::SnesBalanced);
+  plan.ramBudgetBytes = 4096;  // tight 4 KiB budget forces auto-fit compaction
+  for (auto& item : plan.items) {
+    item.options.loopMode = FmLoopMode::PhaseCycleLoop;
+    item.options.loopPositionMs = 200.0;
+    item.options.sampleRate = 32000;
+  }
+  const std::uint32_t fittedEst = autoFitFmBakePlanToBudget(bank, plan);
+  check(fittedEst <= plan.ramBudgetBytes || plan.items.front().options.sampleRate <= 8000,
+        "autoFitFmBakePlanToBudget compacts oversized plan toward tight budget");
+  auto planBake = bakeGenesisBankWithPlan(bank, plan, nullptr);
+  check(planBake.ok() && planBake.value.bakedFmRows == 4 && planBake.value.skippedFmRows == 0 &&
+            !planBake.value.bank.samples.empty() && !hasUnbakedGenesisFm(planBake.value.bank),
+        "bakeGenesisBankWithPlan produces complete baked bank with SPU-ADPCM section");
+  std::cout << "FM-to-Sample advanced: trimBrr=" << (trimRes.ok() ? trimRes.value.brrBytes : 0)
+            << "B phaseEnvNodes=" << (mimicRes.ok() ? mimicRes.value.volumeEnvelope.points.size() : 0)
+            << " fittedEst=" << fittedEst << "B bakedBrr="
+            << (planBake.ok() ? planBake.value.totalBrrBytes : 0) << "B\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2364,6 +2552,7 @@ int main() {
   testSegaCdVgmRoundtrip();
   testCdaSidecar();
   testFmPatchBake();
+  testFmToSampleAdvancedModes();
   testGenesisFmBankBakeForSampledTarget();
   testGenesisSampleAudition();
   testSonic1SfxScan();
