@@ -438,7 +438,12 @@ on its channel yet (a converted file's first note), so it is played as a normal 
 ### 6.2 Retrigger, arpeggio, tremor, tremor of the note
 
 * `Qxy` retrigger: baked as REPEATED note events at `y`-tick intervals, with the volume modifier (`x`) applied
-  to the note volume each time (ITTECH's Q table). Counted `retriggersBaked`.
+  to the note volume each time (ITTECH's Q table). Counted `retriggersBaked`.  IT's retrigger counter is not
+  per-row state: it persists across consecutive Q rows, is reinitialised by explicit note data, decrements on
+  tick 0 when the Q row has no note column, and is cleared by a row without Q.  `LTTP_8.IT` was losing every
+  row-boundary retrigger (Q03 with speed 3), so its Q-driven volume crescendo played one long note instead of
+  repeated rising attacks; the synthetic `retrigger counter across rows` test pins ticks 0/3/6 and velocities
+  24 -> 30 -> 36.
 * `Jxy` arpeggio: baked as per-tick pitch offsets `0, +x, +y` (the canonical model has no arpeggio opcode).
 * `Ixy` tremor: baked as volume gating (on for `x` ticks, silent for `y`), not a re-attack.
 * `Kxx`/`Lxx` (dual commands): the vibrato/volume-slide halves are baked like `D`/`H`; `L`'s tone-portamento

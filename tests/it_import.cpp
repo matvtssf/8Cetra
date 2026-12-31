@@ -1322,6 +1322,48 @@ void testBakedEffectClasses() {
 }
 
 // =====================================================================================================
+// 14b. Qxy retrigger counter persists across rows and the volume column ramps the repeated attacks
+// =====================================================================================================
+void testRetriggerCounterAcrossRows() {
+  Module module = baseModule(1, 4);
+  module.header.initialSpeed = 3;
+  addTone(module);
+  setNote(module, 0, 0, 60);
+  setVolumeColumn(module, 0, 0, 24);
+  setEffect(module, 0, 0, 17 /*Q*/, 0x03);
+  // The packed IT stream repeats the effect and volume memories on these rows (mask bits 0x40/0x80).
+  setVolumeColumn(module, 1, 0, 30);
+  setEffect(module, 1, 0, 17 /*Q*/, 0x00);
+  setVolumeColumn(module, 2, 0, 36);
+  setEffect(module, 2, 0, 17 /*Q*/, 0x00);
+
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "retrigger rows: import succeeds");
+  if (!imported.ok()) return;
+  const auto& track = imported.value.sequence.tracks.front();
+  std::vector<int> noteTicks;
+  std::vector<std::uint32_t> noteOffsets;
+  for (const auto& event : track.events) {
+    if (event.category == akseq::codec::akao::Category::Note && event.tick < 12) {
+      noteTicks.push_back(event.tick);
+      noteOffsets.push_back(event.offset);
+    }
+  }
+  check(noteTicks.size() == 3 && noteTicks[0] == 0 && noteTicks[1] == 3 && noteTicks[2] == 6,
+        "retrigger rows: Q03 fires at ticks 0, 3 and 6 (counter persists across Q00 rows)");
+  check(noteOffsets.size() == 3 &&
+            imported.value.velocities.get(0, noteOffsets[0]) <
+                imported.value.velocities.get(0, noteOffsets[1]) &&
+            imported.value.velocities.get(0, noteOffsets[1]) <
+                imported.value.velocities.get(0, noteOffsets[2]),
+        "retrigger rows: the volume-column steps 24 -> 30 -> 36 raise each repeated note's velocity");
+  check(imported.value.stats.retriggersBaked == 2,
+        "retrigger rows: exactly two Qxy retriggers are baked");
+}
+
+// =====================================================================================================
 // 15. Pattern break (Cxx) with an explicit break row, and pattern delay (S6x/SEx)
 // =====================================================================================================
 void testPatternBreakAndDelay() {
@@ -2187,6 +2229,7 @@ int main() {
   run("event cap", testEventCapGuard);
   run("effect census", testEffectCensus);
   run("baked classes", testBakedEffectClasses);
+  run("retrigger counter across rows", testRetriggerCounterAcrossRows);
   run("break/delay", testPatternBreakAndDelay);
   run("sample mode", testSampleMode);
   run("empty orders", testEmptyOrderFallback);

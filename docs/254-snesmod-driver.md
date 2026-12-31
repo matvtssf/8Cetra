@@ -332,7 +332,8 @@ track's voice.
 
 * timer law values (125.79 / 246.91 BPM, 8-bit target wrap and `Txx` range mapping);
 * `test.spc`, `firtest.spc` (EDL 5, EFB 80, EVOL 40/40, EON 3, S99 + ZMODE), `sdrel.spc`, Sandopolis
-  (837 notes after delayed notes are emitted once, loop 768..3072, 17 instruments, 16 samples,
+  (842 notes after delayed notes are emitted once and its 5 Qxy retriggers are included, loop
+  768..3072, 17 instruments, 16 samples,
   32 envelope nodes, S48);
 * bank building, every row's DIR slot, the 31-frame CT PWM law and instrument 16 -> PWM row;
 * hub projection: 8 tracks, PPQN 24, timer BPM, loop, Volume controls, ProgramChanges, envelope
@@ -366,14 +367,35 @@ track's voice.
 * Mystic Cave carries Gxx slides, SDx delays and SCx cuts and projects 1547 hub pitch-slide points;
 * the packed-row effect-activation fix: Sandopolis channel 1 emits the five effect-inactive attacks
   after its Gxx run (ticks 198/204/210/228/384) while the G-active rows 132..197 stay tuning-only
-  slurs, taking the song from 815 to 837 note starts and Mystic Cave from 1187 to 1278;
+  slurs, taking the song from 815 to 837 note starts (842 with Qxy's later retriggers) and Mystic
+  Cave from 1187 to 1278;
+* **the newer SuperNoFX hint-free pattern layout**: a 2022 driver's `Module_ReadPattern` starts with
+  `mov y, #0` and reads the row update byte at offset 0, while the classic driver starts with
+  `mov y, #1` and skips a hint byte.  The decoder identifies the layout from the driver's own
+  machine-code signature.  Before this, `b61hm6.spc` was parsed one byte out of phase: valid notes
+  became garbage commands, it decoded as 292 notes/1264 ticks and glitched audibly.  It now decodes
+  2045 notes, 6912 ticks and loop start 256; the spcplay MCP oracle (the same file plays correctly
+  there) exposed the mismatch between the two driver generations;
+* **the library SNESMOD header scan**: a false header eight bytes before the relocated module could
+  satisfy the old loose pattern check.  Candidate headers are now scored by how many *referenced*
+  patterns parse, with unassigned playlist slots allowed as empty patterns.  All 112 detected
+  SNESMOD files in `I:/Music Work/spc` decode with 0 zero-note files, 0 decode failures and 0 bank
+  failures (previously 38 decoded to zero notes);
+* **Qxy retrigger**: both the SNESMOD decoder and IT importer now make the retrigger counter persist
+  across rows, reinitialise it on explicit note data, decrement it on tick 0 for Q rows with no note,
+  and clear it on a row without Q.  They apply the driver's exact volume table (including the
+  integer `×170/256` and `×3/2` operations) and re-attack the note.  `lttp_8`'s Q03 + volume-column
+  steps therefore produce repeated attacks rising 24 -> 30 -> 36 -> ...; `lttp_8.spc` goes from
+  1345 to 1390 note starts and `LTTP_8.IT` gets the missing row-boundary retriggers;
 * a **49/49 corpus sweep**: every `.spc` under the fixture directory probes, decodes and builds a
   bank (0 failures as of this document);
 * Song List preview parity: the S48 Sandopolis audition resolves kick program 15 to row 15 and
   renders peak 8823, matching the opened session's Player;
+* IT Qxy regression: a synthetic Q03 row followed by Q00 rows fires notes at ticks 0, 3 and 6 and
+  raises the repeated note velocities from volume-column steps 24 -> 30 -> 36;
 * refusals for zero-length and random ARAM.
 
-The application was run on `33_BOSS_SonicK_Sandopolis_1.spc` (837 drawn notes, 8 tracks, engine
+The application was run on `33_BOSS_SonicK_Sandopolis_1.spc` (842 drawn notes, 8 tracks, engine
 fallback named for the PWM row) and on `firtest.spc` (native S-DSP material resolved, 9 notes, no
 engine refusal).  A real non-S48 song (`02_BOSS_Sonic1_Green_Hill.spc`) renders through the native
 S-DSP session with peak 0.726, and Sandopolis's bridged Player renders with peak 8823; the live

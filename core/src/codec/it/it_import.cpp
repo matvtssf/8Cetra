@@ -434,6 +434,7 @@ struct ChannelState {
   int rowTicks = 0;
   int rowEffect = 0;
   int rowParam = 0;
+  bool rowNoteData = false;  // a note column byte was present in this row (Qxy counter init rule)
   // THE MIDI MACRO SELECTOR AND THE FILTER STATE (docs/221). `SFx` selects which parametered macro the
   // channel's `Z00`-`Z7F` commands run (SF0 by default). The two values are IT's per-channel filter state:
   // a Zxx that sets the same value again emits no new model event, so a static filter does not bloat the
@@ -1954,6 +1955,7 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
     ChannelState& state = states[static_cast<std::size_t>(channel)];
     const int letter = itLetterOf(state.rowEffect);
     const int param = state.rowParam;
+    if (letter != kFxQ) state.retriggerCounter = 0;  // a row without Q clears the running retrigger count
     if (letter < 0) return;
     switch (letter) {
       case kFxD: {
@@ -2205,7 +2207,9 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
         const int y = p & 0x0F;
         state.retriggerActive = state.noteActive;
         state.retriggerInterval = std::max(1, y);
-        state.retriggerCounter = state.retriggerInterval;
+        // IT's retrigger counter persists across rows.  Explicit note data reinitialises it to y;
+        // without note data the tick-0 countdown runs in the main loop (IT 2.14 it2play).
+        if (state.rowNoteData) state.retriggerCounter = state.retriggerInterval;
         state.retriggerVolumeDelta = 0;
         state.retriggerNumerator = 1;
         state.retriggerDenominator = 1;
@@ -2447,6 +2451,31 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
     }
   };
 
+  // Qxy's countdown/transform/retrigger, shared by tick 0 (when the row has no explicit note) and
+  // the non-row ticks.  The counter persists across consecutive Q rows and is cleared by a row
+  // without Q; explicit note data reinitialises it in applyEffectInit instead of decrementing here.
+  const auto retriggerTick = [&](int channel, int tick) {
+    ChannelState& state = states[static_cast<std::size_t>(channel)];
+    if (--state.retriggerCounter > 0) return;
+    state.retriggerCounter = state.retriggerInterval;
+    if (state.retriggerNumerator != 1 || state.retriggerDenominator != 1) {
+      state.noteVolume = clampInt(
+          state.noteVolume * state.retriggerNumerator / state.retriggerDenominator, 0, 64);
+    } else {
+      state.noteVolume = clampInt(state.noteVolume + state.retriggerVolumeDelta, 0, 64);
+    }
+    const int key = state.writtenNote;
+    if (key >= 0) {
+      CellResolution resolution;
+      resolution.modelKey = state.modelKey;
+      resolution.program = state.program;
+      endCurrentNote(channel, tick);
+      startNote(channel, tick, key, resolution, state.velocity);
+      state.emittedSlide = 0;
+      ++stats.retriggersBaked;
+    }
+  };
+
   // The per-tick effect updates for ticks inside a row (IT's Command* routines, non-row frames).
   const auto updateTick = [&](int channel, int tick) {
     ChannelState& state = states[static_cast<std::size_t>(channel)];
@@ -2516,27 +2545,7 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
         if (state.tremorCounter <= 0) state.tremorCounter = 1;
       }
     }
-    if (state.retriggerActive && state.noteActive) {
-      if (--state.retriggerCounter <= 0) {
-        state.retriggerCounter = state.retriggerInterval;
-        if (state.retriggerNumerator != 1 || state.retriggerDenominator != 1) {
-          state.noteVolume = clampInt(
-              state.noteVolume * state.retriggerNumerator / state.retriggerDenominator, 0, 64);
-        } else {
-          state.noteVolume = clampInt(state.noteVolume + state.retriggerVolumeDelta, 0, 64);
-        }
-        const int key = state.writtenNote;
-        if (key >= 0) {
-          CellResolution resolution;
-          resolution.modelKey = state.modelKey;
-          resolution.program = state.program;
-          endCurrentNote(channel, tick);
-          startNote(channel, tick, key, resolution, state.velocity);
-          state.emittedSlide = 0;
-          ++stats.retriggersBaked;
-        }
-      }
-    }
+    if (state.retriggerActive && state.noteActive) retriggerTick(channel, tick);
   };
 
   // Envelope stepping, the fade, and the note-end rules (IT UpdateInstruments).
@@ -2620,6 +2629,7 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
         state.tremoloVolume = 0;
         state.panbrelloPan = 0;
         state.autovibratoSemitones = 0.0;
+        state.rowNoteData = slot.note != kNone;
         if (slot.dataDelay > 0) {
           state.dataPending = true;
           state.dataTick = tick + slot.dataDelay;
@@ -2638,6 +2648,13 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
         applyNoteData(channel, tick, state.pendingNote, state.pendingInstrument, state.pendingVolume);
         noteStartedThisTick = state.noteActive && state.noteStartTick == tick;
       }
+      // A Q row with no explicit note column decrements immediately on tick 0 (IT's retrigger counter
+      // rule).  Rows with a note data byte reinitialise the counter in applyEffectInit and start
+      // counting on the next tick instead.
+      if (rowStarted && state.retriggerActive && state.noteActive && !state.rowNoteData &&
+          state.rowTick == tick) {
+        retriggerTick(channel, tick);
+      }
       // AN EMPTY ROW ENDS THE ROW-SCOPED EFFECTS. IT's InitNoCommand clears the channel's update state, so a
       // row without a cell stops the LFOs and the other per-row effects; the boundary tick is known from the
       // last row that had a cell. This used to leave the modulation state FROZEN at its last non-row-tick value
@@ -2651,6 +2668,7 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
         state.arpeggioOffset = 0;
         state.tremorActive = false;
         state.retriggerActive = false;
+        state.retriggerCounter = 0;
         state.volumeSlidePerTick = 0;
         state.fineVolume = 0;
         state.channelVolumeSlide = 0;

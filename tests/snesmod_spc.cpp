@@ -254,8 +254,8 @@ int main() {
                     int(s.hasVolumeEnvelope));
         for (const std::string& line : s.report) std::printf("  %s\n", line.c_str());
         check(s.wavetableCycleEnabled, "Sandopolis S48 wavetable cycle flag is set");
-        check(s.sequence.noteCount == 837u,
-              "Sandopolis delayed notes are emitted once (837 audible note starts)");
+        check(s.sequence.noteCount == 842u,
+              "Sandopolis delayed notes stay single-started and Qxy adds its 5 retriggers (842 note starts)");
         check(hasMnemonic(s.sequence, "NoteCut") &&
                   hasMnemonic(s.sequence, "NoteDelay"),
               "Sandopolis carries SCx note-cut and SDx note-delay controls");
@@ -1528,6 +1528,59 @@ int main() {
     for (std::size_t i = 0; i < randomAram.size(); ++i) randomAram[i] = static_cast<std::uint8_t>((i * 37u + 11u) & 0xFFu);
     const SnesModProbe refused = probeSnesModSpc(randomAram);
     check(!refused.isSnesMod, "random ARAM is not claimed as SNESMOD");
+  }
+
+  {
+    const std::filesystem::path extraDir("I:/Music Work/spc");
+    if (std::filesystem::exists(extraDir)) {
+      int spcFiles = 0, snesModFiles = 0;
+      int decodeFailures = 0, emptySongs = 0, bankFailures = 0;
+      std::error_code extraEc;
+      for (std::filesystem::directory_iterator it(extraDir, extraEc), end;
+           !extraEc && it != end; it.increment(extraEc)) {
+        if (!it->is_regular_file(extraEc) || it->path().extension() != ".spc") continue;
+        ++spcFiles;
+        const std::vector<std::uint8_t> bytes = readFile(it->path());
+        const akseq::base::Result<akseq::codec::snes::SpcFile> loaded =
+            akseq::codec::snes::loadSpc(bytes);
+        if (!loaded.ok()) continue;
+        const SnesModProbe probe = probeSnesModSpc(loaded.value.aram, loaded.value.dsp);
+        if (!probe.isSnesMod) continue;
+        ++snesModFiles;
+        const akseq::base::Result<SnesModSong> decoded = decodeSnesModSpc(bytes);
+        if (!decoded.ok()) {
+          ++decodeFailures;
+          continue;
+        }
+        if (decoded.value.sequence.noteCount == 0u) ++emptySongs;
+        std::string detail;
+        const std::shared_ptr<const akseq::play::AkaoBank> bank =
+            akseq::play::buildSnesModSpcBankForImport(bytes, decoded.value, nullptr, &detail);
+        if (!bank || bank->articulations.empty()) ++bankFailures;
+        if (it->path().filename() == "b61hm6.spc") {
+          // This 2022 Super SNESMOD file's driver uses hint-free pattern rows.  Reading it with the
+          // old hint-reader produced 292 notes and a 1264-tick song (garbage effects and audio);
+          // the real stream has 2045 note events over 6912 ticks with loop point 256.
+          check(decoded.value.sequence.noteCount >= 1900u,
+                "b61hm6.spc uses the hint-free Super SNESMOD pattern layout (not the old 292-note misparse)");
+          check(!decoded.value.sequence.tracks.empty() &&
+                    decoded.value.sequence.tracks.front().endTick == 6912,
+                "b61hm6.spc decodes to its real 6912-tick arrangement");
+          check(decoded.value.loopStartTick == 256,
+                "b61hm6.spc decodes to its real loop start at tick 256");
+        }
+        if (it->path().filename() == "lttp_8.spc") {
+          check(decoded.value.sequence.noteCount >= 1390u,
+                "lttp_8.spc Qxy rows add all 45 retrigger note starts (1390 total)");
+        }
+      }
+      std::printf("optional SNESMOD library: %d SPC file(s), %d SNESMOD, %d decode failure(s), "
+                  "%d silent, %d bank failure(s)\n",
+                  spcFiles, snesModFiles, decodeFailures, emptySongs, bankFailures);
+      check(decodeFailures == 0, "every detected SNESMOD file in the optional library decodes");
+      check(emptySongs == 0, "no detected SNESMOD file decodes to zero notes");
+      check(bankFailures == 0, "every detected SNESMOD file builds a playable SNESMOD bank");
+    }
   }
 
   if (gFailures != 0) {

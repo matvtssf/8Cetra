@@ -98,12 +98,23 @@ struct Pattern {
       aram[base + lowOffset + index] | (static_cast<std::uint16_t>(aram[base + highOffset + index]) << 8));
 }
 
-// The pattern row format (`sm_spc.asm` Module_ReadPattern): each row is a hint byte and an update-bits
-// byte, then for each set channel a mask byte whose HIGH nibble says which fields are newly read and
-// whose LOW nibble says which fields are active this row.  A low bit with no high bit reuses the
+// The classic pattern row format (`sm_spc.asm` Module_ReadPattern) starts with a hint byte and then an
+// update-bits byte.  Newer SuperNoFX drivers start directly with the update-bits byte: their
+// Module_ReadPattern is the same routine except for `mov y, #0` instead of `mov y, #1` and the missing
+// hint read.  A hint-reader parsing a hint-free module treats the first update byte as a skipped hint,
+// shifts every channel mask by one byte and turns valid notes/effects into noise.  The driver's own
+// machine-code signature decides the layout, because both layouts can pass a permissive structural parse.
+[[nodiscard]] bool usesHintFreePatterns(const std::uint8_t* aram, std::size_t aramSize) noexcept {
+  constexpr std::uint8_t kNoHintReader[] = {0x8Du, 0x00u, 0xF7u, 0x1Fu, 0xFCu, 0xC4u};
+  return std::search(aram, aram + aramSize, kNoHintReader,
+                     kNoHintReader + sizeof(kNoHintReader)) != aram + aramSize;
+}
+
+// Each row then carries a mask byte per set channel whose HIGH nibble says which fields are newly read
+// and whose LOW nibble says which fields are active this row.  A low bit with no high bit reuses the
 // channel's previous value.
 [[nodiscard]] bool parsePattern(const std::uint8_t* aram, std::size_t aramSize, std::size_t ptr,
-                                Pattern* out) noexcept {
+                                bool hasHint, Pattern* out) noexcept {
   if (out == nullptr) return false;
   *out = Pattern{};
   if (ptr < 0x200u || ptr >= kModuleDataLimit || ptr >= aramSize) return false;
@@ -113,9 +124,13 @@ struct Pattern {
   out->rows = rows;
   out->data.reserve(static_cast<std::size_t>(rows));
   for (int rowIndex = 0; rowIndex < rows; ++rowIndex) {
-    if (pos + 2u > aramSize || pos + 2u > kModuleDataLimit) return false;
     PatternRow row;
-    row.hint = aram[pos++];
+    if (hasHint) {
+      if (pos + 2u > aramSize || pos + 2u > kModuleDataLimit) return false;
+      row.hint = aram[pos++];
+    } else if (pos + 1u > aramSize || pos + 1u > kModuleDataLimit) {
+      return false;
+    }
     row.update = aram[pos++];
     for (int ch = 0; ch < kSnesModChannels; ++ch) {
       if ((row.update & (1u << ch)) == 0u) continue;
@@ -152,16 +167,22 @@ struct Pattern {
 // least one pattern, every present pattern/instrument/sample pointer in range, every present pattern
 // parsed to its end and at least one playable sample.  No driver opcode is needed for the strongest
 // part of this check - the packed row grammar is itself a signature.
-[[nodiscard]] bool moduleLooksValid(const std::uint8_t* aram, std::size_t aramSize, std::size_t base) {
+// Returns the number of playable patterns the sequence references (0 = not a valid header).  The
+// count is also the discriminator when the driver relocated the module: packed data eight bytes
+// before the true header can satisfy every structural check with only a stray referenced pattern,
+// while the true header references its whole pattern list.
+[[nodiscard]] int moduleHeaderScore(const std::uint8_t* aram, std::size_t aramSize, std::size_t base,
+                                    bool hasHint) {
   if (base < 0x200u || base + kModuleHeaderBytes > aramSize || base + kModuleHeaderBytes > kModuleDataLimit) {
-    return false;
+    return 0;
   }
   if (aram[base + kModInitialVolume] > 128u || aram[base + kModInitialTempo] == 0u ||
       aram[base + kModInitialSpeed] == 0u) {
-    return false;
+    return 0;
   }
   bool patternRef = false;
   bool terminator = false;
+  std::array<bool, kPatternSlots> referencedPattern{};
   for (std::size_t i = 0; i < kSequenceBytes; ++i) {
     const std::uint8_t v = aram[base + kModSequence + i];
     if (v == 254u) continue;
@@ -169,41 +190,57 @@ struct Pattern {
       terminator = true;
       break;
     }
-    if (v >= kPatternSlots) return false;
+    if (v >= kPatternSlots) return 0;
     patternRef = true;
+    referencedPattern[v] = true;
   }
-  if (!patternRef || !terminator) return false;
+  if (!patternRef || !terminator) return 0;
   int presentPatterns = 0;
+  std::array<bool, kPatternSlots> validPattern{};
   for (std::size_t i = 0; i < kPatternSlots; ++i) {
     const std::uint16_t ptr = modulePointer(aram, base, kModPatternLow, kModPatternHigh, i);
     if (ptr == 0xFFFFu) continue;
     Pattern parsed;
-    if (!parsePattern(aram, aramSize, ptr, &parsed)) return false;
+    if (!parsePattern(aram, aramSize, ptr, hasHint, &parsed)) return 0;
+    validPattern[i] = true;
     ++presentPatterns;
   }
-  if (presentPatterns == 0) return false;
+  if (presentPatterns == 0) return 0;
+  // A converter build may sit eight bytes after another byte pattern that satisfies the loose header
+  // checks (never the sequence checks).  The packed sequence is authoritative: at least one pattern it
+  // names must resolve to a parsed pattern.  Without this, a false header just before the real module
+  // passed the "some pattern exists" test, decoded to zero notes, and the song rendered silence.
+  int referencedValidPatterns = 0;
+  for (std::size_t i = 0; i < kPatternSlots; ++i) {
+    if (referencedPattern[i] && validPattern[i]) ++referencedValidPatterns;
+  }
+  // An unassigned pattern slot (pointer 0xFFFF) used by the playlist is an empty/skipped pattern; what
+  // must exist is at least one playable referenced pattern.  Rejecting a false header whose only
+  // referenced slot is unassigned fixes the zero-note scan, while songs such as bmvict that playlist a
+  // missing trailing slot keep playing their real patterns.
+  if (referencedValidPatterns == 0) return 0;
   int presentSamples = 0;
   for (std::size_t i = 0; i < kPatternSlots; ++i) {
     const std::uint16_t ptr = modulePointer(aram, base, kModSampleLow, kModSampleHigh, i);
     if (ptr == 0xFFFFu) continue;
-    if (ptr < 0x200u || ptr + 6u > kModuleDataLimit || ptr + 6u > aramSize) return false;
-    if (aram[ptr] > 64u || aram[ptr + 1u] > 64u) return false;
+    if (ptr < 0x200u || ptr + 6u > kModuleDataLimit || ptr + 6u > aramSize) return 0;
+    if (aram[ptr] > 64u || aram[ptr + 1u] > 64u) return 0;
     ++presentSamples;
   }
-  if (presentSamples == 0) return false;
+  if (presentSamples == 0) return 0;
   for (std::size_t i = 0; i < kPatternSlots; ++i) {
     const std::uint16_t ptr = modulePointer(aram, base, kModInstrumentLow, kModInstrumentHigh, i);
     if (ptr == 0xFFFFu) continue;
-    if (ptr < 0x200u || ptr + 5u > kModuleDataLimit || ptr + 5u > aramSize) return false;
+    if (ptr < 0x200u || ptr + 5u > kModuleDataLimit || ptr + 5u > aramSize) return 0;
     const std::uint8_t envLen = aram[ptr + 4u];
     if (envLen != 0u) {
       if ((envLen & 0x03u) != 0u || ptr + 5u + envLen > kModuleDataLimit ||
           ptr + 5u + envLen > aramSize) {
-        return false;
+            return 0;
       }
     }
   }
-  return true;
+  return referencedValidPatterns;
 }
 
 [[nodiscard]] bool parseInstrument(const std::uint8_t* aram, std::size_t aramSize, std::uint16_t ptr,
@@ -421,6 +458,7 @@ struct DecChannel {
   std::uint8_t memArpeggio = 0;
   std::uint8_t memVolSlide = 0;
   std::uint8_t memS = 0;
+  std::uint8_t memQ = 0;
   // Vibrato oscillator state (ch_cmem = phase shared with arpeggio; ch_env_vib = S3x waveform;
   // ch_vib_wav = the driver's waveform history byte).
   std::uint8_t cmem = 0;
@@ -428,6 +466,7 @@ struct DecChannel {
   std::uint8_t vibWaveState = 0;
   int currentInstrument = -1;
   int currentSample = -1;
+  int soundingNote = -1;  // last note-on pitch, retained across Qxy retriggers
   int lastEmittedProgram = -1;
   int volume = 0;       // ch_volume: sample default volume / volume column / volume slide, 0..64
   int cvolume = 0;      // ch_cvolume: module channel volume / Mxx / Nxy, 0..64
@@ -595,6 +634,31 @@ std::uint8_t snesModTempoAfterCommand(std::uint8_t tempo, std::uint8_t param,
   return next < floor ? floor : next;
 }
 
+// Command_RetriggerNote's rnvtable: the high nibble chooses a volume change applied against the
+// channel's t_volume when the retrigger fires.  The 6502 arithmetic is exact integer work; 0x6 is
+// (volume * 170) >> 8 and 0xE is (volume * 3) >> 1, matching the driver's MUL YA sequences.
+[[nodiscard]] std::uint8_t snesModRetriggerVolume(std::uint8_t volume, std::uint8_t param) noexcept {
+  int v = volume;
+  switch ((param >> 4) & 0x0Fu) {
+    case 1: v -= 1; break;
+    case 2: v -= 2; break;
+    case 3: v -= 4; break;
+    case 4: v -= 8; break;
+    case 5: v -= 16; break;
+    case 6: v = (v * 170) / 256; break;
+    case 7: v /= 2; break;
+    case 9: v += 1; break;
+    case 10: v += 2; break;
+    case 11: v += 4; break;
+    case 12: v += 8; break;
+    case 13: v += 16; break;
+    case 14: v = (v * 3) / 2; break;
+    case 15: v *= 2; break;
+    default: break;
+  }
+  return static_cast<std::uint8_t>(std::clamp(v, 0, 64));
+}
+
 int snesModPitchSlideUnits(std::uint8_t param, int tick) noexcept {
   if (param >= 0xF0u) return tick == 0 ? (param & 0x0Fu) * 4 : 0;
   if (param >= 0xE0u) return tick == 0 ? (param & 0x0Fu) : 0;
@@ -609,22 +673,27 @@ SnesModProbe probeSnesModSpc(std::span<const std::uint8_t> aram,
     return out;
   }
   const std::uint8_t* a = aram.data();
+  const bool hasPatternHints = !usesHintFreePatterns(a, aram.size());
   const ProbeSearch sig = findTimerSignature(aram);
   std::uint16_t base = 0;
   const std::size_t preferred = sig.numerator == kSnesModModifiedTickNumerator ? 0x1AC1u : 0x1A00u;
   const std::size_t alternate = preferred == 0x1AC1u ? 0x1A00u : 0x1AC1u;
-  if (moduleLooksValid(a, aram.size(), preferred)) {
+  if (moduleHeaderScore(a, aram.size(), preferred, hasPatternHints) > 0) {
     base = static_cast<std::uint16_t>(preferred);
-  } else if (moduleLooksValid(a, aram.size(), alternate)) {
+  } else if (moduleHeaderScore(a, aram.size(), alternate, hasPatternHints) > 0) {
     base = static_cast<std::uint16_t>(alternate);
   } else {
     // A converter with a different driver build may place the module elsewhere; the packed module itself
-    // is the signature, so scan the data region rather than hard-coding a second address.
+    // is the signature, so scan the data region rather than hard-coding a second address.  Pick the
+    // header whose referenced pattern list is most completely playable: the relocated driver's module
+    // often sits eight bytes after packed bytes that satisfy a loose structural check.
+    int bestScore = 0;
     for (std::size_t candidate = 0x1000u; candidate + kModuleHeaderBytes <= kModuleDataLimit; ++candidate) {
       if (a[candidate] > 128u || a[candidate + 1u] == 0u || a[candidate + 2u] == 0u) continue;
-      if (moduleLooksValid(a, aram.size(), candidate)) {
+      const int score = moduleHeaderScore(a, aram.size(), candidate, hasPatternHints);
+      if (score > bestScore) {
+        bestScore = score;
         base = static_cast<std::uint16_t>(candidate);
-        break;
       }
     }
   }
@@ -666,7 +735,9 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
   }
   const std::uint8_t* a = aram.data();
   const std::size_t base = probe.moduleAram;
-  if (base + kModuleHeaderBytes > aram.size() || !moduleLooksValid(a, aram.size(), base)) {
+  const bool hasPatternHints = !usesHintFreePatterns(a, aram.size());
+  if (base + kModuleHeaderBytes > aram.size() ||
+      moduleHeaderScore(a, aram.size(), base, hasPatternHints) == 0) {
     return {SnesModSong{}, base::Error{base::Code::CorruptHeader,
                                        "SNESMOD module header / pattern tables are invalid", base}};
   }
@@ -718,7 +789,7 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
     if (!patternParsed[i]) {
       const std::uint16_t ptr = modulePointer(a, base, kModPatternLow, kModPatternHigh, i);
       patternParsed[i] = true;
-      if (!parsePattern(a, aram.size(), ptr, &patterns[i])) patterns[i].valid = false;
+      if (!parsePattern(a, aram.size(), ptr, hasPatternHints, &patterns[i])) patterns[i].valid = false;
     }
     return patterns[i].valid ? &patterns[i] : nullptr;
   };
@@ -1031,6 +1102,7 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
               c.noteActive = true;
               c.noteStartTick = tick;
               c.everStarted = true;
+              c.soundingNote = static_cast<int>(note);
               noteStarted = true;
               startedNote = static_cast<int>(note);
             }
@@ -1118,6 +1190,10 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
             case 16:  // Pxy panning slide
               c.memVolSlide = snesModMergeDoubleMemory(c.memVolSlide, param);
               param = c.memVolSlide;
+              break;
+            case 17:  // Qxy retrigger (both nibbles have their own memory)
+              c.memQ = snesModMergeDoubleMemory(c.memQ, param);
+              param = c.memQ;
               break;
             case 5:  // Exy
             case 6:  // Fxy
@@ -1252,9 +1328,30 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
             if (tick0) pushTrackEvent(ch, effectEvent(tick, 0xB0u, "PanSlide", {param}));
             break;
           }
-          case 17:  // Qxy Retrigger (the driver's Rxy/tremolo is deliberately unimplemented)
+          case 17: {  // Qxy Retrigger (the driver's Rxy/tremolo is deliberately unimplemented)
             if (tick0) pushTrackEvent(ch, effectEvent(tick, 0xB2u, "Retrigger", {param}));
+            // Command_RetriggerNote counts ch_cmem down every tick the Q effect is active.  It arms on
+            // the first active tick and retriggers when the count reaches zero, adjusting t_volume by
+            // the high nibble and restarting the sample (TF_START) without resetting the software
+            // envelope.  The same ch_cmem cell is shared with arpeggio/vibrato in this driver.
+            const int interval = std::max(1, static_cast<int>(param & 0x0Fu));
+            if (c.cmem == 0u) {
+              c.cmem = static_cast<std::uint8_t>(interval);
+            } else {
+              --c.cmem;
+              if (c.cmem == 0u) {
+                c.cmem = static_cast<std::uint8_t>(interval);
+                c.volume = snesModRetriggerVolume(static_cast<std::uint8_t>(c.volume), param);
+                if (c.noteActive && c.soundingNote >= 0) {
+                  finishNote(c, tick);
+                  noteStarted = true;
+                  startedNote = c.soundingNote;
+                  c.noteStartTick = tick;
+                }
+              }
+            }
             break;
+          }
           case 19: {  // Sxy extended
             const int sub = (param >> 4) & 0x0Fu;
             const int value = param & 0x0Fu;
@@ -1547,6 +1644,7 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
         c.noteActive = true;
         c.noteStartTick = tick;
         c.everStarted = true;
+        c.soundingNote = c.delayNotePitch;
         c.fadeout = 255;
         c.envNode = 0;
         c.envTick = 0;
