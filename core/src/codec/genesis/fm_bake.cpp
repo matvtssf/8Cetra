@@ -26,6 +26,82 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kYmNativeRate = 7670453.0 / 144.0;
+constexpr std::array<std::uint8_t, 8> kNeutralFullAdsrFields{0, 15, 15, 0x7F, 8, 0, 0, 0};
+
+std::uint32_t brrByteSize(std::size_t samples) noexcept {
+  if (samples == 0) return 0;
+  return static_cast<std::uint32_t>(((samples + 15u) / 16u) * 9u);
+}
+
+std::uint32_t spuByteSize(std::size_t samples) noexcept {
+  if (samples == 0) return 0;
+  return static_cast<std::uint32_t>(((samples + 27u) / 28u) * 16u);
+}
+
+void ensureNonZeroAdsr(play::AkaoArticulation& art) noexcept {
+  bool anyNonZero = false;
+  for (std::uint8_t b : art.adsrFields) {
+    if (b != 0) {
+      anyNonZero = true;
+      break;
+    }
+  }
+  if (!anyNonZero) {
+    art.adsrFields = kNeutralFullAdsrFields;
+    art.adsr = play::adsrFromFields(art.adsrFields.data());
+  }
+  if (!art.hasSourceAdsr) {
+    art.sourceAdsr1 = 0xFFu;
+    art.sourceAdsr2 = 0xE0u;
+    art.hasSourceAdsr = true;
+  }
+}
+
+void synthesizePsgPlaceholders(play::AkaoBank& bank) {
+  const std::size_t rows = std::min(bank.articulations.size(), bank.genesisPatches.size());
+  if (bank.sourcePcm.size() < bank.articulations.size()) {
+    bank.sourcePcm.resize(bank.articulations.size());
+  }
+  for (std::size_t i = 0; i < rows; ++i) {
+    auto& voice = bank.genesisPatches[i];
+    auto& spcm = bank.sourcePcm[i];
+    auto& art = bank.articulations[i];
+    ensureNonZeroAdsr(art);
+    if (!spcm.pcm.empty()) continue;
+    if (voice.kind == config::GenesisVoiceKind::PsgTone) {
+      // 32-sample 50% square wave at 16 kHz (500 Hz -> ~A4-ish; rootKey 71 = B4 / 493.88 Hz)
+      spcm.pcm.resize(32);
+      constexpr std::int16_t kAmp = 14745;  // ~0.45 full scale (matches PSG balance)
+      for (std::size_t s = 0; s < 32; ++s) spcm.pcm[s] = (s < 16) ? kAmp : static_cast<std::int16_t>(-kAmp);
+      spcm.sampleRate = 16000;
+      spcm.rootKey = 71;
+      spcm.looped = true;
+      spcm.loopStart = 0;
+      spcm.loopEnd = 32;
+      art.unityKey = 71;
+      art.storedRateHz = 16000;
+      art.sourceBrrBytes = brrByteSize(32);
+    } else if (voice.kind == config::GenesisVoiceKind::PsgNoise) {
+      // 128-sample deterministic LFSR white noise at 16 kHz (72 B BRR)
+      spcm.pcm.resize(128);
+      std::uint16_t lfsr = 0x8000u;
+      constexpr std::int16_t kAmp = 14745;
+      for (std::size_t s = 0; s < 128; ++s) {
+        const std::uint16_t bit = ((lfsr >> 0) ^ (lfsr >> 3)) & 1u;
+        lfsr = static_cast<std::uint16_t>((lfsr >> 1) | (bit << 15));
+        spcm.pcm[s] = (lfsr & 1u) ? kAmp : static_cast<std::int16_t>(-kAmp);
+      }
+      spcm.sampleRate = 16000;
+      spcm.rootKey = 69;
+      spcm.looped = true;
+      spcm.loopStart = 0;
+      spcm.loopEnd = 128;
+      art.unityKey = 69;
+      art.storedRateHz = 16000;
+      art.sourceBrrBytes = brrByteSize(128);
+    }
+  }
+}
 
 // YM2612 detune table matching `genesis_renderer.cpp`.
 constexpr std::uint8_t kYmDetune[4][32] = {
@@ -56,16 +132,6 @@ void splitUnityAndCents(int baseUnity, double referenceRateHz, double effRateHz,
 
 double midiToHz(double pitch) noexcept {
   return 440.0 * std::pow(2.0, (pitch - 69.0) / 12.0);
-}
-
-std::uint32_t brrByteSize(std::size_t samples) noexcept {
-  if (samples == 0) return 0;
-  return static_cast<std::uint32_t>(((samples + 15u) / 16u) * 9u);
-}
-
-std::uint32_t spuByteSize(std::size_t samples) noexcept {
-  if (samples == 0) return 0;
-  return static_cast<std::uint32_t>(((samples + 27u) / 28u) * 16u);
 }
 
 std::uint8_t encodeSnesAdsr1(const hub::SdspAdsrParams& p) noexcept {
@@ -682,7 +748,10 @@ std::uint32_t estimateItemBytes(const FmInstrumentBakePlan& item,
       break;
   }
   const auto n = static_cast<std::size_t>(std::ceil(estSamples));
-  if (isSnesDriverId(targetDriverId)) return brrByteSize(n);
+  if (isSnesDriverId(targetDriverId)) {
+    const std::uint32_t raw = brrByteSize(n);
+    return (raw + 15u) & ~15u;  // match 16-byte ARAM placement alignment
+  }
   if (isPsxDriverId(targetDriverId)) return spuByteSize(n);
   return static_cast<std::uint32_t>(n * 2u);
 }
@@ -1280,7 +1349,12 @@ GenesisBankBakePlan buildDefaultFmBakePlan(const play::AkaoBank& bank,
                                            FmConversionPreset preset) {
   GenesisBankBakePlan plan;
   plan.targetDriverId = std::string(targetDriverId);
-  if (isSnesDriverId(targetDriverId)) {
+  if (targetDriverId == "ct") {
+    plan.ramBudgetBytes = 29696u;  // ~29 KiB (safely inside CT's 32,767 B $4700..$C8FF free ARAM)
+  } else if (targetDriverId == "ff4" || targetDriverId == "ff5" ||
+             targetDriverId == "ff6" || targetDriverId == "rd") {
+    plan.ramBudgetBytes = 31744u;  // ~31 KiB safe budget inside V1/V3/V4 base snapshots
+  } else if (isSnesDriverId(targetDriverId)) {
     plan.ramBudgetBytes = 49152u;  // 48 KiB safe BRR budget inside 64 KiB ARAM
   } else if (isPsxDriverId(targetDriverId)) {
     plan.ramBudgetBytes = 491520u;  // 480 KiB SPU RAM
@@ -1348,7 +1422,7 @@ std::uint32_t autoFitFmBakePlanToBudget(const play::AkaoBank& bank,
   }
 
   static constexpr std::array<unsigned, 6> kRateLadder = {32000u, 22050u, 16000u, 12000u, 11025u, 8000u};
-  for (int iter = 0; iter < 32 && current > plan.ramBudgetBytes; ++iter) {
+  for (int iter = 0; iter < 64 && current > plan.ramBudgetBytes; ++iter) {
     std::size_t bestIdx = 0;
     std::uint32_t bestBytes = 0;
     for (std::size_t i = 0; i < plan.items.size(); ++i) {
@@ -1382,7 +1456,7 @@ std::uint32_t autoFitFmBakePlanToBudget(const play::AkaoBank& bank,
     } else if (opt.loopCycles > 1) {
       opt.loopCycles = 1;
       changed = true;
-    } else if (opt.loopMode == FmLoopMode::OneShot && opt.holdSeconds > 0.14) {
+    } else if (opt.loopMode == FmLoopMode::OneShot && opt.holdSeconds > 0.08) {
       opt.holdSeconds *= 0.7;
       opt.tailSeconds *= 0.7;
       changed = true;
@@ -1436,6 +1510,29 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankForSampledTarget(
     }
     result.totalBrrBytes += baked.value.brrBytes;
     result.totalSpuBytes += baked.value.spuBytes;
+    // Peak-normalize legacy baked FM PCM to 0.92 full scale so playback isn't quiet.
+    if (!baked.value.pcm.empty()) {
+      int maxAbs = 0;
+      for (std::int16_t s : baked.value.pcm) {
+        maxAbs = std::max(maxAbs, std::abs(static_cast<int>(s)));
+      }
+      if (maxAbs > 16) {
+        const double gain = (0.92 * 32767.0) / static_cast<double>(maxAbs);
+        for (std::int16_t& s : baked.value.pcm) {
+          s = static_cast<std::int16_t>(
+              std::clamp<long long>(std::llround(static_cast<double>(s) * gain), -32768, 32767));
+        }
+      }
+    }
+    const FmPatchAnalysis legacyInfo = analyzeFmPatchForSample(voice.fm, baked.value.rootKey);
+    auto& art = result.bank.articulations[i];
+    art.adsrFields = legacyInfo.matchedPsxAdsrFields;
+    art.adsr = play::adsrFromFields(art.adsrFields.data());
+    art.sourceAdsr1 = legacyInfo.matchedSnesAdsr1;
+    art.sourceAdsr2 = legacyInfo.matchedSnesAdsr2;
+    art.hasSourceAdsr = true;
+    art.sourceBrrBytes = baked.value.brrBytes;
+    ensureNonZeroAdsr(art);
     play::AkaoBank::SourcePcm sourcePcm;
     sourcePcm.pcm = std::move(baked.value.pcm);
     sourcePcm.sampleRate = baked.value.sampleRate;
@@ -1450,6 +1547,7 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankForSampledTarget(
     result.bank.genesisPatches[i].sourceChannel = -1;
     ++result.bakedFmRows;
   }
+  synthesizePsgPlaceholders(result.bank);
   result.report.push_back("FM bank bake: " + std::to_string(result.bakedFmRows) +
                           " FM row(s) rendered to PCM for a sampled target" +
                           (result.skippedFmRows != 0
@@ -1503,6 +1601,7 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
       art.sourceAdsr2 = baked.value.matchedSnesAdsr2;
       art.hasSourceAdsr = true;
     }
+    ensureNonZeroAdsr(art);
 
     if (baked.value.volumeEnvelope.enabled && !baked.value.volumeEnvelope.points.empty()) {
       result.volumeEnvelopes[i] = baked.value.volumeEnvelope;
@@ -1535,6 +1634,7 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
     ++result.bakedFmRows;
   }
 
+  synthesizePsgPlaceholders(result.bank);
   result.report.push_back("FM plan bake: " + std::to_string(result.bakedFmRows) +
                           " FM row(s) baked (" + std::to_string(result.totalBrrBytes) +
                           " B BRR, " + std::to_string(result.totalSpuBytes) + " B SPU)" +

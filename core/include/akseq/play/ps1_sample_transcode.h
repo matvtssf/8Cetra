@@ -94,6 +94,8 @@ struct Ps1BrrSample {
   // rounds the body to the nearest whole block and the remaining error is fed to the driver's tuning byte
   // (silence when the error is inside the byte's range). `tuningByte` 0x00 = the driver's unity scale.
   int tuningByte = 0;
+  std::uint16_t tuningWord = 0;     // 16-bit LE AKAO SNES tuning word for V3/V4 (ff5/ff6/ct/rd)
+  bool hasTuningWord = false;
   double loopBodySamples = 0.0;     // the loop body this sample was encoded with (16-sample blocks)
   double loopBodyIdealSamples = 0.0;  // the body the pitch correction asked for, before block rounding
   double loopPitchErrorCents = 0.0;   // 1200*log2(body/ideal); the tuning byte cancels this

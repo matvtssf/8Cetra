@@ -138,6 +138,29 @@ std::optional<int> tuningByteForScale(double scale) {
   return best;
 }
 
+bool targetUsesTuningWord(std::string_view id) noexcept {
+  return id == "ct" || id == "ff6" || id == "ff5" || id == "rd";
+}
+
+// Exact inverse of `akaoSnesTuningFromWord`:
+//   t1 = word & 0xFF, t2 = (word >> 8) & 0xFF
+//   scale = (t1 <= 0x7F ? 1.0 + t1/256.0 : t1/256.0) + t2/65536.0
+std::uint16_t snesTuningWordForScale(double scale) noexcept {
+  const double s = std::clamp(scale, 0.5, 1.4999);
+  if (s >= 1.0) {
+    const std::uint32_t fixed = static_cast<std::uint32_t>(
+        std::clamp<long long>(std::llround((s - 1.0) * 65536.0), 0, 0x7FFF));
+    const std::uint8_t t1 = static_cast<std::uint8_t>((fixed >> 8) & 0x7Fu);
+    const std::uint8_t t2 = static_cast<std::uint8_t>(fixed & 0xFFu);
+    return static_cast<std::uint16_t>(t1 | (static_cast<std::uint16_t>(t2) << 8));
+  }
+  const std::uint32_t fixed = static_cast<std::uint32_t>(
+      std::clamp<long long>(std::llround(s * 65536.0), 0x8000, 0xFFFF));
+  const std::uint8_t t1 = static_cast<std::uint8_t>((fixed >> 8) & 0xFFu);
+  const std::uint8_t t2 = static_cast<std::uint8_t>(fixed & 0xFFu);
+  return static_cast<std::uint16_t>(t1 | (static_cast<std::uint16_t>(t2) << 8));
+}
+
 bool targetFactsFor(std::string_view id, TargetFacts* out) {
   if (id == "ff4") {
     *out = {"FF4 (AKAO SNES V1)", 0x2000u, 8};
@@ -204,6 +227,9 @@ struct SourceSample {
   double loopBodyIdealSamples = 0.0;
   double loopPitchErrorCents = 0.0;
   int tuningByte = 0;
+  std::uint16_t tuningWord = 0;
+  bool hasTuningWord = false;
+  bool fromSourcePcm = false;
 };
 
 // A section of sample bytes in the source image, and where it says it belongs in SPU RAM.
@@ -267,6 +293,24 @@ bool readSourceSample(const AkaoBank& bank, std::size_t articulation, int firstP
     return false;
   }
   const AkaoArticulation& art = bank.articulations[articulation];
+  // Prefer direct `sourcePcm` when available (preserves decimated FM-to-sample rates without a
+  // lossy SPU-ADPCM decode/upsample round-trip).
+  if (articulation < bank.sourcePcm.size() && !bank.sourcePcm[articulation].pcm.empty()) {
+    const AkaoBank::SourcePcm& spcm = bank.sourcePcm[articulation];
+    out->firstProgram = firstProgram;
+    out->articulation = articulation;
+    out->startOffset = 0;
+    out->psxBytes = 0;
+    out->storedRateHz = spcm.sampleRate > 0 ? spcm.sampleRate
+                        : (art.storedRateHz > 0 ? art.storedRateHz : 44100u);
+    out->unityKey = spcm.rootKey >= 0 ? spcm.rootKey : art.unityKey;
+    out->fineTuneCents = spcm.tuneCents;
+    out->looped = spcm.looped && (spcm.loopEnd == 0 || spcm.loopEnd > spcm.loopStart + 1u) &&
+                  spcm.loopStart < spcm.pcm.size();
+    out->loopSample = out->looped ? static_cast<std::size_t>(spcm.loopStart) : 0u;
+    out->fromSourcePcm = true;
+    return true;
+  }
   SampleSection section;
   if (!sectionOwning(bank, art.spuStart, &section)) {
     *why = "articulation " + dec(articulation) + " starts at SPU " + aramText(art.spuStart) +
@@ -627,6 +671,76 @@ Ps1TranscodeResult transcodePs1SamplesToBrr(const Ps1TranscodeOptions& options) 
   encoded.reserve(samples.size());
   std::size_t totalBrrBytes = 0;
   for (SourceSample& sample : samples) {
+    if (sample.fromSourcePcm && targetUsesTuningWord(options.targetDriverId)) {
+      const AkaoBank::SourcePcm& spcm = bank.sourcePcm[sample.articulation];
+      const std::size_t endIdx =
+          (spcm.looped && spcm.loopEnd > spcm.loopStart && spcm.loopEnd <= spcm.pcm.size())
+              ? static_cast<std::size_t>(spcm.loopEnd)
+              : spcm.pcm.size();
+      std::vector<std::int16_t> workPcm(spcm.pcm.begin(),
+                                        spcm.pcm.begin() + static_cast<std::ptrdiff_t>(endIdx));
+      double workRate = std::clamp<double>(static_cast<double>(sample.storedRateHz), 4000.0, 48000.0);
+      std::int64_t workLoop =
+          (sample.looped && sample.loopSample < workPcm.size())
+              ? static_cast<std::int64_t>(sample.loopSample)
+              : -1;
+      // Downsample oversized non-FM clips (e.g. 44.1 kHz DAC drums) so they fit SNES ARAM.
+      if (workRate > 32000.0 || (!sample.looped && workPcm.size() > 8000u && workRate > 16000.0)) {
+        const double capRate = (!sample.looped && workPcm.size() > 8000u) ? 16000.0 : 22050.0;
+        const double targetR = std::min(workRate, capRate);
+        if (targetR < workRate - 1.0) {
+          std::vector<std::int16_t> ds = resamplePcm(workPcm, workRate, targetR, workLoop, workLoop >= 0);
+          if (!ds.empty()) {
+            if (workLoop >= 0) {
+              workLoop = static_cast<std::int64_t>(
+                  std::llround(static_cast<double>(workLoop) * (targetR / workRate)));
+              if (workLoop < 0 || static_cast<std::size_t>(workLoop) >= ds.size()) workLoop = -1;
+            }
+            workPcm = std::move(ds);
+            workRate = targetR;
+          }
+        }
+      }
+      const double naturalKey = static_cast<double>(sample.unityKey) - sample.fineTuneCents / 100.0;
+      double neededScale = (workRate / kSdspRate) * std::pow(2.0, (69.0 - naturalKey) / 12.0);
+      // If outside the 16-bit tuning word's [0.5, 1.496] window, shift via resampling.
+      if (neededScale < 0.505 || neededScale > 1.490) {
+        const double desiredTarget = (neededScale < 0.505) ? 0.55 : 1.45;
+        const double rScale = neededScale / desiredTarget;
+        const double newRate = std::clamp(workRate * rScale, 4000.0, 32000.0);
+        if (std::abs(newRate - workRate) > 1.0) {
+          std::vector<std::int16_t> rs = resamplePcm(workPcm, workRate, newRate, workLoop, workLoop >= 0);
+          if (!rs.empty()) {
+            if (workLoop >= 0) {
+              workLoop = static_cast<std::int64_t>(
+                  std::llround(static_cast<double>(workLoop) * (newRate / workRate)));
+              if (workLoop < 0 || static_cast<std::size_t>(workLoop) >= rs.size()) workLoop = -1;
+            }
+            workPcm = std::move(rs);
+            workRate = newRate;
+            neededScale = (workRate / kSdspRate) * std::pow(2.0, (69.0 - naturalKey) / 12.0);
+          }
+        }
+      }
+      sample.targetRateHz = workRate;
+      sample.tuningWord = snesTuningWordForScale(neededScale);
+      sample.hasTuningWord = true;
+      const BrrEncodeResult brr = encodeBrr(workPcm, workLoop, workLoop >= 0);
+      if (brr.blocks.empty()) {
+        return fail("PS1 -> SNES sample transcode: articulation " + dec(sample.articulation) +
+                    " (sourcePcm) encoded to no BRR blocks; nothing was written");
+      }
+      EncodedSample out;
+      out.source = sample;
+      out.blocks = brr.blocks;
+      out.pcmSamples = workPcm.size();
+      out.loopBlock = brr.loopBlock;
+      out.looped = brr.looped;
+      out.snrDb = brr.snrDb;
+      totalBrrBytes += out.blocks.size();
+      encoded.push_back(std::move(out));
+      continue;
+    }
     SampleSection section;
     if (!sectionOwning(bank, bank.articulations[sample.articulation].spuStart, &section)) {
       return fail("PS1 -> SNES sample transcode: articulation " + dec(sample.articulation) +
@@ -854,6 +968,8 @@ Ps1TranscodeResult transcodePs1SamplesToBrr(const Ps1TranscodeOptions& options) 
     out.encodedRateHz = sample.source.targetRateHz;
     out.pitchShiftCents = sample.source.pitchShiftCents;
     out.tuningByte = sample.source.tuningByte;
+    out.tuningWord = sample.source.tuningWord;
+    out.hasTuningWord = sample.source.hasTuningWord;
     out.loopBodySamples = sample.source.loopBodySamples;
     out.loopBodyIdealSamples = sample.source.loopBodyIdealSamples;
     out.loopPitchErrorCents = sample.source.loopPitchErrorCents;

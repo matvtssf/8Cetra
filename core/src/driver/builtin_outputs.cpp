@@ -660,15 +660,19 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
         std::uint16_t tune = 0x0000u;
         std::uint8_t adsr1 = 0xFFu;
         std::uint8_t adsr2 = 0xE0u;
-        if (arrangedNeedsTranscode) {
-          const std::size_t artIdx = transcodeBank->articulationForProgram(program);
-          if (artIdx < transcodeBank->articulations.size()) {
-            const play::AkaoArticulation& art = transcodeBank->articulations[artIdx];
-            if (art.hasSourceTuningWord) tune = art.sourceTuningWord;
-            if (art.hasSourceAdsr) {
-              adsr1 = art.sourceAdsr1;
-              adsr2 = art.sourceAdsr2;
-            }
+        for (const play::Ps1BrrSample& s : transcoded.samples) {
+          if (s.targetSlot == slot && s.hasTuningWord) {
+            tune = s.tuningWord;
+            break;
+          }
+        }
+        const std::size_t artIdx = transcodeBank->articulationForProgram(program);
+        if (artIdx < transcodeBank->articulations.size()) {
+          const play::AkaoArticulation& art = transcodeBank->articulations[artIdx];
+          if (arrangedNeedsTranscode && art.hasSourceTuningWord) tune = art.sourceTuningWord;
+          if (art.hasSourceAdsr) {
+            adsr1 = art.sourceAdsr1;
+            adsr2 = art.sourceAdsr2;
           }
         }
         if (driverId == "ff6" && slot < 64) {

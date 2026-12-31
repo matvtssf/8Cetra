@@ -18,6 +18,9 @@
 #include "akseq/hub/document.h"
 #include "akseq/play/genesis_renderer.h"
 #include "akseq/play/hub_schedule.h"
+#include "akseq/play/ps1_sample_transcode.h"
+#include "akseq/codec/snes/snes_export_base.h"
+#include "akseq/codec/snes/snes_spc.h"
 
 #include <algorithm>
 #include <cmath>
@@ -2540,6 +2543,52 @@ void testFmToSampleAdvancedModes() {
             << "B phaseEnvNodes=" << (mimicRes.ok() ? mimicRes.value.volumeEnvelope.points.size() : 0)
             << " fittedEst=" << fittedEst << "B bakedBrr="
             << (planBake.ok() ? planBake.value.totalBrrBytes : 0) << "B\n";
+
+  // 9. End-to-end Genesis Green Hill -> Chrono Trigger (ct) SPC export & non-zero ADSR check
+  const std::filesystem::path ghzPath =
+      std::filesystem::path(AKSEQ_SONIC_DIR) / "s1" / "02 Green Hill Zone.vgz";
+  const auto ctBase = akseq::codec::snes::suppliedSnesExportBase("ct");
+  if (std::filesystem::exists(ghzPath) && !ctBase.empty()) {
+    akseq::codec::genesis::GenesisImportOptions impOpt;
+    impOpt.maxSeconds = 4.0;
+    auto ghz = akseq::codec::genesis::importGenesisVgm(readBytes(ghzPath), impOpt);
+    check(ghz.ok(), "Green Hill imports for CT SPC export test");
+    if (ghz.ok()) {
+      // Every imported articulation must have a non-zero sustain ADSR (not silent all-zeros).
+      bool allHaveAdsr = true;
+      for (const auto& art : ghz.value.bank.articulations) {
+        if (art.adsrFields[2] == 0) allHaveAdsr = false;
+      }
+      check(allHaveAdsr, "Every Genesis imported articulation carries non-zero sustain ADSR");
+
+      GenesisBankBakePlan ctPlan =
+          buildDefaultFmBakePlan(ghz.value.bank, &ghz.value.sequence, "ct",
+                                 FmConversionPreset::SnesAramSaver);
+      const std::uint32_t ctEst = autoFitFmBakePlanToBudget(ghz.value.bank, ctPlan);
+      auto ctBaked = bakeGenesisBankWithPlan(ghz.value.bank, ctPlan, nullptr);
+      check(ctBaked.ok() && ctBaked.value.bakedFmRows > 0, "Green Hill FM bank bakes for CT");
+      if (ctBaked.ok()) {
+        akseq::play::Ps1TranscodeOptions tcOpt;
+        tcOpt.targetDriverId = "ct";
+        tcOpt.targetBaseSpc = ctBase;
+        tcOpt.sourceBank = &ctBaked.value.bank;
+        tcOpt.sequence = &ghz.value.sequence;
+        tcOpt.maxTracks = 8;
+        auto tc = akseq::play::transcodePs1SamplesToBrr(tcOpt);
+        check(tc.ok(), "Green Hill FM -> CT BRR transcode fits ARAM: " + tc.error);
+        if (tc.ok()) {
+          // Verify tuning words were computed for every sourcePcm-encoded slot.
+          bool allHaveTune = true;
+          for (const auto& s : tc.samples) {
+            if (!s.hasTuningWord) allHaveTune = false;
+          }
+          check(allHaveTune, "Direct sourcePcm BRR transcode populates CT tuning words");
+          std::cout << "Green Hill -> CT transcode: est=" << ctEst << "B brr=" << tc.bytesWritten
+                    << "B slots=" << tc.slotsAssigned << "\n";
+        }
+      }
+    }
+  }
 }
 
 }  // namespace

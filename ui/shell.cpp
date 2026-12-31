@@ -12751,17 +12751,21 @@ const akseq::play::AkaoBank* MainWindow::hubMaterialBankForExport(
       notes.push_back("export: using custom FM-to-Samples converted bank");
       return keep.get();
     }
-    akseq::codec::genesis::GenesisBankBakeOptions bakeOptions;
-    bakeOptions.sampleRate = 44100;
-    bakeOptions.oversample = 2;
-    auto baked = akseq::codec::genesis::bakeGenesisBankForSampledTarget(*genesis, bakeOptions);
+    const auto preset = akseq::codec::genesis::isSnesDriverId(currentDriverId_)
+                            ? akseq::codec::genesis::FmConversionPreset::SnesAramSaver
+                            : akseq::codec::genesis::isPsxDriverId(currentDriverId_)
+                                  ? akseq::codec::genesis::FmConversionPreset::Ps1SpuQuality
+                                  : akseq::codec::genesis::FmConversionPreset::HighQualityIt;
+    auto plan = akseq::codec::genesis::buildDefaultFmBakePlan(*genesis, &seq_, currentDriverId_, preset);
+    akseq::codec::genesis::autoFitFmBakePlanToBudget(*genesis, plan);
+    auto baked = akseq::codec::genesis::bakeGenesisBankWithPlan(*genesis, plan);
     if (baked.ok() && baked.value.bakedFmRows > 0) {
       for (const std::string& line : baked.value.report) notes.push_back("export: " + line);
       const int count = baked.value.bakedFmRows;
       keep = std::make_shared<const akseq::play::AkaoBank>(std::move(baked.value.bank));
       notes.push_back("export: the target has no FM synth; " + std::to_string(count) +
-                      " Genesis FM row(s) were baked to PCM from the central hub's operator patches, "
-                      "so the editor and export use the same YM2612 state");
+                      " Genesis FM row(s) were baked to PCM using the smart FM-to-Samples plan "
+                      "(auto-fitted to target RAM budget with matched ADSR and peak normalization)");
       return keep.get();
     }
     if (!baked.ok()) notes.push_back("export: Genesis FM bank bake failed: " + baked.error.detail);
@@ -13841,9 +13845,37 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
                                   targetId == "segacd";
   const auto spcBank = playback_.sharedBank();
   const bool spcSourceHasGenesisFm =
-      spcBank != nullptr && akseq::codec::genesis::hasUnbakedGenesisFm(*spcBank);
-  if (spcSourceHasGenesisFm && !spcTargetIsGenesis) {
-    request.bank = hubMaterialBankForExport(spcBankKeep, psfExportDetail_);
+      (spcBank != nullptr && akseq::codec::genesis::hasUnbakedGenesisFm(*spcBank)) ||
+      (loadedSourceBank_ != nullptr && akseq::codec::genesis::hasUnbakedGenesisFm(*loadedSourceBank_));
+  bool spcTranscodeGenesisFm = false;
+  if (!spcTargetIsGenesis && customFmBakedBank_ != nullptr && !customFmBakedBank_->empty()) {
+    spcBankKeep = customFmBakedBank_;
+    request.bank = spcBankKeep.get();
+    spcTranscodeGenesisFm = true;
+    psfExportDetail_.push_back("spc export: using custom FM-to-Samples converted bank");
+  } else if (spcSourceHasGenesisFm && !spcTargetIsGenesis) {
+    const akseq::play::AkaoBank* fmSrc =
+        (loadedSourceBank_ != nullptr && akseq::codec::genesis::hasUnbakedGenesisFm(*loadedSourceBank_))
+            ? loadedSourceBank_.get()
+            : spcBank.get();
+    if (fmSrc != nullptr) {
+      const auto preset = akseq::codec::genesis::isSnesDriverId(targetId)
+                              ? akseq::codec::genesis::FmConversionPreset::SnesAramSaver
+                              : akseq::codec::genesis::isPsxDriverId(targetId)
+                                    ? akseq::codec::genesis::FmConversionPreset::Ps1SpuQuality
+                                    : akseq::codec::genesis::FmConversionPreset::HighQualityIt;
+      auto plan = akseq::codec::genesis::buildDefaultFmBakePlan(*fmSrc, exportModel.get(), targetId, preset);
+      akseq::codec::genesis::autoFitFmBakePlanToBudget(*fmSrc, plan);
+      auto baked = akseq::codec::genesis::bakeGenesisBankWithPlan(*fmSrc, plan);
+      if (baked.ok() && baked.value.bakedFmRows > 0) {
+        for (const std::string& line : baked.value.report) psfExportDetail_.push_back("spc export: " + line);
+        spcBankKeep = std::make_shared<const akseq::play::AkaoBank>(std::move(baked.value.bank));
+        request.bank = spcBankKeep.get();
+        spcTranscodeGenesisFm = true;
+      } else {
+        request.bank = hubMaterialBankForExport(spcBankKeep, psfExportDetail_);
+      }
+    }
   }
   if (request.bank == nullptr) request.bank = playback_.sharedBank().get();
   // THE DOCUMENT'S OWN DRIVER: the SNES writers bake a foreign model for the target before writing it, the
@@ -13892,7 +13924,8 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
     // what produced the "jumbled" file the user reported: 128 operands below 0x40 selected resident boot
     // samples instead of the song's instruments.
     const bool convertingSourceSamples =
-        sourceConvertActive_ && !sourceIsSnesWriter && targetIsSnesWriter && !sameSystem;
+        (sourceConvertActive_ || spcTranscodeGenesisFm) && !sourceIsSnesWriter &&
+        targetIsSnesWriter && !sameSystem;
     if (convertingSourceSamples) {
       request.transcodeSourceSamples = true;
       psfExportDetail_.push_back(
@@ -37404,7 +37437,7 @@ void MainWindow::openFmToSampleDialog() {
       art.adsrFields = baked.matchedPsxAdsrFields;
       art.adsr = akseq::play::adsrFromFields(art.adsrFields.data());
     } else {
-      art.adsrFields = {0, 0, 15, 0, 8, 0, 0, 0};
+      art.adsrFields = {0, 15, 15, 0x7F, 8, 0, 0, 0};
       art.adsr = akseq::play::adsrFromFields(art.adsrFields.data());
     }
     akseq::play::AkaoBank::SourcePcm spcm;
@@ -38612,6 +38645,110 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
   }
   if (sourceBank == nullptr || sourceBank->empty()) {
     return fail("the source document carries no sample bank, so there is no library to convert");
+  }
+  // GENESIS FM -> SAMPLED TARGET: auto-pop the FM-to-Samples modal (pre-fitted to the target RAM budget)
+  // so the user can tweak loops/decimation/detune/ADSR/chords before converting, or auto-bake headlessly.
+  if (akseq::codec::genesis::hasUnbakedGenesisFm(*sourceBank)) {
+    if (customFmBakedBank_ != nullptr && !customFmBakedBank_->empty() &&
+        customFmBakePlan_.has_value() && customFmBakePlan_->targetDriverId == target) {
+      sourceBank = customFmBakedBank_;
+    } else {
+      const auto preset = akseq::codec::genesis::isSnesDriverId(target)
+                              ? akseq::codec::genesis::FmConversionPreset::SnesAramSaver
+                              : akseq::codec::genesis::isPsxDriverId(target)
+                                    ? akseq::codec::genesis::FmConversionPreset::Ps1SpuQuality
+                                    : akseq::codec::genesis::FmConversionPreset::HighQualityIt;
+      auto plan = akseq::codec::genesis::buildDefaultFmBakePlan(*sourceBank, &seq_, target, preset);
+      akseq::codec::genesis::autoFitFmBakePlanToBudget(*sourceBank, plan);
+      if (!suppressModals_) {
+        akseq::ui::FmToSampleDialog dialog(theme_, *sourceBank, &seq_, target, &plan, this);
+        auto auditionOnePcm = [this](const akseq::codec::genesis::FmBakeResult& baked, int key) {
+          if (baked.pcm.empty()) return;
+          auto oneBank = std::make_shared<akseq::play::AkaoBank>();
+          akseq::play::AkaoArticulation art;
+          art.unityKey = baked.rootKey;
+          art.fineTuneCents = baked.fineTuneCents;
+          art.storedRateHz = baked.sampleRate > 0u ? baked.sampleRate : 44100u;
+          art.sourceDirSlot = 0xFFFF;
+          art.adsrFields = baked.hasMatchedAdsr ? baked.matchedPsxAdsrFields
+                                                : std::array<std::uint8_t, 8>{0, 15, 15, 0x7F, 8, 0, 0, 0};
+          art.adsr = akseq::play::adsrFromFields(art.adsrFields.data());
+          akseq::play::AkaoBank::SourcePcm spcm;
+          spcm.pcm = baked.pcm;
+          spcm.sampleRate = art.storedRateHz;
+          spcm.rootKey = baked.rootKey;
+          spcm.tuneCents = baked.fineTuneCents;
+          spcm.looped = baked.looped;
+          spcm.loopStart = baked.loopStart;
+          spcm.loopEnd = baked.loopEnd;
+          const akseq::play::AdpcmStream adpcm = akseq::play::encodeSpuAdpcm(
+              spcm.pcm, spcm.looped ? static_cast<std::int64_t>(spcm.loopStart) : -1);
+          oneBank->spuDest = 0x1010;
+          art.spuStart = 0x1010;
+          art.spuLoop = adpcm.looped ? (0x1010u + static_cast<std::uint32_t>(adpcm.loopBlock * 16u)) : 0x1010u;
+          oneBank->samples = adpcm.blocks;
+          oneBank->sampleSize = static_cast<std::uint32_t>(adpcm.blocks.size());
+          oneBank->articulations.push_back(art);
+          oneBank->sourcePcm.push_back(std::move(spcm));
+          oneBank->programMap.push_back(0);
+          playback_.playAuditionSampleFromBank(oneBank, {}, 0, key, 100, art.adsrFields, -1, 127, 64);
+        };
+        dialog.setAuditionOriginalCallback(
+            [sourceBank, auditionOnePcm](std::size_t rowIndex, int key, const std::vector<int>& chordIntervals) {
+              if (rowIndex >= sourceBank->genesisPatches.size()) return;
+              const auto& voice = sourceBank->genesisPatches[rowIndex];
+              if (!voice.hasFm) return;
+              akseq::codec::genesis::FmBakeOptions rawOpt;
+              rawOpt.useSmartLoop = false;
+              rawOpt.sampleRate = 44100u;
+              rawOpt.oversample = 2;
+              rawOpt.key = key;
+              rawOpt.holdSeconds = 0.65;
+              rawOpt.tailSeconds = 0.20;
+              rawOpt.suggestLoop = false;
+              rawOpt.chordIntervals = chordIntervals;
+              auto baked = akseq::codec::genesis::bakeFmPatchToSample(voice.fm, rawOpt);
+              if (baked.ok()) auditionOnePcm(baked.value, key);
+            });
+        dialog.setAuditionConvertedCallback(
+            [auditionOnePcm](const akseq::codec::genesis::FmBakeResult& baked, int key) {
+              auditionOnePcm(baked, key);
+            });
+        dialog.setStopAuditionCallback([this]() { playback_.stopAudition(); });
+        if (dialog.exec() != QDialog::Accepted) {
+          return fail("cancelled by user in FM-to-Samples modal");
+        }
+        const auto& res = dialog.result();
+        customFmBakePlan_ = dialog.plan();
+        customFmBakedBank_ = std::make_shared<const akseq::play::AkaoBank>(res.bank);
+        customFmEnvelopes_ = res.volumeEnvelopes;
+        sourceBank = customFmBakedBank_;
+      } else {
+        auto baked = akseq::codec::genesis::bakeGenesisBankWithPlan(*sourceBank, plan);
+        if (!baked.ok()) {
+          return fail("FM-to-Samples bake failed: " + baked.error.detail);
+        }
+        customFmBakePlan_ = std::move(plan);
+        customFmBakedBank_ = std::make_shared<const akseq::play::AkaoBank>(std::move(baked.value.bank));
+        customFmEnvelopes_ = std::move(baked.value.volumeEnvelopes);
+        sourceBank = customFmBakedBank_;
+      }
+      if (importedInstrumentModel_ != nullptr && !customFmEnvelopes_.empty()) {
+        auto updatedModel = std::make_shared<akseq::config::InstrumentModel>(*importedInstrumentModel_);
+        for (const auto& [rowIdx, env] : customFmEnvelopes_) {
+          for (auto& inst : updatedModel->instruments) {
+            const bool matches =
+                (std::find(inst.samples.begin(), inst.samples.end(), static_cast<int>(rowIdx)) !=
+                 inst.samples.end()) ||
+                (inst.program == static_cast<int>(rowIdx) && inst.samples.empty());
+            if (!matches) continue;
+            inst.envelopes.present = true;
+            inst.envelopes.get(akseq::config::TrackerEnvelopeKind::Volume) = env;
+          }
+        }
+        importedInstrumentModel_ = std::move(updatedModel);
+      }
+    }
   }
 
   const bool targetIsSnesWriter = akseq::config::isSnesWriterDriverId(target);

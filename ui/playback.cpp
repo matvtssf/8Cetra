@@ -2613,10 +2613,14 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // targets (genesis / genesis32x / segacd) keep their operator state and are NOT baked.
   if (declaredEngine != akseq::config::PlaybackEngine::Genesis && bank_ != nullptr &&
       akseq::codec::genesis::hasUnbakedGenesisFm(*bank_)) {
-    akseq::codec::genesis::GenesisBankBakeOptions bakeOptions;
-    bakeOptions.sampleRate = 44100;
-    bakeOptions.oversample = 2;
-    auto baked = akseq::codec::genesis::bakeGenesisBankForSampledTarget(*bank_, bakeOptions);
+    const auto preset = akseq::codec::genesis::isSnesDriverId(playbackTargetDriverId_)
+                            ? akseq::codec::genesis::FmConversionPreset::SnesAramSaver
+                            : akseq::codec::genesis::isPsxDriverId(playbackTargetDriverId_)
+                                  ? akseq::codec::genesis::FmConversionPreset::Ps1SpuQuality
+                                  : akseq::codec::genesis::FmConversionPreset::HighQualityIt;
+    auto plan = akseq::codec::genesis::buildDefaultFmBakePlan(*bank_, &seq, playbackTargetDriverId_, preset);
+    akseq::codec::genesis::autoFitFmBakePlanToBudget(*bank_, plan);
+    auto baked = akseq::codec::genesis::bakeGenesisBankWithPlan(*bank_, plan);
     if (baked.ok() && baked.value.bakedFmRows > 0) {
       bank_ = std::make_shared<const akseq::play::AkaoBank>(std::move(baked.value.bank));
     }

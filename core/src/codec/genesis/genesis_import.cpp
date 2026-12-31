@@ -1783,6 +1783,10 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
     articulation.unityKey = row.rootKey;
     articulation.storedRateHz = sampleRate;
     articulation.sourceDirSlot = 0xFFFF;
+    // Full-sustain neutral envelope (sustainLevel = 15, sustainRate = 0x7F hold) so sampled playback
+    // never collapses to -24 dB on all-zero ADSR defaults.
+    articulation.adsrFields = {0, 15, 15, 0x7F, 8, 0, 0, 0};
+    articulation.adsr = play::adsrFromFields(articulation.adsrFields.data());
     bank.articulations.push_back(articulation);
     bank.articulationNames[i] = row.name;
     bank.articulationSources[i] = sourceFamily + " VGM";
