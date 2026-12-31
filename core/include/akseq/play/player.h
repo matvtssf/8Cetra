@@ -935,6 +935,13 @@ class Player {
   [[nodiscard]] std::uint8_t soundingProgramOfTrack(std::size_t track) const noexcept {
     return track < programOfTrack_.size() ? programOfTrack_[track] : 0;
   }
+  // THE BANK ROW a program resolves to, using the same programMap lookup the note-on path uses.
+  // A bridged sequence names rows, while a source-dialect bank names programs; this accessor lets
+  // the Song List preview check that its sandbox Player was handed the same bridged bank as the
+  // session (the SNESMOD preview resolved its remapped kick program to the wrong sample without it).
+  [[nodiscard]] std::size_t articulationRowForProgram(int program) const noexcept {
+    return bank_ != nullptr ? bank_->articulationForProgram(program) : 0;
+  }
   [[nodiscard]] int liveGainOfTrack(std::size_t track) const noexcept {
     if (track >= gainOfTrack_.size()) return 100;
     return std::clamp(static_cast<int>(gainOfTrack_[track] * 127 / 0x3FFF), 0, 127);

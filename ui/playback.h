@@ -974,6 +974,10 @@ void triggerMetronomeClick(int sound);
   // A CHECK HOOK: how many tracks the sandbox Player runs (the one-to-one signal clipped to the target's
   // hardware voice count), so "SNES music is eight voices, not twenty-four" is a number.
   [[nodiscard]] int debugSandboxVoiceCount();
+  // A CHECK HOOK: the bank row a program resolves to in the sandbox preview's Player, or -1 when
+  // no sandbox Player exists. Used to prove the Song List preview received the same bridged bank
+  // mapping as the session (a remapped SNESMOD kick program must reach the actual kick row).
+  [[nodiscard]] int debugSandboxArticulationRowForProgram(int program);
   // The same three for the LOADED song's Player, plus a bounded render so the effect account can be read
   // after the music has actually been through the mixer (the user's driver-fidelity report is about loaded
   // playback as much as about the preview):

@@ -369,6 +369,8 @@ track's voice.
   slurs, taking the song from 815 to 837 note starts and Mystic Cave from 1187 to 1278;
 * a **49/49 corpus sweep**: every `.spc` under the fixture directory probes, decodes and builds a
   bank (0 failures as of this document);
+* Song List preview parity: the S48 Sandopolis audition resolves kick program 15 to row 15 and
+  renders peak 8823, matching the opened session's Player;
 * refusals for zero-length and random ARAM.
 
 The application was run on `33_BOSS_SonicK_Sandopolis_1.spc` (837 drawn notes, 8 tracks, engine
@@ -388,6 +390,15 @@ The Song List preview is wired through `previewSpcBytesCore` with the same decod
 or bridge split as Open.  `--folder ... --preview-song` was verified for a normal SNESMOD row and
 for the S48 Sandopolis row (preview playing, VU-strip feed PASS); the Song List driver detection
 also reports `snesmod` instead of falling through to the V4/V5 probes.
+
+For an S48 wavetable song both Open and the preview use the bridged AKAO Player, because the
+animated PWM pulse belongs to the bank/Player model.  The bridge rewrites program numbers to bank
+row numbers, so the preview must wrap the source-dialect bank with `bankForBridgedAkao` exactly as
+`Playback::load` does.  The preview was instead handing the Player the unwrapped bank: Sandopolis's
+remapped kick program 15 was then resolved through the source program map to row 10, so the
+session played the kick while the Song List auditioned a different sample.  The preview now uses
+the bridged bank and the session's render quality; `--selftest-songlist-preview` includes the
+Sandopolis row and checks that its sandbox Player resolves program 15 to bank row 15.
 
 ## Known limits
 

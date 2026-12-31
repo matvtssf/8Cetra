@@ -1796,6 +1796,12 @@ int Playback::debugSandboxVoiceCount() {
   return static_cast<int>(sandboxPlayer_->voiceCount());
 }
 
+int Playback::debugSandboxArticulationRowForProgram(int program) {
+  std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxPlayer_ == nullptr) return -1;
+  return static_cast<int>(sandboxPlayer_->articulationRowForProgram(program));
+}
+
 std::string Playback::debugLiveAllocation() const {
   if (player_ == nullptr) return "(no player)";
   return player_->allocationPolicy() == akseq::config::ChannelAllocation::LowestPriority

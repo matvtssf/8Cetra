@@ -20968,7 +20968,15 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
       sequence = std::move(bridged.sequence);
       akseq::play::PlayerOptions options;
       options.sampleRate = sampleRate;
-      options.bank = bank;
+      // THE BRIDGE REWROTE PROGRAM NUMBERS TO BANK ROW NUMBERS.  The session path wraps the
+      // source-dialect bank for that shape (`Playback::load` -> bankForBridgedAkao); the preview
+      // must use the same identity map.  Without it the kick's remapped program 15 was looked up
+      // through the SOURCE programMap and auditioned a different sample - the Song List preview
+      // playing the wrong instrument while opening the same snapshot was correct.
+      options.bank = bank->programMapIsSourceDialect
+                         ? akseq::play::bankForBridgedAkao(*bank, false)
+                         : bank;
+      options.quality = playback_.renderQuality();
       options.image = flattened_;
       options.loop = true;
       applyPreviewOutputTarget(options, targetDriver, /*sourceIsSnesNative=*/true);
@@ -23946,6 +23954,62 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                           : " FAIL: the preview dropped the source's pitch laws (an S-DSP source must "
                             "preview with the driver's additive slide and PMON, and a non-S-DSP source must "
                             "not claim them)"));
+  }
+
+  // ---- SNESMOD S48 PREVIEW: THE BRIDGED BANK MUST MATCH THE SESSION --------------------------------
+  //
+  // The S48 wavetable song previews through the bridged Player. The bridge rewrites SNESMOD programs
+  // to bank row numbers, so the preview must wrap the source-dialect bank exactly as Playback::load does;
+  // without that wrap program 15 (the kick row) resolved through the SOURCE map and auditioned a
+  // different sample while the opened session played the correct kick. The sandbox Player's own bank
+  // lookup is the fact that was wrong, so this check reads it rather than only measuring "some sound".
+  {
+    const std::filesystem::path snesModPreviewPath(
+        "I:/Music Work/gen/boss/Completed/33_BOSS_SonicK_Sandopolis_1.spc");
+    if (!std::filesystem::exists(snesModPreviewPath)) {
+      out.push_back("songlist preview snesmod: SKIP (Sandopolis fixture absent)");
+    } else {
+      QString snesModError;
+      const bool snesModOpened = openSong(akseq::ui::pathText(snesModPreviewPath), &snesModError);
+      const std::filesystem::path loadedSnesMod =
+          songFolderFilePath_.isEmpty() ? akseq::ui::songPath(songPath_)
+                                        : akseq::ui::songPath(songFolderFilePath_);
+      const auto snesModPaths = folderSongPaths();
+      int snesModRow = -1;
+      for (std::size_t i = 0; i < snesModPaths.size(); ++i) {
+        if (snesModPaths[i].filename() == loadedSnesMod.filename()) {
+          snesModRow = static_cast<int>(i);
+          break;
+        }
+      }
+      onRailChanged(0);
+      const int snesModPlaysBefore = playback_.sandboxPlayCount();
+      const bool snesModClicked =
+          snesModOpened && snesModRow >= 0 && songListPane_ != nullptr &&
+          songListPane_->clickPreviewForCheck(snesModRow);
+      const int snesModKickRow = playback_.debugSandboxArticulationRowForProgram(15);
+      const int snesModPeak =
+          snesModClicked ? playback_.debugRenderSandboxPeak(static_cast<int>(engineRate) * 2) : 0;
+      const int snesModStarted = playback_.sandboxPlayCount() - snesModPlaysBefore;
+      const bool snesModPlaying = playback_.isSandboxPlaying();
+      stopSongListPreview();
+      const bool snesModPass =
+          snesModOpened && snesModClicked && snesModStarted == 1 && snesModPlaying &&
+          snesModPeak > 0 && snesModKickRow == 15;
+      char snesModLine[512];
+      std::snprintf(snesModLine, sizeof(snesModLine),
+                    "songlist preview snesmod: opened=%d row=%d started=%d playing=%d peak=%d "
+                    "kickProgram15Row=%d expected=15 -> %s",
+                    snesModOpened ? 1 : 0, snesModRow, snesModStarted, snesModPlaying ? 1 : 0,
+                    snesModPeak, snesModKickRow,
+                    snesModPass
+                        ? "PASS: the S48 preview uses the bridged bank and reaches the kick row"
+                        : (snesModKickRow != 15
+                               ? "FAIL: the S48 preview resolved the remapped kick program through "
+                                 "a different bank"
+                               : "FAIL: the S48 preview did not play audibly"));
+      out.push_back(snesModLine);
+    }
   }
 
   // ---- A FOLDER LIST RAISED OVER A SPECIAL SESSION PREVIEWS THE FOLDER'S ROWS (2026-11-13) ----------
