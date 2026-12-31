@@ -1314,6 +1314,19 @@ void SongListDialog::onRowChanged(int row) {
             .value->setText(QString::fromStdString(
                 std::string(akseq::config::akaoVersionName(driverRow->akaoVersion))));
       }
+    } else if (extension == ".vgm" || extension == ".vgz" || extension == ".mp3") {
+      const std::string vgmDriver =
+          (extension == ".mp3") ? std::string("segacd") : std::string("genesis");
+      if (const auto* target = akseq::driver::outputTargetForSource(vgmDriver); target != nullptr) {
+        suggestOutputDriver(std::string(target->id()));
+      }
+      if (const auto* driverRow = akseq::config::driverById(vgmDriver); driverRow != nullptr) {
+        infoRow(Field::Driver)
+            .value->setText(QString::fromStdString(akseq::loc::tr(driverRow->title)));
+        infoRow(Field::Akao)
+            .value->setText(QString::fromStdString(
+                std::string(akseq::config::akaoVersionName(driverRow->akaoVersion))));
+      }
     }
   }
   parseTimer_->start();

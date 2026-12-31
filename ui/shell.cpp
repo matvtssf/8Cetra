@@ -17082,6 +17082,9 @@ void MainWindow::onDriverChange(const QString& driverId) {
     if (hasSong()) {
       std::shared_ptr<const akseq::play::AkaoBank> keepBank =
           playback_.bankWasOverridden() ? playback_.sharedBank() : nullptr;
+      if (picked == driverId_ && loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) {
+        keepBank = loadedSourceBank_;
+      }
       if (keepBank == nullptr && customFmBakedBank_ != nullptr && !customFmBakedBank_->empty() &&
           currentDriverId_ != "genesis" && currentDriverId_ != "genesis32x" && currentDriverId_ != "segacd") {
         keepBank = customFmBakedBank_;
@@ -37421,7 +37424,9 @@ void MainWindow::openFmToSampleDialog() {
           ? std::string("snesmod")
           : currentDriverId_;
   const akseq::codec::genesis::GenesisBankBakePlan* initialPlan =
-      customFmBakePlan_.has_value() ? &(*customFmBakePlan_) : nullptr;
+      (customFmBakePlan_.has_value() && customFmBakePlan_->targetDriverId == target)
+          ? &(*customFmBakePlan_)
+          : nullptr;
 
   akseq::ui::FmToSampleDialog dialog(theme_, *fmSource, &seq_, target, initialPlan, this);
 
@@ -37643,6 +37648,13 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
   const akseq::ui::TargetLibraryChoice choice = targetBankForMapping(target);
   targetBankFallbackDetail_ = choice.detail;
   if (!choice.built) {
+    if (!suppressModals_ && akseq::ui::targetCarriesConvertedSourceBank(target) &&
+        loadedSourceBank_ != nullptr && akseq::codec::genesis::hasUnbakedGenesisFm(*loadedSourceBank_)) {
+      captureOrRestoreUnarrangedBase();
+      targetBankMappingSummary_ =
+          "target library unavailable; opening FM-to-Samples conversion directly";
+      return convertLoadedSongToTarget(reason, /*preservePreAppliedEdits=*/true);
+    }
     // A NAMED refusal, never a silent FF7 listing: the user's 2026-10-18 report was exactly that fallback.
     targetBankMappingSummary_ = "not offered: " + choice.detail;
     return false;
@@ -37979,9 +37991,16 @@ void MainWindow::maybeOfferTargetLibraryMapping(const char* reason, bool legacyI
       break;
     }
     if (target == "it") {
-      lastMappingModalDecision_ = "skipped: " + source +
-                                  " -> it; Impulse Tracker output is the mapping exception (its sound library "
-                                  "is the module's own samples, not a game's)";
+      if (!suppressModals_ && loadedSourceBank_ != nullptr &&
+          akseq::codec::genesis::hasUnbakedGenesisFm(*loadedSourceBank_)) {
+        openFmToSampleDialog();
+        lastMappingModalDecision_ =
+            "shown: " + source + " -> it opened FM-to-Samples conversion modal (PASS)";
+      } else {
+        lastMappingModalDecision_ = "skipped: " + source +
+                                    " -> it; Impulse Tracker output is the mapping exception (its sound library "
+                                    "is the module's own samples, not a game's)";
+      }
       break;
     }
     if (source == "pe") {
@@ -40173,6 +40192,9 @@ bool MainWindow::openSonic2Rom(const QString& path, QString* error) {
     if (result != QDialog::Accepted) return false;
     const akseq::collection::CatalogSong* selected = dialog.selectedSong();
     if (selected == nullptr) return false;
+    if (dialog.outputDriverChosenByUser()) {
+      pendingOutputDriverId_ = dialog.selectedOutputDriverId();
+    }
     pickedSoundId = selected->sourceIndex;
     stopSongListPreview();
   }
@@ -40271,6 +40293,9 @@ bool MainWindow::openSonic3Rom(const QString& path, QString* error) {
     if (result != QDialog::Accepted) return false;
     const akseq::collection::CatalogSong* selected = dialog.selectedSong();
     if (selected == nullptr) return false;
+    if (dialog.outputDriverChosenByUser()) {
+      pendingOutputDriverId_ = dialog.selectedOutputDriverId();
+    }
     pickedSoundId = selected->sourceIndex;
     stopSongListPreview();
   }
@@ -40339,6 +40364,9 @@ bool MainWindow::openChaotixRom(const QString& path, QString* error) {
     if (result != QDialog::Accepted) return false;
     const akseq::collection::CatalogSong* selected = dialog.selectedSong();
     if (selected == nullptr) return false;
+    if (dialog.outputDriverChosenByUser()) {
+      pendingOutputDriverId_ = dialog.selectedOutputDriverId();
+    }
     pickedSoundId = selected->sourceIndex;
     stopSongListPreview();
   }
@@ -40442,6 +40470,9 @@ bool MainWindow::openSorRom(const QString& path, QString* error) {
     if (result != QDialog::Accepted) return false;
     const akseq::collection::CatalogSong* selected = dialog.selectedSong();
     if (selected == nullptr) return false;
+    if (dialog.outputDriverChosenByUser()) {
+      pendingOutputDriverId_ = dialog.selectedOutputDriverId();
+    }
     pickedSoundId = selected->sourceIndex;
     stopSongListPreview();
   }
@@ -40521,6 +40552,9 @@ bool MainWindow::openSonicCdIso(const QString& path, QString* error) {
     if (result != QDialog::Accepted) return false;
     const akseq::collection::CatalogSong* selected = dialog.selectedSong();
     if (selected == nullptr) return false;
+    if (dialog.outputDriverChosenByUser()) {
+      pendingOutputDriverId_ = dialog.selectedOutputDriverId();
+    }
     pickedSourceIndex = selected->sourceIndex;
     stopSongListPreview();
   }
@@ -40614,6 +40648,9 @@ bool MainWindow::openSonic1Rom(const QString& path, QString* error) {
     if (result != QDialog::Accepted) return false;
     const akseq::collection::CatalogSong* selected = dialog.selectedSong();
     if (selected == nullptr) return false;
+    if (dialog.outputDriverChosenByUser()) {
+      pendingOutputDriverId_ = dialog.selectedOutputDriverId();
+    }
     pickedSoundId = selected->sourceIndex;
     stopSongListPreview();
   }
