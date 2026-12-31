@@ -376,10 +376,11 @@ std::size_t findBestLoopEnd(const std::vector<float>& pcm,
                             std::size_t loopStart,
                             std::size_t expectedEnd,
                             std::size_t searchRadius) noexcept {
-  if (pcm.size() <= loopStart + 8) return pcm.size();
-  const std::size_t lo = std::max(loopStart + 8u, expectedEnd > searchRadius ? expectedEnd - searchRadius : loopStart + 8u);
-  const std::size_t hi = std::min(pcm.size() - 1u, expectedEnd + searchRadius);
-  if (lo >= hi) return std::min(pcm.size(), std::max(loopStart + 8u, expectedEnd));
+  if (pcm.size() <= loopStart + 4u) return pcm.size();
+  const std::size_t minEnd = loopStart + 4u;
+  const std::size_t lo = std::max(minEnd, expectedEnd > searchRadius ? expectedEnd - searchRadius : minEnd);
+  const std::size_t hi = std::min(pcm.size() - 1u, std::max(minEnd, expectedEnd + searchRadius));
+  if (lo >= hi) return std::min(pcm.size(), std::max(minEnd, expectedEnd));
   const float bVal = pcm[loopStart];
   const float bSlope = (loopStart + 1u < pcm.size()) ? (pcm[loopStart + 1u] - bVal) : 0.0f;
   std::size_t bestEnd = std::clamp(expectedEnd, lo, hi);
@@ -395,6 +396,70 @@ std::size_t findBestLoopEnd(const std::vector<float>& pcm,
     }
   }
   return bestEnd;
+}
+
+double windowCorrelation(const std::vector<float>& pcm,
+                         std::size_t startA,
+                         std::size_t startB,
+                         std::size_t win) noexcept {
+  if (win < 4u || startA + win > pcm.size() || startB + win > pcm.size()) return 0.0;
+  double num = 0.0;
+  double denA = 0.0;
+  double denB = 0.0;
+  for (std::size_t i = 0; i < win; ++i) {
+    const double a = static_cast<double>(pcm[startA + i]);
+    const double b = static_cast<double>(pcm[startB + i]);
+    num += a * b;
+    denA += a * a;
+    denB += b * b;
+  }
+  const double den = std::sqrt(denA * denB);
+  return den > 1.0e-12 ? (num / den) : 0.0;
+}
+
+double windowRms(const std::vector<float>& pcm,
+                 std::size_t start,
+                 std::size_t win) noexcept {
+  if (win == 0u || start >= pcm.size()) return 0.0;
+  const std::size_t end = std::min(pcm.size(), start + win);
+  const std::size_t count = end - start;
+  if (count == 0u) return 0.0;
+  double sumSq = 0.0;
+  for (std::size_t i = start; i < end; ++i) {
+    const double v = static_cast<double>(pcm[i]);
+    sumSq += v * v;
+  }
+  return std::sqrt(sumSq / static_cast<double>(count));
+}
+
+double refineFundamentalPeriod(const std::vector<float>& pcm,
+                               double expectedPeriod,
+                               std::size_t startOffset) noexcept {
+  const std::size_t n = pcm.size();
+  if (expectedPeriod < 4.0 || startOffset + 64u >= n) return expectedPeriod;
+  const std::size_t minLag = std::max<std::size_t>(4u, static_cast<std::size_t>(std::floor(expectedPeriod * 0.5)));
+  const std::size_t maxLag = std::min<std::size_t>(
+      (n - startOffset) / 3u,
+      static_cast<std::size_t>(std::ceil(expectedPeriod * 2.0)));
+  if (maxLag <= minLag + 2u) return expectedPeriod;
+  const std::size_t win = std::min<std::size_t>(
+      static_cast<std::size_t>(std::ceil(expectedPeriod * 3.0)),
+      std::min<std::size_t>(512u, (n - startOffset) - maxLag));
+  if (win < 16u) return expectedPeriod;
+
+  double bestScore = -2.0;
+  double bestLag = expectedPeriod;
+  for (std::size_t lag = minLag; lag <= maxLag; ++lag) {
+    const double corr = windowCorrelation(pcm, startOffset, startOffset + lag, win);
+    // Prefer the fundamental period near expectedPeriod over octave subharmonics/harmonics.
+    const double relDist = std::abs(static_cast<double>(lag) - expectedPeriod) / expectedPeriod;
+    const double score = corr - 0.12 * relDist;
+    if (score > bestScore) {
+      bestScore = score;
+      bestLag = static_cast<double>(lag);
+    }
+  }
+  return bestScore > 0.3 ? bestLag : expectedPeriod;
 }
 
 void applyLoopCrossfade(std::vector<std::int16_t>& pcm,
@@ -726,21 +791,38 @@ std::uint32_t estimateItemBytes(const FmInstrumentBakePlan& item,
       4000, 48000));
   const double freq = midiToHz(static_cast<double>(std::clamp(item.options.key, 0, 127)));
   const double cycleSamples = std::max(8.0, static_cast<double>(effRate) / std::max(20.0, freq));
+  const double extraTailSamples =
+      (item.options.loopMode != FmLoopMode::OneShot && !item.options.trimEnd)
+          ? (0.25 * static_cast<double>(effRate))
+          : 0.0;
   double estSamples = 0.0;
   switch (item.options.loopMode) {
     case FmLoopMode::TrimmedSingleCycle:
     case FmLoopMode::ShortLoopWithPhaseEnvelope:
-      estSamples = cycleSamples * std::max(1, item.options.loopCycles);
+      estSamples = item.options.loopEndMs > 0.0
+                       ? (item.options.loopEndMs * 0.001 * effRate)
+                       : (cycleSamples * std::max(1, item.options.loopCycles));
+      estSamples += extraTailSamples;
       break;
     case FmLoopMode::AttackPlusShortLoop:
-      estSamples = (std::max(0.0, item.options.loopPositionMs) * 0.001) * effRate +
-                   cycleSamples * std::max(1, item.options.loopCycles);
+      if (item.options.loopEndMs > item.options.loopPositionMs && item.options.loopEndMs > 0.0) {
+        estSamples = item.options.loopEndMs * 0.001 * effRate;
+      } else {
+        estSamples = (std::max(0.0, item.options.loopPositionMs) * 0.001) * effRate +
+                     cycleSamples * std::max(1, item.options.loopCycles);
+      }
+      estSamples += extraTailSamples;
       break;
     case FmLoopMode::PhaseCycleLoop: {
-      const double phaseMs = item.analysis.estimatedPhaseCycleMs > 0.0
-                                 ? std::min(item.analysis.estimatedPhaseCycleMs, item.options.maxPhaseCycleMs)
-                                 : std::min(220.0, item.options.maxPhaseCycleMs);
-      estSamples = (std::max(0.0, item.options.loopPositionMs) * 0.001 + phaseMs * 0.001) * effRate;
+      if (item.options.loopEndMs > item.options.loopPositionMs && item.options.loopEndMs > 0.0) {
+        estSamples = item.options.loopEndMs * 0.001 * effRate;
+      } else {
+        const double phaseMs = item.analysis.estimatedPhaseCycleMs > 0.0
+                                   ? std::min(item.analysis.estimatedPhaseCycleMs, item.options.maxPhaseCycleMs)
+                                   : std::min(220.0, item.options.maxPhaseCycleMs);
+        estSamples = (std::max(0.0, item.options.loopPositionMs) * 0.001 + phaseMs * 0.001) * effRate;
+      }
+      estSamples += extraTailSamples;
       break;
     }
     case FmLoopMode::OneShot:
@@ -1056,8 +1138,8 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
   const bool wantsLoop = options.loopMode != FmLoopMode::OneShot;
   const bool wantsPhaseEnv = options.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope ||
                              options.detuneMode == FmDetuneMode::MimicWithVolumeEnvelope;
-  const bool wantsPhaseRecord = options.loopMode == FmLoopMode::PhaseCycleLoop ||
-                                options.detuneMode == FmDetuneMode::RecordPhaseCycle;
+  // Strictly tie phase-cycle recording to the loop mode so detuneMode never hijacks AttackPlusShortLoop.
+  const bool wantsPhaseRecord = options.loopMode == FmLoopMode::PhaseCycleLoop;
 
   const FmPatchAnalysis analysis = analyzeFmPatchForSample(patch, key, options.targetDriverId);
   result.rootKey = key;
@@ -1094,21 +1176,27 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
                           options.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope)
                              ? 0.0
                              : std::max(0.0, options.loopPositionMs * 0.001);
+  const double explicitLoopEndSec = options.loopEndMs > 0.0 ? (options.loopEndMs * 0.001) : 0.0;
+  const double untrimmedExtraSec = (wantsLoop && !options.trimEnd) ? 0.25 : 0.0;
   double holdSec = options.holdSeconds;
   double tailSec = options.tailSeconds;
 
   if (wantsLoop) {
+    const double baseSpanSec = std::max(leadSec, explicitLoopEndSec);
     if (wantsPhaseRecord) {
       const double targetPhaseSec = std::clamp(
           (analysis.estimatedPhaseCycleMs > 0.0 ? analysis.estimatedPhaseCycleMs : 350.0) * 0.001,
           0.12, std::max(0.15, options.maxPhaseCycleMs * 0.001));
-      holdSec = std::max(leadSec + targetPhaseSec + 0.12, 0.35);
+      holdSec = std::max(baseSpanSec + targetPhaseSec + 0.12,
+                         leadSec + periodSec * static_cast<double>(cycles + 6) + 0.12) +
+                untrimmedExtraSec;
       tailSec = 0.02;
     } else if (isChord) {
-      holdSec = std::max(leadSec + 0.45, 0.65);
+      holdSec = std::max(baseSpanSec + 0.45, 0.65) + untrimmedExtraSec;
       tailSec = 0.02;
     } else {
-      holdSec = std::max(leadSec + periodSec * static_cast<double>(cycles + 6) + 0.08, 0.25);
+      holdSec = std::max(baseSpanSec + periodSec * static_cast<double>(cycles + 6) + 0.12, 0.25) +
+                untrimmedExtraSec;
       tailSec = 0.02;
     }
   } else {
@@ -1130,6 +1218,8 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
   }
 
   const double periodSamples = static_cast<double>(effRate) * periodSec;
+  const std::size_t explicitSnapRad =
+      std::max<std::size_t>(2u, std::min<std::size_t>(24u, static_cast<std::size_t>(std::llround(periodSamples * 0.25))));
   std::size_t loopStart = 0;
   std::size_t loopEnd = mono.size();
   bool looped = false;
@@ -1159,15 +1249,27 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
         mono.size() / 3u, static_cast<std::size_t>(std::llround(periodSamples * 2.0)));
     const std::size_t zeroStart =
         findNearestRisingZeroCrossing(mono, skip, static_cast<std::size_t>(std::ceil(periodSamples)));
-    const std::size_t wantLen = std::max<std::size_t>(
-        16u, static_cast<std::size_t>(std::llround(periodSamples * static_cast<double>(cycles))));
-    const std::size_t searchRad = std::max<std::size_t>(2u, static_cast<std::size_t>(std::llround(periodSamples * 0.15)));
+    const std::size_t wantLen =
+        options.loopEndMs > 0.0
+            ? std::max<std::size_t>(4u, static_cast<std::size_t>(std::llround(options.loopEndMs * 0.001 * effRate)))
+            : std::max<std::size_t>(4u, static_cast<std::size_t>(std::llround(periodSamples * static_cast<double>(cycles))));
+    const std::size_t searchRad =
+        options.loopEndMs > 0.0
+            ? explicitSnapRad
+            : std::max<std::size_t>(2u, static_cast<std::size_t>(std::llround(periodSamples * 0.15)));
     const std::size_t zeroEnd = findBestLoopEnd(mono, zeroStart, zeroStart + wantLen, searchRad);
-    if (zeroEnd > zeroStart + 8u) {
-      mono = std::vector<float>(mono.begin() + static_cast<std::ptrdiff_t>(zeroStart),
-                                mono.begin() + static_cast<std::ptrdiff_t>(zeroEnd));
-      loopStart = 0;
-      loopEnd = mono.size();
+    if (zeroEnd > zeroStart + 3u) {
+      if (options.trimEnd) {
+        mono = std::vector<float>(mono.begin() + static_cast<std::ptrdiff_t>(zeroStart),
+                                  mono.begin() + static_cast<std::ptrdiff_t>(zeroEnd));
+        loopStart = 0;
+        loopEnd = mono.size();
+      } else {
+        mono = std::vector<float>(mono.begin() + static_cast<std::ptrdiff_t>(zeroStart),
+                                  mono.end());
+        loopStart = 0;
+        loopEnd = zeroEnd - zeroStart;
+      }
       looped = true;
     }
   } else if (wantsPhaseRecord) {
@@ -1177,13 +1279,19 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
     loopStart = findNearestRisingZeroCrossing(
         mono, safeStart, static_cast<std::size_t>(std::ceil(periodSamples)));
 
-    if (analysis.estimatedPhaseCycleMs > maxMs) {
+    if (options.loopEndMs > 0.0) {
+      const std::size_t targetEnd = std::max<std::size_t>(
+          loopStart + 4u,
+          std::min<std::size_t>(mono.size() - 1u,
+                                static_cast<std::size_t>(std::llround(options.loopEndMs * 0.001 * effRate))));
+      loopEnd = findBestLoopEnd(mono, loopStart, targetEnd, explicitSnapRad);
+    } else if (analysis.estimatedPhaseCycleMs > maxMs) {
       result.notes.push_back("Detune phase cycle (~" +
                              std::to_string(static_cast<int>(std::lround(analysis.estimatedPhaseCycleMs))) +
                              " ms) exceeded ceiling (" + std::to_string(static_cast<int>(std::lround(maxMs))) +
                              " ms); clamped to short loop");
       const std::size_t wantLen = std::max<std::size_t>(
-          16u, static_cast<std::size_t>(std::llround(periodSamples * static_cast<double>(cycles))));
+          4u, static_cast<std::size_t>(std::llround(periodSamples * static_cast<double>(cycles))));
       loopEnd = findBestLoopEnd(mono, loopStart, loopStart + wantLen,
                                 std::max<std::size_t>(2u, static_cast<std::size_t>(std::llround(periodSamples * 0.15))));
     } else {
@@ -1201,8 +1309,10 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
       const std::size_t rad = std::max<std::size_t>(4u, static_cast<std::size_t>(std::llround(periodSamples * 0.35)));
       loopEnd = findBestLoopEnd(mono, loopStart, snappedEnd, rad);
     }
-    if (loopEnd > loopStart + 16u) {
-      mono.resize(loopEnd);
+    if (loopEnd > loopStart + 3u) {
+      if (options.trimEnd) {
+        mono.resize(loopEnd);
+      }
       looped = true;
     }
   } else {
@@ -1211,27 +1321,37 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
     const std::size_t safeStart = std::min(rawStart, mono.size() > 32u ? mono.size() - 32u : 0u);
     loopStart = findNearestRisingZeroCrossing(
         mono, safeStart, static_cast<std::size_t>(std::ceil(periodSamples)));
-    std::size_t wantLen = std::max<std::size_t>(
-        16u, static_cast<std::size_t>(std::llround(periodSamples * static_cast<double>(cycles))));
-    if (isChord) {
-      // Measure multi-note beating period over the available tail window.
-      std::vector<std::int16_t> probePcm = floatToPcm16(
-          std::vector<float>(mono.begin() + static_cast<std::ptrdiff_t>(loopStart), mono.end()),
-          true, nullptr);
-      const std::size_t chordPeriod = play::measureLoopPeriodSource(
-          probePcm, std::max<std::size_t>(16u, static_cast<std::size_t>(std::llround(periodSamples))), 0.45);
-      if (chordPeriod > 16u) {
-        wantLen = chordPeriod;
-        result.notes.push_back("Chord loop period detected: " + std::to_string(chordPeriod) + " samples");
-      } else {
-        wantLen = std::min<std::size_t>(probePcm.size(), static_cast<std::size_t>(std::llround(0.28 * effRate)));
-        result.notes.push_back("Chord loop fallback window: " + std::to_string(wantLen) + " samples (crossfaded)");
+    if (options.loopEndMs > 0.0) {
+      const std::size_t targetEnd = std::max<std::size_t>(
+          loopStart + 4u,
+          std::min<std::size_t>(mono.size() - 1u,
+                                static_cast<std::size_t>(std::llround(options.loopEndMs * 0.001 * effRate))));
+      loopEnd = findBestLoopEnd(mono, loopStart, targetEnd, explicitSnapRad);
+    } else {
+      std::size_t wantLen = std::max<std::size_t>(
+          4u, static_cast<std::size_t>(std::llround(periodSamples * static_cast<double>(cycles))));
+      if (isChord) {
+        // Measure multi-note beating period over the available tail window.
+        std::vector<std::int16_t> probePcm = floatToPcm16(
+            std::vector<float>(mono.begin() + static_cast<std::ptrdiff_t>(loopStart), mono.end()),
+            true, nullptr);
+        const std::size_t chordPeriod = play::measureLoopPeriodSource(
+            probePcm, std::max<std::size_t>(16u, static_cast<std::size_t>(std::llround(periodSamples))), 0.45);
+        if (chordPeriod > 16u) {
+          wantLen = chordPeriod;
+          result.notes.push_back("Chord loop period detected: " + std::to_string(chordPeriod) + " samples");
+        } else {
+          wantLen = std::min<std::size_t>(probePcm.size(), static_cast<std::size_t>(std::llround(0.28 * effRate)));
+          result.notes.push_back("Chord loop fallback window: " + std::to_string(wantLen) + " samples (crossfaded)");
+        }
       }
+      const std::size_t rad = std::max<std::size_t>(2u, static_cast<std::size_t>(std::llround(periodSamples * 0.15)));
+      loopEnd = findBestLoopEnd(mono, loopStart, loopStart + wantLen, rad);
     }
-    const std::size_t rad = std::max<std::size_t>(2u, static_cast<std::size_t>(std::llround(periodSamples * 0.15)));
-    loopEnd = findBestLoopEnd(mono, loopStart, loopStart + wantLen, rad);
-    if (loopEnd > loopStart + 16u) {
-      mono.resize(loopEnd);
+    if (loopEnd > loopStart + 3u) {
+      if (options.trimEnd) {
+        mono.resize(loopEnd);
+      }
       looped = true;
     }
   }
@@ -1245,12 +1365,20 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
 
   // Optional hardware block alignment (16 for SNES BRR, 28 for PSX SPU-ADPCM).
   const std::size_t blockSamples = resolveBlockAlignment(options);
-  if (looped && blockSamples > 1u && pcm16.size() > loopStart + 4u) {
+  if (looped && !options.trimEnd) {
+    result.notes.push_back("Post-loop tail kept untrimmed");
+  } else if (looped && blockSamples > 1u && pcm16.size() > loopStart + 4u) {
+    const std::size_t loopBody = pcm16.size() - loopStart;
+    const bool isShortLoopMode = (options.loopMode == FmLoopMode::TrimmedSingleCycle ||
+                                  options.loopMode == FmLoopMode::AttackPlusShortLoop ||
+                                  options.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope);
     play::HardwareLoopAlignOptions alignOpts;
     alignOpts.sourceRate = static_cast<double>(effRate);
     alignOpts.preferredRate = static_cast<double>(effRate);
     alignOpts.blockSamples = blockSamples;
-    alignOpts.maxCopies = 4;
+    alignOpts.maxCopies = (isShortLoopMode && loopStart > 0u && loopBody <= blockSamples * 4u)
+                              ? 1u
+                              : (isShortLoopMode ? 2u : 4u);
     alignOpts.allowMoveLoopStart = (loopStart == 0u);
     const play::HardwareLoopAlignResult aligned =
         play::alignLoopedPcmForHardwareBlock(pcm16, loopStart, alignOpts);
@@ -1341,6 +1469,249 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
   result.brrBytes = brrByteSize(result.pcm.size());
   result.spuBytes = spuByteSize(result.pcm.size());
   return {.value = std::move(result), .error = {}};
+}
+
+FmAutoLoopResult findAutoFmLoop(const config::FmPatch& patch,
+                                const FmBakeOptions& currentOptions,
+                                FmAutoLoopKind kind) {
+  FmAutoLoopResult out;
+  const int key = std::clamp(currentOptions.key, 0, 127);
+  const int decimation = std::clamp(currentOptions.decimationFactor, 1, 4);
+  const unsigned effRate = std::clamp<unsigned>(
+      currentOptions.sampleRate / static_cast<unsigned>(decimation), 4000u, 48000u);
+  const unsigned preDecimRate = effRate * static_cast<unsigned>(decimation);
+  const int oversample = std::clamp(currentOptions.oversample, 1, 8);
+  const FmPatchAnalysis analysis = analyzeFmPatchForSample(patch, key, currentOptions.targetDriverId);
+
+  config::FmPatch renderPatch = patch;
+  if (kind == FmAutoLoopKind::ShortLoop && currentOptions.detuneMode != FmDetuneMode::KeepRaw) {
+    renderPatch = stripDetune(renderPatch);
+  }
+  if (currentOptions.matchAdsr && currentOptions.flattenCarrierEnvelope) {
+    renderPatch = flattenCarrierEnvelopes(renderPatch);
+  }
+
+  const double renderSec =
+      (kind == FmAutoLoopKind::ShortLoop)
+          ? std::max(0.65, analysis.estimatedModSettleMs * 0.001 + 0.30)
+          : std::clamp(currentOptions.maxPhaseCycleMs * 0.002 + 0.60, 1.20, 2.00);
+  double rawPeak = 0.0;
+  std::vector<float> mono = renderFmFloatMono(
+      renderPatch, preDecimRate, oversample, key, currentOptions.chordIntervals, renderSec, 0.02, &rawPeak);
+  if (decimation > 1) {
+    mono = downsampleLowpass(mono, decimation);
+  }
+  if (mono.size() < 64u || rawPeak < 1.0e-5) {
+    out.summary = "Auto-loop failed: rendered signal is silent or too short";
+    return out;
+  }
+
+  const double fundHz = midiToHz(static_cast<double>(key));
+  const double expectedPeriod = static_cast<double>(effRate) / std::max(20.0, fundHz);
+  const std::size_t settleOffset = std::min<std::size_t>(
+      mono.size() / 4u,
+      static_cast<std::size_t>(std::llround(std::max(0.020, analysis.estimatedModSettleMs * 0.0005) * effRate)));
+  const double refinedPeriod = refineFundamentalPeriod(mono, expectedPeriod, settleOffset);
+  const double safePeak = std::max(rawPeak, 1.0e-5);
+
+  if (kind == FmAutoLoopKind::ShortLoop) {
+    const std::size_t minStart = std::min<std::size_t>(
+        mono.size() / 4u,
+        static_cast<std::size_t>(std::llround(std::max(0.015, analysis.estimatedModSettleMs * 0.0005) * effRate)));
+    const std::size_t maxStart = std::min<std::size_t>(
+        mono.size() > 64u ? mono.size() - 64u : minStart,
+        std::max<std::size_t>(minStart + static_cast<std::size_t>(std::llround(refinedPeriod * 4.0)),
+                              static_cast<std::size_t>(std::llround(0.35 * effRate))));
+    std::vector<std::size_t> starts;
+    for (std::size_t i = std::max<std::size_t>(1u, minStart); i < maxStart; ++i) {
+      if (mono[i - 1u] <= 0.0f && mono[i] > 0.0f) starts.push_back(i);
+    }
+    if (starts.empty()) {
+      starts.push_back(findNearestRisingZeroCrossing(
+          mono, minStart, static_cast<std::size_t>(std::ceil(refinedPeriod))));
+    }
+    // Thin candidate list to ~32 evenly spaced zero crossings.
+    std::vector<std::size_t> chosenStarts;
+    constexpr std::size_t kMaxStarts = 32u;
+    if (starts.size() <= kMaxStarts) {
+      chosenStarts = std::move(starts);
+    } else {
+      chosenStarts.reserve(kMaxStarts);
+      for (std::size_t k = 0; k < kMaxStarts; ++k) {
+        const std::size_t idx = (k * (starts.size() - 1u)) / (kMaxStarts - 1u);
+        chosenStarts.push_back(starts[idx]);
+      }
+    }
+
+    const std::size_t rmsWin = std::max<std::size_t>(8u, static_cast<std::size_t>(std::llround(refinedPeriod)));
+    double peakRms = 0.0;
+    for (std::size_t s : chosenStarts) {
+      peakRms = std::max(peakRms, windowRms(mono, s, rmsWin));
+    }
+
+    const std::size_t snapRad = std::max<std::size_t>(
+        2u, std::min<std::size_t>(24u, static_cast<std::size_t>(std::llround(refinedPeriod * 0.25))));
+    double bestScore = -1e9;
+    std::size_t bestStart = 0;
+    std::size_t bestEnd = 0;
+    int bestCycles = 1;
+    double bestCorr = 0.0;
+    double bestSeam = 0.0;
+
+    for (std::size_t s : chosenStarts) {
+      const double startRms = windowRms(mono, s, rmsWin);
+      if (peakRms > 1.0e-5 && startRms < peakRms * 0.10) continue;
+      for (int c = 1; c <= 4; ++c) {
+        const std::size_t wantLen = std::max<std::size_t>(
+            8u, static_cast<std::size_t>(std::llround(refinedPeriod * static_cast<double>(c))));
+        if (s + wantLen + 4u >= mono.size()) continue;
+        const std::size_t e = findBestLoopEnd(mono, s, s + wantLen, snapRad);
+        if (e <= s + 7u || e >= mono.size()) continue;
+        const std::size_t loopLen = e - s;
+        const std::size_t corrWin = std::min<std::size_t>({
+            loopLen,
+            static_cast<std::size_t>(std::llround(refinedPeriod * 2.0)),
+            128u,
+            mono.size() - e,
+        });
+        const double corr = windowCorrelation(mono, s, e, corrWin);
+        const double ampErr = std::abs(static_cast<double>(mono[e] - mono[s])) / safePeak;
+        const double slopeA = (s > 0u) ? static_cast<double>(mono[s] - mono[s - 1u]) : 0.0;
+        const double slopeB = static_cast<double>(mono[e] - mono[e - 1u]);
+        const double slopeErr = std::abs(slopeB - slopeA) / safePeak;
+        const double seamErr = ampErr + slopeErr;
+        const double score = 0.65 * corr - 0.25 * seamErr - 0.02 * static_cast<double>(c - 1);
+        if (score > bestScore) {
+          bestScore = score;
+          bestStart = s;
+          bestEnd = e;
+          bestCycles = c;
+          bestCorr = corr;
+          bestSeam = seamErr;
+        }
+      }
+    }
+
+    if (bestEnd > bestStart + 7u) {
+      out.found = true;
+      out.loopStartMs = (static_cast<double>(bestStart) / static_cast<double>(effRate)) * 1000.0;
+      out.loopEndMs = (static_cast<double>(bestEnd) / static_cast<double>(effRate)) * 1000.0;
+      out.detectedCycles = bestCycles;
+      out.correlation = bestCorr;
+      out.seamScore = bestSeam;
+      out.summary = "Auto Short Loop: " +
+                    std::to_string(static_cast<int>(std::lround(out.loopStartMs))) + ".." +
+                    std::to_string(static_cast<int>(std::lround(out.loopEndMs))) + " ms (" +
+                    std::to_string(bestCycles) + " cyc, corr " +
+                    std::to_string(static_cast<int>(std::lround(bestCorr * 100.0))) + "%)";
+      return out;
+    }
+    out.summary = "Auto Short Loop: no clean settled cycle found";
+    return out;
+  }
+
+  // LongLoop: search multi-period / phase-beating loops on the unstripped render.
+  const std::size_t minStart = std::min<std::size_t>(
+      mono.size() / 4u, static_cast<std::size_t>(std::llround(0.025 * effRate)));
+  const std::size_t maxStart = std::min<std::size_t>(
+      mono.size() / 4u, static_cast<std::size_t>(std::llround(0.250 * effRate)));
+  std::vector<std::size_t> allStarts;
+  for (std::size_t i = std::max<std::size_t>(1u, minStart); i < maxStart; ++i) {
+    if (mono[i - 1u] <= 0.0f && mono[i] > 0.0f) allStarts.push_back(i);
+  }
+  if (allStarts.empty()) {
+    allStarts.push_back(findNearestRisingZeroCrossing(
+        mono, minStart, static_cast<std::size_t>(std::ceil(refinedPeriod))));
+  }
+  std::vector<std::size_t> chosenStarts;
+  constexpr std::size_t kMaxLongStarts = 10u;
+  if (allStarts.size() <= kMaxLongStarts) {
+    chosenStarts = std::move(allStarts);
+  } else {
+    chosenStarts.reserve(kMaxLongStarts);
+    for (std::size_t k = 0; k < kMaxLongStarts; ++k) {
+      const std::size_t idx = (k * (allStarts.size() - 1u)) / (kMaxLongStarts - 1u);
+      chosenStarts.push_back(allStarts[idx]);
+    }
+  }
+
+  const std::size_t minLagSamples = std::max<std::size_t>(
+      static_cast<std::size_t>(std::llround(0.050 * effRate)),
+      static_cast<std::size_t>(std::llround(6.0 * refinedPeriod)));
+  const double maxLongMs = std::clamp(currentOptions.maxPhaseCycleMs, 150.0, 900.0);
+  const std::size_t maxLagCap = static_cast<std::size_t>(std::llround(maxLongMs * 0.001 * effRate));
+  const std::size_t rmsWin = std::max<std::size_t>(16u, static_cast<std::size_t>(std::llround(0.018 * effRate)));
+  const std::size_t snapRad = std::max<std::size_t>(
+      4u, std::min<std::size_t>(32u, static_cast<std::size_t>(std::llround(refinedPeriod * 0.35))));
+
+  double peakRms = 0.0;
+  for (std::size_t s : chosenStarts) peakRms = std::max(peakRms, windowRms(mono, s, rmsWin));
+
+  double bestScore = -1e9;
+  std::size_t bestStart = 0;
+  std::size_t bestEnd = 0;
+  int bestCycles = 1;
+  double bestCorr = 0.0;
+  double bestSeam = 0.0;
+
+  const int minPeriodCount = std::max(6, static_cast<int>(std::ceil(static_cast<double>(minLagSamples) / std::max(4.0, refinedPeriod))));
+  for (std::size_t s : chosenStarts) {
+    const double sRms = windowRms(mono, s, rmsWin);
+    if (peakRms > 1.0e-5 && sRms < peakRms * 0.10) continue;
+    const std::size_t avail = (mono.size() > s + 64u) ? (mono.size() - s - 64u) : 0u;
+    const std::size_t maxLag = std::min(avail, maxLagCap);
+    if (maxLag <= minLagSamples) continue;
+
+    for (int p = minPeriodCount; ; ++p) {
+      const std::size_t lag = static_cast<std::size_t>(std::llround(static_cast<double>(p) * refinedPeriod));
+      if (lag > maxLag) break;
+      const std::size_t e = findBestLoopEnd(mono, s, s + lag, snapRad);
+      if (e <= s + minLagSamples / 2u || e >= mono.size()) continue;
+      const std::size_t loopLen = e - s;
+      const std::size_t corrWin = std::min<std::size_t>({loopLen / 2u, 256u, mono.size() - e});
+      if (corrWin < 16u) continue;
+
+      const double corr = windowCorrelation(mono, s, e, corrWin);
+      const double eRms = windowRms(mono, e, rmsWin);
+      const double rmsDen = std::max(sRms, std::max(eRms, 1.0e-5));
+      const double rmsDiff = std::abs(eRms - sRms) / rmsDen;
+      const double ampErr = std::abs(static_cast<double>(mono[e] - mono[s])) / safePeak;
+      const double slopeA = (s > 0u) ? static_cast<double>(mono[s] - mono[s - 1u]) : 0.0;
+      const double slopeB = static_cast<double>(mono[e] - mono[e - 1u]);
+      const double slopeErr = std::abs(slopeB - slopeA) / safePeak;
+      const double seamErr = ampErr + slopeErr;
+      // Mild preference for the earliest strong full phase cycle.
+      const double lenPenalty = 0.04 * (static_cast<double>(loopLen) / static_cast<double>(std::max<std::size_t>(1u, maxLagCap)));
+      const double score = 0.60 * corr - 0.25 * rmsDiff - 0.15 * seamErr - lenPenalty;
+      if (score > bestScore) {
+        bestScore = score;
+        bestStart = s;
+        bestEnd = e;
+        bestCycles = std::clamp(p, 1, 16);
+        bestCorr = corr;
+        bestSeam = seamErr;
+      }
+    }
+  }
+
+  if (bestEnd > bestStart + 16u) {
+    out.found = true;
+    out.loopStartMs = (static_cast<double>(bestStart) / static_cast<double>(effRate)) * 1000.0;
+    out.loopEndMs = (static_cast<double>(bestEnd) / static_cast<double>(effRate)) * 1000.0;
+    out.detectedCycles = bestCycles;
+    out.correlation = bestCorr;
+    out.seamScore = bestSeam;
+    out.summary = "Auto Long Loop: " +
+                  std::to_string(static_cast<int>(std::lround(out.loopStartMs))) + ".." +
+                  std::to_string(static_cast<int>(std::lround(out.loopEndMs))) + " ms (" +
+                  std::to_string(static_cast<int>(std::lround(out.loopEndMs - out.loopStartMs))) +
+                  " ms body, corr " +
+                  std::to_string(static_cast<int>(std::lround(bestCorr * 100.0))) + "%)";
+    return out;
+  }
+  out.summary = "Auto Long Loop: no clean phase loop found within " +
+                std::to_string(static_cast<int>(std::lround(maxLongMs))) + " ms";
+  return out;
 }
 
 GenesisBankBakePlan buildDefaultFmBakePlan(const play::AkaoBank& bank,

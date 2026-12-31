@@ -90,6 +90,7 @@ class FmToSampleDialog : public QDialog {
   void updateRamSummary();
   void updatePreviewAndInfo(int index);
   void applyPresetToAll();
+  void onAutoFindLoop(akseq::codec::genesis::FmAutoLoopKind kind);
   void onAutoFitRam();
   void onApplyClicked();
 
@@ -130,6 +131,11 @@ class FmToSampleDialog : public QDialog {
   QComboBox* loopModeCombo_ = nullptr;
   QSlider* loopPosSlider_ = nullptr;
   QDoubleSpinBox* loopPosSpin_ = nullptr;
+  QPushButton* autoShortBtn_ = nullptr;
+  QPushButton* autoLongBtn_ = nullptr;
+  QSlider* loopEndSlider_ = nullptr;
+  QDoubleSpinBox* loopEndSpin_ = nullptr;
+  QCheckBox* trimEndCheck_ = nullptr;
   QSpinBox* loopCyclesSpin_ = nullptr;
   QSpinBox* crossfadeSpin_ = nullptr;
   QComboBox* baseRateCombo_ = nullptr;

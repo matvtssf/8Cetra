@@ -87,7 +87,9 @@ struct FmBakeOptions {
   FmDetuneMode detuneMode = FmDetuneMode::StripForCleanLoop;
   FmBlockAlignTarget blockAlign = FmBlockAlignTarget::Auto;
   int decimationFactor = 1;        // 1..4 (effective rate = clamp(sampleRate / decimationFactor, 4000, 48000))
-  double loopPositionMs = 120.0;   // user-adjustable attack lead-in before short loop
+  double loopPositionMs = 120.0;   // user-adjustable attack lead-in before short loop (loop start)
+  double loopEndMs = 0.0;          // 0 = auto from loopCycles / phase period; >0 = explicit loop end (ms)
+  bool trimEnd = true;             // true trims PCM at loopEnd to save RAM; false retains post-loop tail
   int loopCycles = 2;              // 1..16 fundamental cycles in short loop
   int loopCrossfadeSamples = 8;    // 0..64 samples boundary crossfade
   double maxPhaseCycleMs = 450.0;  // ceiling for RecordPhaseCycle / PhaseCycleLoop
@@ -122,10 +124,32 @@ struct FmBakeResult {
   std::vector<std::string> notes;
 };
 
+// Auto-loop finder mode for FM-to-Sample conversion.
+enum class FmAutoLoopKind : std::uint8_t {
+  ShortLoop = 0,
+  LongLoop = 1,
+};
+
+struct FmAutoLoopResult {
+  bool found = false;
+  double loopStartMs = 0.0;
+  double loopEndMs = 0.0;
+  int detectedCycles = 1;
+  double seamScore = 0.0;
+  double correlation = 0.0;
+  std::string summary;
+};
+
 // Analyze a YM2612 patch's topology, detune beating, modulator settle time, and target ADSR.
 [[nodiscard]] FmPatchAnalysis analyzeFmPatchForSample(
     const config::FmPatch& patch, int referenceKey = 60,
     std::string_view targetDriverId = {});
+
+// Scan a rendered FM waveform for an optimal short (1-4 cycle) or long (phase/beating) loop.
+[[nodiscard]] FmAutoLoopResult findAutoFmLoop(
+    const config::FmPatch& patch,
+    const FmBakeOptions& currentOptions,
+    FmAutoLoopKind kind);
 
 // Produce default conversion options for a single FM patch and preset.
 [[nodiscard]] FmBakeOptions recommendFmBakeOptions(

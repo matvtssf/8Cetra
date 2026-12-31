@@ -95,6 +95,7 @@
 #include "akseq/codec/genesis/sonic_cd_pcm_driver.h"  // execute Sonic CD's original SMPS-PCM 68k driver
 #include "akseq/codec/genesis/sonic_cd_fm_driver.h"   // execute Sonic CD's SMPS FM Z80 sound-effect driver
 #include "akseq/codec/genesis/sor_driver.h"  // Streets of Rage 1-3 original music/SFX drivers
+#include "akseq/play/loop_alignment.h"     // 28-sample PSX loop alignment for FM-to-Sample audition
 #include "akseq/codec/psx/disc_image.h"            // read SNCBNK*.BIN / MDINIT.MMD files from a Sonic CD ISO
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/effect_nodes.h"
@@ -37434,9 +37435,10 @@ void MainWindow::openFmToSampleDialog() {
     if (baked.pcm.empty()) return;
     auto oneBank = std::make_shared<akseq::play::AkaoBank>();
     akseq::play::AkaoArticulation art;
+    const double sourceRate = baked.sampleRate > 0u ? static_cast<double>(baked.sampleRate) : 44100.0;
     art.unityKey = baked.rootKey;
     art.fineTuneCents = baked.fineTuneCents;
-    art.storedRateHz = baked.sampleRate > 0u ? baked.sampleRate : 44100u;
+    art.storedRateHz = static_cast<std::uint32_t>(std::lround(sourceRate));
     art.sourceDirSlot = 0xFFFF;
     if (baked.hasMatchedAdsr) {
       art.adsrFields = baked.matchedPsxAdsrFields;
@@ -37454,8 +37456,42 @@ void MainWindow::openFmToSampleDialog() {
     spcm.loopStart = baked.loopStart;
     spcm.loopEnd = baked.loopEnd;
 
+    std::vector<std::int16_t> encPcm;
+    std::size_t encLoopStart = 0;
+    bool encLooped = false;
+    double encodedRate = 44100.0;
+    if (baked.looped && baked.loopEnd > baked.loopStart + 1u && baked.loopEnd <= baked.pcm.size()) {
+      encPcm.assign(baked.pcm.begin(), baked.pcm.begin() + static_cast<std::ptrdiff_t>(baked.loopEnd));
+      akseq::play::HardwareLoopAlignOptions alignOpts;
+      alignOpts.sourceRate = sourceRate;
+      alignOpts.preferredRate = 44100.0;
+      alignOpts.blockSamples = akseq::play::kPsxSamplesPerBlock;
+      alignOpts.maxCopies = 8;
+      const akseq::play::HardwareLoopAlignResult aligned =
+          akseq::play::alignLoopedPcmForHardwareBlock(encPcm, baked.loopStart, alignOpts);
+      if (!aligned.pcm.empty()) {
+        encPcm = aligned.pcm;
+        encLoopStart = aligned.loopStart;
+        encodedRate = aligned.encodedRateHz > 0.0 ? aligned.encodedRateHz : 44100.0;
+        encLooped = encPcm.size() > encLoopStart + akseq::play::kPsxSamplesPerBlock;
+      }
+    } else {
+      encPcm = baked.pcm;
+      if (std::abs(sourceRate - 44100.0) > 0.5) {
+        encPcm = akseq::play::resamplePcm(encPcm, sourceRate, 44100.0, -1, false);
+      }
+    }
+    const double unityFull = static_cast<double>(baked.rootKey) + 12.0 * std::log2(44100.0 / encodedRate);
+    int unityInt = static_cast<int>(std::lround(unityFull));
+    int fineCents = static_cast<int>(std::lround((static_cast<double>(unityInt) - unityFull) * 100.0)) + baked.fineTuneCents;
+    while (fineCents > 50) { --unityInt; fineCents -= 100; }
+    while (fineCents < -50) { ++unityInt; fineCents += 100; }
+    art.unityKey = std::clamp(unityInt, 0, 127);
+    art.fineTuneCents = fineCents;
+    art.storedRateHz = static_cast<std::uint32_t>(std::lround(encodedRate));
+
     const akseq::play::AdpcmStream adpcm = akseq::play::encodeSpuAdpcm(
-        spcm.pcm, spcm.looped ? static_cast<std::int64_t>(spcm.loopStart) : -1);
+        encPcm, encLooped ? static_cast<std::int64_t>(encLoopStart) : -1);
     oneBank->spuDest = 0x1010;
     art.spuStart = 0x1010;
     art.spuLoop = adpcm.looped ? (0x1010u + static_cast<std::uint32_t>(adpcm.loopBlock * 16u)) : 0x1010u;
@@ -38685,9 +38721,10 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
           if (baked.pcm.empty()) return;
           auto oneBank = std::make_shared<akseq::play::AkaoBank>();
           akseq::play::AkaoArticulation art;
+          const double sourceRate = baked.sampleRate > 0u ? static_cast<double>(baked.sampleRate) : 44100.0;
           art.unityKey = baked.rootKey;
           art.fineTuneCents = baked.fineTuneCents;
-          art.storedRateHz = baked.sampleRate > 0u ? baked.sampleRate : 44100u;
+          art.storedRateHz = static_cast<std::uint32_t>(std::lround(sourceRate));
           art.sourceDirSlot = 0xFFFF;
           art.adsrFields = baked.hasMatchedAdsr ? baked.matchedPsxAdsrFields
                                                 : std::array<std::uint8_t, 8>{0, 15, 15, 0x7F, 8, 0, 0, 0};
@@ -38700,8 +38737,43 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
           spcm.looped = baked.looped;
           spcm.loopStart = baked.loopStart;
           spcm.loopEnd = baked.loopEnd;
+
+          std::vector<std::int16_t> encPcm;
+          std::size_t encLoopStart = 0;
+          bool encLooped = false;
+          double encodedRate = 44100.0;
+          if (baked.looped && baked.loopEnd > baked.loopStart + 1u && baked.loopEnd <= baked.pcm.size()) {
+            encPcm.assign(baked.pcm.begin(), baked.pcm.begin() + static_cast<std::ptrdiff_t>(baked.loopEnd));
+            akseq::play::HardwareLoopAlignOptions alignOpts;
+            alignOpts.sourceRate = sourceRate;
+            alignOpts.preferredRate = 44100.0;
+            alignOpts.blockSamples = akseq::play::kPsxSamplesPerBlock;
+            alignOpts.maxCopies = 8;
+            const akseq::play::HardwareLoopAlignResult aligned =
+                akseq::play::alignLoopedPcmForHardwareBlock(encPcm, baked.loopStart, alignOpts);
+            if (!aligned.pcm.empty()) {
+              encPcm = aligned.pcm;
+              encLoopStart = aligned.loopStart;
+              encodedRate = aligned.encodedRateHz > 0.0 ? aligned.encodedRateHz : 44100.0;
+              encLooped = encPcm.size() > encLoopStart + akseq::play::kPsxSamplesPerBlock;
+            }
+          } else {
+            encPcm = baked.pcm;
+            if (std::abs(sourceRate - 44100.0) > 0.5) {
+              encPcm = akseq::play::resamplePcm(encPcm, sourceRate, 44100.0, -1, false);
+            }
+          }
+          const double unityFull = static_cast<double>(baked.rootKey) + 12.0 * std::log2(44100.0 / encodedRate);
+          int unityInt = static_cast<int>(std::lround(unityFull));
+          int fineCents = static_cast<int>(std::lround((static_cast<double>(unityInt) - unityFull) * 100.0)) + baked.fineTuneCents;
+          while (fineCents > 50) { --unityInt; fineCents -= 100; }
+          while (fineCents < -50) { ++unityInt; fineCents += 100; }
+          art.unityKey = std::clamp(unityInt, 0, 127);
+          art.fineTuneCents = fineCents;
+          art.storedRateHz = static_cast<std::uint32_t>(std::lround(encodedRate));
+
           const akseq::play::AdpcmStream adpcm = akseq::play::encodeSpuAdpcm(
-              spcm.pcm, spcm.looped ? static_cast<std::int64_t>(spcm.loopStart) : -1);
+              encPcm, encLooped ? static_cast<std::int64_t>(encLoopStart) : -1);
           oneBank->spuDest = 0x1010;
           art.spuStart = 0x1010;
           art.spuLoop = adpcm.looped ? (0x1010u + static_cast<std::uint32_t>(adpcm.loopBlock * 16u)) : 0x1010u;

@@ -2589,6 +2589,90 @@ void testFmToSampleAdvancedModes() {
       }
     }
   }
+
+  // 10. Regression: AttackPlusShortLoop must stay short even when detuneMode == RecordPhaseCycle,
+  //     and even at a high key / low rate (<= 16 samples/cycle).
+  {
+    FmBakeOptions atkDetuneOpt;
+    atkDetuneOpt.useSmartLoop = true;
+    atkDetuneOpt.loopMode = FmLoopMode::AttackPlusShortLoop;
+    atkDetuneOpt.detuneMode = FmDetuneMode::RecordPhaseCycle;
+    atkDetuneOpt.sampleRate = 22050u;
+    atkDetuneOpt.key = 60;
+    atkDetuneOpt.loopPositionMs = 40.0;
+    atkDetuneOpt.loopCycles = 2;
+    atkDetuneOpt.blockAlign = FmBlockAlignTarget::None;
+    atkDetuneOpt.trimEnd = true;
+    auto atkDetune = bakeFmPatchToSample(detunedLead, atkDetuneOpt);
+    check(atkDetune.ok() && atkDetune.value.looped,
+          "AttackPlusShortLoop loops cleanly even with detuneMode=RecordPhaseCycle");
+    if (atkDetune.ok() && atkDetune.value.looped) {
+      const double cycleSamples = 22050.0 / (440.0 * std::pow(2.0, (60.0 - 69.0) / 12.0));
+      const std::uint32_t body = atkDetune.value.loopEnd - atkDetune.value.loopStart;
+      check(body <= static_cast<std::uint32_t>(std::ceil(cycleSamples * 4.0)),
+            "AttackPlusShortLoop stays short (<= 4 cycles) despite RecordPhaseCycle");
+      check(atkDetune.value.pcm.size() == atkDetune.value.loopEnd,
+            "trimEnd=true trims PCM to loopEnd");
+    }
+
+    FmBakeOptions highKeyOpt = atkDetuneOpt;
+    highKeyOpt.key = 84;
+    highKeyOpt.sampleRate = 16000u;
+    highKeyOpt.loopCycles = 1;
+    highKeyOpt.loopPositionMs = 20.0;
+    auto highKey = bakeFmPatchToSample(detunedLead, highKeyOpt);
+    check(highKey.ok() && highKey.value.looped && highKey.value.loopEnd > highKey.value.loopStart,
+          "AttackPlusShortLoop still loops at high key (84) and 16 kHz");
+  }
+
+  // 11. Explicit loopEndMs + trimEnd=false retains post-loop tail.
+  {
+    FmBakeOptions endOpt;
+    endOpt.useSmartLoop = true;
+    endOpt.loopMode = FmLoopMode::AttackPlusShortLoop;
+    endOpt.detuneMode = FmDetuneMode::StripForCleanLoop;
+    endOpt.sampleRate = 16000u;
+    endOpt.key = 60;
+    endOpt.loopPositionMs = 40.0;
+    endOpt.loopEndMs = 120.0;
+    endOpt.blockAlign = FmBlockAlignTarget::None;
+    endOpt.trimEnd = true;
+    auto trimmed = bakeFmPatchToSample(detunedLead, endOpt);
+    check(trimmed.ok() && trimmed.value.looped && trimmed.value.pcm.size() == trimmed.value.loopEnd,
+          "Explicit loopEndMs with trimEnd=true trims PCM at loopEnd");
+    if (trimmed.ok()) {
+      const double endMs = (static_cast<double>(trimmed.value.loopEnd) / 16000.0) * 1000.0;
+      check(endMs >= 100.0 && endMs <= 140.0,
+            "Explicit loopEndMs places loopEnd near requested 120 ms");
+    }
+
+    endOpt.trimEnd = false;
+    auto untrimmed = bakeFmPatchToSample(detunedLead, endOpt);
+    check(untrimmed.ok() && untrimmed.value.looped && untrimmed.value.pcm.size() > untrimmed.value.loopEnd,
+          "trimEnd=false retains post-loop tail beyond loopEnd");
+  }
+
+  // 12. Short and Long auto-loop finders on a detuned patch.
+  {
+    FmBakeOptions findOpt;
+    findOpt.sampleRate = 22050u;
+    findOpt.key = 60;
+    findOpt.maxPhaseCycleMs = 600.0;
+    findOpt.oversample = 2;
+    const FmAutoLoopResult shortRes = findAutoFmLoop(detunedLead, findOpt, FmAutoLoopKind::ShortLoop);
+    const FmAutoLoopResult longRes = findAutoFmLoop(detunedLead, findOpt, FmAutoLoopKind::LongLoop);
+    check(shortRes.found && shortRes.loopEndMs > shortRes.loopStartMs,
+          "findAutoFmLoop(ShortLoop) succeeds on detuned patch");
+    check(longRes.found && longRes.loopEndMs > longRes.loopStartMs,
+          "findAutoFmLoop(LongLoop) succeeds on detuned patch");
+    if (shortRes.found && longRes.found) {
+      check((longRes.loopEndMs - longRes.loopStartMs) > (shortRes.loopEndMs - shortRes.loopStartMs),
+            "Auto Long Loop body is longer than Auto Short Loop body");
+      check(shortRes.correlation > 0.5 && longRes.correlation > 0.3,
+            "Auto Short/Long Loops report credible correlation");
+      std::cout << shortRes.summary << " | " << longRes.summary << "\n";
+    }
+  }
 }
 
 }  // namespace
