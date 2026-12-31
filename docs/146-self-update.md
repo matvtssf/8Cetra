@@ -476,6 +476,35 @@ the packaged `dist\8Cetra\8Cetra.exe --check-updates --update-source
 https://api.github.com/repos/matvtssf/8Cetra/releases/latest` reports `decision=up-to-date available=0.8.25` and
 `package=.../8Cetra-0.8.25-win64.zip` (exit 3).
 
+**Done for 0.8.26 (2026-12-31) — steps 1-4 ran; the GitHub release IS published with both platforms.**
+Step 1: `kPatch` 25→26 in `core/include/akseq/version.h` (`kString`/`kDisplayString` 0.8.26, `kStage` empty)
+with `docs/releases/0.8.26.md` as the changelog covering the 16 code commits since `v0.8.25`: SNESMOD SPC
+input (decoder/bank/hub/native S-DSP + bridged playback/Song List preview), Sonic CD FM SFX tracks, Genesis
+renderer calibration, VGM input parity with the ROM/ISO drivers, cross-driver SNES/FF7→FF4 export/arrange
+parity, Konami→PSF drums, Add Effect Sample Offset/Sustaining, and read-only Genesis export refusal. Step 2:
+the release-prep commit `bde7d6eb` is on `origin/main`; tag `v0.8.26` points at
+`bde7d6eb` (release prep commit). Steps 3-4 ran as `tools/publish_release.ps1 -NotesFile
+docs/releases/0.8.26.md -MacPackage scratch/release-0.8.26/8Cetra-0.8.26-macos-x86_64.zip
+-UseExistingPackage` after a clean `-DryRun`. The Windows package was built from `bde7d6eb` with
+`tools/package_dist.ps1 -BuildDir build-ui` (58 files, 58.8 MB, zero warnings in `ui/`; isolated checks:
+import audit, launch + screenshot, `--selftest-edit`, `--selftest-ui`, en/ja `--ui-strings` 497/497,
+instrument catalogue all PASS; `--version` prints `8Cetra 0.8.26`; live update check prints
+`decision=up-to-date available=0.8.26`, exit 3). The release created `dist\8Cetra-0.8.26-win64.zip`
+(27,202,771 B, SHA-256
+`17d6626bad6a282111bb092ffff710881cdbe592f4d040e190e74bfe6a5cbacb`; 61 entries / 60 files / 24 library
+files; 59 manifest entries, `files.json` 9,814 B, SHA-256
+`6b1ecd7e5fdcfa346ae0b5615401df0169baca43ce33edc7fe123c5b81883422`). The macOS package was built on the
+Ventura VM (12.7.6, x86_64, Apple Clang 14, Qt 6.7.3) from `bde7d6eb` — reconfigure `cmake ~/build-mac` +
+`cmake --build ~/build-mac --target akseq-qt` 330/330 targets, then `sh tools/package_mac_release.sh`:
+`8Cetra.app` reports `8Cetra 0.8.26`, `Info.plist` 0.8.26, `--ui-strings` 497/497 in both locales,
+instrument catalogue from the bundle PASS, zip passes `unzip -t`. The zip is 33,821,542 B, SHA-256
+`600da52f7b75a44464df0fcd87f2a310e136f1a73b20953508c1e33c3f147eb7` (111 entries / 71 files / 24 library
+files, no legacy `banks/` copy); it was transferred over mac_bridge in 3 MB base64 chunks to
+`scratch/release-0.8.26/` and the hash matched before upload; the VM was saved afterwards. The release is
+<https://github.com/matvtssf/8Cetra/releases/tag/v0.8.26>; the anonymous `releases/latest` returned `v0.8.26`
+(not draft, not prerelease) with five assets and a body exactly matching `docs/releases/0.8.26.md` (4,354
+chars). The uploaded asset digests matched the local Windows and macOS zips and the manifest.
+
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 
 The updater was proved on a real pair of builds, not just unit tests: **0.8.2 updated itself in place to 0.8.3**

@@ -8,6 +8,31 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-12-31 (RELEASE 0.8.26 — SNESMOD SPC INPUT, SONIC CD FM, VGM PARITY):** Published `v0.8.26` =
+`bde7d6eb`, notes `docs/releases/0.8.26.md`,
+<https://github.com/matvtssf/8Cetra/releases/tag/v0.8.26>. The release ships the 18 commits since `v0.8.25`
+(16 code commits plus the 0.8.25 release-record commit and this release prep): SNESMOD SPC input with the
+49/49 corpus decoder, bank builder, hub projection, native S-DSP/bridged playback and Song List preview;
+Sonic CD `MDINIT.MMD` 78 FM SFX sequence tracks; Genesis YM2612/PSG renderer calibration; VGM/VGZ input
+parity with the original ROM/ISO drivers; cross-driver SNES and FF7→FF4 export/arrange parity;
+Konami→PSF drums and Arrangement sample visibility; Add Effect Sample Offset/FF7 Sustaining; read-only
+Genesis export refusal. The anonymous `releases/latest` returned `v0.8.26` (not draft, not prerelease) with
+five assets and a body matching `docs/releases/0.8.26.md` (4,354 chars). Windows
+`8Cetra-0.8.26-win64.zip` is 27,202,771 B, SHA-256
+`17d6626bad6a282111bb092ffff710881cdbe592f4d040e190e74bfe6a5cbacb`, 61 entries / 60 files / 24 library
+files, with a 59-entry `files.json` (9,814 B, SHA-256
+`6b1ecd7e5fdcfa346ae0b5615401df0169baca43ce33edc7fe123c5b81883422`); macOS
+`8Cetra-0.8.26-macos-x86_64.zip` is 33,821,542 B, SHA-256
+`600da52f7b75a44464df0fcd87f2a310e136f1a73b20953508c1e33c3f147eb7`, 111 entries / 71 files / 24 library
+files, no legacy `banks/` copy. The Windows package passed all isolated checks (import audit, launch +
+screenshot, `--selftest-edit`, `--selftest-ui`, en/ja `--ui-strings` 497/497, instrument catalogue), reports
+`8Cetra 0.8.26`, and its live update check prints `decision=up-to-date available=0.8.26` (exit 3). The macOS
+bundle was built on the Ventura VM (12.7.6, x86_64, Apple Clang 14, Qt 6.7.3) from `bde7d6eb`: reconfigure
+plus `cmake --build ~/build-mac --target akseq-qt` 330/330 targets, then `sh tools/package_mac_release.sh`:
+binary and `Info.plist` 0.8.26, 497/497 UI strings in both locales, instrument catalogue PASS, zip `unzip -t`
+clean; it was transferred over mac_bridge in 3 MB base64 chunks and matched the local hash. Full release
+record in `docs/146-self-update.md` section 8; tag `v0.8.26` at `bde7d6eb`.
+
 **2026-12-28 (RELEASE 0.8.25 — SNES SPC EXPORT AFTER ARRANGE TO DRIVER):** Published `v0.8.25` = `69f59e4a`,
 notes `docs/releases/0.8.25.md`, <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.25>. The release ships the
 one code commit since v0.8.24 (`9d1adb8a`): fixing SNES SPC export after Arrange to Driver (FF4->FF6 and
