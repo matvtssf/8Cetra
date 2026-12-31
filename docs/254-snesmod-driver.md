@@ -200,6 +200,13 @@ persistent `ch_pitch` made at the start of every tick:
   `xx*4`.  The row still calls `Channel_ResetVolume`, so the software envelope restarts even though
   there is no new DSP key-on or sample start.  `Gxy` on a row without the note column targets the
   current `ch_note`;
+  the packed pattern row's low nibble says which fields are active on that row while the high
+  nibble says which are newly read, so a row can have an effect active with no new command bytes
+  and reuse the previous G.  The decoder must therefore test that the current row's effect bit is
+  set before treating a stored `patCmd == 7` as a glissando.  Testing the stored command alone
+  turned every later note on that channel into a slur until another command appeared, dropping the
+  effect-inactive attacks after Sandopolis's first Gxx; Sandopolis track 1 lost the attacks at
+  ticks 198/204/210/228/384 and Mystic Cave lost 91 notes;
 * `SCx` zeroes `t_volume`/`ch_volume` when `mod_tick == x`; it is not a key-off and the envelope and
   voice keep running.  `SDx` with `x > 0` suppresses `TF_START` until `mod_tick == x`: the previous
   note keeps sounding through the wait and the new note/key-on lands at tick `x`.  The old decoder
@@ -325,7 +332,7 @@ track's voice.
 
 * timer law values (125.79 / 246.91 BPM, 8-bit target wrap and `Txx` range mapping);
 * `test.spc`, `firtest.spc` (EDL 5, EFB 80, EVOL 40/40, EON 3, S99 + ZMODE), `sdrel.spc`, Sandopolis
-  (815 notes after delayed notes are emitted once, loop 768..3072, 17 instruments, 16 samples,
+  (837 notes after delayed notes are emitted once, loop 768..3072, 17 instruments, 16 samples,
   32 envelope nodes, S48);
 * bank building, every row's DIR slot, the 31-frame CT PWM law and instrument 16 -> PWM row;
 * hub projection: 8 tracks, PPQN 24, timer BPM, loop, Volume controls, ProgramChanges, envelope
@@ -357,11 +364,14 @@ track's voice.
 * Gxy glissando: Drowning's Gxy rows produce 321 hub pitch-slide points with nonzero per-tick
   tuning;
 * Mystic Cave carries Gxx slides, SDx delays and SCx cuts and projects 1547 hub pitch-slide points;
+* the packed-row effect-activation fix: Sandopolis channel 1 emits the five effect-inactive attacks
+  after its Gxx run (ticks 198/204/210/228/384) while the G-active rows 132..197 stay tuning-only
+  slurs, taking the song from 815 to 837 note starts and Mystic Cave from 1187 to 1278;
 * a **49/49 corpus sweep**: every `.spc` under the fixture directory probes, decodes and builds a
   bank (0 failures as of this document);
 * refusals for zero-length and random ARAM.
 
-The application was run on `33_BOSS_SonicK_Sandopolis_1.spc` (815 drawn notes, 8 tracks, engine
+The application was run on `33_BOSS_SonicK_Sandopolis_1.spc` (837 drawn notes, 8 tracks, engine
 fallback named for the PWM row) and on `firtest.spc` (native S-DSP material resolved, 9 notes, no
 engine refusal).  A real non-S48 song (`02_BOSS_Sonic1_Green_Hill.spc`) renders through the native
 S-DSP session with peak 0.726, and Sandopolis's bridged Player renders with peak 8823; the live

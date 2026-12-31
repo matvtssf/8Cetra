@@ -254,8 +254,8 @@ int main() {
                     int(s.hasVolumeEnvelope));
         for (const std::string& line : s.report) std::printf("  %s\n", line.c_str());
         check(s.wavetableCycleEnabled, "Sandopolis S48 wavetable cycle flag is set");
-        check(s.sequence.noteCount == 815u,
-              "Sandopolis delayed notes are emitted once (815 audible note starts)");
+        check(s.sequence.noteCount == 837u,
+              "Sandopolis delayed notes are emitted once (837 audible note starts)");
         check(hasMnemonic(s.sequence, "NoteCut") &&
                   hasMnemonic(s.sequence, "NoteDelay"),
               "Sandopolis carries SCx note-cut and SDx note-delay controls");
@@ -399,6 +399,25 @@ int main() {
           check(kickRowMapped, "Sandopolis kick instrument 0 maps to the audible sample-15 row");
           check(bridged.sequence.driver == akseq::codec::akao::SourceDriver::Akao,
                 "bridge lands an AKAO-shaped sequence for the Player");
+          if (bridged.sequence.tracks.size() > 0) {
+            bool saw132 = false, saw198 = false, saw204 = false, saw210 = false, saw228 = false,
+                 saw384 = false;
+            int slurTuning = 0;
+            for (const auto& ev : bridged.sequence.tracks[0].events) {
+              if (ev.mnemonic == nullptr) continue;
+              const std::string_view mn(ev.mnemonic);
+              if (mn == "Tuning" && ev.tick >= 132 && ev.tick < 198) ++slurTuning;
+              if (mn != "Note") continue;
+              if (ev.tick == 132) saw132 = true;
+              if (ev.tick == 198) saw198 = true;
+              if (ev.tick == 204) saw204 = true;
+              if (ev.tick == 210) saw210 = true;
+              if (ev.tick == 228) saw228 = true;
+              if (ev.tick == 384) saw384 = true;
+            }
+            check(!saw132 && slurTuning > 0 && saw198 && saw204 && saw210 && saw228 && saw384,
+                  "Sandopolis channel 1 starts the effect-inactive notes after its Gxx row, while the G-active rows remain slurs");
+          }
           check(bridged.sequence.tracks.size() == 8u, "bridge keeps 8 tracks");
           check(bridged.sequence.noteCount == s.sequence.noteCount, "bridge keeps the note count");
           bool sawProgram = false, sawExpression = false, sawPan = false, sawTempo = false;
@@ -764,8 +783,8 @@ int main() {
                     song->sequence.noteCount, int(song->hasAdsrCommands), int(song->hasEchoCommands));
         check(song->hasAdsrCommands, "Mystic Cave's Zxx ADSR2 commands are recognised");
         check(hasMnemonic(song->sequence, "Adsr2"), "Zxx lands an Adsr2 control event");
-        check(song->sequence.noteCount == 1187u,
-              "Mystic Cave delayed notes land once (1187 audible note starts)");
+        check(song->sequence.noteCount == 1278u,
+              "Mystic Cave delayed notes land once (1278 audible note starts)");
         check(hasMnemonic(song->sequence, "Glissando") &&
                   hasMnemonic(song->sequence, "NoteDelay") &&
                   hasMnemonic(song->sequence, "NoteCut"),

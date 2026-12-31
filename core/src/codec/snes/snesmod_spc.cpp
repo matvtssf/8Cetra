@@ -1004,7 +1004,12 @@ base::Result<SnesModSong> decodeSnesModAram(std::span<const std::uint8_t> aram,
             // A note-off does not shorten the note; its envelope/fade release does, and the volume
             // lane carries that shape.
           } else if (note < 120u) {
-            const bool glissando = c.patCmd == 7u;
+            // A note is a glissando row only when THIS row actually carries effect G.  The stored
+            // patCmd keeps the last effect for memory/ticks, but an empty effect column is not a
+            // command.  Testing patCmd alone treated every later note on a channel as a slur after
+            // its first Gxx, dropping the whole following passage (Sandopolis track 1, ticks
+            // 132..384, where the channel's later rows have no effect cell).
+            const bool glissando = (c.flags & 0x08u) != 0u && c.patCmd == 7u;
             if (delayedNoteCommand) {
               // SCommand_NoteDelay suppresses TF_START until mod_tick == y.  The previous note must
               // keep sounding through the wait; emit the new note only at its delayed tick.
