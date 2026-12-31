@@ -1,5 +1,6 @@
 #include "akseq/codec/genesis/tfi.h"
 #include "akseq/codec/genesis/vgm.h"
+#include "akseq/codec/genesis/genesis_import.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -152,11 +153,96 @@ void testFixtures() {
   }
 }
 
+akseq::codec::genesis::VgmWrite ym2612Write(std::uint64_t sample, std::uint8_t port,
+                                            std::uint8_t reg, std::uint8_t value) {
+  akseq::codec::genesis::VgmWrite write;
+  write.sample = sample;
+  write.kind = akseq::codec::genesis::VgmWriteKind::Ym2612;
+  write.port = port;
+  write.reg = reg;
+  write.value = value;
+  return write;
+}
+
+void testDacStreamKeepsExactTiming() {
+  akseq::codec::genesis::VgmFile file;
+  file.header.version = 0x171;
+  file.header.totalSamples = 20;
+  file.header.ym2612Clock = 7670453;
+  // Two different native-rate bursts with no gap > 64 samples between them:
+  // the old grouping gave the whole run ONE averaged rate and six PCM bytes.
+  const struct {
+    std::uint64_t sample;
+    std::uint8_t value;
+  } writes[] = {{0, 100}, {5, 110}, {10, 120}, {15, 130}, {17, 200}, {19, 210}};
+  for (const auto& entry : writes) {
+    file.writes.push_back(ym2612Write(entry.sample, 0, 0x2A, entry.value));
+  }
+  akseq::codec::genesis::GenesisImportOptions options;
+  akseq::codec::genesis::GenesisImportReport report;
+  auto imported = akseq::codec::genesis::importGenesisVgmFile(file, options, &report);
+  check(imported.ok(), "DAC stream VGM imports: " + imported.error.detail);
+  if (!imported.ok()) return;
+  int row = -1;
+  for (std::size_t i = 0; i < imported.value.bank.genesisPatches.size(); ++i) {
+    if (imported.value.bank.genesisPatches[i].kind == akseq::config::GenesisVoiceKind::Dac) {
+      row = static_cast<int>(i);
+      break;
+    }
+  }
+  check(row >= 0 && static_cast<std::size_t>(row) < imported.value.bank.sourcePcm.size(),
+        "DAC stream creates a DAC sample row");
+  if (row < 0 || static_cast<std::size_t>(row) >= imported.value.bank.sourcePcm.size()) return;
+  const auto& pcm = imported.value.bank.sourcePcm[static_cast<std::size_t>(row)];
+  check(pcm.sampleRate == 44100, "DAC stream is stored on the 44.1 kHz VGM grid");
+  check(pcm.pcm.size() == 20, "DAC stream keeps every VGM sample between the first and last write");
+  if (pcm.pcm.size() == 20) {
+    const auto at = [&](std::size_t index) {
+      return static_cast<int>(pcm.pcm[index]) / 256 + 128;
+    };
+    check(at(0) == 100 && at(4) == 100 && at(5) == 110 && at(10) == 120 &&
+              at(15) == 130 && at(16) == 130 && at(17) == 200 && at(19) == 210,
+          "DAC stream holds each 0x2A write over its real 44.1 kHz samples");
+  }
+}
+
+void testFastPitchWritesBecomeSlides() {
+  akseq::codec::genesis::VgmFile file;
+  file.header.version = 0x171;
+  file.header.totalSamples = 12000;
+  file.header.ym2612Clock = 7670453;
+  file.writes.push_back(ym2612Write(0, 0, 0xA4, 0x22));  // block 4, fnum high 2
+  file.writes.push_back(ym2612Write(0, 0, 0xA0, 0x00));
+  file.writes.push_back(ym2612Write(0, 0, 0x28, 0xF0));  // channel 0 key on
+  for (int step = 1; step <= 12; ++step) {
+    const std::uint8_t fnumLow = (step % 2) == 0 ? 0x00 : 0x40;
+    file.writes.push_back(ym2612Write(static_cast<std::uint64_t>(step) * 735, 0, 0xA0,
+                                      fnumLow));
+  }
+  file.writes.push_back(ym2612Write(10500, 0, 0x28, 0x00));  // key off
+  akseq::codec::genesis::GenesisImportOptions options;
+  akseq::codec::genesis::GenesisImportReport report;
+  auto imported = akseq::codec::genesis::importGenesisVgmFile(file, options, &report);
+  check(imported.ok(), "fast pitch VGM imports: " + imported.error.detail);
+  if (!imported.ok()) return;
+  check(imported.value.sequence.sourcePitchSlides.size() >= 6,
+        "fast register pitch writes reach the slide lane instead of being discarded");
+  std::size_t notes = 0;
+  for (const auto& track : imported.value.sequence.tracks) {
+    for (const auto& event : track.events) {
+      if (event.category == akseq::codec::akao::Category::Note) ++notes;
+    }
+  }
+  check(notes == 1, "fast modulation does not expand one held note into a run of new attacks");
+}
+
 }  // namespace
 
 int main() {
   testTfi();
   testMinimalVgm();
+  testDacStreamKeepsExactTiming();
+  testFastPitchWritesBecomeSlides();
   testFixtures();
   if (failures != 0) {
     std::cerr << failures << " genesis VGM/TFI check(s) failed\n";

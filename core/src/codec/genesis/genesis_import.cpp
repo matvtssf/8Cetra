@@ -432,6 +432,13 @@ void emitSegmentedNote(Builder& builder, int track, std::uint64_t startSample,
     if (!boundaries.empty() && changes[i].sample <= boundaries.back().sample) continue;
     boundaries.push_back({changes[i].sample, changes[i].pitch});
   }
+  struct Segment {
+    std::uint64_t start = 0;
+    std::uint64_t end = 1;
+    double pitch = 69.0;
+    bool slurred = false;
+  };
+  std::vector<Segment> segments;
   std::uint64_t segmentStart = startSample;
   double segmentPitch = firstPitch;
   bool slurred = false;
@@ -440,13 +447,38 @@ void emitSegmentedNote(Builder& builder, int track, std::uint64_t startSample,
       segmentPitch = boundary.pitch;
       continue;
     }
-    builder.addNote(track, segmentStart, boundary.sample, program, segmentPitch, slurred);
+    segments.push_back({segmentStart, boundary.sample, segmentPitch, slurred});
     segmentStart = boundary.sample;
     segmentPitch = boundary.pitch;
     slurred = true;
   }
-  builder.addNote(track, segmentStart, std::max(segmentStart + 1, safeEnd), program, segmentPitch,
-                  slurred);
+  segments.push_back({segmentStart, std::max(segmentStart + 1, safeEnd), segmentPitch, slurred});
+  for (const Segment& segment : segments) {
+    builder.addNote(track, segment.start, segment.end, program, segment.pitch, segment.slurred);
+  }
+  // Fast pitch writes (MUCOM/SMPS modulation that does not hold for a full
+  // slur) used to be discarded entirely.  Keep the existing note segmentation
+  // for the slow retunes, but carry every rejected intermediate pitch value as
+  // a slide inside the note that contained it.  The VGM capture has only the
+  // register stream, so this is the only way its vibrato/bend trajectory can
+  // reach the hub.
+  for (const Change& change : changes) {
+    if (change.sample <= startSample || change.sample >= safeEnd) continue;
+    bool isBoundary = false;
+    for (const Boundary& boundary : boundaries) {
+      if (boundary.sample == change.sample) {
+        isBoundary = true;
+        break;
+      }
+    }
+    if (isBoundary) continue;
+    for (const Segment& segment : segments) {
+      if (change.sample >= segment.start && change.sample < segment.end) {
+        builder.addPitchSlide(track, change.sample, segment.start, segment.end, change.pitch);
+        break;
+      }
+    }
+  }
 }
 
 std::uint8_t fmCarrierMask(unsigned algorithm) noexcept {
@@ -1149,25 +1181,33 @@ void captureDac(const VgmFile& file, const GenesisImportOptions& options, Builde
       if (gap > 64) break;
       ++last;
     }
-    const std::size_t count = last - first;
-    if (count >= 4) {
-      const std::uint64_t elapsedSamples =
-          points[last - 1].sample >= points[first].sample ? points[last - 1].sample - points[first].sample : 0;
-      const double step = count > 1 ? static_cast<double>(elapsedSamples) / static_cast<double>(count - 1) : 1.0;
-      const double rate = std::clamp(44100.0 / std::max(1.0, step), 1000.0, 96000.0);
-      std::vector<std::int16_t> pcm;
-      pcm.reserve(count);
-      for (std::size_t i = first; i < last; ++i) {
-        pcm.push_back(static_cast<std::int16_t>((static_cast<int>(points[i].value) - 128) * 256));
+    const std::uint64_t startSample = points[first].sample;
+    const std::uint64_t endSample = points[last - 1].sample;
+    if (endSample >= startSample) {
+      // Rebuild the DAC's actual 44.1 kHz output: each 0x2A write holds its
+      // value until the next write.  A contiguous VGM DAC stream can contain
+      // several different drum samples at different native rates (Sonic's
+      // Kick is ~8201 Hz and its Snare ~23784 Hz with no gap between them).
+      // Averaging the write spacing into one sample row played both at the
+      // mean rate, which warped their pitch and length.  Keeping the stream on
+      // the VGM's own 44.1 kHz sample grid reproduces every write timing
+      // exactly, regardless of how many native rates it mixes.
+      const std::size_t frames = static_cast<std::size_t>(endSample - startSample + 1);
+      std::vector<std::int16_t> pcm(frames);
+      std::size_t point = first;
+      std::uint8_t value = points[first].value;
+      for (std::size_t i = 0; i < frames; ++i) {
+        const std::uint64_t at = startSample + static_cast<std::uint64_t>(i);
+        while (point < last && points[point].sample <= at) {
+          value = points[point].value;
+          ++point;
+        }
+        pcm[i] = static_cast<std::int16_t>((static_cast<int>(value) - 128) * 256);
       }
       const std::string name = "DAC " + std::to_string(++clipIndex);
-      const int row = builder.addSampleRow(config::GenesisVoiceKind::Dac, std::move(pcm),
-                                           static_cast<std::uint32_t>(std::lround(rate)), 69, 0, 0, false, 5,
-                                           name, true);
-      const std::uint64_t startSample = points[first].sample;
-      const std::uint64_t durationSamples = static_cast<std::uint64_t>(std::max<long long>(
-          1, std::llround(static_cast<double>(count) / rate * kSampleRate)));
-      builder.addNote(track, startSample, startSample + durationSamples, row, 69.0);
+      const int row = builder.addSampleRow(config::GenesisVoiceKind::Dac, std::move(pcm), 44100u,
+                                           69, 0, 0, false, 5, name, true);
+      builder.addNote(track, startSample, startSample + frames, row, 69.0);
     }
     first = last;
   }
@@ -1192,66 +1232,96 @@ void captureRf5c164(const VgmFile& file, const GenesisImportOptions& options, Bu
   struct Active {
     bool active = false;
     std::uint64_t startSample = 0;
-    int row = -1;
+    std::uint32_t address = 0;
     double pitch = 69.0;
+    std::uint32_t rowSampleRate = 32552;
+    std::vector<std::int16_t> pcm;
   };
   std::array<Active, 8> active{};
-  std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, bool, std::uint64_t>, int> rowCache;
+  std::map<std::tuple<std::size_t, std::uint64_t, std::uint32_t>, int> rowCache;
+  int clipCounter = 0;
   auto trackFor = [&](int channel) {
     return builder.ensureTrack(config::GenesisVoiceKind::Rf5c164, channel,
                                "RF5C164 " + std::to_string(channel + 1));
+  };
+  std::uint64_t chipTick = 0;
+  auto stepChip = [&]() {
+    for (int channel = 0; channel < 8; ++channel) {
+      Active& state = active[static_cast<std::size_t>(channel)];
+      if (!state.active) continue;
+      std::uint8_t byte = ram[(state.address >> 11) & 0xFFFFu];
+      if (byte == 0xFF) {
+        state.address = static_cast<std::uint32_t>(loop[static_cast<std::size_t>(channel)]) << 11;
+        byte = ram[(state.address >> 11) & 0xFFFFu];
+      }
+      if (byte == 0xFF) {
+        state.pcm.push_back(0);
+      } else {
+        const int magnitude = static_cast<int>(byte & 0x7Fu) * 256;
+        state.pcm.push_back(static_cast<std::int16_t>((byte & 0x80u) != 0 ? magnitude : -magnitude));
+      }
+      state.address += step[static_cast<std::size_t>(channel)];
+    }
+  };
+  auto advanceTo = [&](std::uint64_t sample) {
+    const std::uint64_t target = static_cast<std::uint64_t>(
+        std::floor(static_cast<long double>(sample) * chipRate / 44100.0L));
+    while (chipTick < target) {
+      stepChip();
+      ++chipTick;
+    }
+  };
+  auto pcmHash = [](const std::vector<std::int16_t>& pcm) noexcept {
+    std::uint64_t hash = 1469598103934665603ull;
+    for (const std::int16_t value : pcm) {
+      const std::uint16_t bits = static_cast<std::uint16_t>(value);
+      hash ^= static_cast<std::uint8_t>(bits & 0xFFu);
+      hash *= 1099511628211ull;
+      hash ^= static_cast<std::uint8_t>(bits >> 8);
+      hash *= 1099511628211ull;
+    }
+    return hash;
   };
   auto closeChannel = [&](int channel, std::uint64_t atSample) {
     Active& state = active[static_cast<std::size_t>(channel)];
     if (!state.active) return;
     const std::uint64_t start = state.startSample;
     const std::uint64_t end = std::max(start + 1, atSample);
-    builder.addNote(trackFor(channel), start, end, state.row, state.pitch);
-    state.active = false;
-  };
-  auto startChannel = [&](int channel, std::uint64_t atSample) {
-    closeChannel(channel, atSample);
-    const int c = channel;
-    if (step[static_cast<std::size_t>(c)] == 0) return;
-    const std::uint32_t s = startAddress[static_cast<std::size_t>(c)];
-    if (s >= ram.size()) return;
-    std::uint32_t e = s;
-    while (e < ram.size() && ram[e] != 0xFF) ++e;
-    if (e <= s) return;
-    std::uint32_t l = loop[static_cast<std::size_t>(c)];
-    const bool looped = l >= s && l < e && ram[l] != 0xFF;
-    if (!looped) l = 0;
-    std::vector<std::int16_t> pcm;
-    pcm.reserve(e - s);
-    std::uint64_t hash = 1469598103934665603ull;
-    for (std::uint32_t address = s; address < e; ++address) {
-      const std::uint8_t byte = ram[address];
-      const int magnitude = static_cast<int>(byte & 0x7Fu) * 256;
-      const int value = (byte & 0x80u) != 0 ? magnitude : -magnitude;
-      pcm.push_back(static_cast<std::int16_t>(value));
-      hash ^= byte;
-      hash *= 1099511628211ull;
-    }
-    const auto key = std::make_tuple(s, e, l, looped, hash);
+    if (state.pcm.empty()) state.pcm.push_back(0);
+    const std::uint64_t hash = pcmHash(state.pcm);
     int row = -1;
+    const auto key = std::make_tuple(state.pcm.size(), hash, state.rowSampleRate);
     const auto found = rowCache.find(key);
     if (found != rowCache.end()) {
       row = found->second;
     } else {
+      std::vector<std::int16_t> pcm = state.pcm;
       row = builder.addSampleRow(
           config::GenesisVoiceKind::Rf5c164, std::move(pcm),
-          static_cast<std::uint32_t>(std::lround(chipRate)), 69, l > s ? l - s : 0,
-          looped ? e - s : static_cast<std::uint32_t>(e - s), looped, c,
-          "RF5C164 " + std::to_string(c + 1) + " clip " + std::to_string(rowCache.size() + 1));
+          state.rowSampleRate, 69, 0, 0, false, channel,
+          "RF5C164 " + std::to_string(channel + 1) + " clip " + std::to_string(++clipCounter));
       rowCache.emplace(key, row);
     }
-    const double pitch = 69.0 + 12.0 *
-                                    std::log2(static_cast<double>(step[static_cast<std::size_t>(c)]) / 2048.0);
+    builder.addNote(trackFor(channel), start, end, row, state.pitch);
+    state.active = false;
+    state.pcm.clear();
+  };
+  auto startChannel = [&](int channel, std::uint64_t atSample) {
+    closeChannel(channel, atSample);
+    const int c = channel;
     Active& state = active[static_cast<std::size_t>(c)];
     state.active = true;
     state.startSample = atSample;
-    state.row = row;
-    state.pitch = pitch;
+    state.address = static_cast<std::uint32_t>(startAddress[static_cast<std::size_t>(c)]) << 11;
+    const unsigned startStep = step[static_cast<std::size_t>(c)];
+    state.pitch = startStep > 0
+                      ? 69.0 + 12.0 * std::log2(static_cast<double>(startStep) / 2048.0)
+                      : 69.0;
+    const double ratio = std::pow(2.0, (state.pitch - 69.0) / 12.0);
+    state.rowSampleRate = static_cast<std::uint32_t>(std::clamp<long>(
+        std::lround(chipRate / std::max(0.0001, ratio)), 1000, 400000));
+    state.pcm.clear();
+    state.pcm.reserve(1024);
   };
   auto syncAudible = [&](int channel, std::uint64_t atSample) {
     const bool should = enabled[static_cast<std::size_t>(channel)] && masterEnabled;
@@ -1269,6 +1339,11 @@ void captureRf5c164(const VgmFile& file, const GenesisImportOptions& options, Bu
   };
 
   for (const VgmWrite& write : file.writes) {
+    if (write.kind != VgmWriteKind::Rf5c164Memory &&
+        write.kind != VgmWriteKind::Rf5c164Register) {
+      continue;
+    }
+    advanceTo(write.sample);
     if (write.kind == VgmWriteKind::Rf5c164Memory) {
       for (std::size_t i = 0; i < write.bytes.size(); ++i) {
         ram[(static_cast<std::size_t>(ramBankBase) + static_cast<std::size_t>(write.address) + i) & 0xFFFFu] =
@@ -1323,8 +1398,13 @@ void captureRf5c164(const VgmFile& file, const GenesisImportOptions& options, Bu
         break;
       case 0x06:
         startAddress[static_cast<std::size_t>(c)] = static_cast<std::uint16_t>(value << 8);
-        // A driver often enables a channel first and only loads its sample RAM
-        // later; the start-address write after that load is its trigger.
+        // Hardware reloads the current address only while the channel is off;
+        // syncAudible below handles the enabled/master transition, and this
+        // call keeps the old "enabled already, waiting for start" trigger.
+        if (!active[static_cast<std::size_t>(c)].active) {
+          active[static_cast<std::size_t>(c)].address =
+              static_cast<std::uint32_t>(startAddress[static_cast<std::size_t>(c)]) << 11;
+        }
         syncAudible(c, write.sample);
         break;
       default:
@@ -1332,6 +1412,7 @@ void captureRf5c164(const VgmFile& file, const GenesisImportOptions& options, Bu
     }
   }
   const std::uint64_t end = endSample(file);
+  advanceTo(end);
   for (int c = 0; c < 8; ++c) closeChannel(c, end);
 }
 

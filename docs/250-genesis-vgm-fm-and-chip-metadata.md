@@ -574,3 +574,65 @@ The Sonic CD picker encodes FM rows with bit 16 of `sourceIndex` and reads
 `MDINIT.MMD` from the user's ISO on demand. `--selftest-songlist-preview` now
 checks the real catalogue has 78 FM rows, loads SFX `91h` through the original
 driver, and previews both PCM and FM rows through the Sega CD preview engine.
+
+## 250.13 VGM input parity with the ROM/ISO drivers (2026-12-30)
+
+The explicit VGM/VGZ input path was importing register captures with three
+approximations that did not survive an A/B against the original-driver paths:
+
+* **YM2612 DAC (Sonic 1/2/3 and SoR DACs).**  `captureDac` grouped every
+  contiguous stream of `0x2A` writes (any gap <= 64 samples) into one PCM clip
+  and played it at a single average sample rate.  Sonic's Kick (8201 Hz) and
+  Snare (23784 Hz) are written back-to-back with no silence gap, so both were
+  warped to the mean rate (for Green Hill's first burst, 1700 + 3808 frames
+  became one 14788 Hz clip).  The importer now rebuilds the DAC's actual
+  44.1 kHz output: each `0x2A` byte is held until the next write and the whole
+  contiguous run is a 44.1 kHz sample row, so every native rate is reproduced
+  at its real timing.  Measured against the Sonic 1 ROM driver, the Green Hill
+  DAC-only render moved from visibly different drum lengths to **RMS 0.0958 vs
+  0.0940** over 4 s (peak 0.513 vs 0.502).
+* **Fast pitch writes (SoR LFOs, bends and SMPS modulation).**  The shared
+  `emitSegmentedNote` split stable pitch changes into slurred notes but threw
+  away any change held for less than 133 ms.  SoR's 60 Hz software LFO and
+  pitch bends are exactly those short writes, so the SoR VGM path lost its
+  vibrato/bends while the ROM path (which passes `softwareLfos` and
+  `pitchChangesAsSlides`) kept them.  The importer now keeps the slow-retune
+  note segmentation but also emits every rejected intermediate pitch as a
+  `SourcePitchSlide` inside its containing note.  The note structure is
+  unchanged (Green Hill still has its 24 SMPS slur continuations), while the
+  SoR VGM hub now carries the driver's modulation: SoR1 "The Street of Rage"
+  4 s render **RMS 0.02323 vs ROM 0.02307 (0.7%)**, SoR2 "Go Straight"
+  **0.05196 vs 0.05194 (0.04%)**; before the fix their hub slide lanes held
+  8 points each instead of the captured trajectory.
+* **RF5C164 (Sonic CD).**  `captureRf5c164` snapshotted the 64 KiB PCM RAM at
+  each note-on and scanned to the first `0xFF` loop marker.  A Sonic CD VGM
+  does not contain a static RAM image: the 68k driver streams 512-byte chunks
+  from the VGM type-2/compressed data block into the chip's banked RAM
+  (`0x68` copies through the `0x07` bank window) while the song plays.  At
+  note-on only the first 512 bytes were resident for many voices, so real
+  samples were truncated (Palmtree Panic's 37211-frame sample became a
+  512-frame clip).  The VGM importer now runs a small RF5C164 playback model
+  while walking the VGM event list: it applies the same banked memory copies,
+  `0x02/03` step, `0x04/05` loop address, `0x06` start address, `0x07`
+  master/channel/bank control, `0x08` active-low enables and `0xFF` loop
+  markers at the chip's clock/384 rate, and records each sounding note's
+  channel waveform into a sample row (deduplicated by content).  Original
+  note pitch is preserved by compensating the row's stored rate, so the
+  sequence's note tick/key/duration still aligns with the ISO driver while the
+  PCM is the streamed waveform.  Palmtree Panic 1 s VGM vs ISO driver:
+  **0.2083 vs 0.2082 RMS (0.08%)**; before the fix it was 0.2705 vs 0.2078.
+
+Regression coverage:
+
+* `genesis_vgm` — `testDacStreamKeepsExactTiming` pins a no-gap two-rate DAC
+  stream to a 20-frame 44.1 kHz row with held writes (old code: one 6-frame
+  averaged-rate row); `testFastPitchWritesBecomeSlides` pins fast held-note
+  pitch writes reaching `sourcePitchSlides` without becoming new attacks (old
+  code: zero slides).
+* `sor_driver` — renders the SoR1/SoR2 VGM imports beside their original ROM
+  driver imports and requires the slide lane to be present and the 4 s RMS to
+  match within 8% (measured 0.7% and 0.04%).
+* `genesis_render` — Green Hill VGM DAC rows must be on the 44.1 kHz grid
+  (old code produced per-burst averaged rates), and the Palmtree Panic VGM
+  render is compared with the ISO SMPS-PCM driver render within 10% (measured
+  0.08%).

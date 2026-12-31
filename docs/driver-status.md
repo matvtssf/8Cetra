@@ -15,6 +15,7 @@ Updated 2026-12-27: added the Sega Mega Drive / Sega CD / 32X family — Sonic 1
 Updated 2026-12-27: fixed Streets of Rage 3's 60 Hz driver cadence and 10 kHz DAC rate, Genesis PSG noise/volume, SMPS slurs/SFX pitch bends, and driver pitch/volume automation.
 Updated 2026-12-28: fixed SNES SPC export after Arrange to Driver (FF4->FF6 and cross-driver arrangements, target ROM BRR transplant, supplied-base slot mapping, and per-slot tuning/ADSR tables).
 Updated 2026-12-28: Sonic CD ISO now also includes the 78 non-blank FM sound effects from MDINIT.MMD, executed through the original SMPS FM Z80 driver with their individual FM sequence tracks.
+Updated 2026-12-30: explicit VGM/VGZ imports now match the original-driver ROM/ISO music: Sonic DAC drum streams keep their real mixed sample rates at 44.1 kHz, fast SoR/SMPS pitch writes become pitch slides, and Sonic CD's streamed RF5C164 PCM is recorded from the chip's real playback state instead of truncating at a RAM snapshot.
 
 ## Sega Mega Drive / Sega CD / 32X
 
@@ -35,8 +36,8 @@ en: working. `.iso` root `SNCBNK*.BIN` banks: all 9 banks' music and 70/70 real 
 ja: 動作します。`.iso` の `SNCBNK*.BIN` バンクは 9 バンクすべての曲と 70/70 の実 PCM 効果音行を元の 68k SMPS-PCM ドライバーで実行します。さらに `MDINIT.MMD` から 78/78 の実 FM 効果音行（90h–DFh）を元の SMPS FM Z80 ドライバーで実行し、FM シーケンストラックも取り込みます。ISO は PSX スキャナより先に判定され、曲・PCM 効果音・FM 効果音をモーダルでプレビューできます。
 
 ### Genesis-family VGM/VGZ import — Genesis 系 VGM/VGZ 取り込み
-en: working. Explicit VGM/VGZ opens import YM2612 FM/DAC, SN76489 PSG, RF5C164 and 32X PWM; game ROM paths never read VGM. Open: listening audit and reusable-sample segmentation for VGM-only sources.
-ja: 動作します。明示的に開いた VGM/VGZ から YM2612 FM/DAC、SN76489 PSG、RF5C164、32X PWM を取り込みます。ゲーム ROM の経路は VGM を読みません。残項目: VGM のみの入力での聴き比べと再利用可能サンプルへの分割。
+en: working. Explicit VGM/VGZ opens import YM2612 FM/DAC, SN76489 PSG, RF5C164 and 32X PWM; game ROM paths never read VGM. DAC streams are rebuilt on the 44.1 kHz grid, fast pitch writes reach the slide lane, and RF5C164 samples are recorded from the streaming chip state, matching the original ROM/ISO drivers. Open: listening audit of every VGM and reusable-sample segmentation for VGM-only sources.
+ja: 動作します。明示的に開いた VGM/VGZ から YM2612 FM/DAC、SN76489 PSG、RF5C164、32X PWM を取り込みます。ゲーム ROM の経路は VGM を読みません。DAC ストリームは 44.1 kHz グリッドで再構成し、高速なピッチ書き込みはスライドレーンへ渡し、RF5C164 サンプルはストリーミング中の実チップ状態から録音するため、元の ROM/ISO ドライバーの再生と一致します。残項目: 全 VGM の聴き比べ監査と、VGM のみの入力向けの再利用可能サンプル分割。
 
 ## Nintendo GameCube / Wii
 

@@ -1,4 +1,5 @@
 #include "akseq/codec/genesis/sor_driver.h"
+#include "akseq/codec/genesis/genesis_import.h"
 #include "akseq/hub/document.h"
 #include "akseq/play/genesis_renderer.h"
 #include "akseq/play/hub_schedule.h"
@@ -8,6 +9,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -181,6 +183,73 @@ std::vector<std::uint8_t> readFile(const std::string& path) {
   if (!in) return {};
   return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in),
                                    std::istreambuf_iterator<char>());
+}
+
+void testVgmMatchesRomDriverAudio() {
+  namespace fs = std::filesystem;
+  struct Case {
+    const char* label;
+    const char* romRelative;
+    int soundId;
+    const char* vgmRelative;
+  };
+  const Case cases[] = {
+      {"SoR1 The Street of Rage",
+       "1/Bare Knuckle - Ikari no Tekken ~ Streets of Rage (World) (Rev A).md", 0x83,
+       "1/01 - The Street of Rage.vgm"},
+      {"SoR2 Go Straight", "2/Streets of Rage 2 (USA).md", 0x100,
+       "2/02 - Go Straight.vgm"},
+  };
+  for (const Case& item : cases) {
+    const fs::path romPath = fs::path(AKSEQ_SOR_DIR) / item.romRelative;
+    const fs::path vgmPath = fs::path(AKSEQ_SOR_DIR) / item.vgmRelative;
+    if (!fs::exists(romPath) || !fs::exists(vgmPath)) continue;
+    const auto rom = readFile(romPath.string());
+    auto game = akseq::codec::genesis::detectSorGame(rom);
+    check(game.has_value(), std::string(item.label) + ": ROM detected");
+    if (!game.has_value()) continue;
+    auto fromRom = akseq::codec::genesis::importSorDriverSound(rom, *game, item.soundId, 4.0);
+    akseq::codec::genesis::GenesisImportOptions vgmOptions;
+    vgmOptions.maxSeconds = 4.0;
+    auto fromVgm = akseq::codec::genesis::importGenesisVgm(readFile(vgmPath.string()), vgmOptions);
+    check(fromRom.ok(), std::string(item.label) + ": ROM imports: " + fromRom.error.detail);
+    check(fromVgm.ok(), std::string(item.label) + ": VGM imports: " + fromVgm.error.detail);
+    if (!fromRom.ok() || !fromVgm.ok()) continue;
+    auto projectedRom = [&]() {
+      akseq::hub::DocumentProjectionOptions options;
+      options.sourceDriver = "genesis";
+      return akseq::hub::projectDocument(fromRom.value.sequence, &fromRom.value.bank, options);
+    }();
+    auto projectedVgm = [&]() {
+      akseq::hub::DocumentProjectionOptions options;
+      options.sourceDriver = "genesis";
+      return akseq::hub::projectDocument(fromVgm.value.sequence, &fromVgm.value.bank, options);
+    }();
+    check(projectedRom.projected, std::string(item.label) + ": ROM projects: " + projectedRom.reason);
+    check(projectedVgm.projected, std::string(item.label) + ": VGM projects: " + projectedVgm.reason);
+    if (!projectedRom.projected || !projectedVgm.projected) continue;
+    std::size_t vgmSlides = 0;
+    for (const auto& track : projectedVgm.score.tracks) vgmSlides += track.slides.size();
+    check(vgmSlides > 100,
+          std::string(item.label) + ": VGM keeps the driver's fast pitch writes as slides");
+    constexpr std::size_t frames = 4 * 48000;
+    const auto romAudio =
+        renderPlanLeft(fromRom.value, akseq::play::scheduleFromHub(projectedRom.score), frames);
+    const auto vgmAudio =
+        renderPlanLeft(fromVgm.value, akseq::play::scheduleFromHub(projectedVgm.score), frames);
+    const auto rms = [frames](const std::vector<float>& audio) {
+      double energy = 0.0;
+      for (std::size_t i = 0; i < frames; ++i) energy += double(audio[i]) * audio[i];
+      return std::sqrt(energy / static_cast<double>(frames));
+    };
+    const double romRms = rms(romAudio);
+    const double vgmRms = rms(vgmAudio);
+    const double relative = std::abs(vgmRms - romRms) / std::max(1.0e-9, romRms);
+    std::cout << item.label << " VGM/ROM RMS: " << vgmRms << " / " << romRms
+              << " relative=" << relative << " vgmSlides=" << vgmSlides << '\n';
+    check(romRms > 1.0e-3 && relative < 0.08,
+          std::string(item.label) + ": VGM render matches the original ROM driver render");
+  }
 }
 
 std::string envValue(const char* name) {
@@ -862,6 +931,7 @@ int main() {
                 << " updates=" << report.updates << '\n';
     }
   }
+  testVgmMatchesRomDriverAudio();
   std::cout << "sor_driver: " << (checks - failures) << " / " << checks << " checks passed\n";
   return failures == 0 ? 0 : 1;
 }

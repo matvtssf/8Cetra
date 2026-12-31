@@ -145,3 +145,19 @@ renderer pitch modulation:
   bent notes across the song; its track 1 effect rack offers 7 tabs and
   reports 4 active lanes.  The screenshots and the
   packaged-run reports are under `scratch/sor_ref/`.
+
+## 253.6 VGM input parity (2026-12-30)
+
+Explicit `.vgm` imports now follow the same music the SoR ROM drivers play:
+
+* Fast pitch-register writes (the 60 Hz MUCOM software LFO and bend traffic)
+  are preserved as source pitch slides inside the held note instead of being
+  dropped by the 133 ms slur filter.  The note structure stays the slow-retune
+  segmentation.
+* YM2612 DAC traffic is rebuilt on the VGM's 44.1 kHz sample grid rather than
+  averaging each contiguous burst into one sample rate, so mixed MUCOM DPCM
+  rates are not warped.
+* `tests/sor_driver.cpp` now renders SoR1 "The Street of Rage" and SoR2
+  "Go Straight" from both their VGM and their original ROM driver and checks
+  the hub slide lane and 4 s RMS: measured VGM/ROM RMS 0.02323/0.02307 (0.7%)
+  and 0.05196/0.05194 (0.04%).

@@ -70,6 +70,18 @@ void testGreenHill() {
   check(report.notes > 50, "Green Hill decoded a useful number of notes");
   check(imported.value.bank.genesisPatches.size() == imported.value.bank.articulations.size(),
         "Every bank articulation has Genesis voice metadata");
+  std::size_t dacRows = 0;
+  bool dacOnVgmGrid = true;
+  for (std::size_t i = 0; i < imported.value.bank.genesisPatches.size(); ++i) {
+    if (imported.value.bank.genesisPatches[i].kind != akseq::config::GenesisVoiceKind::Dac) continue;
+    ++dacRows;
+    if (i >= imported.value.bank.sourcePcm.size() ||
+        imported.value.bank.sourcePcm[i].sampleRate != 44100) {
+      dacOnVgmGrid = false;
+    }
+  }
+  check(dacRows > 0 && dacOnVgmGrid,
+        "Green Hill VGM DAC stream is rebuilt on the 44.1 kHz grid, not one averaged rate per burst");
   check(!imported.value.instrumentModel.instruments.empty() &&
             imported.value.instrumentModel.instruments.front().hasFm,
         "The FM instrument model carries a patch");
@@ -1394,6 +1406,41 @@ void testSonicCdPcmOriginalDriver() {
     auto reference = akseq::codec::genesis::importGenesisVgm(readBytes(vgmPath), vgmOptions);
     check(reference.ok(), "Palmtree Panic VGM reference imports: " + reference.error.detail);
     if (reference.ok()) {
+      const auto renderRms = [](const akseq::driver::ImportedSong& song) {
+        akseq::hub::DocumentProjectionOptions options;
+        options.sourceDriver = "segacd";
+        auto projected = akseq::hub::projectDocument(song.sequence, &song.bank, options);
+        if (!projected.projected) return 0.0;
+        akseq::play::GenesisRendererConfig config;
+        config.sampleRate = 48000;
+        config.oversample = 2;
+        config.targetDriver = "segacd";
+        akseq::play::GenesisRenderer renderer(config, song.bank);
+        std::string error;
+        if (!renderer.configureFromPlan(akseq::play::scheduleFromHub(projected.score), &error)) {
+          return 0.0;
+        }
+        constexpr std::size_t kFrames = 48000;
+        std::vector<float> left(kFrames, 0.0f);
+        std::vector<float> right(kFrames, 0.0f);
+        for (std::size_t at = 0; at < kFrames; at += 512) {
+          renderer.render(left.data() + at, right.data() + at,
+                          std::min<std::size_t>(512, kFrames - at));
+        }
+        double energy = 0.0;
+        for (std::size_t i = 0; i < kFrames; ++i) {
+          energy += double(left[i]) * left[i] + double(right[i]) * right[i];
+        }
+        return std::sqrt(energy / (2.0 * static_cast<double>(kFrames)));
+      };
+      const double driverRms = renderRms(imported.value);
+      const double referenceRms = renderRms(reference.value);
+      const double relative =
+          std::abs(referenceRms - driverRms) / std::max(1.0e-9, driverRms);
+      std::cout << "  Sonic CD VGM/ISO RMS: " << referenceRms << " / " << driverRms
+                << " relative=" << relative << "\n";
+      check(driverRms > 1.0e-3 && relative < 0.10,
+            "Palmtree Panic VGM render matches the original ISO driver render");
       struct NoteView {
         int tick = 0;
         int key = 0;
