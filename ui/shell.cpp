@@ -25668,6 +25668,33 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
         g.sourceChannel = static_cast<int>(i);
         demoBank.genesisPatches.push_back(g);
       }
+      {
+        akseq::play::AkaoArticulation art;
+        art.unityKey = 71;
+        art.storedRateHz = 16000;
+        art.sourceDirSlot = 0xFFFF;
+        demoBank.articulations.push_back(art);
+        demoBank.articulationNames.push_back("PSG Square");
+        demoBank.programMap.push_back(3);
+        akseq::config::GenesisPatch g;
+        g.kind = akseq::config::GenesisVoiceKind::PsgTone;
+        g.sourceChannel = 0;
+        demoBank.genesisPatches.push_back(g);
+      }
+      {
+        akseq::play::AkaoArticulation art;
+        art.unityKey = 69;
+        art.storedRateHz = 16000;
+        art.sourceDirSlot = 0xFFFF;
+        demoBank.articulations.push_back(art);
+        demoBank.articulationNames.push_back("PSG Noise 04");
+        demoBank.programMap.push_back(4);
+        akseq::config::GenesisPatch g;
+        g.kind = akseq::config::GenesisVoiceKind::PsgNoise;
+        g.psgNoiseControl = 4;
+        g.sourceChannel = 3;
+        demoBank.genesisPatches.push_back(g);
+      }
       bankSrc = &demoBank;
     }
     const std::string target =
@@ -37408,11 +37435,21 @@ void MainWindow::openAdaptationDialog() {
 }
 
 void MainWindow::openFmToSampleDialog() {
+  auto hasConvertibleGenesis = [](const akseq::play::AkaoBank& b) {
+    if (akseq::codec::genesis::hasUnbakedGenesisFm(b)) return true;
+    for (const auto& v : b.genesisPatches) {
+      if (v.kind == akseq::config::GenesisVoiceKind::PsgTone ||
+          v.kind == akseq::config::GenesisVoiceKind::PsgNoise) {
+        return true;
+      }
+    }
+    return false;
+  };
   std::shared_ptr<const akseq::play::AkaoBank> fmSource;
-  if (loadedSourceBank_ != nullptr && akseq::codec::genesis::hasUnbakedGenesisFm(*loadedSourceBank_)) {
+  if (loadedSourceBank_ != nullptr && hasConvertibleGenesis(*loadedSourceBank_)) {
     fmSource = loadedSourceBank_;
   } else if (playback_.sharedBank() != nullptr &&
-             akseq::codec::genesis::hasUnbakedGenesisFm(*playback_.sharedBank())) {
+             hasConvertibleGenesis(*playback_.sharedBank())) {
     fmSource = playback_.sharedBank();
   }
   if (!hasSong() || fmSource == nullptr) {
@@ -37504,10 +37541,23 @@ void MainWindow::openFmToSampleDialog() {
   };
 
   dialog.setAuditionOriginalCallback(
-      [fmSource, auditionOnePcm](std::size_t rowIndex, int key, const std::vector<int>& chordIntervals) {
+      [fmSource, auditionOnePcm, &target](std::size_t rowIndex, int key, const std::vector<int>& chordIntervals) {
         if (rowIndex >= fmSource->genesisPatches.size()) return;
         const auto& voice = fmSource->genesisPatches[rowIndex];
-        if (!voice.hasFm) return;
+        if (!voice.hasFm) {
+          if (voice.kind == akseq::config::GenesisVoiceKind::PsgTone ||
+              voice.kind == akseq::config::GenesisVoiceKind::PsgNoise) {
+            const auto srcKind = voice.kind == akseq::config::GenesisVoiceKind::PsgTone
+                                     ? akseq::codec::genesis::GenesisInstrumentSourceKind::PsgTone
+                                     : akseq::codec::genesis::GenesisInstrumentSourceKind::PsgNoise;
+            auto psgOpt = akseq::codec::genesis::recommendPsgBakeOptions(
+                srcKind, voice.psgNoiseControl, target,
+                akseq::codec::genesis::FmConversionPreset::SnesBalanced);
+            auto baked = akseq::codec::genesis::bakePsgVoiceToSample(srcKind, psgOpt);
+            auditionOnePcm(baked, baked.rootKey);
+          }
+          return;
+        }
         akseq::codec::genesis::FmBakeOptions rawOpt;
         rawOpt.useSmartLoop = false;
         rawOpt.sampleRate = 44100u;
@@ -37534,6 +37584,10 @@ void MainWindow::openFmToSampleDialog() {
   customFmBakePlan_ = dialog.plan();
   customFmBakedBank_ = std::make_shared<const akseq::play::AkaoBank>(res.bank);
   customFmEnvelopes_ = res.volumeEnvelopes;
+  if (akseq::codec::genesis::applyPsgNoiseGeneratorToSequence(seq_, *fmSource, dialog.plan()) > 0) {
+    undo_.reset(seq_);
+    refreshEditActions();
+  }
 
   // Apply any synthesized phase-mimic / matched volume envelopes onto the editable instrument model.
   if (importedInstrumentModel_ != nullptr && !customFmEnvelopes_.empty()) {
@@ -38785,10 +38839,23 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
           playback_.playAuditionSampleFromBank(oneBank, {}, 0, key, 100, art.adsrFields, -1, 127, 64);
         };
         dialog.setAuditionOriginalCallback(
-            [sourceBank, auditionOnePcm](std::size_t rowIndex, int key, const std::vector<int>& chordIntervals) {
+            [sourceBank, auditionOnePcm, &target](std::size_t rowIndex, int key, const std::vector<int>& chordIntervals) {
               if (rowIndex >= sourceBank->genesisPatches.size()) return;
               const auto& voice = sourceBank->genesisPatches[rowIndex];
-              if (!voice.hasFm) return;
+              if (!voice.hasFm) {
+                if (voice.kind == akseq::config::GenesisVoiceKind::PsgTone ||
+                    voice.kind == akseq::config::GenesisVoiceKind::PsgNoise) {
+                  const auto srcKind = voice.kind == akseq::config::GenesisVoiceKind::PsgTone
+                                           ? akseq::codec::genesis::GenesisInstrumentSourceKind::PsgTone
+                                           : akseq::codec::genesis::GenesisInstrumentSourceKind::PsgNoise;
+                  auto psgOpt = akseq::codec::genesis::recommendPsgBakeOptions(
+                      srcKind, voice.psgNoiseControl, target,
+                      akseq::codec::genesis::FmConversionPreset::SnesBalanced);
+                  auto baked = akseq::codec::genesis::bakePsgVoiceToSample(srcKind, psgOpt);
+                  auditionOnePcm(baked, baked.rootKey);
+                }
+                return;
+              }
               akseq::codec::genesis::FmBakeOptions rawOpt;
               rawOpt.useSmartLoop = false;
               rawOpt.sampleRate = 44100u;
@@ -38813,6 +38880,9 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
         customFmBakePlan_ = dialog.plan();
         customFmBakedBank_ = std::make_shared<const akseq::play::AkaoBank>(res.bank);
         customFmEnvelopes_ = res.volumeEnvelopes;
+        if (akseq::codec::genesis::applyPsgNoiseGeneratorToSequence(seq_, *sourceBank, dialog.plan()) > 0) {
+          undo_.reset(seq_);
+        }
         sourceBank = customFmBakedBank_;
       } else {
         auto baked = akseq::codec::genesis::bakeGenesisBankWithPlan(*sourceBank, plan);

@@ -1,5 +1,6 @@
 #include "akseq/codec/genesis/fm_bake.h"
 
+#include "akseq/chip/snes_noise.h"
 #include "akseq/chip/ym2612_eg.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/config/fm_patch.h"
@@ -786,42 +787,65 @@ base::Result<FmBakeResult> bakeFmPatchLegacy(const config::FmPatch& patch,
 
 std::uint32_t estimateItemBytes(const FmInstrumentBakePlan& item,
                                 std::string_view targetDriverId) noexcept {
+  if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone) {
+    const std::size_t n = static_cast<std::size_t>(std::max(16, ((item.psgOptions.loopLengthSamples + 15) / 16) * 16));
+    if (isSnesDriverId(targetDriverId)) return (brrByteSize(n) + 15u) & ~15u;
+    if (isPsxDriverId(targetDriverId)) return spuByteSize(n);
+    return static_cast<std::uint32_t>(n * 2u);
+  }
+  if (item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
+    const bool hwNoise = item.psgOptions.useHardwareNoiseGenerator ||
+                         item.psgOptions.noiseMode == PsgNoiseConvertMode::HardwareNoiseGenerator;
+    const std::size_t n = hwNoise
+                              ? 16u
+                              : static_cast<std::size_t>(std::max(16, ((item.psgOptions.loopLengthSamples + 15) / 16) * 16));
+    if (isSnesDriverId(targetDriverId)) return (brrByteSize(n) + 15u) & ~15u;
+    if (isPsxDriverId(targetDriverId)) return spuByteSize(n);
+    return static_cast<std::uint32_t>(n * 2u);
+  }
   const unsigned effRate = static_cast<unsigned>(std::clamp<int>(
       static_cast<int>(item.options.sampleRate) / std::max(1, item.options.decimationFactor),
       4000, 48000));
   const double freq = midiToHz(static_cast<double>(std::clamp(item.options.key, 0, 127)));
   const double cycleSamples = std::max(8.0, static_cast<double>(effRate) / std::max(20.0, freq));
+  const bool trimBefore = item.options.trimStart || item.options.loopMode == FmLoopMode::TrimmedSingleCycle;
   const double extraTailSamples =
       (item.options.loopMode != FmLoopMode::OneShot && !item.options.trimEnd)
           ? (0.25 * static_cast<double>(effRate))
           : 0.0;
+  const double startSamplesEst =
+      item.options.loopStartSamples >= 0
+          ? static_cast<double>(item.options.loopStartSamples)
+          : (std::max(0.0, item.options.loopPositionMs) * 0.001 * effRate);
+  const double endSamplesEst =
+      item.options.loopEndSamples > 0
+          ? static_cast<double>(item.options.loopEndSamples)
+          : (item.options.loopEndMs > 0.0 ? item.options.loopEndMs * 0.001 * effRate : 0.0);
   double estSamples = 0.0;
   switch (item.options.loopMode) {
     case FmLoopMode::TrimmedSingleCycle:
     case FmLoopMode::ShortLoopWithPhaseEnvelope:
-      estSamples = item.options.loopEndMs > 0.0
-                       ? (item.options.loopEndMs * 0.001 * effRate)
+      estSamples = (endSamplesEst > startSamplesEst)
+                       ? (endSamplesEst - startSamplesEst)
                        : (cycleSamples * std::max(1, item.options.loopCycles));
       estSamples += extraTailSamples;
       break;
-    case FmLoopMode::AttackPlusShortLoop:
-      if (item.options.loopEndMs > item.options.loopPositionMs && item.options.loopEndMs > 0.0) {
-        estSamples = item.options.loopEndMs * 0.001 * effRate;
-      } else {
-        estSamples = (std::max(0.0, item.options.loopPositionMs) * 0.001) * effRate +
-                     cycleSamples * std::max(1, item.options.loopCycles);
-      }
+    case FmLoopMode::AttackPlusShortLoop: {
+      const double rawEnd = (endSamplesEst > startSamplesEst)
+                                ? endSamplesEst
+                                : (startSamplesEst + cycleSamples * std::max(1, item.options.loopCycles));
+      estSamples = trimBefore ? (rawEnd - startSamplesEst) : rawEnd;
       estSamples += extraTailSamples;
       break;
+    }
     case FmLoopMode::PhaseCycleLoop: {
-      if (item.options.loopEndMs > item.options.loopPositionMs && item.options.loopEndMs > 0.0) {
-        estSamples = item.options.loopEndMs * 0.001 * effRate;
-      } else {
-        const double phaseMs = item.analysis.estimatedPhaseCycleMs > 0.0
-                                   ? std::min(item.analysis.estimatedPhaseCycleMs, item.options.maxPhaseCycleMs)
-                                   : std::min(220.0, item.options.maxPhaseCycleMs);
-        estSamples = (std::max(0.0, item.options.loopPositionMs) * 0.001 + phaseMs * 0.001) * effRate;
-      }
+      const double phaseMs = item.analysis.estimatedPhaseCycleMs > 0.0
+                                 ? std::min(item.analysis.estimatedPhaseCycleMs, item.options.maxPhaseCycleMs)
+                                 : std::min(220.0, item.options.maxPhaseCycleMs);
+      const double rawEnd = (endSamplesEst > startSamplesEst)
+                                ? endSamplesEst
+                                : (startSamplesEst + phaseMs * 0.001 * effRate);
+      estSamples = trimBefore ? (rawEnd - startSamplesEst) : rawEnd;
       estSamples += extraTailSamples;
       break;
     }
@@ -829,7 +853,7 @@ std::uint32_t estimateItemBytes(const FmInstrumentBakePlan& item,
       estSamples = (std::max(0.08, item.options.holdSeconds) + std::max(0.0, item.options.tailSeconds)) * effRate;
       break;
   }
-  const auto n = static_cast<std::size_t>(std::ceil(estSamples));
+  const auto n = static_cast<std::size_t>(std::ceil(std::max(16.0, estSamples)));
   if (isSnesDriverId(targetDriverId)) {
     const std::uint32_t raw = brrByteSize(n);
     return (raw + 15u) & ~15u;  // match 16-byte ARAM placement alignment
@@ -843,10 +867,12 @@ std::uint32_t estimateNonFmBytes(const play::AkaoBank& bank,
   std::uint32_t total = 0;
   const std::size_t rows = bank.articulations.size();
   for (std::size_t i = 0; i < rows; ++i) {
-    const bool isFm = i < bank.genesisPatches.size() &&
-                      bank.genesisPatches[i].kind == config::GenesisVoiceKind::Fm &&
-                      bank.genesisPatches[i].hasFm;
-    if (isFm) continue;
+    const bool managedInPlan = i < bank.genesisPatches.size() &&
+                               ((bank.genesisPatches[i].kind == config::GenesisVoiceKind::Fm &&
+                                 bank.genesisPatches[i].hasFm) ||
+                                bank.genesisPatches[i].kind == config::GenesisVoiceKind::PsgTone ||
+                                bank.genesisPatches[i].kind == config::GenesisVoiceKind::PsgNoise);
+    if (managedInPlan) continue;
     const std::size_t len = i < bank.sourcePcm.size() ? bank.sourcePcm[i].pcm.size() : 0u;
     if (len == 0) continue;
     if (isSnesDriverId(targetDriverId)) total += brrByteSize(len);
@@ -1021,14 +1047,20 @@ FmBakeOptions recommendFmBakeOptions(const config::FmPatch& patch,
         opt.loopMode = FmLoopMode::ShortLoopWithPhaseEnvelope;
         opt.detuneMode = FmDetuneMode::MimicWithVolumeEnvelope;
         opt.loopPositionMs = 0.0;
+        opt.trimStart = true;
+        opt.trimEnd = true;
       } else if (analysis.estimatedModSettleMs < 40.0) {
-        opt.loopMode = FmLoopMode::TrimmedSingleCycle;
+        opt.loopMode = FmLoopMode::AttackPlusShortLoop;
         opt.detuneMode = FmDetuneMode::StripForCleanLoop;
         opt.loopPositionMs = 0.0;
+        opt.trimStart = true;
+        opt.trimEnd = true;
       } else {
         opt.loopMode = FmLoopMode::AttackPlusShortLoop;
         opt.detuneMode = FmDetuneMode::StripForCleanLoop;
         opt.loopPositionMs = std::min(120.0, analysis.estimatedModSettleMs);
+        opt.trimStart = false;
+        opt.trimEnd = true;
       }
       break;
 
@@ -1172,11 +1204,21 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
   const double fundHz = midiToHz(static_cast<double>(key));
   const double periodSec = 1.0 / std::max(20.0, fundHz);
   const int cycles = std::clamp(options.loopCycles, 1, 16);
-  const double leadSec = (options.loopMode == FmLoopMode::TrimmedSingleCycle ||
-                          options.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope)
-                             ? 0.0
-                             : std::max(0.0, options.loopPositionMs * 0.001);
-  const double explicitLoopEndSec = options.loopEndMs > 0.0 ? (options.loopEndMs * 0.001) : 0.0;
+  const bool effectiveTrimStart = options.trimStart ||
+                                  options.loopMode == FmLoopMode::TrimmedSingleCycle;
+  const bool hasExplicitStart = options.loopStartSamples >= 0;
+  const bool hasExplicitEnd = options.loopEndSamples > 0 || options.loopEndMs > 0.0;
+  const double leadSec =
+      hasExplicitStart
+          ? (static_cast<double>(options.loopStartSamples) / static_cast<double>(effRate))
+          : ((options.loopMode == FmLoopMode::TrimmedSingleCycle ||
+              options.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope)
+                 ? 0.0
+                 : std::max(0.0, options.loopPositionMs * 0.001));
+  const double explicitLoopEndSec =
+      options.loopEndSamples > 0
+          ? (static_cast<double>(options.loopEndSamples) / static_cast<double>(effRate))
+          : (options.loopEndMs > 0.0 ? (options.loopEndMs * 0.001) : 0.0);
   const double untrimmedExtraSec = (wantsLoop && !options.trimEnd) ? 0.25 : 0.0;
   double holdSec = options.holdSeconds;
   double tailSec = options.tailSeconds;
@@ -1223,6 +1265,37 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
   std::size_t loopStart = 0;
   std::size_t loopEnd = mono.size();
   bool looped = false;
+  std::uint32_t untrimmedTotal = static_cast<std::uint32_t>(mono.size());
+  std::uint32_t untrimmedStart = 0;
+  std::uint32_t untrimmedEnd = untrimmedTotal;
+
+  auto resolveRequestedStart = [&]() -> std::size_t {
+    if (hasExplicitStart) {
+      const std::size_t raw = static_cast<std::size_t>(options.loopStartSamples);
+      return std::min(raw, mono.size() > 8u ? mono.size() - 8u : 0u);
+    }
+    const std::size_t rawStart = static_cast<std::size_t>(std::llround(leadSec * effRate));
+    return std::min(rawStart, mono.size() > 32u ? mono.size() - 32u : 0u);
+  };
+
+  auto resolveExplicitEnd = [&](std::size_t startIdx, bool relativeIfMsOnly) -> std::size_t {
+    if (options.loopEndSamples > 0) {
+      const std::size_t rawEnd = static_cast<std::size_t>(options.loopEndSamples);
+      const std::size_t clamped = std::max<std::size_t>(
+          startIdx + 4u, std::min<std::size_t>(mono.size() - 1u, rawEnd));
+      return findBestLoopEnd(mono, startIdx, clamped, explicitSnapRad);
+    }
+    if (relativeIfMsOnly) {
+      const std::size_t wantLen = std::max<std::size_t>(
+          4u, static_cast<std::size_t>(std::llround(options.loopEndMs * 0.001 * effRate)));
+      return findBestLoopEnd(mono, startIdx, startIdx + wantLen, explicitSnapRad);
+    }
+    const std::size_t targetEnd = std::max<std::size_t>(
+        startIdx + 4u,
+        std::min<std::size_t>(mono.size() - 1u,
+                              static_cast<std::size_t>(std::llround(options.loopEndMs * 0.001 * effRate))));
+    return findBestLoopEnd(mono, startIdx, targetEnd, explicitSnapRad);
+  };
 
   if (options.loopMode == FmLoopMode::OneShot) {
     // Trim trailing silence below -60 dB.
@@ -1242,49 +1315,36 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
     looped = false;
     loopStart = 0;
     loopEnd = mono.size();
+    untrimmedTotal = static_cast<std::uint32_t>(mono.size());
+    untrimmedStart = 0;
+    untrimmedEnd = untrimmedTotal;
   } else if (options.loopMode == FmLoopMode::TrimmedSingleCycle ||
              options.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope) {
-    // Skip at least 1 settled cycle before trimming so initial phase transient doesn't click.
-    const std::size_t skip = std::min<std::size_t>(
-        mono.size() / 3u, static_cast<std::size_t>(std::llround(periodSamples * 2.0)));
-    const std::size_t zeroStart =
-        findNearestRisingZeroCrossing(mono, skip, static_cast<std::size_t>(std::ceil(periodSamples)));
-    const std::size_t wantLen =
-        options.loopEndMs > 0.0
-            ? std::max<std::size_t>(4u, static_cast<std::size_t>(std::llround(options.loopEndMs * 0.001 * effRate)))
-            : std::max<std::size_t>(4u, static_cast<std::size_t>(std::llround(periodSamples * static_cast<double>(cycles))));
-    const std::size_t searchRad =
-        options.loopEndMs > 0.0
-            ? explicitSnapRad
-            : std::max<std::size_t>(2u, static_cast<std::size_t>(std::llround(periodSamples * 0.15)));
-    const std::size_t zeroEnd = findBestLoopEnd(mono, zeroStart, zeroStart + wantLen, searchRad);
-    if (zeroEnd > zeroStart + 3u) {
-      if (options.trimEnd) {
-        mono = std::vector<float>(mono.begin() + static_cast<std::ptrdiff_t>(zeroStart),
-                                  mono.begin() + static_cast<std::ptrdiff_t>(zeroEnd));
-        loopStart = 0;
-        loopEnd = mono.size();
-      } else {
-        mono = std::vector<float>(mono.begin() + static_cast<std::ptrdiff_t>(zeroStart),
-                                  mono.end());
-        loopStart = 0;
-        loopEnd = zeroEnd - zeroStart;
-      }
-      looped = true;
+    std::size_t startTarget = 0;
+    if (hasExplicitStart || options.loopPositionMs > 0.0) {
+      startTarget = resolveRequestedStart();
+    } else {
+      startTarget = std::min<std::size_t>(
+          mono.size() / 3u, static_cast<std::size_t>(std::llround(periodSamples * 2.0)));
     }
+    loopStart = findNearestRisingZeroCrossing(
+        mono, startTarget, static_cast<std::size_t>(std::ceil(periodSamples)));
+    if (hasExplicitEnd) {
+      loopEnd = resolveExplicitEnd(loopStart, true);
+    } else {
+      const std::size_t wantLen = std::max<std::size_t>(
+          4u, static_cast<std::size_t>(std::llround(periodSamples * static_cast<double>(cycles))));
+      const std::size_t searchRad = std::max<std::size_t>(
+          2u, static_cast<std::size_t>(std::llround(periodSamples * 0.15)));
+      loopEnd = findBestLoopEnd(mono, loopStart, loopStart + wantLen, searchRad);
+    }
+    looped = loopEnd > loopStart + 3u;
   } else if (wantsPhaseRecord) {
     const double maxMs = std::max(50.0, options.maxPhaseCycleMs);
-    const std::size_t rawStart = static_cast<std::size_t>(std::llround(leadSec * effRate));
-    const std::size_t safeStart = std::min(rawStart, mono.size() > 32u ? mono.size() - 32u : 0u);
     loopStart = findNearestRisingZeroCrossing(
-        mono, safeStart, static_cast<std::size_t>(std::ceil(periodSamples)));
-
-    if (options.loopEndMs > 0.0) {
-      const std::size_t targetEnd = std::max<std::size_t>(
-          loopStart + 4u,
-          std::min<std::size_t>(mono.size() - 1u,
-                                static_cast<std::size_t>(std::llround(options.loopEndMs * 0.001 * effRate))));
-      loopEnd = findBestLoopEnd(mono, loopStart, targetEnd, explicitSnapRad);
+        mono, resolveRequestedStart(), static_cast<std::size_t>(std::ceil(periodSamples)));
+    if (hasExplicitEnd) {
+      loopEnd = resolveExplicitEnd(loopStart, false);
     } else if (analysis.estimatedPhaseCycleMs > maxMs) {
       result.notes.push_back("Detune phase cycle (~" +
                              std::to_string(static_cast<int>(std::lround(analysis.estimatedPhaseCycleMs))) +
@@ -1309,24 +1369,13 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
       const std::size_t rad = std::max<std::size_t>(4u, static_cast<std::size_t>(std::llround(periodSamples * 0.35)));
       loopEnd = findBestLoopEnd(mono, loopStart, snappedEnd, rad);
     }
-    if (loopEnd > loopStart + 3u) {
-      if (options.trimEnd) {
-        mono.resize(loopEnd);
-      }
-      looped = true;
-    }
+    looped = loopEnd > loopStart + 3u;
   } else {
-    // AttackPlusShortLoop (single note or chord).
-    const std::size_t rawStart = static_cast<std::size_t>(std::llround(leadSec * effRate));
-    const std::size_t safeStart = std::min(rawStart, mono.size() > 32u ? mono.size() - 32u : 0u);
+    // AttackPlusShortLoop / Short Loop (single note or chord).
     loopStart = findNearestRisingZeroCrossing(
-        mono, safeStart, static_cast<std::size_t>(std::ceil(periodSamples)));
-    if (options.loopEndMs > 0.0) {
-      const std::size_t targetEnd = std::max<std::size_t>(
-          loopStart + 4u,
-          std::min<std::size_t>(mono.size() - 1u,
-                                static_cast<std::size_t>(std::llround(options.loopEndMs * 0.001 * effRate))));
-      loopEnd = findBestLoopEnd(mono, loopStart, targetEnd, explicitSnapRad);
+        mono, resolveRequestedStart(), static_cast<std::size_t>(std::ceil(periodSamples)));
+    if (hasExplicitEnd) {
+      loopEnd = resolveExplicitEnd(loopStart, false);
     } else {
       std::size_t wantLen = std::max<std::size_t>(
           4u, static_cast<std::size_t>(std::llround(periodSamples * static_cast<double>(cycles))));
@@ -1348,11 +1397,23 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
       const std::size_t rad = std::max<std::size_t>(2u, static_cast<std::size_t>(std::llround(periodSamples * 0.15)));
       loopEnd = findBestLoopEnd(mono, loopStart, loopStart + wantLen, rad);
     }
-    if (loopEnd > loopStart + 3u) {
-      if (options.trimEnd) {
-        mono.resize(loopEnd);
-      }
-      looped = true;
+    looped = loopEnd > loopStart + 3u;
+  }
+
+  // Record untrimmed coordinates before applying Trim Before / Trim After.
+  if (options.loopMode != FmLoopMode::OneShot) {
+    untrimmedTotal = static_cast<std::uint32_t>(mono.size());
+    untrimmedStart = static_cast<std::uint32_t>(loopStart);
+    untrimmedEnd = static_cast<std::uint32_t>(loopEnd);
+  }
+  if (looped) {
+    if (options.trimEnd && loopEnd < mono.size()) {
+      mono.resize(loopEnd);
+    }
+    if (effectiveTrimStart && loopStart > 0u && loopStart < loopEnd) {
+      mono.erase(mono.begin(), mono.begin() + static_cast<std::ptrdiff_t>(loopStart));
+      loopEnd -= loopStart;
+      loopStart = 0u;
     }
   }
 
@@ -1365,7 +1426,7 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
 
   // Optional hardware block alignment (16 for SNES BRR, 28 for PSX SPU-ADPCM).
   const std::size_t blockSamples = resolveBlockAlignment(options);
-  if (looped && !options.trimEnd) {
+  if (looped && !options.trimEnd && loopEnd < pcm16.size()) {
     result.notes.push_back("Post-loop tail kept untrimmed");
   } else if (looped && blockSamples > 1u && pcm16.size() > loopStart + 4u) {
     const std::size_t loopBody = pcm16.size() - loopStart;
@@ -1465,6 +1526,9 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
   result.peak = peakOut;
   result.loopStart = static_cast<std::uint32_t>(loopStart);
   result.loopEnd = static_cast<std::uint32_t>(looped ? loopEnd : result.pcm.size());
+  result.untrimmedLoopStart = untrimmedStart;
+  result.untrimmedLoopEnd = untrimmedEnd;
+  result.untrimmedTotalSamples = untrimmedTotal;
   result.looped = looped && result.loopEnd > result.loopStart;
   result.brrBytes = brrByteSize(result.pcm.size());
   result.spuBytes = spuByteSize(result.pcm.size());
@@ -1594,14 +1658,16 @@ FmAutoLoopResult findAutoFmLoop(const config::FmPatch& patch,
 
     if (bestEnd > bestStart + 7u) {
       out.found = true;
+      out.loopStartSamples = static_cast<std::uint32_t>(bestStart);
+      out.loopEndSamples = static_cast<std::uint32_t>(bestEnd);
       out.loopStartMs = (static_cast<double>(bestStart) / static_cast<double>(effRate)) * 1000.0;
       out.loopEndMs = (static_cast<double>(bestEnd) / static_cast<double>(effRate)) * 1000.0;
       out.detectedCycles = bestCycles;
       out.correlation = bestCorr;
       out.seamScore = bestSeam;
       out.summary = "Auto Short Loop: " +
-                    std::to_string(static_cast<int>(std::lround(out.loopStartMs))) + ".." +
-                    std::to_string(static_cast<int>(std::lround(out.loopEndMs))) + " ms (" +
+                    std::to_string(out.loopStartSamples) + ".." +
+                    std::to_string(out.loopEndSamples) + " smp (" +
                     std::to_string(bestCycles) + " cyc, corr " +
                     std::to_string(static_cast<int>(std::lround(bestCorr * 100.0))) + "%)";
       return out;
@@ -1696,22 +1762,236 @@ FmAutoLoopResult findAutoFmLoop(const config::FmPatch& patch,
 
   if (bestEnd > bestStart + 16u) {
     out.found = true;
+    out.loopStartSamples = static_cast<std::uint32_t>(bestStart);
+    out.loopEndSamples = static_cast<std::uint32_t>(bestEnd);
     out.loopStartMs = (static_cast<double>(bestStart) / static_cast<double>(effRate)) * 1000.0;
     out.loopEndMs = (static_cast<double>(bestEnd) / static_cast<double>(effRate)) * 1000.0;
     out.detectedCycles = bestCycles;
     out.correlation = bestCorr;
     out.seamScore = bestSeam;
     out.summary = "Auto Long Loop: " +
-                  std::to_string(static_cast<int>(std::lround(out.loopStartMs))) + ".." +
-                  std::to_string(static_cast<int>(std::lround(out.loopEndMs))) + " ms (" +
-                  std::to_string(static_cast<int>(std::lround(out.loopEndMs - out.loopStartMs))) +
-                  " ms body, corr " +
+                  std::to_string(out.loopStartSamples) + ".." +
+                  std::to_string(out.loopEndSamples) + " smp (" +
+                  std::to_string(out.loopEndSamples - out.loopStartSamples) +
+                  " smp body, corr " +
                   std::to_string(static_cast<int>(std::lround(bestCorr * 100.0))) + "%)";
     return out;
   }
   out.summary = "Auto Long Loop: no clean phase loop found within " +
                 std::to_string(static_cast<int>(std::lround(maxLongMs))) + " ms";
   return out;
+}
+
+PsgBakeOptions recommendPsgBakeOptions(GenesisInstrumentSourceKind kind,
+                                       std::uint8_t psgNoiseControl,
+                                       std::string_view targetDriverId,
+                                       FmConversionPreset preset) {
+  PsgBakeOptions opt;
+  opt.psgNoiseControl = psgNoiseControl;
+  opt.targetDriverId = std::string(targetDriverId);
+  opt.matchAdsr = true;
+  opt.gainPercent = 55;
+  if (kind == GenesisInstrumentSourceKind::PsgTone) {
+    opt.toneWaveform = PsgToneWaveform::Square50;
+    opt.sampleRate = 16000u;
+    opt.loopLengthSamples = 32;
+  } else {
+    opt.periodicNoise = ((psgNoiseControl & 4u) == 0u);
+    opt.sampleRate = 16000u;
+    opt.loopLengthSamples = (preset == FmConversionPreset::SnesAramSaver) ? 128 : 256;
+    opt.noiseMode = PsgNoiseConvertMode::SampledLoopedNoise;
+    opt.useHardwareNoiseGenerator = false;
+    const unsigned nf = psgNoiseControl & 3u;
+    opt.hardwareNoiseClock = nf == 0u ? 26 : (nf == 1u ? 24 : (nf == 2u ? 22 : 20));
+  }
+  return opt;
+}
+
+FmBakeResult bakePsgVoiceToSample(GenesisInstrumentSourceKind kind,
+                                  const PsgBakeOptions& options) {
+  FmBakeResult out;
+  const unsigned rate = std::clamp<unsigned>(options.sampleRate, 4000u, 48000u);
+  const int alignedLen = std::max(16, ((std::clamp(options.loopLengthSamples, 16, 4096) + 15) / 16) * 16);
+  const double ampScale = std::clamp(options.gainPercent, 5, 100) * 0.01;
+  const auto amp = static_cast<std::int16_t>(std::lround(ampScale * 26800.0));
+
+  auto fillWaveform = [&](std::vector<std::int16_t>& pcm, int len, PsgToneWaveform wf) {
+    pcm.resize(static_cast<std::size_t>(len));
+    for (int s = 0; s < len; ++s) {
+      const double phase = static_cast<double>(s) / static_cast<double>(len);
+      double v = 0.0;
+      switch (wf) {
+        case PsgToneWaveform::Square50:
+          v = phase < 0.5 ? 1.0 : -1.0;
+          break;
+        case PsgToneWaveform::Pulse25:
+          v = phase < 0.25 ? 1.0 : -1.0;
+          break;
+        case PsgToneWaveform::Pulse12:
+          v = phase < 0.125 ? 1.0 : -1.0;
+          break;
+        case PsgToneWaveform::Triangle:
+          v = (phase < 0.5) ? (phase * 4.0 - 1.0) : (3.0 - phase * 4.0);
+          break;
+      }
+      pcm[static_cast<std::size_t>(s)] = static_cast<std::int16_t>(std::lround(v * static_cast<double>(amp)));
+    }
+    const double hz = static_cast<double>(rate) / static_cast<double>(len);
+    const double unityFull = 69.0 + 12.0 * std::log2(std::max(1.0, hz) / 440.0);
+    int unityInt = static_cast<int>(std::lround(unityFull));
+    int fineCents = static_cast<int>(std::lround((static_cast<double>(unityInt) - unityFull) * 100.0));
+    while (fineCents > 50) { --unityInt; fineCents -= 100; }
+    while (fineCents < -50) { ++unityInt; fineCents += 100; }
+    out.rootKey = std::clamp(unityInt, 12, 108);
+    out.fineTuneCents = fineCents;
+  };
+
+  out.sampleRate = rate;
+  out.hasMatchedAdsr = options.matchAdsr;
+  out.matchedPsxAdsrFields = kNeutralFullAdsrFields;
+  out.matchedSnesAdsr1 = 0xFFu;
+  out.matchedSnesAdsr2 = 0xE0u;
+
+  const bool hwNoise = (kind == GenesisInstrumentSourceKind::PsgNoise) &&
+                       (options.useHardwareNoiseGenerator ||
+                        options.noiseMode == PsgNoiseConvertMode::HardwareNoiseGenerator);
+  if (hwNoise) {
+    const std::uint8_t nck = static_cast<std::uint8_t>(std::clamp(options.hardwareNoiseClock, 0, 31));
+    out.pcm.assign(16u, 0);
+    out.rootKey = 69;
+    out.fineTuneCents = 0;
+    out.looped = true;
+    out.loopStart = 0;
+    out.loopEnd = 16;
+    out.usesHardwareNoise = true;
+    out.hardwareNoiseClockNck = nck;
+    const double snesHz = chip::snesNoiseRateHz(nck);
+    const std::uint32_t psxClk = chip::psxNoiseClockForSnesNck(nck);
+    const double psxHz = chip::psxNoiseRateHz(psxClk);
+    out.notes.push_back("Target HW Noise enabled: NCK " + std::to_string(nck) +
+                        " (~" + std::to_string(static_cast<int>(std::lround(snesHz))) +
+                        " Hz SNES / clk " + std::to_string(psxClk) +
+                        " ~" + std::to_string(static_cast<int>(std::lround(psxHz))) + " Hz PS1)");
+  } else if (kind == GenesisInstrumentSourceKind::PsgTone ||
+             options.noiseMode == PsgNoiseConvertMode::ToneSample) {
+    fillWaveform(out.pcm, alignedLen, options.toneWaveform);
+    out.looped = true;
+    out.loopStart = 0;
+    out.loopEnd = static_cast<std::uint32_t>(alignedLen);
+    if (kind == GenesisInstrumentSourceKind::PsgNoise) {
+      out.notes.push_back("PSG Noise converted to looped tone sample (Sonic album style, " +
+                          std::to_string(alignedLen) + " smp)");
+    } else {
+      out.notes.push_back("PSG Tone single-cycle sample (" + std::to_string(alignedLen) + " smp)");
+    }
+  } else {
+    // Sampled / looped LFSR noise (SN76489-style 15-bit white or periodic metallic).
+    out.pcm.resize(static_cast<std::size_t>(alignedLen));
+    std::uint16_t lfsr = 0x8000u;
+    for (int s = 0; s < alignedLen; ++s) {
+      const std::uint16_t bit = options.periodicNoise
+                                    ? (lfsr & 1u)
+                                    : (((lfsr >> 0) ^ (lfsr >> 3)) & 1u);
+      lfsr = static_cast<std::uint16_t>((lfsr >> 1) | (bit << 15));
+      out.pcm[static_cast<std::size_t>(s)] = (lfsr & 1u) ? amp : static_cast<std::int16_t>(-amp);
+    }
+    out.rootKey = 69;
+    out.fineTuneCents = 0;
+    out.looped = true;
+    out.loopStart = 0;
+    out.loopEnd = static_cast<std::uint32_t>(alignedLen);
+    out.notes.push_back(std::string(options.periodicNoise ? "Periodic metallic" : "White LFSR") +
+                        " looped noise (" + std::to_string(alignedLen) + " smp)");
+  }
+
+  out.untrimmedLoopStart = out.loopStart;
+  out.untrimmedLoopEnd = out.loopEnd;
+  out.untrimmedTotalSamples = static_cast<std::uint32_t>(out.pcm.size());
+  double peak = 0.0;
+  for (std::int16_t s : out.pcm) peak = std::max(peak, std::abs(static_cast<double>(s)) / 32768.0);
+  out.peak = peak;
+  out.brrBytes = brrByteSize(out.pcm.size());
+  out.spuBytes = spuByteSize(out.pcm.size());
+  return out;
+}
+
+int applyPsgNoiseGeneratorToSequence(codec::akao::Sequence& seq,
+                                     const play::AkaoBank& bank,
+                                     const GenesisBankBakePlan& plan) {
+  std::map<std::size_t, std::uint8_t> hwNoiseRows;
+  for (const auto& item : plan.items) {
+    if (item.sourceKind != GenesisInstrumentSourceKind::PsgNoise) continue;
+    const bool enabled = item.psgOptions.useHardwareNoiseGenerator ||
+                         item.psgOptions.noiseMode == PsgNoiseConvertMode::HardwareNoiseGenerator;
+    if (!enabled) continue;
+    hwNoiseRows[item.rowIndex] = static_cast<std::uint8_t>(std::clamp(item.psgOptions.hardwareNoiseClock, 0, 31));
+  }
+  if (hwNoiseRows.empty()) return 0;
+
+  const bool snesTarget = isSnesDriverId(plan.targetDriverId);
+  int inserted = 0;
+  for (auto& track : seq.tracks) {
+    std::vector<codec::akao::Event> rebuilt;
+    rebuilt.reserve(track.events.size() + 8u);
+    bool noiseActive = false;
+    for (std::size_t idx = 0; idx < track.events.size(); ++idx) {
+      const auto& ev = track.events[idx];
+      rebuilt.push_back(ev);
+      if (ev.category != codec::akao::Category::Control || ev.opcode != 0xA1) continue;
+      const std::size_t row = bank.articulationForProgram(ev.operand);
+      const auto it = hwNoiseRows.find(row);
+      const bool nextIsNoise = (it != hwNoiseRows.end());
+      if (nextIsNoise) {
+        const std::uint8_t nck = it->second;
+        const std::uint8_t clockOp = snesTarget
+                                         ? chip::modelNoiseClockOperandForSnesNck(nck)
+                                         : static_cast<std::uint8_t>(chip::psxNoiseClockForSnesNck(nck));
+        const bool alreadyHasClock = (idx + 1u < track.events.size() && track.events[idx + 1u].opcode == 0xAC);
+        if (!alreadyHasClock) {
+          codec::akao::Event clk;
+          clk.offset = ev.offset;
+          clk.tick = ev.tick;
+          clk.category = codec::akao::Category::Control;
+          clk.opcode = 0xAC;
+          clk.operandBytes = 1;
+          clk.operand = clockOp;
+          clk.raw[0] = clockOp;
+          clk.mnemonic = "NoiseClock";
+          rebuilt.push_back(clk);
+          ++inserted;
+        }
+        const bool alreadyHasOn = (idx + 1u < track.events.size() && track.events[idx + 1u].opcode == 0xC4);
+        if (!noiseActive && !alreadyHasOn) {
+          codec::akao::Event on;
+          on.offset = ev.offset;
+          on.tick = ev.tick;
+          on.category = codec::akao::Category::Control;
+          on.opcode = 0xC4;
+          on.operandBytes = 0;
+          on.mnemonic = "NoiseOn";
+          rebuilt.push_back(on);
+          ++inserted;
+        }
+        noiseActive = true;
+      } else if (noiseActive) {
+        const bool alreadyHasOff = (idx + 1u < track.events.size() && track.events[idx + 1u].opcode == 0xC5);
+        if (!alreadyHasOff) {
+          codec::akao::Event off;
+          off.offset = ev.offset;
+          off.tick = ev.tick;
+          off.category = codec::akao::Category::Control;
+          off.opcode = 0xC5;
+          off.operandBytes = 0;
+          off.mnemonic = "NoiseOff";
+          rebuilt.push_back(off);
+          ++inserted;
+        }
+        noiseActive = false;
+      }
+    }
+    track.events = std::move(rebuilt);
+  }
+  return inserted;
 }
 
 GenesisBankBakePlan buildDefaultFmBakePlan(const play::AkaoBank& bank,
@@ -1754,26 +2034,43 @@ GenesisBankBakePlan buildDefaultFmBakePlan(const play::AkaoBank& bank,
   const std::size_t rows = std::min(bank.articulations.size(), bank.genesisPatches.size());
   for (std::size_t i = 0; i < rows; ++i) {
     const config::GenesisPatch& voice = bank.genesisPatches[i];
-    if (voice.kind != config::GenesisVoiceKind::Fm || !voice.hasFm) continue;
+    if (voice.kind == config::GenesisVoiceKind::Fm && voice.hasFm) {
+      int rootKey = bank.articulations[i].unityKey;
+      const auto pit = pitchesByRow.find(i);
+      if (pit != pitchesByRow.end() && !pit->second.empty()) {
+        std::vector<int> sorted = pit->second;
+        std::sort(sorted.begin(), sorted.end());
+        rootKey = sorted[sorted.size() / 2u];
+      }
+      rootKey = std::clamp(rootKey, 36, 84);
 
-    int rootKey = bank.articulations[i].unityKey;
-    const auto pit = pitchesByRow.find(i);
-    if (pit != pitchesByRow.end() && !pit->second.empty()) {
-      std::vector<int> sorted = pit->second;
-      std::sort(sorted.begin(), sorted.end());
-      rootKey = sorted[sorted.size() / 2u];
+      FmInstrumentBakePlan item;
+      item.rowIndex = i;
+      item.sourceKind = GenesisInstrumentSourceKind::Fm;
+      item.name = (i < bank.articulationNames.size() && !bank.articulationNames[i].empty())
+                      ? bank.articulationNames[i]
+                      : ("FM " + std::to_string(i + 1));
+      item.suggestedRootKey = rootKey;
+      item.analysis = analyzeFmPatchForSample(voice.fm, rootKey, targetDriverId);
+      item.options = recommendFmBakeOptions(voice.fm, rootKey, targetDriverId, preset);
+      plan.items.push_back(std::move(item));
+    } else if (voice.kind == config::GenesisVoiceKind::PsgTone ||
+               voice.kind == config::GenesisVoiceKind::PsgNoise) {
+      FmInstrumentBakePlan item;
+      item.rowIndex = i;
+      item.sourceKind = (voice.kind == config::GenesisVoiceKind::PsgTone)
+                            ? GenesisInstrumentSourceKind::PsgTone
+                            : GenesisInstrumentSourceKind::PsgNoise;
+      item.name = (i < bank.articulationNames.size() && !bank.articulationNames[i].empty())
+                      ? bank.articulationNames[i]
+                      : (item.sourceKind == GenesisInstrumentSourceKind::PsgTone
+                             ? ("PSG Tone " + std::to_string(i + 1))
+                             : ("PSG Noise " + std::to_string(i + 1)));
+      item.suggestedRootKey = (item.sourceKind == GenesisInstrumentSourceKind::PsgTone) ? 71 : 69;
+      item.psgOptions = recommendPsgBakeOptions(item.sourceKind, voice.psgNoiseControl,
+                                                targetDriverId, preset);
+      plan.items.push_back(std::move(item));
     }
-    rootKey = std::clamp(rootKey, 36, 84);
-
-    FmInstrumentBakePlan item;
-    item.rowIndex = i;
-    item.name = (i < bank.articulationNames.size() && !bank.articulationNames[i].empty())
-                    ? bank.articulationNames[i]
-                    : ("FM " + std::to_string(i + 1));
-    item.suggestedRootKey = rootKey;
-    item.analysis = analyzeFmPatchForSample(voice.fm, rootKey, targetDriverId);
-    item.options = recommendFmBakeOptions(voice.fm, rootKey, targetDriverId, preset);
-    plan.items.push_back(std::move(item));
   }
   return plan;
 }
@@ -1804,41 +2101,60 @@ std::uint32_t autoFitFmBakePlanToBudget(const play::AkaoBank& bank,
       }
     }
     auto& item = plan.items[bestIdx];
-    auto& opt = item.options;
     bool changed = false;
 
-    if (opt.loopMode == FmLoopMode::PhaseCycleLoop) {
-      if (item.analysis.hasCarrierDetune) {
-        opt.loopMode = FmLoopMode::ShortLoopWithPhaseEnvelope;
-        opt.detuneMode = FmDetuneMode::MimicWithVolumeEnvelope;
-      } else {
-        opt.loopMode = FmLoopMode::AttackPlusShortLoop;
-        opt.detuneMode = FmDetuneMode::StripForCleanLoop;
+    if (item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
+      if (item.psgOptions.loopLengthSamples > 64) {
+        item.psgOptions.loopLengthSamples = item.psgOptions.loopLengthSamples > 128 ? 128 : 64;
+        changed = true;
       }
-      opt.loopPositionMs = std::min(opt.loopPositionMs, 80.0);
-      changed = true;
-    } else if (opt.loopMode == FmLoopMode::AttackPlusShortLoop && opt.loopPositionMs > 15.0) {
-      opt.loopPositionMs *= 0.6;
-      if (opt.loopPositionMs < 20.0) {
-        opt.loopPositionMs = 0.0;
-        opt.loopMode = FmLoopMode::TrimmedSingleCycle;
+    } else if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone) {
+      if (item.psgOptions.loopLengthSamples > 32) {
+        item.psgOptions.loopLengthSamples = 32;
+        changed = true;
       }
-      changed = true;
-    } else if (opt.loopCycles > 1) {
-      opt.loopCycles = 1;
-      changed = true;
-    } else if (opt.loopMode == FmLoopMode::OneShot && opt.holdSeconds > 0.08) {
-      opt.holdSeconds *= 0.7;
-      opt.tailSeconds *= 0.7;
-      changed = true;
     } else {
-      const unsigned effRate = opt.sampleRate / static_cast<unsigned>(std::max(1, opt.decimationFactor));
-      for (unsigned nextRate : kRateLadder) {
-        if (nextRate < effRate) {
-          opt.sampleRate = nextRate;
-          opt.decimationFactor = 1;
-          changed = true;
-          break;
+      auto& opt = item.options;
+      if (opt.loopMode == FmLoopMode::PhaseCycleLoop) {
+        if (item.analysis.hasCarrierDetune) {
+          opt.loopMode = FmLoopMode::ShortLoopWithPhaseEnvelope;
+          opt.detuneMode = FmDetuneMode::MimicWithVolumeEnvelope;
+        } else {
+          opt.loopMode = FmLoopMode::AttackPlusShortLoop;
+          opt.detuneMode = FmDetuneMode::StripForCleanLoop;
+        }
+        opt.loopPositionMs = std::min(opt.loopPositionMs, 80.0);
+        opt.loopStartSamples = -1;
+        opt.loopEndSamples = 0;
+        changed = true;
+      } else if (opt.loopMode == FmLoopMode::AttackPlusShortLoop && opt.loopPositionMs > 15.0) {
+        opt.loopPositionMs *= 0.6;
+        opt.loopStartSamples = -1;
+        opt.loopEndSamples = 0;
+        if (opt.loopPositionMs < 20.0) {
+          opt.loopPositionMs = 0.0;
+          opt.trimStart = true;
+        }
+        changed = true;
+      } else if (opt.loopCycles > 1) {
+        opt.loopCycles = 1;
+        opt.loopEndSamples = 0;
+        changed = true;
+      } else if (opt.loopMode == FmLoopMode::OneShot && opt.holdSeconds > 0.08) {
+        opt.holdSeconds *= 0.7;
+        opt.tailSeconds *= 0.7;
+        changed = true;
+      } else {
+        const unsigned effRate = opt.sampleRate / static_cast<unsigned>(std::max(1, opt.decimationFactor));
+        for (unsigned nextRate : kRateLadder) {
+          if (nextRate < effRate) {
+            opt.sampleRate = nextRate;
+            opt.decimationFactor = 1;
+            opt.loopStartSamples = -1;
+            opt.loopEndSamples = 0;
+            changed = true;
+            break;
+          }
         }
       }
     }
@@ -1943,6 +2259,39 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
     const std::size_t i = item.rowIndex;
     if (i >= result.bank.articulations.size() || i >= result.bank.genesisPatches.size()) continue;
     const config::GenesisPatch& voice = result.bank.genesisPatches[i];
+
+    if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone ||
+        item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
+      if (voice.kind != config::GenesisVoiceKind::PsgTone &&
+          voice.kind != config::GenesisVoiceKind::PsgNoise) {
+        continue;
+      }
+      PsgBakeOptions psgOpt = item.psgOptions;
+      if (psgOpt.targetDriverId.empty()) psgOpt.targetDriverId = plan.targetDriverId;
+      FmBakeResult psgBaked = bakePsgVoiceToSample(item.sourceKind, psgOpt);
+      result.totalBrrBytes += psgBaked.brrBytes;
+      result.totalSpuBytes += psgBaked.spuBytes;
+      play::AkaoArticulation& art = result.bank.articulations[i];
+      art.unityKey = psgBaked.rootKey;
+      art.fineTuneCents = psgBaked.fineTuneCents;
+      art.storedRateHz = psgBaked.sampleRate;
+      art.sourceBrrBytes = psgBaked.brrBytes;
+      ensureNonZeroAdsr(art);
+      play::AkaoBank::SourcePcm sourcePcm;
+      sourcePcm.pcm = std::move(psgBaked.pcm);
+      sourcePcm.sampleRate = psgBaked.sampleRate;
+      sourcePcm.rootKey = psgBaked.rootKey;
+      sourcePcm.tuneCents = psgBaked.fineTuneCents;
+      sourcePcm.looped = psgBaked.looped;
+      sourcePcm.loopStart = psgBaked.loopStart;
+      sourcePcm.loopEnd = psgBaked.loopEnd;
+      result.bank.sourcePcm[i] = std::move(sourcePcm);
+      result.bank.genesisPatches[i].kind = config::GenesisVoiceKind::Dac;
+      result.bank.genesisPatches[i].hasFm = false;
+      result.bank.genesisPatches[i].sourceChannel = -1;
+      continue;
+    }
+
     if (voice.kind != config::GenesisVoiceKind::Fm || !voice.hasFm) continue;
 
     FmBakeOptions bakeOptions = item.options;

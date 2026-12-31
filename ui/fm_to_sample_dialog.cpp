@@ -1,5 +1,6 @@
 #include "fm_to_sample_dialog.h"
 
+#include "akseq/chip/snes_noise.h"
 #include "akseq/loc/loc.h"
 #include "dialog_chrome.h"
 
@@ -9,6 +10,7 @@
 #include <QDoubleSpinBox>
 #include <QFrame>
 #include <QGridLayout>
+#include <QGroupBox>
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -20,6 +22,7 @@
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QSpinBox>
+#include <QStackedWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QVBoxLayout>
@@ -46,13 +49,30 @@ using namespace akseq::codec::genesis;
 
 [[nodiscard]] QString loopModeShortLabel(FmLoopMode mode) {
   switch (mode) {
-    case FmLoopMode::TrimmedSingleCycle: return locText("fm2smp.mode.trimShort");
-    case FmLoopMode::AttackPlusShortLoop: return locText("fm2smp.mode.attackShort");
+    case FmLoopMode::TrimmedSingleCycle: return locText("fm2smp.mode.shortShort");
+    case FmLoopMode::AttackPlusShortLoop: return locText("fm2smp.mode.shortShort");
     case FmLoopMode::PhaseCycleLoop: return locText("fm2smp.mode.phaseShort");
     case FmLoopMode::ShortLoopWithPhaseEnvelope: return locText("fm2smp.mode.phaseEnvShort");
     case FmLoopMode::OneShot: return locText("fm2smp.mode.oneShotShort");
   }
   return QStringLiteral("?");
+}
+
+[[nodiscard]] QString itemModeShortLabel(const FmInstrumentBakePlan& item) {
+  if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone) {
+    return locText("fm2smp.psg.toneShort");
+  }
+  if (item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
+    if (item.psgOptions.useHardwareNoiseGenerator ||
+        item.psgOptions.noiseMode == PsgNoiseConvertMode::HardwareNoiseGenerator) {
+      return locText("fm2smp.psg.noiseHwShort");
+    }
+    if (item.psgOptions.noiseMode == PsgNoiseConvertMode::ToneSample) {
+      return locText("fm2smp.psg.noiseToneShort");
+    }
+    return locText("fm2smp.psg.noiseSampleShort");
+  }
+  return loopModeShortLabel(item.options.loopMode);
 }
 
 struct ChordPresetEntry {
@@ -138,10 +158,12 @@ void setComboByUIntData(QComboBox* combo, unsigned value) {
 std::uint32_t nonFmBankBytes(const akseq::play::AkaoBank& bank, std::string_view targetDriverId) {
   std::uint32_t total = 0;
   for (std::size_t i = 0; i < bank.articulations.size(); ++i) {
-    const bool isFm = i < bank.genesisPatches.size() &&
-                      bank.genesisPatches[i].kind == akseq::config::GenesisVoiceKind::Fm &&
-                      bank.genesisPatches[i].hasFm;
-    if (isFm) continue;
+    const bool managedInPlan = i < bank.genesisPatches.size() &&
+                               ((bank.genesisPatches[i].kind == akseq::config::GenesisVoiceKind::Fm &&
+                                 bank.genesisPatches[i].hasFm) ||
+                                bank.genesisPatches[i].kind == akseq::config::GenesisVoiceKind::PsgTone ||
+                                bank.genesisPatches[i].kind == akseq::config::GenesisVoiceKind::PsgNoise);
+    if (managedInPlan) continue;
     const std::size_t len = i < bank.sourcePcm.size() ? bank.sourcePcm[i].pcm.size() : 0u;
     if (len == 0u) continue;
     if (isSnesDriverId(targetDriverId)) {
@@ -232,8 +254,8 @@ class FmWaveformPreviewWidget final : public QWidget {
     update();
   }
 
-  std::function<void(double ms)> onLoopStartDraggedMs;
-  std::function<void(double ms)> onLoopEndDraggedMs;
+  std::function<void(int samples)> onLoopStartDraggedSample;
+  std::function<void(int samples)> onLoopEndDraggedSample;
 
  protected:
   void paintEvent(QPaintEvent* /*event*/) override {
@@ -388,15 +410,14 @@ class FmWaveformPreviewWidget final : public QWidget {
   enum class DragTarget { None, Start, End };
 
   void emitDragMs(double xPos) {
-    if (!hasData_ || pcm_.empty() || sampleRate_ == 0u) return;
+    if (!hasData_ || pcm_.empty()) return;
     const double innerW = std::max(1.0, static_cast<double>(width() - 12));
     const double frac = std::clamp((xPos - 6.0) / innerW, 0.0, 1.0);
-    const double totalMs = (static_cast<double>(pcm_.size()) / static_cast<double>(sampleRate_)) * 1000.0;
-    const double ms = std::clamp(frac * std::max(totalMs, 250.0), 0.0, 1500.0);
+    const int smp = static_cast<int>(std::lround(frac * static_cast<double>(pcm_.size())));
     if (dragTarget_ == DragTarget::End) {
-      if (onLoopEndDraggedMs) onLoopEndDraggedMs(ms);
+      if (onLoopEndDraggedSample) onLoopEndDraggedSample(smp);
     } else if (dragTarget_ == DragTarget::Start) {
-      if (onLoopStartDraggedMs) onLoopStartDraggedMs(ms);
+      if (onLoopStartDraggedSample) onLoopStartDraggedSample(smp);
     }
   }
 
@@ -569,22 +590,35 @@ void FmToSampleDialog::buildUi() {
   right->addWidget(instAnalysisLabel_);
 
   waveform_ = new FmWaveformPreviewWidget(theme_, rightFrame);
-  waveform_->onLoopStartDraggedMs = [this](double ms) {
-    if (syncLock_ || selectedIndex_ < 0) return;
-    QSignalBlocker b1(loopPosSpin_);
-    QSignalBlocker b2(loopPosSlider_);
-    loopPosSpin_->setValue(ms);
-    loopPosSlider_->setValue(static_cast<int>(std::lround(ms)));
+  waveform_->onLoopStartDraggedSample = [this](int smp) {
+    if (syncLock_ || selectedIndex_ < 0 || selectedIndex_ >= static_cast<int>(cachedBakes_.size())) return;
+    const auto& baked = cachedBakes_[static_cast<std::size_t>(selectedIndex_)];
+    const auto& item = plan_.items[static_cast<std::size_t>(selectedIndex_)];
+    if (item.sourceKind != GenesisInstrumentSourceKind::Fm) return;
+    const int baseOffset = (item.options.trimStart && baked.untrimmedLoopStart > 0u)
+                               ? static_cast<int>(baked.untrimmedLoopStart)
+                               : 0;
+    const int absSmp = std::clamp(baseOffset + smp, 0, loopStartSpin_->maximum());
+    QSignalBlocker b1(loopStartSpin_);
+    QSignalBlocker b2(loopStartSlider_);
+    loopStartSpin_->setValue(absSmp);
+    loopStartSlider_->setValue(absSmp);
     readControlsIntoItem(selectedIndex_);
   };
-  waveform_->onLoopEndDraggedMs = [this](double ms) {
-    if (syncLock_ || selectedIndex_ < 0) return;
-    const double minEnd = loopPosSpin_->value() + 0.5;
-    const double clamped = std::clamp(std::max(ms, minEnd), 0.0, 1500.0);
+  waveform_->onLoopEndDraggedSample = [this](int smp) {
+    if (syncLock_ || selectedIndex_ < 0 || selectedIndex_ >= static_cast<int>(cachedBakes_.size())) return;
+    const auto& baked = cachedBakes_[static_cast<std::size_t>(selectedIndex_)];
+    const auto& item = plan_.items[static_cast<std::size_t>(selectedIndex_)];
+    if (item.sourceKind != GenesisInstrumentSourceKind::Fm) return;
+    const int baseOffset = (item.options.trimStart && baked.untrimmedLoopStart > 0u)
+                               ? static_cast<int>(baked.untrimmedLoopStart)
+                               : 0;
+    const int minEnd = loopStartSpin_->value() + 8;
+    const int absSmp = std::clamp(std::max(baseOffset + smp, minEnd), 0, loopEndSpin_->maximum());
     QSignalBlocker b1(loopEndSpin_);
     QSignalBlocker b2(loopEndSlider_);
-    loopEndSpin_->setValue(clamped);
-    loopEndSlider_->setValue(static_cast<int>(std::lround(clamped)));
+    loopEndSpin_->setValue(absSmp);
+    loopEndSlider_->setValue(absSmp);
     readControlsIntoItem(selectedIndex_);
   };
   right->addWidget(waveform_);
@@ -601,14 +635,19 @@ void FmToSampleDialog::buildUi() {
     if (selectedIndex_ < 0 || selectedIndex_ >= static_cast<int>(plan_.items.size())) return;
     if (auditionOriginal_) {
       const auto& item = plan_.items[static_cast<std::size_t>(selectedIndex_)];
-      auditionOriginal_(item.rowIndex, item.options.key, item.options.chordIntervals);
+      auditionOriginal_(item.rowIndex,
+                        item.sourceKind == GenesisInstrumentSourceKind::Fm ? item.options.key : item.suggestedRootKey,
+                        item.options.chordIntervals);
     }
   });
   connect(playConvBtn_, &QPushButton::clicked, this, [this]() {
     if (selectedIndex_ < 0 || selectedIndex_ >= static_cast<int>(cachedBakes_.size())) return;
     if (auditionConverted_) {
       const auto& item = plan_.items[static_cast<std::size_t>(selectedIndex_)];
-      auditionConverted_(cachedBakes_[static_cast<std::size_t>(selectedIndex_)], item.options.key);
+      const int key = item.sourceKind == GenesisInstrumentSourceKind::Fm
+                          ? item.options.key
+                          : cachedBakes_[static_cast<std::size_t>(selectedIndex_)].rootKey;
+      auditionConverted_(cachedBakes_[static_cast<std::size_t>(selectedIndex_)], key);
     }
   });
   connect(stopBtn_, &QPushButton::clicked, this, [this]() {
@@ -619,179 +658,207 @@ void FmToSampleDialog::buildUi() {
   statsRow->addWidget(stopBtn_);
   right->addLayout(statsRow);
 
-  // Compact parameter grid
-  auto* grid = new QGridLayout();
-  grid->setHorizontalSpacing(10);
-  grid->setVerticalSpacing(5);
-
   const auto onAnyChange = [this]() {
     if (!syncLock_ && selectedIndex_ >= 0) readControlsIntoItem(selectedIndex_);
   };
 
-  // Row 0: Loop Mode + Loop Cycles
-  grid->addWidget(new QLabel(locText("fm2smp.loopMode"), rightFrame), 0, 0);
-  loopModeCombo_ = new QComboBox(rightFrame);
-  loopModeCombo_->addItem(locText("fm2smp.mode.trim"), static_cast<int>(FmLoopMode::TrimmedSingleCycle));
-  loopModeCombo_->addItem(locText("fm2smp.mode.attack"), static_cast<int>(FmLoopMode::AttackPlusShortLoop));
-  loopModeCombo_->addItem(locText("fm2smp.mode.phase"), static_cast<int>(FmLoopMode::PhaseCycleLoop));
-  loopModeCombo_->addItem(locText("fm2smp.mode.phaseEnv"), static_cast<int>(FmLoopMode::ShortLoopWithPhaseEnvelope));
-  loopModeCombo_->addItem(locText("fm2smp.mode.oneShot"), static_cast<int>(FmLoopMode::OneShot));
-  connect(loopModeCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [onAnyChange](int) { onAnyChange(); });
-  grid->addWidget(loopModeCombo_, 0, 1);
+  controlsStack_ = new QStackedWidget(rightFrame);
 
-  grid->addWidget(new QLabel(locText("fm2smp.loopCycles"), rightFrame), 0, 2);
-  auto* cycleRow = new QHBoxLayout();
-  cycleRow->setSpacing(6);
-  loopCyclesSpin_ = new QSpinBox(rightFrame);
-  loopCyclesSpin_->setRange(1, 16);
-  connect(loopCyclesSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) {
-    if (syncLock_ || selectedIndex_ < 0) return;
-    {
-      QSignalBlocker b1(loopEndSpin_);
-      QSignalBlocker b2(loopEndSlider_);
-      loopEndSpin_->setValue(0.0);
-      loopEndSlider_->setValue(0);
-    }
-    readControlsIntoItem(selectedIndex_);
-  });
-  cycleRow->addWidget(loopCyclesSpin_);
-  cycleRow->addWidget(new QLabel(locText("fm2smp.crossfade"), rightFrame));
-  crossfadeSpin_ = new QSpinBox(rightFrame);
-  crossfadeSpin_->setRange(0, 64);
-  crossfadeSpin_->setSuffix(QStringLiteral(" smp"));
-  connect(crossfadeSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [onAnyChange](int) { onAnyChange(); });
-  cycleRow->addWidget(crossfadeSpin_);
-  grid->addLayout(cycleRow, 0, 3);
+  // =========================================================================
+  // Page 0: FM Controls
+  // =========================================================================
+  auto* fmPage = new QWidget(controlsStack_);
+  auto* fmVbox = new QVBoxLayout(fmPage);
+  fmVbox->setContentsMargins(0, 0, 0, 0);
+  fmVbox->setSpacing(6);
 
-  // Row 1: Loop Start (ms) + Auto Short / Long Loop buttons
-  grid->addWidget(new QLabel(locText("fm2smp.loopStart"), rightFrame), 1, 0);
-  auto* posRow = new QHBoxLayout();
-  posRow->setSpacing(6);
-  loopPosSlider_ = new QSlider(Qt::Horizontal, rightFrame);
-  loopPosSlider_->setRange(0, 1500);
-  loopPosSpin_ = new QDoubleSpinBox(rightFrame);
-  loopPosSpin_->setRange(0.0, 1500.0);
-  loopPosSpin_->setDecimals(1);
-  loopPosSpin_->setSuffix(QStringLiteral(" ms"));
-  loopPosSpin_->setMinimumWidth(86);
-  connect(loopPosSlider_, &QSlider::valueChanged, this, [this](int val) {
+  // Equal-width Loop Start / Loop End bar grid
+  auto* loopGrid = new QGridLayout();
+  loopGrid->setHorizontalSpacing(8);
+  loopGrid->setVerticalSpacing(5);
+
+  auto* startLabel = new QLabel(locText("fm2smp.loopStart"), fmPage);
+  auto* endLabel = new QLabel(locText("fm2smp.loopEnd"), fmPage);
+  const int lblW = std::max(startLabel->sizeHint().width(), endLabel->sizeHint().width()) + 4;
+  startLabel->setMinimumWidth(lblW);
+  endLabel->setMinimumWidth(lblW);
+
+  loopStartSlider_ = new QSlider(Qt::Horizontal, fmPage);
+  loopStartSlider_->setRange(0, 65536);
+  loopStartSpin_ = new QSpinBox(fmPage);
+  loopStartSpin_->setRange(0, 65536);
+  loopStartSpin_->setSingleStep(16);
+  loopStartSpin_->setSuffix(QStringLiteral(" smp"));
+  loopStartSpin_->setMinimumWidth(94);
+
+  trimBeforeCheck_ = new QCheckBox(locText("fm2smp.trimBefore"), fmPage);
+  trimAfterCheck_ = new QCheckBox(locText("fm2smp.trimAfter"), fmPage);
+  trimAfterCheck_->setChecked(true);
+  const int chkW = std::max(trimBeforeCheck_->sizeHint().width(), trimAfterCheck_->sizeHint().width()) + 4;
+  trimBeforeCheck_->setMinimumWidth(chkW);
+  trimAfterCheck_->setMinimumWidth(chkW);
+
+  autoShortBtn_ = new QPushButton(locText("fm2smp.autoShortLoop"), fmPage);
+  autoLongBtn_ = new QPushButton(locText("fm2smp.autoLongLoop"), fmPage);
+  const int autoBtnW = std::max({autoShortBtn_->sizeHint().width(), autoLongBtn_->sizeHint().width(), 120});
+  autoShortBtn_->setMinimumWidth(autoBtnW);
+  autoLongBtn_->setMinimumWidth(autoBtnW);
+
+  loopEndSlider_ = new QSlider(Qt::Horizontal, fmPage);
+  loopEndSlider_->setRange(0, 65536);
+  loopEndSpin_ = new QSpinBox(fmPage);
+  loopEndSpin_->setRange(0, 65536);
+  loopEndSpin_->setSingleStep(16);
+  loopEndSpin_->setSuffix(QStringLiteral(" smp"));
+  loopEndSpin_->setSpecialValueText(locText("fm2smp.loopEndAuto"));
+  loopEndSpin_->setMinimumWidth(94);
+
+  connect(loopStartSlider_, &QSlider::valueChanged, this, [this](int val) {
     if (syncLock_) return;
-    QSignalBlocker b(loopPosSpin_);
-    loopPosSpin_->setValue(static_cast<double>(val));
+    QSignalBlocker b(loopStartSpin_);
+    loopStartSpin_->setValue(val);
     if (selectedIndex_ >= 0) readControlsIntoItem(selectedIndex_);
   });
-  connect(loopPosSpin_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double val) {
+  connect(loopStartSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int val) {
     if (syncLock_) return;
-    QSignalBlocker b(loopPosSlider_);
-    loopPosSlider_->setValue(static_cast<int>(std::lround(val)));
+    QSignalBlocker b(loopStartSlider_);
+    loopStartSlider_->setValue(val);
     if (selectedIndex_ >= 0) readControlsIntoItem(selectedIndex_);
   });
-  posRow->addWidget(loopPosSlider_, 1);
-  posRow->addWidget(loopPosSpin_);
-  autoShortBtn_ = new QPushButton(locText("fm2smp.autoShortLoop"), rightFrame);
-  autoLongBtn_ = new QPushButton(locText("fm2smp.autoLongLoop"), rightFrame);
+  connect(loopEndSlider_, &QSlider::valueChanged, this, [this](int val) {
+    if (syncLock_) return;
+    QSignalBlocker b(loopEndSpin_);
+    loopEndSpin_->setValue(val);
+    if (selectedIndex_ >= 0) readControlsIntoItem(selectedIndex_);
+  });
+  connect(loopEndSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int val) {
+    if (syncLock_) return;
+    QSignalBlocker b(loopEndSlider_);
+    loopEndSlider_->setValue(val);
+    if (selectedIndex_ >= 0) readControlsIntoItem(selectedIndex_);
+  });
+  connect(trimBeforeCheck_, &QCheckBox::toggled, this, [onAnyChange](bool) { onAnyChange(); });
+  connect(trimAfterCheck_, &QCheckBox::toggled, this, [onAnyChange](bool) { onAnyChange(); });
   connect(autoShortBtn_, &QPushButton::clicked, this, [this]() {
     onAutoFindLoop(FmAutoLoopKind::ShortLoop);
   });
   connect(autoLongBtn_, &QPushButton::clicked, this, [this]() {
     onAutoFindLoop(FmAutoLoopKind::LongLoop);
   });
-  posRow->addWidget(autoShortBtn_);
-  posRow->addWidget(autoLongBtn_);
-  grid->addLayout(posRow, 1, 1, 1, 3);
 
-  // Row 2: Loop End (ms) + Trim End checkbox
-  grid->addWidget(new QLabel(locText("fm2smp.loopEnd"), rightFrame), 2, 0);
-  auto* endRow = new QHBoxLayout();
-  endRow->setSpacing(6);
-  loopEndSlider_ = new QSlider(Qt::Horizontal, rightFrame);
-  loopEndSlider_->setRange(0, 1500);
-  loopEndSpin_ = new QDoubleSpinBox(rightFrame);
-  loopEndSpin_->setRange(0.0, 1500.0);
-  loopEndSpin_->setDecimals(1);
-  loopEndSpin_->setSuffix(QStringLiteral(" ms"));
-  loopEndSpin_->setSpecialValueText(locText("fm2smp.loopEndAuto"));
-  loopEndSpin_->setMinimumWidth(86);
-  connect(loopEndSlider_, &QSlider::valueChanged, this, [this](int val) {
-    if (syncLock_) return;
-    QSignalBlocker b(loopEndSpin_);
-    loopEndSpin_->setValue(static_cast<double>(val));
-    if (selectedIndex_ >= 0) readControlsIntoItem(selectedIndex_);
-  });
-  connect(loopEndSpin_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double val) {
-    if (syncLock_) return;
-    QSignalBlocker b(loopEndSlider_);
-    loopEndSlider_->setValue(static_cast<int>(std::lround(val)));
-    if (selectedIndex_ >= 0) readControlsIntoItem(selectedIndex_);
-  });
-  endRow->addWidget(loopEndSlider_, 1);
-  endRow->addWidget(loopEndSpin_);
-  trimEndCheck_ = new QCheckBox(locText("fm2smp.trimEnd"), rightFrame);
-  trimEndCheck_->setChecked(true);
-  connect(trimEndCheck_, &QCheckBox::toggled, this, [onAnyChange](bool) { onAnyChange(); });
-  endRow->addWidget(trimEndCheck_);
-  grid->addLayout(endRow, 2, 1, 1, 3);
+  loopGrid->addWidget(startLabel, 0, 0);
+  loopGrid->addWidget(loopStartSlider_, 0, 1);
+  loopGrid->addWidget(loopStartSpin_, 0, 2);
+  loopGrid->addWidget(trimBeforeCheck_, 0, 3);
+  loopGrid->addWidget(autoShortBtn_, 0, 4);
 
-  // Row 3: Base Rate + Decimation
-  grid->addWidget(new QLabel(locText("fm2smp.baseRate"), rightFrame), 3, 0);
-  baseRateCombo_ = new QComboBox(rightFrame);
+  loopGrid->addWidget(endLabel, 1, 0);
+  loopGrid->addWidget(loopEndSlider_, 1, 1);
+  loopGrid->addWidget(loopEndSpin_, 1, 2);
+  loopGrid->addWidget(trimAfterCheck_, 1, 3);
+  loopGrid->addWidget(autoLongBtn_, 1, 4);
+  loopGrid->setColumnStretch(1, 1);
+  fmVbox->addLayout(loopGrid);
+
+  // Compact parameter grid
+  auto* grid = new QGridLayout();
+  grid->setHorizontalSpacing(10);
+  grid->setVerticalSpacing(5);
+
+  // Row 0: Loop Mode + Loop Cycles + Crossfade
+  grid->addWidget(new QLabel(locText("fm2smp.loopMode"), fmPage), 0, 0);
+  loopModeCombo_ = new QComboBox(fmPage);
+  loopModeCombo_->addItem(locText("fm2smp.mode.short"), static_cast<int>(FmLoopMode::AttackPlusShortLoop));
+  loopModeCombo_->addItem(locText("fm2smp.mode.phase"), static_cast<int>(FmLoopMode::PhaseCycleLoop));
+  loopModeCombo_->addItem(locText("fm2smp.mode.phaseEnv"), static_cast<int>(FmLoopMode::ShortLoopWithPhaseEnvelope));
+  loopModeCombo_->addItem(locText("fm2smp.mode.oneShot"), static_cast<int>(FmLoopMode::OneShot));
+  connect(loopModeCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [onAnyChange](int) { onAnyChange(); });
+  grid->addWidget(loopModeCombo_, 0, 1);
+
+  grid->addWidget(new QLabel(locText("fm2smp.loopCycles"), fmPage), 0, 2);
+  auto* cycleRow = new QHBoxLayout();
+  cycleRow->setSpacing(6);
+  loopCyclesSpin_ = new QSpinBox(fmPage);
+  loopCyclesSpin_->setRange(1, 16);
+  connect(loopCyclesSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) {
+    if (syncLock_ || selectedIndex_ < 0) return;
+    {
+      QSignalBlocker b1(loopEndSpin_);
+      QSignalBlocker b2(loopEndSlider_);
+      loopEndSpin_->setValue(0);
+      loopEndSlider_->setValue(0);
+    }
+    readControlsIntoItem(selectedIndex_);
+  });
+  cycleRow->addWidget(loopCyclesSpin_);
+  cycleRow->addWidget(new QLabel(locText("fm2smp.crossfade"), fmPage));
+  crossfadeSpin_ = new QSpinBox(fmPage);
+  crossfadeSpin_->setRange(0, 64);
+  crossfadeSpin_->setSuffix(QStringLiteral(" smp"));
+  connect(crossfadeSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [onAnyChange](int) { onAnyChange(); });
+  cycleRow->addWidget(crossfadeSpin_);
+  grid->addLayout(cycleRow, 0, 3);
+
+  // Row 1: Base Rate + Decimation
+  grid->addWidget(new QLabel(locText("fm2smp.baseRate"), fmPage), 1, 0);
+  baseRateCombo_ = new QComboBox(fmPage);
   for (unsigned r : kBaseRates) {
     baseRateCombo_->addItem(QStringLiteral("%1 Hz").arg(r), r);
   }
   connect(baseRateCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [onAnyChange](int) { onAnyChange(); });
-  grid->addWidget(baseRateCombo_, 3, 1);
+  grid->addWidget(baseRateCombo_, 1, 1);
 
-  grid->addWidget(new QLabel(locText("fm2smp.decimation"), rightFrame), 3, 2);
+  grid->addWidget(new QLabel(locText("fm2smp.decimation"), fmPage), 1, 2);
   auto* decimRow = new QHBoxLayout();
   decimRow->setSpacing(6);
-  decimationCombo_ = new QComboBox(rightFrame);
+  decimationCombo_ = new QComboBox(fmPage);
   for (int d = 1; d <= 4; ++d) decimationCombo_->addItem(QStringLiteral("%1x").arg(d), d);
   connect(decimationCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [onAnyChange](int) { onAnyChange(); });
   decimRow->addWidget(decimationCombo_);
-  effRateLabel_ = new QLabel(rightFrame);
+  effRateLabel_ = new QLabel(fmPage);
   decimRow->addWidget(effRateLabel_, 1);
-  grid->addLayout(decimRow, 3, 3);
+  grid->addLayout(decimRow, 1, 3);
 
-  // Row 4: Oversample + Block Align
-  grid->addWidget(new QLabel(locText("fm2smp.oversample"), rightFrame), 4, 0);
-  oversampleCombo_ = new QComboBox(rightFrame);
+  // Row 2: Oversample + Block Align
+  grid->addWidget(new QLabel(locText("fm2smp.oversample"), fmPage), 2, 0);
+  oversampleCombo_ = new QComboBox(fmPage);
   for (int os : kOversampleOptions) oversampleCombo_->addItem(QStringLiteral("%1x").arg(os), os);
   connect(oversampleCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [onAnyChange](int) { onAnyChange(); });
-  grid->addWidget(oversampleCombo_, 4, 1);
+  grid->addWidget(oversampleCombo_, 2, 1);
 
-  grid->addWidget(new QLabel(locText("fm2smp.blockAlign"), rightFrame), 4, 2);
-  blockAlignCombo_ = new QComboBox(rightFrame);
+  grid->addWidget(new QLabel(locText("fm2smp.blockAlign"), fmPage), 2, 2);
+  blockAlignCombo_ = new QComboBox(fmPage);
   blockAlignCombo_->addItem(locText("fm2smp.align.auto"), static_cast<int>(FmBlockAlignTarget::Auto));
   blockAlignCombo_->addItem(locText("fm2smp.align.brr"), static_cast<int>(FmBlockAlignTarget::SnesBrr16));
   blockAlignCombo_->addItem(locText("fm2smp.align.spu"), static_cast<int>(FmBlockAlignTarget::PsxSpu28));
   blockAlignCombo_->addItem(locText("fm2smp.align.none"), static_cast<int>(FmBlockAlignTarget::None));
   connect(blockAlignCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [onAnyChange](int) { onAnyChange(); });
-  grid->addWidget(blockAlignCombo_, 4, 3);
+  grid->addWidget(blockAlignCombo_, 2, 3);
 
-  // Row 5: Detune Handling + Max Phase Cycle
-  grid->addWidget(new QLabel(locText("fm2smp.detuneMode"), rightFrame), 5, 0);
-  detuneModeCombo_ = new QComboBox(rightFrame);
+  // Row 3: Detune Handling + Max Phase Cycle
+  grid->addWidget(new QLabel(locText("fm2smp.detuneMode"), fmPage), 3, 0);
+  detuneModeCombo_ = new QComboBox(fmPage);
   detuneModeCombo_->addItem(locText("fm2smp.detune.strip"), static_cast<int>(FmDetuneMode::StripForCleanLoop));
   detuneModeCombo_->addItem(locText("fm2smp.detune.record"), static_cast<int>(FmDetuneMode::RecordPhaseCycle));
   detuneModeCombo_->addItem(locText("fm2smp.detune.mimic"), static_cast<int>(FmDetuneMode::MimicWithVolumeEnvelope));
   detuneModeCombo_->addItem(locText("fm2smp.detune.raw"), static_cast<int>(FmDetuneMode::KeepRaw));
   connect(detuneModeCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [onAnyChange](int) { onAnyChange(); });
-  grid->addWidget(detuneModeCombo_, 5, 1);
+  grid->addWidget(detuneModeCombo_, 3, 1);
 
-  grid->addWidget(new QLabel(locText("fm2smp.maxPhase"), rightFrame), 5, 2);
-  maxPhaseSpin_ = new QSpinBox(rightFrame);
+  grid->addWidget(new QLabel(locText("fm2smp.maxPhase"), fmPage), 3, 2);
+  maxPhaseSpin_ = new QSpinBox(fmPage);
   maxPhaseSpin_->setRange(50, 1500);
   maxPhaseSpin_->setSingleStep(25);
   maxPhaseSpin_->setSuffix(QStringLiteral(" ms"));
   connect(maxPhaseSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [onAnyChange](int) { onAnyChange(); });
-  grid->addWidget(maxPhaseSpin_, 5, 3);
+  grid->addWidget(maxPhaseSpin_, 3, 3);
 
-  // Row 6: ADSR & normalization flags
+  // Row 4: ADSR & normalization flags
   auto* flagRow = new QHBoxLayout();
   flagRow->setSpacing(12);
-  matchAdsrCheck_ = new QCheckBox(locText("fm2smp.matchAdsr"), rightFrame);
-  flattenCarrierCheck_ = new QCheckBox(locText("fm2smp.flattenCarrier"), rightFrame);
-  normalizeCheck_ = new QCheckBox(locText("fm2smp.normalize"), rightFrame);
+  matchAdsrCheck_ = new QCheckBox(locText("fm2smp.matchAdsr"), fmPage);
+  flattenCarrierCheck_ = new QCheckBox(locText("fm2smp.flattenCarrier"), fmPage);
+  normalizeCheck_ = new QCheckBox(locText("fm2smp.normalize"), fmPage);
   connect(matchAdsrCheck_, &QCheckBox::toggled, this, [onAnyChange](bool) { onAnyChange(); });
   connect(flattenCarrierCheck_, &QCheckBox::toggled, this, [onAnyChange](bool) { onAnyChange(); });
   connect(normalizeCheck_, &QCheckBox::toggled, this, [onAnyChange](bool) { onAnyChange(); });
@@ -799,11 +866,11 @@ void FmToSampleDialog::buildUi() {
   flagRow->addWidget(flattenCarrierCheck_);
   flagRow->addWidget(normalizeCheck_);
   flagRow->addStretch(1);
-  grid->addLayout(flagRow, 6, 0, 1, 4);
+  grid->addLayout(flagRow, 4, 0, 1, 4);
 
-  // Row 7: Chord sampling
-  grid->addWidget(new QLabel(locText("fm2smp.chordPreset"), rightFrame), 7, 0);
-  chordPresetCombo_ = new QComboBox(rightFrame);
+  // Row 5: Chord sampling
+  grid->addWidget(new QLabel(locText("fm2smp.chordPreset"), fmPage), 5, 0);
+  chordPresetCombo_ = new QComboBox(fmPage);
   for (const auto& entry : kChordPresets) {
     chordPresetCombo_->addItem(locText(entry.key), QString::fromLatin1(entry.intervals));
   }
@@ -816,32 +883,153 @@ void FmToSampleDialog::buildUi() {
       if (selectedIndex_ >= 0) readControlsIntoItem(selectedIndex_);
     }
   });
-  grid->addWidget(chordPresetCombo_, 7, 1);
+  grid->addWidget(chordPresetCombo_, 5, 1);
 
-  grid->addWidget(new QLabel(locText("fm2smp.chordIntervals"), rightFrame), 7, 2);
+  grid->addWidget(new QLabel(locText("fm2smp.chordIntervals"), fmPage), 5, 2);
   auto* chordRow = new QHBoxLayout();
   chordRow->setSpacing(6);
-  chordIntervalsEdit_ = new QLineEdit(rightFrame);
+  chordIntervalsEdit_ = new QLineEdit(fmPage);
   chordIntervalsEdit_->setPlaceholderText(QStringLiteral("0, 4, 7"));
   connect(chordIntervalsEdit_, &QLineEdit::editingFinished, this, [this]() {
     if (syncLock_ || selectedIndex_ < 0) return;
     readControlsIntoItem(selectedIndex_);
   });
   chordRow->addWidget(chordIntervalsEdit_, 1);
-  chordRow->addWidget(new QLabel(locText("fm2smp.rootKey"), rightFrame));
-  rootKeySpin_ = new QSpinBox(rightFrame);
+  chordRow->addWidget(new QLabel(locText("fm2smp.rootKey"), fmPage));
+  rootKeySpin_ = new QSpinBox(fmPage);
   rootKeySpin_->setRange(24, 96);
   connect(rootKeySpin_, qOverload<int>(&QSpinBox::valueChanged), this, [onAnyChange](int) { onAnyChange(); });
   chordRow->addWidget(rootKeySpin_);
-  grid->addLayout(chordRow, 7, 3);
+  grid->addLayout(chordRow, 5, 3);
 
   grid->setColumnStretch(1, 1);
   grid->setColumnStretch(3, 1);
-  right->addLayout(grid);
+  fmVbox->addLayout(grid);
 
-  chordCostLabel_ = new QLabel(rightFrame);
+  chordCostLabel_ = new QLabel(fmPage);
   chordCostLabel_->setWordWrap(true);
-  right->addWidget(chordCostLabel_);
+  fmVbox->addWidget(chordCostLabel_);
+  fmVbox->addStretch(1);
+  controlsStack_->addWidget(fmPage);
+
+  // =========================================================================
+  // Page 1: PSG / PSG Noise Controls
+  // =========================================================================
+  auto* psgPage = new QWidget(controlsStack_);
+  auto* psgVbox = new QVBoxLayout(psgPage);
+  psgVbox->setContentsMargins(0, 4, 0, 0);
+  psgVbox->setSpacing(8);
+
+  auto* psgBox = new QGroupBox(locText("fm2smp.psg.section"), psgPage);
+  auto* psgGrid = new QGridLayout(psgBox);
+  psgGrid->setHorizontalSpacing(10);
+  psgGrid->setVerticalSpacing(8);
+
+  psgNoiseModeLabel_ = new QLabel(locText("fm2smp.psg.noiseMode"), psgBox);
+  psgNoiseModeCombo_ = new QComboBox(psgBox);
+  psgNoiseModeCombo_->addItem(locText("fm2smp.psg.noiseSampled"), static_cast<int>(PsgNoiseConvertMode::SampledLoopedNoise));
+  psgNoiseModeCombo_->addItem(locText("fm2smp.psg.noiseTone"), static_cast<int>(PsgNoiseConvertMode::ToneSample));
+  psgNoiseModeCombo_->addItem(locText("fm2smp.psg.noiseHw"), static_cast<int>(PsgNoiseConvertMode::HardwareNoiseGenerator));
+  connect(psgNoiseModeCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+    if (syncLock_ || selectedIndex_ < 0) return;
+    const auto mode = static_cast<PsgNoiseConvertMode>(psgNoiseModeCombo_->currentData().toInt());
+    QSignalBlocker b(psgHwNoiseCheck_);
+    psgHwNoiseCheck_->setChecked(mode == PsgNoiseConvertMode::HardwareNoiseGenerator);
+    readControlsIntoItem(selectedIndex_);
+  });
+  psgGrid->addWidget(psgNoiseModeLabel_, 0, 0);
+  psgGrid->addWidget(psgNoiseModeCombo_, 0, 1, 1, 3);
+
+  psgHwNoiseCheck_ = new QCheckBox(locText("fm2smp.psg.hwNoiseToggle"), psgBox);
+  connect(psgHwNoiseCheck_, &QCheckBox::toggled, this, [this](bool checked) {
+    if (syncLock_ || selectedIndex_ < 0) return;
+    QSignalBlocker b(psgNoiseModeCombo_);
+    if (checked) {
+      setComboByIntData(psgNoiseModeCombo_, static_cast<int>(PsgNoiseConvertMode::HardwareNoiseGenerator));
+    } else if (static_cast<PsgNoiseConvertMode>(psgNoiseModeCombo_->currentData().toInt()) ==
+               PsgNoiseConvertMode::HardwareNoiseGenerator) {
+      setComboByIntData(psgNoiseModeCombo_, static_cast<int>(PsgNoiseConvertMode::SampledLoopedNoise));
+    }
+    readControlsIntoItem(selectedIndex_);
+  });
+  psgGrid->addWidget(psgHwNoiseCheck_, 1, 0, 1, 4);
+
+  psgHwClockLabel_ = new QLabel(locText("fm2smp.psg.hwNoiseClock"), psgBox);
+  auto* hwClkRow = new QHBoxLayout();
+  hwClkRow->setSpacing(8);
+  psgHwClockSlider_ = new QSlider(Qt::Horizontal, psgBox);
+  psgHwClockSlider_->setRange(0, 31);
+  psgHwClockSpin_ = new QSpinBox(psgBox);
+  psgHwClockSpin_->setRange(0, 31);
+  psgHwClockSpin_->setMinimumWidth(64);
+  psgHwClockHzLabel_ = new QLabel(psgBox);
+  psgHwClockHzLabel_->setMinimumWidth(200);
+  connect(psgHwClockSlider_, &QSlider::valueChanged, this, [this](int val) {
+    if (syncLock_) return;
+    QSignalBlocker b(psgHwClockSpin_);
+    psgHwClockSpin_->setValue(val);
+    if (selectedIndex_ >= 0) readControlsIntoItem(selectedIndex_);
+  });
+  connect(psgHwClockSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int val) {
+    if (syncLock_) return;
+    QSignalBlocker b(psgHwClockSlider_);
+    psgHwClockSlider_->setValue(val);
+    if (selectedIndex_ >= 0) readControlsIntoItem(selectedIndex_);
+  });
+  hwClkRow->addWidget(psgHwClockSlider_, 1);
+  hwClkRow->addWidget(psgHwClockSpin_);
+  hwClkRow->addWidget(psgHwClockHzLabel_);
+  psgGrid->addWidget(psgHwClockLabel_, 2, 0);
+  psgGrid->addLayout(hwClkRow, 2, 1, 1, 3);
+
+  psgNoiseCharLabel_ = new QLabel(locText("fm2smp.psg.noiseType"), psgBox);
+  psgNoiseCharCombo_ = new QComboBox(psgBox);
+  psgNoiseCharCombo_->addItem(locText("fm2smp.psg.noiseWhite"), 0);
+  psgNoiseCharCombo_->addItem(locText("fm2smp.psg.noisePeriodic"), 1);
+  connect(psgNoiseCharCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [onAnyChange](int) { onAnyChange(); });
+  psgGrid->addWidget(psgNoiseCharLabel_, 3, 0);
+  psgGrid->addWidget(psgNoiseCharCombo_, 3, 1);
+
+  psgToneWaveLabel_ = new QLabel(locText("fm2smp.psg.waveform"), psgBox);
+  psgToneWaveCombo_ = new QComboBox(psgBox);
+  psgToneWaveCombo_->addItem(locText("fm2smp.psg.waveSquare50"), static_cast<int>(PsgToneWaveform::Square50));
+  psgToneWaveCombo_->addItem(locText("fm2smp.psg.wavePulse25"), static_cast<int>(PsgToneWaveform::Pulse25));
+  psgToneWaveCombo_->addItem(locText("fm2smp.psg.wavePulse12"), static_cast<int>(PsgToneWaveform::Pulse12));
+  psgToneWaveCombo_->addItem(locText("fm2smp.psg.waveTriangle"), static_cast<int>(PsgToneWaveform::Triangle));
+  connect(psgToneWaveCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [onAnyChange](int) { onAnyChange(); });
+  psgGrid->addWidget(psgToneWaveLabel_, 3, 2);
+  psgGrid->addWidget(psgToneWaveCombo_, 3, 3);
+
+  psgGrid->addWidget(new QLabel(locText("fm2smp.baseRate"), psgBox), 4, 0);
+  psgSampleRateCombo_ = new QComboBox(psgBox);
+  for (unsigned r : kBaseRates) {
+    psgSampleRateCombo_->addItem(QStringLiteral("%1 Hz").arg(r), r);
+  }
+  connect(psgSampleRateCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [onAnyChange](int) { onAnyChange(); });
+  psgGrid->addWidget(psgSampleRateCombo_, 4, 1);
+
+  psgGrid->addWidget(new QLabel(locText("fm2smp.psg.loopLength"), psgBox), 4, 2);
+  psgLoopLenSpin_ = new QSpinBox(psgBox);
+  psgLoopLenSpin_->setRange(16, 4096);
+  psgLoopLenSpin_->setSingleStep(16);
+  psgLoopLenSpin_->setSuffix(QStringLiteral(" smp"));
+  connect(psgLoopLenSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [onAnyChange](int) { onAnyChange(); });
+  psgGrid->addWidget(psgLoopLenSpin_, 4, 3);
+
+  psgGrid->addWidget(new QLabel(locText("fm2smp.psg.gain"), psgBox), 5, 0);
+  psgGainSpin_ = new QSpinBox(psgBox);
+  psgGainSpin_->setRange(5, 100);
+  psgGainSpin_->setSuffix(QStringLiteral(" %"));
+  connect(psgGainSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [onAnyChange](int) { onAnyChange(); });
+  psgGrid->addWidget(psgGainSpin_, 5, 1);
+
+  psgGrid->setColumnStretch(1, 1);
+  psgGrid->setColumnStretch(3, 1);
+  psgVbox->addWidget(psgBox);
+  psgVbox->addStretch(1);
+  controlsStack_->addWidget(psgPage);
+
+  right->addWidget(controlsStack_);
 
   diagnosticLabel_ = new QLabel(rightFrame);
   diagnosticLabel_->setWordWrap(true);
@@ -876,9 +1064,11 @@ void FmToSampleDialog::populateInstrumentTable() {
     auto* idItem = new QTableWidgetItem(QString::number(item.rowIndex + 1u));
     idItem->setTextAlignment(Qt::AlignCenter);
     QString name = QString::fromStdString(item.name);
-    if (item.analysis.hasDetune) name += QStringLiteral(" [DT]");
+    if (item.sourceKind == GenesisInstrumentSourceKind::Fm && item.analysis.hasDetune) {
+      name += QStringLiteral(" [DT]");
+    }
     auto* nameItem = new QTableWidgetItem(name);
-    auto* modeItem = new QTableWidgetItem(loopModeShortLabel(item.options.loopMode));
+    auto* modeItem = new QTableWidgetItem(itemModeShortLabel(item));
     auto* rateItem = new QTableWidgetItem(QStringLiteral("--"));
     auto* sizeItem = new QTableWidgetItem(QStringLiteral("--"));
     sizeItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -902,6 +1092,14 @@ void FmToSampleDialog::rebakeAll() {
 void FmToSampleDialog::rebakeItem(int index) {
   if (index < 0 || index >= static_cast<int>(plan_.items.size())) return;
   auto& item = plan_.items[static_cast<std::size_t>(index)];
+  if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone ||
+      item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
+    PsgBakeOptions psgOpt = item.psgOptions;
+    if (psgOpt.targetDriverId.empty()) psgOpt.targetDriverId = plan_.targetDriverId;
+    cachedBakes_[static_cast<std::size_t>(index)] = bakePsgVoiceToSample(item.sourceKind, psgOpt);
+    updateTableRow(index);
+    return;
+  }
   if (item.rowIndex >= sourceBank_.genesisPatches.size()) return;
   const auto& voice = sourceBank_.genesisPatches[item.rowIndex];
   if (!voice.hasFm) return;
@@ -925,7 +1123,7 @@ void FmToSampleDialog::updateTableRow(int index) {
   const auto& item = plan_.items[static_cast<std::size_t>(index)];
   const auto& baked = cachedBakes_[static_cast<std::size_t>(index)];
   if (auto* modeItem = table_->item(index, 2)) {
-    modeItem->setText(loopModeShortLabel(item.options.loopMode));
+    modeItem->setText(itemModeShortLabel(item));
   }
   if (auto* rateItem = table_->item(index, 3)) {
     rateItem->setText(baked.sampleRate > 0u
@@ -951,22 +1149,100 @@ void FmToSampleDialog::selectItem(int index) {
 void FmToSampleDialog::syncControlsFromItem(int index) {
   if (index < 0 || index >= static_cast<int>(plan_.items.size())) return;
   const auto& item = plan_.items[static_cast<std::size_t>(index)];
-  const auto& opt = item.options;
   syncLock_ = true;
-  setComboByIntData(loopModeCombo_, static_cast<int>(opt.loopMode));
-  const bool canMoveLoop = (opt.loopMode == FmLoopMode::AttackPlusShortLoop ||
-                            opt.loopMode == FmLoopMode::PhaseCycleLoop);
+
+  if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone ||
+      item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
+    controlsStack_->setCurrentIndex(1);
+    const auto& p = item.psgOptions;
+    const bool isNoise = (item.sourceKind == GenesisInstrumentSourceKind::PsgNoise);
+    const bool hwNoise = isNoise && (p.useHardwareNoiseGenerator ||
+                                     p.noiseMode == PsgNoiseConvertMode::HardwareNoiseGenerator);
+    const bool toneSample = !isNoise || p.noiseMode == PsgNoiseConvertMode::ToneSample;
+    const bool sampledNoise = isNoise && !hwNoise && p.noiseMode == PsgNoiseConvertMode::SampledLoopedNoise;
+
+    psgNoiseModeLabel_->setVisible(isNoise);
+    psgNoiseModeCombo_->setVisible(isNoise);
+    psgHwNoiseCheck_->setVisible(isNoise);
+    psgHwClockLabel_->setVisible(isNoise);
+    psgHwClockSlider_->setVisible(isNoise);
+    psgHwClockSpin_->setVisible(isNoise);
+    psgHwClockHzLabel_->setVisible(isNoise);
+    psgNoiseCharLabel_->setVisible(isNoise);
+    psgNoiseCharCombo_->setVisible(isNoise);
+
+    setComboByIntData(psgNoiseModeCombo_, static_cast<int>(p.noiseMode));
+    psgHwNoiseCheck_->setChecked(hwNoise);
+    const int nck = std::clamp(p.hardwareNoiseClock, 0, 31);
+    psgHwClockSlider_->setEnabled(hwNoise);
+    psgHwClockSpin_->setEnabled(hwNoise);
+    psgHwClockSlider_->setValue(nck);
+    psgHwClockSpin_->setValue(nck);
+    const double snesHz = akseq::chip::snesNoiseRateHz(static_cast<std::uint32_t>(nck));
+    const std::uint32_t psxClk = akseq::chip::psxNoiseClockForSnesNck(static_cast<std::uint32_t>(nck));
+    const double psxHz = akseq::chip::psxNoiseRateHz(psxClk);
+    psgHwClockHzLabel_->setText(
+        QStringLiteral("SNES %1 Hz | PS1 %2 Hz")
+            .arg(static_cast<int>(std::lround(snesHz)))
+            .arg(static_cast<int>(std::lround(psxHz))));
+
+    psgNoiseCharCombo_->setEnabled(sampledNoise);
+    psgNoiseCharCombo_->setCurrentIndex(p.periodicNoise ? 1 : 0);
+    psgToneWaveLabel_->setVisible(toneSample);
+    psgToneWaveCombo_->setVisible(toneSample);
+    setComboByIntData(psgToneWaveCombo_, static_cast<int>(p.toneWaveform));
+    psgSampleRateCombo_->setEnabled(!hwNoise);
+    setComboByUIntData(psgSampleRateCombo_, p.sampleRate);
+    psgLoopLenSpin_->setEnabled(!hwNoise);
+    psgLoopLenSpin_->setValue(std::clamp(p.loopLengthSamples, 16, 4096));
+    psgGainSpin_->setEnabled(!hwNoise);
+    psgGainSpin_->setValue(std::clamp(p.gainPercent, 5, 100));
+    syncLock_ = false;
+    return;
+  }
+
+  controlsStack_->setCurrentIndex(0);
+  const auto& opt = item.options;
+  const FmLoopMode uiMode = (opt.loopMode == FmLoopMode::TrimmedSingleCycle)
+                                ? FmLoopMode::AttackPlusShortLoop
+                                : opt.loopMode;
+  setComboByIntData(loopModeCombo_, static_cast<int>(uiMode));
   const bool isLoopedMode = (opt.loopMode != FmLoopMode::OneShot);
-  loopPosSlider_->setEnabled(canMoveLoop);
-  loopPosSpin_->setEnabled(canMoveLoop);
-  loopPosSlider_->setValue(static_cast<int>(std::lround(std::clamp(opt.loopPositionMs, 0.0, 1500.0))));
-  loopPosSpin_->setValue(std::clamp(opt.loopPositionMs, 0.0, 1500.0));
+  const unsigned effRate = std::clamp<unsigned>(
+      opt.sampleRate / static_cast<unsigned>(std::max(1, opt.decimationFactor)), 4000u, 48000u);
+  int maxSamples = 65536;
+  int displayStart = opt.loopStartSamples >= 0
+                         ? opt.loopStartSamples
+                         : static_cast<int>(std::lround(std::max(0.0, opt.loopPositionMs) * 0.001 * effRate));
+  int displayEnd = opt.loopEndSamples;
+  if (index < static_cast<int>(cachedBakes_.size())) {
+    const auto& baked = cachedBakes_[static_cast<std::size_t>(index)];
+    if (baked.untrimmedTotalSamples > 32u) {
+      maxSamples = static_cast<int>(std::max<std::uint32_t>(baked.untrimmedTotalSamples, 2048u));
+    }
+    if (opt.loopStartSamples < 0 && baked.untrimmedTotalSamples > 0u) {
+      displayStart = static_cast<int>(baked.untrimmedLoopStart);
+    }
+  }
+  loopStartSlider_->setRange(0, maxSamples);
+  loopStartSpin_->setRange(0, maxSamples);
+  loopEndSlider_->setRange(0, maxSamples);
+  loopEndSpin_->setRange(0, maxSamples);
+
+  loopStartSlider_->setEnabled(isLoopedMode);
+  loopStartSpin_->setEnabled(isLoopedMode);
+  loopStartSlider_->setValue(std::clamp(displayStart, 0, maxSamples));
+  loopStartSpin_->setValue(std::clamp(displayStart, 0, maxSamples));
+  trimBeforeCheck_->setEnabled(isLoopedMode);
+  trimBeforeCheck_->setChecked(opt.trimStart || opt.loopMode == FmLoopMode::TrimmedSingleCycle);
+
   loopEndSlider_->setEnabled(isLoopedMode);
   loopEndSpin_->setEnabled(isLoopedMode);
-  loopEndSlider_->setValue(static_cast<int>(std::lround(std::clamp(opt.loopEndMs, 0.0, 1500.0))));
-  loopEndSpin_->setValue(std::clamp(opt.loopEndMs, 0.0, 1500.0));
-  trimEndCheck_->setEnabled(isLoopedMode);
-  trimEndCheck_->setChecked(opt.trimEnd);
+  loopEndSlider_->setValue(std::clamp(displayEnd, 0, maxSamples));
+  loopEndSpin_->setValue(std::clamp(displayEnd, 0, maxSamples));
+  trimAfterCheck_->setEnabled(isLoopedMode);
+  trimAfterCheck_->setChecked(opt.trimEnd);
+
   autoShortBtn_->setEnabled(true);
   autoLongBtn_->setEnabled(true);
   loopCyclesSpin_->setValue(std::clamp(opt.loopCycles, 1, 16));
@@ -987,8 +1263,6 @@ void FmToSampleDialog::syncControlsFromItem(int index) {
   chordPresetCombo_->setCurrentIndex(findChordPresetIndex(opt.chordIntervals));
   rootKeySpin_->setValue(std::clamp(opt.key, 24, 96));
 
-  const unsigned effRate = std::clamp<unsigned>(
-      opt.sampleRate / static_cast<unsigned>(std::max(1, opt.decimationFactor)), 4000u, 48000u);
   effRateLabel_->setText(QStringLiteral("-> %1 Hz").arg(effRate));
   syncLock_ = false;
 }
@@ -996,16 +1270,56 @@ void FmToSampleDialog::syncControlsFromItem(int index) {
 void FmToSampleDialog::readControlsIntoItem(int index) {
   if (index < 0 || index >= static_cast<int>(plan_.items.size())) return;
   auto& item = plan_.items[static_cast<std::size_t>(index)];
+  if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone ||
+      item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
+    auto& p = item.psgOptions;
+    if (item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
+      p.noiseMode = static_cast<PsgNoiseConvertMode>(psgNoiseModeCombo_->currentData().toInt());
+      p.useHardwareNoiseGenerator = psgHwNoiseCheck_->isChecked() ||
+                                    p.noiseMode == PsgNoiseConvertMode::HardwareNoiseGenerator;
+      if (p.useHardwareNoiseGenerator) p.noiseMode = PsgNoiseConvertMode::HardwareNoiseGenerator;
+      p.hardwareNoiseClock = psgHwClockSpin_->value();
+      p.periodicNoise = (psgNoiseCharCombo_->currentData().toInt() != 0);
+    }
+    p.toneWaveform = static_cast<PsgToneWaveform>(psgToneWaveCombo_->currentData().toInt());
+    p.sampleRate = psgSampleRateCombo_->currentData().toUInt();
+    p.loopLengthSamples = psgLoopLenSpin_->value();
+    p.gainPercent = psgGainSpin_->value();
+    rebakeItem(index);
+    syncControlsFromItem(index);
+    updateRamSummary();
+    updatePreviewAndInfo(index);
+    return;
+  }
+
   auto& opt = item.options;
+  const unsigned oldEffRate = std::clamp<unsigned>(
+      opt.sampleRate / static_cast<unsigned>(std::max(1, opt.decimationFactor)), 4000u, 48000u);
   opt.useSmartLoop = true;
   opt.loopMode = static_cast<FmLoopMode>(loopModeCombo_->currentData().toInt());
-  opt.loopPositionMs = loopPosSpin_->value();
-  opt.loopEndMs = loopEndSpin_->value();
-  opt.trimEnd = trimEndCheck_->isChecked();
+  opt.loopStartSamples = loopStartSpin_->value();
+  opt.loopEndSamples = loopEndSpin_->value();
+  opt.trimStart = trimBeforeCheck_->isChecked();
+  opt.trimEnd = trimAfterCheck_->isChecked();
   opt.loopCycles = loopCyclesSpin_->value();
   opt.loopCrossfadeSamples = crossfadeSpin_->value();
   opt.sampleRate = baseRateCombo_->currentData().toUInt();
   opt.decimationFactor = decimationCombo_->currentData().toInt();
+  const unsigned newEffRate = std::clamp<unsigned>(
+      opt.sampleRate / static_cast<unsigned>(std::max(1, opt.decimationFactor)), 4000u, 48000u);
+  if (newEffRate != oldEffRate && oldEffRate > 0u) {
+    const double ratio = static_cast<double>(newEffRate) / static_cast<double>(oldEffRate);
+    if (opt.loopStartSamples >= 0) {
+      opt.loopStartSamples = static_cast<std::int32_t>(std::lround(opt.loopStartSamples * ratio));
+    }
+    if (opt.loopEndSamples > 0) {
+      opt.loopEndSamples = static_cast<std::int32_t>(std::lround(opt.loopEndSamples * ratio));
+    }
+  }
+  opt.loopPositionMs = (static_cast<double>(std::max(0, opt.loopStartSamples)) / static_cast<double>(newEffRate)) * 1000.0;
+  opt.loopEndMs = opt.loopEndSamples > 0
+                      ? (static_cast<double>(opt.loopEndSamples) / static_cast<double>(newEffRate)) * 1000.0
+                      : 0.0;
   opt.oversample = oversampleCombo_->currentData().toInt();
   opt.blockAlign = static_cast<FmBlockAlignTarget>(blockAlignCombo_->currentData().toInt());
   opt.detuneMode = static_cast<FmDetuneMode>(detuneModeCombo_->currentData().toInt());
@@ -1016,8 +1330,8 @@ void FmToSampleDialog::readControlsIntoItem(int index) {
   opt.chordIntervals = parseIntervals(chordIntervalsEdit_->text());
   opt.key = rootKeySpin_->value();
 
-  syncControlsFromItem(index);
   rebakeItem(index);
+  syncControlsFromItem(index);
   updateRamSummary();
   updatePreviewAndInfo(index);
 }
@@ -1029,10 +1343,32 @@ void FmToSampleDialog::updatePreviewAndInfo(int index) {
   }
   const auto& item = plan_.items[static_cast<std::size_t>(index)];
   const auto& baked = cachedBakes_[static_cast<std::size_t>(index)];
-  const auto& info = item.analysis;
 
   instTitleLabel_->setText(
       QStringLiteral("#%1  %2").arg(item.rowIndex + 1u).arg(QString::fromStdString(item.name)));
+
+  if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone ||
+      item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
+    const bool isNoise = (item.sourceKind == GenesisInstrumentSourceKind::PsgNoise);
+    instAnalysisLabel_->setText(
+        isNoise ? QStringLiteral("SN76489 PSG Noise (ctrl 0x%1) | Choose sampled noise, Sonic-style tone, or target HW noise")
+                      .arg(item.psgOptions.psgNoiseControl & 7u, 2, 16, QLatin1Char('0'))
+                : QStringLiteral("SN76489 PSG Tone | Single-cycle hardware waveform sample"));
+    waveform_->setData(&baked, false);
+    statsLabel_->setText(
+        QStringLiteral("%1 smp | %2 Hz | Root: %3 | BRR: %4 | SPU: %5")
+            .arg(baked.pcm.size())
+            .arg(baked.sampleRate)
+            .arg(baked.rootKey)
+            .arg(formatBytesShort(baked.brrBytes))
+            .arg(formatBytesShort(baked.spuBytes)));
+    QStringList notes;
+    for (const auto& line : baked.notes) notes.push_back(QString::fromStdString(line));
+    diagnosticLabel_->setText(notes.join(QStringLiteral(" | ")));
+    return;
+  }
+
+  const auto& info = item.analysis;
   QString dtText = info.hasDetune
                        ? (info.estimatedPhaseCycleMs > 0.0
                               ? QStringLiteral("Detune ~%1 Hz (%2 ms)%3")
@@ -1048,8 +1384,7 @@ void FmToSampleDialog::updatePreviewAndInfo(int index) {
           .arg(static_cast<int>(std::lround(info.estimatedModSettleMs)))
           .arg(dtText));
 
-  const bool canDrag = (item.options.loopMode == FmLoopMode::AttackPlusShortLoop ||
-                        item.options.loopMode == FmLoopMode::PhaseCycleLoop);
+  const bool canDrag = (item.options.loopMode != FmLoopMode::OneShot);
   waveform_->setData(&baked, canDrag);
 
   QString loopStr = baked.looped
@@ -1106,7 +1441,7 @@ void FmToSampleDialog::updateRamSummary() {
     ramReadoutLabel_->setText(QStringLiteral("%1 %2").arg(formatBytesShort(total), QLatin1String(unit)));
   }
   footerSummaryLabel_->setText(
-      QStringLiteral("%1 FM instrument(s) | BRR: %2 | SPU: %3")
+      QStringLiteral("%1 instrument(s) | BRR: %2 | SPU: %3")
           .arg(plan_.items.size())
           .arg(formatBytesShort(totalBrr))
           .arg(formatBytesShort(totalSpu)));
@@ -1115,6 +1450,12 @@ void FmToSampleDialog::updateRamSummary() {
 void FmToSampleDialog::applyPresetToAll() {
   const auto preset = static_cast<FmConversionPreset>(presetCombo_->currentData().toInt());
   for (auto& item : plan_.items) {
+    if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone ||
+        item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
+      item.psgOptions = recommendPsgBakeOptions(item.sourceKind, item.psgOptions.psgNoiseControl,
+                                                plan_.targetDriverId, preset);
+      continue;
+    }
     if (item.rowIndex >= sourceBank_.genesisPatches.size()) continue;
     const auto& voice = sourceBank_.genesisPatches[item.rowIndex];
     if (!voice.hasFm) continue;
@@ -1127,6 +1468,7 @@ void FmToSampleDialog::applyPresetToAll() {
 void FmToSampleDialog::onAutoFindLoop(FmAutoLoopKind kind) {
   if (selectedIndex_ < 0 || selectedIndex_ >= static_cast<int>(plan_.items.size())) return;
   auto& item = plan_.items[static_cast<std::size_t>(selectedIndex_)];
+  if (item.sourceKind != GenesisInstrumentSourceKind::Fm) return;
   if (item.rowIndex >= sourceBank_.genesisPatches.size()) return;
   const auto& voice = sourceBank_.genesisPatches[item.rowIndex];
   if (!voice.hasFm) return;
@@ -1138,6 +1480,8 @@ void FmToSampleDialog::onAutoFindLoop(FmAutoLoopKind kind) {
   }
   item.options.useSmartLoop = true;
   item.options.loopMode = FmLoopMode::AttackPlusShortLoop;
+  item.options.loopStartSamples = static_cast<std::int32_t>(res.loopStartSamples);
+  item.options.loopEndSamples = static_cast<std::int32_t>(res.loopEndSamples);
   item.options.loopPositionMs = res.loopStartMs;
   item.options.loopEndMs = res.loopEndMs;
   item.options.loopCycles = std::clamp(res.detectedCycles, 1, 16);
@@ -1150,8 +1494,8 @@ void FmToSampleDialog::onAutoFindLoop(FmAutoLoopKind kind) {
       item.options.detuneMode = FmDetuneMode::KeepRaw;
     }
   }
-  syncControlsFromItem(selectedIndex_);
   rebakeItem(selectedIndex_);
+  syncControlsFromItem(selectedIndex_);
   updateRamSummary();
   updatePreviewAndInfo(selectedIndex_);
   if (!res.summary.empty()) {

@@ -22,6 +22,7 @@ class QMouseEvent;
 class QPushButton;
 class QSlider;
 class QSpinBox;
+class QStackedWidget;
 class QTableWidget;
 
 namespace akseq::codec::akao {
@@ -127,15 +128,17 @@ class FmToSampleDialog : public QDialog {
   QPushButton* playConvBtn_ = nullptr;
   QPushButton* stopBtn_ = nullptr;
 
-  // Controls
+  // FM Controls
+  QStackedWidget* controlsStack_ = nullptr;
   QComboBox* loopModeCombo_ = nullptr;
-  QSlider* loopPosSlider_ = nullptr;
-  QDoubleSpinBox* loopPosSpin_ = nullptr;
+  QSlider* loopStartSlider_ = nullptr;
+  QSpinBox* loopStartSpin_ = nullptr;
+  QCheckBox* trimBeforeCheck_ = nullptr;
   QPushButton* autoShortBtn_ = nullptr;
   QPushButton* autoLongBtn_ = nullptr;
   QSlider* loopEndSlider_ = nullptr;
-  QDoubleSpinBox* loopEndSpin_ = nullptr;
-  QCheckBox* trimEndCheck_ = nullptr;
+  QSpinBox* loopEndSpin_ = nullptr;
+  QCheckBox* trimAfterCheck_ = nullptr;
   QSpinBox* loopCyclesSpin_ = nullptr;
   QSpinBox* crossfadeSpin_ = nullptr;
   QComboBox* baseRateCombo_ = nullptr;
@@ -152,6 +155,23 @@ class FmToSampleDialog : public QDialog {
   QLineEdit* chordIntervalsEdit_ = nullptr;
   QSpinBox* rootKeySpin_ = nullptr;
   QLabel* chordCostLabel_ = nullptr;
+
+  // PSG / PSG Noise Controls
+  QLabel* psgNoiseModeLabel_ = nullptr;
+  QComboBox* psgNoiseModeCombo_ = nullptr;
+  QCheckBox* psgHwNoiseCheck_ = nullptr;
+  QLabel* psgHwClockLabel_ = nullptr;
+  QSlider* psgHwClockSlider_ = nullptr;
+  QSpinBox* psgHwClockSpin_ = nullptr;
+  QLabel* psgHwClockHzLabel_ = nullptr;
+  QLabel* psgNoiseCharLabel_ = nullptr;
+  QComboBox* psgNoiseCharCombo_ = nullptr;
+  QLabel* psgToneWaveLabel_ = nullptr;
+  QComboBox* psgToneWaveCombo_ = nullptr;
+  QComboBox* psgSampleRateCombo_ = nullptr;
+  QSpinBox* psgLoopLenSpin_ = nullptr;
+  QSpinBox* psgGainSpin_ = nullptr;
+
   QLabel* diagnosticLabel_ = nullptr;
 
   // Footer

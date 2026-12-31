@@ -2673,6 +2673,115 @@ void testFmToSampleAdvancedModes() {
       std::cout << shortRes.summary << " | " << longRes.summary << "\n";
     }
   }
+
+  // 13. Sample-unit loopStartSamples / loopEndSamples + trimStart (Trim Before).
+  {
+    FmBakeOptions smpOpt;
+    smpOpt.useSmartLoop = true;
+    smpOpt.loopMode = FmLoopMode::AttackPlusShortLoop;
+    smpOpt.detuneMode = FmDetuneMode::StripForCleanLoop;
+    smpOpt.sampleRate = 16000u;
+    smpOpt.key = 60;
+    smpOpt.loopStartSamples = 800;
+    smpOpt.loopEndSamples = 1600;
+    smpOpt.blockAlign = FmBlockAlignTarget::None;
+    smpOpt.trimStart = false;
+    smpOpt.trimEnd = true;
+    auto keepBefore = bakeFmPatchToSample(detunedLead, smpOpt);
+    check(keepBefore.ok() && keepBefore.value.looped && keepBefore.value.loopStart > 400u,
+          "trimStart=false preserves pre-loop attack");
+    check(keepBefore.ok() && keepBefore.value.pcm.size() == keepBefore.value.loopEnd,
+          "trimEnd=true trims sample at loopEnd in sample mode");
+
+    smpOpt.trimStart = true;
+    auto trimBefore = bakeFmPatchToSample(detunedLead, smpOpt);
+    check(trimBefore.ok() && trimBefore.value.looped && trimBefore.value.loopStart == 0u,
+          "trimStart=true trims audio before loopStart and shifts loopStart to 0");
+    check(trimBefore.ok() && trimBefore.value.untrimmedLoopStart > 400u &&
+              trimBefore.value.untrimmedTotalSamples >= trimBefore.value.untrimmedLoopEnd,
+          "untrimmed sample coordinates remain recorded when trimStart=true");
+  }
+
+  // 14. PSG Tone & PSG Noise baking + hardware noise sequence injection.
+  {
+    PsgBakeOptions toneOpt = recommendPsgBakeOptions(
+        GenesisInstrumentSourceKind::PsgTone, 0, "ct", FmConversionPreset::SnesAramSaver);
+    toneOpt.toneWaveform = PsgToneWaveform::Square50;
+    const FmBakeResult sqRes = bakePsgVoiceToSample(GenesisInstrumentSourceKind::PsgTone, toneOpt);
+    check(sqRes.looped && sqRes.pcm.size() == 32u && sqRes.peak > 0.1,
+          "PSG Square50 bakes to 32-sample looped waveform");
+
+    toneOpt.toneWaveform = PsgToneWaveform::Pulse25;
+    const FmBakeResult p25Res = bakePsgVoiceToSample(GenesisInstrumentSourceKind::PsgTone, toneOpt);
+    check(p25Res.looped && p25Res.pcm.size() == 32u && p25Res.peak > 0.1,
+          "PSG Pulse25 bakes to 32-sample looped waveform");
+
+    toneOpt.toneWaveform = PsgToneWaveform::Triangle;
+    const FmBakeResult triRes = bakePsgVoiceToSample(GenesisInstrumentSourceKind::PsgTone, toneOpt);
+    check(triRes.looped && triRes.pcm.size() == 32u && triRes.peak > 0.1,
+          "PSG Triangle bakes to 32-sample looped waveform");
+
+    PsgBakeOptions nOpt = recommendPsgBakeOptions(
+        GenesisInstrumentSourceKind::PsgNoise, 4, "ct", FmConversionPreset::SnesAramSaver);
+    nOpt.noiseMode = PsgNoiseConvertMode::SampledLoopedNoise;
+    const FmBakeResult nSampled = bakePsgVoiceToSample(GenesisInstrumentSourceKind::PsgNoise, nOpt);
+    check(nSampled.looped && nSampled.pcm.size() == 128u && !nSampled.usesHardwareNoise,
+          "PSG Noise SampledLoopedNoise bakes to 128-sample LFSR loop");
+
+    nOpt.noiseMode = PsgNoiseConvertMode::ToneSample;
+    nOpt.loopLengthSamples = 32;
+    const FmBakeResult nTone = bakePsgVoiceToSample(GenesisInstrumentSourceKind::PsgNoise, nOpt);
+    check(nTone.looped && nTone.pcm.size() == 32u && !nTone.usesHardwareNoise,
+          "PSG Noise ToneSample bakes to Sonic-style looped tone");
+
+    nOpt.noiseMode = PsgNoiseConvertMode::HardwareNoiseGenerator;
+    nOpt.useHardwareNoiseGenerator = true;
+    nOpt.hardwareNoiseClock = 24;
+    const FmBakeResult nHw = bakePsgVoiceToSample(GenesisInstrumentSourceKind::PsgNoise, nOpt);
+    check(nHw.usesHardwareNoise && nHw.hardwareNoiseClockNck == 24 && nHw.brrBytes == 9u,
+          "PSG Noise HardwareNoiseGenerator produces 9B placeholder with NCK 24");
+
+    // Verify applyPsgNoiseGeneratorToSequence injects 0xAC, 0xC4, and 0xC5.
+    akseq::play::AkaoBank dummyBank;
+    dummyBank.articulations.resize(2);
+    dummyBank.programMap = {0, 1};
+    dummyBank.genesisPatches.resize(2);
+    dummyBank.genesisPatches[0].kind = akseq::config::GenesisVoiceKind::PsgTone;
+    dummyBank.genesisPatches[1].kind = akseq::config::GenesisVoiceKind::PsgNoise;
+
+    GenesisBankBakePlan nPlan;
+    nPlan.targetDriverId = "ct";
+    FmInstrumentBakePlan nItem;
+    nItem.rowIndex = 1;
+    nItem.sourceKind = GenesisInstrumentSourceKind::PsgNoise;
+    nItem.psgOptions = nOpt;
+    nPlan.items.push_back(nItem);
+
+    akseq::codec::akao::Sequence dummySeq;
+    akseq::codec::akao::Track trk;
+    akseq::codec::akao::Event pcNoise;
+    pcNoise.category = akseq::codec::akao::Category::Control;
+    pcNoise.opcode = 0xA1;
+    pcNoise.operandBytes = 1;
+    pcNoise.operand = 1;
+    pcNoise.raw[0] = 1;
+    trk.events.push_back(pcNoise);
+    akseq::codec::akao::Event pcTone = pcNoise;
+    pcTone.operand = 0;
+    pcTone.raw[0] = 0;
+    trk.events.push_back(pcTone);
+    dummySeq.tracks.push_back(std::move(trk));
+
+    const int injected = applyPsgNoiseGeneratorToSequence(dummySeq, dummyBank, nPlan);
+    bool hasClk = false, hasOn = false, hasOff = false;
+    for (const auto& ev : dummySeq.tracks[0].events) {
+      if (ev.opcode == 0xAC) hasClk = true;
+      if (ev.opcode == 0xC4) hasOn = true;
+      if (ev.opcode == 0xC5) hasOff = true;
+    }
+    check(injected == 3 && hasClk && hasOn && hasOff,
+          "applyPsgNoiseGeneratorToSequence injects 0xAC NoiseClock, 0xC4 NoiseOn, and 0xC5 NoiseOff");
+  }
 }
 
 }  // namespace

@@ -89,7 +89,10 @@ struct FmBakeOptions {
   int decimationFactor = 1;        // 1..4 (effective rate = clamp(sampleRate / decimationFactor, 4000, 48000))
   double loopPositionMs = 120.0;   // user-adjustable attack lead-in before short loop (loop start)
   double loopEndMs = 0.0;          // 0 = auto from loopCycles / phase period; >0 = explicit loop end (ms)
-  bool trimEnd = true;             // true trims PCM at loopEnd to save RAM; false retains post-loop tail
+  std::int32_t loopStartSamples = -1;  // -1 = fall back to loopPositionMs; >=0 = exact sample index at effRate
+  std::int32_t loopEndSamples = 0;     // 0 = auto from loopCycles / loopEndMs; >0 = exact sample index at effRate
+  bool trimStart = false;          // true trims audio before loopStart ("Trim Before")
+  bool trimEnd = true;             // true trims PCM at loopEnd ("After"); false retains post-loop tail
   int loopCycles = 2;              // 1..16 fundamental cycles in short loop
   int loopCrossfadeSamples = 8;    // 0..64 samples boundary crossfade
   double maxPhaseCycleMs = 450.0;  // ceiling for RecordPhaseCycle / PhaseCycleLoop
@@ -107,12 +110,17 @@ struct FmBakeResult {
   int fineTuneCents = 0;
   std::uint32_t loopStart = 0;
   std::uint32_t loopEnd = 0;
+  std::uint32_t untrimmedLoopStart = 0;
+  std::uint32_t untrimmedLoopEnd = 0;
+  std::uint32_t untrimmedTotalSamples = 0;
   bool looped = false;
   double peak = 0.0;
 
   // Extended metadata populated by the smart conversion pipeline (and byte sizes always set).
   std::uint32_t brrBytes = 0;
   std::uint32_t spuBytes = 0;
+  bool usesHardwareNoise = false;
+  std::uint8_t hardwareNoiseClockNck = 24;
   bool hasMatchedAdsr = false;
   std::array<std::uint8_t, 8> matchedPsxAdsrFields{};
   std::uint8_t matchedSnesAdsr1 = 0xFF;
@@ -134,6 +142,8 @@ struct FmAutoLoopResult {
   bool found = false;
   double loopStartMs = 0.0;
   double loopEndMs = 0.0;
+  std::uint32_t loopStartSamples = 0;
+  std::uint32_t loopEndSamples = 0;
   int detectedCycles = 1;
   double seamScore = 0.0;
   double correlation = 0.0;
@@ -171,13 +181,58 @@ struct FmAutoLoopResult {
 [[nodiscard]] bool isSnesDriverId(std::string_view targetDriverId) noexcept;
 [[nodiscard]] bool isPsxDriverId(std::string_view targetDriverId) noexcept;
 
+enum class GenesisInstrumentSourceKind : std::uint8_t {
+  Fm = 0,
+  PsgTone = 1,
+  PsgNoise = 2,
+};
+
+enum class PsgToneWaveform : std::uint8_t {
+  Square50 = 0,
+  Pulse25 = 1,
+  Pulse12 = 2,
+  Triangle = 3,
+};
+
+enum class PsgNoiseConvertMode : std::uint8_t {
+  SampledLoopedNoise = 0,
+  ToneSample = 1,
+  HardwareNoiseGenerator = 2,
+};
+
+struct PsgBakeOptions {
+  PsgToneWaveform toneWaveform = PsgToneWaveform::Square50;
+  PsgNoiseConvertMode noiseMode = PsgNoiseConvertMode::SampledLoopedNoise;
+  unsigned sampleRate = 16000;
+  int loopLengthSamples = 128;
+  std::uint8_t psgNoiseControl = 0;
+  bool useHardwareNoiseGenerator = false;
+  int hardwareNoiseClock = 24;  // S-DSP NCK (0..31); auto-mapped for PS1 SPU
+  int gainPercent = 55;
+  bool matchAdsr = true;
+  bool periodicNoise = false;
+  std::string targetDriverId;
+};
+
+[[nodiscard]] PsgBakeOptions recommendPsgBakeOptions(
+    GenesisInstrumentSourceKind kind,
+    std::uint8_t psgNoiseControl,
+    std::string_view targetDriverId,
+    FmConversionPreset preset);
+
+[[nodiscard]] FmBakeResult bakePsgVoiceToSample(
+    GenesisInstrumentSourceKind kind,
+    const PsgBakeOptions& options);
+
 // Per-bank conversion plan used by the FM-to-Samples modal and headless tests.
 struct FmInstrumentBakePlan {
   std::size_t rowIndex = 0;
   std::string name;
   int suggestedRootKey = 60;
+  GenesisInstrumentSourceKind sourceKind = GenesisInstrumentSourceKind::Fm;
   FmPatchAnalysis analysis{};
   FmBakeOptions options{};
+  PsgBakeOptions psgOptions{};
 };
 
 struct GenesisBankBakePlan {
@@ -185,6 +240,13 @@ struct GenesisBankBakePlan {
   std::uint32_t ramBudgetBytes = 49152;  // 0 = unlimited
   std::vector<FmInstrumentBakePlan> items;
 };
+
+// Inject 0xAC NoiseClock / 0xC4 NoiseOn / 0xC5 NoiseOff into `seq` for any PSG Noise rows
+// configured to use the target output driver's hardware noise generator.
+// Returns the number of events inserted.
+int applyPsgNoiseGeneratorToSequence(codec::akao::Sequence& seq,
+                                     const play::AkaoBank& bank,
+                                     const GenesisBankBakePlan& plan);
 
 [[nodiscard]] GenesisBankBakePlan buildDefaultFmBakePlan(
     const play::AkaoBank& bank, const codec::akao::Sequence* seq,
