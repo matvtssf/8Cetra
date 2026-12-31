@@ -31,6 +31,7 @@ struct Sequence;
 
 namespace akseq::ui {
 
+class FmLoopLockButton;
 class FmRamMeterWidget;
 class FmWaveformPreviewWidget;
 
@@ -94,6 +95,9 @@ class FmToSampleDialog : public QDialog {
   void onAutoFindLoop(akseq::codec::genesis::FmAutoLoopKind kind);
   void onAutoFitRam();
   void onApplyClicked();
+  [[nodiscard]] int resolvedCurrentLoopEnd(int index) const;
+  void applyLoopStartChange(int newStart);
+  void applyLoopEndChange(int newEnd);
 
   Theme theme_;
   akseq::play::AkaoBank sourceBank_;
@@ -133,12 +137,15 @@ class FmToSampleDialog : public QDialog {
   QComboBox* loopModeCombo_ = nullptr;
   QSlider* loopStartSlider_ = nullptr;
   QSpinBox* loopStartSpin_ = nullptr;
+  FmLoopLockButton* loopLockBtn_ = nullptr;
   QCheckBox* trimBeforeCheck_ = nullptr;
   QPushButton* autoShortBtn_ = nullptr;
   QPushButton* autoLongBtn_ = nullptr;
   QSlider* loopEndSlider_ = nullptr;
   QSpinBox* loopEndSpin_ = nullptr;
   QCheckBox* trimAfterCheck_ = nullptr;
+  int lastLoopStart_ = 0;
+  int lastLoopEnd_ = 0;
   QSpinBox* loopCyclesSpin_ = nullptr;
   QSpinBox* crossfadeSpin_ = nullptr;
   QComboBox* baseRateCombo_ = nullptr;

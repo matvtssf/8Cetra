@@ -220,6 +220,84 @@ class FmRamMeterWidget final : public QWidget {
   std::uint64_t limit_ = 0;
 };
 
+class FmLoopLockButton final : public QPushButton {
+ public:
+  explicit FmLoopLockButton(const Theme& theme, QWidget* parent = nullptr)
+      : QPushButton(parent), theme_(theme) {
+    setObjectName(QStringLiteral("fmLoopLockBtn"));
+    setCheckable(true);
+    setCursor(Qt::PointingHandCursor);
+    setFixedSize(26, 44);
+    setFocusPolicy(Qt::NoFocus);
+    setToolTip(locText("fm2smp.lockLoopTip"));
+  }
+
+ protected:
+  void paintEvent(QPaintEvent* /*event*/) override {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    const bool active = isChecked() && isEnabled();
+    const QColor linkColor = active ? theme_.accent : theme_.border;
+    const double h = static_cast<double>(height());
+    const double cy = h * 0.5;
+
+    // Bracket ticks connecting Loop Start (top row) and Loop End (bottom row) to the lock pill.
+    const QRectF pill(3.0, cy - 11.0, 22.0, 22.0);
+    p.setPen(QPen(linkColor, 1.0));
+    p.setBrush(Qt::NoBrush);
+    p.drawLine(QPointF(0.0, 7.0), QPointF(14.0, 7.0));
+    p.drawLine(QPointF(14.0, 7.0), QPointF(14.0, pill.top()));
+    p.drawLine(QPointF(0.0, h - 7.0), QPointF(14.0, h - 7.0));
+    p.drawLine(QPointF(14.0, h - 7.0), QPointF(14.0, pill.bottom()));
+
+    // Toggle pill background & border.
+    if (active) {
+      QColor fill = theme_.accent;
+      fill.setAlpha(42);
+      p.setBrush(fill);
+      p.setPen(QPen(theme_.accent, 1.2));
+    } else {
+      p.setBrush((underMouse() && isEnabled()) ? theme_.panelAltBg : theme_.panelBg);
+      p.setPen(QPen(theme_.border, 1.0));
+    }
+    p.drawRoundedRect(pill, 4.0, 4.0);
+
+    // Vector padlock glyph centered inside the pill.
+    const QColor glyph = !isEnabled() ? theme_.border
+                         : isChecked() ? theme_.accent
+                                       : theme_.textDim;
+    const double gx = pill.center().x();
+    const double gy = pill.center().y();
+
+    p.setBrush(Qt::NoBrush);
+    p.setPen(QPen(glyph, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    QPainterPath shackle;
+    if (isChecked()) {
+      shackle.moveTo(gx - 3.0, gy - 0.5);
+      shackle.lineTo(gx - 3.0, gy - 3.5);
+      shackle.arcTo(QRectF(gx - 3.0, gy - 6.5, 6.0, 6.0), 180.0, -180.0);
+      shackle.lineTo(gx + 3.0, gy - 0.5);
+    } else {
+      shackle.moveTo(gx - 3.0, gy - 0.5);
+      shackle.lineTo(gx - 3.0, gy - 4.5);
+      shackle.arcTo(QRectF(gx - 3.0, gy - 7.5, 6.0, 6.0), 180.0, -180.0);
+      shackle.lineTo(gx + 3.0, gy - 3.0);
+    }
+    p.drawPath(shackle);
+
+    p.setPen(Qt::NoPen);
+    p.setBrush(glyph);
+    p.drawRoundedRect(QRectF(gx - 5.0, gy - 0.5, 10.0, 7.5), 1.5, 1.5);
+
+    p.setBrush(theme_.windowBg);
+    p.drawRoundedRect(QRectF(gx - 1.0, gy + 2.0, 2.0, 2.5), 1.0, 1.0);
+  }
+
+ private:
+  Theme theme_;
+};
+
 class FmWaveformPreviewWidget final : public QWidget {
  public:
   explicit FmWaveformPreviewWidget(const Theme& theme, QWidget* parent = nullptr)
@@ -599,11 +677,7 @@ void FmToSampleDialog::buildUi() {
                                ? static_cast<int>(baked.untrimmedLoopStart)
                                : 0;
     const int absSmp = std::clamp(baseOffset + smp, 0, loopStartSpin_->maximum());
-    QSignalBlocker b1(loopStartSpin_);
-    QSignalBlocker b2(loopStartSlider_);
-    loopStartSpin_->setValue(absSmp);
-    loopStartSlider_->setValue(absSmp);
-    readControlsIntoItem(selectedIndex_);
+    applyLoopStartChange(absSmp);
   };
   waveform_->onLoopEndDraggedSample = [this](int smp) {
     if (syncLock_ || selectedIndex_ < 0 || selectedIndex_ >= static_cast<int>(cachedBakes_.size())) return;
@@ -613,13 +687,12 @@ void FmToSampleDialog::buildUi() {
     const int baseOffset = (item.options.trimStart && baked.untrimmedLoopStart > 0u)
                                ? static_cast<int>(baked.untrimmedLoopStart)
                                : 0;
-    const int minEnd = loopStartSpin_->value() + 8;
-    const int absSmp = std::clamp(std::max(baseOffset + smp, minEnd), 0, loopEndSpin_->maximum());
-    QSignalBlocker b1(loopEndSpin_);
-    QSignalBlocker b2(loopEndSlider_);
-    loopEndSpin_->setValue(absSmp);
-    loopEndSlider_->setValue(absSmp);
-    readControlsIntoItem(selectedIndex_);
+    const bool locked = loopLockBtn_ && loopLockBtn_->isChecked();
+    const int absSmp = locked
+                           ? std::clamp(baseOffset + smp, 1, loopEndSpin_->maximum())
+                           : std::clamp(std::max(baseOffset + smp, loopStartSpin_->value() + 8),
+                                        0, loopEndSpin_->maximum());
+    applyLoopEndChange(absSmp);
   };
   right->addWidget(waveform_);
 
@@ -674,7 +747,7 @@ void FmToSampleDialog::buildUi() {
 
   // Equal-width Loop Start / Loop End bar grid
   auto* loopGrid = new QGridLayout();
-  loopGrid->setHorizontalSpacing(8);
+  loopGrid->setHorizontalSpacing(6);
   loopGrid->setVerticalSpacing(5);
 
   auto* startLabel = new QLabel(locText("fm2smp.loopStart"), fmPage);
@@ -689,7 +762,9 @@ void FmToSampleDialog::buildUi() {
   loopStartSpin_->setRange(0, 65536);
   loopStartSpin_->setSingleStep(16);
   loopStartSpin_->setSuffix(QStringLiteral(" smp"));
-  loopStartSpin_->setMinimumWidth(94);
+  loopStartSpin_->setMinimumWidth(90);
+
+  loopLockBtn_ = new FmLoopLockButton(theme_, fmPage);
 
   trimBeforeCheck_ = new QCheckBox(locText("fm2smp.trimBefore"), fmPage);
   trimAfterCheck_ = new QCheckBox(locText("fm2smp.trimAfter"), fmPage);
@@ -711,31 +786,25 @@ void FmToSampleDialog::buildUi() {
   loopEndSpin_->setSingleStep(16);
   loopEndSpin_->setSuffix(QStringLiteral(" smp"));
   loopEndSpin_->setSpecialValueText(locText("fm2smp.loopEndAuto"));
-  loopEndSpin_->setMinimumWidth(94);
+  loopEndSpin_->setMinimumWidth(90);
 
   connect(loopStartSlider_, &QSlider::valueChanged, this, [this](int val) {
-    if (syncLock_) return;
-    QSignalBlocker b(loopStartSpin_);
-    loopStartSpin_->setValue(val);
-    if (selectedIndex_ >= 0) readControlsIntoItem(selectedIndex_);
+    applyLoopStartChange(val);
   });
   connect(loopStartSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int val) {
-    if (syncLock_) return;
-    QSignalBlocker b(loopStartSlider_);
-    loopStartSlider_->setValue(val);
-    if (selectedIndex_ >= 0) readControlsIntoItem(selectedIndex_);
+    applyLoopStartChange(val);
   });
   connect(loopEndSlider_, &QSlider::valueChanged, this, [this](int val) {
-    if (syncLock_) return;
-    QSignalBlocker b(loopEndSpin_);
-    loopEndSpin_->setValue(val);
-    if (selectedIndex_ >= 0) readControlsIntoItem(selectedIndex_);
+    applyLoopEndChange(val);
   });
   connect(loopEndSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int val) {
-    if (syncLock_) return;
-    QSignalBlocker b(loopEndSlider_);
-    loopEndSlider_->setValue(val);
-    if (selectedIndex_ >= 0) readControlsIntoItem(selectedIndex_);
+    applyLoopEndChange(val);
+  });
+  connect(loopLockBtn_, &QPushButton::toggled, this, [this](bool) {
+    if (!syncLock_ && selectedIndex_ >= 0) {
+      lastLoopStart_ = loopStartSpin_->value();
+      lastLoopEnd_ = resolvedCurrentLoopEnd(selectedIndex_);
+    }
   });
   connect(trimBeforeCheck_, &QCheckBox::toggled, this, [onAnyChange](bool) { onAnyChange(); });
   connect(trimAfterCheck_, &QCheckBox::toggled, this, [onAnyChange](bool) { onAnyChange(); });
@@ -749,14 +818,15 @@ void FmToSampleDialog::buildUi() {
   loopGrid->addWidget(startLabel, 0, 0);
   loopGrid->addWidget(loopStartSlider_, 0, 1);
   loopGrid->addWidget(loopStartSpin_, 0, 2);
-  loopGrid->addWidget(trimBeforeCheck_, 0, 3);
-  loopGrid->addWidget(autoShortBtn_, 0, 4);
+  loopGrid->addWidget(loopLockBtn_, 0, 3, 2, 1, Qt::AlignCenter);
+  loopGrid->addWidget(trimBeforeCheck_, 0, 4);
+  loopGrid->addWidget(autoShortBtn_, 0, 5);
 
   loopGrid->addWidget(endLabel, 1, 0);
   loopGrid->addWidget(loopEndSlider_, 1, 1);
   loopGrid->addWidget(loopEndSpin_, 1, 2);
-  loopGrid->addWidget(trimAfterCheck_, 1, 3);
-  loopGrid->addWidget(autoLongBtn_, 1, 4);
+  loopGrid->addWidget(trimAfterCheck_, 1, 4);
+  loopGrid->addWidget(autoLongBtn_, 1, 5);
   loopGrid->setColumnStretch(1, 1);
   fmVbox->addLayout(loopGrid);
 
@@ -1240,8 +1310,12 @@ void FmToSampleDialog::syncControlsFromItem(int index) {
   loopEndSpin_->setEnabled(isLoopedMode);
   loopEndSlider_->setValue(std::clamp(displayEnd, 0, maxSamples));
   loopEndSpin_->setValue(std::clamp(displayEnd, 0, maxSamples));
+  loopLockBtn_->setEnabled(isLoopedMode);
   trimAfterCheck_->setEnabled(isLoopedMode);
   trimAfterCheck_->setChecked(opt.trimEnd);
+
+  lastLoopStart_ = loopStartSpin_->value();
+  lastLoopEnd_ = (loopEndSpin_->value() > 0) ? loopEndSpin_->value() : resolvedCurrentLoopEnd(index);
 
   autoShortBtn_->setEnabled(true);
   autoLongBtn_->setEnabled(true);
@@ -1265,6 +1339,90 @@ void FmToSampleDialog::syncControlsFromItem(int index) {
 
   effRateLabel_->setText(QStringLiteral("-> %1 Hz").arg(effRate));
   syncLock_ = false;
+}
+
+int FmToSampleDialog::resolvedCurrentLoopEnd(int index) const {
+  if (loopEndSpin_ && loopEndSpin_->value() > 0) return loopEndSpin_->value();
+  if (index >= 0 && index < static_cast<int>(cachedBakes_.size())) {
+    const auto& baked = cachedBakes_[static_cast<std::size_t>(index)];
+    if (baked.untrimmedLoopEnd > baked.untrimmedLoopStart) {
+      return static_cast<int>(baked.untrimmedLoopEnd);
+    }
+    if (baked.loopEnd > baked.loopStart) {
+      return loopStartSpin_->value() + static_cast<int>(baked.loopEnd - baked.loopStart);
+    }
+  }
+  return loopStartSpin_->value() + 64;
+}
+
+void FmToSampleDialog::applyLoopStartChange(int newStart) {
+  if (syncLock_ || selectedIndex_ < 0) return;
+  const int maxSmp = loopStartSpin_->maximum();
+  newStart = std::clamp(newStart, 0, maxSmp);
+  if (loopLockBtn_ && loopLockBtn_->isChecked()) {
+    const int oldStart = lastLoopStart_;
+    const int oldEnd = (loopEndSpin_->value() > 0)
+                           ? loopEndSpin_->value()
+                           : std::max(lastLoopEnd_, resolvedCurrentLoopEnd(selectedIndex_));
+    const int span = std::clamp(oldEnd - oldStart, 4, std::max(4, maxSmp));
+    newStart = std::clamp(newStart, 0, std::max(0, maxSmp - span));
+    const int newEnd = std::clamp(newStart + span, 4, maxSmp);
+    {
+      QSignalBlocker b1(loopStartSlider_);
+      QSignalBlocker b2(loopStartSpin_);
+      QSignalBlocker b3(loopEndSlider_);
+      QSignalBlocker b4(loopEndSpin_);
+      loopStartSlider_->setValue(newStart);
+      loopStartSpin_->setValue(newStart);
+      loopEndSlider_->setValue(newEnd);
+      loopEndSpin_->setValue(newEnd);
+    }
+    lastLoopStart_ = newStart;
+    lastLoopEnd_ = newEnd;
+  } else {
+    {
+      QSignalBlocker b1(loopStartSlider_);
+      QSignalBlocker b2(loopStartSpin_);
+      loopStartSlider_->setValue(newStart);
+      loopStartSpin_->setValue(newStart);
+    }
+    lastLoopStart_ = newStart;
+  }
+  readControlsIntoItem(selectedIndex_);
+}
+
+void FmToSampleDialog::applyLoopEndChange(int newEnd) {
+  if (syncLock_ || selectedIndex_ < 0) return;
+  const int maxSmp = loopEndSpin_->maximum();
+  newEnd = std::clamp(newEnd, 0, maxSmp);
+  if (loopLockBtn_ && loopLockBtn_->isChecked() && newEnd > 0) {
+    const int oldStart = lastLoopStart_;
+    const int oldEnd = (lastLoopEnd_ > oldStart) ? lastLoopEnd_ : resolvedCurrentLoopEnd(selectedIndex_);
+    const int span = std::clamp(oldEnd - oldStart, 4, std::max(4, maxSmp));
+    newEnd = std::clamp(newEnd, span, maxSmp);
+    const int newStart = newEnd - span;
+    {
+      QSignalBlocker b1(loopStartSlider_);
+      QSignalBlocker b2(loopStartSpin_);
+      QSignalBlocker b3(loopEndSlider_);
+      QSignalBlocker b4(loopEndSpin_);
+      loopStartSlider_->setValue(newStart);
+      loopStartSpin_->setValue(newStart);
+      loopEndSlider_->setValue(newEnd);
+      loopEndSpin_->setValue(newEnd);
+    }
+    lastLoopStart_ = newStart;
+    lastLoopEnd_ = newEnd;
+  } else {
+    {
+      QSignalBlocker b1(loopEndSlider_);
+      QSignalBlocker b2(loopEndSpin_);
+      loopEndSlider_->setValue(newEnd);
+      loopEndSpin_->setValue(newEnd);
+    }
+    lastLoopEnd_ = (newEnd > 0) ? newEnd : resolvedCurrentLoopEnd(selectedIndex_);
+  }
+  readControlsIntoItem(selectedIndex_);
 }
 
 void FmToSampleDialog::readControlsIntoItem(int index) {
