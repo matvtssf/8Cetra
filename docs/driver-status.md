@@ -16,6 +16,8 @@ Updated 2026-12-27: fixed Streets of Rage 3's 60 Hz driver cadence and 10 kHz DA
 Updated 2026-12-28: fixed SNES SPC export after Arrange to Driver (FF4->FF6 and cross-driver arrangements, target ROM BRR transplant, supplied-base slot mapping, and per-slot tuning/ADSR tables).
 Updated 2026-12-28: Sonic CD ISO now also includes the 78 non-blank FM sound effects from MDINIT.MMD, executed through the original SMPS FM Z80 driver with their individual FM sequence tracks.
 Updated 2026-12-30: explicit VGM/VGZ imports now match the original-driver ROM/ISO music: Sonic DAC drum streams keep their real mixed sample rates at 44.1 kHz, fast SoR/SMPS pitch writes become pitch slides, and Sonic CD's streamed RF5C164 PCM is recorded from the chip's real playback state instead of truncating at a RAM snapshot.
+Updated 2026-12-30: added SNESMOD SPC input (49/49 corpus) and fixed its pattern decoding, Qxy retriggers, noise, software/hardware envelopes, pitch/PMON, timer/tempo law, note cuts/delays/mute and Song List preview; added Sonic CD FM sequence tracks/SFX, Genesis renderer calibration, read-only Genesis export refusal, Add Effect Sample Offset/Sustaining, and SNES cross-driver / FF7→FF4 export-arrange parity.
+Updated 2026-12-31: 8Cetra 0.8.26 release.
 
 ## Sega Mega Drive / Sega CD / 32X
 
