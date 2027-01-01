@@ -115,6 +115,8 @@ inline constexpr std::uint8_t kSustainPedalOpcode = 0xFB;
 // the module, so the numbers round-trip without a unit conversion.
 inline constexpr std::uint8_t kFilterCutoffOpcode = 0xE1;
 inline constexpr std::uint8_t kFilterResonanceOpcode = 0xE2;
+// Model-only tracker arpeggio command (IT Jxy). Operand byte packs (x << 4) | y semitones; 0x00 = off.
+inline constexpr std::uint8_t kArpeggioOpcode = 0xE3;
 
 
 // THE SOURCE TARGET'S PITCH-MODULATION ENVELOPE, ON THE EVENT THAT ARMED IT.

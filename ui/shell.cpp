@@ -37620,13 +37620,13 @@ void MainWindow::openFmToSampleDialog() {
   customFmBakePlan_ = dialog.plan();
   customFmBakedBank_ = std::make_shared<const akseq::play::AkaoBank>(res.bank);
   customFmEnvelopes_ = res.volumeEnvelopes;
-  if (akseq::codec::genesis::applyPsgNoiseGeneratorToSequence(seq_, *fmSource, dialog.plan()) > 0) {
+  if (akseq::codec::genesis::applyFmBakePlanToSequence(seq_, *fmSource, dialog.plan(), res) > 0) {
     undo_.reset(seq_);
     refreshEditActions();
   }
 
-  // Apply any synthesized phase-mimic / matched volume envelopes onto the editable instrument model.
-  if (importedInstrumentModel_ != nullptr && !customFmEnvelopes_.empty()) {
+  // Apply any synthesized phase-mimic / matched volume envelopes and multisample regions onto the editable model.
+  if (importedInstrumentModel_ != nullptr && (!customFmEnvelopes_.empty() || !res.multiSampleSplits.empty())) {
     auto updatedModel = std::make_shared<akseq::config::InstrumentModel>(*importedInstrumentModel_);
     for (const auto& [rowIdx, env] : customFmEnvelopes_) {
       for (auto& inst : updatedModel->instruments) {
@@ -37637,6 +37637,25 @@ void MainWindow::openFmToSampleDialog() {
         if (!matches) continue;
         inst.envelopes.present = true;
         inst.envelopes.get(akseq::config::TrackerEnvelopeKind::Volume) = env;
+      }
+    }
+    for (const auto& [rowIdx, regions] : res.multiSampleSplits) {
+      for (auto& inst : updatedModel->instruments) {
+        const bool matches =
+            (std::find(inst.samples.begin(), inst.samples.end(), static_cast<int>(rowIdx)) !=
+             inst.samples.end()) ||
+            (inst.program == static_cast<int>(rowIdx) && inst.samples.empty());
+        if (!matches) continue;
+        inst.regions.clear();
+        inst.samples.clear();
+        for (const auto& reg : regions) {
+          akseq::config::InstrumentRegion ir;
+          ir.sample = reg.articulation;
+          ir.lowKey = reg.keyLow;
+          ir.highKey = reg.keyHigh;
+          inst.regions.push_back(ir);
+          inst.samples.push_back(reg.articulation);
+        }
       }
     }
     importedInstrumentModel_ = std::move(updatedModel);
@@ -38916,7 +38935,7 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
         customFmBakePlan_ = dialog.plan();
         customFmBakedBank_ = std::make_shared<const akseq::play::AkaoBank>(res.bank);
         customFmEnvelopes_ = res.volumeEnvelopes;
-        if (akseq::codec::genesis::applyPsgNoiseGeneratorToSequence(seq_, *sourceBank, dialog.plan()) > 0) {
+        if (akseq::codec::genesis::applyFmBakePlanToSequence(seq_, *sourceBank, dialog.plan(), res) > 0) {
           undo_.reset(seq_);
         }
         sourceBank = customFmBakedBank_;
@@ -38930,7 +38949,9 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
         customFmEnvelopes_ = std::move(baked.value.volumeEnvelopes);
         sourceBank = customFmBakedBank_;
       }
-      if (importedInstrumentModel_ != nullptr && !customFmEnvelopes_.empty()) {
+      if (importedInstrumentModel_ != nullptr && (!customFmEnvelopes_.empty() ||
+                                                  (customFmBakePlan_.has_value() && customFmBakedBank_ != nullptr &&
+                                                   !customFmBakedBank_->instrumentLayout.empty()))) {
         auto updatedModel = std::make_shared<akseq::config::InstrumentModel>(*importedInstrumentModel_);
         for (const auto& [rowIdx, env] : customFmEnvelopes_) {
           for (auto& inst : updatedModel->instruments) {
@@ -38941,6 +38962,29 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
             if (!matches) continue;
             inst.envelopes.present = true;
             inst.envelopes.get(akseq::config::TrackerEnvelopeKind::Volume) = env;
+          }
+        }
+        if (customFmBakedBank_ != nullptr && !customFmBakedBank_->instrumentLayout.empty()) {
+          for (const auto& layout : customFmBakedBank_->instrumentLayout) {
+            if (layout.regions.empty()) continue;
+            const int baseSample = layout.regions.front().articulation;
+            for (auto& inst : updatedModel->instruments) {
+              const bool matches =
+                  (std::find(inst.samples.begin(), inst.samples.end(), baseSample) !=
+                   inst.samples.end()) ||
+                  (inst.program == baseSample && inst.samples.empty());
+              if (!matches) continue;
+              inst.regions.clear();
+              inst.samples.clear();
+              for (const auto& reg : layout.regions) {
+                akseq::config::InstrumentRegion ir;
+                ir.sample = reg.articulation;
+                ir.lowKey = reg.keyLow;
+                ir.highKey = reg.keyHigh;
+                inst.regions.push_back(ir);
+                inst.samples.push_back(reg.articulation);
+              }
+            }
           }
         }
         importedInstrumentModel_ = std::move(updatedModel);

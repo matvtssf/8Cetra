@@ -57,6 +57,7 @@ struct FmPatchAnalysis {
   int dominantCarrierOp = 3;
   bool hasDetune = false;
   bool hasCarrierDetune = false;
+  bool hasTimeVaryingModulation = false;
   double estimatedBeatHz = 0.0;
   double estimatedPhaseCycleMs = 0.0;
   bool oddOrLongDetune = false;
@@ -100,6 +101,9 @@ struct FmBakeOptions {
   bool flattenCarrierEnvelope = true;  // hold carrier DR/SR/SL flat during looped bake
   bool normalizePeak = true;       // normalize to 0.92 full-scale for ADPCM/BRR SNR
   std::vector<int> chordIntervals; // empty or {0} = single note; e.g. {0, 4, 7} = major triad
+  std::vector<int> multiSampleKeys; // optional key-split anchor MIDI keys (empty = single sample)
+  bool drumLoopWithDecayEnvelope = false; // tight-RAM drum: short loop + decaying volume envelope
+  double maxLoopStartMs = 0.0;     // >0 caps auto short-loop start search (earlier SNES brass loops)
   std::string targetDriverId;      // drives Auto block align & ADSR quantization
 };
 
@@ -128,6 +132,8 @@ struct FmBakeResult {
   double detectedBeatHz = 0.0;
   double detectedBeatPeriodMs = 0.0;
   bool phaseEnvelopeSynthesized = false;
+  bool drumDecayEnvelopeSynthesized = false;
+  double phaseTremoloDepth = 0.0;  // 0..1 amplitude modulation depth for native SNES 0xB8 tremolo
   config::TrackerEnvelope volumeEnvelope{};
   std::vector<std::string> notes;
 };
@@ -224,12 +230,34 @@ struct PsgBakeOptions {
     GenesisInstrumentSourceKind kind,
     const PsgBakeOptions& options);
 
+enum class SequenceChordStrategy : std::uint8_t {
+  None = 0,
+  SampledCommonIntervals = 1,
+  ItArpeggioEffect = 2,
+  ChorusOverlapSample = 3,
+};
+
+struct SequenceChordGroup {
+  bool enabled = false;
+  SequenceChordStrategy strategy = SequenceChordStrategy::None;
+  std::size_t primaryTrack = 0;
+  std::vector<std::size_t> mergedTracks;
+  std::size_t sourceRowIndex = 0;
+  GenesisInstrumentSourceKind sourceKind = GenesisInstrumentSourceKind::PsgTone;
+  std::vector<std::vector<int>> intervalSets;
+  int overlappingNoteCount = 0;
+  int echoOverlapCount = 0;
+  std::string summary;
+};
+
 // Per-bank conversion plan used by the FM-to-Samples modal and headless tests.
 struct FmInstrumentBakePlan {
   std::size_t rowIndex = 0;
   std::vector<std::size_t> duplicateRowIndices;  // additional bank rows sharing identical patch/PSG data
   std::string name;
   int suggestedRootKey = 60;
+  int minPlayedKey = 60;
+  int maxPlayedKey = 60;
   GenesisInstrumentSourceKind sourceKind = GenesisInstrumentSourceKind::Fm;
   FmPatchAnalysis analysis{};
   FmBakeOptions options{};
@@ -240,7 +268,23 @@ struct GenesisBankBakePlan {
   std::string targetDriverId = "snes";
   std::uint32_t ramBudgetBytes = 49152;  // 0 = unlimited
   std::vector<FmInstrumentBakePlan> items;
+  std::vector<SequenceChordGroup> chordGroups;
 };
+
+// Recommend key-split multisample anchor keys for a melodic instrument.
+// On SNES, multisamples are only enabled automatically for ultra-short single/double-cycle loops.
+[[nodiscard]] std::vector<int> recommendMultiSampleKeys(
+    int minPlayedKey, int maxPlayedKey,
+    bool isSnes, bool isUltraShortLoop, bool isPercussive,
+    FmConversionPreset preset);
+
+// Inspect the sequence for recurring common chord intervals, arpeggiation candidates
+// (e.g. Sonic 3 Blue Spheres), or echoing/overlapping square/FM channels.
+[[nodiscard]] std::vector<SequenceChordGroup> analyzeGenesisSequenceChords(
+    const codec::akao::Sequence& seq,
+    const play::AkaoBank& bank,
+    std::string_view targetDriverId,
+    FmConversionPreset preset);
 
 // Inject 0xAC NoiseClock / 0xC4 NoiseOn / 0xC5 NoiseOff into `seq` for any PSG Noise rows
 // configured to use the target output driver's hardware noise generator.
@@ -279,8 +323,25 @@ struct GenesisBankBakeResult {
   std::uint32_t totalBrrBytes = 0;
   std::uint32_t totalSpuBytes = 0;
   std::map<std::size_t, config::TrackerEnvelope> volumeEnvelopes;
+  std::map<std::size_t, std::vector<config::BankRegionLayout>> multiSampleSplits;
+  std::map<std::size_t, double> snesPhaseTremoloHz;
+  std::map<std::size_t, double> snesPhaseTremoloDepth;
+  struct BakedChordSample {
+    std::size_t groupIndex = 0;
+    std::vector<int> intervals;
+    std::size_t bakedRow = 0;
+  };
+  std::vector<BakedChordSample> bakedChordSamples;
+  std::map<std::size_t, std::size_t> bakedChorusRows;
   std::vector<std::string> report;
 };
+
+// Apply hardware noise, multisample key-split switches, native SNES phase tremolo,
+// and enabled sequence chord/arpeggio/chorus overlap automations to `seq`.
+int applyFmBakePlanToSequence(codec::akao::Sequence& seq,
+                              const play::AkaoBank& sourceBank,
+                              const GenesisBankBakePlan& plan,
+                              const GenesisBankBakeResult& baked);
 
 // True when the bank carries at least one FM row that still needs sampling for a non-FM target.
 // A bank already baked by bakeGenesisBankForSampledTarget has no such rows (they become kind Dac/BakedFm).

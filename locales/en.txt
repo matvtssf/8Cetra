@@ -3203,6 +3203,15 @@ fm2smp.maxPhase = Max Phase Cycle
 fm2smp.matchAdsr = Match Target ADSR
 fm2smp.flattenCarrier = Flatten Carrier Decay
 fm2smp.normalize = Normalize Peak
+fm2smp.drumLoopDecay = Loop Drum + Decay Env
+fm2smp.multiSampleKeys = Multi-Sample Keys
+fm2smp.multiSamplePlaceholder = e.g. 60, 72, 84 (blank = single)
+fm2smp.seqAuto.section = Sequence Chord & Overlap Automation
+fm2smp.seqAuto.enable = Apply
+fm2smp.seqAuto.none = Off
+fm2smp.seqAuto.common = Sampled Common Intervals
+fm2smp.seqAuto.arp = IT Arpeggio (Jxy)
+fm2smp.seqAuto.chorus = Detuned Chorus Overlap
 fm2smp.chordPreset = Chord Preset
 fm2smp.chordIntervals = Intervals
 fm2smp.rootKey = Root Key

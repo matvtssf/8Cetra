@@ -2484,10 +2484,11 @@ void testFmToSampleAdvancedModes() {
   for (const auto preset : {FmConversionPreset::SnesAramSaver, FmConversionPreset::SnesBalanced,
                             FmConversionPreset::Ps1SpuQuality, FmConversionPreset::HighQualityIt}) {
     const FmBakeOptions rec = recommendFmBakeOptions(detunedLead, 67, "snesmod", preset);
-    check(rec.loopMode == FmLoopMode::AttackPlusShortLoop &&
-              rec.detuneMode == FmDetuneMode::StripForCleanLoop &&
+    check(rec.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope &&
+              rec.detuneMode == FmDetuneMode::MimicWithVolumeEnvelope &&
+              rec.loopCycles <= 2 &&
               rec.loopStartSamples >= 0 && rec.loopEndSamples > rec.loopStartSamples,
-          "Preset recommends Short Loop with auto-short-loop bounds for sustained FM");
+          "Preset recommends ShortLoopWithPhaseEnvelope + 1-2 cycles with auto-short-loop bounds for carrier-detuned FM");
   }
 
   // 5c. Locked-loop pitch invariance across shifted start/end positions with identical span.
@@ -3015,6 +3016,313 @@ void testFmToSampleAdvancedModes() {
   }
 }
 
+void testSmartPresetsAndChordAutomation() {
+  using namespace akseq::codec::genesis;
+
+  auto makeNote = [](std::int32_t tick, int key, std::int32_t dur = 48) {
+    akseq::codec::akao::Event e;
+    e.tick = tick;
+    e.category = akseq::codec::akao::Category::Note;
+    e.key = key;
+    e.duration = dur;
+    e.mnemonic = "Note";
+    return e;
+  };
+  auto makePc = [](std::int32_t tick, int prog) {
+    akseq::codec::akao::Event e;
+    e.tick = tick;
+    e.category = akseq::codec::akao::Category::Control;
+    e.opcode = 0xA1;
+    e.operandBytes = 1;
+    e.operand = prog;
+    e.raw[0] = static_cast<std::uint8_t>(prog);
+    e.mnemonic = "ProgramChange";
+    return e;
+  };
+
+  // 1. Mod-evolving brass: upper-range pitch sampling, earlier SNES loop, smart multisample rules.
+  {
+    akseq::config::FmPatch brass;
+    brass.algorithm = 0;
+    brass.feedback = 3;
+    auto& mod = brass.operators[2];
+    mod.mul = 1; mod.totalLevel = 22; mod.attackRate = 18; mod.decayRate = 14; mod.sustainLevel = 4; mod.releaseRate = 10;
+    auto& car = brass.operators[3];
+    car.mul = 1; car.totalLevel = 0; car.attackRate = 28; car.decayRate = 8; car.sustainLevel = 2; car.releaseRate = 8;
+
+    const FmPatchAnalysis ba = analyzeFmPatchForSample(brass, 72, "ct");
+    check(ba.hasTimeVaryingModulation, "brass patch flagged as hasTimeVaryingModulation");
+
+    akseq::play::AkaoBank bank;
+    bank.articulations.resize(1);
+    bank.articulations[0].unityKey = 60;
+    bank.programMap = {0};
+    bank.genesisPatches.resize(1);
+    bank.genesisPatches[0].kind = akseq::config::GenesisVoiceKind::Fm;
+    bank.genesisPatches[0].hasFm = true;
+    bank.genesisPatches[0].fm = brass;
+
+    akseq::codec::akao::Sequence seq;
+    akseq::codec::akao::Track trk;
+    trk.events.push_back(makePc(0, 0));
+    for (int i = 0; i < 10; ++i) {
+      trk.events.push_back(makeNote(i * 48, 48 + (i % 4) * 12));  // C3..C6 (36-semitone span)
+    }
+    seq.tracks.push_back(std::move(trk));
+
+    const GenesisBankBakePlan snesPlan = buildDefaultFmBakePlan(bank, &seq, "ct", FmConversionPreset::SnesAramSaver);
+    const GenesisBankBakePlan itPlan = buildDefaultFmBakePlan(bank, &seq, "it", FmConversionPreset::HighQualityIt);
+    check(!snesPlan.items.empty() && snesPlan.items[0].suggestedRootKey >= 72,
+          "upper-range pitch sampling picks p85 >= 72 for C3..C6 brass");
+    check(snesPlan.items[0].options.maxLoopStartMs <= 100.0 &&
+              itPlan.items[0].options.maxLoopStartMs >= 250.0,
+          "SNES preset searches for earlier short loop than HQ IT");
+    check(snesPlan.items[0].options.multiSampleKeys.empty(),
+          "SNES skips multisamples for long-attack mod-evolving brass");
+    check(itPlan.items[0].options.multiSampleKeys.size() >= 2u,
+          "IT/PS1 enables multisamples for wide 3-octave melodic span");
+
+    const std::vector<int> snesUltra = recommendMultiSampleKeys(
+        48, 84, /*isSnes=*/true, /*isUltraShortLoop=*/true, /*isPercussive=*/false, FmConversionPreset::SnesAramSaver);
+    check(snesUltra.size() >= 2u,
+          "SNES enables multisamples for ultra-short single/double-cycle loop over 2+ octaves");
+
+    auto msRes = bakeGenesisBankWithPlan(bank, itPlan);
+    check(msRes.ok() && !msRes.value.bank.instrumentLayout.empty() &&
+              !msRes.value.multiSampleSplits.empty(),
+          "bakeGenesisBankWithPlan populates instrumentLayout regions for multisamples");
+    if (msRes.ok()) {
+      akseq::codec::akao::Sequence seqCopy = seq;
+      const int edits = applyFmBakePlanToSequence(seqCopy, bank, itPlan, msRes.value);
+      int pcCount = 0;
+      for (const auto& ev : seqCopy.tracks[0].events) {
+        if (ev.opcode == 0xA1) ++pcCount;
+      }
+      check(edits > 0 && pcCount >= 2,
+            "applyFmBakePlanToSequence emits 0xA1 switches for multisample key splits");
+    }
+  }
+
+  // 2. Detuned carrier phase -> ShortLoopWithPhaseEnvelope + MimicWithVolumeEnvelope + SNES 0xB8 tremolo.
+  {
+    akseq::config::FmPatch det;
+    det.algorithm = 4;  // OP2 + OP4 carriers
+    det.operators[1].mul = 1; det.operators[1].totalLevel = 0; det.operators[1].attackRate = 31;
+    det.operators[1].decayRate = 0; det.operators[1].sustainLevel = 0; det.operators[1].detune = 3;
+    det.operators[3].mul = 1; det.operators[3].totalLevel = 0; det.operators[3].attackRate = 31;
+    det.operators[3].decayRate = 0; det.operators[3].sustainLevel = 0; det.operators[3].detune = 7;
+
+    const FmBakeOptions optSnes = recommendFmBakeOptions(det, 69, "ct", FmConversionPreset::SnesAramSaver);
+    check(optSnes.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope &&
+              optSnes.detuneMode == FmDetuneMode::MimicWithVolumeEnvelope &&
+              optSnes.loopCycles <= 2,
+          "detuned carrier defaults to ShortLoopWithPhaseEnvelope with 1-2 cycles");
+
+    akseq::play::AkaoBank bank;
+    bank.articulations.resize(1);
+    bank.articulations[0].unityKey = 69;
+    bank.programMap = {0};
+    bank.genesisPatches.resize(1);
+    bank.genesisPatches[0].kind = akseq::config::GenesisVoiceKind::Fm;
+    bank.genesisPatches[0].hasFm = true;
+    bank.genesisPatches[0].fm = det;
+
+    akseq::codec::akao::Sequence seq;
+    akseq::codec::akao::Track trk;
+    trk.events.push_back(makePc(0, 0));
+    trk.events.push_back(makeNote(0, 69, 96));
+    seq.tracks.push_back(std::move(trk));
+
+    const GenesisBankBakePlan snesPlan = buildDefaultFmBakePlan(bank, &seq, "ct", FmConversionPreset::SnesAramSaver);
+    const GenesisBankBakePlan smodPlan = buildDefaultFmBakePlan(bank, &seq, "snesmod", FmConversionPreset::SnesBalanced);
+    auto snesRes = bakeGenesisBankWithPlan(bank, snesPlan);
+    auto smodRes = bakeGenesisBankWithPlan(bank, smodPlan);
+    check(snesRes.ok() && !snesRes.value.snesPhaseTremoloHz.empty(),
+          "native SNES bake records phase tremolo Hz for 0xB8 emission");
+    check(smodRes.ok() && smodRes.value.snesPhaseTremoloHz.empty(),
+          "SNESMOD bake uses volume envelope instead of 0xB8 tremolo");
+    if (snesRes.ok()) {
+      akseq::codec::akao::Sequence sc = seq;
+      applyFmBakePlanToSequence(sc, bank, snesPlan, snesRes.value);
+      bool hasB8 = false;
+      for (const auto& ev : sc.tracks[0].events) {
+        if (ev.opcode == 0xB8) hasB8 = true;
+      }
+      check(hasB8, "applyFmBakePlanToSequence emits 0xB8 tremolo on native SNES for phase-detuned patch");
+    }
+  }
+
+  // 3. Long FM drum: SNES <=32 kHz cap + tight-RAM drum loop + decay envelope.
+  {
+    akseq::config::FmPatch drum;
+    drum.algorithm = 0;
+    drum.operators[3].mul = 1;
+    drum.operators[3].totalLevel = 0;
+    drum.operators[3].attackRate = 31;
+    drum.operators[3].decayRate = 22;
+    drum.operators[3].sustainLevel = 15;
+    drum.operators[3].releaseRate = 12;
+
+    FmBakeOptions dOpt;
+    dOpt.useSmartLoop = true;
+    dOpt.key = 40;
+    dOpt.sampleRate = 44100u;
+    dOpt.targetDriverId = "ct";
+    dOpt.drumLoopWithDecayEnvelope = true;
+    dOpt.holdSeconds = 0.45;
+    dOpt.tailSeconds = 0.2;
+    const auto dRes = bakeFmPatchToSample(drum, dOpt);
+    check(dRes.ok() && dRes.value.sampleRate <= 32000u && dRes.value.looped &&
+              dRes.value.drumDecayEnvelopeSynthesized &&
+              dRes.value.volumeEnvelope.enabled && !dRes.value.volumeEnvelope.loop &&
+              !dRes.value.volumeEnvelope.points.empty() &&
+              dRes.value.volumeEnvelope.points.back().value == 0,
+          "tight-RAM drum loop+decay caps SNES rate <=32kHz, loops short body, decays envelope to 0");
+
+    akseq::play::AkaoBank dBank;
+    dBank.articulations.resize(1);
+    dBank.articulations[0].unityKey = 40;
+    dBank.programMap = {0};
+    dBank.genesisPatches.resize(1);
+    dBank.genesisPatches[0].kind = akseq::config::GenesisVoiceKind::Fm;
+    dBank.genesisPatches[0].hasFm = true;
+    dBank.genesisPatches[0].fm = drum;
+
+    GenesisBankBakePlan tightPlan;
+    tightPlan.targetDriverId = "ct";
+    tightPlan.ramBudgetBytes = 400u;
+    FmInstrumentBakePlan dItem;
+    dItem.rowIndex = 0;
+    dItem.sourceKind = GenesisInstrumentSourceKind::Fm;
+    dItem.options.loopMode = FmLoopMode::OneShot;
+    dItem.options.sampleRate = 32000u;
+    dItem.options.holdSeconds = 0.45;
+    dItem.options.tailSeconds = 0.15;
+    dItem.options.key = 40;
+    tightPlan.items.push_back(dItem);
+    autoFitFmBakePlanToBudget(dBank, tightPlan);
+    check(tightPlan.items[0].options.drumLoopWithDecayEnvelope,
+          "autoFitFmBakePlanToBudget switches long OneShot SNES drum to drumLoopWithDecayEnvelope");
+  }
+
+  // 4. Sequence-aware chord, IT arpeggio (Jxy), and echoing chorus-overlap automation.
+  {
+    akseq::play::AkaoBank pBank;
+    pBank.articulations.resize(1);
+    pBank.articulations[0].unityKey = 60;
+    pBank.programMap = {0};
+    pBank.genesisPatches.resize(1);
+    pBank.genesisPatches[0].kind = akseq::config::GenesisVoiceKind::PsgTone;
+
+    // 4a. Common recurring intervals ({0,4} and {0,7}) -> SampledCommonIntervals.
+    akseq::codec::akao::Sequence seqCommon;
+    akseq::codec::akao::Track t0, t1;
+    t0.events.push_back(makePc(0, 0));
+    t1.events.push_back(makePc(0, 0));
+    for (int i = 0; i < 6; ++i) {
+      t0.events.push_back(makeNote(i * 48, 60, 40));
+      t1.events.push_back(makeNote(i * 48, (i % 2 == 0) ? 64 : 67, 40));
+    }
+    seqCommon.tracks.push_back(t0);
+    seqCommon.tracks.push_back(t1);
+    auto cgCommon = analyzeGenesisSequenceChords(seqCommon, pBank, "ct", FmConversionPreset::SnesAramSaver);
+    check(!cgCommon.empty() && cgCommon[0].strategy == SequenceChordStrategy::SampledCommonIntervals &&
+              cgCommon[0].intervalSets.size() == 2u,
+          "recurring 2-note PSG chords select SampledCommonIntervals with 2 exact interval sets");
+    if (!cgCommon.empty()) {
+      GenesisBankBakePlan cPlan = buildDefaultFmBakePlan(pBank, &seqCommon, "ct", FmConversionPreset::SnesAramSaver);
+      cPlan.chordGroups[0].enabled = true;
+      auto cBaked = bakeGenesisBankWithPlan(pBank, cPlan);
+      check(cBaked.ok() && cBaked.value.bakedChordSamples.size() == 2u,
+            "SampledCommonIntervals bakes 2 exact interval samples");
+      if (cBaked.ok()) {
+        applyFmBakePlanToSequence(seqCommon, pBank, cPlan, cBaked.value);
+        int remSecNotes = 0;
+        for (const auto& ev : seqCommon.tracks[1].events) {
+          if (ev.category == akseq::codec::akao::Category::Note) ++remSecNotes;
+        }
+        check(remSecNotes == 0, "SampledCommonIntervals merges all secondary chord notes onto 1 track");
+      }
+    }
+
+    // 4b. Many distinct chord shapes on IT -> ItArpeggioEffect (0xE3 -> Jxy).
+    akseq::codec::akao::Sequence seqArp;
+    akseq::codec::akao::Track a0, a1;
+    a0.events.push_back(makePc(0, 0));
+    a1.events.push_back(makePc(0, 0));
+    const int diffs[] = {3, 4, 5, 7, 8, 9};
+    for (int i = 0; i < 6; ++i) {
+      a0.events.push_back(makeNote(i * 48, 60, 40));
+      a1.events.push_back(makeNote(i * 48, 60 + diffs[i], 40));
+    }
+    seqArp.tracks.push_back(a0);
+    seqArp.tracks.push_back(a1);
+    auto cgArp = analyzeGenesisSequenceChords(seqArp, pBank, "it", FmConversionPreset::HighQualityIt);
+    check(!cgArp.empty() && cgArp[0].strategy == SequenceChordStrategy::ItArpeggioEffect,
+          "many distinct chord shapes on IT select ItArpeggioEffect");
+    if (!cgArp.empty()) {
+      GenesisBankBakePlan aPlan = buildDefaultFmBakePlan(pBank, &seqArp, "it", FmConversionPreset::HighQualityIt);
+      aPlan.chordGroups[0].enabled = true;
+      auto aBaked = bakeGenesisBankWithPlan(pBank, aPlan);
+      if (aBaked.ok()) {
+        applyFmBakePlanToSequence(seqArp, pBank, aPlan, aBaked.value);
+        bool hasArp = false;
+        for (const auto& ev : seqArp.tracks[0].events) {
+          if (ev.opcode == akseq::codec::akao::kArpeggioOpcode && ev.operand != 0) hasArp = true;
+        }
+        check(hasArp, "ItArpeggioEffect injects kArpeggioOpcode (0xE3) events");
+        const auto itRes = akseq::codec::it::exportItFile(seqArp, aBaked.value.bank, nullptr, nullptr, {});
+        bool foundJ = false;
+        if (itRes.ok() && !itRes.value.empty()) {
+          const auto parsed = akseq::codec::it::readItFile(itRes.value);
+          if (parsed.ok()) {
+            for (const auto& pat : parsed.value.patterns) {
+              for (const auto& row : pat.rowsData) {
+                for (const auto& cell : row.cells) {
+                  if (cell.effect == static_cast<std::int16_t>('J' - 'A' + 1) && cell.param != 0) {
+                    foundJ = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+        check(itRes.ok() && foundJ, "IT writer exports kArpeggioOpcode (0xE3) as Jxy effect");
+      }
+    }
+
+    // 4c. Echoing overlapping square wave -> ChorusOverlapSample.
+    akseq::codec::akao::Sequence seqCh;
+    akseq::codec::akao::Track c0, c1;
+    c0.events.push_back(makePc(0, 0));
+    c1.events.push_back(makePc(0, 0));
+    for (int i = 0; i < 4; ++i) {
+      c0.events.push_back(makeNote(i * 64, 64, 48));
+      c1.events.push_back(makeNote(i * 64 + 12, 64, 40));
+    }
+    seqCh.tracks.push_back(c0);
+    seqCh.tracks.push_back(c1);
+    auto cgCh = analyzeGenesisSequenceChords(seqCh, pBank, "ct", FmConversionPreset::SnesAramSaver);
+    check(!cgCh.empty() && cgCh[0].strategy == SequenceChordStrategy::ChorusOverlapSample,
+          "echoing square wave overlap selects ChorusOverlapSample");
+    if (!cgCh.empty()) {
+      GenesisBankBakePlan chPlan = buildDefaultFmBakePlan(pBank, &seqCh, "ct", FmConversionPreset::SnesAramSaver);
+      chPlan.chordGroups[0].enabled = true;
+      auto chBaked = bakeGenesisBankWithPlan(pBank, chPlan);
+      check(chBaked.ok() && !chBaked.value.bakedChorusRows.empty(),
+            "ChorusOverlapSample bakes detuned chorus row");
+      if (chBaked.ok()) {
+        applyFmBakePlanToSequence(seqCh, pBank, chPlan, chBaked.value);
+        int remEcho = 0;
+        for (const auto& ev : seqCh.tracks[1].events) {
+          if (ev.category == akseq::codec::akao::Category::Note) ++remEcho;
+        }
+        check(remEcho == 0, "ChorusOverlapSample switches to chorus sample and drops echoed track notes");
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3026,6 +3334,7 @@ int main() {
   testCdaSidecar();
   testFmPatchBake();
   testFmToSampleAdvancedModes();
+  testSmartPresetsAndChordAutomation();
   testGenesisFmBankBakeForSampledTarget();
   testGenesisSampleAudition();
   testSonic1SfxScan();

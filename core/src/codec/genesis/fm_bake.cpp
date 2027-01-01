@@ -9,6 +9,7 @@
 #include "akseq/play/genesis_renderer.h"
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/loop_alignment.h"
+#include "akseq/play/player.h"
 
 #include <algorithm>
 #include <array>
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -933,12 +935,14 @@ std::uint32_t estimateItemBytes(const FmInstrumentBakePlan& item,
       break;
   }
   const auto n = static_cast<std::size_t>(std::ceil(std::max(16.0, estSamples)));
+  const std::uint32_t splitCount =
+      static_cast<std::uint32_t>(std::max<std::size_t>(1u, item.options.multiSampleKeys.size()));
   if (isSnesDriverId(targetDriverId)) {
     const std::uint32_t raw = brrByteSize(n);
-    return (raw + 15u) & ~15u;  // match 16-byte ARAM placement alignment
+    return ((raw + 15u) & ~15u) * splitCount;  // match 16-byte ARAM placement alignment
   }
-  if (isPsxDriverId(targetDriverId)) return spuByteSize(n);
-  return static_cast<std::uint32_t>(n * 2u);
+  if (isPsxDriverId(targetDriverId)) return spuByteSize(n) * splitCount;
+  return static_cast<std::uint32_t>(n * 2u) * splitCount;
 }
 
 std::uint32_t estimateNonFmBytes(const play::AkaoBank& bank,
@@ -1060,6 +1064,11 @@ FmPatchAnalysis analyzeFmPatchForSample(const config::FmPatch& patch,
       const double dSec = chip::ym2612::decaySeconds(op.decayRate, op.sustainLevel, kc, op.rateScaling);
       const double settleMs = std::min(350.0, (aSec + std::min(dSec, 0.35)) * 1000.0);
       maxModSettleMs = std::max(maxModSettleMs, settleMs);
+      if (op.attackRate < 28 ||
+          (op.decayRate > 0 && op.decayRate < 26 && op.sustainLevel >= 2) ||
+          op.sustainRate > 0) {
+        info.hasTimeVaryingModulation = true;
+      }
     }
   }
 
@@ -1162,11 +1171,15 @@ FmBakeOptions recommendFmBakeOptions(const config::FmPatch& patch,
   opt.loopCrossfadeSamples = 8;
 
   bool trimStartFallback = false;
+  const bool snesTarget = isSnesDriverId(targetDriverId) ||
+                          preset == FmConversionPreset::SnesAramSaver ||
+                          preset == FmConversionPreset::SnesBalanced;
   switch (preset) {
     case FmConversionPreset::SnesAramSaver:
       opt.sampleRate = (opt.key <= 52) ? 16000u : 22050u;
       opt.oversample = 2;
       opt.loopCycles = 1;
+      opt.maxLoopStartMs = 95.0;
       opt.blockAlign = FmBlockAlignTarget::SnesBrr16;
       opt.holdSeconds = analysis.isPercussive ? 0.18 : 0.6;
       opt.tailSeconds = 0.12;
@@ -1177,6 +1190,7 @@ FmBakeOptions recommendFmBakeOptions(const config::FmPatch& patch,
       opt.sampleRate = 22050u;
       opt.oversample = 2;
       opt.loopCycles = 2;
+      opt.maxLoopStartMs = 150.0;
       opt.blockAlign = FmBlockAlignTarget::SnesBrr16;
       opt.holdSeconds = analysis.isPercussive ? 0.25 : 0.8;
       opt.tailSeconds = 0.18;
@@ -1187,6 +1201,7 @@ FmBakeOptions recommendFmBakeOptions(const config::FmPatch& patch,
       opt.sampleRate = 32000u;
       opt.oversample = 2;
       opt.loopCycles = 2;
+      opt.maxLoopStartMs = 240.0;
       opt.blockAlign = FmBlockAlignTarget::PsxSpu28;
       opt.holdSeconds = analysis.isPercussive ? 0.35 : 1.0;
       opt.tailSeconds = 0.25;
@@ -1197,6 +1212,7 @@ FmBakeOptions recommendFmBakeOptions(const config::FmPatch& patch,
       opt.sampleRate = 44100u;
       opt.oversample = 4;
       opt.loopCycles = 4;
+      opt.maxLoopStartMs = 320.0;
       opt.blockAlign = FmBlockAlignTarget::None;
       opt.holdSeconds = analysis.isPercussive ? 0.50 : 1.4;
       opt.tailSeconds = 0.35;
@@ -1205,11 +1221,44 @@ FmBakeOptions recommendFmBakeOptions(const config::FmPatch& patch,
   }
 
   if (analysis.isPercussive) {
-    opt.loopMode = FmLoopMode::OneShot;
+    if (snesTarget && opt.sampleRate > 32000u) {
+      opt.sampleRate = 32000u;
+    }
+    const bool longTightSnesDrum =
+        (preset == FmConversionPreset::SnesAramSaver) &&
+        (analysis.matchedAdsr.decaySeconds > 0.25 || (opt.holdSeconds + opt.tailSeconds) > 0.28);
+    if (longTightSnesDrum) {
+      opt.drumLoopWithDecayEnvelope = true;
+      opt.loopMode = FmLoopMode::AttackPlusShortLoop;
+      opt.trimStart = false;
+      opt.trimEnd = true;
+    } else {
+      opt.loopMode = FmLoopMode::OneShot;
+    }
+  } else if (analysis.hasCarrierDetune ||
+             (analysis.hasDetune && analysis.estimatedBeatHz >= 0.4)) {
+    // Detune phase trick: single/double-cycle loop + volume envelope (IT/SNESMOD)
+    // or channel-volume tremolo (native SNES).
+    opt.loopMode = FmLoopMode::ShortLoopWithPhaseEnvelope;
+    opt.detuneMode = FmDetuneMode::MimicWithVolumeEnvelope;
+    opt.loopCycles = (preset == FmConversionPreset::SnesAramSaver) ? 1 : 2;
+    opt.trimStart = !analysis.hasTimeVaryingModulation;
+    opt.trimEnd = true;
+    const FmAutoLoopResult autoLoop = findAutoFmLoop(patch, opt, FmAutoLoopKind::ShortLoop);
+    if (autoLoop.found) {
+      opt.loopStartSamples = static_cast<std::int32_t>(autoLoop.loopStartSamples);
+      opt.loopEndSamples = static_cast<std::int32_t>(autoLoop.loopEndSamples);
+      opt.loopPositionMs = autoLoop.loopStartMs;
+      opt.loopEndMs = autoLoop.loopEndMs;
+      opt.loopCycles = std::clamp(autoLoop.detectedCycles, 1, 2);
+    } else {
+      opt.loopPositionMs = opt.trimStart ? 0.0 : std::min(opt.maxLoopStartMs > 0.0 ? opt.maxLoopStartMs : 95.0,
+                                                          analysis.estimatedModSettleMs);
+    }
   } else {
     opt.loopMode = FmLoopMode::AttackPlusShortLoop;
     opt.detuneMode = FmDetuneMode::StripForCleanLoop;
-    opt.trimStart = trimStartFallback;
+    opt.trimStart = analysis.hasTimeVaryingModulation ? false : trimStartFallback;
     opt.trimEnd = true;
     const FmAutoLoopResult autoLoop = findAutoFmLoop(patch, opt, FmAutoLoopKind::ShortLoop);
     if (autoLoop.found) {
@@ -1219,7 +1268,8 @@ FmBakeOptions recommendFmBakeOptions(const config::FmPatch& patch,
       opt.loopEndMs = autoLoop.loopEndMs;
       opt.loopCycles = std::clamp(autoLoop.detectedCycles, 1, 16);
     } else {
-      opt.loopPositionMs = opt.trimStart ? 0.0 : std::min(120.0, analysis.estimatedModSettleMs);
+      const double capMs = opt.maxLoopStartMs > 0.0 ? opt.maxLoopStartMs : 120.0;
+      opt.loopPositionMs = opt.trimStart ? 0.0 : std::min(capMs, analysis.estimatedModSettleMs);
     }
   }
   return opt;
@@ -1251,18 +1301,22 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
   FmBakeResult result;
   const int key = std::clamp(options.key, 0, 127);
   const int decimation = std::clamp(options.decimationFactor, 1, 4);
-  const unsigned effRate = std::clamp<unsigned>(options.sampleRate / static_cast<unsigned>(decimation),
-                                                4000u, 48000u);
-  const unsigned preDecimRate = effRate * static_cast<unsigned>(decimation);
+  unsigned effRate = std::clamp<unsigned>(options.sampleRate / static_cast<unsigned>(decimation),
+                                          4000u, 48000u);
   const int oversample = std::clamp(options.oversample, 1, 8);
   const bool isChord = options.chordIntervals.size() > 1;
-  const bool wantsLoop = options.loopMode != FmLoopMode::OneShot;
+  const bool wantsLoop = options.loopMode != FmLoopMode::OneShot || options.drumLoopWithDecayEnvelope;
   const bool wantsPhaseEnv = options.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope ||
                              options.detuneMode == FmDetuneMode::MimicWithVolumeEnvelope;
   // Strictly tie phase-cycle recording to the loop mode so detuneMode never hijacks AttackPlusShortLoop.
   const bool wantsPhaseRecord = options.loopMode == FmLoopMode::PhaseCycleLoop;
 
   const FmPatchAnalysis analysis = analyzeFmPatchForSample(patch, key, options.targetDriverId);
+  if (analysis.isPercussive && isSnesDriverId(options.targetDriverId) && effRate > 32000u) {
+    effRate = 32000u;
+    result.notes.push_back("SNES drum sample rate capped at 32000 Hz");
+  }
+  const unsigned preDecimRate = effRate * static_cast<unsigned>(decimation);
   result.rootKey = key;
   result.sampleRate = effRate;
   result.detectedBeatHz = analysis.estimatedBeatHz;
@@ -1285,7 +1339,7 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
   if (stripDt) {
     renderPatch = stripDetune(renderPatch);
   }
-  if (wantsLoop && options.matchAdsr && options.flattenCarrierEnvelope) {
+  if (wantsLoop && !options.drumLoopWithDecayEnvelope && options.matchAdsr && options.flattenCarrierEnvelope) {
     renderPatch = flattenCarrierEnvelopes(renderPatch);
   }
 
@@ -1301,7 +1355,7 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
       hasExplicitStart
           ? (static_cast<double>(options.loopStartSamples) / static_cast<double>(effRate))
           : ((options.loopMode == FmLoopMode::TrimmedSingleCycle ||
-              options.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope)
+              (options.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope && effectiveTrimStart))
                  ? 0.0
                  : std::max(0.0, options.loopPositionMs * 0.001));
   const double explicitLoopEndSec =
@@ -1312,7 +1366,10 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
   double holdSec = options.holdSeconds;
   double tailSec = options.tailSeconds;
 
-  if (wantsLoop) {
+  if (options.drumLoopWithDecayEnvelope) {
+    holdSec = std::max(0.35, options.holdSeconds);
+    tailSec = std::max(0.15, options.tailSeconds);
+  } else if (wantsLoop) {
     const double baseSpanSec = std::max(leadSec, explicitLoopEndSec);
     if (wantsPhaseRecord) {
       const double targetPhaseSec = std::clamp(
@@ -1397,7 +1454,96 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
     looped = loopEnd > loopStart + 3u;
   };
 
-  if (options.loopMode == FmLoopMode::OneShot) {
+  if (options.drumLoopWithDecayEnvelope) {
+    // Tight-RAM drum trick: capture a decaying volume envelope from the full unflattened hit,
+    // then loop a short body segment [25..95 ms] and trim the ringout tail.
+    const std::size_t hop = std::max<std::size_t>(1u, static_cast<std::size_t>(std::llround(effRate * 0.020)));
+    const std::size_t numHops = mono.size() / hop;
+    std::vector<double> drumRms;
+    drumRms.reserve(numHops);
+    double maxRms = 0.0;
+    for (std::size_t h = 0; h < numHops; ++h) {
+      const double r = windowRms(mono, h * hop, hop);
+      drumRms.push_back(r);
+      maxRms = std::max(maxRms, r);
+    }
+    config::TrackerEnvelope env;
+    env.enabled = true;
+    env.loop = false;
+    env.sustain = false;
+    std::size_t decay10Hop = numHops;
+    if (maxRms > 1.0e-5 && !drumRms.empty()) {
+      for (double& r : drumRms) r /= maxRms;
+      for (std::size_t h = 0; h < drumRms.size(); ++h) {
+        if (h > 0 && drumRms[h] < 0.10) {
+          decay10Hop = h;
+          break;
+        }
+      }
+      const std::size_t endHop = std::min(drumRms.size(), std::max<std::size_t>(4u, decay10Hop + 4u));
+      const std::size_t maxNodes = 24u;
+      const std::size_t count = std::min(endHop, maxNodes);
+      for (std::size_t k = 0; k < count; ++k) {
+        const std::size_t h = (count > 1u) ? (k * (endHop - 1u)) / (count - 1u) : 0u;
+        const int tick = static_cast<int>(h);
+        const int val = (k + 1u == count)
+                            ? 0
+                            : std::clamp(static_cast<int>(std::lround(drumRms[h] * 64.0)), 0, 64);
+        if (env.points.empty() || tick > env.points.back().tick) {
+          env.points.push_back({tick, val});
+        }
+      }
+      if (env.points.size() == 1u) env.points.push_back({std::max(1, env.points.back().tick + 1), 0});
+      env.points.back().value = 0;
+    } else {
+      env.points = {{0, 64}, {12, 0}};
+    }
+    result.volumeEnvelope = std::move(env);
+    result.drumDecayEnvelopeSynthesized = true;
+    const double decaySec = std::clamp(static_cast<double>(std::max<std::size_t>(2u, decay10Hop)) * 0.020, 0.06, 2.0);
+    hub::HubAdsrLane drumLane = analysis.matchedAdsr;
+    drumLane.decaySeconds = decaySec;
+    drumLane.sustainLevel = 0.0;
+    drumLane.releaseSeconds = std::min(decaySec, 0.35);
+    result.hasMatchedAdsr = true;
+    result.matchedPsxAdsrFields = hub::psxAdsrFromHubEnvelope(drumLane);
+    const hub::SdspAdsrParams snesAdsr = hub::sdspAdsrFromHubEnvelope(drumLane);
+    result.matchedSnesAdsr1 = encodeSnesAdsr1(snesAdsr);
+    result.matchedSnesAdsr2 = encodeSnesAdsr2(snesAdsr);
+
+    const std::size_t winLo = std::min<std::size_t>(mono.size() / 3u, static_cast<std::size_t>(std::llround(0.025 * effRate)));
+    const std::size_t winHi = std::min<std::size_t>(mono.size() > 64u ? mono.size() - 64u : winLo,
+                                                    static_cast<std::size_t>(std::llround(0.095 * effRate)));
+    double bestDrumCorr = -2.0;
+    std::size_t bestStart = winLo;
+    std::size_t bestEnd = std::min(mono.size() - 1u, winLo + 64u);
+    const std::size_t stepStart = std::max<std::size_t>(4u, (winHi > winLo ? (winHi - winLo) / 16u : 4u));
+    const std::size_t maxLen = std::min<std::size_t>(256u, mono.size() > winLo + 32u ? mono.size() - winLo - 32u : 64u);
+    for (std::size_t s = winLo; s < winHi; s += stepStart) {
+      const std::size_t zStart = findNearestRisingZeroCrossing(mono, s, 24u);
+      for (std::size_t len = 32u; len <= maxLen; len += 16u) {
+        if (zStart + len + 16u >= mono.size()) break;
+        const std::size_t e = findBestLoopEnd(mono, zStart, zStart + len, 12u);
+        if (e <= zStart + 24u || e >= mono.size()) continue;
+        const std::size_t cw = std::min<std::size_t>({e - zStart, 64u, mono.size() - e});
+        const double corr = windowCorrelation(mono, zStart, e, cw);
+        if (corr > bestDrumCorr) {
+          bestDrumCorr = corr;
+          bestStart = zStart;
+          bestEnd = e;
+        }
+      }
+    }
+    loopStart = bestStart;
+    loopEnd = std::max(loopStart + 16u, std::min(mono.size() - 1u, bestEnd));
+    looped = true;
+    untrimmedTotal = static_cast<std::uint32_t>(mono.size());
+    untrimmedStart = static_cast<std::uint32_t>(loopStart);
+    untrimmedEnd = static_cast<std::uint32_t>(loopEnd);
+    result.notes.push_back("Tight-RAM drum loop + ringout decay envelope (" +
+                           std::to_string(loopStart) + ".." + std::to_string(loopEnd) +
+                           " smp, decay " + std::to_string(static_cast<int>(std::lround(decaySec * 1000.0))) + " ms)");
+  } else if (options.loopMode == FmLoopMode::OneShot) {
     // Trim trailing silence below -60 dB.
     double maxAbs = 0.0;
     for (float s : mono) maxAbs = std::max(maxAbs, std::abs(static_cast<double>(s)));
@@ -1532,7 +1678,9 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
   double peakOut = 0.0;
   std::vector<std::int16_t> pcm16 = floatToPcm16(mono, options.normalizePeak, &peakOut);
   if (looped) {
-    const int xfade = isChord ? std::max(16, options.loopCrossfadeSamples) : options.loopCrossfadeSamples;
+    const int xfade = isChord ? std::max(16, options.loopCrossfadeSamples)
+                              : (options.drumLoopWithDecayEnvelope ? std::max(12, options.loopCrossfadeSamples)
+                                                                   : options.loopCrossfadeSamples);
     applyLoopCrossfade(pcm16, loopStart, loopEnd, xfade);
   }
 
@@ -1549,6 +1697,11 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
     alignOpts.sourceRate = static_cast<double>(effRate);
     alignOpts.preferredRate = static_cast<double>(effRate);
     alignOpts.blockSamples = blockSamples;
+    const bool capSnesDrum32k = isSnesDriverId(options.targetDriverId) &&
+                                (analysis.isPercussive || options.drumLoopWithDecayEnvelope);
+    if (capSnesDrum32k && effRate > 0u) {
+      alignOpts.maxRateRatio = std::min(alignOpts.maxRateRatio, 32000.0 / static_cast<double>(effRate));
+    }
     alignOpts.maxCopies = (isShortLoopMode && loopStart > 0u && loopBody <= blockSamples * 4u)
                               ? 1u
                               : (isShortLoopMode ? 2u : 4u);
@@ -1557,7 +1710,8 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
         play::alignLoopedPcmForHardwareBlock(pcm16, loopStart, alignOpts);
     if (!aligned.pcm.empty() &&
         aligned.loopStart % blockSamples == 0u &&
-        aligned.pcm.size() % blockSamples == 0u) {
+        aligned.pcm.size() % blockSamples == 0u &&
+        (!capSnesDrum32k || aligned.encodedRateHz <= 32000.0)) {
       pcm16 = aligned.pcm;
       loopStart = aligned.loopStart;
       loopEnd = pcm16.size();
@@ -1585,7 +1739,11 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
       }
       const std::size_t bodyLen = (pcm16.size() > loopStart) ? (pcm16.size() - loopStart) : 0u;
       if (bodyLen > 0u && (bodyLen % blockSamples) != 0u) {
-        const std::size_t newBody = ((bodyLen + blockSamples - 1u) / blockSamples) * blockSamples;
+        std::size_t newBody = ((bodyLen + blockSamples - 1u) / blockSamples) * blockSamples;
+        if (capSnesDrum32k && bodyLen >= blockSamples &&
+            (static_cast<double>(effRate) * static_cast<double>(newBody) / static_cast<double>(bodyLen)) > 32000.0) {
+          newBody = (bodyLen / blockSamples) * blockSamples;
+        }
         const std::size_t oldEnd = pcm16.size();
         std::vector<std::int16_t> resampledBody = play::resamplePcm(
             std::span<const std::int16_t>(pcm16.data() + loopStart, bodyLen),
@@ -1606,7 +1764,9 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
   }
 
   // Synthesize phase-beating mimic volume envelope (Sonic 1 Green Hill technique) or matched ADSR curve.
-  if (wantsPhaseEnv && looped) {
+  if (options.drumLoopWithDecayEnvelope) {
+    // Already populated above from the unflattened drum hit.
+  } else if (wantsPhaseEnv && looped) {
     config::FmPatch refPatch = patch;
     if (options.flattenCarrierEnvelope) refPatch = flattenCarrierEnvelopes(refPatch);
     const double refDur = std::clamp(
@@ -1620,12 +1780,26 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
       result.detectedBeatPeriodMs = beat.periodMs;
     }
     if (!beat.rmsEnvelope.empty()) {
+      double minRms = 1.0;
+      double maxRms = 0.0;
+      const std::size_t sHop = std::min(beat.cycleStartHop, beat.rmsEnvelope.size() - 1u);
+      const std::size_t eHop = beat.found
+                                   ? std::min(beat.rmsEnvelope.size(), sHop + std::max<std::size_t>(4u, beat.periodHops))
+                                   : beat.rmsEnvelope.size();
+      for (std::size_t h = sHop; h < eHop; ++h) {
+        minRms = std::min(minRms, beat.rmsEnvelope[h]);
+        maxRms = std::max(maxRms, beat.rmsEnvelope[h]);
+      }
+      result.phaseTremoloDepth = (maxRms > 1.0e-5) ? std::clamp((maxRms - minRms) / maxRms, 0.0, 1.0) : 0.0;
       result.volumeEnvelope = synthesizePhaseVolumeEnvelope(
           beat, analysis.estimatedPhaseCycleMs > 0.0 ? analysis.estimatedPhaseCycleMs : 320.0);
       result.phaseEnvelopeSynthesized = result.volumeEnvelope.enabled && result.volumeEnvelope.points.size() >= 2u;
       if (result.phaseEnvelopeSynthesized) {
+        const bool nativeSnesTremolo = isSnesDriverId(options.targetDriverId) &&
+                                       options.targetDriverId != "snesmod";
         result.notes.push_back(
-            "Synthesized looping phase-mimic volume envelope (" +
+            std::string(nativeSnesTremolo ? "SNES channel-volume tremolo (0xB8) phase mimic ("
+                                          : "SNESMOD/IT looping phase volume envelope (") +
             std::to_string(result.volumeEnvelope.points.size()) + " nodes, loop " +
             std::to_string(result.volumeEnvelope.loopBegin) + ".." +
             std::to_string(result.volumeEnvelope.loopEnd) + ")");
@@ -1692,13 +1866,22 @@ FmAutoLoopResult findAutoFmLoop(const config::FmPatch& patch,
   const double safePeak = std::max(rawPeak, 1.0e-5);
 
   if (kind == FmAutoLoopKind::ShortLoop) {
-    const std::size_t minStart = std::min<std::size_t>(
+    const double capMs = currentOptions.maxLoopStartMs;
+    std::size_t minStart = std::min<std::size_t>(
         mono.size() / 4u,
         static_cast<std::size_t>(std::llround(std::max(0.015, analysis.estimatedModSettleMs * 0.0005) * effRate)));
-    const std::size_t maxStart = std::min<std::size_t>(
+    if (capMs > 0.0 && capMs <= 160.0) {
+      const std::size_t cappedMin = static_cast<std::size_t>(std::llround(capMs * 0.35 * 0.001 * effRate));
+      minStart = std::min(minStart, std::max<std::size_t>(static_cast<std::size_t>(std::llround(0.012 * effRate)), cappedMin));
+    }
+    std::size_t maxStart = std::min<std::size_t>(
         mono.size() > 64u ? mono.size() - 64u : minStart,
         std::max<std::size_t>(minStart + static_cast<std::size_t>(std::llround(refinedPeriod * 4.0)),
                               static_cast<std::size_t>(std::llround(0.35 * effRate))));
+    if (capMs > 0.0) {
+      const std::size_t capSamples = static_cast<std::size_t>(std::llround(capMs * 0.001 * effRate));
+      maxStart = std::min(maxStart, std::max(minStart + 1u, capSamples));
+    }
     std::vector<std::size_t> starts;
     for (std::size_t i = std::max<std::size_t>(1u, minStart); i < maxStart; ++i) {
       if (mono[i - 1u] <= 0.0f && mono[i] > 0.0f) starts.push_back(i);
@@ -1760,7 +1943,8 @@ FmAutoLoopResult findAutoFmLoop(const config::FmPatch& patch,
         const double earlyFrac =
             static_cast<double>(s > minStart ? (s - minStart) : 0u) /
             static_cast<double>(std::max<std::size_t>(1u, maxStart > minStart ? (maxStart - minStart) : 1u));
-        const double score = 0.65 * corr - 0.25 * seamErr - 0.02 * static_cast<double>(c - 1) - 0.03 * earlyFrac;
+        const double earlyWeight = (currentOptions.maxLoopStartMs > 0.0 && currentOptions.maxLoopStartMs <= 160.0) ? 0.08 : 0.03;
+        const double score = 0.65 * corr - 0.25 * seamErr - 0.02 * static_cast<double>(c - 1) - earlyWeight * earlyFrac;
         if (score > bestScore) {
           bestScore = score;
           bestStart = s;
@@ -2237,23 +2421,257 @@ GenesisBankBakePlan buildDefaultFmBakePlan(const play::AkaoBank& bank,
       if (k < groupPitches.size() && !groupPitches[k].empty()) {
         std::vector<int> sorted = groupPitches[k];
         std::sort(sorted.begin(), sorted.end());
+        item.minPlayedKey = sorted.front();
+        item.maxPlayedKey = sorted.back();
         item.suggestedRootKey = std::clamp(sorted[sorted.size() / 2u], 36, 115);
       }
       continue;
     }
     if (item.sourceKind != GenesisInstrumentSourceKind::Fm) continue;
     int rootKey = bank.articulations[item.rowIndex].unityKey;
+    int minKey = rootKey;
+    int maxKey = rootKey;
     if (k < groupPitches.size() && !groupPitches[k].empty()) {
       std::vector<int> sorted = groupPitches[k];
       std::sort(sorted.begin(), sorted.end());
+      minKey = sorted.front();
+      maxKey = sorted.back();
       rootKey = sorted[sorted.size() / 2u];
     }
-    item.suggestedRootKey = std::clamp(rootKey, 36, 84);
+    item.minPlayedKey = std::clamp(minKey, 12, 108);
+    item.maxPlayedKey = std::clamp(maxKey, 12, 108);
     const auto& fmPatch = bank.genesisPatches[item.rowIndex].fm;
+    const FmPatchAnalysis preAnalysis = analyzeFmPatchForSample(fmPatch, std::clamp(rootKey, 24, 96), targetDriverId);
+    const bool snesTarget = isSnesDriverId(targetDriverId);
+    if (!preAnalysis.isPercussive && k < groupPitches.size() && !groupPitches[k].empty()) {
+      // Sample melodic instruments at an upper-range pitch (p85): higher notes transposed down sound cleaner.
+      std::vector<int> sorted = groupPitches[k];
+      std::sort(sorted.begin(), sorted.end());
+      const std::size_t p85Idx = std::min(sorted.size() - 1u, (sorted.size() * 85u) / 100u);
+      const int p85 = sorted[p85Idx];
+      if (maxKey >= 48) {
+        rootKey = std::clamp(p85, 48, snesTarget ? 84 : 88);
+      } else {
+        rootKey = std::clamp(maxKey, 24, 84);
+      }
+    }
+    item.suggestedRootKey = std::clamp(rootKey, 24, snesTarget ? 84 : 88);
     item.analysis = analyzeFmPatchForSample(fmPatch, item.suggestedRootKey, targetDriverId);
     item.options = recommendFmBakeOptions(fmPatch, item.suggestedRootKey, targetDriverId, preset);
+    const unsigned effRate = std::clamp<unsigned>(
+        item.options.sampleRate / static_cast<unsigned>(std::max(1, item.options.decimationFactor)),
+        4000u, 48000u);
+    const double loopEstSamples =
+        (item.options.loopEndSamples > item.options.loopStartSamples && item.options.loopStartSamples >= 0)
+            ? static_cast<double>(item.options.loopEndSamples - item.options.loopStartSamples)
+            : ((static_cast<double>(effRate) / std::max(20.0, midiToHz(static_cast<double>(item.options.key)))) *
+               std::max(1, item.options.loopCycles));
+    const bool isUltraShortLoop =
+        item.options.loopMode != FmLoopMode::OneShot &&
+        (item.options.trimStart || item.options.loopMode == FmLoopMode::TrimmedSingleCycle ||
+         (item.options.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope && item.options.trimStart)) &&
+        loopEstSamples <= 160.0;
+    item.options.multiSampleKeys = recommendMultiSampleKeys(
+        item.minPlayedKey, item.maxPlayedKey, snesTarget, isUltraShortLoop, item.analysis.isPercussive, preset);
+  }
+  if (seq != nullptr) {
+    plan.chordGroups = analyzeGenesisSequenceChords(*seq, bank, targetDriverId, preset);
   }
   return plan;
+}
+
+std::vector<int> recommendMultiSampleKeys(int minPlayedKey, int maxPlayedKey,
+                                          bool isSnes, bool isUltraShortLoop,
+                                          bool isPercussive, FmConversionPreset preset) {
+  (void)preset;
+  if (isPercussive) return {};
+  const int lo = std::clamp(minPlayedKey, 12, 108);
+  const int hi = std::clamp(maxPlayedKey, lo, 108);
+  const int span = hi - lo;
+  if (span < 18) return {};
+  // SNES rule: multisamples ONLY for very very short single/double-cycle loop samples.
+  if (isSnes && !isUltraShortLoop) return {};
+  const int zones = (span >= 30) ? 3 : 2;
+  const int maxAnchor = isSnes ? 84 : 88;
+  std::vector<int> keys;
+  keys.reserve(static_cast<std::size_t>(zones));
+  for (int z = 0; z < zones; ++z) {
+    const int zLo = lo + (span * z) / zones;
+    const int zHi = lo + (span * (z + 1)) / zones;
+    const int anchor = std::clamp(zLo + static_cast<int>(std::lround(static_cast<double>(zHi - zLo) * 0.85)),
+                                  36, maxAnchor);
+    if (keys.empty() || keys.back() < anchor) keys.push_back(anchor);
+  }
+  return keys.size() >= 2u ? keys : std::vector<int>{};
+}
+
+std::vector<SequenceChordGroup> analyzeGenesisSequenceChords(
+    const codec::akao::Sequence& seq,
+    const play::AkaoBank& bank,
+    std::string_view targetDriverId,
+    FmConversionPreset preset) {
+  struct NoteSpan {
+    std::size_t track = 0;
+    std::int32_t tick = 0;
+    std::int32_t endTick = 0;
+    int key = 60;
+    std::size_t row = 0;
+    GenesisInstrumentSourceKind kind = GenesisInstrumentSourceKind::Fm;
+  };
+  std::vector<std::vector<NoteSpan>> notesByTrack(seq.tracks.size());
+  for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+    int curProg = 0;
+    for (const auto& ev : seq.tracks[t].events) {
+      if (ev.category == codec::akao::Category::Control && ev.opcode == 0xA1) {
+        curProg = ev.operand;
+      } else if (ev.category == codec::akao::Category::Note && ev.key >= 0 && ev.key <= 127) {
+        const std::size_t row = bank.articulationForProgram(curProg);
+        if (row >= bank.genesisPatches.size()) continue;
+        const auto k = bank.genesisPatches[row].kind;
+        if (k != config::GenesisVoiceKind::PsgTone && k != config::GenesisVoiceKind::Fm) continue;
+        const auto gKind = (k == config::GenesisVoiceKind::PsgTone)
+                               ? GenesisInstrumentSourceKind::PsgTone
+                               : GenesisInstrumentSourceKind::Fm;
+        const std::int32_t dur = std::max<std::int32_t>(1, ev.duration > 0 ? ev.duration : 12);
+        notesByTrack[t].push_back({t, ev.tick, ev.tick + dur, ev.key, row, gKind});
+      }
+    }
+  }
+
+  // Group tracks by shared PSG tone or identical dominant FM row index.
+  struct GroupKey {
+    GenesisInstrumentSourceKind kind;
+    std::size_t row;
+    bool operator<(const GroupKey& o) const {
+      if (kind != o.kind) return static_cast<int>(kind) < static_cast<int>(o.kind);
+      return row < o.row;
+    }
+  };
+  std::map<GroupKey, std::vector<std::size_t>> grouped;
+  for (std::size_t t = 0; t < notesByTrack.size(); ++t) {
+    if (notesByTrack[t].empty()) continue;
+    std::map<std::size_t, int> rowCounts;
+    for (const auto& n : notesByTrack[t]) ++rowCounts[n.row];
+    std::size_t domRow = notesByTrack[t].front().row;
+    int bestCnt = 0;
+    for (const auto& [r, cnt] : rowCounts) {
+      if (cnt > bestCnt) {
+        bestCnt = cnt;
+        domRow = r;
+      }
+    }
+    const auto gKind = notesByTrack[t].front().kind;
+    grouped[{gKind, gKind == GenesisInstrumentSourceKind::PsgTone ? 0u : domRow}].push_back(t);
+  }
+
+  std::vector<SequenceChordGroup> out;
+  const bool autoEnable = (isSnesDriverId(targetDriverId) && seq.tracks.size() > 8u) ||
+                          (preset == FmConversionPreset::SnesAramSaver && seq.tracks.size() > 6u);
+  const bool arpFriendly = (targetDriverId == "it" || targetDriverId == "snesmod");
+
+  for (const auto& [gk, tracks] : grouped) {
+    if (tracks.size() < 2u) continue;
+    std::size_t primary = tracks.front();
+    for (std::size_t t : tracks) {
+      if (notesByTrack[t].size() > notesByTrack[primary].size()) primary = t;
+    }
+    std::vector<std::size_t> secondaries;
+    for (std::size_t t : tracks) {
+      if (t != primary) secondaries.push_back(t);
+    }
+
+    int echoOverlapCount = 0;
+    int harmonicCount = 0;
+    std::map<std::vector<int>, int> intervalCounts;
+
+    for (const auto& pn : notesByTrack[primary]) {
+      std::vector<int> chordKeys = {pn.key};
+      bool matchedEcho = false;
+      for (std::size_t st : secondaries) {
+        for (const auto& sn : notesByTrack[st]) {
+          const std::int32_t dt = sn.tick - pn.tick;
+          const int dk = std::abs(sn.key - pn.key);
+          const bool overlaps = (sn.tick < pn.endTick && sn.endTick > pn.tick);
+          if (overlaps && ((dt > 0 && dt <= 24 && dk <= 1) || (std::abs(dt) <= 6 && dk == 0))) {
+            matchedEcho = true;
+          } else if (std::abs(dt) <= 6 && dk >= 1 && dk <= 24) {
+            if (std::find(chordKeys.begin(), chordKeys.end(), sn.key) == chordKeys.end()) {
+              chordKeys.push_back(sn.key);
+            }
+          }
+        }
+      }
+      if (matchedEcho) ++echoOverlapCount;
+      if (chordKeys.size() >= 2u) {
+        std::sort(chordKeys.begin(), chordKeys.end());
+        std::vector<int> ivs;
+        ivs.reserve(chordKeys.size());
+        for (int k : chordKeys) ivs.push_back(k - chordKeys.front());
+        ++intervalCounts[ivs];
+        ++harmonicCount;
+      }
+    }
+
+    if (echoOverlapCount < 3 && harmonicCount < 3) continue;
+
+    SequenceChordGroup group;
+    group.enabled = autoEnable;
+    group.primaryTrack = primary;
+    group.mergedTracks = std::move(secondaries);
+    group.sourceKind = gk.kind;
+    group.sourceRowIndex = (gk.kind == GenesisInstrumentSourceKind::PsgTone)
+                               ? notesByTrack[primary].front().row
+                               : gk.row;
+    group.overlappingNoteCount = harmonicCount;
+    group.echoOverlapCount = echoOverlapCount;
+
+    if (echoOverlapCount >= 3 && echoOverlapCount >= harmonicCount) {
+      group.strategy = SequenceChordStrategy::ChorusOverlapSample;
+      group.summary = std::string(gk.kind == GenesisInstrumentSourceKind::PsgTone ? "PSG" : "FM") +
+                      " ch " + std::to_string(primary + 1u) + ": " +
+                      std::to_string(echoOverlapCount) + " echo/unison overlap(s) -> detuned chorus sample";
+    } else {
+      std::vector<std::pair<std::vector<int>, int>> ranked(intervalCounts.begin(), intervalCounts.end());
+      std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+        if (a.second != b.second) return a.second > b.second;
+        return a.first < b.first;
+      });
+      int covered = 0;
+      std::vector<std::vector<int>> common;
+      for (const auto& [ivs, cnt] : ranked) {
+        if (cnt >= 2 || ranked.size() <= 4u) {
+          if (common.size() < 4u) {
+            common.push_back(ivs);
+            covered += cnt;
+          }
+        }
+      }
+      const double covFrac = harmonicCount > 0 ? static_cast<double>(covered) / static_cast<double>(harmonicCount) : 0.0;
+      if (ranked.size() <= 4u && covFrac >= 0.70) {
+        group.strategy = SequenceChordStrategy::SampledCommonIntervals;
+        group.intervalSets = std::move(common);
+        group.summary = std::string(gk.kind == GenesisInstrumentSourceKind::PsgTone ? "PSG" : "FM") +
+                        " ch " + std::to_string(primary + 1u) + ": " +
+                        std::to_string(group.intervalSets.size()) + " common chord interval(s) (" +
+                        std::to_string(harmonicCount) + " hit(s)) -> sample exact intervals";
+      } else if (arpFriendly) {
+        group.strategy = SequenceChordStrategy::ItArpeggioEffect;
+        group.summary = std::string(gk.kind == GenesisInstrumentSourceKind::PsgTone ? "PSG" : "FM") +
+                        " ch " + std::to_string(primary + 1u) + ": " +
+                        std::to_string(ranked.size()) + " distinct chord shape(s) -> IT Arpeggio (Jxy)";
+      } else {
+        group.strategy = SequenceChordStrategy::SampledCommonIntervals;
+        for (std::size_t r = 0; r < std::min<std::size_t>(4u, ranked.size()); ++r) {
+          group.intervalSets.push_back(ranked[r].first);
+        }
+        group.summary = std::string(gk.kind == GenesisInstrumentSourceKind::PsgTone ? "PSG" : "FM") +
+                        " ch " + std::to_string(primary + 1u) + ": top " +
+                        std::to_string(group.intervalSets.size()) + " chord interval(s) sampled";
+      }
+    }
+    out.push_back(std::move(group));
+  }
+  return out;
 }
 
 std::uint32_t autoFitFmBakePlanToBudget(const play::AkaoBank& bank,
@@ -2307,7 +2725,10 @@ std::uint32_t autoFitFmBakePlanToBudget(const play::AkaoBank& bank,
       }
     } else {
       auto& opt = item.options;
-      if (opt.loopMode == FmLoopMode::PhaseCycleLoop) {
+      if (opt.multiSampleKeys.size() >= 2u) {
+        opt.multiSampleKeys.clear();
+        changed = true;
+      } else if (opt.loopMode == FmLoopMode::PhaseCycleLoop) {
         if (item.analysis.hasCarrierDetune) {
           opt.loopMode = FmLoopMode::ShortLoopWithPhaseEnvelope;
           opt.detuneMode = FmDetuneMode::MimicWithVolumeEnvelope;
@@ -2320,7 +2741,7 @@ std::uint32_t autoFitFmBakePlanToBudget(const play::AkaoBank& bank,
         opt.loopStartSamples = -1;
         opt.loopEndSamples = 0;
         changed = true;
-      } else if (opt.loopMode == FmLoopMode::AttackPlusShortLoop && opt.loopPositionMs > 15.0) {
+      } else if (opt.loopMode == FmLoopMode::AttackPlusShortLoop && !opt.drumLoopWithDecayEnvelope && opt.loopPositionMs > 15.0) {
         opt.loopPositionMs *= 0.6;
         opt.loopEndMs = 0.0;
         opt.loopStartSamples = -1;
@@ -2334,6 +2755,18 @@ std::uint32_t autoFitFmBakePlanToBudget(const play::AkaoBank& bank,
         opt.loopCycles = 1;
         opt.loopEndMs = 0.0;
         opt.loopEndSamples = 0;
+        changed = true;
+      } else if (opt.loopMode == FmLoopMode::OneShot && isSnesDriverId(plan.targetDriverId) &&
+                 !opt.drumLoopWithDecayEnvelope && opt.sampleRate > 22050u) {
+        opt.sampleRate = 22050u;
+        opt.decimationFactor = 1;
+        changed = true;
+      } else if (opt.loopMode == FmLoopMode::OneShot && isSnesDriverId(plan.targetDriverId) &&
+                 !opt.drumLoopWithDecayEnvelope) {
+        opt.drumLoopWithDecayEnvelope = true;
+        opt.loopMode = FmLoopMode::AttackPlusShortLoop;
+        opt.trimStart = false;
+        opt.trimEnd = true;
         changed = true;
       } else if (opt.loopMode == FmLoopMode::OneShot && opt.holdSeconds > 0.08) {
         opt.holdSeconds *= 0.7;
@@ -2569,6 +3002,123 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
     result.bank.genesisPatches[i].sourceChannel = -1;
     ++result.bakedFmRows;
 
+    if (baked.value.phaseEnvelopeSynthesized &&
+        isSnesDriverId(plan.targetDriverId) &&
+        plan.targetDriverId != "snesmod") {
+      const double beatHz = baked.value.detectedBeatHz > 0.0 ? baked.value.detectedBeatHz : 3.0;
+      const double depth = baked.value.phaseTremoloDepth > 0.0 ? baked.value.phaseTremoloDepth : 0.35;
+      result.snesPhaseTremoloHz[i] = beatHz;
+      result.snesPhaseTremoloDepth[i] = depth;
+      for (std::size_t dup : item.duplicateRowIndices) {
+        result.snesPhaseTremoloHz[dup] = beatHz;
+        result.snesPhaseTremoloDepth[dup] = depth;
+      }
+    }
+
+    auto appendExtraRow = [&](const play::AkaoArticulation& extraArt,
+                              const play::AkaoBank::SourcePcm& extraPcm,
+                              const std::string& extraName) -> std::size_t {
+      const std::size_t newRow = result.bank.articulations.size();
+      result.bank.articulations.push_back(extraArt);
+      result.bank.sourcePcm.push_back(extraPcm);
+      config::GenesisPatch extraPatch;
+      extraPatch.kind = config::GenesisVoiceKind::BakedFm;
+      extraPatch.hasFm = false;
+      extraPatch.sourceChannel = -1;
+      result.bank.genesisPatches.push_back(extraPatch);
+      if (result.bank.articulationNames.size() < newRow) {
+        result.bank.articulationNames.resize(newRow);
+      }
+      result.bank.articulationNames.push_back(extraName);
+      if (!result.bank.programMap.empty() && newRow < 256u) {
+        if (result.bank.programMap.size() <= newRow) {
+          result.bank.programMap.resize(newRow + 1u, -1);
+        }
+        result.bank.programMap[newRow] = static_cast<std::int32_t>(newRow);
+      }
+      return newRow;
+    };
+
+    // Multi-sample splits: first anchor reuses row i; additional anchors append new rows & populate regions.
+    std::vector<int> splitKeys = item.options.multiSampleKeys;
+    std::sort(splitKeys.begin(), splitKeys.end());
+    splitKeys.erase(std::unique(splitKeys.begin(), splitKeys.end()), splitKeys.end());
+    if (splitKeys.size() >= 2u) {
+      std::vector<std::size_t> splitRows;
+      splitRows.push_back(i);
+      for (std::size_t sIdx = 1u; sIdx < splitKeys.size(); ++sIdx) {
+        FmBakeOptions splitOpt = bakeOptions;
+        splitOpt.key = splitKeys[sIdx];
+        splitOpt.multiSampleKeys.clear();
+        splitOpt.loopStartSamples = -1;
+        splitOpt.loopEndSamples = 0;
+        splitOpt.loopEndMs = 0.0;
+        auto sb = bakeFmPatchToSample(voice.fm, splitOpt);
+        if (!sb.ok()) continue;
+        result.totalBrrBytes += sb.value.brrBytes;
+        result.totalSpuBytes += sb.value.spuBytes;
+        play::AkaoArticulation sArt = art;
+        sArt.unityKey = sb.value.rootKey;
+        sArt.fineTuneCents = sb.value.fineTuneCents;
+        sArt.storedRateHz = sb.value.sampleRate;
+        sArt.sourceBrrBytes = sb.value.brrBytes;
+        ensureNonZeroAdsr(sArt);
+        play::AkaoBank::SourcePcm sPcm;
+        sPcm.pcm = std::move(sb.value.pcm);
+        sPcm.sampleRate = sb.value.sampleRate;
+        sPcm.rootKey = sb.value.rootKey;
+        sPcm.tuneCents = sb.value.fineTuneCents;
+        sPcm.looped = sb.value.looped;
+        sPcm.loopStart = sb.value.loopStart;
+        sPcm.loopEnd = sb.value.loopEnd;
+        if (baked.value.volumeEnvelope.enabled && !baked.value.volumeEnvelope.points.empty()) {
+          sPcm.volumeEnvelope = baked.value.volumeEnvelope;
+        }
+        const std::size_t newRow = appendExtraRow(sArt, sPcm, item.name + " @" + std::to_string(splitKeys[sIdx]));
+        splitRows.push_back(newRow);
+        ++result.bakedFmRows;
+      }
+      if (splitRows.size() >= 2u) {
+        std::vector<config::BankRegionLayout> regions;
+        for (std::size_t r = 0; r < splitRows.size(); ++r) {
+          const int lo = (r == 0u) ? 0 : ((splitKeys[r - 1u] + splitKeys[r]) / 2 + 1);
+          const int hi = (r + 1u == splitRows.size()) ? 127 : ((splitKeys[r] + splitKeys[r + 1u]) / 2);
+          config::BankRegionLayout reg;
+          reg.articulation = static_cast<int>(splitRows[r]);
+          reg.keyLow = lo;
+          reg.keyHigh = hi;
+          reg.pan = 64;
+          regions.push_back(reg);
+        }
+        result.multiSampleSplits[i] = regions;
+        for (std::size_t dup : item.duplicateRowIndices) {
+          result.multiSampleSplits[dup] = regions;
+        }
+        config::BankInstrumentLayout layout;
+        layout.name = item.name;
+        layout.regions = regions;
+        result.bank.instrumentLayout.push_back(std::move(layout));
+        if (outModel != nullptr) {
+          for (auto& inst : outModel->instruments) {
+            const bool matches = (std::find(inst.samples.begin(), inst.samples.end(), static_cast<int>(i)) !=
+                                  inst.samples.end()) ||
+                                 (inst.program == static_cast<int>(i) && inst.samples.empty());
+            if (!matches) continue;
+            inst.regions.clear();
+            inst.samples.clear();
+            for (const auto& reg : regions) {
+              config::InstrumentRegion ir;
+              ir.sample = reg.articulation;
+              ir.lowKey = reg.keyLow;
+              ir.highKey = reg.keyHigh;
+              inst.regions.push_back(ir);
+              inst.samples.push_back(reg.articulation);
+            }
+          }
+        }
+      }
+    }
+
     for (std::size_t dup : item.duplicateRowIndices) {
       if (dup >= result.bank.articulations.size() || dup >= result.bank.genesisPatches.size()) continue;
       play::AkaoArticulation& dupArt = result.bank.articulations[dup];
@@ -2603,6 +3153,175 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
     }
   }
 
+  // Cap any non-FM DAC row on SNES whose sample rate exceeds 32 kHz (preserving pitch).
+  if (isSnesDriverId(plan.targetDriverId)) {
+    for (std::size_t r = 0; r < result.bank.sourcePcm.size() && r < result.bank.articulations.size(); ++r) {
+      auto& spcm = result.bank.sourcePcm[r];
+      if (spcm.pcm.empty() || spcm.sampleRate <= 32000u) continue;
+      const double ratio = 32000.0 / static_cast<double>(spcm.sampleRate);
+      auto resampled = play::resamplePcm(spcm.pcm, static_cast<double>(spcm.sampleRate), 32000.0, -1, false);
+      if (resampled.size() >= 16u) {
+        spcm.pcm = std::move(resampled);
+        spcm.sampleRate = 32000u;
+        spcm.loopStart = static_cast<std::uint32_t>(std::lround(spcm.loopStart * ratio));
+        spcm.loopEnd = spcm.looped
+                           ? std::min<std::uint32_t>(static_cast<std::uint32_t>(spcm.pcm.size()),
+                                                     std::max<std::uint32_t>(spcm.loopStart + 1u,
+                                                                             static_cast<std::uint32_t>(std::lround(spcm.loopEnd * ratio))))
+                           : static_cast<std::uint32_t>(spcm.pcm.size());
+        result.bank.articulations[r].storedRateHz = 32000u;
+        result.bank.articulations[r].sourceBrrBytes = brrByteSize(spcm.pcm.size());
+      }
+    }
+  }
+
+  // Bake enabled sequence chord & chorus-overlap helper samples.
+  auto bakePsgMulti = [](const std::vector<int>& intervals, bool chorus, unsigned rate, int len) -> play::AkaoBank::SourcePcm {
+    play::AkaoBank::SourcePcm out;
+    out.sampleRate = rate;
+    out.rootKey = 60;
+    out.looped = true;
+    out.loopStart = 0;
+    out.loopEnd = static_cast<std::uint32_t>(len);
+    out.pcm.resize(static_cast<std::size_t>(len));
+    const double baseHz = midiToHz(60.0);
+    std::vector<double> freqs;
+    if (chorus) {
+      freqs.push_back(baseHz * std::pow(2.0, -8.0 / 1200.0));
+      freqs.push_back(baseHz * std::pow(2.0, 8.0 / 1200.0));
+    } else {
+      for (int iv : intervals) freqs.push_back(baseHz * std::pow(2.0, static_cast<double>(iv) / 12.0));
+    }
+    double maxAbs = 0.0;
+    std::vector<double> buf(static_cast<std::size_t>(len), 0.0);
+    for (int s = 0; s < len; ++s) {
+      const double t = static_cast<double>(s) / static_cast<double>(rate);
+      double v = 0.0;
+      for (double f : freqs) {
+        const double ph = std::fmod(t * f, 1.0);
+        v += (ph < 0.5) ? 1.0 : -1.0;
+      }
+      buf[static_cast<std::size_t>(s)] = v / static_cast<double>(std::max<std::size_t>(1u, freqs.size()));
+      maxAbs = std::max(maxAbs, std::abs(buf[static_cast<std::size_t>(s)]));
+    }
+    const double scale = maxAbs > 1.0e-5 ? (0.85 * 32767.0 / maxAbs) : 0.0;
+    for (int s = 0; s < len; ++s) {
+      out.pcm[static_cast<std::size_t>(s)] =
+          static_cast<std::int16_t>(std::clamp<long long>(std::llround(buf[static_cast<std::size_t>(s)] * scale), -32768, 32767));
+    }
+    return out;
+  };
+  auto appendHelperRow = [&](const play::AkaoArticulation& hArt,
+                             const play::AkaoBank::SourcePcm& hPcm,
+                             const std::string& hName) -> std::size_t {
+    const std::size_t newRow = result.bank.articulations.size();
+    result.bank.articulations.push_back(hArt);
+    result.bank.sourcePcm.push_back(hPcm);
+    config::GenesisPatch p;
+    p.kind = config::GenesisVoiceKind::Dac;
+    p.hasFm = false;
+    p.sourceChannel = -1;
+    result.bank.genesisPatches.push_back(p);
+    if (result.bank.articulationNames.size() < newRow) result.bank.articulationNames.resize(newRow);
+    result.bank.articulationNames.push_back(hName);
+    if (!result.bank.programMap.empty() && newRow < 256u) {
+      if (result.bank.programMap.size() <= newRow) result.bank.programMap.resize(newRow + 1u, -1);
+      result.bank.programMap[newRow] = static_cast<std::int32_t>(newRow);
+    }
+    return newRow;
+  };
+
+  for (std::size_t gIdx = 0; gIdx < plan.chordGroups.size(); ++gIdx) {
+    const auto& group = plan.chordGroups[gIdx];
+    if (!group.enabled) continue;
+    const std::size_t srcRow = group.sourceRowIndex;
+    if (srcRow >= source.genesisPatches.size() || srcRow >= result.bank.articulations.size()) continue;
+    const auto& srcPatch = source.genesisPatches[srcRow];
+    if (group.strategy == SequenceChordStrategy::SampledCommonIntervals) {
+      for (const auto& ivs : group.intervalSets) {
+        if (ivs.size() < 2u) continue;
+        play::AkaoArticulation hArt = result.bank.articulations[srcRow];
+        play::AkaoBank::SourcePcm hPcm;
+        if (group.sourceKind == GenesisInstrumentSourceKind::PsgTone) {
+          hPcm = bakePsgMulti(ivs, false, 16000u, 256);
+          hArt.unityKey = hPcm.rootKey;
+          hArt.fineTuneCents = 0;
+          hArt.storedRateHz = hPcm.sampleRate;
+          hArt.sourceBrrBytes = brrByteSize(hPcm.pcm.size());
+        } else if (srcPatch.hasFm) {
+          FmBakeOptions cOpt;
+          cOpt.useSmartLoop = true;
+          cOpt.key = 60;
+          cOpt.sampleRate = isSnesDriverId(plan.targetDriverId) ? 16000u : 22050u;
+          cOpt.chordIntervals = ivs;
+          cOpt.loopMode = FmLoopMode::AttackPlusShortLoop;
+          cOpt.targetDriverId = plan.targetDriverId;
+          auto cb = bakeFmPatchToSample(srcPatch.fm, cOpt);
+          if (!cb.ok()) continue;
+          hPcm.pcm = std::move(cb.value.pcm);
+          hPcm.sampleRate = cb.value.sampleRate;
+          hPcm.rootKey = cb.value.rootKey;
+          hPcm.tuneCents = cb.value.fineTuneCents;
+          hPcm.looped = cb.value.looped;
+          hPcm.loopStart = cb.value.loopStart;
+          hPcm.loopEnd = cb.value.loopEnd;
+          hArt.unityKey = hPcm.rootKey;
+          hArt.fineTuneCents = hPcm.tuneCents;
+          hArt.storedRateHz = hPcm.sampleRate;
+          hArt.sourceBrrBytes = cb.value.brrBytes;
+        } else {
+          continue;
+        }
+        ensureNonZeroAdsr(hArt);
+        const std::size_t newRow = appendHelperRow(hArt, hPcm, "Chord " + std::to_string(gIdx + 1u));
+        result.bakedChordSamples.push_back({gIdx, ivs, newRow});
+      }
+    } else if (group.strategy == SequenceChordStrategy::ChorusOverlapSample) {
+      play::AkaoArticulation hArt = result.bank.articulations[srcRow];
+      play::AkaoBank::SourcePcm hPcm;
+      if (group.sourceKind == GenesisInstrumentSourceKind::PsgTone) {
+        hPcm = bakePsgMulti({0}, true, 16000u, 512);
+        hArt.unityKey = hPcm.rootKey;
+        hArt.fineTuneCents = 0;
+        hArt.storedRateHz = hPcm.sampleRate;
+        hArt.sourceBrrBytes = brrByteSize(hPcm.pcm.size());
+      } else if (srcPatch.hasFm) {
+        config::FmPatch chPatch = srcPatch.fm;
+        // Slight carrier detune for a short chorused overlap sample.
+        const std::uint8_t cm = fmCarrierMaskForAlgorithm(chPatch.algorithm);
+        for (int op = 0; op < 4; ++op) {
+          if ((cm & (1u << op)) != 0) chPatch.operators[static_cast<std::size_t>(op)].detune = 2;
+        }
+        FmBakeOptions cOpt;
+        cOpt.useSmartLoop = true;
+        cOpt.key = 60;
+        cOpt.sampleRate = isSnesDriverId(plan.targetDriverId) ? 16000u : 22050u;
+        cOpt.loopMode = FmLoopMode::PhaseCycleLoop;
+        cOpt.detuneMode = FmDetuneMode::KeepRaw;
+        cOpt.maxPhaseCycleMs = 120.0;
+        cOpt.targetDriverId = plan.targetDriverId;
+        auto cb = bakeFmPatchToSample(chPatch, cOpt);
+        if (!cb.ok()) continue;
+        hPcm.pcm = std::move(cb.value.pcm);
+        hPcm.sampleRate = cb.value.sampleRate;
+        hPcm.rootKey = cb.value.rootKey;
+        hPcm.tuneCents = cb.value.fineTuneCents;
+        hPcm.looped = cb.value.looped;
+        hPcm.loopStart = cb.value.loopStart;
+        hPcm.loopEnd = cb.value.loopEnd;
+        hArt.unityKey = hPcm.rootKey;
+        hArt.fineTuneCents = hPcm.tuneCents;
+        hArt.storedRateHz = hPcm.sampleRate;
+        hArt.sourceBrrBytes = cb.value.brrBytes;
+      } else {
+        continue;
+      }
+      ensureNonZeroAdsr(hArt);
+      const std::size_t newRow = appendHelperRow(hArt, hPcm, "Chorus " + std::to_string(gIdx + 1u));
+      result.bakedChorusRows[gIdx] = newRow;
+    }
+  }
+
   synthesizePsgPlaceholders(result.bank);
   result.report.push_back("FM plan bake: " + std::to_string(result.bakedFmRows) +
                           " FM row(s) baked (" + std::to_string(result.totalBrrBytes) +
@@ -2612,6 +3331,331 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
                                : std::string()));
   materializeSpuAdpcmSection(result.bank, result.report);
   return {.value = std::move(result), .error = {}};
+}
+
+int applyFmBakePlanToSequence(codec::akao::Sequence& seq,
+                              const play::AkaoBank& sourceBank,
+                              const GenesisBankBakePlan& plan,
+                              const GenesisBankBakeResult& baked) {
+  int edits = applyPsgNoiseGeneratorToSequence(seq, sourceBank, plan);
+
+  auto programForRow = [&](std::size_t row) -> std::uint8_t {
+    for (std::size_t p = 0; p < baked.bank.programMap.size() && p < 256u; ++p) {
+      if (baked.bank.programMap[p] == static_cast<std::int32_t>(row)) {
+        return static_cast<std::uint8_t>(p);
+      }
+    }
+    return static_cast<std::uint8_t>(std::min<std::size_t>(255u, row));
+  };
+
+  auto makePc = [&](std::int32_t tick, std::uint32_t offset, std::uint8_t prog) {
+    codec::akao::Event e;
+    e.offset = offset;
+    e.tick = tick;
+    e.category = codec::akao::Category::Control;
+    e.opcode = 0xA1;
+    e.operandBytes = 1;
+    e.operand = prog;
+    e.raw[0] = prog;
+    e.mnemonic = "ProgramChange";
+    return e;
+  };
+
+  auto closestTremoloRate = [](double targetHz) -> std::uint8_t {
+    int bestCode = 8;
+    double bestErr = 1e9;
+    for (int code = 1; code < 256; ++code) {
+      const double hz = play::lfoRateHzForCode(code, 0);
+      const double err = std::abs(hz - targetHz);
+      if (err < bestErr) {
+        bestErr = err;
+        bestCode = code;
+      }
+    }
+    return static_cast<std::uint8_t>(bestCode);
+  };
+
+  // 1. Multi-sample key-split switches & 2. Native SNES phase tremolo (0xB8/0xB9/0xBA).
+  if (!baked.multiSampleSplits.empty() || !baked.snesPhaseTremoloHz.empty()) {
+    for (auto& track : seq.tracks) {
+      std::vector<codec::akao::Event> rebuilt;
+      rebuilt.reserve(track.events.size() + 16u);
+      std::size_t activeBaseRow = 0;
+      std::size_t emittedRow = static_cast<std::size_t>(-1);
+      bool tremoloOn = false;
+      for (const auto& ev : track.events) {
+        if (ev.category == codec::akao::Category::Control && ev.opcode == 0xA1) {
+          activeBaseRow = sourceBank.articulationForProgram(ev.operand);
+          emittedRow = activeBaseRow;
+          rebuilt.push_back(ev);
+          const auto tIt = baked.snesPhaseTremoloHz.find(activeBaseRow);
+          if (tIt != baked.snesPhaseTremoloHz.end()) {
+            const std::uint8_t rateCode = closestTremoloRate(tIt->second);
+            const auto dIt = baked.snesPhaseTremoloDepth.find(activeBaseRow);
+            const double dFrac = (dIt != baked.snesPhaseTremoloDepth.end()) ? dIt->second : 0.35;
+            const std::uint8_t depthByte = static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround(dFrac * 127.0)), 8, 127));
+            codec::akao::Event tr;
+            tr.offset = ev.offset;
+            tr.tick = ev.tick;
+            tr.category = codec::akao::Category::Control;
+            tr.opcode = 0xB8;
+            tr.operandBytes = 3;
+            tr.raw = {0, rateCode, 0};
+            tr.operand = rateCode;
+            tr.mnemonic = "Tremolo";
+            rebuilt.push_back(tr);
+            codec::akao::Event td;
+            td.offset = ev.offset;
+            td.tick = ev.tick;
+            td.category = codec::akao::Category::Control;
+            td.opcode = 0xB9;
+            td.operandBytes = 1;
+            td.raw = {depthByte, 0, 0};
+            td.operand = depthByte;
+            td.mnemonic = "TremoloDepth";
+            rebuilt.push_back(td);
+            tremoloOn = true;
+            edits += 2;
+          } else if (tremoloOn) {
+            codec::akao::Event off;
+            off.offset = ev.offset;
+            off.tick = ev.tick;
+            off.category = codec::akao::Category::Control;
+            off.opcode = 0xBA;
+            off.operandBytes = 0;
+            off.mnemonic = "TremoloOff";
+            rebuilt.push_back(off);
+            tremoloOn = false;
+            ++edits;
+          }
+          continue;
+        }
+        if (ev.category == codec::akao::Category::Note && ev.key >= 0 && ev.key <= 127) {
+          const auto spIt = baked.multiSampleSplits.find(activeBaseRow);
+          if (spIt != baked.multiSampleSplits.end()) {
+            std::size_t targetRow = activeBaseRow;
+            for (const auto& reg : spIt->second) {
+              if (ev.key >= reg.keyLow && ev.key <= reg.keyHigh && reg.articulation >= 0) {
+                targetRow = static_cast<std::size_t>(reg.articulation);
+                break;
+              }
+            }
+            if (targetRow != emittedRow) {
+              rebuilt.push_back(makePc(ev.tick, ev.offset, programForRow(targetRow)));
+              emittedRow = targetRow;
+              ++edits;
+            }
+          }
+        }
+        rebuilt.push_back(ev);
+      }
+      track.events = std::move(rebuilt);
+    }
+  }
+
+  // 3. Enabled sequence chord / arpeggio / chorus-overlap automations.
+  for (std::size_t gIdx = 0; gIdx < plan.chordGroups.size(); ++gIdx) {
+    const auto& group = plan.chordGroups[gIdx];
+    if (!group.enabled || group.strategy == SequenceChordStrategy::None) continue;
+    if (group.primaryTrack >= seq.tracks.size()) continue;
+    auto& primary = seq.tracks[group.primaryTrack];
+    const std::uint8_t baseProg = programForRow(group.sourceRowIndex);
+
+    if (group.strategy == SequenceChordStrategy::ChorusOverlapSample) {
+      const auto chIt = baked.bakedChorusRows.find(gIdx);
+      if (chIt == baked.bakedChorusRows.end()) continue;
+      const std::uint8_t chorusProg = programForRow(chIt->second);
+      std::set<std::pair<std::size_t, std::size_t>> dropEvents;
+      std::vector<std::size_t> chorusNotes;
+      for (std::size_t pi = 0; pi < primary.events.size(); ++pi) {
+        const auto& pn = primary.events[pi];
+        if (pn.category != codec::akao::Category::Note || pn.key < 0) continue;
+        const std::int32_t pEnd = pn.tick + std::max<std::int32_t>(1, pn.duration);
+        bool hit = false;
+        for (std::size_t mt : group.mergedTracks) {
+          if (mt >= seq.tracks.size()) continue;
+          const auto& sec = seq.tracks[mt];
+          for (std::size_t si = 0; si < sec.events.size(); ++si) {
+            const auto& sn = sec.events[si];
+            if (sn.category != codec::akao::Category::Note || sn.key < 0) continue;
+            const std::int32_t sEnd = sn.tick + std::max<std::int32_t>(1, sn.duration);
+            const std::int32_t dt = sn.tick - pn.tick;
+            const int dk = std::abs(sn.key - pn.key);
+            if (sn.tick < pEnd && sEnd > pn.tick &&
+                ((dt > 0 && dt <= 24 && dk <= 1) || (std::abs(dt) <= 6 && dk == 0))) {
+              dropEvents.insert({mt, si});
+              hit = true;
+            }
+          }
+        }
+        if (hit) chorusNotes.push_back(pi);
+      }
+      if (!chorusNotes.empty()) {
+        std::set<std::size_t> chorusSet(chorusNotes.begin(), chorusNotes.end());
+        std::vector<codec::akao::Event> rebuilt;
+        bool onChorus = false;
+        for (std::size_t pi = 0; pi < primary.events.size(); ++pi) {
+          const auto& ev = primary.events[pi];
+          if (ev.category == codec::akao::Category::Note && ev.key >= 0) {
+            const bool wantChorus = chorusSet.count(pi) != 0;
+            if (wantChorus && !onChorus) {
+              rebuilt.push_back(makePc(ev.tick, ev.offset, chorusProg));
+              onChorus = true;
+              ++edits;
+            } else if (!wantChorus && onChorus) {
+              rebuilt.push_back(makePc(ev.tick, ev.offset, baseProg));
+              onChorus = false;
+              ++edits;
+            }
+          }
+          rebuilt.push_back(ev);
+        }
+        primary.events = std::move(rebuilt);
+        for (std::size_t mt : group.mergedTracks) {
+          if (mt >= seq.tracks.size()) continue;
+          std::vector<codec::akao::Event> filtered;
+          for (std::size_t si = 0; si < seq.tracks[mt].events.size(); ++si) {
+            if (dropEvents.count({mt, si}) == 0) filtered.push_back(seq.tracks[mt].events[si]);
+            else ++edits;
+          }
+          seq.tracks[mt].events = std::move(filtered);
+        }
+      }
+    } else if (group.strategy == SequenceChordStrategy::SampledCommonIntervals) {
+      std::map<std::vector<int>, std::size_t> ivToRow;
+      for (const auto& cs : baked.bakedChordSamples) {
+        if (cs.groupIndex == gIdx) ivToRow[cs.intervals] = cs.bakedRow;
+      }
+      if (ivToRow.empty()) continue;
+      std::set<std::pair<std::size_t, std::size_t>> dropEvents;
+      std::map<std::size_t, std::pair<int, std::uint8_t>> noteOverride;  // pi -> {rootKey, prog}
+      for (std::size_t pi = 0; pi < primary.events.size(); ++pi) {
+        const auto& pn = primary.events[pi];
+        if (pn.category != codec::akao::Category::Note || pn.key < 0) continue;
+        std::vector<int> keys = {pn.key};
+        std::vector<std::pair<std::size_t, std::size_t>> matchedSec;
+        for (std::size_t mt : group.mergedTracks) {
+          if (mt >= seq.tracks.size()) continue;
+          const auto& sec = seq.tracks[mt];
+          for (std::size_t si = 0; si < sec.events.size(); ++si) {
+            const auto& sn = sec.events[si];
+            if (sn.category != codec::akao::Category::Note || sn.key < 0) continue;
+            if (std::abs(sn.tick - pn.tick) <= 6) {
+              const int dk = std::abs(sn.key - pn.key);
+              if (dk >= 1 && dk <= 24) {
+                if (std::find(keys.begin(), keys.end(), sn.key) == keys.end()) keys.push_back(sn.key);
+                matchedSec.push_back({mt, si});
+              }
+            }
+          }
+        }
+        if (keys.size() < 2u) continue;
+        std::sort(keys.begin(), keys.end());
+        std::vector<int> ivs;
+        for (int k : keys) ivs.push_back(k - keys.front());
+        const auto rowIt = ivToRow.find(ivs);
+        if (rowIt == ivToRow.end()) continue;
+        noteOverride[pi] = {keys.front(), programForRow(rowIt->second)};
+        for (const auto& p : matchedSec) dropEvents.insert(p);
+      }
+      if (!noteOverride.empty()) {
+        std::vector<codec::akao::Event> rebuilt;
+        std::uint8_t curProg = baseProg;
+        for (std::size_t pi = 0; pi < primary.events.size(); ++pi) {
+          auto ev = primary.events[pi];
+          if (ev.category == codec::akao::Category::Note && ev.key >= 0) {
+            const auto ovIt = noteOverride.find(pi);
+            if (ovIt != noteOverride.end()) {
+              if (curProg != ovIt->second.second) {
+                rebuilt.push_back(makePc(ev.tick, ev.offset, ovIt->second.second));
+                curProg = ovIt->second.second;
+                ++edits;
+              }
+              ev.key = ovIt->second.first;
+            } else if (curProg != baseProg) {
+              rebuilt.push_back(makePc(ev.tick, ev.offset, baseProg));
+              curProg = baseProg;
+              ++edits;
+            }
+          }
+          rebuilt.push_back(ev);
+        }
+        primary.events = std::move(rebuilt);
+        for (std::size_t mt : group.mergedTracks) {
+          if (mt >= seq.tracks.size()) continue;
+          std::vector<codec::akao::Event> filtered;
+          for (std::size_t si = 0; si < seq.tracks[mt].events.size(); ++si) {
+            if (dropEvents.count({mt, si}) == 0) filtered.push_back(seq.tracks[mt].events[si]);
+            else ++edits;
+          }
+          seq.tracks[mt].events = std::move(filtered);
+        }
+      }
+    } else if (group.strategy == SequenceChordStrategy::ItArpeggioEffect) {
+      std::set<std::pair<std::size_t, std::size_t>> dropEvents;
+      std::vector<codec::akao::Event> rebuilt;
+      for (std::size_t pi = 0; pi < primary.events.size(); ++pi) {
+        auto ev = primary.events[pi];
+        if (ev.category == codec::akao::Category::Note && ev.key >= 0) {
+          std::vector<int> keys = {ev.key};
+          std::vector<std::pair<std::size_t, std::size_t>> matchedSec;
+          for (std::size_t mt : group.mergedTracks) {
+            if (mt >= seq.tracks.size()) continue;
+            const auto& sec = seq.tracks[mt];
+            for (std::size_t si = 0; si < sec.events.size(); ++si) {
+              const auto& sn = sec.events[si];
+              if (sn.category != codec::akao::Category::Note || sn.key < 0) continue;
+              if (std::abs(sn.tick - ev.tick) <= 6) {
+                const int dk = std::abs(sn.key - ev.key);
+                if (dk >= 1 && dk <= 24) {
+                  if (std::find(keys.begin(), keys.end(), sn.key) == keys.end()) keys.push_back(sn.key);
+                  matchedSec.push_back({mt, si});
+                }
+              }
+            }
+          }
+          if (keys.size() >= 2u) {
+            std::sort(keys.begin(), keys.end());
+            const int d1 = std::clamp(keys[1] - keys[0], 0, 15);
+            const int d2 = keys.size() >= 3u ? std::clamp(keys[2] - keys[0], 0, 15) : 0;
+            const std::uint8_t param = static_cast<std::uint8_t>((d1 << 4) | d2);
+            ev.key = keys[0];
+            codec::akao::Event arpOn;
+            arpOn.offset = ev.offset;
+            arpOn.tick = ev.tick;
+            arpOn.category = codec::akao::Category::Control;
+            arpOn.opcode = codec::akao::kArpeggioOpcode;
+            arpOn.operandBytes = 1;
+            arpOn.operand = param;
+            arpOn.raw[0] = param;
+            arpOn.mnemonic = "Arpeggio";
+            rebuilt.push_back(arpOn);
+            rebuilt.push_back(ev);
+            codec::akao::Event arpOff = arpOn;
+            arpOff.tick = ev.tick + std::max<std::int32_t>(1, ev.duration);
+            arpOff.operand = 0;
+            arpOff.raw[0] = 0;
+            rebuilt.push_back(arpOff);
+            for (const auto& p : matchedSec) dropEvents.insert(p);
+            edits += 2;
+            continue;
+          }
+        }
+        rebuilt.push_back(ev);
+      }
+      primary.events = std::move(rebuilt);
+      for (std::size_t mt : group.mergedTracks) {
+        if (mt >= seq.tracks.size()) continue;
+        std::vector<codec::akao::Event> filtered;
+        for (std::size_t si = 0; si < seq.tracks[mt].events.size(); ++si) {
+          if (dropEvents.count({mt, si}) == 0) filtered.push_back(seq.tracks[mt].events[si]);
+          else ++edits;
+        }
+        seq.tracks[mt].events = std::move(filtered);
+      }
+    }
+  }
+  return edits;
 }
 
 }  // namespace akseq::codec::genesis

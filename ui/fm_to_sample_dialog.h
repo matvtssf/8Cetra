@@ -120,6 +120,7 @@ class FmToSampleDialog : public QDialog {
 
   Theme theme_;
   akseq::play::AkaoBank sourceBank_;
+  const akseq::codec::akao::Sequence* sequence_ = nullptr;
   std::string targetDriverId_;
   akseq::codec::genesis::GenesisBankBakePlan plan_;
   akseq::codec::genesis::GenesisBankBakeResult result_;
@@ -186,10 +187,20 @@ class FmToSampleDialog : public QDialog {
   QCheckBox* matchAdsrCheck_ = nullptr;
   QCheckBox* flattenCarrierCheck_ = nullptr;
   QCheckBox* normalizeCheck_ = nullptr;
+  QCheckBox* drumLoopDecayCheck_ = nullptr;
+  QLineEdit* multiSampleEdit_ = nullptr;
+  QLabel* playedRangeLabel_ = nullptr;
   QComboBox* chordPresetCombo_ = nullptr;
   QLineEdit* chordIntervalsEdit_ = nullptr;
   QSpinBox* rootKeySpin_ = nullptr;
   QLabel* chordCostLabel_ = nullptr;
+
+  // Sequence Chord & Overlap Automation
+  QWidget* chordAutoBox_ = nullptr;
+  QComboBox* chordAutoGroupCombo_ = nullptr;
+  QCheckBox* chordAutoEnableCheck_ = nullptr;
+  QComboBox* chordAutoStrategyCombo_ = nullptr;
+  QLabel* chordAutoSummaryLabel_ = nullptr;
 
   // PSG / PSG Noise Controls
   QLabel* psgNoiseModeLabel_ = nullptr;

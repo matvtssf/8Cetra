@@ -728,6 +728,7 @@ FmToSampleDialog::FmToSampleDialog(const Theme& theme,
     : QDialog(parent),
       theme_(theme),
       sourceBank_(sourceBank),
+      sequence_(sequence),
       targetDriverId_(std::move(targetDriverId)) {
   if (initialPlan != nullptr && !initialPlan->items.empty()) {
     plan_ = *initialPlan;
@@ -1262,12 +1263,15 @@ void FmToSampleDialog::buildUi() {
   matchAdsrCheck_ = new QCheckBox(locText("fm2smp.matchAdsr"), fmPage);
   flattenCarrierCheck_ = new QCheckBox(locText("fm2smp.flattenCarrier"), fmPage);
   normalizeCheck_ = new QCheckBox(locText("fm2smp.normalize"), fmPage);
+  drumLoopDecayCheck_ = new QCheckBox(locText("fm2smp.drumLoopDecay"), fmPage);
   connect(matchAdsrCheck_, &QCheckBox::toggled, this, [onAnyChange](bool) { onAnyChange(); });
   connect(flattenCarrierCheck_, &QCheckBox::toggled, this, [onAnyChange](bool) { onAnyChange(); });
   connect(normalizeCheck_, &QCheckBox::toggled, this, [onAnyChange](bool) { onAnyChange(); });
+  connect(drumLoopDecayCheck_, &QCheckBox::toggled, this, [onAnyChange](bool) { onAnyChange(); });
   flagRow->addWidget(matchAdsrCheck_);
   flagRow->addWidget(flattenCarrierCheck_);
   flagRow->addWidget(normalizeCheck_);
+  flagRow->addWidget(drumLoopDecayCheck_);
   flagRow->addStretch(1);
   grid->addLayout(flagRow, 4, 0, 1, 4);
 
@@ -1304,6 +1308,18 @@ void FmToSampleDialog::buildUi() {
   connect(rootKeySpin_, qOverload<int>(&QSpinBox::valueChanged), this, [onAnyChange](int) { onAnyChange(); });
   chordRow->addWidget(rootKeySpin_);
   grid->addLayout(chordRow, 5, 3);
+
+  // Row 6: Multi-sample split keys
+  grid->addWidget(new QLabel(locText("fm2smp.multiSampleKeys"), fmPage), 6, 0);
+  multiSampleEdit_ = new QLineEdit(fmPage);
+  multiSampleEdit_->setPlaceholderText(locText("fm2smp.multiSamplePlaceholder"));
+  connect(multiSampleEdit_, &QLineEdit::editingFinished, this, [this]() {
+    if (syncLock_ || selectedIndex_ < 0) return;
+    readControlsIntoItem(selectedIndex_);
+  });
+  grid->addWidget(multiSampleEdit_, 6, 1, 1, 2);
+  playedRangeLabel_ = new QLabel(fmPage);
+  grid->addWidget(playedRangeLabel_, 6, 3);
 
   grid->setColumnStretch(1, 1);
   grid->setColumnStretch(3, 1);
@@ -1433,6 +1449,61 @@ void FmToSampleDialog::buildUi() {
   controlsStack_->addWidget(psgPage);
 
   right->addWidget(controlsStack_);
+
+  // Sequence Chord & Overlap Automation panel (shown when overlaps/chords are detected).
+  auto* chordAutoGroup = new QGroupBox(locText("fm2smp.seqAuto.section"), rightFrame);
+  chordAutoBox_ = chordAutoGroup;
+  auto* caLayout = new QVBoxLayout(chordAutoGroup);
+  caLayout->setContentsMargins(8, 6, 8, 6);
+  caLayout->setSpacing(4);
+  auto* caRow = new QHBoxLayout();
+  caRow->setSpacing(8);
+  chordAutoGroupCombo_ = new QComboBox(chordAutoGroup);
+  chordAutoEnableCheck_ = new QCheckBox(locText("fm2smp.seqAuto.enable"), chordAutoGroup);
+  chordAutoStrategyCombo_ = new QComboBox(chordAutoGroup);
+  chordAutoStrategyCombo_->addItem(locText("fm2smp.seqAuto.none"), static_cast<int>(SequenceChordStrategy::None));
+  chordAutoStrategyCombo_->addItem(locText("fm2smp.seqAuto.common"), static_cast<int>(SequenceChordStrategy::SampledCommonIntervals));
+  chordAutoStrategyCombo_->addItem(locText("fm2smp.seqAuto.arp"), static_cast<int>(SequenceChordStrategy::ItArpeggioEffect));
+  chordAutoStrategyCombo_->addItem(locText("fm2smp.seqAuto.chorus"), static_cast<int>(SequenceChordStrategy::ChorusOverlapSample));
+  caRow->addWidget(chordAutoGroupCombo_, 1);
+  caRow->addWidget(chordAutoEnableCheck_);
+  caRow->addWidget(chordAutoStrategyCombo_, 1);
+  caLayout->addLayout(caRow);
+  chordAutoSummaryLabel_ = new QLabel(chordAutoGroup);
+  chordAutoSummaryLabel_->setWordWrap(true);
+  caLayout->addWidget(chordAutoSummaryLabel_);
+
+  auto syncChordAutoUi = [this](int gIdx) {
+    if (!chordAutoBox_) return;
+    chordAutoBox_->setVisible(!plan_.chordGroups.empty());
+    if (gIdx < 0 || gIdx >= static_cast<int>(plan_.chordGroups.size())) return;
+    const auto& g = plan_.chordGroups[static_cast<std::size_t>(gIdx)];
+    QSignalBlocker b1(chordAutoEnableCheck_);
+    QSignalBlocker b2(chordAutoStrategyCombo_);
+    chordAutoEnableCheck_->setChecked(g.enabled);
+    setComboByIntData(chordAutoStrategyCombo_, static_cast<int>(g.strategy));
+    chordAutoSummaryLabel_->setText(QString::fromStdString(g.summary));
+  };
+  for (std::size_t gi = 0; gi < plan_.chordGroups.size(); ++gi) {
+    chordAutoGroupCombo_->addItem(
+        QStringLiteral("#%1  %2").arg(gi + 1u).arg(QString::fromStdString(plan_.chordGroups[gi].summary)),
+        static_cast<int>(gi));
+  }
+  connect(chordAutoGroupCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
+          [syncChordAutoUi](int row) { syncChordAutoUi(row); });
+  connect(chordAutoEnableCheck_, &QCheckBox::toggled, this, [this](bool on) {
+    const int gIdx = chordAutoGroupCombo_->currentIndex();
+    if (gIdx < 0 || gIdx >= static_cast<int>(plan_.chordGroups.size())) return;
+    plan_.chordGroups[static_cast<std::size_t>(gIdx)].enabled = on;
+  });
+  connect(chordAutoStrategyCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+    const int gIdx = chordAutoGroupCombo_->currentIndex();
+    if (gIdx < 0 || gIdx >= static_cast<int>(plan_.chordGroups.size())) return;
+    plan_.chordGroups[static_cast<std::size_t>(gIdx)].strategy =
+        static_cast<SequenceChordStrategy>(chordAutoStrategyCombo_->currentData().toInt());
+  });
+  syncChordAutoUi(plan_.chordGroups.empty() ? -1 : 0);
+  right->addWidget(chordAutoGroup);
 
   diagnosticLabel_ = new QLabel(rightFrame);
   diagnosticLabel_->setWordWrap(true);
@@ -1677,8 +1748,11 @@ void FmToSampleDialog::syncControlsFromItem(int index) {
   maxPhaseSpin_->setValue(std::clamp(static_cast<int>(std::lround(opt.maxPhaseCycleMs)), 50, 1500));
   matchAdsrCheck_->setChecked(opt.matchAdsr);
   flattenCarrierCheck_->setChecked(opt.flattenCarrierEnvelope);
-  flattenCarrierCheck_->setEnabled(opt.matchAdsr && opt.loopMode != FmLoopMode::OneShot);
+  flattenCarrierCheck_->setEnabled(opt.matchAdsr && opt.loopMode != FmLoopMode::OneShot && !opt.drumLoopWithDecayEnvelope);
   normalizeCheck_->setChecked(opt.normalizePeak);
+  drumLoopDecayCheck_->setChecked(opt.drumLoopWithDecayEnvelope);
+  multiSampleEdit_->setText(opt.multiSampleKeys.empty() ? QString() : formatIntervals(opt.multiSampleKeys));
+  playedRangeLabel_->setText(QStringLiteral("Played: %1..%2").arg(item.minPlayedKey).arg(item.maxPlayedKey));
   chordIntervalsEdit_->setText(formatIntervals(opt.chordIntervals));
   chordPresetCombo_->setCurrentIndex(findChordPresetIndex(opt.chordIntervals));
   rootKeySpin_->setValue(std::clamp(opt.key, 24, 96));
@@ -1877,6 +1951,22 @@ void FmToSampleDialog::readControlsIntoItem(int index) {
   opt.matchAdsr = matchAdsrCheck_->isChecked();
   opt.flattenCarrierEnvelope = flattenCarrierCheck_->isChecked();
   opt.normalizePeak = normalizeCheck_->isChecked();
+  opt.drumLoopWithDecayEnvelope = drumLoopDecayCheck_->isChecked();
+  if (opt.drumLoopWithDecayEnvelope && opt.loopMode == FmLoopMode::OneShot) {
+    opt.loopMode = FmLoopMode::AttackPlusShortLoop;
+  }
+  {
+    const QString msText = multiSampleEdit_->text().trimmed();
+    opt.multiSampleKeys.clear();
+    if (!msText.isEmpty()) {
+      for (int k : parseIntervals(msText)) {
+        if (k >= 12 && k <= 108) opt.multiSampleKeys.push_back(k);
+      }
+      std::sort(opt.multiSampleKeys.begin(), opt.multiSampleKeys.end());
+      opt.multiSampleKeys.erase(std::unique(opt.multiSampleKeys.begin(), opt.multiSampleKeys.end()),
+                                opt.multiSampleKeys.end());
+    }
+  }
   opt.chordIntervals = parseIntervals(chordIntervalsEdit_->text());
   opt.key = rootKeySpin_->value();
 
@@ -1958,12 +2048,26 @@ void FmToSampleDialog::updatePreviewAndInfo(int index) {
                                     .arg(info.oddOrLongDetune ? QStringLiteral(" [long]") : QString())
                               : QStringLiteral("Detune present (odd/slow)"))
                        : QStringLiteral("No detune");
+  QStringList tags;
+  if (info.hasTimeVaryingModulation) tags.push_back(QStringLiteral("Mod-Evolving/Brass"));
+  if (info.hasCarrierDetune || (info.hasDetune && info.estimatedBeatHz >= 0.4)) {
+    tags.push_back(QStringLiteral("Detune Phase -> Vol Env"));
+  }
+  if (info.isPercussive) {
+    tags.push_back(isSnesDriverId(plan_.targetDriverId)
+                       ? QStringLiteral("Percussive (<=32kHz)")
+                       : QStringLiteral("Percussive"));
+  }
+  if (item.options.multiSampleKeys.size() >= 2u) {
+    tags.push_back(QStringLiteral("Multi-sample: %1 zones").arg(item.options.multiSampleKeys.size()));
+  }
   instAnalysisLabel_->setText(
-      QStringLiteral("Alg %1 | %2 carrier(s) | Mod settle ~%3 ms | %4")
+      QStringLiteral("Alg %1 | %2 carrier(s) | Mod settle ~%3 ms | %4%5")
           .arg(info.algorithm)
           .arg(info.carrierCount)
           .arg(static_cast<int>(std::lround(info.estimatedModSettleMs)))
-          .arg(dtText));
+          .arg(dtText)
+          .arg(tags.isEmpty() ? QString() : (QStringLiteral(" | ") + tags.join(QStringLiteral(", ")))));
 
   const bool canDrag = (item.options.loopMode != FmLoopMode::OneShot);
   waveform_->setData(&baked, canDrag);
@@ -2030,6 +2134,7 @@ void FmToSampleDialog::updateRamSummary() {
 
 void FmToSampleDialog::applyPresetToAll() {
   const auto preset = static_cast<FmConversionPreset>(presetCombo_->currentData().toInt());
+  const bool snesTarget = isSnesDriverId(plan_.targetDriverId);
   for (auto& item : plan_.items) {
     if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone ||
         item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
@@ -2041,6 +2146,43 @@ void FmToSampleDialog::applyPresetToAll() {
     const auto& voice = sourceBank_.genesisPatches[item.rowIndex];
     if (!voice.hasFm) continue;
     item.options = recommendFmBakeOptions(voice.fm, item.suggestedRootKey, plan_.targetDriverId, preset);
+    const unsigned effRate = std::clamp<unsigned>(
+        item.options.sampleRate / static_cast<unsigned>(std::max(1, item.options.decimationFactor)),
+        4000u, 48000u);
+    const double loopEstSamples =
+        (item.options.loopEndSamples > item.options.loopStartSamples && item.options.loopStartSamples >= 0)
+            ? static_cast<double>(item.options.loopEndSamples - item.options.loopStartSamples)
+            : ((static_cast<double>(effRate) /
+                std::max(20.0, 440.0 * std::pow(2.0, (static_cast<double>(item.options.key) - 69.0) / 12.0))) *
+               std::max(1, item.options.loopCycles));
+    const bool isUltraShortLoop =
+        item.options.loopMode != FmLoopMode::OneShot &&
+        (item.options.trimStart || item.options.loopMode == FmLoopMode::TrimmedSingleCycle ||
+         (item.options.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope && item.options.trimStart)) &&
+        loopEstSamples <= 160.0;
+    item.options.multiSampleKeys = recommendMultiSampleKeys(
+        item.minPlayedKey, item.maxPlayedKey, snesTarget, isUltraShortLoop, item.analysis.isPercussive, preset);
+  }
+  if (sequence_ != nullptr) {
+    plan_.chordGroups = analyzeGenesisSequenceChords(*sequence_, sourceBank_, plan_.targetDriverId, preset);
+    if (chordAutoGroupCombo_ && chordAutoBox_) {
+      QSignalBlocker b(chordAutoGroupCombo_);
+      chordAutoGroupCombo_->clear();
+      for (std::size_t gi = 0; gi < plan_.chordGroups.size(); ++gi) {
+        chordAutoGroupCombo_->addItem(
+            QStringLiteral("#%1  %2").arg(gi + 1u).arg(QString::fromStdString(plan_.chordGroups[gi].summary)),
+            static_cast<int>(gi));
+      }
+      chordAutoBox_->setVisible(!plan_.chordGroups.empty());
+      if (!plan_.chordGroups.empty()) {
+        const auto& g = plan_.chordGroups.front();
+        QSignalBlocker b1(chordAutoEnableCheck_);
+        QSignalBlocker b2(chordAutoStrategyCombo_);
+        chordAutoEnableCheck_->setChecked(g.enabled);
+        setComboByIntData(chordAutoStrategyCombo_, static_cast<int>(g.strategy));
+        chordAutoSummaryLabel_->setText(QString::fromStdString(g.summary));
+      }
+    }
   }
   rebakeAll();
   sliderMaxSamples_ = 0;
@@ -2298,10 +2440,11 @@ bool FmToSampleDialog::runLoopLockSelfTest(std::string* outReport) {
   if (fmIdx < 0) return fail("no FM item in dialog");
   selectItem(fmIdx);
 
-  // 1. Default preset on sustained FM must pick Short Loop + auto-short-loop bounds.
+  // 1. Default preset on sustained FM must pick a short-loop mode + auto-short-loop bounds.
   const auto& firstOpt = plan_.items[static_cast<std::size_t>(fmIdx)].options;
-  if (firstOpt.loopMode != FmLoopMode::AttackPlusShortLoop) {
-    return fail("default preset did not pick AttackPlusShortLoop");
+  if (firstOpt.loopMode != FmLoopMode::AttackPlusShortLoop &&
+      firstOpt.loopMode != FmLoopMode::ShortLoopWithPhaseEnvelope) {
+    return fail("default preset did not pick a short-loop mode");
   }
   if (firstOpt.loopStartSamples < 0 || firstOpt.loopEndSamples <= firstOpt.loopStartSamples) {
     return fail("default preset did not populate auto short loop bounds");

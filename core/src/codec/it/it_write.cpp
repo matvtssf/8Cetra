@@ -97,6 +97,7 @@ constexpr std::uint8_t kEffectBreak = effectByte('C');
 constexpr std::uint8_t kEffectVolumeSlide = effectByte('D');
 constexpr std::uint8_t kEffectGlide = effectByte('G');
 constexpr std::uint8_t kEffectVibrato = effectByte('H');
+constexpr std::uint8_t kEffectArpeggio = effectByte('J');
 // THE USER'S 2026-11-07 ASK: the vibrato rides Uxy — fine vibrato, whose depth nibble is four times
 // finer than H's ("better fine tuning for the vibrato depth ramp"). H stays for deep vibrato U cannot
 // carry (see placeLfoCell's fallback); the importer reads both, sharing one depth memory.
@@ -608,6 +609,14 @@ struct TrackState {
   std::vector<LfoSegment> vibratoSegments;
   std::vector<LfoSegment> tremoloSegments;
   std::vector<LfoSegment> panSegments;  // 0xBC has no delay operand: segments start at the onset
+  struct ArpeggioSegment {
+    std::int32_t startTick = 0;
+    std::int32_t endTick = 0;
+    std::uint8_t param = 0;
+  };
+  std::uint8_t arpeggioParam = 0;
+  std::int32_t arpeggioStartTick = -1;
+  std::vector<ArpeggioSegment> arpeggioSegments;
   int vibratoWrittenWave = -1;  // the IT waveform byte planted for the vibrato in force; -1 = none
   int tremoloWrittenWave = -1;
   int panWrittenWave = -1;
@@ -2951,6 +2960,16 @@ class SongBuilder {
               placeFilterCell(t, /*cutoff=*/false, clampInt(event.operand, 0, 127), event.tick);
             }
             break;
+          case akseq::codec::akao::kArpeggioOpcode: {
+            if (track.arpeggioParam != 0 && track.arpeggioStartTick >= 0 &&
+                event.tick > track.arpeggioStartTick) {
+              track.arpeggioSegments.push_back(
+                  {track.arpeggioStartTick, event.tick, track.arpeggioParam});
+            }
+            track.arpeggioParam = static_cast<std::uint8_t>(event.operand & 0xFF);
+            track.arpeggioStartTick = (track.arpeggioParam != 0) ? event.tick : -1;
+            break;
+          }
           case 0xAB: {  // PanFade
             const int length = event.raw[0] == 0 ? 256 : static_cast<int>(event.raw[0]);
             const int target = static_cast<int>(event.raw[1] & 0x7F);
@@ -3118,6 +3137,26 @@ class SongBuilder {
       // THE LFO FLUSH, per note: each armed note recorded a segment starting after its delay; fill those
       // rows only. (The user's 2026-11-07 report: the old run-based fill flooded every row of the song
       // and ignored the delay entirely.)
+      if (track.arpeggioParam != 0 && track.arpeggioStartTick >= 0) {
+        const std::int32_t endTick =
+            std::max(track.arpeggioStartTick + timing_.rowTicks, track.activeNoteEndTick);
+        track.arpeggioSegments.push_back(
+            {track.arpeggioStartTick, endTick, track.arpeggioParam});
+        track.arpeggioParam = 0;
+        track.arpeggioStartTick = -1;
+      }
+      for (const auto& seg : track.arpeggioSegments) {
+        const int firstRow = timing_.rowFloorFor(seg.startTick);
+        const int lastRow = timing_.rowFloorFor(std::max(seg.endTick - 1, seg.startTick));
+        for (int row = firstRow; row <= lastRow; ++row) {
+          if (row < 0 || row >= timing_.totalRows) continue;
+          Cell& cell = grid_[cellIndex(t, row)];
+          if (cell.effect == kNone) {
+            cell.effect = static_cast<std::int16_t>(kEffectArpeggio);
+            cell.param = seg.param;
+          }
+        }
+      }
       fillLfoSegments(t, track.vibratoSegments, kEffectFineVibrato, track.vibratoWrittenWave);
       fillLfoSegments(t, track.tremoloSegments, kEffectTremolo, track.tremoloWrittenWave);
       fillLfoSegments(t, track.panSegments, kEffectPanbrello, track.panWrittenWave);

@@ -2963,6 +2963,15 @@ fm2smp.maxPhase = 最大位相周期
 fm2smp.matchAdsr = ターゲット ADSR に合わせる
 fm2smp.flattenCarrier = キャリア減衰を平坦化
 fm2smp.normalize = ピーク正規化
+fm2smp.drumLoopDecay = ドラムループ＋減衰エンベロープ
+fm2smp.multiSampleKeys = マルチサンプルキー
+fm2smp.multiSamplePlaceholder = 例: 60, 72, 84 (空欄 = 単一)
+fm2smp.seqAuto.section = シーケンス和音・重なり自動化
+fm2smp.seqAuto.enable = 適用
+fm2smp.seqAuto.none = オフ
+fm2smp.seqAuto.common = 共通音程のサンプリング
+fm2smp.seqAuto.arp = IT アルペジオ (Jxy)
+fm2smp.seqAuto.chorus = デチューン・コーラス重なり
 fm2smp.chordPreset = コードプリセット
 fm2smp.chordIntervals = 音程
 fm2smp.rootKey = ルートキー
