@@ -2470,7 +2470,8 @@ int applyPsgNoiseGeneratorToSequence(codec::akao::Sequence& seq,
 GenesisBankBakePlan buildDefaultFmBakePlan(const play::AkaoBank& bank,
                                            const codec::akao::Sequence* seq,
                                            std::string_view targetDriverId,
-                                           FmConversionPreset preset) {
+                                           FmConversionPreset preset,
+                                           FmBakeProgressCallback progress) {
   GenesisBankBakePlan plan;
   plan.targetDriverId = std::string(targetDriverId);
   if (targetDriverId == "ct") {
@@ -2585,8 +2586,11 @@ GenesisBankBakePlan buildDefaultFmBakePlan(const play::AkaoBank& bank,
   }
 
   // Analyze & recommend options for each unique FM group using the merged pitch range.
+  const int progressTotal = std::max(1, static_cast<int>(plan.items.size()));
+  if (progress) progress(0, progressTotal, "Analyzing FM instruments...");
   for (std::size_t k = 0; k < plan.items.size(); ++k) {
     auto& item = plan.items[k];
+    if (progress) progress(static_cast<int>(k), progressTotal, item.name);
     if (item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
       if (k < groupPitches.size() && !groupPitches[k].empty()) {
         std::vector<int> sorted = groupPitches[k];
@@ -2650,6 +2654,7 @@ GenesisBankBakePlan buildDefaultFmBakePlan(const play::AkaoBank& bank,
   if (plan.ramBudgetBytes > 0u) {
     autoFitFmBakePlanToBudget(bank, plan);
   }
+  if (progress) progress(progressTotal, progressTotal, "Done");
   return plan;
 }
 
@@ -3050,22 +3055,51 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankForSampledTarget(
 
 base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
     const play::AkaoBank& source, const GenesisBankBakePlan& plan,
-    config::InstrumentModel* outModel) {
+    config::InstrumentModel* outModel,
+    FmBakeProgressCallback progress) {
   GenesisBankBakeResult result;
   result.bank = source;
   if (result.bank.sourcePcm.size() < result.bank.articulations.size()) {
     result.bank.sourcePcm.resize(result.bank.articulations.size());
   }
 
+  int totalUnits = 1;  // +1 for SPU ADPCM materialization
+  totalUnits += static_cast<int>(plan.items.size());
+  for (const FmInstrumentBakePlan& it : plan.items) {
+    if (it.sourceKind == GenesisInstrumentSourceKind::Fm &&
+        it.options.multiSampleKeys.size() >= 2u) {
+      totalUnits += static_cast<int>(it.options.multiSampleKeys.size() - 1u);
+    }
+  }
+  for (const auto& cg : plan.chordGroups) {
+    if (!cg.enabled) continue;
+    if (cg.strategy == SequenceChordStrategy::SampledCommonIntervals) {
+      totalUnits += static_cast<int>(cg.intervalSets.size());
+    } else if (cg.strategy == SequenceChordStrategy::ChorusOverlapSample) {
+      ++totalUnits;
+    }
+  }
+  int doneUnits = 0;
+  const auto reportProgress = [&](std::string_view label) {
+    if (progress) progress(std::min(doneUnits, totalUnits), totalUnits, label);
+  };
+  reportProgress("Baking FM instruments...");
+
   for (const FmInstrumentBakePlan& item : plan.items) {
+    reportProgress(item.name);
+    const auto advanceItem = [&]() { ++doneUnits; };
     const std::size_t i = item.rowIndex;
-    if (i >= result.bank.articulations.size() || i >= result.bank.genesisPatches.size()) continue;
+    if (i >= result.bank.articulations.size() || i >= result.bank.genesisPatches.size()) {
+      advanceItem();
+      continue;
+    }
     const config::GenesisPatch& voice = result.bank.genesisPatches[i];
 
     if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone ||
         item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
       if (voice.kind != config::GenesisVoiceKind::PsgTone &&
           voice.kind != config::GenesisVoiceKind::PsgNoise) {
+        advanceItem();
         continue;
       }
       PsgBakeOptions psgOpt = item.psgOptions;
@@ -3108,10 +3142,14 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
         result.bank.genesisPatches[dup].hasFm = false;
         result.bank.genesisPatches[dup].sourceChannel = -1;
       }
+      advanceItem();
       continue;
     }
 
-    if (voice.kind != config::GenesisVoiceKind::Fm || !voice.hasFm) continue;
+    if (voice.kind != config::GenesisVoiceKind::Fm || !voice.hasFm) {
+      advanceItem();
+      continue;
+    }
 
     // Copy the source FM patch by value: line below clears result.bank.genesisPatches[i].fm and
     // appendExtraRow() may reallocate result.bank.genesisPatches, which previously left `voice`
@@ -3130,6 +3168,7 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
       ++result.skippedFmRows;
       result.report.push_back("FM plan bake: row " + std::to_string(i) + " skipped (" +
                               baked.error.detail + ")");
+      advanceItem();
       continue;
     }
 
@@ -3241,6 +3280,8 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
           splitRows[sIdx] = i;
           continue;
         }
+        const std::string splitLabel = item.name + " @" + std::to_string(splitKeys[sIdx]);
+        reportProgress(splitLabel);
         FmBakeOptions splitOpt = bakeOptions;
         splitOpt.key = splitKeys[sIdx];
         splitOpt.multiSampleKeys.clear();
@@ -3263,6 +3304,7 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
           }
         }
         auto sb = bakeFmPatchToSample(sourceFm, splitOpt);
+        ++doneUnits;
         if (!sb.ok()) continue;
         result.totalBrrBytes += sb.value.brrBytes;
         result.totalSpuBytes += sb.value.spuBytes;
@@ -3369,6 +3411,7 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
       result.bank.genesisPatches[dup].sourceChannel = -1;
       ++result.bakedFmRows;
     }
+    advanceItem();
   }
 
   // Cap any non-FM DAC row on SNES whose sample rate exceeds 32 kHz (preserving pitch).
@@ -3457,7 +3500,12 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
     const auto& srcPatch = source.genesisPatches[srcRow];
     if (group.strategy == SequenceChordStrategy::SampledCommonIntervals) {
       for (const auto& ivs : group.intervalSets) {
-        if (ivs.size() < 2u) continue;
+        const std::string chordLabel = "Chord " + std::to_string(gIdx + 1u);
+        reportProgress(chordLabel);
+        if (ivs.size() < 2u) {
+          ++doneUnits;
+          continue;
+        }
         play::AkaoArticulation hArt = result.bank.articulations[srcRow];
         play::AkaoBank::SourcePcm hPcm;
         if (group.sourceKind == GenesisInstrumentSourceKind::PsgTone) {
@@ -3493,8 +3541,11 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
         ensureNonZeroAdsr(hArt);
         const std::size_t newRow = appendHelperRow(hArt, hPcm, "Chord " + std::to_string(gIdx + 1u));
         result.bakedChordSamples.push_back({gIdx, ivs, newRow});
+        ++doneUnits;
       }
     } else if (group.strategy == SequenceChordStrategy::ChorusOverlapSample) {
+      const std::string chorusLabel = "Chorus " + std::to_string(gIdx + 1u);
+      reportProgress(chorusLabel);
       play::AkaoArticulation hArt = result.bank.articulations[srcRow];
       play::AkaoBank::SourcePcm hPcm;
       if (group.sourceKind == GenesisInstrumentSourceKind::PsgTone) {
@@ -3537,6 +3588,7 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
       ensureNonZeroAdsr(hArt);
       const std::size_t newRow = appendHelperRow(hArt, hPcm, "Chorus " + std::to_string(gIdx + 1u));
       result.bakedChorusRows[gIdx] = newRow;
+      ++doneUnits;
     }
   }
 
@@ -3547,7 +3599,10 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
                           (result.skippedFmRows != 0
                                ? ", " + std::to_string(result.skippedFmRows) + " failed"
                                : std::string()));
+  reportProgress("Encoding SPU ADPCM bank...");
   materializeSpuAdpcmSection(result.bank, result.report);
+  doneUnits = totalUnits;
+  reportProgress("Done");
   return {.value = std::move(result), .error = {}};
 }
 

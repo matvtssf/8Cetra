@@ -24,6 +24,7 @@ class QDoubleSpinBox;
 class QLabel;
 class QLineEdit;
 class QMouseEvent;
+class QProgressBar;
 class QPushButton;
 class QSlider;
 class QSpinBox;
@@ -234,6 +235,7 @@ class FmToSampleDialog : public QDialog {
 
   // Footer
   QLabel* footerSummaryLabel_ = nullptr;
+  QProgressBar* bakeProgressBar_ = nullptr;
   QPushButton* previewSongBtn_ = nullptr;
   QPushButton* applyBtn_ = nullptr;
 

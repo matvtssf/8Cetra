@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <string>
 #include <utility>
@@ -217,8 +218,10 @@ std::int32_t ticksFromEventByte(const Event& event) noexcept {
 
 void fillTrackGaps(Track& track) {
   std::vector<Event> filled;
-  filled.reserve(track.events.size() + 8);
+  filled.reserve(track.events.size() + 16);
   std::int32_t cursor = 0;
+  std::int32_t soundingUntil = 0;
+  std::size_t lastOwnIdx = std::numeric_limits<std::size_t>::max();
   const auto appendRest = [&filled](std::int32_t tick, std::int32_t ticks) {
     Event rest;
     rest.opcode = 0xFD;  // explicit-length rest: operand byte is ticks (0 = 256)
@@ -231,7 +234,20 @@ void fillTrackGaps(Track& track) {
     rest.duration = ticks;
     filled.push_back(rest);
   };
-  const auto fillTo = [&appendRest](std::int32_t from, std::int32_t to) {
+  const auto appendTie = [&filled](std::int32_t tick, std::int32_t ticks) {
+    Event tie;
+    tie.opcode = 0xFC;  // explicit-length tie: operand byte is ticks (0 = 256)
+    tie.operandBytes = 1;
+    tie.raw[0] = ticks >= kMaxRestChunk ? 0 : static_cast<std::uint8_t>(ticks);
+    tie.category = Category::Tie;
+    tie.mnemonic = "Tie (mid-note split)";
+    tie.tick = tick;
+    tie.deltaTime = ticks;
+    tie.duration = ticks;
+    tie.key = -1;
+    filled.push_back(tie);
+  };
+  const auto fillRestsTo = [&appendRest](std::int32_t from, std::int32_t to) {
     std::int32_t at = from;
     while (at < to) {
       const std::int32_t chunk = std::min<std::int32_t>(to - at, kMaxRestChunk);
@@ -239,21 +255,94 @@ void fillTrackGaps(Track& track) {
       at += chunk;
     }
   };
+  const auto fillTiesTo = [&appendTie](std::int32_t from, std::int32_t to) {
+    std::int32_t at = from;
+    while (at < to) {
+      const std::int32_t chunk = std::min<std::int32_t>(to - at, kMaxRestChunk);
+      appendTie(at, chunk);
+      at += chunk;
+    }
+  };
+  const auto setEventSpan = [](Event& ev, std::int32_t ticks) {
+    const std::int32_t clamped = std::clamp<std::int32_t>(ticks, 1, kMaxRestChunk);
+    const std::uint8_t op = ev.opcode;
+    if (op <= 0x83) {
+      const int pc = op / 11;
+      ev.opcode = static_cast<std::uint8_t>(0xF0 + pc);
+    } else if (op >= 0xF0 && op <= 0xFB) {
+      ev.opcode = op;
+    } else if ((op >= 0x84 && op <= 0x8E) || op == 0xFC) {
+      ev.opcode = 0xFC;
+    } else if ((op >= 0x8F && op <= 0x99) || op == 0xFD) {
+      ev.opcode = 0xFD;
+    } else {
+      return;
+    }
+    ev.operandBytes = 1;
+    ev.raw[0] = clamped >= kMaxRestChunk ? 0 : static_cast<std::uint8_t>(clamped);
+    ev.deltaTime = clamped;
+    ev.duration = clamped;
+  };
   for (const Event& event : track.events) {
     if (event.opcode == 0xA0) continue;  // the terminator is re-appended after the padding
+    if (event.tick < cursor && lastOwnIdx < filled.size() &&
+        filled[lastOwnIdx].category != Category::Rest &&
+        filled[lastOwnIdx].tick < event.tick) {
+      // A mid-note control (e.g. 0xA4 PitchSlide, 0xD8 Tuning, 0xA3 Volume, 0xB2 Release)
+      // or an overlapping note lands before the previous note/tie finishes.
+      // Shorten the preceding note/tie to event.tick so the control fires mid-note, and
+      // keep soundingUntil intact for controls so trailing 0xFC ties continue the note.
+      Event& owner = filled[lastOwnIdx];
+      const std::int32_t firstSpan = event.tick - owner.tick;
+      const std::int32_t origEnd = owner.tick + ticksFromEventByte(owner);
+      if (firstSpan > 0 && firstSpan <= kMaxRestChunk) {
+        setEventSpan(owner, firstSpan);
+        cursor = event.tick;
+        if (event.category == Category::Note) {
+          soundingUntil = event.tick;
+        } else {
+          soundingUntil = std::max(soundingUntil, origEnd);
+        }
+      }
+    }
     if (event.tick > cursor) {
-      fillTo(cursor, event.tick);
-      cursor = event.tick;
+      if (soundingUntil > cursor) {
+        const std::int32_t tieEnd = std::min(event.tick, soundingUntil);
+        fillTiesTo(cursor, tieEnd);
+        cursor = tieEnd;
+        if (cursor >= soundingUntil) soundingUntil = 0;
+        if (!filled.empty()) lastOwnIdx = filled.size() - 1;
+      }
+      if (event.tick > cursor) {
+        fillRestsTo(cursor, event.tick);
+        cursor = event.tick;
+        soundingUntil = 0;
+        if (!filled.empty()) lastOwnIdx = filled.size() - 1;
+      }
     }
     filled.push_back(event);
     // Notes, ties and rests advance the clock by exactly what their byte says; everything else (0xA0..)
     // does not advance it at all.
-    cursor += ticksFromEventByte(event);
+    const std::int32_t span = ticksFromEventByte(event);
+    if (span > 0) {
+      lastOwnIdx = filled.size() - 1;
+      cursor += span;
+      if (event.category == Category::Rest) {
+        soundingUntil = 0;
+      } else {
+        soundingUntil = std::max(soundingUntil, event.tick + span);
+      }
+    }
+  }
+  if (soundingUntil > cursor) {
+    fillTiesTo(cursor, soundingUntil);
+    cursor = soundingUntil;
+    soundingUntil = 0;
   }
   // PAD TO THE TRACK'S DECLARED END. The END command itself does not advance the clock, so a track whose
   // last note ends early would otherwise shorten the song.
   if (track.endTick > cursor) {
-    fillTo(cursor, track.endTick);
+    fillRestsTo(cursor, track.endTick);
     cursor = track.endTick;
   }
   Event end;

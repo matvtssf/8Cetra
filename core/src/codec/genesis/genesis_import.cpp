@@ -1846,7 +1846,7 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
     if (track.events.empty() || track.events.back().tick < track.endTick) {
       codec::akao::Event end;
       end.tick = track.endTick;
-      end.opcode = 0xCE;
+      end.opcode = 0xA0;
       end.category = codec::akao::Category::End;
       end.mnemonic = "End";
       track.events.push_back(end);

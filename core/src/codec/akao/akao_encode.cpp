@@ -1337,7 +1337,26 @@ bool insertOctaveStateFromKeys(Sequence& seq) {
           inserted = true;
           oldToNew[i] = static_cast<std::uint32_t>(rebuilt.size());
         }
-        const int durationIndex = event.opcode % 11;
+        int durationIndex = event.opcode % 11;
+        if (event.deltaTime > 0) {
+          const auto table = deltaTimeTable();
+          bool exact = false;
+          std::int32_t bestSpan = 0;
+          int bestIdx = -1;
+          for (std::size_t k = 0; k < table.size(); ++k) {
+            const std::int32_t d = static_cast<std::int32_t>(table[k]);
+            if (d == event.deltaTime) {
+              durationIndex = static_cast<int>(k);
+              exact = true;
+              break;
+            }
+            if (d <= event.deltaTime && d > bestSpan) {
+              bestSpan = d;
+              bestIdx = static_cast<int>(k);
+            }
+          }
+          if (!exact && bestIdx >= 0) durationIndex = bestIdx;
+        }
         event.opcode = static_cast<std::uint8_t>(
             std::clamp((key % 12) * 11 + durationIndex, 0, 0x83));
       }

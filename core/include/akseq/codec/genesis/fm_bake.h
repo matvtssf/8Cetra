@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <string_view>
@@ -293,10 +294,16 @@ int applyPsgNoiseGeneratorToSequence(codec::akao::Sequence& seq,
                                      const play::AkaoBank& bank,
                                      const GenesisBankBakePlan& plan);
 
+// Optional progress callback invoked monotonically as FM/PSG instruments, splits, chord helpers,
+// and SPU ADPCM payloads are analyzed or baked.
+using FmBakeProgressCallback =
+    std::function<void(int done, int total, std::string_view itemName)>;
+
 [[nodiscard]] GenesisBankBakePlan buildDefaultFmBakePlan(
     const play::AkaoBank& bank, const codec::akao::Sequence* seq,
     std::string_view targetDriverId,
-    FmConversionPreset preset = FmConversionPreset::SnesAramSaver);
+    FmConversionPreset preset = FmConversionPreset::SnesAramSaver,
+    FmBakeProgressCallback progress = nullptr);
 
 // Iteratively compacts the largest FM items in `plan` until estimated total bytes fit
 // inside `plan.ramBudgetBytes` (or minimum settings are reached). Returns final estimated bytes.
@@ -354,6 +361,7 @@ int applyFmBakePlanToSequence(codec::akao::Sequence& seq,
 // phase-mimic or matched volume envelopes are copied onto matching `Instrument::envelopes`.
 [[nodiscard]] base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
     const play::AkaoBank& source, const GenesisBankBakePlan& plan,
-    config::InstrumentModel* outModel = nullptr);
+    config::InstrumentModel* outModel = nullptr,
+    FmBakeProgressCallback progress = nullptr);
 
 }  // namespace akseq::codec::genesis

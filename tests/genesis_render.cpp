@@ -11,14 +11,19 @@
 #include "akseq/codec/genesis/sonic_chaotix_driver.h"
 #include "akseq/codec/genesis/sonic_cd_pcm_driver.h"
 #include "akseq/codec/genesis/sonic_cd_fm_driver.h"
+#include "akseq/codec/genesis/sor_driver.h"
 #include "akseq/codec/psx/disc_image.h"
 #include "akseq/codec/akao/akao_encode.h"
+#include "akseq/codec/akao/akao_effect_map.h"
+#include "akseq/codec/akao/akao_v3_encode.h"
 #include "akseq/codec/it/it_write.h"
 #include "akseq/project/project_file.h"
 #include "akseq/hub/document.h"
+#include "akseq/hub/envelope_matrix.h"
 #include "akseq/hub/psx_realize.h"
 #include "akseq/play/genesis_renderer.h"
 #include "akseq/play/hub_schedule.h"
+#include "akseq/play/player.h"
 #include "akseq/play/ps1_sample_transcode.h"
 #include "akseq/codec/snes/snes_export_base.h"
 #include "akseq/codec/snes/snes_spc.h"
@@ -3687,6 +3692,370 @@ void testMultisampleSplitsUseValidSourcePatch() {
   }
 }
 
+void testSor2PitchBendsAndNoteOffsToPsx() {
+  using namespace akseq::codec::genesis;
+
+  const auto countPlayerPitchSlides = [](const akseq::codec::akao::Sequence& seq,
+                                         std::size_t framesToRender) {
+    akseq::play::PlayerOptions opts;
+    opts.sampleRate = 44100u;
+    opts.loop = false;
+    akseq::play::Player player(seq, opts);
+    player.startCueTrace();
+    std::vector<std::int16_t> buf(1024u * 2u);
+    for (std::size_t at = 0; at < framesToRender; at += 1024) {
+      player.render(buf.data(), std::min<std::size_t>(1024, framesToRender - at));
+    }
+    std::vector<akseq::play::Player::CueRecord> recs(akseq::play::Player::kCueTraceMaxRead);
+    std::uint64_t next = 0, skipped = 0;
+    const std::size_t got = player.peekCues(0, recs.data(), recs.size(), &next, &skipped);
+    int slides = 0;
+    int noteOffs = 0;
+    for (std::size_t i = 0; i < got; ++i) {
+      const std::string_view kindName = akseq::play::cueKindName(recs[i].kind);
+      if (kindName == "PitchSlide") ++slides;
+      if (kindName == "NoteOff") ++noteOffs;
+    }
+    return std::pair{slides, noteOffs};
+  };
+
+  // 1. Synthetic staccato chord + long held chord + mid-note 0xA4 PitchSlide & 0xA3 Volume.
+  {
+    akseq::hub::HubScore score;
+    score.timing.ticksPerQuarter = 48;
+    akseq::hub::HubTempoPoint tp;
+    tp.tick = 0;
+    tp.bpm = 120.0;
+    score.timing.tempoMap.push_back(tp);
+
+    akseq::hub::HubTrack trk;
+    trk.id = 0;
+    trk.endTick = 360;
+    // Three staccato chord hits (dur 10, 14, 18 on 24-tick beat -> rest gaps 14, 10, 6 ticks)
+    // plus one 240-tick held note with a mid-note bend.
+    trk.notes.push_back({.startTick = 0, .durationTicks = 10, .pitch = 60.0});
+    trk.notes.push_back({.startTick = 24, .durationTicks = 14, .pitch = 64.0});
+    trk.notes.push_back({.startTick = 48, .durationTicks = 18, .pitch = 67.0});
+    trk.notes.push_back({.startTick = 72, .durationTicks = 240, .pitch = 60.0});
+
+    // Zero-duration sampled bend trajectory (SoR2 style) inside note at tick 72.
+    trk.slides.push_back({.tick = 80, .durationTicks = 0, .endPitch = 61.0});
+    trk.slides.push_back({.tick = 82, .durationTicks = 0, .endPitch = 62.0});
+    trk.slides.push_back({.tick = 84, .durationTicks = 0, .endPitch = 63.0});
+    trk.slides.push_back({.tick = 86, .durationTicks = 0, .endPitch = 64.0});
+    // Mid-note volume change at tick 100.
+    trk.controls.push_back({.tick = 100, .param = akseq::hub::HubLevelParam::Volume, .value = 0.5});
+    // Extra note after bend to confirm tuning reset.
+    trk.notes.push_back({.startTick = 320, .durationTicks = 24, .pitch = 60.0});
+    // Sub-semitone residual bend on tick 86 that triggers 0xD8, check reset at tick 320.
+    trk.slides.push_back({.tick = 88, .durationTicks = 0, .endPitch = 64.35});
+    score.tracks.push_back(trk);
+
+    // FF7 realization: exact Note+Tie decomposition (10=6+4, 14=8+6, 18=12+6, 240=192+48),
+    // never rounding up past wanted, and smooth coalesced 0xA4 ramp.
+    akseq::hub::PsxRealizeOptions ff7Opt;
+    ff7Opt.targetDriverId = "ff7";
+    const auto ff7 = akseq::hub::realizePsxSequence(score, ff7Opt);
+    check(ff7.ok, "SoR2 synthetic FF7 realize succeeds");
+    int a4Count = 0;
+    int tuningResetAt320 = 0;
+    std::vector<std::int32_t> noteSpans;
+    for (std::size_t i = 0; i < ff7.sequence.tracks[0].events.size(); ++i) {
+      const auto& ev = ff7.sequence.tracks[0].events[i];
+      if (ev.opcode == 0xA4) {
+        ++a4Count;
+        check(ev.raw[0] >= 6 && ev.raw[1] == 4,
+              "FF7 coalesced SoR2 pitch slide ramps +4 st over >=6 ticks (got len=" +
+                  std::to_string(ev.raw[0]) + " st=" +
+                  std::to_string(static_cast<int>(static_cast<std::int8_t>(ev.raw[1]))) + ")");
+      }
+      if (ev.opcode == 0xD8 && ev.tick == 320 && ev.raw[0] == 0) ++tuningResetAt320;
+      if (ev.category == akseq::codec::akao::Category::Note) {
+        std::int32_t span = ev.duration;
+        for (std::size_t j = i + 1; j < ff7.sequence.tracks[0].events.size(); ++j) {
+          const auto& nxt = ff7.sequence.tracks[0].events[j];
+          if (nxt.category == akseq::codec::akao::Category::Note ||
+              nxt.category == akseq::codec::akao::Category::Rest ||
+              nxt.category == akseq::codec::akao::Category::End) {
+            break;
+          }
+          if (nxt.category == akseq::codec::akao::Category::Tie) {
+            span += nxt.duration;
+          }
+        }
+        noteSpans.push_back(span);
+      }
+    }
+    check(a4Count >= 1, "FF7 realized sequence contains coalesced 0xA4 PitchSlide");
+    check(tuningResetAt320 >= 1, "FF7 realized sequence resets 0xD8 Tuning to 0 at next note");
+    check(noteSpans.size() == 5u && noteSpans[0] == 10 && noteSpans[1] == 14 &&
+              noteSpans[2] == 18 && noteSpans[3] == 240 && noteSpans[4] == 24,
+          "FF7 Note+Tie decomposition preserves exact staccato & >192-tick chord durations");
+
+    // Verify FF7 layout + encode succeeds.
+    akseq::codec::akao::Sequence ff7LaidOut = ff7.sequence;
+    akseq::codec::akao::layoutImageLessSequence(ff7LaidOut);
+    const auto ff7Bytes = akseq::codec::akao::encode(ff7LaidOut);
+    check(ff7Bytes.ok() && !ff7Bytes.value.empty(), "FF7 layout+encode succeeds for SoR2 chord/bend sequence");
+
+    // Verify FF8/FF9 V3 encoding keeps mid-note 0xA4 and 0xA3 INSIDE the note via 0xFC tie split
+    // and preserves exact 0xFD rests after staccato chord notes.
+    for (const auto& [target, ver, form] : std::vector<std::tuple<std::string, akseq::config::AkaoVersion, akseq::codec::akao::V3Form>>{
+             {"ff8", akseq::config::AkaoVersion::V3_1, akseq::codec::akao::V3Form::Ff8Overlay},
+             {"ff9", akseq::config::AkaoVersion::V3_2, akseq::codec::akao::V3Form::Ff9TextTail}}) {
+      akseq::hub::PsxRealizeOptions vOpt;
+      vOpt.targetDriverId = target;
+      const auto realized = akseq::hub::realizePsxSequence(score, vOpt);
+      check(realized.ok, target + " realize succeeds for synthetic chord/bend sequence");
+      const auto mapped = akseq::codec::akao::mapEffects(realized.sequence, ver, nullptr);
+      akseq::codec::akao::V3EncodeOptions encOpt;
+      encOpt.version = ver;
+      encOpt.form = form;
+      const auto enc = akseq::codec::akao::encodeV3Sequence(mapped.sequence, nullptr, encOpt);
+      check(enc.ok() && !enc.value.bytes.empty(),
+            target + " encodeV3Sequence succeeds for mid-note bends & staccato chords");
+      if (enc.ok()) {
+        // Scan encoded track 0 byte stream directly: verify 0xA4 appears BEFORE the long note's
+        // trailing tie finishes (at tick 80, not pushed to tick 312), and 0xFD rests exist.
+        const auto& b = enc.value.bytes;
+        const std::uint32_t tblOff = 0x40;
+        const std::uint16_t rel = static_cast<std::uint16_t>(b[tblOff] | (b[tblOff + 1] << 8));
+        std::size_t pos = tblOff + rel;
+        std::int32_t tick = 0;
+        std::int32_t a4Tick = -1;
+        std::int32_t volTick = -1;
+        int restCount = 0;
+        int tieCount = 0;
+        while (pos < b.size()) {
+          const std::uint8_t op = b[pos++];
+          if (op == 0xA0) break;
+          if (op <= 0x83) {
+            static constexpr std::array<int, 11> kDt = {192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
+            tick += kDt[op % 11];
+          } else if (op >= 0x84 && op <= 0x8E) {
+            static constexpr std::array<int, 11> kDt = {192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
+            tick += kDt[(op - 0x84) % 11];
+            ++tieCount;
+          } else if (op >= 0x8F && op <= 0x99) {
+            static constexpr std::array<int, 11> kDt = {192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
+            tick += kDt[(op - 0x8F) % 11];
+            ++restCount;
+          } else if (op >= 0xF0 && op <= 0xFB) {
+            const int len = b[pos++];
+            tick += (len == 0 ? 256 : len);
+          } else if (op == 0xFC) {
+            const int len = b[pos++];
+            tick += (len == 0 ? 256 : len);
+            ++tieCount;
+          } else if (op == 0xFD) {
+            const int len = b[pos++];
+            tick += (len == 0 ? 256 : len);
+            ++restCount;
+          } else if (op == 0xA4) {
+            a4Tick = tick;
+            pos += 2;
+          } else if (op == 0xA3) {
+            volTick = tick;
+            pos += 1;
+          } else if (op == 0xFE) {
+            const std::uint8_t sub = b[pos++];
+            if (sub == 0x00 || sub == 0x15 || sub == 0x16) pos += 2;
+            else pos += 1;
+          } else if (op == 0xA5 || op == 0xD8 || op == 0xA1) {
+            pos += 1;
+          } else {
+            break;
+          }
+        }
+        check(a4Tick == 80, target + " encoded stream fires 0xA4 mid-note at tick 80 (got " +
+                                std::to_string(a4Tick) + ")");
+        check(volTick == 100, target + " encoded stream fires 0xA3 mid-note at tick 100 (got " +
+                                 std::to_string(volTick) + ")");
+        check(restCount >= 3 && tieCount >= 1,
+              target + " encoded stream keeps staccato rests & mid-note tie splits (rests=" +
+                  std::to_string(restCount) + " ties=" + std::to_string(tieCount) + ")");
+      }
+    }
+  }
+
+  // 2. Real SoR2 VGM & ROM fixtures (if present on disk).
+  const std::filesystem::path sor2Dir =
+      std::filesystem::path(AKSEQ_SONIC_DIR).parent_path() / "SoR123" / "2";
+  const auto checkRealSor2Song = [&](const std::string& label,
+                                     const akseq::driver::ImportedSong& song) {
+    check(!song.sequence.sourcePitchSlides.empty(),
+          label + " carries sourcePitchSlides");
+    // No 0xCE bogus End opcode left on tracks.
+    for (const auto& t : song.sequence.tracks) {
+      if (!t.events.empty() && t.events.back().category == akseq::codec::akao::Category::End) {
+        check(t.events.back().opcode == 0xA0, label + " track End opcode is 0xA0");
+      }
+    }
+    // Raw Genesis sequence played through Player must emit PitchSlide cues via sourcePitchSlides.
+    const auto [rawSlides, rawOffs] = countPlayerPitchSlides(song.sequence, 44100 * 6);
+    check(rawSlides > 0 && rawOffs > 0,
+          label + " raw Genesis sequence plays PitchSlide & NoteOff cues (slides=" +
+              std::to_string(rawSlides) + " offs=" + std::to_string(rawOffs) + ")");
+
+    // Project to Hub and realize for FF7, FF8, FF9.
+    akseq::hub::DocumentProjectionOptions pOpt;
+    pOpt.sourceDriver = "genesis";
+    const auto proj = akseq::hub::projectDocument(song.sequence, &song.bank, pOpt);
+    check(proj.projected, label + " projects to HubScore");
+    if (!proj.projected) return;
+    for (const std::string& target : {"ff7", "ff8", "ff9"}) {
+      akseq::hub::PsxRealizeOptions rOpt;
+      rOpt.sourceDriverId = "genesis";
+      rOpt.targetDriverId = target;
+      rOpt.splitPolyphonicTracks = false;
+      const auto realized = akseq::hub::realizePsxSequence(proj.score, rOpt);
+      check(realized.ok, label + " -> " + target + " realize succeeds");
+      int a4Events = 0;
+      std::int32_t firstA4Tick = -1;
+      for (const auto& t : realized.sequence.tracks) {
+        for (const auto& ev : t.events) {
+          if (ev.opcode == 0xA4) {
+            if (firstA4Tick < 0 || ev.tick < firstA4Tick) firstA4Tick = ev.tick;
+            ++a4Events;
+          }
+        }
+      }
+      check(a4Events > 0,
+            label + " -> " + target + " contains 0xA4 PitchSlide events (got " +
+                std::to_string(a4Events) + ")");
+      const auto [psxSlides, psxOffs] = countPlayerPitchSlides(realized.sequence, 44100 * 12);
+      check(psxSlides > 0 && psxOffs > 0,
+            label + " -> " + target + " Player emits PitchSlide & NoteOff cues (slides=" +
+                std::to_string(psxSlides) + " offs=" + std::to_string(psxOffs) +
+                " firstA4Tick=" + std::to_string(firstA4Tick) + ")");
+      if (target == "ff8" || target == "ff9") {
+        const auto ver = target == "ff8" ? akseq::config::AkaoVersion::V3_1
+                                         : akseq::config::AkaoVersion::V3_2;
+        const auto form = target == "ff8" ? akseq::codec::akao::V3Form::Ff8Overlay
+                                          : akseq::codec::akao::V3Form::Ff9TextTail;
+        const auto mapped = akseq::codec::akao::mapEffects(realized.sequence, ver, nullptr);
+        akseq::codec::akao::V3EncodeOptions encOpt;
+        encOpt.version = ver;
+        encOpt.form = form;
+        const auto enc = akseq::codec::akao::encodeV3Sequence(mapped.sequence, nullptr, encOpt);
+        check(enc.ok() && !enc.value.bytes.empty(),
+              label + " -> " + target + " encodeV3Sequence succeeds");
+      }
+    }
+  };
+
+  for (const char* vgmName : {"02 - Go Straight.vgm", "03 - In the Bar.vgm"}) {
+    const std::filesystem::path vgmPath = sor2Dir / vgmName;
+    if (!std::filesystem::exists(vgmPath)) continue;
+    GenesisImportOptions impOpts;
+    impOpts.maxSeconds = 12.0;
+    auto imported = importGenesisVgm(readBytes(vgmPath), impOpts);
+    check(imported.ok(), std::string(vgmName) + " imports cleanly");
+    if (!imported.ok()) continue;
+    checkRealSor2Song(vgmName, imported.value);
+
+    // Check ADSR release round-trip does not balloon fast-release chord patches.
+    GenesisBankBakePlan plan = buildDefaultFmBakePlan(
+        imported.value.bank, &imported.value.sequence, "ff8", FmConversionPreset::Ps1SpuQuality);
+    auto baked = bakeGenesisBankWithPlan(imported.value.bank, plan);
+    check(baked.ok(), std::string(vgmName) + " PS1 bake succeeds");
+    if (baked.ok()) {
+      for (std::size_t r = 0; r < baked.value.bank.articulations.size(); ++r) {
+        const auto& art = baked.value.bank.articulations[r];
+        if (!art.hasSourceAdsr) continue;
+        const auto hubEnv = akseq::hub::hubEnvelopeFromPsxAdsr(art.adsrFields);
+        const auto rtPsx = akseq::hub::psxAdsrFromHubEnvelope(hubEnv);
+        if (art.adsrFields[4] <= 12 && art.adsrFields[7] == 4) {
+          check(rtPsx[4] <= art.adsrFields[4] + 2,
+                std::string(vgmName) + " row " + std::to_string(r) +
+                    " fast release does not balloon on hub round-trip (orig=" +
+                    std::to_string(art.adsrFields[4]) + " rt=" + std::to_string(rtPsx[4]) + ")");
+        }
+      }
+    }
+  }
+
+  const std::filesystem::path romPath = sor2Dir / "Streets of Rage 2 (USA).md";
+  if (std::filesystem::exists(romPath)) {
+    SorDriverRunReport rep;
+    auto romSong = importSor2DriverSound(readBytes(romPath), 0x100, 12.0, &rep);
+    check(romSong.ok(), "SoR2 ROM 0x100 imports cleanly");
+    if (romSong.ok()) {
+      checkRealSor2Song("SoR2 ROM 0x100", romSong.value);
+    }
+  }
+}
+
+void testFmBakeProgressCallbacks() {
+  using namespace akseq::codec::genesis;
+
+  akseq::play::AkaoBank bank;
+  for (int i = 0; i < 3; ++i) {
+    akseq::play::AkaoArticulation art;
+    art.unityKey = 60 + i * 7;
+    art.storedRateHz = 44100u;
+    bank.articulations.push_back(art);
+    bank.articulationNames.push_back("Test FM " + std::to_string(i + 1));
+    bank.programMap.push_back(i);
+    akseq::config::GenesisPatch gp;
+    gp.kind = akseq::config::GenesisVoiceKind::Fm;
+    gp.hasFm = true;
+    gp.fm.algorithm = static_cast<std::uint8_t>(i & 7);
+    for (int op = 0; op < 4; ++op) {
+      gp.fm.operators[static_cast<std::size_t>(op)] = {
+          .mul = static_cast<std::uint8_t>(1 + (op == 0 ? i : 0)),
+          .detune = 0,
+          .totalLevel = static_cast<std::uint8_t>(op == 3 ? 0 : 24 + i * 4),
+          .rateScaling = 0,
+          .attackRate = 31,
+          .decayRate = 10,
+          .sustainRate = 0,
+          .releaseRate = 10,
+          .sustainLevel = 4};
+    }
+    bank.genesisPatches.push_back(gp);
+  }
+
+  int planCalls = 0;
+  int planPrevDone = -1;
+  int planLastDone = -1;
+  int planLastTotal = 0;
+  bool planSawName = false;
+  auto plan = buildDefaultFmBakePlan(
+      bank, nullptr, "ff8", FmConversionPreset::Ps1SpuQuality,
+      [&](int done, int total, std::string_view itemName) {
+        check(done >= 0 && done <= total && done >= planPrevDone,
+              "buildDefaultFmBakePlan progress is monotonic within [0, total]");
+        planPrevDone = done;
+        planLastDone = done;
+        planLastTotal = total;
+        if (!itemName.empty()) planSawName = true;
+        ++planCalls;
+      });
+  check(planCalls >= 4 && planLastDone == planLastTotal && planLastTotal > 0 && planSawName,
+        "buildDefaultFmBakePlan progress reached completion with item names");
+
+  int bakeCalls = 0;
+  int bakePrevDone = -1;
+  int bakeLastDone = -1;
+  int bakeLastTotal = 0;
+  bool bakeSawName = false;
+  auto baked = bakeGenesisBankWithPlan(
+      bank, plan, nullptr,
+      [&](int done, int total, std::string_view itemName) {
+        check(done >= 0 && done <= total && done >= bakePrevDone,
+              "bakeGenesisBankWithPlan progress is monotonic within [0, total]");
+        bakePrevDone = done;
+        bakeLastDone = done;
+        bakeLastTotal = total;
+        if (!itemName.empty()) bakeSawName = true;
+        ++bakeCalls;
+      });
+  check(baked.ok(), "bakeGenesisBankWithPlan succeeds with progress callback");
+  check(bakeCalls >= 4 && bakeLastDone == bakeLastTotal && bakeLastTotal > 0 && bakeSawName,
+        "bakeGenesisBankWithPlan progress reached completion with item names");
+}
+
 }  // namespace
 
 int main() {
@@ -3703,6 +4072,8 @@ int main() {
   testGreenHillFf8NoteOffFidelity();
   testRefinedAutoLoopQuality();
   testMultisampleSplitsUseValidSourcePatch();
+  testSor2PitchBendsAndNoteOffsToPsx();
+  testFmBakeProgressCallbacks();
   testGenesisFmBankBakeForSampledTarget();
   testGenesisSampleAudition();
   testSonic1SfxScan();

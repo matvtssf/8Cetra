@@ -13428,7 +13428,7 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
       akseq::hub::bakeMultiSampleInstrumentsForTarget(exportHubSource, driver->id()).applied;
   if (akseq::config::playbackProfileForDriver(std::string(driver->id())).engine ==
           akseq::config::PlaybackEngine::PsxSpu &&
-      (hubDivergent || hubNeedsMultiSampleSplit)) {
+      (hubDivergent || hubNeedsMultiSampleSplit || !seq_.sourcePitchSlides.empty())) {
     akseq::hub::PsxRealizeOptions realizeOpts;
     realizeOpts.sourceDriverId = driverId_;
     realizeOpts.targetDriverId = driver->id();
@@ -37600,6 +37600,27 @@ void MainWindow::openFmToSampleDialog() {
       (customFmBakePlan_.has_value() && customFmBakePlan_->targetDriverId == target)
           ? &(*customFmBakePlan_)
           : nullptr;
+  std::optional<akseq::codec::genesis::GenesisBankBakePlan> preBuiltPlan;
+  if (initialPlan == nullptr) {
+    const auto preset = akseq::codec::genesis::isSnesDriverId(target)
+                            ? akseq::codec::genesis::FmConversionPreset::SnesAramSaver
+                            : akseq::codec::genesis::isPsxDriverId(target)
+                                  ? akseq::codec::genesis::FmConversionPreset::Ps1SpuQuality
+                                  : akseq::codec::genesis::FmConversionPreset::HighQualityIt;
+    preBuiltPlan = akseq::ui::runWithLoadingProgress(
+        this, theme_, suppressModals_, uiText("fm2smp.progress.title"),
+        uiText("fm2smp.progress.analyzing"),
+        [&](akseq::ui::LoadingProgressReporter& reporter) {
+          auto p = akseq::codec::genesis::buildDefaultFmBakePlan(
+              *fmSource, &seq_, target, preset,
+              [&](int done, int total, std::string_view itemName) {
+                const int pct = total > 0 ? std::clamp((done * 100) / total, 0, 100) : 0;
+                reporter.setProgress(pct, std::string(itemName));
+              });
+          return p;
+        });
+    initialPlan = &(*preBuiltPlan);
+  }
 
   akseq::ui::FmToSampleDialog dialog(theme_, *fmSource, &seq_, target, initialPlan, this);
 
@@ -38935,8 +38956,19 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
                               : akseq::codec::genesis::isPsxDriverId(target)
                                     ? akseq::codec::genesis::FmConversionPreset::Ps1SpuQuality
                                     : akseq::codec::genesis::FmConversionPreset::HighQualityIt;
-      auto plan = akseq::codec::genesis::buildDefaultFmBakePlan(*sourceBank, &seq_, target, preset);
-      akseq::codec::genesis::autoFitFmBakePlanToBudget(*sourceBank, plan);
+      auto plan = akseq::ui::runWithLoadingProgress(
+          this, theme_, suppressModals_, uiText("fm2smp.progress.title"),
+          uiText("fm2smp.progress.analyzing"),
+          [&](akseq::ui::LoadingProgressReporter& reporter) {
+            auto p = akseq::codec::genesis::buildDefaultFmBakePlan(
+                *sourceBank, &seq_, target, preset,
+                [&](int done, int total, std::string_view itemName) {
+                  const int pct = total > 0 ? std::clamp((done * 100) / total, 0, 100) : 0;
+                  reporter.setProgress(pct, std::string(itemName));
+                });
+            akseq::codec::genesis::autoFitFmBakePlanToBudget(*sourceBank, p);
+            return p;
+          });
       if (!suppressModals_) {
         akseq::ui::FmToSampleDialog dialog(theme_, *sourceBank, &seq_, target, &plan, this);
         auto auditionOnePcm = [this](const akseq::codec::genesis::FmBakeResult& baked, int key) {
@@ -39065,7 +39097,17 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
         sessionHubScore_ = {};
         sourceBank = customFmBakedBank_;
       } else {
-        auto baked = akseq::codec::genesis::bakeGenesisBankWithPlan(*sourceBank, plan);
+        auto baked = akseq::ui::runWithLoadingProgress(
+            this, theme_, suppressModals_, uiText("fm2smp.progress.title"),
+            uiText("fm2smp.progress.baking"),
+            [&](akseq::ui::LoadingProgressReporter& reporter) {
+              return akseq::codec::genesis::bakeGenesisBankWithPlan(
+                  *sourceBank, plan, nullptr,
+                  [&](int done, int total, std::string_view itemName) {
+                    const int pct = total > 0 ? std::clamp((done * 100) / total, 0, 100) : 0;
+                    reporter.setProgress(pct, std::string(itemName));
+                  });
+            });
         if (!baked.ok()) {
           return fail("FM-to-Samples bake failed: " + baked.error.detail);
         }
@@ -39160,7 +39202,10 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
         akseq::hub::analyzeAdaptation(sessionHubScore_, playbackBank.get(), target);
     const bool adapted =
         maybeAdaptHubForTarget(sessionHubScore_, playbackBank, target, !suppressModals_, false);
-    bool needsRealize = adapted;
+    const bool targetIsPsxSpu =
+        (akseq::config::playbackProfileForDriver(target).engine ==
+         akseq::config::PlaybackEngine::PsxSpu);
+    bool needsRealize = adapted || (targetIsPsxSpu && (!seq_.sourcePitchSlides.empty() || source == "genesis"));
     if (!adapted && preAnalysis.needsMultisampleBake) {
       akseq::hub::MultiSampleBakeResult msb =
           akseq::hub::bakeMultiSampleInstrumentsForTarget(sessionHubScore_, target);

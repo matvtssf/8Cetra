@@ -3,10 +3,12 @@
 #include "akseq/chip/snes_noise.h"
 #include "akseq/loc/loc.h"
 #include "dialog_chrome.h"
+#include "loading_progress.h"
 
 #include <QAbstractItemView>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDoubleSpinBox>
 #include <QFrame>
 #include <QGridLayout>
@@ -19,6 +21,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPointer>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSlider>
@@ -1561,6 +1564,20 @@ void FmToSampleDialog::buildUi() {
   footerSummaryLabel_ = new QLabel(this);
   footer->addWidget(footerSummaryLabel_, 1);
 
+  bakeProgressBar_ = new QProgressBar(this);
+  bakeProgressBar_->setFixedWidth(180);
+  bakeProgressBar_->setFixedHeight(16);
+  bakeProgressBar_->setTextVisible(true);
+  bakeProgressBar_->setVisible(false);
+  bakeProgressBar_->setStyleSheet(
+      QStringLiteral(
+          "QProgressBar { background: %1; border: 1px solid %2; border-radius: 3px; "
+          "color: %3; font-size: 10px; text-align: center; }"
+          "QProgressBar::chunk { background: %4; border-radius: 2px; }")
+          .arg(theme_.panelAltBg.name(), theme_.border.name(), theme_.textPrimary.name(),
+               theme_.accent.name()));
+  footer->addWidget(bakeProgressBar_);
+
   previewRefreshTimer_ = new QTimer(this);
   previewRefreshTimer_->setSingleShot(true);
   connect(previewRefreshTimer_, &QTimer::timeout, this, [this]() {
@@ -1616,8 +1633,23 @@ void FmToSampleDialog::populateInstrumentTable() {
 
 void FmToSampleDialog::rebakeAll() {
   cachedBakes_.assign(plan_.items.size(), FmBakeResult{});
-  for (int i = 0; i < static_cast<int>(plan_.items.size()); ++i) {
+  const int count = static_cast<int>(plan_.items.size());
+  const bool showInline = (bakeProgressBar_ != nullptr && isVisible() && count > 1);
+  if (showInline) {
+    bakeProgressBar_->setRange(0, count);
+    bakeProgressBar_->setValue(0);
+    bakeProgressBar_->setFormat(QStringLiteral("%v/%m"));
+    bakeProgressBar_->setVisible(true);
+  }
+  for (int i = 0; i < count; ++i) {
     rebakeItem(i);
+    if (showInline) {
+      bakeProgressBar_->setValue(i + 1);
+      QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    }
+  }
+  if (showInline) {
+    bakeProgressBar_->setVisible(false);
   }
   updateRamSummary();
   if (selectedIndex_ >= 0) updatePreviewAndInfo(selectedIndex_);
@@ -2194,6 +2226,120 @@ void FmToSampleDialog::updateRamSummary() {
 void FmToSampleDialog::applyPresetToAll() {
   const auto preset = static_cast<FmConversionPreset>(presetCombo_->currentData().toInt());
   const bool snesTarget = isSnesDriverId(plan_.targetDriverId);
+  if (isVisible() && plan_.items.size() >= 2u) {
+    GenesisBankBakePlan workingPlan = plan_;
+    const std::size_t itemCount = workingPlan.items.size();
+    std::vector<FmBakeResult> newBakes(itemCount);
+    const akseq::play::AkaoBank bankCopy = sourceBank_;
+    const akseq::codec::akao::Sequence* seqPtr = sequence_;
+    runWithLoadingProgress(
+        this, theme_, false, locText("fm2smp.progress.title"), locText("fm2smp.progress.preset"),
+        [&](LoadingProgressReporter& reporter) {
+          const int totalSteps = std::max(1, static_cast<int>(itemCount) * 2);
+          int step = 0;
+          for (auto& item : workingPlan.items) {
+            reporter.setProgress((step * 100) / totalSteps, item.name);
+            if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone ||
+                item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
+              item.psgOptions = recommendPsgBakeOptions(item.sourceKind, item.psgOptions.psgNoiseControl,
+                                                        workingPlan.targetDriverId, preset);
+              ++step;
+              continue;
+            }
+            if (item.rowIndex >= bankCopy.genesisPatches.size()) {
+              ++step;
+              continue;
+            }
+            const auto& voice = bankCopy.genesisPatches[item.rowIndex];
+            if (!voice.hasFm) {
+              ++step;
+              continue;
+            }
+            item.options = recommendFmBakeOptions(voice.fm, item.suggestedRootKey, workingPlan.targetDriverId, preset);
+            const unsigned effRate = std::clamp<unsigned>(
+                item.options.sampleRate / static_cast<unsigned>(std::max(1, item.options.decimationFactor)),
+                4000u, 48000u);
+            const double loopEstSamples =
+                (item.options.loopEndSamples > item.options.loopStartSamples && item.options.loopStartSamples >= 0)
+                    ? static_cast<double>(item.options.loopEndSamples - item.options.loopStartSamples)
+                    : ((static_cast<double>(effRate) /
+                        std::max(20.0, 440.0 * std::pow(2.0, (static_cast<double>(item.options.key) - 69.0) / 12.0))) *
+                       std::max(1, item.options.loopCycles));
+            const bool isUltraShortLoop =
+                item.options.loopMode != FmLoopMode::OneShot &&
+                (item.options.trimStart || item.options.loopMode == FmLoopMode::TrimmedSingleCycle ||
+                 (item.options.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope && item.options.trimStart)) &&
+                loopEstSamples <= 160.0;
+            item.options.multiSampleKeys = recommendMultiSampleKeys(
+                item.minPlayedKey, item.maxPlayedKey, snesTarget, isUltraShortLoop, item.analysis.isPercussive, preset);
+            ++step;
+          }
+          if (seqPtr != nullptr) {
+            workingPlan.chordGroups = analyzeGenesisSequenceChords(*seqPtr, bankCopy, workingPlan.targetDriverId, preset);
+          }
+          for (std::size_t idx = 0; idx < itemCount; ++idx) {
+            const auto& item = workingPlan.items[idx];
+            reporter.setProgress((step * 100) / totalSteps, item.name);
+            if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone ||
+                item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
+              PsgBakeOptions psgOpt = item.psgOptions;
+              if (psgOpt.targetDriverId.empty()) psgOpt.targetDriverId = workingPlan.targetDriverId;
+              newBakes[idx] = bakePsgVoiceToSample(item.sourceKind, psgOpt);
+            } else if (item.rowIndex < bankCopy.genesisPatches.size() &&
+                       bankCopy.genesisPatches[item.rowIndex].hasFm) {
+              FmBakeOptions opt = item.options;
+              opt.useSmartLoop = true;
+              if (opt.targetDriverId.empty()) opt.targetDriverId = workingPlan.targetDriverId;
+              auto baked = bakeFmPatchToSample(bankCopy.genesisPatches[item.rowIndex].fm, opt);
+              if (baked.ok()) {
+                newBakes[idx] = std::move(baked.value);
+              } else {
+                FmBakeResult errRes;
+                errRes.notes.push_back(baked.error.detail);
+                newBakes[idx] = std::move(errRes);
+              }
+            }
+            ++step;
+          }
+          reporter.setProgress(100, "Done");
+        });
+    plan_ = std::move(workingPlan);
+    cachedBakes_ = std::move(newBakes);
+    if (sequence_ != nullptr && chordAutoGroupCombo_ && chordAutoBox_) {
+      QSignalBlocker b(chordAutoGroupCombo_);
+      chordAutoGroupCombo_->clear();
+      for (std::size_t gi = 0; gi < plan_.chordGroups.size(); ++gi) {
+        chordAutoGroupCombo_->addItem(
+            QStringLiteral("#%1  %2").arg(gi + 1u).arg(QString::fromStdString(plan_.chordGroups[gi].summary)),
+            static_cast<int>(gi));
+      }
+      chordAutoBox_->setVisible(!plan_.chordGroups.empty());
+      if (!plan_.chordGroups.empty()) {
+        const auto& g = plan_.chordGroups.front();
+        QSignalBlocker b1(chordAutoEnableCheck_);
+        QSignalBlocker b2(chordAutoStrategyCombo_);
+        chordAutoEnableCheck_->setChecked(g.enabled);
+        setComboByIntData(chordAutoStrategyCombo_, static_cast<int>(g.strategy));
+        chordAutoSummaryLabel_->setText(QString::fromStdString(g.summary));
+      }
+    }
+    for (int i = 0; i < static_cast<int>(plan_.items.size()); ++i) updateTableRow(i);
+    updateRamSummary();
+    if (selectedIndex_ >= 0) updatePreviewAndInfo(selectedIndex_);
+    sliderMaxSamples_ = 0;
+    if (selectedIndex_ >= 0) {
+      syncControlsFromItem(selectedIndex_);
+      lockedLoopSpan_ = std::max(4, lastLoopEnd_ - lastLoopStart_);
+    }
+    scheduleSongPreviewRefresh();
+#if AKSEQ_FM_PRESET_TRAINER
+    if (trainPresetCheck_ && trainPresetCheck_->isChecked()) {
+      resetTrainingBaseline(QStringLiteral("apply_preset"));
+    }
+#endif
+    return;
+  }
+
   for (auto& item : plan_.items) {
     if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone ||
         item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
@@ -2304,6 +2450,57 @@ void FmToSampleDialog::onAutoFindLoop(FmAutoLoopKind kind) {
 }
 
 void FmToSampleDialog::onAutoFitRam() {
+  if (isVisible() && plan_.items.size() >= 2u) {
+    GenesisBankBakePlan workingPlan = plan_;
+    const akseq::play::AkaoBank bankCopy = sourceBank_;
+    std::vector<FmBakeResult> newBakes(workingPlan.items.size());
+    runWithLoadingProgress(
+        this, theme_, false, locText("fm2smp.progress.title"), locText("fm2smp.progress.autofit"),
+        [&](LoadingProgressReporter& reporter) {
+          reporter.setProgress(5, locText("fm2smp.progress.autofit").toStdString());
+          autoFitFmBakePlanToBudget(bankCopy, workingPlan);
+          const int total = std::max(1, static_cast<int>(workingPlan.items.size()));
+          for (std::size_t idx = 0; idx < workingPlan.items.size(); ++idx) {
+            const auto& item = workingPlan.items[idx];
+            reporter.setProgress(10 + (static_cast<int>(idx) * 90) / total, item.name);
+            if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone ||
+                item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
+              PsgBakeOptions psgOpt = item.psgOptions;
+              if (psgOpt.targetDriverId.empty()) psgOpt.targetDriverId = workingPlan.targetDriverId;
+              newBakes[idx] = bakePsgVoiceToSample(item.sourceKind, psgOpt);
+            } else if (item.rowIndex < bankCopy.genesisPatches.size() &&
+                       bankCopy.genesisPatches[item.rowIndex].hasFm) {
+              FmBakeOptions opt = item.options;
+              opt.useSmartLoop = true;
+              if (opt.targetDriverId.empty()) opt.targetDriverId = workingPlan.targetDriverId;
+              auto baked = bakeFmPatchToSample(bankCopy.genesisPatches[item.rowIndex].fm, opt);
+              if (baked.ok()) {
+                newBakes[idx] = std::move(baked.value);
+              } else {
+                FmBakeResult errRes;
+                errRes.notes.push_back(baked.error.detail);
+                newBakes[idx] = std::move(errRes);
+              }
+            }
+          }
+          reporter.setProgress(100, "Done");
+        });
+    plan_ = std::move(workingPlan);
+    cachedBakes_ = std::move(newBakes);
+#if AKSEQ_FM_PRESET_TRAINER
+    recordTrainAction(-1, QStringLiteral("auto_fit_ram"), QStringLiteral("applied"));
+#endif
+    for (int i = 0; i < static_cast<int>(plan_.items.size()); ++i) updateTableRow(i);
+    updateRamSummary();
+    if (selectedIndex_ >= 0) updatePreviewAndInfo(selectedIndex_);
+    sliderMaxSamples_ = 0;
+    if (selectedIndex_ >= 0) {
+      syncControlsFromItem(selectedIndex_);
+      lockedLoopSpan_ = std::max(4, lastLoopEnd_ - lastLoopStart_);
+    }
+    scheduleSongPreviewRefresh();
+    return;
+  }
   autoFitFmBakePlanToBudget(sourceBank_, plan_);
 #if AKSEQ_FM_PRESET_TRAINER
   recordTrainAction(-1, QStringLiteral("auto_fit_ram"), QStringLiteral("applied"));
@@ -2320,7 +2517,17 @@ void FmToSampleDialog::onAutoFitRam() {
 void FmToSampleDialog::onApplyClicked() {
   stopSongPreview();
   if (stopAudition_) stopAudition_();
-  auto baked = bakeGenesisBankWithPlan(sourceBank_, plan_, nullptr);
+  auto baked = runWithLoadingProgress(
+      this, theme_, !isVisible(), locText("fm2smp.progress.title"),
+      locText("fm2smp.progress.baking"),
+      [&](LoadingProgressReporter& reporter) {
+        return bakeGenesisBankWithPlan(
+            sourceBank_, plan_, nullptr,
+            [&](int done, int total, std::string_view itemName) {
+              const int pct = total > 0 ? std::clamp((done * 100) / total, 0, 100) : 0;
+              reporter.setProgress(pct, std::string(itemName));
+            });
+      });
   if (!baked.ok()) {
     diagnosticLabel_->setText(QString::fromStdString(baked.error.detail));
     return;

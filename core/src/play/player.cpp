@@ -846,6 +846,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // per-note fade-in (see `CueKind::SdspVibratoFade`) or the FF7 driver's fade-to-target.
   std::vector<int> vibratoShapeOfTrack(trackCount, 0);
   std::vector<int> pitchSlideOfTrack(trackCount, 0);
+  std::vector<bool> hasExplicitA4(trackCount, false);
   // WHETHER ANY `0xA4`/`0xC0` CUE HAS EVER DRIVEN THIS TRACK'S RENDER PITCH, and it is a separate fact
   // from `pitchSlideOfTrack` on purpose. The render's bend lives in `Modulation::pitchSlide`, which only
   // a `CueKind::PitchSlide` cue writes; `pitchSlideOfTrack` is the BUILDER's "where the next ramp
@@ -1252,6 +1253,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         // FF3's `$F8` sweeps reach -24 semitones and none of them were ever given back.
         case 0xA4:
         {
+          hasExplicitA4[t] = true;
           const int length = e.raw[0] == 0 ? 256 : static_cast<int>(e.raw[0]);
           const int start = pitchSlideOfTrack[t];
           const int semitones = static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
@@ -1617,6 +1619,63 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         // across a tempo change lands where the music does rather than where a fixed rate would.
         cues_[pendingNoteOff[track]].frame =
             static_cast<std::uint64_t>(frameOf(e.tick + std::max(e.deltaTime, 0)));
+      }
+    }
+  }
+
+  // Fallback for raw/unrealized Genesis sequences carrying `sequence.sourcePitchSlides`
+  // without explicit `0xA4` events in `track.events`.
+  if (!sequence.sourcePitchSlides.empty()) {
+    struct NoteSpan {
+      std::int32_t start = 0;
+      std::int32_t end = 0;
+      double pitch = 60.0;
+    };
+    for (std::size_t t = 0; t < trackCount; ++t) {
+      if (hasExplicitA4[t]) continue;
+      std::vector<NoteSpan> spans;
+      for (const Event& e : sequence.tracks[t].events) {
+        if (e.category == Category::Note && e.key >= 0) {
+          spans.push_back(NoteSpan{e.tick, e.tick + std::max(e.duration, 1),
+                                   static_cast<double>(e.key)});
+        }
+      }
+      if (spans.empty()) continue;
+      std::sort(spans.begin(), spans.end(),
+                [](const NoteSpan& a, const NoteSpan& b) { return a.start < b.start; });
+      const std::uint8_t trackId = static_cast<std::uint8_t>(t);
+      const int baseTranspose = transposeOfTrack[t];
+      bool emittedAny = false;
+      std::int32_t lastBentNoteStart = -1;
+      for (const auto& s : sequence.sourcePitchSlides) {
+        if (s.track != trackId) continue;
+        // Find the active note span containing s.tick.
+        const NoteSpan* owner = nullptr;
+        for (const auto& n : spans) {
+          if (n.start <= s.tick && s.tick < n.end) {
+            owner = &n;
+            break;
+          }
+          if (n.start <= s.tick) owner = &n;
+        }
+        if (owner == nullptr) continue;
+        const int offsetSixteenths = static_cast<int>(
+            std::lround((s.endPitch - owner->pitch) * 16.0)) + baseTranspose;
+        cues_.push_back(Cue{frameOf(s.tick), CueKind::PitchSlide, trackId, offsetSixteenths, 0});
+        emittedAny = true;
+        if (owner->start != lastBentNoteStart) {
+          // Ensure the next note resets back to baseTranspose even if it had no 0xA4 reset cue.
+          for (const auto& n : spans) {
+            if (n.start > owner->start) {
+              cues_.push_back(Cue{frameOf(n.start), CueKind::PitchSlide, trackId, baseTranspose, 0});
+              break;
+            }
+          }
+          lastBentNoteStart = owner->start;
+        }
+      }
+      if (emittedAny) {
+        slideCuedOnTrack[t] = true;
       }
     }
   }

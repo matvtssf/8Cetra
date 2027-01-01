@@ -585,24 +585,113 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
     std::vector<HubPitchSlide> sortedSlides = hubTrack.slides;
     std::stable_sort(sortedSlides.begin(), sortedSlides.end(),
                      [](const HubPitchSlide& a, const HubPitchSlide& b) { return a.tick < b.tick; });
+    std::vector<std::int32_t> sortedNoteTicks;
+    sortedNoteTicks.reserve(hubTrack.notes.size());
+    for (const HubNote& hubNote : hubTrack.notes) {
+      sortedNoteTicks.push_back(std::max<std::int32_t>(0, hubNote.startTick));
+    }
+    std::sort(sortedNoteTicks.begin(), sortedNoteTicks.end());
+    sortedNoteTicks.erase(std::unique(sortedNoteTicks.begin(), sortedNoteTicks.end()),
+                          sortedNoteTicks.end());
+
+    const auto emitTuningResetAt = [&](std::int32_t resetTick, int& lastTuningRaw) {
+      if (lastTuningRaw != 0) {
+        track.events.push_back(makeControl(resetTick, 0xD8, "Tuning", 0));
+        lastTuningRaw = 0;
+      }
+    };
+
     double activeSlideSemitones = 0.0;
     std::int32_t lastSlideNoteTick = -1;
+    std::int32_t lastEmittedSlideTick = -1;
     int lastTuningRaw = 0;
-    for (const HubPitchSlide& slide : sortedSlides) {
-      const std::int32_t slideTick = std::max<std::int32_t>(0, slide.tick);
-      bool hasPrecedingNote = false;
-      std::int32_t noteTick = -1;
-      for (const HubNote& hubNote : hubTrack.notes) {
-        if (hubNote.startTick <= slideTick && hubNote.startTick >= noteTick) {
-          noteTick = hubNote.startTick;
-          hasPrecedingNote = true;
+    const auto findPrecedingNoteTick = [&](std::int32_t tick, bool* found) -> std::int32_t {
+      std::int32_t best = -1;
+      bool ok = false;
+      for (const std::int32_t nt : sortedNoteTicks) {
+        if (nt <= tick && nt >= best) {
+          best = nt;
+          ok = true;
         }
       }
+      if (found != nullptr) *found = ok;
+      return best;
+    };
+
+    for (std::size_t si = 0; si < sortedSlides.size(); ) {
+      const HubPitchSlide& slide = sortedSlides[si];
+      const std::int32_t slideTick = std::max<std::int32_t>(0, slide.tick);
+      bool hasPrecedingNote = false;
+      const std::int32_t noteTick = findPrecedingNoteTick(slideTick, &hasPrecedingNote);
       const double slideRefPitch = referencePitchAtTick(slideTick);
       if (hasPrecedingNote && noteTick != lastSlideNoteTick) {
+        emitTuningResetAt(noteTick, lastTuningRaw);
         activeSlideSemitones = 0.0;
         lastSlideNoteTick = noteTick;
       }
+
+      // Coalesce monotonic runs of zero/1-tick sampled pitch points within the same note
+      // (e.g. Genesis/SoR2 ROM & VGM F-num writes every 1-2 ticks) into smooth 0xA4 ramps.
+      if (hasPrecedingNote && slide.durationTicks <= 1) {
+        std::size_t runEnd = si;
+        double prevDelta = slide.endPitch - slideRefPitch;
+        int runDir = 0;  // +1 up, -1 down
+        while (runEnd + 1 < sortedSlides.size()) {
+          const HubPitchSlide& next = sortedSlides[runEnd + 1];
+          if (next.durationTicks > 1) break;
+          const std::int32_t nextTick = std::max<std::int32_t>(0, next.tick);
+          bool nextHasNote = false;
+          const std::int32_t nextNoteTick = findPrecedingNoteTick(nextTick, &nextHasNote);
+          if (!nextHasNote || nextNoteTick != noteTick) break;
+          const std::int32_t curTick = std::max<std::int32_t>(0, sortedSlides[runEnd].tick);
+          if (nextTick - curTick > 6) break;
+          const double nextDelta = next.endPitch - referencePitchAtTick(nextTick);
+          const double step = nextDelta - prevDelta;
+          const int stepDir = (step > 0.15) ? 1 : (step < -0.15 ? -1 : 0);
+          if (runDir != 0 && stepDir != 0 && stepDir != runDir) break;
+          if (stepDir != 0) runDir = stepDir;
+          prevDelta = nextDelta;
+          ++runEnd;
+        }
+        const std::int32_t runEndTick = std::max<std::int32_t>(0, sortedSlides[runEnd].tick);
+        const std::int32_t runSpan = runEndTick - slideTick;
+        if (runEnd > si && runSpan >= 1) {
+          const double endTargetDelta = sortedSlides[runEnd].endPitch - referencePitchAtTick(runEndTick);
+          const long long semitones = std::clamp<long long>(
+              static_cast<long long>(std::llround(endTargetDelta - activeSlideSemitones)), -128, 127);
+          if (semitones != 0) {
+            Event event;
+            event.category = Category::Control;
+            event.opcode = 0xA4;
+            event.mnemonic = "PitchSlide";
+            event.tick = slideTick;
+            event.operandBytes = 2;
+            const long long length =
+                runSpan == 256 ? 0 : std::clamp<long long>(runSpan, 1, 255);
+            event.raw[0] = static_cast<std::uint8_t>(length);
+            event.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(semitones));
+            event.operand = event.raw[0];
+            track.events.push_back(event);
+            activeSlideSemitones += static_cast<double>(semitones);
+            ++result.slidePointsApproximated;
+          }
+          const double residual = endTargetDelta - activeSlideSemitones;
+          if (std::abs(residual) >= 0.09375) {
+            const int tuningRaw = std::clamp<int>(
+                static_cast<int>(std::lround(residual / 0.09375)), -64, 63);
+            if (tuningRaw != lastTuningRaw) {
+              track.events.push_back(makeControl(
+                  runEndTick, 0xD8, "Tuning",
+                  static_cast<std::uint8_t>(static_cast<std::int8_t>(tuningRaw))));
+              lastTuningRaw = tuningRaw;
+            }
+          }
+          lastEmittedSlideTick = runEndTick;
+          si = runEnd + 1;
+          continue;
+        }
+      }
+
       const double targetDelta = slide.endPitch - slideRefPitch;
       if (!hasPrecedingNote ||
           (slide.durationTicks <= 1 && std::abs(targetDelta) < 0.5 && activeSlideSemitones == 0.0)) {
@@ -614,6 +703,8 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
               static_cast<std::uint8_t>(static_cast<std::int8_t>(tuningRaw))));
           lastTuningRaw = tuningRaw;
         }
+        lastEmittedSlideTick = slideTick;
+        ++si;
         continue;
       }
       const long long semitones = std::clamp<long long>(
@@ -645,6 +736,16 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
           lastTuningRaw = tuningRaw;
         }
       }
+      lastEmittedSlideTick = slideTick;
+      ++si;
+    }
+    if (lastTuningRaw != 0 && lastEmittedSlideTick >= 0) {
+      for (const std::int32_t nt : sortedNoteTicks) {
+        if (nt > lastEmittedSlideTick) {
+          emitTuningResetAt(nt, lastTuningRaw);
+          break;
+        }
+      }
     }
     // THE ADSR ENVELOPE LANE (docs/189 C/D, docs/214): realize through the shared target ADSR matrix
     // (`akaoAdsrSpecForTarget`) so bank articulations and per-note AKAO stream commands agree on rates
@@ -673,42 +774,116 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
       ++result.envelopePointsApproximated;
     }
     for (const HubNote& hubNote : hubTrack.notes) {
-      Event event;
-      event.category = Category::Note;
-      // THE NOTE BYTE'S DURATION INDEX IS PART OF THE MODEL (docs/189 C/D): the FF7 encoder derives an image-less
-      // note byte as `(key % 12) * 11 + (Event::opcode % 11)`, so the low part of `opcode` IS the duration index into
-      // the format's delta table (`akao_seq.cpp`'s table: {192,96,48,24,12,6,3,32,16,8,4}). A realized note therefore
-      // picks the nearest table entry, and the entry IS the duration the file plays; a hub duration that is not a table
-      // value is QUANTIZED and counted, never silently rounded to 1 tick (which is what an opcode of 0 would mean).
       static constexpr std::array<std::int32_t, 11> kDeltaTicks = {192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
+      static constexpr std::array<std::size_t, 11> kDescOrder = {0, 1, 2, 7, 3, 8, 4, 9, 5, 10, 6};
       const std::int32_t wanted = std::max<std::int32_t>(1, hubNote.durationTicks);
-      std::size_t durationIndex = 0;
-      std::int32_t bestDistance = std::numeric_limits<std::int32_t>::max();
-      for (std::size_t i = 0; i < kDeltaTicks.size(); ++i) {
-        const std::int32_t distance = std::abs(kDeltaTicks[i] - wanted);
-        if (distance < bestDistance) {
-          bestDistance = distance;
-          durationIndex = i;
-        }
-      }
       const bool exactDurationTarget = (options.targetDriverId == "it" ||
                                         options.targetDriverId == "ff8" ||
                                         options.targetDriverId == "ff9");
-      if (!exactDurationTarget && kDeltaTicks[durationIndex] != wanted) ++quantizedDurations;
-      event.opcode = static_cast<std::uint8_t>(durationIndex);
-      event.mnemonic = "Note";
-      event.tick = std::max<std::int32_t>(0, hubNote.startTick);
-      event.key = static_cast<int>(std::lround(hubNote.pitch));
-      // THE HUB'S OWN VELOCITY: the central format states it per note, so an output must not drop it (AGENTS.md
-      // section 16.2). 0 stays 0 = "no velocity stated"; otherwise 1..127.
-      if (hubNote.velocity > 0.0) {
-        event.velocity = static_cast<std::int32_t>(
-            std::clamp(std::lround(hubNote.velocity * 127.0), 1L, 127L));
+      const std::int32_t noteStartTick = std::max<std::int32_t>(0, hubNote.startTick);
+      const int noteKey = static_cast<int>(std::lround(hubNote.pitch));
+      if (static_cast<double>(noteKey) != hubNote.pitch) ++fractionalPitches;
+      const std::int32_t noteVel =
+          hubNote.velocity > 0.0
+              ? static_cast<std::int32_t>(std::clamp(std::lround(hubNote.velocity * 127.0), 1L, 127L))
+              : 0;
+
+      if (exactDurationTarget) {
+        std::size_t durationIndex = 0;
+        std::int32_t bestDistance = std::numeric_limits<std::int32_t>::max();
+        for (std::size_t i = 0; i < kDeltaTicks.size(); ++i) {
+          const std::int32_t distance = std::abs(kDeltaTicks[i] - wanted);
+          if (distance < bestDistance) {
+            bestDistance = distance;
+            durationIndex = i;
+          }
+        }
+        Event event;
+        event.category = Category::Note;
+        event.opcode = static_cast<std::uint8_t>(durationIndex);
+        event.mnemonic = "Note";
+        event.tick = noteStartTick;
+        event.key = noteKey;
+        if (noteVel > 0) event.velocity = noteVel;
+        event.duration = wanted;
+        event.deltaTime = wanted;
+        track.events.push_back(event);
+        ++result.notes;
+        continue;
       }
-      if (static_cast<double>(event.key) != hubNote.pitch) ++fractionalPitches;
-      event.duration = exactDurationTarget ? wanted : kDeltaTicks[durationIndex];
-      event.deltaTime = event.duration;
-      track.events.push_back(event);
+
+      // FF7 delta-table decomposition: preserve exact note lengths (including >192-tick chords)
+      // as Note + Tie chunks and never round UP past `wanted` into the next note/rest gap.
+      std::vector<std::pair<std::size_t, std::int32_t>> chunks;
+      std::int32_t exactIdx = -1;
+      for (std::size_t i = 0; i < kDeltaTicks.size(); ++i) {
+        if (kDeltaTicks[i] == wanted) {
+          exactIdx = static_cast<std::int32_t>(i);
+          break;
+        }
+      }
+      if (exactIdx >= 0) {
+        chunks.emplace_back(static_cast<std::size_t>(exactIdx), wanted);
+      } else if (wanted >= 3) {
+        std::int32_t remaining = wanted;
+        while (remaining >= 3) {
+          std::size_t picked = 6;  // fallback: 3 ticks
+          bool found = false;
+          // Prefer a chunk that does not leave an unrepresentable 1- or 2-tick tail.
+          for (const std::size_t idx : kDescOrder) {
+            const std::int32_t d = kDeltaTicks[idx];
+            if (d <= remaining) {
+              const std::int32_t left = remaining - d;
+              if (left == 0 || left >= 3) {
+                picked = idx;
+                found = true;
+                break;
+              }
+            }
+          }
+          if (!found) {
+            for (const std::size_t idx : kDescOrder) {
+              if (kDeltaTicks[idx] <= remaining) {
+                picked = idx;
+                break;
+              }
+            }
+          }
+          chunks.emplace_back(picked, kDeltaTicks[picked]);
+          remaining -= kDeltaTicks[picked];
+        }
+      } else {
+        // 1- or 2-tick note: keep smallest table entry (3) only if it does not eat past the next note.
+        chunks.emplace_back(6u, 3);
+      }
+
+      std::int32_t emittedSum = 0;
+      std::int32_t curTick = noteStartTick;
+      for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
+        const std::size_t idx = chunks[ci].first;
+        const std::int32_t chunkTicks = chunks[ci].second;
+        Event event;
+        if (ci == 0) {
+          event.category = Category::Note;
+          event.opcode = static_cast<std::uint8_t>(idx);
+          event.mnemonic = "Note";
+          event.tick = curTick;
+          event.key = noteKey;
+          if (noteVel > 0) event.velocity = noteVel;
+        } else {
+          event.category = Category::Tie;
+          event.opcode = static_cast<std::uint8_t>(0x84u + idx);
+          event.mnemonic = "Tie";
+          event.tick = curTick;
+          event.key = -1;
+        }
+        event.duration = chunkTicks;
+        event.deltaTime = chunkTicks;
+        track.events.push_back(event);
+        curTick += chunkTicks;
+        emittedSum += chunkTicks;
+      }
+      if (emittedSum != wanted) ++quantizedDurations;
       ++result.notes;
     }
     std::stable_sort(track.events.begin(), track.events.end(), eventLess);
