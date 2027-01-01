@@ -16,6 +16,7 @@
 #include "akseq/codec/it/it_write.h"
 #include "akseq/project/project_file.h"
 #include "akseq/hub/document.h"
+#include "akseq/hub/psx_realize.h"
 #include "akseq/play/genesis_renderer.h"
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/ps1_sample_transcode.h"
@@ -2480,15 +2481,32 @@ void testFmToSampleAdvancedModes() {
     check(mx > mn, "Synthesized phase-mimic volume envelope captures real beating variation");
   }
 
-  // 5b. Default presets prefer Short Loop (AttackPlusShortLoop) with auto-short-loop bounds.
-  for (const auto preset : {FmConversionPreset::SnesAramSaver, FmConversionPreset::SnesBalanced,
-                            FmConversionPreset::Ps1SpuQuality, FmConversionPreset::HighQualityIt}) {
-    const FmBakeOptions rec = recommendFmBakeOptions(detunedLead, 67, "snesmod", preset);
-    check(rec.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope &&
-              rec.detuneMode == FmDetuneMode::MimicWithVolumeEnvelope &&
-              rec.loopCycles <= 2 &&
-              rec.loopStartSamples >= 0 && rec.loopEndSamples > rec.loopStartSamples,
-          "Preset recommends ShortLoopWithPhaseEnvelope + 1-2 cycles with auto-short-loop bounds for carrier-detuned FM");
+  // 5b. Default presets: SNES Aram Saver uses ShortLoopWithPhaseEnvelope; SNES Balanced preserves
+  //     short phase pads <=300ms; PS1/HQ IT preserve full detuned phase cycles via PhaseCycleLoop.
+  {
+    const FmPatchAnalysis detAn = analyzeFmPatchForSample(detunedLead, 67, "snesmod");
+    const FmBakeOptions recTight = recommendFmBakeOptions(detunedLead, 67, "snesmod", FmConversionPreset::SnesAramSaver);
+    check(recTight.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope &&
+              recTight.detuneMode == FmDetuneMode::MimicWithVolumeEnvelope &&
+              recTight.loopCycles <= 2 &&
+              recTight.loopStartSamples >= 0 && recTight.loopEndSamples > recTight.loopStartSamples,
+          "SnesAramSaver recommends ShortLoopWithPhaseEnvelope + 1-2 cycles with auto-short-loop bounds for carrier-detuned FM");
+
+    const FmBakeOptions recBal = recommendFmBakeOptions(detunedLead, 67, "snesmod", FmConversionPreset::SnesBalanced);
+    const FmLoopMode expectedBal = (detAn.estimatedPhaseCycleMs > 0.0 && detAn.estimatedPhaseCycleMs <= 300.0)
+                                       ? FmLoopMode::PhaseCycleLoop
+                                       : FmLoopMode::ShortLoopWithPhaseEnvelope;
+    check(recBal.loopMode == expectedBal && recBal.loopStartSamples >= 0 &&
+              recBal.loopEndSamples > recBal.loopStartSamples,
+          "SnesBalanced picks PhaseCycleLoop for <=300ms detune cycle and ShortLoopWithPhaseEnvelope otherwise");
+
+    for (const auto preset : {FmConversionPreset::Ps1SpuQuality, FmConversionPreset::HighQualityIt}) {
+      const FmBakeOptions rec = recommendFmBakeOptions(detunedLead, 67, "snesmod", preset);
+      check(rec.loopMode == FmLoopMode::PhaseCycleLoop &&
+                rec.detuneMode == FmDetuneMode::RecordPhaseCycle &&
+                rec.loopStartSamples >= 0 && rec.loopEndSamples > rec.loopStartSamples,
+            "PS1/HQ preset preserves carrier-detuned FM with PhaseCycleLoop + RecordPhaseCycle");
+    }
   }
 
   // 5c. Locked-loop pitch invariance across shifted start/end positions with identical span.
@@ -3323,6 +3341,248 @@ void testSmartPresetsAndChordAutomation() {
   }
 }
 
+void testPhasePadPreservationAndBudget() {
+  using namespace akseq::codec::genesis;
+
+  akseq::config::FmPatch pad;
+  pad.algorithm = 4;  // OP1->OP2, OP3->OP4
+  pad.operators[0] = {.mul = 1, .detune = 0, .totalLevel = 30, .rateScaling = 0, .attackRate = 31, .decayRate = 0, .sustainRate = 0, .releaseRate = 8, .sustainLevel = 0};
+  pad.operators[1] = {.mul = 1, .detune = 3, .totalLevel = 0, .rateScaling = 0, .attackRate = 31, .decayRate = 0, .sustainRate = 0, .releaseRate = 8, .sustainLevel = 1};
+  pad.operators[2] = {.mul = 1, .detune = 0, .totalLevel = 30, .rateScaling = 0, .attackRate = 31, .decayRate = 0, .sustainRate = 0, .releaseRate = 8, .sustainLevel = 0};
+  pad.operators[3] = {.mul = 1, .detune = 7, .totalLevel = 0, .rateScaling = 0, .attackRate = 31, .decayRate = 0, .sustainRate = 0, .releaseRate = 8, .sustainLevel = 1};
+
+  const FmBakeOptions hqOpt = recommendFmBakeOptions(pad, 60, "it", FmConversionPreset::HighQualityIt);
+  check(hqOpt.loopMode == FmLoopMode::PhaseCycleLoop &&
+            hqOpt.detuneMode == FmDetuneMode::RecordPhaseCycle &&
+            hqOpt.maxPhaseCycleMs >= 2000.0,
+        "HighQualityIt preserves detuned phase pads with PhaseCycleLoop and >=2000ms cap");
+
+  const FmBakeOptions ps1Opt = recommendFmBakeOptions(pad, 60, "ff8", FmConversionPreset::Ps1SpuQuality);
+  check(ps1Opt.loopMode == FmLoopMode::PhaseCycleLoop &&
+            ps1Opt.detuneMode == FmDetuneMode::RecordPhaseCycle &&
+            ps1Opt.maxPhaseCycleMs >= 900.0,
+        "Ps1SpuQuality preserves detuned phase pads with PhaseCycleLoop and >=900ms cap");
+
+  const FmPatchAnalysis padAn = analyzeFmPatchForSample(pad, 60, "ct");
+  const FmBakeOptions snesBalOpt = recommendFmBakeOptions(pad, 60, "ct", FmConversionPreset::SnesBalanced);
+  if (padAn.estimatedPhaseCycleMs > 0.0 && padAn.estimatedPhaseCycleMs <= 300.0) {
+    check(snesBalOpt.loopMode == FmLoopMode::PhaseCycleLoop,
+          "SnesBalanced preserves short detuned phase pad <=300ms");
+  } else {
+    check(snesBalOpt.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope,
+          "SnesBalanced mimics long detuned phase pad >300ms with ShortLoopWithPhaseEnvelope");
+  }
+  const FmBakeOptions snesTightOpt = recommendFmBakeOptions(pad, 60, "ct", FmConversionPreset::SnesAramSaver);
+  check(snesTightOpt.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope,
+        "SnesAramSaver keeps ShortLoopWithPhaseEnvelope for tight ARAM");
+
+  // Budget compaction on PS1: oversized PhaseCycleLoop items compact to ShortLoopWithPhaseEnvelope.
+  akseq::play::AkaoBank bank;
+  bank.articulations.resize(4);
+  bank.genesisPatches.resize(4);
+  bank.programMap = {0, 1, 2, 3};
+  for (std::size_t i = 0; i < 4; ++i) {
+    bank.articulations[i].unityKey = 60;
+    bank.genesisPatches[i].kind = akseq::config::GenesisVoiceKind::Fm;
+    bank.genesisPatches[i].hasFm = true;
+    bank.genesisPatches[i].fm = pad;
+    bank.genesisPatches[i].fm.operators[1].detune = static_cast<std::uint8_t>(1 + (i % 3));
+    bank.genesisPatches[i].fm.operators[3].detune = static_cast<std::uint8_t>(5 + (i % 3));
+    bank.genesisPatches[i].fm.operators[0].totalLevel = static_cast<std::uint8_t>(20 + i * 4);
+  }
+  GenesisBankBakePlan plan = buildDefaultFmBakePlan(bank, nullptr, "ff8", FmConversionPreset::Ps1SpuQuality);
+  plan.ramBudgetBytes = 4096u;
+  const std::uint32_t finalBytes = autoFitFmBakePlanToBudget(bank, plan);
+  bool anyCompacted = false;
+  std::string modes;
+  for (const auto& item : plan.items) {
+    if (item.options.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope) anyCompacted = true;
+    modes += std::to_string(static_cast<int>(item.options.loopMode)) + " ";
+  }
+  check(finalBytes <= plan.ramBudgetBytes && anyCompacted,
+        "autoFitFmBakePlanToBudget compacts oversized PS1 PhaseCycleLoop items into ShortLoopWithPhaseEnvelope (bytes=" +
+            std::to_string(finalBytes) + "/" + std::to_string(plan.ramBudgetBytes) + " modes=" + modes + ")");
+}
+
+void testGreenHillFf8NoteOffFidelity() {
+  using namespace akseq::codec::genesis;
+
+  auto makePatch = [](std::uint8_t sl, std::uint8_t rr) {
+    akseq::config::FmPatch p;
+    p.algorithm = 7;
+    for (int i = 0; i < 4; ++i) {
+      p.operators[static_cast<std::size_t>(i)] = {
+          .mul = 1, .detune = 0, .totalLevel = (i == 3 ? std::uint8_t{0} : std::uint8_t{127}),
+          .rateScaling = 0, .attackRate = 31, .decayRate = 10, .sustainRate = 0,
+          .releaseRate = rr, .sustainLevel = sl};
+    }
+    return p;
+  };
+
+  const FmPatchAnalysis fast = analyzeFmPatchForSample(makePatch(15, 15), 60, "ff8");
+  check(fast.matchedPsxAdsrFields[4] <= 6 && fast.matchedPsxAdsrFields[7] == 4,
+        "SL=15, RR=15 maps to crisp PSX exp releaseShift <= 6 (got " +
+            std::to_string(fast.matchedPsxAdsrFields[4]) + ")");
+
+  const FmPatchAnalysis mid = analyzeFmPatchForSample(makePatch(15, 8), 60, "ff8");
+  check(mid.matchedPsxAdsrFields[4] >= 9 && mid.matchedPsxAdsrFields[4] <= 13 &&
+            mid.matchedPsxAdsrFields[7] == 4,
+        "SL=15, RR=8 maps to moderate PSX exp releaseShift 9..13 (got " +
+            std::to_string(mid.matchedPsxAdsrFields[4]) + ")");
+
+  const FmPatchAnalysis hold = analyzeFmPatchForSample(makePatch(15, 0), 60, "ff8");
+  check(hold.matchedPsxAdsrFields[4] == 31 && hold.matchedPsxAdsrFields[7] == 4,
+        "SL=15, RR=0 maps to PSX hold releaseShift 31 (got " +
+            std::to_string(hold.matchedPsxAdsrFields[4]) + ")");
+
+  // Exact staccato note durations in PSX realization for FF8.
+  akseq::hub::HubScore score;
+  score.timing.ticksPerQuarter = 48;
+  akseq::hub::HubTrack trk;
+  trk.id = 0;
+  trk.endTick = 48;
+  akseq::hub::HubNote stac;
+  stac.startTick = 0;
+  stac.durationTicks = 2;
+  stac.pitch = 60.0;
+  trk.notes.push_back(stac);
+  score.tracks.push_back(trk);
+  akseq::hub::PsxRealizeOptions rOpt;
+  rOpt.targetDriverId = "ff8";
+  const auto realized = akseq::hub::realizePsxSequence(score, rOpt);
+  check(realized.ok, "realizePsxSequence succeeds for ff8");
+  bool foundExact2 = false;
+  for (const auto& ev : realized.sequence.tracks[0].events) {
+    if (ev.category == akseq::codec::akao::Category::Note && ev.duration == 2) {
+      foundExact2 = true;
+    }
+  }
+  check(foundExact2, "realizePsxSequence preserves exact staccato duration=2 for ff8");
+
+  // Real Sonic 1 Green Hill Zone VGZ check (if present on disk).
+  const std::filesystem::path ghPath =
+      std::filesystem::path(AKSEQ_SONIC_DIR) / "s1" / "02 Green Hill Zone.vgz";
+  if (std::filesystem::exists(ghPath)) {
+    std::ifstream in(ghPath, std::ios::binary);
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                          std::istreambuf_iterator<char>());
+    GenesisImportOptions impOpts;
+    auto imported = importGenesisVgm(bytes, impOpts);
+    check(imported.ok(), "Green Hill Zone VGZ imports cleanly for FF8 note-off test");
+    if (imported.ok()) {
+      int b2Count = 0;
+      for (const auto& t : imported.value.sequence.tracks) {
+        for (const auto& e : t.events) {
+          if (e.opcode == 0xB2) ++b2Count;
+        }
+      }
+      check(b2Count > 0, "Green Hill import emits 0xB2 release-rate updates for mid-note RR writes");
+
+      GenesisBankBakePlan plan = buildDefaultFmBakePlan(
+          imported.value.bank, &imported.value.sequence, "ff8", FmConversionPreset::Ps1SpuQuality);
+      auto baked = bakeGenesisBankWithPlan(imported.value.bank, plan);
+      check(baked.ok(), "Green Hill Ps1SpuQuality FF8 bake succeeds");
+      if (baked.ok()) {
+        bool sawCrispRr15 = false;
+        bool sawModRr8 = false;
+        for (std::size_t i = 0; i < plan.items.size(); ++i) {
+          const auto& item = plan.items[i];
+          if (item.sourceKind != GenesisInstrumentSourceKind::Fm) continue;
+          const auto& art = baked.value.bank.articulations[item.rowIndex];
+          const auto& an = item.analysis;
+          const auto& dom = imported.value.bank.genesisPatches[item.rowIndex].fm.operators[static_cast<std::size_t>(an.dominantCarrierOp)];
+          if (dom.releaseRate == 15 && art.adsrFields[4] <= 6 && art.adsrFields[7] == 4) {
+            sawCrispRr15 = true;
+          }
+          if (dom.releaseRate == 8 && art.adsrFields[4] >= 9 && art.adsrFields[4] <= 13 && art.adsrFields[7] == 4) {
+            sawModRr8 = true;
+          }
+        }
+        check(sawCrispRr15, "Green Hill FF8 bake has crisp releaseShift <= 6 for RR=15 FM patches");
+        check(sawModRr8, "Green Hill FF8 bake has moderate releaseShift 9..13 for RR=8 FM patches");
+      }
+    }
+  }
+}
+
+void testRefinedAutoLoopQuality() {
+  using namespace akseq::codec::genesis;
+
+  // 1. trimStart=true must still apply pre-trim crossfade for a smooth wrap seam.
+  akseq::config::FmPatch lead;
+  lead.algorithm = 4;
+  lead.operators[0] = {.mul = 1, .detune = 0, .totalLevel = 24, .rateScaling = 0, .attackRate = 31, .decayRate = 8, .sustainRate = 0, .releaseRate = 7, .sustainLevel = 2};
+  lead.operators[1] = {.mul = 1, .detune = 0, .totalLevel = 0, .rateScaling = 0, .attackRate = 31, .decayRate = 0, .sustainRate = 0, .releaseRate = 7, .sustainLevel = 0};
+  lead.operators[2] = {.mul = 2, .detune = 0, .totalLevel = 28, .rateScaling = 0, .attackRate = 31, .decayRate = 10, .sustainRate = 0, .releaseRate = 7, .sustainLevel = 2};
+  lead.operators[3] = {.mul = 1, .detune = 0, .totalLevel = 0, .rateScaling = 0, .attackRate = 31, .decayRate = 0, .sustainRate = 0, .releaseRate = 7, .sustainLevel = 0};
+
+  FmBakeOptions trimOpt;
+  trimOpt.useSmartLoop = true;
+  trimOpt.loopMode = FmLoopMode::AttackPlusShortLoop;
+  trimOpt.trimStart = true;
+  trimOpt.trimEnd = true;
+  trimOpt.sampleRate = 22050;
+  trimOpt.key = 60;
+  trimOpt.loopCycles = 2;
+  trimOpt.loopCrossfadeSamples = 12;
+  trimOpt.blockAlign = FmBlockAlignTarget::None;
+  const FmAutoLoopResult sl = findAutoFmLoop(lead, trimOpt, FmAutoLoopKind::ShortLoop);
+  check(sl.found && sl.correlation >= 0.90,
+        "ShortLoop achieves corr >= 0.90 on FM lead (got " + std::to_string(sl.correlation) + ")");
+  if (sl.found) {
+    trimOpt.loopStartSamples = static_cast<std::int32_t>(sl.loopStartSamples);
+    trimOpt.loopEndSamples = static_cast<std::int32_t>(sl.loopEndSamples);
+  }
+  auto tr = bakeFmPatchToSample(lead, trimOpt);
+  check(tr.ok() && tr.value.looped && tr.value.loopStart == 0u && !tr.value.pcm.empty(),
+        "trimStart=true bake succeeds with zero lead");
+  if (tr.ok() && !tr.value.pcm.empty()) {
+    int maxAbs = 1;
+    for (std::int16_t s : tr.value.pcm) maxAbs = std::max(maxAbs, std::abs(static_cast<int>(s)));
+    const double seamJump =
+        std::abs(static_cast<double>(tr.value.pcm.back()) - static_cast<double>(tr.value.pcm.front())) /
+        static_cast<double>(maxAbs);
+    check(seamJump < 0.20,
+          "trimStart=true produces smooth crossfaded seam (jump=" + std::to_string(seamJump) + ")");
+  }
+
+  // 2. MUL=2 carrier period lock (no octave/subharmonic mislock).
+  akseq::config::FmPatch mul2;
+  mul2.algorithm = 7;
+  for (int i = 0; i < 3; ++i) mul2.operators[static_cast<std::size_t>(i)].totalLevel = 127;
+  mul2.operators[3] = {.mul = 2, .detune = 0, .totalLevel = 0, .rateScaling = 0, .attackRate = 31, .decayRate = 0, .sustainRate = 0, .releaseRate = 7, .sustainLevel = 0};
+  FmBakeOptions mulOpt = trimOpt;
+  mulOpt.loopStartSamples = -1;
+  mulOpt.loopEndSamples = 0;
+  mulOpt.sampleRate = 32000;
+  mulOpt.key = 69;  // base 440 Hz, MUL=2 => 880 Hz => ~36.36 smp/cycle
+  const FmAutoLoopResult m2Loop = findAutoFmLoop(mul2, mulOpt, FmAutoLoopKind::ShortLoop);
+  check(m2Loop.found && m2Loop.correlation >= 0.95,
+        "ShortLoop on MUL=2 carrier achieves corr >= 0.95 (got " + std::to_string(m2Loop.correlation) + ")");
+  if (m2Loop.found) {
+    const double expectedPer = (32000.0 / 880.0) * static_cast<double>(m2Loop.detectedCycles);
+    const double gotLen = static_cast<double>(m2Loop.loopEndSamples - m2Loop.loopStartSamples);
+    check(std::abs(gotLen - expectedPer) <= expectedPer * 0.12,
+          "MUL=2 carrier locks onto true 880 Hz period (got " + std::to_string(gotLen) +
+              " vs exp " + std::to_string(expectedPer) + ")");
+  }
+
+  // 3. LongLoop phase-pad search up to 1500 ms.
+  akseq::config::FmPatch pad = lead;
+  pad.operators[1].detune = 3;
+  pad.operators[3].detune = 7;
+  FmBakeOptions longOpt;
+  longOpt.useSmartLoop = true;
+  longOpt.loopMode = FmLoopMode::PhaseCycleLoop;
+  longOpt.detuneMode = FmDetuneMode::RecordPhaseCycle;
+  longOpt.sampleRate = 22050;
+  longOpt.key = 60;
+  longOpt.maxPhaseCycleMs = 1500.0;
+  const FmAutoLoopResult ll = findAutoFmLoop(pad, longOpt, FmAutoLoopKind::LongLoop);
+  check(ll.found && ll.correlation >= 0.80,
+        "LongLoop on detuned phase pad achieves corr >= 0.80 (got " + std::to_string(ll.correlation) + ")");
+}
+
 }  // namespace
 
 int main() {
@@ -3335,6 +3595,9 @@ int main() {
   testFmPatchBake();
   testFmToSampleAdvancedModes();
   testSmartPresetsAndChordAutomation();
+  testPhasePadPreservationAndBudget();
+  testGreenHillFf8NoteOffFidelity();
+  testRefinedAutoLoopQuality();
   testGenesisFmBankBakeForSampledTarget();
   testGenesisSampleAudition();
   testSonic1SfxScan();

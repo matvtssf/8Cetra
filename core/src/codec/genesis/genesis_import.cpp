@@ -1,5 +1,6 @@
 #include "akseq/codec/genesis/genesis_import.h"
 
+#include "akseq/chip/ym2612_eg.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/genesis/vgm.h"
 #include "akseq/config/instrument_model.h"
@@ -135,6 +136,34 @@ struct DirtyVibrato {
   int depthCents = 0;
 };
 
+struct DirtyAdsrRelease {
+  std::uint64_t sample = 0;
+  std::uint8_t shift = 4;
+  bool reset = false;
+};
+
+std::uint8_t matchPsxExpReleaseShiftLocal(double fullScaleReleaseSeconds) noexcept {
+  // Exact 44.1 kHz PSX SPU exponential release seconds (shift 0..31, step=-8).
+  static constexpr std::array<double, 32> kPsxExpRelSec = {
+      0.000340, 0.000771, 0.001519, 0.002902, 0.005374, 0.009819, 0.017710, 0.031497,
+      0.055034, 0.094195, 0.156984, 0.252426, 0.504853, 1.009705, 2.019410, 4.038821,
+      8.077642, 16.155283, 32.310567, 64.621134, 120.000726, 120.000726, 120.000726, 120.000726,
+      120.000726, 120.000726, 120.372245, 120.372245, 121.858322, 124.830476, 130.774785, 142.663401,
+  };
+  if (!(fullScaleReleaseSeconds > 0.001)) return 0u;
+  if (fullScaleReleaseSeconds >= 30.0) return 31u;
+  int bestShift = 4;
+  double bestErr = std::numeric_limits<double>::infinity();
+  for (int s = 0; s < 32; ++s) {
+    const double err = std::abs(std::log(kPsxExpRelSec[static_cast<std::size_t>(s)] / fullScaleReleaseSeconds));
+    if (err < bestErr) {
+      bestErr = err;
+      bestShift = s;
+    }
+  }
+  return static_cast<std::uint8_t>(bestShift);
+}
+
 struct DirtyPitchSlide {
   std::uint64_t sample = 0;
   std::uint64_t noteStartSample = 0;
@@ -155,6 +184,7 @@ struct DirtyTrack {
   std::vector<DirtyNote> notes;
   std::vector<DirtyControl> controls;
   std::vector<DirtyVibrato> vibratos;
+  std::vector<DirtyAdsrRelease> adsrReleases;
 };
 
 struct DirtyRow {
@@ -306,6 +336,21 @@ struct Builder {
     vibrato.sample = sample;
     vibrato.kind = DirtyVibrato::Kind::Off;
     t.vibratos.push_back(vibrato);
+  }
+
+  void addAdsrRelease(int track, std::uint64_t sample, std::uint8_t psxShift) {
+    if (track < 0) return;
+    DirtyTrack& t = tracks[static_cast<std::size_t>(track)];
+    if (!t.adsrReleases.empty() && !t.adsrReleases.back().reset &&
+        t.adsrReleases.back().sample == sample && t.adsrReleases.back().shift == psxShift) {
+      return;
+    }
+    t.adsrReleases.push_back({sample, psxShift, false});
+  }
+
+  void addAdsrReset(int track, std::uint64_t sample) {
+    if (track < 0) return;
+    tracks[static_cast<std::size_t>(track)].adsrReleases.push_back({sample, 0u, true});
   }
 
   int addFmRow(const config::FmPatch& patch, int sourceChannel) {
@@ -543,6 +588,7 @@ struct FmChannel {
   unsigned baseBlock = 0;
   int program = -1;
   bool vibratoActiveOnNote = false;
+  bool releaseOverridden = false;
   double vibratoHalfSwingSemitones = 0.0;
   double basePitchForVibrato = 69.0;
   std::vector<std::pair<std::uint64_t, double>> pitchChanges;
@@ -649,6 +695,10 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
                                               "FM " + std::to_string(c + 1));
     builder.addVolume(noteTrack, atSample, channel.panMuted ? 0.0 : channel.carrierGain);
     builder.addPan(noteTrack, atSample, channel.pan);
+    if (channel.releaseOverridden) {
+      builder.addAdsrReset(noteTrack, atSample);
+      channel.releaseOverridden = false;
+    }
     if (softwareLfos[static_cast<std::size_t>(c)].active ||
         softwareLfos[static_cast<std::size_t>(c)].armedOnTrack) {
       applyNoteVibrato(c, atSample, false);
@@ -862,11 +912,24 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
       case 0x80: {
         const std::uint8_t newSl = static_cast<std::uint8_t>(value >> 4);
         const std::uint8_t newRr = static_cast<std::uint8_t>(value & 15u);
-        if (channel.active && (op.sustainLevel != newSl || op.releaseRate != newRr)) {
+        const bool rrChanged = op.releaseRate != newRr;
+        if (channel.active && (op.sustainLevel != newSl || rrChanged)) {
           channel.patchChangedWhileActive = true;
         }
         op.sustainLevel = newSl;
         op.releaseRate = newRr;
+        if (channel.active && rrChanged &&
+            (fmCarrierMask(channel.patch.algorithm) & (1u << logical)) != 0) {
+          const int kc = chip::ym2612::keycode(static_cast<std::uint16_t>(channel.baseFnum),
+                                               static_cast<std::uint8_t>(channel.baseBlock));
+          const double fullRelSec = chip::ym2612::releaseSeconds(newRr, 0, kc, op.rateScaling);
+          const std::uint8_t psxShift = matchPsxExpReleaseShiftLocal(fullRelSec);
+          const int track = builder.trackFor(config::GenesisVoiceKind::Fm, c);
+          if (track >= 0) {
+            builder.addAdsrRelease(track, write.sample, psxShift);
+            channel.releaseOverridden = true;
+          }
+        }
         break;
       }
       case 0x90: {
@@ -1690,6 +1753,38 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
         ev.operandBytes = 0;
       }
       push(vibratoTick, 0, ev);
+    }
+    for (const DirtyAdsrRelease& rel : source.adsrReleases) {
+      const std::int32_t relTick = tickAt(rel.sample);
+      if (relTick >= totalTick) continue;
+      if (rel.reset) {
+        codec::akao::Event rst;
+        rst.tick = relTick;
+        rst.category = codec::akao::Category::Control;
+        rst.opcode = 0xB3;
+        rst.mnemonic = "AdsrReset";
+        rst.operandBytes = 0;
+        push(relTick, 1, rst);
+      } else {
+        codec::akao::Event mode;
+        mode.tick = relTick;
+        mode.category = codec::akao::Category::Control;
+        mode.opcode = 0xBF;
+        mode.mnemonic = "AdsrReleaseMode";
+        mode.operandBytes = 1;
+        mode.raw = {4, 0, 0};
+        mode.operand = 4;
+        push(relTick, 0, mode);
+        codec::akao::Event rate;
+        rate.tick = relTick;
+        rate.category = codec::akao::Category::Control;
+        rate.opcode = 0xB2;
+        rate.mnemonic = "AdsrReleaseRate";
+        rate.operandBytes = 1;
+        rate.raw = {rel.shift, 0, 0};
+        rate.operand = rel.shift;
+        push(relTick, 0, rate);
+      }
     }
     if (trackIndexValue == 0) {
       // Genesis SMPS / SMPS-PCM sequences have no meter command.  State the

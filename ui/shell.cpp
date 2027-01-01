@@ -37624,6 +37624,8 @@ void MainWindow::openFmToSampleDialog() {
     undo_.reset(seq_);
     refreshEditActions();
   }
+  sessionHubAttempted_ = false;
+  sessionHubScore_ = {};
 
   // Apply any synthesized phase-mimic / matched volume envelopes and multisample regions onto the editable model.
   if (importedInstrumentModel_ != nullptr && (!customFmEnvelopes_.empty() || !res.multiSampleSplits.empty())) {
@@ -38938,6 +38940,8 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
         if (akseq::codec::genesis::applyFmBakePlanToSequence(seq_, *sourceBank, dialog.plan(), res) > 0) {
           undo_.reset(seq_);
         }
+        sessionHubAttempted_ = false;
+        sessionHubScore_ = {};
         sourceBank = customFmBakedBank_;
       } else {
         auto baked = akseq::codec::genesis::bakeGenesisBankWithPlan(*sourceBank, plan);
@@ -38947,6 +38951,8 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
         customFmBakePlan_ = std::move(plan);
         customFmBakedBank_ = std::make_shared<const akseq::play::AkaoBank>(std::move(baked.value.bank));
         customFmEnvelopes_ = std::move(baked.value.volumeEnvelopes);
+        sessionHubAttempted_ = false;
+        sessionHubScore_ = {};
         sourceBank = customFmBakedBank_;
       }
       if (importedInstrumentModel_ != nullptr && (!customFmEnvelopes_.empty() ||

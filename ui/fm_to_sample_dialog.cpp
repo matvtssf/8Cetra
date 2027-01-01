@@ -1251,7 +1251,7 @@ void FmToSampleDialog::buildUi() {
 
   grid->addWidget(new QLabel(locText("fm2smp.maxPhase"), fmPage), 3, 2);
   maxPhaseSpin_ = new QSpinBox(fmPage);
-  maxPhaseSpin_->setRange(50, 1500);
+  maxPhaseSpin_->setRange(50, 4000);
   maxPhaseSpin_->setSingleStep(25);
   maxPhaseSpin_->setSuffix(QStringLiteral(" ms"));
   connect(maxPhaseSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [onAnyChange](int) { onAnyChange(); });
@@ -2440,14 +2440,15 @@ bool FmToSampleDialog::runLoopLockSelfTest(std::string* outReport) {
   if (fmIdx < 0) return fail("no FM item in dialog");
   selectItem(fmIdx);
 
-  // 1. Default preset on sustained FM must pick a short-loop mode + auto-short-loop bounds.
+  // 1. Default preset on sustained FM must pick a looped mode (not OneShot) + auto loop bounds.
   const auto& firstOpt = plan_.items[static_cast<std::size_t>(fmIdx)].options;
   if (firstOpt.loopMode != FmLoopMode::AttackPlusShortLoop &&
-      firstOpt.loopMode != FmLoopMode::ShortLoopWithPhaseEnvelope) {
-    return fail("default preset did not pick a short-loop mode");
+      firstOpt.loopMode != FmLoopMode::ShortLoopWithPhaseEnvelope &&
+      firstOpt.loopMode != FmLoopMode::PhaseCycleLoop) {
+    return fail("default preset did not pick a looped mode");
   }
   if (firstOpt.loopStartSamples < 0 || firstOpt.loopEndSamples <= firstOpt.loopStartSamples) {
-    return fail("default preset did not populate auto short loop bounds");
+    return fail("default preset did not populate auto loop bounds");
   }
 
   // 2. Unlocked explicit bounds: 4000..4500 (span = 500).

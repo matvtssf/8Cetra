@@ -691,8 +691,10 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
           durationIndex = i;
         }
       }
-      const bool exactItDuration = (options.targetDriverId == "it");
-      if (!exactItDuration && kDeltaTicks[durationIndex] != wanted) ++quantizedDurations;
+      const bool exactDurationTarget = (options.targetDriverId == "it" ||
+                                        options.targetDriverId == "ff8" ||
+                                        options.targetDriverId == "ff9");
+      if (!exactDurationTarget && kDeltaTicks[durationIndex] != wanted) ++quantizedDurations;
       event.opcode = static_cast<std::uint8_t>(durationIndex);
       event.mnemonic = "Note";
       event.tick = std::max<std::int32_t>(0, hubNote.startTick);
@@ -704,7 +706,7 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
             std::clamp(std::lround(hubNote.velocity * 127.0), 1L, 127L));
       }
       if (static_cast<double>(event.key) != hubNote.pitch) ++fractionalPitches;
-      event.duration = exactItDuration ? wanted : kDeltaTicks[durationIndex];
+      event.duration = exactDurationTarget ? wanted : kDeltaTicks[durationIndex];
       event.deltaTime = event.duration;
       track.events.push_back(event);
       ++result.notes;
