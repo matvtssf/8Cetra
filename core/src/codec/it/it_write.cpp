@@ -1643,9 +1643,8 @@ class SongBuilder {
                                            : bankName;
         const play::AkaoArticulation* artPtr =
             articulation < bank_.articulations.size() ? &bank_.articulations[articulation] : nullptr;
-        applyAdsrEnvelope(instrument, artPtr);
         const std::array<std::uint8_t, 8> effectiveAdsr =
-            effectiveAdsrFieldsForArticulation(artPtr);
+            applyEnvelopeFor(instrument, artPtr, -1);
         instrument.defaultPan = 128;
         instrument.globalVolume = 128;
         articulationToInstrument.emplace(articulation, static_cast<int>(instruments_.size()) + 1);
@@ -2306,6 +2305,59 @@ class SongBuilder {
                                                             const play::AkaoArticulation* articulation,
                                                             int program) {
     const std::array<std::uint8_t, 8> applied = effectiveAdsrFieldsForArticulation(articulation);
+    // Baked YM2612 / phase-mimic tracker volume envelope carried on SourcePcm takes priority
+    // so IT exports reproduce exact exponential DR/SR decay curves instead of quantized SPU ADSR.
+    std::size_t artIndex = bank_.articulations.size();
+    if (articulation != nullptr && !bank_.articulations.empty()) {
+      const play::AkaoArticulation* base = bank_.articulations.data();
+      if (articulation >= base && articulation < base + bank_.articulations.size()) {
+        artIndex = static_cast<std::size_t>(articulation - base);
+      }
+    }
+    if (artIndex >= bank_.articulations.size() && program >= 0) {
+      artIndex = bank_.articulationForProgram(program);
+    }
+    if (artIndex < bank_.sourcePcm.size()) {
+      const auto& srcEnv = bank_.sourcePcm[artIndex].volumeEnvelope;
+      if (srcEnv.enabled && srcEnv.points.size() >= 2u) {
+        const double tempoScale =
+            (report_.initialTempo > 0 ? static_cast<double>(report_.initialTempo) : 125.0) / 125.0;
+        Envelope& env = instrument.volumeEnvelope;
+        env.kind = EnvelopeKind::Volume;
+        env.enabled = true;
+        env.loopEnabled = srcEnv.loop;
+        env.sustainEnabled = srcEnv.sustain;
+        env.carry = false;
+        env.filter = false;
+        const std::size_t count = std::min<std::size_t>(srcEnv.points.size(), env.points.size());
+        int prevTick = -1;
+        for (std::size_t p = 0; p < count; ++p) {
+          int tick = clampInt(static_cast<int>(std::lround(srcEnv.points[p].tick * tempoScale)),
+                              0, kMaxEnvelopeTick);
+          if (p > 0 && tick <= prevTick) tick = std::min(kMaxEnvelopeTick, prevTick + 1);
+          prevTick = tick;
+          env.points[p] = EnvelopePoint{tick, clampInt(srcEnv.points[p].value, 0, 64)};
+        }
+        env.pointCount = static_cast<int>(count);
+        const int maxIdx = std::max(0, env.pointCount - 1);
+        env.loopBegin = env.loopEnabled ? clampInt(srcEnv.loopBegin, 0, maxIdx) : 0;
+        env.loopEnd = env.loopEnabled ? clampInt(srcEnv.loopEnd, env.loopBegin, maxIdx) : 0;
+        env.sustainBegin = env.sustainEnabled ? clampInt(srcEnv.sustainBegin, 0, maxIdx) : 0;
+        env.sustainEnd = env.sustainEnabled ? clampInt(srcEnv.sustainEnd, env.sustainBegin, maxIdx) : 0;
+        const bool selfEnding = !env.sustainEnabled && !env.loopEnabled &&
+                                env.points[static_cast<std::size_t>(maxIdx)].value == 0;
+        instrument.fadeOut = 128;
+        if (env.sustainEnabled && articulation != nullptr) {
+          const AdsrShape shape = simulateAdsr(articulation->adsr);
+          instrumentReleaseSeconds_.push_back(shape.releaseSeconds);
+        } else {
+          instrumentReleaseSeconds_.push_back(kNoAdsrInformation);
+        }
+        instrumentSelfEnds_.push_back(selfEnding ? 1 : 0);
+        if (selfEnding) ++tally_.heldFadeInstruments;
+        return applied;
+      }
+    }
     // CAPCOM V3 (MEGA MAN X/X2/X3): THE BANK ROW IS ONLY HALF THE ENVELOPE. The row's
     // ADSR1/ADSR2 bytes drive attack/decay/sustain, but the DRIVER switches the voice to GAIN
     // when the key lifts (`$1D` release rate, else boot GAIN $B8 = rate 24, ~553 ms), and its

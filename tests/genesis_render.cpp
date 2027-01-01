@@ -2603,6 +2603,7 @@ void testFmToSampleAdvancedModes() {
     g.kind = akseq::config::GenesisVoiceKind::Fm;
     g.hasFm = true;
     g.fm = detunedLead;
+    g.fm.feedback = static_cast<std::uint8_t>(i);  // keep 4 distinct voices for auto-fit budget test
     g.sourceChannel = i;
     bank.genesisPatches.push_back(g);
   }
@@ -2624,6 +2625,130 @@ void testFmToSampleAdvancedModes() {
             << "B phaseEnvNodes=" << (mimicRes.ok() ? mimicRes.value.volumeEnvelope.points.size() : 0)
             << " fittedEst=" << fittedEst << "B bakedBrr="
             << (planBake.ok() ? planBake.value.totalBrrBytes : 0) << "B\n";
+
+  // 8b. Deduplication: 3 identical FM rows + 2 identical PSG Tone rows collapse to 2 unique items.
+  {
+    akseq::play::AkaoBank dupBank;
+    for (int i = 0; i < 3; ++i) {
+      akseq::play::AkaoArticulation art;
+      art.unityKey = 60 + i * 2;
+      art.storedRateHz = 44100;
+      art.sourceDirSlot = 0xFFFF;
+      dupBank.articulations.push_back(art);
+      dupBank.articulationNames.push_back("DupFM " + std::to_string(i));
+      dupBank.programMap.push_back(i);
+      akseq::config::GenesisPatch g;
+      g.kind = akseq::config::GenesisVoiceKind::Fm;
+      g.hasFm = true;
+      g.fm = detunedLead;
+      dupBank.genesisPatches.push_back(g);
+    }
+    for (int i = 0; i < 2; ++i) {
+      akseq::play::AkaoArticulation art;
+      art.unityKey = 71;
+      art.storedRateHz = 16000;
+      art.sourceDirSlot = 0xFFFF;
+      dupBank.articulations.push_back(art);
+      dupBank.articulationNames.push_back("DupPSG " + std::to_string(i));
+      dupBank.programMap.push_back(3 + i);
+      akseq::config::GenesisPatch g;
+      g.kind = akseq::config::GenesisVoiceKind::PsgTone;
+      dupBank.genesisPatches.push_back(g);
+    }
+    const GenesisBankBakePlan dupPlan =
+        buildDefaultFmBakePlan(dupBank, nullptr, "it", FmConversionPreset::HighQualityIt);
+    check(dupPlan.items.size() == 2u &&
+              dupPlan.items[0].duplicateRowIndices.size() == 2u &&
+              dupPlan.items[1].duplicateRowIndices.size() == 1u,
+          "buildDefaultFmBakePlan deduplicates identical FM and PSG Tone rows");
+    const auto dupBaked = bakeGenesisBankWithPlan(dupBank, dupPlan, nullptr);
+    check(dupBaked.ok() && dupBaked.value.bakedFmRows == 3 &&
+              dupBaked.value.bank.sourcePcm[0].pcm == dupBaked.value.bank.sourcePcm[2].pcm &&
+              dupBaked.value.bank.sourcePcm[3].pcm == dupBaked.value.bank.sourcePcm[4].pcm &&
+              dupBaked.value.bank.sourcePcm[0].volumeEnvelope.enabled &&
+              dupBaked.value.bank.sourcePcm[2].volumeEnvelope.enabled,
+          "bakeGenesisBankWithPlan propagates deduped PCM and volumeEnvelope to all duplicate rows");
+  }
+
+  // 8c. YM2612 ADSR keyCode/rateScaling + SR exponential envelope export into IT module.
+  {
+    akseq::config::FmPatch srPatch = makeTestPatch(4, 5, 0, 0, 10, {1, 1, 2, 1});
+    srPatch.operators[3].rateScaling = 2;
+    const FmPatchAnalysis anLow = analyzeFmPatchForSample(srPatch, 36, "it");
+    const FmPatchAnalysis anHigh = analyzeFmPatchForSample(srPatch, 84, "it");
+    check(anHigh.matchedAdsr.sustainDecaySeconds > 0.0 &&
+              anLow.matchedAdsr.sustainDecaySeconds > 0.0 &&
+              anHigh.matchedAdsr.sustainDecaySeconds < anLow.matchedAdsr.sustainDecaySeconds,
+          "YM2612 ADSR uses keyCode/rateScaling (high key decays faster via SR than low key)");
+
+    FmBakeOptions srOpt = trimOpt;
+    srOpt.key = 84;
+    srOpt.targetDriverId = "it";
+    srOpt.matchAdsr = true;
+    srOpt.loopMode = FmLoopMode::AttackPlusShortLoop;
+    const auto srBaked = bakeFmPatchToSample(srPatch, srOpt);
+    check(srBaked.ok() && srBaked.value.volumeEnvelope.enabled &&
+              !srBaked.value.volumeEnvelope.sustain &&
+              srBaked.value.volumeEnvelope.points.size() >= 4u &&
+              srBaked.value.volumeEnvelope.points.back().value == 0,
+          "SR>0 YM2612 patch produces self-terminating exponential decay volumeEnvelope");
+
+    akseq::play::AkaoBank itBank;
+    akseq::play::AkaoArticulation art;
+    art.unityKey = 84;
+    art.storedRateHz = 32000;
+    art.sourceDirSlot = 0xFFFF;
+    itBank.articulations.push_back(art);
+    itBank.articulationNames.push_back("SR Decay");
+    itBank.programMap.push_back(0);
+    akseq::config::GenesisPatch g;
+    g.kind = akseq::config::GenesisVoiceKind::Fm;
+    g.hasFm = true;
+    g.fm = srPatch;
+    itBank.genesisPatches.push_back(g);
+
+    const GenesisBankBakePlan itPlan =
+        buildDefaultFmBakePlan(itBank, nullptr, "it", FmConversionPreset::HighQualityIt);
+    const auto itBaked = bakeGenesisBankWithPlan(itBank, itPlan, nullptr);
+    akseq::codec::akao::Sequence seq;
+    seq.ppqn = 48;
+    akseq::codec::akao::Track trk;
+    akseq::codec::akao::Event pc;
+    pc.tick = 0;
+    pc.category = akseq::codec::akao::Category::Control;
+    pc.opcode = 0xA1;
+    pc.operand = 0;
+    trk.events.push_back(pc);
+    akseq::codec::akao::Event note;
+    note.tick = 0;
+    note.category = akseq::codec::akao::Category::Note;
+    note.key = 84;
+    note.velocity = 100;
+    note.duration = 48;
+    trk.events.push_back(note);
+    seq.tracks.push_back(std::move(trk));
+
+    if (itBaked.ok()) {
+      akseq::codec::it::WriteOptions wopts;
+      const auto written =
+          akseq::codec::it::exportItFile(seq, itBaked.value.bank, nullptr, nullptr, wopts);
+      const bool okIt = written.ok() && !written.value.empty();
+      check(okIt, "exportItFile succeeds for baked YM2612 SR>0 patch");
+      if (okIt) {
+        const auto parsed = akseq::codec::it::readItFile(written.value);
+        check(parsed.ok() && !parsed.value.instruments.empty() &&
+                  parsed.value.instruments[0].volumeEnvelope.enabled &&
+                  !parsed.value.instruments[0].volumeEnvelope.sustainEnabled &&
+                  parsed.value.instruments[0].volumeEnvelope.pointCount >= 4 &&
+                  parsed.value.instruments[0]
+                          .volumeEnvelope
+                          .points[static_cast<std::size_t>(
+                              parsed.value.instruments[0].volumeEnvelope.pointCount - 1)]
+                          .value == 0,
+              "Exported IT instrument carries matching non-sustaining exponential YM2612 envelope");
+      }
+    }
+  }
 
   // 9. End-to-end Genesis Green Hill -> Chrono Trigger (ct) SPC export & non-zero ADSR check
   const std::filesystem::path ghzPath =

@@ -227,6 +227,7 @@ struct PsgBakeOptions {
 // Per-bank conversion plan used by the FM-to-Samples modal and headless tests.
 struct FmInstrumentBakePlan {
   std::size_t rowIndex = 0;
+  std::vector<std::size_t> duplicateRowIndices;  // additional bank rows sharing identical patch/PSG data
   std::string name;
   int suggestedRootKey = 60;
   GenesisInstrumentSourceKind sourceKind = GenesisInstrumentSourceKind::Fm;

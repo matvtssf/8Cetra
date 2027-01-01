@@ -618,35 +618,81 @@ config::TrackerEnvelope synthesizePhaseVolumeEnvelope(const PhaseBeatDetection& 
   return env;
 }
 
-// Build an IT volume envelope approximating the matched hardware ADSR lane.
+// Build an IT volume envelope approximating the YM2612 / matched hardware ADSR lane.
+// Uses a 50 Hz canonical tick base (20 ms/tick; it_write scales to the song's IT tempo)
+// and samples exponential dB segments for both DR (initial decay) and SR (held decay).
 config::TrackerEnvelope buildAdsrTrackerEnvelope(const hub::HubAdsrLane& lane) {
   config::TrackerEnvelope env;
   env.enabled = true;
   env.loop = false;
-  env.sustain = true;
+  env.sustain = false;
 
-  constexpr double kTickMs = 20.0;  // 50 Hz default IT envelope tick rate
+  constexpr double kTickMs = 20.0;  // 50 Hz canonical tick rate
+  constexpr int kMaxPoints = 25;    // IT format ceiling
   auto secToTick = [&](double s) {
-    return std::clamp(static_cast<int>(std::llround((s * 1000.0) / kTickMs)), 0, 255);
+    return std::clamp(static_cast<int>(std::llround((std::max(0.0, s) * 1000.0) / kTickMs)), 0, 255);
+  };
+  auto ampToVal = [](double amp) {
+    return std::clamp(static_cast<int>(std::lround(std::clamp(amp, 0.0, 1.0) * 64.0)), 0, 64);
+  };
+  auto pushPoint = [&](int tick, int val) {
+    if (static_cast<int>(env.points.size()) >= kMaxPoints) return;
+    tick = std::clamp(tick, 0, 255);
+    val = std::clamp(val, 0, 64);
+    if (!env.points.empty()) {
+      if (env.points.back().tick >= 255) return;
+      if (tick <= env.points.back().tick) tick = env.points.back().tick + 1;
+    }
+    env.points.push_back({tick, val});
+  };
+  auto appendExpDecay = [&](double startAmp, double targetAmp, double totalSec, int segments,
+                            bool endAtZero) {
+    if (env.points.empty() || segments < 1) return;
+    const int startTick = env.points.back().tick;
+    const int spanTicks = std::clamp(secToTick(totalSec), 1, std::max(1, 255 - startTick));
+    const double safeStart = std::max(0.004, startAmp);
+    const double endRatio = endAtZero ? 0.004 : std::clamp(targetAmp / safeStart, 0.004, 1.0);
+    for (int s = 1; s <= segments; ++s) {
+      const double u = static_cast<double>(s) / static_cast<double>(segments);
+      const int tick = startTick + static_cast<int>(std::lround(u * static_cast<double>(spanTicks)));
+      const double amp = (endAtZero && s == segments) ? 0.0 : (safeStart * std::pow(endRatio, u));
+      pushPoint(tick, ampToVal(amp));
+    }
   };
 
   const int attackTick = std::max(0, secToTick(lane.attackSeconds));
-  const int decayTick = std::max(attackTick + 1, attackTick + secToTick(lane.decaySeconds));
-  const int sustainVal = std::clamp(static_cast<int>(std::lround(lane.sustainLevel * 64.0)), 0, 64);
-  const int releaseSpan = std::max(1, secToTick(lane.releaseSeconds));
-  const int releaseTick = std::min(255, decayTick + releaseSpan);
-
   if (attackTick == 0) {
-    env.points.push_back({0, 64});
+    pushPoint(0, 64);
   } else {
-    env.points.push_back({0, 0});
-    env.points.push_back({attackTick, 64});
+    pushPoint(0, 0);
+    pushPoint(attackTick, 64);
   }
-  env.points.push_back({decayTick, sustainVal});
-  env.sustainBegin = static_cast<int>(env.points.size() - 1u);
-  env.sustainEnd = env.sustainBegin;
-  if (sustainVal > 0 && releaseTick > decayTick) {
-    env.points.push_back({releaseTick, 0});
+
+  double currentAmp = 1.0;
+  // Initial decay stage (DR -> SL). When SL==15 (sustainLevel ~ 0), decay -48 dB to silence.
+  if (lane.sustainLevel < 0.99 && lane.decaySeconds > 0.001) {
+    if (lane.sustainLevel <= 0.005) {
+      appendExpDecay(1.0, 0.0, lane.decaySeconds * 0.5, 5, true);
+      currentAmp = 0.0;
+    } else {
+      appendExpDecay(1.0, lane.sustainLevel, lane.decaySeconds, 3, false);
+      currentAmp = lane.sustainLevel;
+    }
+  } else {
+    currentAmp = std::clamp(lane.sustainLevel, 0.0, 1.0);
+  }
+
+  // Sustain / Release stage.
+  if (lane.sustainDecaySeconds > 0.001 && currentAmp > 0.01) {
+    // YM2612 SR > 0 fades exponentially to silence while the note is held (no frozen sustain node).
+    env.sustain = false;
+    appendExpDecay(currentAmp, 0.0, lane.sustainDecaySeconds * 0.5, 6, true);
+  } else if (currentAmp > 0.005) {
+    // SR == 0 holds the sustain level until note-off, then decays via RR.
+    env.sustain = true;
+    env.sustainBegin = static_cast<int>(env.points.size() - 1u);
+    env.sustainEnd = env.sustainBegin;
+    appendExpDecay(currentAmp, 0.0, std::max(0.02, lane.releaseSeconds * 0.5), 3, true);
   }
   return env;
 }
@@ -1048,15 +1094,18 @@ FmPatchAnalysis analyzeFmPatchForSample(const config::FmPatch& patch,
   info.oddOrLongDetune = info.hasDetune &&
                          (info.estimatedPhaseCycleMs <= 0.0 || info.estimatedPhaseCycleMs > 500.0);
 
-  // Matched ADSR from dominant carrier operator.
+  // Matched ADSR from dominant carrier operator using actual keyCode and rateScaling (RS).
   const auto& dom = patch.operators[static_cast<std::size_t>(domOp)];
-  hub::Ym2612AdsrParams ymAdsr;
-  ymAdsr.attackRate = dom.attackRate;
-  ymAdsr.decayRate = dom.decayRate;
-  ymAdsr.sustainRate = dom.sustainRate;
-  ymAdsr.sustainLevel = dom.sustainLevel;
-  ymAdsr.releaseRate = dom.releaseRate;
-  info.matchedAdsr = hub::hubEnvelopeFromYm2612Adsr(ymAdsr);
+  info.matchedAdsr.attackSeconds = chip::ym2612::attackSeconds(dom.attackRate, kc, dom.rateScaling);
+  info.matchedAdsr.exponentialAttack = true;
+  info.matchedAdsr.decaySeconds = chip::ym2612::decaySeconds(dom.decayRate, dom.sustainLevel, kc, dom.rateScaling);
+  info.matchedAdsr.sustainLevel =
+      std::clamp(dom.sustainLevel == 15 ? 0.0 : std::pow(10.0, (-3.0 * dom.sustainLevel) / 20.0), 0.0, 1.0);
+  info.matchedAdsr.sustainDecaySeconds =
+      dom.sustainRate == 0 ? 0.0
+                           : chip::ym2612::sustainSeconds(dom.sustainRate, dom.sustainLevel, kc, dom.rateScaling);
+  info.matchedAdsr.releaseSeconds = chip::ym2612::releaseSeconds(dom.releaseRate, dom.sustainLevel, kc, dom.rateScaling);
+  info.matchedAdsr.linearRelease = false;
   info.matchedPsxAdsrFields = hub::psxAdsrFromHubEnvelope(info.matchedAdsr);
   const hub::SdspAdsrParams snesAdsr = hub::sdspAdsrFromHubEnvelope(info.matchedAdsr);
   info.matchedSnesAdsr1 = encodeSnesAdsr1(snesAdsr);
@@ -1958,7 +2007,11 @@ int applyPsgNoiseGeneratorToSequence(codec::akao::Sequence& seq,
     const bool enabled = item.psgOptions.useHardwareNoiseGenerator ||
                          item.psgOptions.noiseMode == PsgNoiseConvertMode::HardwareNoiseGenerator;
     if (!enabled) continue;
-    hwNoiseRows[item.rowIndex] = static_cast<std::uint8_t>(std::clamp(item.psgOptions.hardwareNoiseClock, 0, 31));
+    const auto nck = static_cast<std::uint8_t>(std::clamp(item.psgOptions.hardwareNoiseClock, 0, 31));
+    hwNoiseRows[item.rowIndex] = nck;
+    for (std::size_t dup : item.duplicateRowIndices) {
+      hwNoiseRows[dup] = nck;
+    }
   }
   if (hwNoiseRows.empty()) return 0;
 
@@ -2066,17 +2119,30 @@ GenesisBankBakePlan buildDefaultFmBakePlan(const play::AkaoBank& bank,
   }
 
   const std::size_t rows = std::min(bank.articulations.size(), bank.genesisPatches.size());
+  std::vector<std::vector<int>> groupPitches;
+  int psgToneGroupIdx = -1;
+  std::map<std::uint8_t, int> psgNoiseGroupByCtrl;
+
   for (std::size_t i = 0; i < rows; ++i) {
     const config::GenesisPatch& voice = bank.genesisPatches[i];
     if (voice.kind == config::GenesisVoiceKind::Fm && voice.hasFm) {
-      int rootKey = bank.articulations[i].unityKey;
-      const auto pit = pitchesByRow.find(i);
-      if (pit != pitchesByRow.end() && !pit->second.empty()) {
-        std::vector<int> sorted = pit->second;
-        std::sort(sorted.begin(), sorted.end());
-        rootKey = sorted[sorted.size() / 2u];
+      int matchIdx = -1;
+      for (std::size_t k = 0; k < plan.items.size(); ++k) {
+        if (plan.items[k].sourceKind == GenesisInstrumentSourceKind::Fm &&
+            bank.genesisPatches[plan.items[k].rowIndex].fm == voice.fm) {
+          matchIdx = static_cast<int>(k);
+          break;
+        }
       }
-      rootKey = std::clamp(rootKey, 36, 84);
+      if (matchIdx >= 0) {
+        plan.items[static_cast<std::size_t>(matchIdx)].duplicateRowIndices.push_back(i);
+        const auto pit = pitchesByRow.find(i);
+        if (pit != pitchesByRow.end()) {
+          auto& gp = groupPitches[static_cast<std::size_t>(matchIdx)];
+          gp.insert(gp.end(), pit->second.begin(), pit->second.end());
+        }
+        continue;
+      }
 
       FmInstrumentBakePlan item;
       item.rowIndex = i;
@@ -2084,27 +2150,62 @@ GenesisBankBakePlan buildDefaultFmBakePlan(const play::AkaoBank& bank,
       item.name = (i < bank.articulationNames.size() && !bank.articulationNames[i].empty())
                       ? bank.articulationNames[i]
                       : ("FM " + std::to_string(i + 1));
-      item.suggestedRootKey = rootKey;
-      item.analysis = analyzeFmPatchForSample(voice.fm, rootKey, targetDriverId);
-      item.options = recommendFmBakeOptions(voice.fm, rootKey, targetDriverId, preset);
+      item.suggestedRootKey = std::clamp(bank.articulations[i].unityKey, 36, 84);
       plan.items.push_back(std::move(item));
-    } else if (voice.kind == config::GenesisVoiceKind::PsgTone ||
-               voice.kind == config::GenesisVoiceKind::PsgNoise) {
+      const auto pit = pitchesByRow.find(i);
+      groupPitches.push_back(pit != pitchesByRow.end() ? pit->second : std::vector<int>{});
+    } else if (voice.kind == config::GenesisVoiceKind::PsgTone) {
+      if (psgToneGroupIdx >= 0) {
+        plan.items[static_cast<std::size_t>(psgToneGroupIdx)].duplicateRowIndices.push_back(i);
+        continue;
+      }
+      psgToneGroupIdx = static_cast<int>(plan.items.size());
       FmInstrumentBakePlan item;
       item.rowIndex = i;
-      item.sourceKind = (voice.kind == config::GenesisVoiceKind::PsgTone)
-                            ? GenesisInstrumentSourceKind::PsgTone
-                            : GenesisInstrumentSourceKind::PsgNoise;
+      item.sourceKind = GenesisInstrumentSourceKind::PsgTone;
       item.name = (i < bank.articulationNames.size() && !bank.articulationNames[i].empty())
                       ? bank.articulationNames[i]
-                      : (item.sourceKind == GenesisInstrumentSourceKind::PsgTone
-                             ? ("PSG Tone " + std::to_string(i + 1))
-                             : ("PSG Noise " + std::to_string(i + 1)));
-      item.suggestedRootKey = (item.sourceKind == GenesisInstrumentSourceKind::PsgTone) ? 71 : 69;
+                      : ("PSG Tone " + std::to_string(i + 1));
+      item.suggestedRootKey = 71;
       item.psgOptions = recommendPsgBakeOptions(item.sourceKind, voice.psgNoiseControl,
                                                 targetDriverId, preset);
       plan.items.push_back(std::move(item));
+      groupPitches.emplace_back();
+    } else if (voice.kind == config::GenesisVoiceKind::PsgNoise) {
+      const auto found = psgNoiseGroupByCtrl.find(voice.psgNoiseControl);
+      if (found != psgNoiseGroupByCtrl.end()) {
+        plan.items[static_cast<std::size_t>(found->second)].duplicateRowIndices.push_back(i);
+        continue;
+      }
+      psgNoiseGroupByCtrl[voice.psgNoiseControl] = static_cast<int>(plan.items.size());
+      FmInstrumentBakePlan item;
+      item.rowIndex = i;
+      item.sourceKind = GenesisInstrumentSourceKind::PsgNoise;
+      item.name = (i < bank.articulationNames.size() && !bank.articulationNames[i].empty())
+                      ? bank.articulationNames[i]
+                      : ("PSG Noise " + std::to_string(i + 1));
+      item.suggestedRootKey = 69;
+      item.psgOptions = recommendPsgBakeOptions(item.sourceKind, voice.psgNoiseControl,
+                                                targetDriverId, preset);
+      plan.items.push_back(std::move(item));
+      groupPitches.emplace_back();
     }
+  }
+
+  // Analyze & recommend options for each unique FM group using the merged pitch range.
+  for (std::size_t k = 0; k < plan.items.size(); ++k) {
+    auto& item = plan.items[k];
+    if (item.sourceKind != GenesisInstrumentSourceKind::Fm) continue;
+    int rootKey = bank.articulations[item.rowIndex].unityKey;
+    if (k < groupPitches.size() && !groupPitches[k].empty()) {
+      std::vector<int> sorted = groupPitches[k];
+      std::sort(sorted.begin(), sorted.end());
+      rootKey = sorted[sorted.size() / 2u];
+    }
+    item.suggestedRootKey = std::clamp(rootKey, 36, 84);
+    const auto& fmPatch = bank.genesisPatches[item.rowIndex].fm;
+    item.analysis = analyzeFmPatchForSample(fmPatch, item.suggestedRootKey, targetDriverId);
+    item.options = recommendFmBakeOptions(fmPatch, item.suggestedRootKey, targetDriverId, preset);
   }
   return plan;
 }
@@ -2323,10 +2424,27 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
       sourcePcm.looped = psgBaked.looped;
       sourcePcm.loopStart = psgBaked.loopStart;
       sourcePcm.loopEnd = psgBaked.loopEnd;
-      result.bank.sourcePcm[i] = std::move(sourcePcm);
+      result.bank.sourcePcm[i] = sourcePcm;
       result.bank.genesisPatches[i].kind = config::GenesisVoiceKind::Dac;
       result.bank.genesisPatches[i].hasFm = false;
       result.bank.genesisPatches[i].sourceChannel = -1;
+      for (std::size_t dup : item.duplicateRowIndices) {
+        if (dup >= result.bank.articulations.size() || dup >= result.bank.genesisPatches.size()) continue;
+        play::AkaoArticulation& dupArt = result.bank.articulations[dup];
+        dupArt.unityKey = art.unityKey;
+        dupArt.fineTuneCents = art.fineTuneCents;
+        dupArt.storedRateHz = art.storedRateHz;
+        dupArt.sourceBrrBytes = art.sourceBrrBytes;
+        dupArt.adsrFields = art.adsrFields;
+        dupArt.adsr = art.adsr;
+        dupArt.sourceAdsr1 = art.sourceAdsr1;
+        dupArt.sourceAdsr2 = art.sourceAdsr2;
+        dupArt.hasSourceAdsr = art.hasSourceAdsr;
+        result.bank.sourcePcm[dup] = sourcePcm;
+        result.bank.genesisPatches[dup].kind = config::GenesisVoiceKind::Dac;
+        result.bank.genesisPatches[dup].hasFm = false;
+        result.bank.genesisPatches[dup].sourceChannel = -1;
+      }
       continue;
     }
 
@@ -2383,13 +2501,49 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
     sourcePcm.looped = baked.value.looped;
     sourcePcm.loopStart = baked.value.loopStart;
     sourcePcm.loopEnd = baked.value.loopEnd;
-    result.bank.sourcePcm[i] = std::move(sourcePcm);
+    if (baked.value.volumeEnvelope.enabled && !baked.value.volumeEnvelope.points.empty()) {
+      sourcePcm.volumeEnvelope = baked.value.volumeEnvelope;
+    }
+    result.bank.sourcePcm[i] = sourcePcm;
 
     result.bank.genesisPatches[i].kind = config::GenesisVoiceKind::BakedFm;
     result.bank.genesisPatches[i].hasFm = false;
     result.bank.genesisPatches[i].fm = {};
     result.bank.genesisPatches[i].sourceChannel = -1;
     ++result.bakedFmRows;
+
+    for (std::size_t dup : item.duplicateRowIndices) {
+      if (dup >= result.bank.articulations.size() || dup >= result.bank.genesisPatches.size()) continue;
+      play::AkaoArticulation& dupArt = result.bank.articulations[dup];
+      dupArt.unityKey = art.unityKey;
+      dupArt.fineTuneCents = art.fineTuneCents;
+      dupArt.storedRateHz = art.storedRateHz;
+      dupArt.sourceBrrBytes = art.sourceBrrBytes;
+      dupArt.adsrFields = art.adsrFields;
+      dupArt.adsr = art.adsr;
+      dupArt.sourceAdsr1 = art.sourceAdsr1;
+      dupArt.sourceAdsr2 = art.sourceAdsr2;
+      dupArt.hasSourceAdsr = art.hasSourceAdsr;
+      result.bank.sourcePcm[dup] = sourcePcm;
+      if (sourcePcm.volumeEnvelope.enabled && !sourcePcm.volumeEnvelope.points.empty()) {
+        result.volumeEnvelopes[dup] = sourcePcm.volumeEnvelope;
+        if (outModel != nullptr) {
+          for (auto& inst : outModel->instruments) {
+            const bool matches = (std::find(inst.samples.begin(), inst.samples.end(), static_cast<int>(dup)) !=
+                                  inst.samples.end()) ||
+                                 (inst.program == static_cast<int>(dup) && inst.samples.empty());
+            if (!matches) continue;
+            inst.envelopes.present = true;
+            inst.envelopes.get(config::TrackerEnvelopeKind::Volume) = sourcePcm.volumeEnvelope;
+          }
+        }
+      }
+      result.bank.genesisPatches[dup].kind = config::GenesisVoiceKind::BakedFm;
+      result.bank.genesisPatches[dup].hasFm = false;
+      result.bank.genesisPatches[dup].fm = {};
+      result.bank.genesisPatches[dup].sourceChannel = -1;
+      ++result.bakedFmRows;
+    }
   }
 
   synthesizePsgPlaceholders(result.bank);

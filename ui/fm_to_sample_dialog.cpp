@@ -331,7 +331,12 @@ QJsonArray diffFmOptions(const FmBakeOptions& base, const FmBakeOptions& cur) {
   if (base.flattenCarrierEnvelope != cur.flattenCarrierEnvelope) changed.push_back(QStringLiteral("flattenCarrierEnvelope"));
   if (base.normalizePeak != cur.normalizePeak) changed.push_back(QStringLiteral("normalizePeak"));
   if (base.key != cur.key) changed.push_back(QStringLiteral("key"));
-  if (base.chordIntervals != cur.chordIntervals) changed.push_back(QStringLiteral("chordIntervals"));
+  auto normChord = [](const std::vector<int>& v) {
+    return (v.size() == 1u && v[0] == 0) ? std::vector<int>{} : v;
+  };
+  if (normChord(base.chordIntervals) != normChord(cur.chordIntervals)) {
+    changed.push_back(QStringLiteral("chordIntervals"));
+  }
   return changed;
 }
 
@@ -1168,6 +1173,21 @@ void FmToSampleDialog::buildUi() {
       loopEndSlider_->setValue(0);
     }
     readControlsIntoItem(selectedIndex_);
+    if (selectedIndex_ >= 0 && selectedIndex_ < static_cast<int>(cachedBakes_.size())) {
+      const auto& baked = cachedBakes_[static_cast<std::size_t>(selectedIndex_)];
+      auto& item = plan_.items[static_cast<std::size_t>(selectedIndex_)];
+      if (item.sourceKind == GenesisInstrumentSourceKind::Fm &&
+          item.options.loopEndSamples <= 0 && baked.looped &&
+          baked.untrimmedLoopEnd > baked.untrimmedLoopStart) {
+        item.options.loopEndSamples = static_cast<std::int32_t>(baked.untrimmedLoopEnd);
+        const unsigned effRate = std::clamp<unsigned>(
+            item.options.sampleRate / static_cast<unsigned>(std::max(1, item.options.decimationFactor)),
+            4000u, 48000u);
+        item.options.loopEndMs =
+            (static_cast<double>(item.options.loopEndSamples) / static_cast<double>(effRate)) * 1000.0;
+        syncControlsFromItem(selectedIndex_);
+      }
+    }
   });
   cycleRow->addWidget(loopCyclesSpin_);
   cycleRow->addWidget(new QLabel(locText("fm2smp.crossfade"), fmPage));
@@ -1443,6 +1463,9 @@ void FmToSampleDialog::populateInstrumentTable() {
     auto* idItem = new QTableWidgetItem(QString::number(item.rowIndex + 1u));
     idItem->setTextAlignment(Qt::AlignCenter);
     QString name = QString::fromStdString(item.name);
+    if (!item.duplicateRowIndices.empty()) {
+      name += QStringLiteral(" (x%1)").arg(item.duplicateRowIndices.size() + 1u);
+    }
     if (item.sourceKind == GenesisInstrumentSourceKind::Fm && item.analysis.hasDetune) {
       name += QStringLiteral(" [DT]");
     }
@@ -1623,7 +1646,8 @@ void FmToSampleDialog::syncControlsFromItem(int index) {
 
   loopEndSlider_->setEnabled(isLoopedMode);
   loopEndSpin_->setEnabled(isLoopedMode);
-  loopEndSlider_->setValue(std::clamp(displayEnd, 0, maxSamples));
+  const int sliderEndVal = (displayEnd > 0) ? displayEnd : resolvedCurrentLoopEnd(index);
+  loopEndSlider_->setValue(std::clamp(sliderEndVal, 0, maxSamples));
   loopEndSpin_->setValue(std::clamp(displayEnd, 0, maxSamples));
   loopLockBtn_->setEnabled(isLoopedMode);
   trimAfterCheck_->setEnabled(isLoopedMode);
@@ -1805,8 +1829,13 @@ void FmToSampleDialog::readControlsIntoItem(int index) {
       opt.sampleRate / static_cast<unsigned>(std::max(1, opt.decimationFactor)), 4000u, 48000u);
   opt.useSmartLoop = true;
   opt.loopMode = static_cast<FmLoopMode>(loopModeCombo_->currentData().toInt());
+  const bool loopModeChanged = (prevOpt.loopMode != opt.loopMode);
   opt.loopStartSamples = loopStartSpin_->value();
   opt.loopEndSamples = loopEndSpin_->value();
+  if (loopModeChanged && opt.loopMode != FmLoopMode::OneShot) {
+    opt.loopEndSamples = 0;
+    opt.loopEndMs = 0.0;
+  }
   opt.trimStart = trimBeforeCheck_->isChecked();
   opt.trimEnd = trimAfterCheck_->isChecked();
   opt.loopCycles = loopCyclesSpin_->value();
@@ -1859,8 +1888,17 @@ void FmToSampleDialog::readControlsIntoItem(int index) {
 #endif
 
   rebakeItem(index);
+  if ((loopModeChanged || newEffRate != oldEffRate) && opt.loopMode != FmLoopMode::OneShot &&
+      opt.loopEndSamples <= 0 && index < static_cast<int>(cachedBakes_.size())) {
+    const auto& baked = cachedBakes_[static_cast<std::size_t>(index)];
+    if (baked.looped && baked.untrimmedLoopEnd > baked.untrimmedLoopStart) {
+      opt.loopEndSamples = static_cast<std::int32_t>(baked.untrimmedLoopEnd);
+      opt.loopEndMs =
+          (static_cast<double>(opt.loopEndSamples) / static_cast<double>(newEffRate)) * 1000.0;
+    }
+  }
   syncControlsFromItem(index);
-  if (newEffRate != oldEffRate) {
+  if (newEffRate != oldEffRate || loopModeChanged) {
     lockedLoopSpan_ = std::max(4, lastLoopEnd_ - lastLoopStart_);
   }
   updateRamSummary();
@@ -2367,8 +2405,25 @@ bool FmToSampleDialog::runLoopLockSelfTest(std::string* outReport) {
   }
 #endif
 
+  // 6b. Changing sample rate or loop mode must never leave Loop End slider at 0 (left edge).
+  {
+    loopLockBtn_->setChecked(false);
+    setComboByUIntData(baseRateCombo_, 22050u);
+    if (loopEndSlider_->value() <= 0) {
+      return fail("changing sample rate left loopEndSlider_ at 0");
+    }
+    setComboByIntData(loopModeCombo_, static_cast<int>(FmLoopMode::PhaseCycleLoop));
+    if (loopEndSlider_->value() <= 0) {
+      return fail("switching to PhaseCycleLoop left loopEndSlider_ at 0");
+    }
+    setComboByIntData(loopModeCombo_, static_cast<int>(FmLoopMode::AttackPlusShortLoop));
+    if (loopEndSlider_->value() <= 0) {
+      return fail("switching back to AttackPlusShortLoop left loopEndSlider_ at 0");
+    }
+  }
+
   if (outReport != nullptr) {
-    *outReport = "PASS (default short loop, exact -553/+211 delta, auto-end materialize, stable range, trainer JSONL)";
+    *outReport = "PASS (default short loop, exact -553/+211 delta, auto-end materialize, stable range, trainer JSONL, loop-end non-zero)";
   }
   return true;
 }

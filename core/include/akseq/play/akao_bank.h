@@ -40,6 +40,7 @@
 #include "akseq/codec/snes/snesmod_spc.h"
 #include "akseq/codec/snes/suzuki_spc.h"
 #include "akseq/config/instrument_layout.h"
+#include "akseq/config/instrument_model.h"
 #include "akseq/config/fm_patch.h"
 
 #include <algorithm>
@@ -354,6 +355,7 @@ struct AkaoBank {
     std::uint32_t sampleRate = 0;  // the rate at which these frames sound at `rootKey`
     int rootKey = -1;              // -1 = use the articulation's unity key
     int tuneCents = 0;
+    config::TrackerEnvelope volumeEnvelope{};  // optional baked envelope (e.g. YM2612 ADSR / phase-mimic)
   };
   std::vector<SourcePcm> sourcePcm;
   // GENESIS-FAMILY VOICE METADATA, parallel to `articulations` (docs/250).  Each row says
