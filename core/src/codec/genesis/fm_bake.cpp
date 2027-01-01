@@ -1030,38 +1030,16 @@ FmBakeOptions recommendFmBakeOptions(const config::FmPatch& patch,
   opt.decimationFactor = 1;
   opt.loopCrossfadeSamples = 8;
 
+  bool trimStartFallback = false;
   switch (preset) {
     case FmConversionPreset::SnesAramSaver:
       opt.sampleRate = (opt.key <= 52) ? 16000u : 22050u;
       opt.oversample = 2;
       opt.loopCycles = 1;
       opt.blockAlign = FmBlockAlignTarget::SnesBrr16;
-      opt.holdSeconds = 0.6;
+      opt.holdSeconds = analysis.isPercussive ? 0.18 : 0.6;
       opt.tailSeconds = 0.12;
-      if (analysis.isPercussive) {
-        opt.loopMode = FmLoopMode::OneShot;
-        opt.holdSeconds = 0.18;
-        opt.tailSeconds = 0.12;
-      } else if (analysis.hasCarrierDetune && analysis.estimatedPhaseCycleMs >= 80.0 &&
-                 analysis.estimatedPhaseCycleMs <= 900.0) {
-        opt.loopMode = FmLoopMode::ShortLoopWithPhaseEnvelope;
-        opt.detuneMode = FmDetuneMode::MimicWithVolumeEnvelope;
-        opt.loopPositionMs = 0.0;
-        opt.trimStart = true;
-        opt.trimEnd = true;
-      } else if (analysis.estimatedModSettleMs < 40.0) {
-        opt.loopMode = FmLoopMode::AttackPlusShortLoop;
-        opt.detuneMode = FmDetuneMode::StripForCleanLoop;
-        opt.loopPositionMs = 0.0;
-        opt.trimStart = true;
-        opt.trimEnd = true;
-      } else {
-        opt.loopMode = FmLoopMode::AttackPlusShortLoop;
-        opt.detuneMode = FmDetuneMode::StripForCleanLoop;
-        opt.loopPositionMs = std::min(120.0, analysis.estimatedModSettleMs);
-        opt.trimStart = false;
-        opt.trimEnd = true;
-      }
+      trimStartFallback = (analysis.estimatedModSettleMs < 40.0);
       break;
 
     case FmConversionPreset::SnesBalanced:
@@ -1069,22 +1047,9 @@ FmBakeOptions recommendFmBakeOptions(const config::FmPatch& patch,
       opt.oversample = 2;
       opt.loopCycles = 2;
       opt.blockAlign = FmBlockAlignTarget::SnesBrr16;
-      opt.holdSeconds = 0.8;
+      opt.holdSeconds = analysis.isPercussive ? 0.25 : 0.8;
       opt.tailSeconds = 0.18;
-      if (analysis.isPercussive) {
-        opt.loopMode = FmLoopMode::OneShot;
-        opt.holdSeconds = 0.25;
-      } else if (analysis.hasDetune && analysis.estimatedPhaseCycleMs > 0.0 &&
-                 analysis.estimatedPhaseCycleMs <= 260.0) {
-        opt.loopMode = FmLoopMode::PhaseCycleLoop;
-        opt.detuneMode = FmDetuneMode::RecordPhaseCycle;
-        opt.maxPhaseCycleMs = 280.0;
-        opt.loopPositionMs = std::min(80.0, analysis.estimatedModSettleMs);
-      } else {
-        opt.loopMode = FmLoopMode::AttackPlusShortLoop;
-        opt.detuneMode = FmDetuneMode::StripForCleanLoop;
-        opt.loopPositionMs = std::min(180.0, analysis.estimatedModSettleMs);
-      }
+      trimStartFallback = false;
       break;
 
     case FmConversionPreset::Ps1SpuQuality:
@@ -1092,22 +1057,9 @@ FmBakeOptions recommendFmBakeOptions(const config::FmPatch& patch,
       opt.oversample = 2;
       opt.loopCycles = 2;
       opt.blockAlign = FmBlockAlignTarget::PsxSpu28;
-      opt.holdSeconds = 1.0;
+      opt.holdSeconds = analysis.isPercussive ? 0.35 : 1.0;
       opt.tailSeconds = 0.25;
-      if (analysis.isPercussive) {
-        opt.loopMode = FmLoopMode::OneShot;
-        opt.holdSeconds = 0.35;
-      } else if (analysis.hasDetune && analysis.estimatedPhaseCycleMs > 0.0 &&
-                 analysis.estimatedPhaseCycleMs <= 600.0) {
-        opt.loopMode = FmLoopMode::PhaseCycleLoop;
-        opt.detuneMode = FmDetuneMode::RecordPhaseCycle;
-        opt.maxPhaseCycleMs = 620.0;
-        opt.loopPositionMs = std::min(150.0, analysis.estimatedModSettleMs);
-      } else {
-        opt.loopMode = FmLoopMode::AttackPlusShortLoop;
-        opt.detuneMode = FmDetuneMode::StripForCleanLoop;
-        opt.loopPositionMs = std::min(250.0, analysis.estimatedModSettleMs);
-      }
+      trimStartFallback = false;
       break;
 
     case FmConversionPreset::HighQualityIt:
@@ -1115,23 +1067,29 @@ FmBakeOptions recommendFmBakeOptions(const config::FmPatch& patch,
       opt.oversample = 4;
       opt.loopCycles = 4;
       opt.blockAlign = FmBlockAlignTarget::None;
-      opt.holdSeconds = 1.4;
+      opt.holdSeconds = analysis.isPercussive ? 0.50 : 1.4;
       opt.tailSeconds = 0.35;
-      if (analysis.isPercussive) {
-        opt.loopMode = FmLoopMode::OneShot;
-        opt.holdSeconds = 0.5;
-      } else if (analysis.hasDetune && analysis.estimatedPhaseCycleMs > 0.0 &&
-                 analysis.estimatedPhaseCycleMs <= 900.0) {
-        opt.loopMode = FmLoopMode::PhaseCycleLoop;
-        opt.detuneMode = FmDetuneMode::RecordPhaseCycle;
-        opt.maxPhaseCycleMs = 950.0;
-        opt.loopPositionMs = std::min(250.0, analysis.estimatedModSettleMs);
-      } else {
-        opt.loopMode = FmLoopMode::AttackPlusShortLoop;
-        opt.detuneMode = FmDetuneMode::KeepRaw;
-        opt.loopPositionMs = std::min(300.0, analysis.estimatedModSettleMs);
-      }
+      trimStartFallback = false;
       break;
+  }
+
+  if (analysis.isPercussive) {
+    opt.loopMode = FmLoopMode::OneShot;
+  } else {
+    opt.loopMode = FmLoopMode::AttackPlusShortLoop;
+    opt.detuneMode = FmDetuneMode::StripForCleanLoop;
+    opt.trimStart = trimStartFallback;
+    opt.trimEnd = true;
+    const FmAutoLoopResult autoLoop = findAutoFmLoop(patch, opt, FmAutoLoopKind::ShortLoop);
+    if (autoLoop.found) {
+      opt.loopStartSamples = static_cast<std::int32_t>(autoLoop.loopStartSamples);
+      opt.loopEndSamples = static_cast<std::int32_t>(autoLoop.loopEndSamples);
+      opt.loopPositionMs = autoLoop.loopStartMs;
+      opt.loopEndMs = autoLoop.loopEndMs;
+      opt.loopCycles = std::clamp(autoLoop.detectedCycles, 1, 16);
+    } else {
+      opt.loopPositionMs = opt.trimStart ? 0.0 : std::min(120.0, analysis.estimatedModSettleMs);
+    }
   }
   return opt;
 }
@@ -2124,11 +2082,13 @@ std::uint32_t autoFitFmBakePlanToBudget(const play::AkaoBank& bank,
           opt.detuneMode = FmDetuneMode::StripForCleanLoop;
         }
         opt.loopPositionMs = std::min(opt.loopPositionMs, 80.0);
+        opt.loopEndMs = 0.0;
         opt.loopStartSamples = -1;
         opt.loopEndSamples = 0;
         changed = true;
       } else if (opt.loopMode == FmLoopMode::AttackPlusShortLoop && opt.loopPositionMs > 15.0) {
         opt.loopPositionMs *= 0.6;
+        opt.loopEndMs = 0.0;
         opt.loopStartSamples = -1;
         opt.loopEndSamples = 0;
         if (opt.loopPositionMs < 20.0) {
@@ -2138,6 +2098,7 @@ std::uint32_t autoFitFmBakePlanToBudget(const play::AkaoBank& bank,
         changed = true;
       } else if (opt.loopCycles > 1) {
         opt.loopCycles = 1;
+        opt.loopEndMs = 0.0;
         opt.loopEndSamples = 0;
         changed = true;
       } else if (opt.loopMode == FmLoopMode::OneShot && opt.holdSeconds > 0.08) {
@@ -2150,6 +2111,7 @@ std::uint32_t autoFitFmBakePlanToBudget(const play::AkaoBank& bank,
           if (nextRate < effRate) {
             opt.sampleRate = nextRate;
             opt.decimationFactor = 1;
+            opt.loopEndMs = 0.0;
             opt.loopStartSamples = -1;
             opt.loopEndSamples = 0;
             changed = true;

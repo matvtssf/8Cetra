@@ -74,6 +74,7 @@ class FmToSampleDialog : public QDialog {
     return result_;
   }
   [[nodiscard]] QString summary() const;
+  [[nodiscard]] bool runLoopLockSelfTest(std::string* outReport = nullptr);
 
  protected:
   void mousePressEvent(QMouseEvent* event) override;
@@ -146,6 +147,8 @@ class FmToSampleDialog : public QDialog {
   QCheckBox* trimAfterCheck_ = nullptr;
   int lastLoopStart_ = 0;
   int lastLoopEnd_ = 0;
+  int lockedLoopSpan_ = 0;
+  int sliderMaxSamples_ = 0;
   QSpinBox* loopCyclesSpin_ = nullptr;
   QSpinBox* crossfadeSpin_ = nullptr;
   QComboBox* baseRateCombo_ = nullptr;

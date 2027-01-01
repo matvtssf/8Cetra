@@ -5,6 +5,7 @@
 // migration: the Win32 version had all of this in a 9,883-line main.cpp.
 
 #include "shell.h"
+#include "fm_to_sample_dialog.h"
 #include "akseq/archive/archive_reader.h"
 #include "io_dialogs.h"  // songPath: a CLI path argument is a QString, and path() must not narrow it
 #include "akseq/config/settings.h"
@@ -1370,6 +1371,16 @@ int main(int argc, char** argv) {
         // printed up to <some earlier check>" no matter where it actually died. A check that can crash must not
         // swallow its own trail.
         std::fflush(stdout);
+      }
+      {
+        std::unique_ptr<QWidget> fmDlg(window.dialogForCheck(QStringLiteral("fm-to-samples")));
+        if (auto* d = dynamic_cast<akseq::ui::FmToSampleDialog*>(fmDlg.get())) {
+          std::string report;
+          const bool lockOk = d->runLoopLockSelfTest(&report);
+          if (!lockOk) ok = false;
+          std::printf("  fm2smp loop-lock: %s\n", report.c_str());
+          std::fflush(stdout);
+        }
       }
       std::printf("ui self-test: %s\n", ok ? "PASS" : "FAIL");
       std::fflush(stdout);

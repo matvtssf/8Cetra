@@ -2480,6 +2480,16 @@ void testFmToSampleAdvancedModes() {
     check(mx > mn, "Synthesized phase-mimic volume envelope captures real beating variation");
   }
 
+  // 5b. Default presets prefer Short Loop (AttackPlusShortLoop) with auto-short-loop bounds.
+  for (const auto preset : {FmConversionPreset::SnesAramSaver, FmConversionPreset::SnesBalanced,
+                            FmConversionPreset::Ps1SpuQuality, FmConversionPreset::HighQualityIt}) {
+    const FmBakeOptions rec = recommendFmBakeOptions(detunedLead, 67, "snesmod", preset);
+    check(rec.loopMode == FmLoopMode::AttackPlusShortLoop &&
+              rec.detuneMode == FmDetuneMode::StripForCleanLoop &&
+              rec.loopStartSamples >= 0 && rec.loopEndSamples > rec.loopStartSamples,
+          "Preset recommends Short Loop with auto-short-loop bounds for sustained FM");
+  }
+
   // 6. Chord sampling
   FmBakeOptions chordOpt = trimOpt;
   chordOpt.loopMode = FmLoopMode::AttackPlusShortLoop;

@@ -18,6 +18,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPointer>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSlider>
@@ -222,12 +223,18 @@ class FmRamMeterWidget final : public QWidget {
 
 class FmLoopLockButton final : public QPushButton {
  public:
-  explicit FmLoopLockButton(const Theme& theme, QWidget* parent = nullptr)
-      : QPushButton(parent), theme_(theme) {
+  FmLoopLockButton(const Theme& theme, QWidget* topAnchor, QWidget* bottomAnchor,
+                   QWidget* parent = nullptr)
+      : QPushButton(parent),
+        theme_(theme),
+        topAnchor_(topAnchor),
+        bottomAnchor_(bottomAnchor) {
     setObjectName(QStringLiteral("fmLoopLockBtn"));
     setCheckable(true);
     setCursor(Qt::PointingHandCursor);
-    setFixedSize(26, 44);
+    setFixedWidth(28);
+    setMinimumHeight(56);
+    setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
     setFocusPolicy(Qt::NoFocus);
     setToolTip(locText("fm2smp.lockLoopTip"));
   }
@@ -238,18 +245,40 @@ class FmLoopLockButton final : public QPushButton {
     p.setRenderHint(QPainter::Antialiasing, true);
 
     const bool active = isChecked() && isEnabled();
-    const QColor linkColor = active ? theme_.accent : theme_.border;
     const double h = static_cast<double>(height());
-    const double cy = h * 0.5;
+    double topY = h * 0.25;
+    double botY = h * 0.75;
+    if (topAnchor_ && bottomAnchor_) {
+      const QPoint tc = mapFromGlobal(topAnchor_->mapToGlobal(topAnchor_->rect().center()));
+      const QPoint bc = mapFromGlobal(bottomAnchor_->mapToGlobal(bottomAnchor_->rect().center()));
+      topY = std::clamp(static_cast<double>(tc.y()), 4.0, h * 0.45);
+      botY = std::clamp(static_cast<double>(bc.y()), h * 0.55, h - 4.0);
+    }
+    const double cy = 0.5 * (topY + botY);
+    const double cx = 16.0;
+    const QRectF pill(cx - 11.0, cy - 11.0, 22.0, 22.0);
 
-    // Bracket ticks connecting Loop Start (top row) and Loop End (bottom row) to the lock pill.
-    const QRectF pill(3.0, cy - 11.0, 22.0, 22.0);
-    p.setPen(QPen(linkColor, 1.0));
+    // Curved bracket arms anchored to the exact centers of Loop Start and Loop End spinboxes.
+    QColor linkColor = active ? theme_.accent : theme_.textDim;
+    if (!active) linkColor.setAlpha(isEnabled() ? 150 : 70);
+    p.setPen(QPen(linkColor, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     p.setBrush(Qt::NoBrush);
-    p.drawLine(QPointF(0.0, 7.0), QPointF(14.0, 7.0));
-    p.drawLine(QPointF(14.0, 7.0), QPointF(14.0, pill.top()));
-    p.drawLine(QPointF(0.0, h - 7.0), QPointF(14.0, h - 7.0));
-    p.drawLine(QPointF(14.0, h - 7.0), QPointF(14.0, pill.bottom()));
+
+    const double rTop = std::clamp(pill.top() - topY, 1.5, 4.5);
+    QPainterPath topArm;
+    topArm.moveTo(1.0, topY);
+    topArm.lineTo(cx - rTop, topY);
+    topArm.quadTo(cx, topY, cx, topY + rTop);
+    topArm.lineTo(cx, pill.top());
+    p.drawPath(topArm);
+
+    const double rBot = std::clamp(botY - pill.bottom(), 1.5, 4.5);
+    QPainterPath botArm;
+    botArm.moveTo(1.0, botY);
+    botArm.lineTo(cx - rBot, botY);
+    botArm.quadTo(cx, botY, cx, botY - rBot);
+    botArm.lineTo(cx, pill.bottom());
+    p.drawPath(botArm);
 
     // Toggle pill background & border.
     if (active) {
@@ -296,6 +325,8 @@ class FmLoopLockButton final : public QPushButton {
 
  private:
   Theme theme_;
+  QPointer<QWidget> topAnchor_;
+  QPointer<QWidget> bottomAnchor_;
 };
 
 class FmWaveformPreviewWidget final : public QWidget {
@@ -673,10 +704,17 @@ void FmToSampleDialog::buildUi() {
     const auto& baked = cachedBakes_[static_cast<std::size_t>(selectedIndex_)];
     const auto& item = plan_.items[static_cast<std::size_t>(selectedIndex_)];
     if (item.sourceKind != GenesisInstrumentSourceKind::Fm) return;
+    const unsigned effRate = std::clamp<unsigned>(
+        item.options.sampleRate / static_cast<unsigned>(std::max(1, item.options.decimationFactor)),
+        4000u, 48000u);
+    const double rateScale = (baked.sampleRate > 0u)
+                                 ? (static_cast<double>(effRate) / static_cast<double>(baked.sampleRate))
+                                 : 1.0;
     const int baseOffset = (item.options.trimStart && baked.untrimmedLoopStart > 0u)
                                ? static_cast<int>(baked.untrimmedLoopStart)
                                : 0;
-    const int absSmp = std::clamp(baseOffset + smp, 0, loopStartSpin_->maximum());
+    const int absSmp = std::clamp(baseOffset + static_cast<int>(std::lround(smp * rateScale)),
+                                  0, loopStartSpin_->maximum());
     applyLoopStartChange(absSmp);
   };
   waveform_->onLoopEndDraggedSample = [this](int smp) {
@@ -684,13 +722,20 @@ void FmToSampleDialog::buildUi() {
     const auto& baked = cachedBakes_[static_cast<std::size_t>(selectedIndex_)];
     const auto& item = plan_.items[static_cast<std::size_t>(selectedIndex_)];
     if (item.sourceKind != GenesisInstrumentSourceKind::Fm) return;
+    const unsigned effRate = std::clamp<unsigned>(
+        item.options.sampleRate / static_cast<unsigned>(std::max(1, item.options.decimationFactor)),
+        4000u, 48000u);
+    const double rateScale = (baked.sampleRate > 0u)
+                                 ? (static_cast<double>(effRate) / static_cast<double>(baked.sampleRate))
+                                 : 1.0;
     const int baseOffset = (item.options.trimStart && baked.untrimmedLoopStart > 0u)
                                ? static_cast<int>(baked.untrimmedLoopStart)
                                : 0;
+    const int mappedSmp = baseOffset + static_cast<int>(std::lround(smp * rateScale));
     const bool locked = loopLockBtn_ && loopLockBtn_->isChecked();
     const int absSmp = locked
-                           ? std::clamp(baseOffset + smp, 1, loopEndSpin_->maximum())
-                           : std::clamp(std::max(baseOffset + smp, loopStartSpin_->value() + 8),
+                           ? std::clamp(mappedSmp, 1, loopEndSpin_->maximum())
+                           : std::clamp(std::max(mappedSmp, loopStartSpin_->value() + 8),
                                         0, loopEndSpin_->maximum());
     applyLoopEndChange(absSmp);
   };
@@ -764,8 +809,6 @@ void FmToSampleDialog::buildUi() {
   loopStartSpin_->setSuffix(QStringLiteral(" smp"));
   loopStartSpin_->setMinimumWidth(90);
 
-  loopLockBtn_ = new FmLoopLockButton(theme_, fmPage);
-
   trimBeforeCheck_ = new QCheckBox(locText("fm2smp.trimBefore"), fmPage);
   trimAfterCheck_ = new QCheckBox(locText("fm2smp.trimAfter"), fmPage);
   trimAfterCheck_->setChecked(true);
@@ -788,6 +831,8 @@ void FmToSampleDialog::buildUi() {
   loopEndSpin_->setSpecialValueText(locText("fm2smp.loopEndAuto"));
   loopEndSpin_->setMinimumWidth(90);
 
+  loopLockBtn_ = new FmLoopLockButton(theme_, loopStartSpin_, loopEndSpin_, fmPage);
+
   connect(loopStartSlider_, &QSlider::valueChanged, this, [this](int val) {
     applyLoopStartChange(val);
   });
@@ -800,10 +845,46 @@ void FmToSampleDialog::buildUi() {
   connect(loopEndSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int val) {
     applyLoopEndChange(val);
   });
-  connect(loopLockBtn_, &QPushButton::toggled, this, [this](bool) {
-    if (!syncLock_ && selectedIndex_ >= 0) {
-      lastLoopStart_ = loopStartSpin_->value();
-      lastLoopEnd_ = resolvedCurrentLoopEnd(selectedIndex_);
+  connect(loopLockBtn_, &QPushButton::toggled, this, [this](bool checked) {
+    if (!checked || syncLock_ || selectedIndex_ < 0 ||
+        selectedIndex_ >= static_cast<int>(plan_.items.size())) {
+      return;
+    }
+    const int curStart = loopStartSpin_->value();
+    const int curEnd = (loopEndSpin_->value() > 0)
+                           ? loopEndSpin_->value()
+                           : resolvedCurrentLoopEnd(selectedIndex_);
+    lockedLoopSpan_ = std::max(4, curEnd - curStart);
+    lastLoopStart_ = curStart;
+    lastLoopEnd_ = curStart + lockedLoopSpan_;
+    if (loopEndSpin_->value() == 0) {
+      const int maxSmp = std::max(loopEndSpin_->maximum(), lastLoopEnd_);
+      sliderMaxSamples_ = std::max(sliderMaxSamples_, maxSmp);
+      if (loopStartSlider_->maximum() != sliderMaxSamples_) {
+        QSignalBlocker b1(loopStartSlider_);
+        QSignalBlocker b2(loopStartSpin_);
+        QSignalBlocker b3(loopEndSlider_);
+        QSignalBlocker b4(loopEndSpin_);
+        loopStartSlider_->setRange(0, sliderMaxSamples_);
+        loopStartSpin_->setRange(0, sliderMaxSamples_);
+        loopEndSlider_->setRange(0, sliderMaxSamples_);
+        loopEndSpin_->setRange(0, sliderMaxSamples_);
+      }
+      {
+        QSignalBlocker b1(loopEndSlider_);
+        QSignalBlocker b2(loopEndSpin_);
+        loopEndSlider_->setValue(lastLoopEnd_);
+        loopEndSpin_->setValue(lastLoopEnd_);
+      }
+      auto& item = plan_.items[static_cast<std::size_t>(selectedIndex_)];
+      if (item.sourceKind == GenesisInstrumentSourceKind::Fm) {
+        const unsigned effRate = std::clamp<unsigned>(
+            item.options.sampleRate / static_cast<unsigned>(std::max(1, item.options.decimationFactor)),
+            4000u, 48000u);
+        item.options.loopEndSamples = lastLoopEnd_;
+        item.options.loopEndMs =
+            (static_cast<double>(lastLoopEnd_) / static_cast<double>(effRate)) * 1000.0;
+      }
     }
   });
   connect(trimBeforeCheck_, &QCheckBox::toggled, this, [onAnyChange](bool) { onAnyChange(); });
@@ -818,7 +899,7 @@ void FmToSampleDialog::buildUi() {
   loopGrid->addWidget(startLabel, 0, 0);
   loopGrid->addWidget(loopStartSlider_, 0, 1);
   loopGrid->addWidget(loopStartSpin_, 0, 2);
-  loopGrid->addWidget(loopLockBtn_, 0, 3, 2, 1, Qt::AlignCenter);
+  loopGrid->addWidget(loopLockBtn_, 0, 3, 2, 1);
   loopGrid->addWidget(trimBeforeCheck_, 0, 4);
   loopGrid->addWidget(autoShortBtn_, 0, 5);
 
@@ -1208,11 +1289,13 @@ void FmToSampleDialog::updateTableRow(int index) {
 void FmToSampleDialog::selectItem(int index) {
   if (index < 0 || index >= static_cast<int>(plan_.items.size())) return;
   selectedIndex_ = index;
+  sliderMaxSamples_ = 0;
   {
     QSignalBlocker b(table_);
     table_->selectRow(index);
   }
   syncControlsFromItem(index);
+  lockedLoopSpan_ = std::max(4, lastLoopEnd_ - lastLoopStart_);
   updatePreviewAndInfo(index);
 }
 
@@ -1280,24 +1363,28 @@ void FmToSampleDialog::syncControlsFromItem(int index) {
   const bool isLoopedMode = (opt.loopMode != FmLoopMode::OneShot);
   const unsigned effRate = std::clamp<unsigned>(
       opt.sampleRate / static_cast<unsigned>(std::max(1, opt.decimationFactor)), 4000u, 48000u);
-  int maxSamples = 65536;
   int displayStart = opt.loopStartSamples >= 0
                          ? opt.loopStartSamples
                          : static_cast<int>(std::lround(std::max(0.0, opt.loopPositionMs) * 0.001 * effRate));
   int displayEnd = opt.loopEndSamples;
+  const int minCeiling = std::max(4096, static_cast<int>(std::lround(0.5 * static_cast<double>(effRate))));
+  int candidateMax = std::max({minCeiling, displayStart + 512, displayEnd + 512});
   if (index < static_cast<int>(cachedBakes_.size())) {
     const auto& baked = cachedBakes_[static_cast<std::size_t>(index)];
     if (baked.untrimmedTotalSamples > 32u) {
-      maxSamples = static_cast<int>(std::max<std::uint32_t>(baked.untrimmedTotalSamples, 2048u));
+      candidateMax = std::max(candidateMax, static_cast<int>(baked.untrimmedTotalSamples));
     }
     if (opt.loopStartSamples < 0 && baked.untrimmedTotalSamples > 0u) {
       displayStart = static_cast<int>(baked.untrimmedLoopStart);
+      candidateMax = std::max(candidateMax, displayStart + 512);
     }
   }
-  loopStartSlider_->setRange(0, maxSamples);
-  loopStartSpin_->setRange(0, maxSamples);
-  loopEndSlider_->setRange(0, maxSamples);
-  loopEndSpin_->setRange(0, maxSamples);
+  sliderMaxSamples_ = std::max(sliderMaxSamples_, candidateMax);
+  const int maxSamples = sliderMaxSamples_;
+  if (loopStartSlider_->maximum() != maxSamples) loopStartSlider_->setRange(0, maxSamples);
+  if (loopStartSpin_->maximum() != maxSamples) loopStartSpin_->setRange(0, maxSamples);
+  if (loopEndSlider_->maximum() != maxSamples) loopEndSlider_->setRange(0, maxSamples);
+  if (loopEndSpin_->maximum() != maxSamples) loopEndSpin_->setRange(0, maxSamples);
 
   loopStartSlider_->setEnabled(isLoopedMode);
   loopStartSpin_->setEnabled(isLoopedMode);
@@ -1316,6 +1403,9 @@ void FmToSampleDialog::syncControlsFromItem(int index) {
 
   lastLoopStart_ = loopStartSpin_->value();
   lastLoopEnd_ = (loopEndSpin_->value() > 0) ? loopEndSpin_->value() : resolvedCurrentLoopEnd(index);
+  if (!(loopLockBtn_ && loopLockBtn_->isChecked()) || lockedLoopSpan_ < 4) {
+    lockedLoopSpan_ = std::max(4, lastLoopEnd_ - lastLoopStart_);
+  }
 
   autoShortBtn_->setEnabled(true);
   autoLongBtn_->setEnabled(true);
@@ -1360,13 +1450,11 @@ void FmToSampleDialog::applyLoopStartChange(int newStart) {
   const int maxSmp = loopStartSpin_->maximum();
   newStart = std::clamp(newStart, 0, maxSmp);
   if (loopLockBtn_ && loopLockBtn_->isChecked()) {
-    const int oldStart = lastLoopStart_;
-    const int oldEnd = (loopEndSpin_->value() > 0)
-                           ? loopEndSpin_->value()
-                           : std::max(lastLoopEnd_, resolvedCurrentLoopEnd(selectedIndex_));
-    const int span = std::clamp(oldEnd - oldStart, 4, std::max(4, maxSmp));
+    const int span = std::clamp(lockedLoopSpan_ >= 4 ? lockedLoopSpan_ : (lastLoopEnd_ - lastLoopStart_),
+                                4, std::max(4, maxSmp));
+    lockedLoopSpan_ = span;
     newStart = std::clamp(newStart, 0, std::max(0, maxSmp - span));
-    const int newEnd = std::clamp(newStart + span, 4, maxSmp);
+    const int newEnd = newStart + span;
     {
       QSignalBlocker b1(loopStartSlider_);
       QSignalBlocker b2(loopStartSpin_);
@@ -1387,6 +1475,7 @@ void FmToSampleDialog::applyLoopStartChange(int newStart) {
       loopStartSpin_->setValue(newStart);
     }
     lastLoopStart_ = newStart;
+    lockedLoopSpan_ = std::max(4, lastLoopEnd_ - lastLoopStart_);
   }
   readControlsIntoItem(selectedIndex_);
 }
@@ -1396,9 +1485,9 @@ void FmToSampleDialog::applyLoopEndChange(int newEnd) {
   const int maxSmp = loopEndSpin_->maximum();
   newEnd = std::clamp(newEnd, 0, maxSmp);
   if (loopLockBtn_ && loopLockBtn_->isChecked() && newEnd > 0) {
-    const int oldStart = lastLoopStart_;
-    const int oldEnd = (lastLoopEnd_ > oldStart) ? lastLoopEnd_ : resolvedCurrentLoopEnd(selectedIndex_);
-    const int span = std::clamp(oldEnd - oldStart, 4, std::max(4, maxSmp));
+    const int span = std::clamp(lockedLoopSpan_ >= 4 ? lockedLoopSpan_ : (lastLoopEnd_ - lastLoopStart_),
+                                4, std::max(4, maxSmp));
+    lockedLoopSpan_ = span;
     newEnd = std::clamp(newEnd, span, maxSmp);
     const int newStart = newEnd - span;
     {
@@ -1421,6 +1510,7 @@ void FmToSampleDialog::applyLoopEndChange(int newEnd) {
       loopEndSpin_->setValue(newEnd);
     }
     lastLoopEnd_ = (newEnd > 0) ? newEnd : resolvedCurrentLoopEnd(selectedIndex_);
+    lockedLoopSpan_ = std::max(4, lastLoopEnd_ - lastLoopStart_);
   }
   readControlsIntoItem(selectedIndex_);
 }
@@ -1473,6 +1563,7 @@ void FmToSampleDialog::readControlsIntoItem(int index) {
     if (opt.loopEndSamples > 0) {
       opt.loopEndSamples = static_cast<std::int32_t>(std::lround(opt.loopEndSamples * ratio));
     }
+    sliderMaxSamples_ = 0;
   }
   opt.loopPositionMs = (static_cast<double>(std::max(0, opt.loopStartSamples)) / static_cast<double>(newEffRate)) * 1000.0;
   opt.loopEndMs = opt.loopEndSamples > 0
@@ -1490,6 +1581,9 @@ void FmToSampleDialog::readControlsIntoItem(int index) {
 
   rebakeItem(index);
   syncControlsFromItem(index);
+  if (newEffRate != oldEffRate) {
+    lockedLoopSpan_ = std::max(4, lastLoopEnd_ - lastLoopStart_);
+  }
   updateRamSummary();
   updatePreviewAndInfo(index);
 }
@@ -1620,7 +1714,11 @@ void FmToSampleDialog::applyPresetToAll() {
     item.options = recommendFmBakeOptions(voice.fm, item.suggestedRootKey, plan_.targetDriverId, preset);
   }
   rebakeAll();
-  if (selectedIndex_ >= 0) syncControlsFromItem(selectedIndex_);
+  sliderMaxSamples_ = 0;
+  if (selectedIndex_ >= 0) {
+    syncControlsFromItem(selectedIndex_);
+    lockedLoopSpan_ = std::max(4, lastLoopEnd_ - lastLoopStart_);
+  }
 }
 
 void FmToSampleDialog::onAutoFindLoop(FmAutoLoopKind kind) {
@@ -1654,6 +1752,7 @@ void FmToSampleDialog::onAutoFindLoop(FmAutoLoopKind kind) {
   }
   rebakeItem(selectedIndex_);
   syncControlsFromItem(selectedIndex_);
+  lockedLoopSpan_ = std::max(4, lastLoopEnd_ - lastLoopStart_);
   updateRamSummary();
   updatePreviewAndInfo(selectedIndex_);
   if (!res.summary.empty()) {
@@ -1664,7 +1763,11 @@ void FmToSampleDialog::onAutoFindLoop(FmAutoLoopKind kind) {
 void FmToSampleDialog::onAutoFitRam() {
   autoFitFmBakePlanToBudget(sourceBank_, plan_);
   rebakeAll();
-  if (selectedIndex_ >= 0) syncControlsFromItem(selectedIndex_);
+  sliderMaxSamples_ = 0;
+  if (selectedIndex_ >= 0) {
+    syncControlsFromItem(selectedIndex_);
+    lockedLoopSpan_ = std::max(4, lastLoopEnd_ - lastLoopStart_);
+  }
 }
 
 void FmToSampleDialog::onApplyClicked() {
@@ -1691,6 +1794,79 @@ QString FmToSampleDialog::summary() const {
       .arg(totalBrr)
       .arg(totalSpu)
       .arg(selectedIndex_);
+}
+
+bool FmToSampleDialog::runLoopLockSelfTest(std::string* outReport) {
+  auto fail = [&](const std::string& msg) {
+    if (outReport != nullptr) *outReport = "FAIL: " + msg;
+    return false;
+  };
+  int fmIdx = -1;
+  for (int i = 0; i < static_cast<int>(plan_.items.size()); ++i) {
+    if (plan_.items[static_cast<std::size_t>(i)].sourceKind == GenesisInstrumentSourceKind::Fm) {
+      fmIdx = i;
+      break;
+    }
+  }
+  if (fmIdx < 0) return fail("no FM item in dialog");
+  selectItem(fmIdx);
+
+  // 1. Default preset on sustained FM must pick Short Loop + auto-short-loop bounds.
+  const auto& firstOpt = plan_.items[static_cast<std::size_t>(fmIdx)].options;
+  if (firstOpt.loopMode != FmLoopMode::AttackPlusShortLoop) {
+    return fail("default preset did not pick AttackPlusShortLoop");
+  }
+  if (firstOpt.loopStartSamples < 0 || firstOpt.loopEndSamples <= firstOpt.loopStartSamples) {
+    return fail("default preset did not populate auto short loop bounds");
+  }
+
+  // 2. Unlocked explicit bounds: 4000..4500 (span = 500).
+  loopLockBtn_->setChecked(false);
+  loopStartSlider_->setValue(4000);
+  loopEndSlider_->setValue(4500);
+  const int maxBefore = loopStartSlider_->maximum();
+
+  // 3. Locked start move by -553 samples: end must move by exact -553, range must not shrink.
+  loopLockBtn_->setChecked(true);
+  loopStartSlider_->setValue(4000 - 553);
+  if (loopStartSpin_->value() != 3447 || loopEndSpin_->value() != 3947) {
+    return fail("locked start -553 expected 3447..3947, got " +
+                std::to_string(loopStartSpin_->value()) + ".." +
+                std::to_string(loopEndSpin_->value()));
+  }
+  if (loopStartSlider_->maximum() != maxBefore || loopEndSlider_->maximum() != maxBefore) {
+    return fail("slider range changed during locked start drag");
+  }
+
+  // 4. Locked end move by +211 samples: start must move by exact +211.
+  loopEndSlider_->setValue(3947 + 211);
+  if (loopStartSpin_->value() != 3658 || loopEndSpin_->value() != 4158) {
+    return fail("locked end +211 expected 3658..4158, got " +
+                std::to_string(loopStartSpin_->value()) + ".." +
+                std::to_string(loopEndSpin_->value()));
+  }
+
+  // 5. Auto end materialization on lock + exact -553 move.
+  loopLockBtn_->setChecked(false);
+  loopEndSpin_->setValue(0);
+  const int s0 = loopStartSpin_->value();
+  loopLockBtn_->setChecked(true);
+  const int e0 = loopEndSpin_->value();
+  if (e0 <= s0) {
+    return fail("locking with Auto end did not materialize numeric loop end");
+  }
+  loopStartSlider_->setValue(s0 - 553);
+  if (loopStartSpin_->value() != s0 - 553 || loopEndSpin_->value() != e0 - 553) {
+    return fail("locked auto-materialized start -553 expected " +
+                std::to_string(s0 - 553) + ".." + std::to_string(e0 - 553) + ", got " +
+                std::to_string(loopStartSpin_->value()) + ".." +
+                std::to_string(loopEndSpin_->value()));
+  }
+
+  if (outReport != nullptr) {
+    *outReport = "PASS (default short loop, exact -553/+211 delta, auto-end materialize, stable range)";
+  }
+  return true;
 }
 
 void FmToSampleDialog::mousePressEvent(QMouseEvent* event) {
