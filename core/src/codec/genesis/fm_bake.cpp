@@ -58,6 +58,38 @@ void ensureNonZeroAdsr(play::AkaoArticulation& art) noexcept {
   }
 }
 
+void fillPsgLfsrNoise(std::vector<std::int16_t>& pcm, int len, bool periodic, std::int16_t amp) {
+  std::uint16_t lfsr = 0x8000u;
+  if (!periodic) {
+    // Advance past the sparse 0x8000 warmup transient so white noise starts balanced (~50/50)
+    // instead of sparse pulses that sound like short/periodic noise.
+    for (int i = 0; i < 1024; ++i) {
+      const std::uint16_t bit = ((lfsr >> 0) ^ (lfsr >> 3)) & 1u;
+      lfsr = static_cast<std::uint16_t>((lfsr >> 1) | (bit << 15));
+    }
+  }
+  pcm.resize(static_cast<std::size_t>(len));
+  for (int s = 0; s < len; ++s) {
+    const std::uint16_t bit = periodic
+                                  ? (lfsr & 1u)
+                                  : (((lfsr >> 0) ^ (lfsr >> 3)) & 1u);
+    lfsr = static_cast<std::uint16_t>((lfsr >> 1) | (bit << 15));
+    pcm[static_cast<std::size_t>(s)] = (lfsr & 1u) ? amp : static_cast<std::int16_t>(-amp);
+  }
+}
+
+void computePsgNoiseRootPitch(unsigned rate, int& rootKeyOut, int& fineCentsOut) {
+  // Genesis PSG noise MIDI keys are encoded at shiftHz / 8 (matching genesis_import & genesis_renderer).
+  const double noteHz = static_cast<double>(std::max(1u, rate)) / 8.0;
+  const double unityFull = 69.0 + 12.0 * std::log2(std::max(1.0, noteHz) / 440.0);
+  int unityInt = static_cast<int>(std::lround(unityFull));
+  int fineCents = static_cast<int>(std::lround((static_cast<double>(unityInt) - unityFull) * 100.0));
+  while (fineCents > 50) { --unityInt; fineCents -= 100; }
+  while (fineCents < -50) { ++unityInt; fineCents += 100; }
+  rootKeyOut = std::clamp(unityInt, 12, 108);
+  fineCentsOut = fineCents;
+}
+
 void synthesizePsgPlaceholders(play::AkaoBank& bank) {
   const std::size_t rows = std::min(bank.articulations.size(), bank.genesisPatches.size());
   if (bank.sourcePcm.size() < bank.articulations.size()) {
@@ -83,23 +115,24 @@ void synthesizePsgPlaceholders(play::AkaoBank& bank) {
       art.storedRateHz = 16000;
       art.sourceBrrBytes = brrByteSize(32);
     } else if (voice.kind == config::GenesisVoiceKind::PsgNoise) {
-      // 128-sample deterministic LFSR white noise at 16 kHz (72 B BRR)
-      spcm.pcm.resize(128);
-      std::uint16_t lfsr = 0x8000u;
+      // Deterministic LFSR noise at 16 kHz: 128 samples for periodic metallic, 1024 for long white noise.
+      const bool periodic = (voice.psgNoiseControl & 4u) == 0u;
+      const int len = periodic ? 128 : 1024;
       constexpr std::int16_t kAmp = 14745;
-      for (std::size_t s = 0; s < 128; ++s) {
-        const std::uint16_t bit = ((lfsr >> 0) ^ (lfsr >> 3)) & 1u;
-        lfsr = static_cast<std::uint16_t>((lfsr >> 1) | (bit << 15));
-        spcm.pcm[s] = (lfsr & 1u) ? kAmp : static_cast<std::int16_t>(-kAmp);
-      }
+      fillPsgLfsrNoise(spcm.pcm, len, periodic, kAmp);
+      int rootKey = 95;
+      int fineCents = 0;
+      computePsgNoiseRootPitch(16000u, rootKey, fineCents);
       spcm.sampleRate = 16000;
-      spcm.rootKey = 69;
+      spcm.rootKey = rootKey;
+      spcm.tuneCents = fineCents;
       spcm.looped = true;
       spcm.loopStart = 0;
-      spcm.loopEnd = 128;
-      art.unityKey = 69;
+      spcm.loopEnd = static_cast<std::uint32_t>(len);
+      art.unityKey = rootKey;
+      art.fineTuneCents = fineCents;
       art.storedRateHz = 16000;
-      art.sourceBrrBytes = brrByteSize(128);
+      art.sourceBrrBytes = brrByteSize(static_cast<std::size_t>(len));
     }
   }
 }
@@ -1881,7 +1914,15 @@ PsgBakeOptions recommendPsgBakeOptions(GenesisInstrumentSourceKind kind,
   } else {
     opt.periodicNoise = ((psgNoiseControl & 4u) == 0u);
     opt.sampleRate = 16000u;
-    opt.loopLengthSamples = (preset == FmConversionPreset::SnesAramSaver) ? 128 : 256;
+    if (opt.periodicNoise) {
+      opt.loopLengthSamples = (preset == FmConversionPreset::SnesAramSaver) ? 128 : 256;
+    } else if (preset == FmConversionPreset::SnesAramSaver) {
+      opt.loopLengthSamples = 1024;
+    } else if (preset == FmConversionPreset::SnesBalanced) {
+      opt.loopLengthSamples = 2048;
+    } else {
+      opt.loopLengthSamples = 4096;
+    }
     opt.noiseMode = PsgNoiseConvertMode::SampledLoopedNoise;
     opt.useHardwareNoiseGenerator = false;
     const unsigned nf = psgNoiseControl & 3u;
@@ -1894,7 +1935,7 @@ FmBakeResult bakePsgVoiceToSample(GenesisInstrumentSourceKind kind,
                                   const PsgBakeOptions& options) {
   FmBakeResult out;
   const unsigned rate = std::clamp<unsigned>(options.sampleRate, 4000u, 48000u);
-  const int alignedLen = std::max(16, ((std::clamp(options.loopLengthSamples, 16, 4096) + 15) / 16) * 16);
+  const int alignedLen = std::max(16, ((std::clamp(options.loopLengthSamples, 16, 16384) + 15) / 16) * 16);
   const double ampScale = std::clamp(options.gainPercent, 5, 100) * 0.01;
   const auto amp = static_cast<std::int16_t>(std::lround(ampScale * 26800.0));
 
@@ -1969,17 +2010,8 @@ FmBakeResult bakePsgVoiceToSample(GenesisInstrumentSourceKind kind,
     }
   } else {
     // Sampled / looped LFSR noise (SN76489-style 15-bit white or periodic metallic).
-    out.pcm.resize(static_cast<std::size_t>(alignedLen));
-    std::uint16_t lfsr = 0x8000u;
-    for (int s = 0; s < alignedLen; ++s) {
-      const std::uint16_t bit = options.periodicNoise
-                                    ? (lfsr & 1u)
-                                    : (((lfsr >> 0) ^ (lfsr >> 3)) & 1u);
-      lfsr = static_cast<std::uint16_t>((lfsr >> 1) | (bit << 15));
-      out.pcm[static_cast<std::size_t>(s)] = (lfsr & 1u) ? amp : static_cast<std::int16_t>(-amp);
-    }
-    out.rootKey = 69;
-    out.fineTuneCents = 0;
+    fillPsgLfsrNoise(out.pcm, alignedLen, options.periodicNoise, amp);
+    computePsgNoiseRootPitch(rate, out.rootKey, out.fineTuneCents);
     out.looped = true;
     out.loopStart = 0;
     out.loopEnd = static_cast<std::uint32_t>(alignedLen);
@@ -2175,6 +2207,11 @@ GenesisBankBakePlan buildDefaultFmBakePlan(const play::AkaoBank& bank,
       const auto found = psgNoiseGroupByCtrl.find(voice.psgNoiseControl);
       if (found != psgNoiseGroupByCtrl.end()) {
         plan.items[static_cast<std::size_t>(found->second)].duplicateRowIndices.push_back(i);
+        const auto pit = pitchesByRow.find(i);
+        if (pit != pitchesByRow.end()) {
+          auto& gp = groupPitches[static_cast<std::size_t>(found->second)];
+          gp.insert(gp.end(), pit->second.begin(), pit->second.end());
+        }
         continue;
       }
       psgNoiseGroupByCtrl[voice.psgNoiseControl] = static_cast<int>(plan.items.size());
@@ -2188,13 +2225,22 @@ GenesisBankBakePlan buildDefaultFmBakePlan(const play::AkaoBank& bank,
       item.psgOptions = recommendPsgBakeOptions(item.sourceKind, voice.psgNoiseControl,
                                                 targetDriverId, preset);
       plan.items.push_back(std::move(item));
-      groupPitches.emplace_back();
+      const auto pit = pitchesByRow.find(i);
+      groupPitches.push_back(pit != pitchesByRow.end() ? pit->second : std::vector<int>{});
     }
   }
 
   // Analyze & recommend options for each unique FM group using the merged pitch range.
   for (std::size_t k = 0; k < plan.items.size(); ++k) {
     auto& item = plan.items[k];
+    if (item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
+      if (k < groupPitches.size() && !groupPitches[k].empty()) {
+        std::vector<int> sorted = groupPitches[k];
+        std::sort(sorted.begin(), sorted.end());
+        item.suggestedRootKey = std::clamp(sorted[sorted.size() / 2u], 36, 115);
+      }
+      continue;
+    }
     if (item.sourceKind != GenesisInstrumentSourceKind::Fm) continue;
     int rootKey = bank.articulations[item.rowIndex].unityKey;
     if (k < groupPitches.size() && !groupPitches[k].empty()) {
@@ -2239,7 +2285,18 @@ std::uint32_t autoFitFmBakePlanToBudget(const play::AkaoBank& bank,
     bool changed = false;
 
     if (item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
-      if (item.psgOptions.loopLengthSamples > 64) {
+      if (!item.psgOptions.periodicNoise) {
+        if (item.psgOptions.loopLengthSamples > 2048) {
+          item.psgOptions.loopLengthSamples = 2048;
+          changed = true;
+        } else if (item.psgOptions.loopLengthSamples > 1024) {
+          item.psgOptions.loopLengthSamples = 1024;
+          changed = true;
+        } else if (item.psgOptions.loopLengthSamples > 512) {
+          item.psgOptions.loopLengthSamples = 512;
+          changed = true;
+        }
+      } else if (item.psgOptions.loopLengthSamples > 64) {
         item.psgOptions.loopLengthSamples = item.psgOptions.loopLengthSamples > 128 ? 128 : 64;
         changed = true;
       }

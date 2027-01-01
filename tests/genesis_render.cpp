@@ -2930,9 +2930,34 @@ void testFmToSampleAdvancedModes() {
     PsgBakeOptions nOpt = recommendPsgBakeOptions(
         GenesisInstrumentSourceKind::PsgNoise, 4, "ct", FmConversionPreset::SnesAramSaver);
     nOpt.noiseMode = PsgNoiseConvertMode::SampledLoopedNoise;
+    check(!nOpt.periodicNoise && nOpt.loopLengthSamples == 1024,
+          "PSG white noise SnesAramSaver defaults to 1024-sample loop");
+    const PsgBakeOptions nBal = recommendPsgBakeOptions(
+        GenesisInstrumentSourceKind::PsgNoise, 4, "ct", FmConversionPreset::SnesBalanced);
+    check(!nBal.periodicNoise && nBal.loopLengthSamples == 2048,
+          "PSG white noise SnesBalanced defaults to 2048-sample loop");
+    const PsgBakeOptions nHq = recommendPsgBakeOptions(
+        GenesisInstrumentSourceKind::PsgNoise, 4, "ff7", FmConversionPreset::Ps1SpuQuality);
+    check(!nHq.periodicNoise && nHq.loopLengthSamples == 4096,
+          "PSG white noise Ps1SpuQuality defaults to 4096-sample loop");
+
     const FmBakeResult nSampled = bakePsgVoiceToSample(GenesisInstrumentSourceKind::PsgNoise, nOpt);
-    check(nSampled.looped && nSampled.pcm.size() == 128u && !nSampled.usesHardwareNoise,
-          "PSG Noise SampledLoopedNoise bakes to 128-sample LFSR loop");
+    std::size_t posCount = 0;
+    for (std::int16_t s : nSampled.pcm) {
+      if (s > 0) ++posCount;
+    }
+    const double posFrac = nSampled.pcm.empty()
+                               ? 0.0
+                               : static_cast<double>(posCount) / static_cast<double>(nSampled.pcm.size());
+    check(nSampled.looped && nSampled.pcm.size() == 1024u && !nSampled.usesHardwareNoise &&
+              nSampled.rootKey == 95 && posFrac >= 0.40 && posFrac <= 0.60,
+          "PSG Noise SampledLoopedNoise bakes balanced 1024-sample white LFSR loop at rootKey 95");
+
+    PsgBakeOptions nPerOpt = recommendPsgBakeOptions(
+        GenesisInstrumentSourceKind::PsgNoise, 0, "ct", FmConversionPreset::SnesAramSaver);
+    const FmBakeResult nPer = bakePsgVoiceToSample(GenesisInstrumentSourceKind::PsgNoise, nPerOpt);
+    check(nPerOpt.periodicNoise && nPer.looped && nPer.pcm.size() == 128u && !nPer.usesHardwareNoise,
+          "PSG periodic noise SnesAramSaver bakes to 128-sample loop");
 
     nOpt.noiseMode = PsgNoiseConvertMode::ToneSample;
     nOpt.loopLengthSamples = 32;

@@ -12072,6 +12072,42 @@ void MainWindow::openRecentSongEntry(const akseq::config::Settings::RecentSongEn
     if (!ok && !err.isEmpty()) {
       statusBar()->showMessage(uiText("status.load.failed", {{"detail", err.toStdString()}}));
     }
+  } else if (entry.kind == "genesis") {
+    const QString path = akseq::ui::pathText(sourcePath);
+    std::vector<std::uint8_t> rom;
+    if (!akseq::play::readFileBytes(sourcePath, rom) || rom.empty()) {
+      statusBar()->showMessage(
+          uiText("status.load.failed", {{"detail", "cannot read " + entry.sourcePath}}));
+      return;
+    }
+    songFolderFilePath_ = path;
+    bool ok = false;
+    if (const auto sor = akseq::codec::genesis::detectSorGame(rom)) {
+      ok = loadSorDriverSound(rom, static_cast<int>(*sor), entry.songIndex, path, &err);
+    } else if (akseq::codec::genesis::isChaotixRom(rom)) {
+      ok = loadChaotixDriverSound(rom, entry.songIndex, path, &err);
+    } else if (akseq::codec::genesis::isSonic2Rom(rom)) {
+      ok = loadSonic2DriverSound(rom, entry.songIndex, path, &err);
+    } else if (akseq::codec::genesis::isSonic3Rom(rom)) {
+      ok = loadSonic3DriverSound(rom, entry.songIndex, path, &err);
+    } else if (akseq::codec::genesis::isSonic1Rom(rom)) {
+      ok = loadSonic1DriverSound(rom, entry.songIndex, path, &err);
+    } else {
+      err = QStringLiteral("Genesis ROM: unsupported or unrecognized sound driver");
+    }
+    if (!ok && !err.isEmpty()) {
+      statusBar()->showMessage(uiText("status.load.failed", {{"detail", err.toStdString()}}));
+    }
+  } else if (entry.kind == "segacd") {
+    const QString path = akseq::ui::pathText(sourcePath);
+    songFolderFilePath_ = path;
+    const bool ok = ((entry.songIndex & kSonicCdFmSourceFlag) != 0)
+                        ? loadSonicCdFmSound(sourcePath, entry.songIndex & 0xFF, path, &err)
+                        : loadSonicCdPcmSound(sourcePath, (entry.songIndex >> 8) & 0xFF,
+                                              entry.songIndex & 0xFF, path, &err);
+    if (!ok && !err.isEmpty()) {
+      statusBar()->showMessage(uiText("status.load.failed", {{"detail", err.toStdString()}}));
+    }
   }
 }
 
@@ -40146,7 +40182,14 @@ bool MainWindow::openItModule(std::vector<std::uint8_t>& bytes, QString* error, 
     return false;
   }
 
-  return adoptImportedSong(imported, bytes, error, path, label, formatTag);
+  const bool ok = adoptImportedSong(imported, bytes, error, path, label, formatTag);
+  if (ok) {
+    const akseq::config::Settings::RecentSongEntry entry{
+        "file", -1, akseq::ui::songPathString(path), currentSongLabel()};
+    noteRecentSongRecord(entry);
+    recordRecentSong(entry);
+  }
+  return ok;
 }
 
 bool MainWindow::adoptImportedSong(
@@ -40256,8 +40299,16 @@ bool MainWindow::loadSonic1DriverSound(const std::vector<std::uint8_t>& rom, int
     return false;
   }
   std::vector<std::uint8_t> bytes = rom;
-  return adoptImportedSong(imported, bytes, error, path, QFileInfo(path).fileName(),
-                           music ? QStringLiteral("genesis-driver") : QStringLiteral("genesis-driver-sfx"));
+  const bool ok = adoptImportedSong(imported, bytes, error, path, QFileInfo(path).fileName(),
+                                    music ? QStringLiteral("genesis-driver")
+                                          : QStringLiteral("genesis-driver-sfx"));
+  if (ok) {
+    const akseq::config::Settings::RecentSongEntry entry{
+        "genesis", soundId, akseq::ui::songPathString(path), currentSongLabel()};
+    noteRecentSongRecord(entry);
+    recordRecentSong(entry);
+  }
+  return ok;
 }
 
 bool MainWindow::loadSonic2DriverSound(const std::vector<std::uint8_t>& rom, int soundId,
@@ -40273,8 +40324,16 @@ bool MainWindow::loadSonic2DriverSound(const std::vector<std::uint8_t>& rom, int
     return false;
   }
   std::vector<std::uint8_t> bytes = rom;
-  return adoptImportedSong(imported, bytes, error, path, QFileInfo(path).fileName(),
-                           music ? QStringLiteral("genesis-driver") : QStringLiteral("genesis-driver-sfx"));
+  const bool ok = adoptImportedSong(imported, bytes, error, path, QFileInfo(path).fileName(),
+                                    music ? QStringLiteral("genesis-driver")
+                                          : QStringLiteral("genesis-driver-sfx"));
+  if (ok) {
+    const akseq::config::Settings::RecentSongEntry entry{
+        "genesis", soundId, akseq::ui::songPathString(path), currentSongLabel()};
+    noteRecentSongRecord(entry);
+    recordRecentSong(entry);
+  }
+  return ok;
 }
 
 bool MainWindow::openSonic2Rom(const QString& path, QString* error) {
@@ -40357,8 +40416,16 @@ bool MainWindow::loadSonic3DriverSound(const std::vector<std::uint8_t>& rom, int
     return false;
   }
   std::vector<std::uint8_t> bytes = rom;
-  return adoptImportedSong(imported, bytes, error, path, QFileInfo(path).fileName(),
-                           music ? QStringLiteral("genesis-driver") : QStringLiteral("genesis-driver-sfx"));
+  const bool ok = adoptImportedSong(imported, bytes, error, path, QFileInfo(path).fileName(),
+                                    music ? QStringLiteral("genesis-driver")
+                                          : QStringLiteral("genesis-driver-sfx"));
+  if (ok) {
+    const akseq::config::Settings::RecentSongEntry entry{
+        "genesis", soundId, akseq::ui::songPathString(path), currentSongLabel()};
+    noteRecentSongRecord(entry);
+    recordRecentSong(entry);
+  }
+  return ok;
 }
 
 bool MainWindow::loadChaotixDriverSound(const std::vector<std::uint8_t>& rom, int soundId,
@@ -40374,8 +40441,16 @@ bool MainWindow::loadChaotixDriverSound(const std::vector<std::uint8_t>& rom, in
     return false;
   }
   std::vector<std::uint8_t> bytes = rom;
-  return adoptImportedSong(imported, bytes, error, path, QFileInfo(path).fileName(),
-                           music ? QStringLiteral("genesis-driver") : QStringLiteral("genesis-driver-sfx"));
+  const bool ok = adoptImportedSong(imported, bytes, error, path, QFileInfo(path).fileName(),
+                                    music ? QStringLiteral("genesis-driver")
+                                          : QStringLiteral("genesis-driver-sfx"));
+  if (ok) {
+    const akseq::config::Settings::RecentSongEntry entry{
+        "genesis", soundId, akseq::ui::songPathString(path), currentSongLabel()};
+    noteRecentSongRecord(entry);
+    recordRecentSong(entry);
+  }
+  return ok;
 }
 
 bool MainWindow::openSonic3Rom(const QString& path, QString* error) {
@@ -40537,9 +40612,16 @@ bool MainWindow::loadSorDriverSound(const std::vector<std::uint8_t>& rom, int ga
     return false;
   }
   std::vector<std::uint8_t> bytes = rom;
-  return adoptImportedSong(imported, bytes, error, path, QFileInfo(path).fileName(),
-                           music ? QStringLiteral("genesis-driver")
-                                 : QStringLiteral("genesis-driver-sfx"));
+  const bool ok = adoptImportedSong(imported, bytes, error, path, QFileInfo(path).fileName(),
+                                    music ? QStringLiteral("genesis-driver")
+                                          : QStringLiteral("genesis-driver-sfx"));
+  if (ok) {
+    const akseq::config::Settings::RecentSongEntry entry{
+        "genesis", soundId, akseq::ui::songPathString(path), currentSongLabel()};
+    noteRecentSongRecord(entry);
+    recordRecentSong(entry);
+  }
+  return ok;
 }
 
 bool MainWindow::openSorRom(const QString& path, QString* error) {
@@ -40641,9 +40723,17 @@ bool MainWindow::loadSonicCdPcmSound(const std::filesystem::path& isoPath, int b
     }
     return false;
   }
-  return adoptImportedSong(imported, bank, error, path, QFileInfo(path).fileName(),
-                           music ? QStringLiteral("genesis-driver")
-                                 : QStringLiteral("genesis-driver-sfx"));
+  const bool ok = adoptImportedSong(imported, bank, error, path, QFileInfo(path).fileName(),
+                                    music ? QStringLiteral("genesis-driver")
+                                          : QStringLiteral("genesis-driver-sfx"));
+  if (ok) {
+    const akseq::config::Settings::RecentSongEntry entry{
+        "segacd", ((bankIndex & 0xFF) << 8) | (soundId & 0xFF),
+        akseq::ui::songPathString(path), currentSongLabel()};
+    noteRecentSongRecord(entry);
+    recordRecentSong(entry);
+  }
+  return ok;
 }
 
 bool MainWindow::loadSonicCdFmSound(const std::filesystem::path& isoPath, int soundId,
@@ -40663,8 +40753,16 @@ bool MainWindow::loadSonicCdFmSound(const std::filesystem::path& isoPath, int so
     }
     return false;
   }
-  return adoptImportedSong(imported, mmd, error, path, QFileInfo(path).fileName(),
-                           QStringLiteral("genesis-driver-sfx"));
+  const bool ok = adoptImportedSong(imported, mmd, error, path, QFileInfo(path).fileName(),
+                                    QStringLiteral("genesis-driver-sfx"));
+  if (ok) {
+    const akseq::config::Settings::RecentSongEntry entry{
+        "segacd", kSonicCdFmSourceFlag | (soundId & 0xFF),
+        akseq::ui::songPathString(path), currentSongLabel()};
+    noteRecentSongRecord(entry);
+    recordRecentSong(entry);
+  }
+  return ok;
 }
 
 bool MainWindow::openSonicCdIso(const QString& path, QString* error) {

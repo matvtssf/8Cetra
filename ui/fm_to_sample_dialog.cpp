@@ -989,9 +989,13 @@ void FmToSampleDialog::buildUi() {
 #endif
     if (auditionConverted_) {
       const auto& item = plan_.items[static_cast<std::size_t>(selectedIndex_)];
-      const int key = item.sourceKind == GenesisInstrumentSourceKind::Fm
+      const bool useNoisePitch = item.sourceKind == GenesisInstrumentSourceKind::PsgNoise &&
+                                 item.psgOptions.noiseMode == PsgNoiseConvertMode::SampledLoopedNoise &&
+                                 !item.psgOptions.useHardwareNoiseGenerator;
+      const int key = (item.sourceKind == GenesisInstrumentSourceKind::Fm)
                           ? item.options.key
-                          : cachedBakes_[static_cast<std::size_t>(selectedIndex_)].rootKey;
+                          : (useNoisePitch ? item.suggestedRootKey
+                                           : cachedBakes_[static_cast<std::size_t>(selectedIndex_)].rootKey);
       auditionConverted_(cachedBakes_[static_cast<std::size_t>(selectedIndex_)], key);
     }
   });
@@ -1409,7 +1413,7 @@ void FmToSampleDialog::buildUi() {
 
   psgGrid->addWidget(new QLabel(locText("fm2smp.psg.loopLength"), psgBox), 4, 2);
   psgLoopLenSpin_ = new QSpinBox(psgBox);
-  psgLoopLenSpin_->setRange(16, 4096);
+  psgLoopLenSpin_->setRange(16, 16384);
   psgLoopLenSpin_->setSingleStep(16);
   psgLoopLenSpin_->setSuffix(QStringLiteral(" smp"));
   connect(psgLoopLenSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [onAnyChange](int) { onAnyChange(); });
@@ -1598,7 +1602,7 @@ void FmToSampleDialog::syncControlsFromItem(int index) {
     psgSampleRateCombo_->setEnabled(!hwNoise);
     setComboByUIntData(psgSampleRateCombo_, p.sampleRate);
     psgLoopLenSpin_->setEnabled(!hwNoise);
-    psgLoopLenSpin_->setValue(std::clamp(p.loopLengthSamples, 16, 4096));
+    psgLoopLenSpin_->setValue(std::clamp(p.loopLengthSamples, 16, 16384));
     psgGainSpin_->setEnabled(!hwNoise);
     psgGainSpin_->setValue(std::clamp(p.gainPercent, 5, 100));
     syncLock_ = false;
@@ -1792,6 +1796,7 @@ void FmToSampleDialog::readControlsIntoItem(int index) {
 #if AKSEQ_FM_PRESET_TRAINER
     const PsgBakeOptions prevPsg = p;
 #endif
+    const bool prevPeriodic = p.periodicNoise;
     if (item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
       p.noiseMode = static_cast<PsgNoiseConvertMode>(psgNoiseModeCombo_->currentData().toInt());
       p.useHardwareNoiseGenerator = psgHwNoiseCheck_->isChecked() ||
@@ -1803,6 +1808,13 @@ void FmToSampleDialog::readControlsIntoItem(int index) {
     p.toneWaveform = static_cast<PsgToneWaveform>(psgToneWaveCombo_->currentData().toInt());
     p.sampleRate = psgSampleRateCombo_->currentData().toUInt();
     p.loopLengthSamples = psgLoopLenSpin_->value();
+    if (item.sourceKind == GenesisInstrumentSourceKind::PsgNoise && prevPeriodic != p.periodicNoise) {
+      if (!p.periodicNoise && p.loopLengthSamples <= 256) {
+        p.loopLengthSamples = 1024;
+      } else if (p.periodicNoise && p.loopLengthSamples >= 1024) {
+        p.loopLengthSamples = 128;
+      }
+    }
     p.gainPercent = psgGainSpin_->value();
 #if AKSEQ_FM_PRESET_TRAINER
     if (prevPsg.noiseMode != p.noiseMode) recordTrainAction(index, QStringLiteral("psg_noise_mode"), psgNoiseModeString(p.noiseMode));
