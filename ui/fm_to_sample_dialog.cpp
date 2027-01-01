@@ -26,6 +26,7 @@
 #include <QStackedWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QTimer>
 #include <QVBoxLayout>
 #if AKSEQ_FM_PRESET_TRAINER
 #include <QCoreApplication>
@@ -770,12 +771,18 @@ void FmToSampleDialog::setPreviewSongCallback(PreviewSongFn cb) {
 }
 
 void FmToSampleDialog::stopSongPreview() {
+  if (previewRefreshTimer_ != nullptr) previewRefreshTimer_->stop();
   if (!songPreviewPlaying_) return;
   songPreviewPlaying_ = false;
   if (stopPreviewSong_) stopPreviewSong_();
   if (previewSongBtn_ != nullptr) {
     previewSongBtn_->setText(locText("modal.previewSong"));
   }
+}
+
+void FmToSampleDialog::scheduleSongPreviewRefresh() {
+  if (!songPreviewPlaying_ || !previewSong_ || previewRefreshTimer_ == nullptr) return;
+  previewRefreshTimer_->start(180);
 }
 
 void FmToSampleDialog::toggleSongPreview() {
@@ -1528,12 +1535,14 @@ void FmToSampleDialog::buildUi() {
     const int gIdx = chordAutoGroupCombo_->currentIndex();
     if (gIdx < 0 || gIdx >= static_cast<int>(plan_.chordGroups.size())) return;
     plan_.chordGroups[static_cast<std::size_t>(gIdx)].enabled = on;
+    scheduleSongPreviewRefresh();
   });
   connect(chordAutoStrategyCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
     const int gIdx = chordAutoGroupCombo_->currentIndex();
     if (gIdx < 0 || gIdx >= static_cast<int>(plan_.chordGroups.size())) return;
     plan_.chordGroups[static_cast<std::size_t>(gIdx)].strategy =
         static_cast<SequenceChordStrategy>(chordAutoStrategyCombo_->currentData().toInt());
+    scheduleSongPreviewRefresh();
   });
   syncChordAutoUi(plan_.chordGroups.empty() ? -1 : 0);
   right->addWidget(chordAutoGroup);
@@ -1551,6 +1560,12 @@ void FmToSampleDialog::buildUi() {
   footer->setSpacing(10);
   footerSummaryLabel_ = new QLabel(this);
   footer->addWidget(footerSummaryLabel_, 1);
+
+  previewRefreshTimer_ = new QTimer(this);
+  previewRefreshTimer_->setSingleShot(true);
+  connect(previewRefreshTimer_, &QTimer::timeout, this, [this]() {
+    if (songPreviewPlaying_ && previewSong_) previewSong_(plan_);
+  });
 
   previewSongBtn_ = new QPushButton(locText("modal.previewSong"), this);
   previewSongBtn_->setToolTip(locText("modal.previewSong.desc"));
@@ -1946,6 +1961,7 @@ void FmToSampleDialog::readControlsIntoItem(int index) {
     syncControlsFromItem(index);
     updateRamSummary();
     updatePreviewAndInfo(index);
+    scheduleSongPreviewRefresh();
     return;
   }
 
@@ -2047,6 +2063,7 @@ void FmToSampleDialog::readControlsIntoItem(int index) {
   }
   updateRamSummary();
   updatePreviewAndInfo(index);
+  scheduleSongPreviewRefresh();
 }
 
 void FmToSampleDialog::updatePreviewAndInfo(int index) {
@@ -2232,6 +2249,7 @@ void FmToSampleDialog::applyPresetToAll() {
     syncControlsFromItem(selectedIndex_);
     lockedLoopSpan_ = std::max(4, lastLoopEnd_ - lastLoopStart_);
   }
+  scheduleSongPreviewRefresh();
 #if AKSEQ_FM_PRESET_TRAINER
   if (trainPresetCheck_ && trainPresetCheck_->isChecked()) {
     resetTrainingBaseline(QStringLiteral("apply_preset"));
@@ -2282,6 +2300,7 @@ void FmToSampleDialog::onAutoFindLoop(FmAutoLoopKind kind) {
   if (!res.summary.empty()) {
     diagnosticLabel_->setText(QString::fromStdString(res.summary));
   }
+  scheduleSongPreviewRefresh();
 }
 
 void FmToSampleDialog::onAutoFitRam() {
@@ -2295,6 +2314,7 @@ void FmToSampleDialog::onAutoFitRam() {
     syncControlsFromItem(selectedIndex_);
     lockedLoopSpan_ = std::max(4, lastLoopEnd_ - lastLoopStart_);
   }
+  scheduleSongPreviewRefresh();
 }
 
 void FmToSampleDialog::onApplyClicked() {

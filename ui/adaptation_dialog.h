@@ -22,6 +22,7 @@ class QPushButton;
 class QSpinBox;
 class QTabWidget;
 class QTableWidget;
+class QTimer;
 
 namespace akseq::ui {
 
@@ -72,6 +73,7 @@ class AdaptationDialog : public QDialog {
   void onAcceptClicked();
   void stopSongPreview();
   void toggleSongPreview();
+  void scheduleSongPreviewRefresh();
 
   Theme theme_;
   akseq::hub::HubScore sourceScore_;
@@ -83,6 +85,7 @@ class AdaptationDialog : public QDialog {
   AuditionSampleFn auditionCallback_;
   PreviewSongFn previewSongCallback_;
   StopPreviewFn stopPreviewSongCallback_;
+  QTimer* previewRefreshTimer_ = nullptr;
   bool songPreviewPlaying_ = false;
 
   // Header & Summary

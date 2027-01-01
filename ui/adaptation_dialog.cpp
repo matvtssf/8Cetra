@@ -24,6 +24,7 @@
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWindow>
 
@@ -411,6 +412,15 @@ void AdaptationDialog::buildUi() {
   auto* footerRow = new QHBoxLayout();
   footerRow->setContentsMargins(0, 4, 0, 0);
   autoFitButton_ = new QPushButton(locText("adaptation.autoFit"), this);
+  previewRefreshTimer_ = new QTimer(this);
+  previewRefreshTimer_->setSingleShot(true);
+  connect(previewRefreshTimer_, &QTimer::timeout, this, [this]() {
+    if (songPreviewPlaying_ && previewSongCallback_) {
+      readOptionsFromControls();
+      previewSongCallback_(options_);
+    }
+  });
+
   previewSongBtn_ = new QPushButton(locText("modal.previewSong"), this);
   previewSongBtn_->setToolTip(locText("modal.previewSong.desc"));
   previewSongBtn_->setVisible(previewSongCallback_ != nullptr);
@@ -694,6 +704,7 @@ void AdaptationDialog::recomputePreview() {
     reportText += QStringLiteral("- %1\n").arg(QString::fromStdString(line));
   }
   reportView_->setPlainText(reportText);
+  scheduleSongPreviewRefresh();
 }
 
 void AdaptationDialog::applyRecommendedPreset() {
@@ -719,12 +730,18 @@ void AdaptationDialog::setPreviewSongCallback(PreviewSongFn callback) {
 }
 
 void AdaptationDialog::stopSongPreview() {
+  if (previewRefreshTimer_ != nullptr) previewRefreshTimer_->stop();
   if (!songPreviewPlaying_) return;
   songPreviewPlaying_ = false;
   if (stopPreviewSongCallback_) stopPreviewSongCallback_();
   if (previewSongBtn_ != nullptr) {
     previewSongBtn_->setText(locText("modal.previewSong"));
   }
+}
+
+void AdaptationDialog::scheduleSongPreviewRefresh() {
+  if (!songPreviewPlaying_ || !previewSongCallback_ || previewRefreshTimer_ == nullptr) return;
+  previewRefreshTimer_->start(150);
 }
 
 void AdaptationDialog::toggleSongPreview() {

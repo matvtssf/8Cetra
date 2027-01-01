@@ -57,6 +57,7 @@ class QLabel;
 class QScrollArea;
 class QShowEvent;
 class QSpinBox;
+class QTimer;
 class QToolButton;
 
 namespace akseq::edit {
@@ -696,6 +697,7 @@ class InstrumentMappingDialog : public QDialog {
   void setPreviewButton(QToolButton* button, bool playing);
   void stopSongPreview();
   void toggleSongPreview();
+  void scheduleSongPreviewRefresh();
   // The AKSEQ_MAP_PREVIEW_DEMO hook. Inert unless that variable is set; see the definition.
   void runPreviewDemo();
   // The AKSEQ_MAP_CANCEL_CHECK hook: exercise the accept path and the reject path on ONE dialog and print what
@@ -813,6 +815,7 @@ class InstrumentMappingDialog : public QDialog {
   // .cpp; that file casts it back where the type is complete.
   QToolButton* playingButton_ = nullptr;
   QPushButton* previewSongBtn_ = nullptr;
+  QTimer* previewRefreshTimer_ = nullptr;
   PreviewSongFn previewSongCallback_;
   StopPreviewFn stopPreviewSongCallback_;
   bool songPreviewPlaying_ = false;

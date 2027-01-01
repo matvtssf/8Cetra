@@ -32,6 +32,7 @@
 #include <chrono>
 #include <cstdio>
 #include <thread>
+#include <QTimer>
 #include <QByteArray>
 #include <QCheckBox>  // the mapper's "noise" checkbox on the source's noise row
 #include <QComboBox>
@@ -1746,7 +1747,15 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     if (targetBankOutput_) {
       connect(combo, qOverload<int>(&QComboBox::activated), this, [this, snesId](int) {
         const std::optional<int> chosen = chosenProgramFor(snesId);
-        if (chosen.has_value() && *chosen == kImportFromInput) performImportFromInput(snesId);
+        if (chosen.has_value() && *chosen == kImportFromInput) {
+          performImportFromInput(snesId);
+        } else {
+          scheduleSongPreviewRefresh();
+        }
+      });
+    } else {
+      connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+        scheduleSongPreviewRefresh();
       });
     }
     combos_[snesId] = combo;
@@ -1804,6 +1813,9 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     transposeRow->addWidget(stepColumn);
     connect(stepUp, &QToolButton::clicked, box, &QSpinBox::stepUp);
     connect(stepDown, &QToolButton::clicked, box, &QSpinBox::stepDown);
+    connect(box, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) {
+      scheduleSongPreviewRefresh();
+    });
 
     transpose_[snesId] = box;
     stepUp_[snesId] = stepUp;
@@ -1849,6 +1861,9 @@ InstrumentMappingDialog::InstrumentMappingDialog(
       noiseBox->setLayoutDirection(Qt::RightToLeft);
       noiseBox->setToolTip(QString::fromStdString(akseq::loc::tr("map.noiseFlag.hint")));
       noiseBoxes_[snesId] = noiseBox;
+      connect(noiseBox, &QCheckBox::toggled, this, [this](bool) {
+        scheduleSongPreviewRefresh();
+      });
       cellRow->addWidget(noiseBox, 0);
       grid->addWidget(cell, line, 3);
     } else {
@@ -1970,6 +1985,9 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     const int wanted = reverbBox->findData(reverbChoice_);
     if (wanted >= 0) reverbBox->setCurrentIndex(wanted);
     reverbBox_ = reverbBox;
+    connect(reverbBox_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+      scheduleSongPreviewRefresh();
+    });
     reverbRow->addWidget(reverbLabel, 0);
     reverbRow->addStretch(1);
     reverbRow->addWidget(reverbBox, 0);
@@ -2006,6 +2024,9 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     mergeTracksBox_->setStyleSheet(QStringLiteral("QCheckBox { background: transparent; }"));
     mergeTracksBox_->setChecked(mergeTracksDefault);
     mergeTracksBox_->setToolTip(QString::fromStdString(akseq::loc::tr("map.mergeTracks.desc")));
+    connect(mergeTracksBox_, &QCheckBox::toggled, this, [this](bool) {
+      scheduleSongPreviewRefresh();
+    });
     mergeRow->addWidget(mergeTracksBox_);
     col->addLayout(mergeRow);
   }
@@ -2029,6 +2050,9 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     consolidateBox_->setChecked(true);
     consolidateBox_->setToolTip(
         QString::fromStdString(akseq::loc::tr("map.consolidateTracks.desc", {{"budget", budget}})));
+    connect(consolidateBox_, &QCheckBox::toggled, this, [this](bool) {
+      scheduleSongPreviewRefresh();
+    });
     consolidateRow->addWidget(consolidateBox_);
     col->addLayout(consolidateRow);
   }
@@ -2057,6 +2081,15 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     });
     btnRow->addWidget(replaceBtn);
   }
+
+  previewRefreshTimer_ = new QTimer(this);
+  previewRefreshTimer_->setSingleShot(true);
+  connect(previewRefreshTimer_, &QTimer::timeout, this, [this]() {
+    if (songPreviewPlaying_ && previewSongCallback_) {
+      collectResult();
+      previewSongCallback_(result_);
+    }
+  });
 
   previewSongBtn_ = new QPushButton(QString::fromStdString(akseq::loc::tr("modal.previewSong")), this);
   previewSongBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("modal.previewSong.desc")));
@@ -2258,6 +2291,7 @@ void InstrumentMappingDialog::performImportFromInput(int snesId) {
       break;
     }
   }
+  scheduleSongPreviewRefresh();
 }
 
 std::vector<std::string> InstrumentMappingDialog::targetBankListingForCheck() const {
@@ -2351,12 +2385,18 @@ void InstrumentMappingDialog::setPreviewSongCallback(PreviewSongFn callback) {
 }
 
 void InstrumentMappingDialog::stopSongPreview() {
+  if (previewRefreshTimer_ != nullptr) previewRefreshTimer_->stop();
   if (!songPreviewPlaying_) return;
   songPreviewPlaying_ = false;
   if (stopPreviewSongCallback_) stopPreviewSongCallback_();
   if (previewSongBtn_ != nullptr) {
     previewSongBtn_->setText(QString::fromStdString(akseq::loc::tr("modal.previewSong")));
   }
+}
+
+void InstrumentMappingDialog::scheduleSongPreviewRefresh() {
+  if (!songPreviewPlaying_ || !previewSongCallback_ || previewRefreshTimer_ == nullptr) return;
+  previewRefreshTimer_->start(120);
 }
 
 void InstrumentMappingDialog::toggleSongPreview() {

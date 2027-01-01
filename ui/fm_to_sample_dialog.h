@@ -29,6 +29,7 @@ class QSlider;
 class QSpinBox;
 class QStackedWidget;
 class QTableWidget;
+class QTimer;
 
 namespace akseq::codec::akao {
 struct Sequence;
@@ -107,6 +108,7 @@ class FmToSampleDialog : public QDialog {
   void onApplyClicked();
   void stopSongPreview();
   void toggleSongPreview();
+  void scheduleSongPreviewRefresh();
   [[nodiscard]] int resolvedCurrentLoopEnd(int index) const;
   void applyLoopStartChange(int newStart);
   void applyLoopEndChange(int newEnd);
@@ -140,6 +142,7 @@ class FmToSampleDialog : public QDialog {
   StopAuditionFn stopAudition_;
   PreviewSongFn previewSong_;
   StopAuditionFn stopPreviewSong_;
+  QTimer* previewRefreshTimer_ = nullptr;
   bool songPreviewPlaying_ = false;
 
   // Header & toolbar

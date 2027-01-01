@@ -1616,6 +1616,14 @@ bool Playback::isSandboxPlaying() const {
   return true;
 }
 
+std::int32_t Playback::sandboxCurrentTick() const {
+  std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxPlayer_ != nullptr) {
+    return sandboxPlayer_->tickAtFrame(sandboxPlayer_->positionFrames());
+  }
+  return 0;
+}
+
 // THE SANDBOX PREVIEW'S VU STATE (the user, 2026-11-03: "Is there a way to make the VU meters play when a
 // song is previewing?"). See the declaration's note for why this is GUI-thread only and lock-free.
 //

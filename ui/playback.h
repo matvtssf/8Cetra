@@ -891,6 +891,7 @@ void triggerMetronomeClick(int sound);
   [[nodiscard]] const std::string& gcDocumentKeyForCheck() const noexcept { return gcDocumentKey_; }
   void stopSandbox();
   [[nodiscard]] bool isSandboxPlaying() const;
+  [[nodiscard]] std::int32_t sandboxCurrentTick() const;
   // THE SANDBOX PREVIEW'S METER STATE, for the transport's hardware channel strip (the user, 2026-11-03:
   // "Is there a way to make the VU meters play when a song is previewing?").
   //

@@ -20215,10 +20215,13 @@ void MainWindow::applyPreviewOutputTarget(
 void MainWindow::startModalSongPreview(
     const akseq::codec::akao::Sequence& previewSeq,
     const std::shared_ptr<const akseq::play::AkaoBank>& previewBank,
-    const std::string& targetDriverId) {
+    const std::string& targetDriverId,
+    bool preservePosition) {
+  const std::int32_t resumeTick =
+      (preservePosition && playback_.isSandboxPlaying()) ? playback_.sandboxCurrentTick() : 0;
   playback_.pause();
   playback_.stopAudition();
-  playback_.stopSandbox();
+  if (!preservePosition) playback_.stopSandbox();
   akseq::play::PlayerOptions options;
   options.sampleRate = playback_.audioSampleRate();
   options.bank = previewBank;
@@ -20232,6 +20235,7 @@ void MainWindow::startModalSongPreview(
   }
   akseq::ui::applySourcePitchPolicy(options, targetDriverId, driverId_);
   auto player = std::make_unique<akseq::play::Player>(previewSeq, options);
+  if (resumeTick > 0) player->seekToTick(resumeTick);
   playback_.playSandbox(std::move(player));
 }
 
@@ -37133,7 +37137,7 @@ std::unique_ptr<akseq::ui::InstrumentMappingDialog> MainWindow::buildTargetBankM
             }
           }
         }
-        startModalSongPreview(seqCopy, previewBank, targetId);
+        startModalSongPreview(seqCopy, previewBank, targetId, playback_.isSandboxPlaying());
       });
   dialog->setStopPreviewSongCallback([this]() { stopModalSongPreview(); });
   return dialog;
@@ -37294,7 +37298,7 @@ bool MainWindow::maybeAdaptHubForTarget(akseq::hub::HubScore& hubScore,
         const akseq::hub::PsxRealizeResult realized =
             akseq::hub::realizePsxSequence(adapted.score, realizeOpts);
         if (realized.ok) {
-          startModalSongPreview(realized.sequence, previewBank, target);
+          startModalSongPreview(realized.sequence, previewBank, target, playback_.isSandboxPlaying());
         }
       });
   dialog.setStopPreviewSongCallback([this]() { stopModalSongPreview(); });
@@ -37715,7 +37719,7 @@ void MainWindow::openFmToSampleDialog() {
         akseq::codec::akao::Sequence seqCopy = seq_;
         akseq::codec::genesis::applyFmBakePlanToSequence(seqCopy, *fmSource, previewPlan, baked.value);
         auto previewBank = std::make_shared<const akseq::play::AkaoBank>(std::move(baked.value.bank));
-        startModalSongPreview(seqCopy, previewBank, target);
+        startModalSongPreview(seqCopy, previewBank, target, playback_.isSandboxPlaying());
       });
   dialog.setStopPreviewSongCallback([this]() { stopModalSongPreview(); });
 
@@ -39044,7 +39048,7 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
               akseq::codec::akao::Sequence seqCopy = seq_;
               akseq::codec::genesis::applyFmBakePlanToSequence(seqCopy, *sourceBank, previewPlan, baked.value);
               auto previewBank = std::make_shared<const akseq::play::AkaoBank>(std::move(baked.value.bank));
-              startModalSongPreview(seqCopy, previewBank, target);
+              startModalSongPreview(seqCopy, previewBank, target, playback_.isSandboxPlaying());
             });
         dialog.setStopPreviewSongCallback([this]() { stopModalSongPreview(); });
         if (dialog.exec() != QDialog::Accepted) {
