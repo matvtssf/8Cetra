@@ -967,7 +967,13 @@ FmPatchAnalysis analyzeFmPatchForSample(const config::FmPatch& patch,
         carrierDetuneDeltas.push_back(df);
       }
       const double dSec = chip::ym2612::decaySeconds(op.decayRate, op.sustainLevel, kc, op.rateScaling);
-      if (!(op.sustainLevel >= 12 && op.decayRate >= 12) && dSec > 0.25) {
+      // A carrier only has ultra-fast drum-like decay if it actually drops to near-silence
+      // (SL >= 14 with DR >= 20 and dSec in (0, 0.12s), or SR >= 20). SL == 0 holds full volume
+      // forever (dSec == 0.0) and is NEVER fast-decaying.
+      const bool carrierUltraFastDrop =
+          (op.sustainLevel >= 14 && op.decayRate >= 20 && dSec > 0.0 && dSec < 0.12) ||
+          (op.sustainRate >= 20);
+      if (!carrierUltraFastDrop) {
         allCarriersFastDecay = false;
       }
     } else if (active) {
@@ -980,6 +986,49 @@ FmPatchAnalysis analyzeFmPatchForSample(const config::FmPatch& patch,
 
   info.dominantCarrierOp = domOp;
   info.isPercussive = info.carrierCount > 0 && allCarriersFastDecay;
+  // Combine static operator rates with a fast 260 ms rendered-signal envelope & periodicity probe
+  // so sustained leads, organs, basses, and tonal plucks default to Short Loop while only genuine
+  // short transient drums/hits default to One-Shot.
+  if (info.carrierCount > 0) {
+    constexpr unsigned kProbeRate = 16000u;
+    double probePeak = 0.0;
+    const std::vector<float> probe =
+        renderFmFloatMono(patch, kProbeRate, 1, safeKey, {}, 0.26, 0.0, &probePeak);
+    if (!probe.empty() && probePeak > 1.0e-5) {
+      const std::size_t rmsWin = 160u;  // 10 ms
+      double earlyPeakRms = 0.0;
+      const std::size_t earlyLimit = std::min(probe.size(), static_cast<std::size_t>(1600u));
+      for (std::size_t pos = 0; pos + rmsWin <= earlyLimit; pos += rmsWin / 2u) {
+        earlyPeakRms = std::max(earlyPeakRms, windowRms(probe, pos, rmsWin));
+      }
+      const std::size_t tailStart = std::min(probe.size(), static_cast<std::size_t>(2560u));  // 160 ms
+      const std::size_t tailEnd = std::min(probe.size(), static_cast<std::size_t>(3840u));    // 240 ms
+      const double tailRms = (tailEnd > tailStart) ? windowRms(probe, tailStart, tailEnd - tailStart) : 0.0;
+      const double tailRatio = (earlyPeakRms > 1.0e-6) ? (tailRms / earlyPeakRms) : 0.0;
+
+      const double expectedPeriod = static_cast<double>(kProbeRate) / std::max(20.0, midiToHz(static_cast<double>(safeKey)));
+      const std::size_t corrStart = std::min(probe.size(), static_cast<std::size_t>(240u));  // 15 ms
+      const std::size_t corrWin = std::clamp<std::size_t>(
+          static_cast<std::size_t>(std::llround(expectedPeriod * 2.0)), 12u, 256u);
+      const std::size_t minLag = std::max<std::size_t>(4u, static_cast<std::size_t>(std::floor(expectedPeriod * 0.45)));
+      const std::size_t maxLagRaw = std::max<std::size_t>(minLag + 1u, static_cast<std::size_t>(std::ceil(expectedPeriod * 2.2)));
+      double bestCorr = 0.0;
+      if (corrStart + minLag + corrWin <= probe.size()) {
+        const std::size_t maxLag = std::min(maxLagRaw, probe.size() - corrStart - corrWin);
+        for (std::size_t lag = minLag; lag <= maxLag; ++lag) {
+          bestCorr = std::max(bestCorr, windowCorrelation(probe, corrStart, corrStart + lag, corrWin));
+        }
+      }
+
+      if (tailRatio >= 0.08) {
+        info.isPercussive = false;
+      } else if (tailRatio < 0.025 && (bestCorr < 0.72 || allCarriersFastDecay)) {
+        info.isPercussive = true;
+      } else {
+        info.isPercussive = false;
+      }
+    }
+  }
   info.estimatedModSettleMs = std::clamp(maxModSettleMs > 0.0 ? maxModSettleMs : 60.0, 20.0, 350.0);
 
   // Estimate beat frequency from carrier-vs-carrier or active detune spread.
@@ -1255,6 +1304,17 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
     return findBestLoopEnd(mono, startIdx, targetEnd, explicitSnapRad);
   };
 
+  const bool hasExactSampleBounds =
+      (options.loopStartSamples >= 0 && options.loopEndSamples > options.loopStartSamples);
+  auto applyExactSampleBounds = [&]() {
+    const std::size_t reqStart = static_cast<std::size_t>(options.loopStartSamples);
+    const std::size_t reqEnd = static_cast<std::size_t>(options.loopEndSamples);
+    const std::size_t reqSpan = std::max<std::size_t>(4u, reqEnd - reqStart);
+    loopStart = std::min(reqStart, mono.size() > reqSpan + 1u ? mono.size() - reqSpan - 1u : 0u);
+    loopEnd = std::min(mono.size() - 1u, loopStart + reqSpan);
+    looped = loopEnd > loopStart + 3u;
+  };
+
   if (options.loopMode == FmLoopMode::OneShot) {
     // Trim trailing silence below -60 dB.
     double maxAbs = 0.0;
@@ -1278,84 +1338,96 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
     untrimmedEnd = untrimmedTotal;
   } else if (options.loopMode == FmLoopMode::TrimmedSingleCycle ||
              options.loopMode == FmLoopMode::ShortLoopWithPhaseEnvelope) {
-    std::size_t startTarget = 0;
-    if (hasExplicitStart || options.loopPositionMs > 0.0) {
-      startTarget = resolveRequestedStart();
+    if (hasExactSampleBounds) {
+      applyExactSampleBounds();
     } else {
-      startTarget = std::min<std::size_t>(
-          mono.size() / 3u, static_cast<std::size_t>(std::llround(periodSamples * 2.0)));
+      std::size_t startTarget = 0;
+      if (hasExplicitStart || options.loopPositionMs > 0.0) {
+        startTarget = resolveRequestedStart();
+      } else {
+        startTarget = std::min<std::size_t>(
+            mono.size() / 3u, static_cast<std::size_t>(std::llround(periodSamples * 2.0)));
+      }
+      loopStart = findNearestRisingZeroCrossing(
+          mono, startTarget, static_cast<std::size_t>(std::ceil(periodSamples)));
+      if (hasExplicitEnd) {
+        loopEnd = resolveExplicitEnd(loopStart, true);
+      } else {
+        const std::size_t wantLen = std::max<std::size_t>(
+            4u, static_cast<std::size_t>(std::llround(periodSamples * static_cast<double>(cycles))));
+        const std::size_t searchRad = std::max<std::size_t>(
+            2u, static_cast<std::size_t>(std::llround(periodSamples * 0.15)));
+        loopEnd = findBestLoopEnd(mono, loopStart, loopStart + wantLen, searchRad);
+      }
+      looped = loopEnd > loopStart + 3u;
     }
-    loopStart = findNearestRisingZeroCrossing(
-        mono, startTarget, static_cast<std::size_t>(std::ceil(periodSamples)));
-    if (hasExplicitEnd) {
-      loopEnd = resolveExplicitEnd(loopStart, true);
-    } else {
-      const std::size_t wantLen = std::max<std::size_t>(
-          4u, static_cast<std::size_t>(std::llround(periodSamples * static_cast<double>(cycles))));
-      const std::size_t searchRad = std::max<std::size_t>(
-          2u, static_cast<std::size_t>(std::llround(periodSamples * 0.15)));
-      loopEnd = findBestLoopEnd(mono, loopStart, loopStart + wantLen, searchRad);
-    }
-    looped = loopEnd > loopStart + 3u;
   } else if (wantsPhaseRecord) {
-    const double maxMs = std::max(50.0, options.maxPhaseCycleMs);
-    loopStart = findNearestRisingZeroCrossing(
-        mono, resolveRequestedStart(), static_cast<std::size_t>(std::ceil(periodSamples)));
-    if (hasExplicitEnd) {
-      loopEnd = resolveExplicitEnd(loopStart, false);
-    } else if (analysis.estimatedPhaseCycleMs > maxMs) {
-      result.notes.push_back("Detune phase cycle (~" +
-                             std::to_string(static_cast<int>(std::lround(analysis.estimatedPhaseCycleMs))) +
-                             " ms) exceeded ceiling (" + std::to_string(static_cast<int>(std::lround(maxMs))) +
-                             " ms); clamped to short loop");
-      const std::size_t wantLen = std::max<std::size_t>(
-          4u, static_cast<std::size_t>(std::llround(periodSamples * static_cast<double>(cycles))));
-      loopEnd = findBestLoopEnd(mono, loopStart, loopStart + wantLen,
-                                std::max<std::size_t>(2u, static_cast<std::size_t>(std::llround(periodSamples * 0.15))));
+    if (hasExactSampleBounds) {
+      applyExactSampleBounds();
     } else {
-      const double targetMs = (analysis.estimatedPhaseCycleMs > 0.0)
-                                  ? std::min(analysis.estimatedPhaseCycleMs, maxMs)
-                                  : std::min(220.0, maxMs);
-      const std::size_t maxSamples = static_cast<std::size_t>(std::llround(maxMs * 0.001 * effRate));
-      const std::size_t wantEnd = std::min(mono.size() - 1u,
-                                           loopStart + std::min(maxSamples,
-                                                                static_cast<std::size_t>(std::llround(targetMs * 0.001 * effRate))));
-      // Snap to nearest whole fundamental period for pitch-locked seamless beating loop.
-      const double approxPeriods = std::max(1.0, std::round(static_cast<double>(wantEnd - loopStart) / std::max(1.0, periodSamples)));
-      const std::size_t snappedEnd = std::min(mono.size() - 1u,
-                                              loopStart + static_cast<std::size_t>(std::llround(approxPeriods * periodSamples)));
-      const std::size_t rad = std::max<std::size_t>(4u, static_cast<std::size_t>(std::llround(periodSamples * 0.35)));
-      loopEnd = findBestLoopEnd(mono, loopStart, snappedEnd, rad);
+      const double maxMs = std::max(50.0, options.maxPhaseCycleMs);
+      loopStart = findNearestRisingZeroCrossing(
+          mono, resolveRequestedStart(), static_cast<std::size_t>(std::ceil(periodSamples)));
+      if (hasExplicitEnd) {
+        loopEnd = resolveExplicitEnd(loopStart, false);
+      } else if (analysis.estimatedPhaseCycleMs > maxMs) {
+        result.notes.push_back("Detune phase cycle (~" +
+                               std::to_string(static_cast<int>(std::lround(analysis.estimatedPhaseCycleMs))) +
+                               " ms) exceeded ceiling (" + std::to_string(static_cast<int>(std::lround(maxMs))) +
+                               " ms); clamped to short loop");
+        const std::size_t wantLen = std::max<std::size_t>(
+            4u, static_cast<std::size_t>(std::llround(periodSamples * static_cast<double>(cycles))));
+        loopEnd = findBestLoopEnd(mono, loopStart, loopStart + wantLen,
+                                  std::max<std::size_t>(2u, static_cast<std::size_t>(std::llround(periodSamples * 0.15))));
+      } else {
+        const double targetMs = (analysis.estimatedPhaseCycleMs > 0.0)
+                                    ? std::min(analysis.estimatedPhaseCycleMs, maxMs)
+                                    : std::min(220.0, maxMs);
+        const std::size_t maxSamples = static_cast<std::size_t>(std::llround(maxMs * 0.001 * effRate));
+        const std::size_t wantEnd = std::min(mono.size() - 1u,
+                                             loopStart + std::min(maxSamples,
+                                                                  static_cast<std::size_t>(std::llround(targetMs * 0.001 * effRate))));
+        // Snap to nearest whole fundamental period for pitch-locked seamless beating loop.
+        const double approxPeriods = std::max(1.0, std::round(static_cast<double>(wantEnd - loopStart) / std::max(1.0, periodSamples)));
+        const std::size_t snappedEnd = std::min(mono.size() - 1u,
+                                                loopStart + static_cast<std::size_t>(std::llround(approxPeriods * periodSamples)));
+        const std::size_t rad = std::max<std::size_t>(4u, static_cast<std::size_t>(std::llround(periodSamples * 0.35)));
+        loopEnd = findBestLoopEnd(mono, loopStart, snappedEnd, rad);
+      }
+      looped = loopEnd > loopStart + 3u;
     }
-    looped = loopEnd > loopStart + 3u;
   } else {
     // AttackPlusShortLoop / Short Loop (single note or chord).
-    loopStart = findNearestRisingZeroCrossing(
-        mono, resolveRequestedStart(), static_cast<std::size_t>(std::ceil(periodSamples)));
-    if (hasExplicitEnd) {
-      loopEnd = resolveExplicitEnd(loopStart, false);
+    if (hasExactSampleBounds) {
+      applyExactSampleBounds();
     } else {
-      std::size_t wantLen = std::max<std::size_t>(
-          4u, static_cast<std::size_t>(std::llround(periodSamples * static_cast<double>(cycles))));
-      if (isChord) {
-        // Measure multi-note beating period over the available tail window.
-        std::vector<std::int16_t> probePcm = floatToPcm16(
-            std::vector<float>(mono.begin() + static_cast<std::ptrdiff_t>(loopStart), mono.end()),
-            true, nullptr);
-        const std::size_t chordPeriod = play::measureLoopPeriodSource(
-            probePcm, std::max<std::size_t>(16u, static_cast<std::size_t>(std::llround(periodSamples))), 0.45);
-        if (chordPeriod > 16u) {
-          wantLen = chordPeriod;
-          result.notes.push_back("Chord loop period detected: " + std::to_string(chordPeriod) + " samples");
-        } else {
-          wantLen = std::min<std::size_t>(probePcm.size(), static_cast<std::size_t>(std::llround(0.28 * effRate)));
-          result.notes.push_back("Chord loop fallback window: " + std::to_string(wantLen) + " samples (crossfaded)");
+      loopStart = findNearestRisingZeroCrossing(
+          mono, resolveRequestedStart(), static_cast<std::size_t>(std::ceil(periodSamples)));
+      if (hasExplicitEnd) {
+        loopEnd = resolveExplicitEnd(loopStart, false);
+      } else {
+        std::size_t wantLen = std::max<std::size_t>(
+            4u, static_cast<std::size_t>(std::llround(periodSamples * static_cast<double>(cycles))));
+        if (isChord) {
+          // Measure multi-note beating period over the available tail window.
+          std::vector<std::int16_t> probePcm = floatToPcm16(
+              std::vector<float>(mono.begin() + static_cast<std::ptrdiff_t>(loopStart), mono.end()),
+              true, nullptr);
+          const std::size_t chordPeriod = play::measureLoopPeriodSource(
+              probePcm, std::max<std::size_t>(16u, static_cast<std::size_t>(std::llround(periodSamples))), 0.45);
+          if (chordPeriod > 16u) {
+            wantLen = chordPeriod;
+            result.notes.push_back("Chord loop period detected: " + std::to_string(chordPeriod) + " samples");
+          } else {
+            wantLen = std::min<std::size_t>(probePcm.size(), static_cast<std::size_t>(std::llround(0.28 * effRate)));
+            result.notes.push_back("Chord loop fallback window: " + std::to_string(wantLen) + " samples (crossfaded)");
+          }
         }
+        const std::size_t rad = std::max<std::size_t>(2u, static_cast<std::size_t>(std::llround(periodSamples * 0.15)));
+        loopEnd = findBestLoopEnd(mono, loopStart, loopStart + wantLen, rad);
       }
-      const std::size_t rad = std::max<std::size_t>(2u, static_cast<std::size_t>(std::llround(periodSamples * 0.15)));
-      loopEnd = findBestLoopEnd(mono, loopStart, loopStart + wantLen, rad);
+      looped = loopEnd > loopStart + 3u;
     }
-    looped = loopEnd > loopStart + 3u;
   }
 
   // Record untrimmed coordinates before applying Trim Before / Trim After.
@@ -1409,8 +1481,9 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
       loopEnd = pcm16.size();
       if (aligned.encodedRateHz > 0.0) {
         result.sampleRate = static_cast<unsigned>(std::lround(aligned.encodedRateHz));
-        const double cents = 1200.0 * std::log2(static_cast<double>(effRate) / aligned.encodedRateHz);
-        result.fineTuneCents = static_cast<int>(std::lround(cents));
+        // aligned.encodedRateHz already reflects the exact resampled rate of aligned.pcm;
+        // applying fineTuneCents on top would double-compensate and shift pitch.
+        result.fineTuneCents = 0;
       }
       result.notes.push_back("Aligned to " + std::to_string(blockSamples) +
                              "-sample hardware block grid (" + std::to_string(aligned.copies) + " copies)");
@@ -1440,7 +1513,7 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
           std::copy_n(resampledBody.begin(), newBody, pcm16.begin() + static_cast<std::ptrdiff_t>(loopStart));
           const double rateRatio = static_cast<double>(newBody) / static_cast<double>(bodyLen);
           result.sampleRate = static_cast<unsigned>(std::lround(static_cast<double>(effRate) * rateRatio));
-          result.fineTuneCents = static_cast<int>(std::lround(-1200.0 * std::log2(rateRatio)));
+          result.fineTuneCents = 0;
         } else {
           pcm16.resize(oldEnd + (newBody - bodyLen), pcm16.back());
         }
@@ -1602,7 +1675,10 @@ FmAutoLoopResult findAutoFmLoop(const config::FmPatch& patch,
         const double slopeB = static_cast<double>(mono[e] - mono[e - 1u]);
         const double slopeErr = std::abs(slopeB - slopeA) / safePeak;
         const double seamErr = ampErr + slopeErr;
-        const double score = 0.65 * corr - 0.25 * seamErr - 0.02 * static_cast<double>(c - 1);
+        const double earlyFrac =
+            static_cast<double>(s > minStart ? (s - minStart) : 0u) /
+            static_cast<double>(std::max<std::size_t>(1u, maxStart > minStart ? (maxStart - minStart) : 1u));
+        const double score = 0.65 * corr - 0.25 * seamErr - 0.02 * static_cast<double>(c - 1) - 0.03 * earlyFrac;
         if (score > bestScore) {
           bestScore = score;
           bestStart = s;

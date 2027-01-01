@@ -1825,8 +1825,14 @@ bool FmToSampleDialog::runLoopLockSelfTest(std::string* outReport) {
   loopStartSlider_->setValue(4000);
   loopEndSlider_->setValue(4500);
   const int maxBefore = loopStartSlider_->maximum();
+  const FmBakeResult bakedBefore = cachedBakes_[static_cast<std::size_t>(fmIdx)];
+  const auto& itemOpt = plan_.items[static_cast<std::size_t>(fmIdx)].options;
+  const double effRate = static_cast<double>(std::clamp<unsigned>(
+      itemOpt.sampleRate / static_cast<unsigned>(std::max(1, itemOpt.decimationFactor)),
+      4000u, 48000u));
 
-  // 3. Locked start move by -553 samples: end must move by exact -553, range must not shrink.
+  // 3. Locked start move by -553 samples: end must move by exact -553, range must not shrink,
+  //    exact untrimmed loop span must stay 500, fineTuneCents == 0, and audible loop Hz must match.
   loopLockBtn_->setChecked(true);
   loopStartSlider_->setValue(4000 - 553);
   if (loopStartSpin_->value() != 3447 || loopEndSpin_->value() != 3947) {
@@ -1836,6 +1842,24 @@ bool FmToSampleDialog::runLoopLockSelfTest(std::string* outReport) {
   }
   if (loopStartSlider_->maximum() != maxBefore || loopEndSlider_->maximum() != maxBefore) {
     return fail("slider range changed during locked start drag");
+  }
+  const FmBakeResult bakedAfter = cachedBakes_[static_cast<std::size_t>(fmIdx)];
+  if ((bakedBefore.untrimmedLoopEnd - bakedBefore.untrimmedLoopStart) != 500u ||
+      (bakedAfter.untrimmedLoopEnd - bakedAfter.untrimmedLoopStart) != 500u) {
+    return fail("exact loop span drifted during locked move");
+  }
+  if (bakedBefore.fineTuneCents != 0 || bakedAfter.fineTuneCents != 0) {
+    return fail("fineTuneCents double-compensation non-zero after block alignment");
+  }
+  auto audibleLoopHz = [&](const FmBakeResult& b) {
+    const double loopLen = static_cast<double>(std::max<std::uint32_t>(1u, b.loopEnd - b.loopStart));
+    const double expectedOut = 500.0 * (static_cast<double>(b.sampleRate) / effRate);
+    const double copies = std::max(1.0, std::round(loopLen / std::max(1.0, expectedOut)));
+    return (static_cast<double>(b.sampleRate) * copies) / loopLen;
+  };
+  const double centsDrift = std::abs(1200.0 * std::log2(audibleLoopHz(bakedBefore) / audibleLoopHz(bakedAfter)));
+  if (centsDrift >= 2.0) {
+    return fail("locked move shifted loop pitch by " + std::to_string(centsDrift) + " cents");
   }
 
   // 4. Locked end move by +211 samples: start must move by exact +211.

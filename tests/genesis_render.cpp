@@ -2490,6 +2490,77 @@ void testFmToSampleAdvancedModes() {
           "Preset recommends Short Loop with auto-short-loop bounds for sustained FM");
   }
 
+  // 5c. Locked-loop pitch invariance across shifted start/end positions with identical span.
+  for (const auto alignTarget : {FmBlockAlignTarget::PsxSpu28, FmBlockAlignTarget::SnesBrr16}) {
+    double refHz = 0.0;
+    for (const int startSmp : {4000, 3447, 2100}) {
+      FmBakeOptions lockOpt = trimOpt;
+      lockOpt.sampleRate = 32000;
+      lockOpt.decimationFactor = 1;
+      lockOpt.loopMode = FmLoopMode::AttackPlusShortLoop;
+      lockOpt.blockAlign = alignTarget;
+      lockOpt.loopStartSamples = startSmp;
+      lockOpt.loopEndSamples = startSmp + 82;
+      lockOpt.trimStart = false;
+      lockOpt.trimEnd = true;
+      auto r = bakeFmPatchToSample(detunedLead, lockOpt);
+      check(r.ok() && r.value.looped &&
+                (r.value.untrimmedLoopEnd - r.value.untrimmedLoopStart) == 82u &&
+                r.value.fineTuneCents == 0,
+            "Explicit locked loop bounds preserve exact 82-sample span and zero double-compensation cents");
+      if (r.ok() && r.value.loopEnd > r.value.loopStart) {
+        const double loopLen = static_cast<double>(r.value.loopEnd - r.value.loopStart);
+        const double expectedOut = 82.0 * (static_cast<double>(r.value.sampleRate) / 32000.0);
+        const double copies = std::max(1.0, std::round(loopLen / std::max(1.0, expectedOut)));
+        const double hz = (static_cast<double>(r.value.sampleRate) * copies) / loopLen;
+        if (refHz <= 0.0) refHz = hz;
+        else {
+          check(std::abs(1200.0 * std::log2(refHz / hz)) < 2.0,
+                "Shifting locked loop preserves audible loop pitch within < 2 cents");
+        }
+      }
+    }
+  }
+
+  // 5d. Percussive vs melodic/tonal-pluck detection (only genuine short noisy/drum hits -> OneShot).
+  auto makeTestPatch = [](std::uint8_t alg, std::uint8_t fb, std::uint8_t sl, std::uint8_t dr,
+                          std::uint8_t sr, std::array<std::uint8_t, 4> muls) {
+    akseq::config::FmPatch p;
+    p.algorithm = alg;
+    p.feedback = fb;
+    for (int i = 0; i < 4; ++i) {
+      auto& op = p.operators[static_cast<std::size_t>(i)];
+      op.mul = muls[static_cast<std::size_t>(i)];
+      op.attackRate = 31;
+      op.decayRate = dr;
+      op.sustainLevel = sl;
+      op.sustainRate = sr;
+      op.releaseRate = 7;
+      op.totalLevel = (i == 3) ? 0 : 18;
+    }
+    return p;
+  };
+  const akseq::config::FmPatch organLead = makeTestPatch(4, 5, 0, 0, 0, {1, 1, 2, 1});
+  const akseq::config::FmPatch slapBass = makeTestPatch(4, 6, 6, 14, 0, {1, 1, 2, 1});
+  const akseq::config::FmPatch tonalPluck = makeTestPatch(4, 3, 15, 12, 0, {1, 1, 2, 1});
+  const akseq::config::FmPatch hiHat = makeTestPatch(0, 7, 15, 26, 24, {1, 7, 13, 11});
+  check(!analyzeFmPatchForSample(organLead, 60).isPercussive &&
+            recommendFmBakeOptions(organLead, 60, "snesmod", FmConversionPreset::SnesBalanced).loopMode ==
+                FmLoopMode::AttackPlusShortLoop,
+        "Organ/lead (SL=0, DR=0) is melodic and defaults to Short Loop");
+  check(!analyzeFmPatchForSample(slapBass, 45).isPercussive &&
+            recommendFmBakeOptions(slapBass, 45, "snesmod", FmConversionPreset::SnesBalanced).loopMode ==
+                FmLoopMode::AttackPlusShortLoop,
+        "Slap bass/pluck (SL=6, DR=14) is melodic and defaults to Short Loop");
+  check(!analyzeFmPatchForSample(tonalPluck, 60).isPercussive &&
+            recommendFmBakeOptions(tonalPluck, 60, "snesmod", FmConversionPreset::SnesBalanced).loopMode ==
+                FmLoopMode::AttackPlusShortLoop,
+        "Tonal FM piano/harp (SL=15, DR=12) is melodic and defaults to Short Loop");
+  check(analyzeFmPatchForSample(hiHat, 72).isPercussive &&
+            recommendFmBakeOptions(hiHat, 72, "snesmod", FmConversionPreset::SnesBalanced).loopMode ==
+                FmLoopMode::OneShot,
+        "Short noisy FM hi-hat (SL=15, DR=26, FB=7) is percussive and defaults to One-Shot");
+
   // 6. Chord sampling
   FmBakeOptions chordOpt = trimOpt;
   chordOpt.loopMode = FmLoopMode::AttackPlusShortLoop;
