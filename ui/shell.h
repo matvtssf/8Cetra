@@ -2262,6 +2262,10 @@ class MainWindow : public QMainWindow {
                                 const akseq::config::MusicSystemDriver* targetDriver,
                                 bool sourceIsSnesNative = false) const;
   void applyPreviewTargetEffects(akseq::codec::akao::Sequence& sequence, const std::string& targetId);
+  void startModalSongPreview(const akseq::codec::akao::Sequence& previewSeq,
+                             const std::shared_ptr<const akseq::play::AkaoBank>& previewBank,
+                             const std::string& targetDriverId);
+  void stopModalSongPreview();
   // THE EMPTY-STATE PAGE. With no song loaded every tab hides, so the body would be a bare stack widget
   // otherwise; this page says what is missing and where the way in is. It is the stack's page 5.
   QWidget* emptyPage_ = nullptr;

@@ -3244,3 +3244,6 @@ smp2fm.col.rate = Rate
 smp2fm.empty = No sampled instruments are currently loaded.
 smp2fm.convertDisabled = Convert to FM (Coming Soon)
 smp2fm.close = Close
+modal.previewSong = Preview Song
+modal.stopPreview = Stop Preview
+modal.previewSong.desc = Preview the current song with these settings applied

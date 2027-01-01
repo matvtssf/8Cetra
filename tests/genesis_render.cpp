@@ -3583,6 +3583,110 @@ void testRefinedAutoLoopQuality() {
         "LongLoop on detuned phase pad achieves corr >= 0.80 (got " + std::to_string(ll.correlation) + ")");
 }
 
+void testMultisampleSplitsUseValidSourcePatch() {
+  using namespace akseq::codec::genesis;
+
+  akseq::config::FmPatch p;
+  p.algorithm = 4;  // OP1->OP2, OP3->OP4
+  p.operators[0] = {.mul = 1, .detune = 0, .totalLevel = 22, .rateScaling = 0, .attackRate = 31, .decayRate = 10, .sustainRate = 0, .releaseRate = 8, .sustainLevel = 2};
+  p.operators[1] = {.mul = 1, .detune = 2, .totalLevel = 0, .rateScaling = 0, .attackRate = 31, .decayRate = 6, .sustainRate = 0, .releaseRate = 8, .sustainLevel = 4};
+  p.operators[2] = {.mul = 2, .detune = 0, .totalLevel = 26, .rateScaling = 0, .attackRate = 31, .decayRate = 12, .sustainRate = 0, .releaseRate = 8, .sustainLevel = 3};
+  p.operators[3] = {.mul = 1, .detune = 6, .totalLevel = 0, .rateScaling = 0, .attackRate = 31, .decayRate = 6, .sustainRate = 0, .releaseRate = 8, .sustainLevel = 4};
+
+  akseq::play::AkaoBank bank;
+  bank.articulations.resize(1);
+  bank.articulations[0].unityKey = 45;
+  bank.articulationNames.push_back("FM 2");
+  bank.programMap = {0};
+  bank.genesisPatches.resize(1);
+  bank.genesisPatches[0].kind = akseq::config::GenesisVoiceKind::Fm;
+  bank.genesisPatches[0].hasFm = true;
+  bank.genesisPatches[0].fm = p;
+
+  GenesisBankBakePlan plan = buildDefaultFmBakePlan(bank, nullptr, "it", FmConversionPreset::HighQualityIt);
+  check(plan.items.size() == 1u, "multisample split test plan has 1 FM item");
+  plan.items[0].options.key = 45;
+  plan.items[0].options.loopMode = FmLoopMode::AttackPlusShortLoop;
+  plan.items[0].options.detuneMode = FmDetuneMode::StripForCleanLoop;
+  plan.items[0].options.multiSampleKeys = {45, 57, 69};
+
+  auto baked = bakeGenesisBankWithPlan(bank, plan);
+  check(baked.ok(), "multisample split bake succeeds");
+  if (baked.ok()) {
+    check(baked.value.bank.articulations.size() == 3u,
+          "multisample split bake emits 3 articulation rows (45, @57, @69)");
+    for (std::size_t r = 0; r < baked.value.bank.sourcePcm.size(); ++r) {
+      const auto& spcm = baked.value.bank.sourcePcm[r];
+      const auto& art = baked.value.bank.articulations[r];
+      int peak = 0;
+      for (std::int16_t s : spcm.pcm) peak = std::max(peak, std::abs(static_cast<int>(s)));
+      check(!spcm.pcm.empty() && spcm.looped && peak > 3000,
+            "multisample split row " + std::to_string(r) + " is non-empty, looped, and loud (peak=" +
+                std::to_string(peak) + ")");
+      check(art.adsrFields[4] >= 9 && art.adsrFields[4] <= 13 && art.adsrFields[7] == 4,
+            "multisample split row " + std::to_string(r) + " preserves matched RR=8 PSX exp release (shift=" +
+                std::to_string(art.adsrFields[4]) + ")");
+      if (spcm.looped && spcm.loopEnd > spcm.loopStart + 8u) {
+        const std::size_t loopLen = spcm.loopEnd - spcm.loopStart;
+        const double expectedCycle = static_cast<double>(spcm.sampleRate) /
+                                     (440.0 * std::pow(2.0, (static_cast<double>(spcm.rootKey) - 69.0) / 12.0));
+        const double ratio = static_cast<double>(loopLen) / std::max(1.0, expectedCycle);
+        const double nearest = std::max(1.0, std::round(ratio));
+        check(std::abs(ratio - nearest) <= 0.12 * nearest,
+              "multisample split row " + std::to_string(r) + " loop matches rootKey=" +
+                  std::to_string(spcm.rootKey) + " pitch (ratio=" + std::to_string(ratio) + ")");
+      }
+    }
+  }
+
+  // Real Sonic 1 Green Hill Zone VGZ check: every @<key> split row must be valid and properly pitched.
+  const std::filesystem::path ghPath =
+      std::filesystem::path(AKSEQ_SONIC_DIR) / "s1" / "02 Green Hill Zone.vgz";
+  if (std::filesystem::exists(ghPath)) {
+    std::ifstream in(ghPath, std::ios::binary);
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                          std::istreambuf_iterator<char>());
+    GenesisImportOptions impOpts;
+    auto imported = importGenesisVgm(bytes, impOpts);
+    check(imported.ok(), "Green Hill Zone VGZ imports cleanly for multisample split check");
+    if (imported.ok()) {
+      GenesisBankBakePlan ghPlan = buildDefaultFmBakePlan(
+          imported.value.bank, &imported.value.sequence, "it", FmConversionPreset::HighQualityIt);
+      auto ghBaked = bakeGenesisBankWithPlan(imported.value.bank, ghPlan);
+      check(ghBaked.ok(), "Green Hill Zone IT bake succeeds");
+      if (ghBaked.ok()) {
+        int splitRowsChecked = 0;
+        for (std::size_t r = 0; r < ghBaked.value.bank.sourcePcm.size(); ++r) {
+          const std::string name = r < ghBaked.value.bank.articulationNames.size()
+                                       ? ghBaked.value.bank.articulationNames[r]
+                                       : std::string();
+          const std::size_t atPos = name.rfind(" @");
+          if (atPos == std::string::npos) continue;
+          const int expectedKey = std::atoi(name.c_str() + atPos + 2);
+          const auto& spcm = ghBaked.value.bank.sourcePcm[r];
+          int peak = 0;
+          for (std::int16_t s : spcm.pcm) peak = std::max(peak, std::abs(static_cast<int>(s)));
+          check(!spcm.pcm.empty() && peak > 1000 && spcm.rootKey == expectedKey,
+                "Green Hill split '" + name + "' valid (frames=" + std::to_string(spcm.pcm.size()) +
+                    " peak=" + std::to_string(peak) + " root=" + std::to_string(spcm.rootKey) + ")");
+          if (spcm.looped && spcm.loopEnd > spcm.loopStart + 8u) {
+            const int maxAbs = std::max(1, peak);
+            const double seamJump =
+                std::abs(static_cast<double>(spcm.pcm[spcm.loopEnd - 1u]) -
+                         static_cast<double>(spcm.pcm[spcm.loopStart])) /
+                static_cast<double>(maxAbs);
+            check(seamJump < 0.35,
+                  "Green Hill split '" + name + "' has clean loop seam (jump=" +
+                      std::to_string(seamJump) + ")");
+          }
+          ++splitRowsChecked;
+        }
+        check(splitRowsChecked > 0, "Green Hill IT bake produced at least one @<key> multisample split row");
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3598,6 +3702,7 @@ int main() {
   testPhasePadPreservationAndBudget();
   testGreenHillFf8NoteOffFidelity();
   testRefinedAutoLoopQuality();
+  testMultisampleSplitsUseValidSourcePatch();
   testGenesisFmBankBakeForSampledTarget();
   testGenesisSampleAudition();
   testSonic1SfxScan();

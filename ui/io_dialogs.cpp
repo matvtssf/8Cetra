@@ -2045,6 +2045,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     replaceBtn->setStyleSheet(QStringLiteral("font-weight: bold;"));
     replaceBtn->setDefault(true);
     connect(replaceBtn, &QPushButton::clicked, this, [this, collect]() {
+      stopSongPreview();
       result_.accepted = true;
       result_.replaceSoundbank = true;
       // CONVERT. The label is "Convert Original", and for a source with its own LFO that is exactly what the
@@ -2057,10 +2058,19 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     btnRow->addWidget(replaceBtn);
   }
 
+  previewSongBtn_ = new QPushButton(QString::fromStdString(akseq::loc::tr("modal.previewSong")), this);
+  previewSongBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("modal.previewSong.desc")));
+  previewSongBtn_->setVisible(previewSongCallback_ != nullptr);
+  connect(previewSongBtn_, &QPushButton::clicked, this, &InstrumentMappingDialog::toggleSongPreview);
+  btnRow->addWidget(previewSongBtn_);
+
   btnRow->addStretch(1);
 
   auto* cancelBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("map.cancel")), this);
-  connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+  connect(cancelBtn, &QPushButton::clicked, this, [this]() {
+    stopSongPreview();
+    reject();
+  });
   btnRow->addWidget(cancelBtn);
 
   auto* applyBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("map.apply")), this);
@@ -2070,6 +2080,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   // a no-op or cancel.
   if (!offerConvertOriginal_) applyBtn->setDefault(true);
   connect(applyBtn, &QPushButton::clicked, this, [this, collect]() {
+    stopSongPreview();
     result_.accepted = true;
     result_.replaceSoundbank = false;
     // ARRANGE. The label is "Arrange to Driver", and the user's description of the ARRANGE button is:
@@ -2332,10 +2343,42 @@ void InstrumentMappingDialog::setPlayback(Playback* playback) {
   if (qEnvironmentVariableIsSet("AKSEQ_MAP_PREVIEW_DEMO")) runPreviewDemo();
 }
 
+void InstrumentMappingDialog::setPreviewSongCallback(PreviewSongFn callback) {
+  previewSongCallback_ = std::move(callback);
+  if (previewSongBtn_ != nullptr) {
+    previewSongBtn_->setVisible(previewSongCallback_ != nullptr);
+  }
+}
+
+void InstrumentMappingDialog::stopSongPreview() {
+  if (!songPreviewPlaying_) return;
+  songPreviewPlaying_ = false;
+  if (stopPreviewSongCallback_) stopPreviewSongCallback_();
+  if (previewSongBtn_ != nullptr) {
+    previewSongBtn_->setText(QString::fromStdString(akseq::loc::tr("modal.previewSong")));
+  }
+}
+
+void InstrumentMappingDialog::toggleSongPreview() {
+  if (songPreviewPlaying_) {
+    stopSongPreview();
+    return;
+  }
+  if (!previewSongCallback_) return;
+  stopPreview();
+  collectResult();
+  songPreviewPlaying_ = true;
+  if (previewSongBtn_ != nullptr) {
+    previewSongBtn_->setText(QString::fromStdString(akseq::loc::tr("modal.stopPreview")));
+  }
+  previewSongCallback_(result_);
+}
+
 // ONE SLOT. Pressing a button while another is playing stops that one first, and pressing the playing one
 // stops it: a queue would play the previous instrument before the one the user just asked for.
 void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton* button) {
   if (button == nullptr) return;
+  stopSongPreview();
   if (playingButton_ == button) {
     stopPreview();
     return;
@@ -2924,6 +2967,7 @@ namespace akseq::ui {
 InstrumentMappingDialog::~InstrumentMappingDialog() {
   // THE ENGINE MUST NOT OUTLIVE THE MODAL. A dialog closed with a button still sounding would leave the
   // sample playing with nothing on screen to stop it - the same reason the shell stops audio on close.
+  stopSongPreview();
   stopPreview();
 }
 

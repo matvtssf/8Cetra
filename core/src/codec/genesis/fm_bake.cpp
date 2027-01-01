@@ -3113,11 +3113,19 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
 
     if (voice.kind != config::GenesisVoiceKind::Fm || !voice.hasFm) continue;
 
+    // Copy the source FM patch by value: line below clears result.bank.genesisPatches[i].fm and
+    // appendExtraRow() may reallocate result.bank.genesisPatches, which previously left `voice`
+    // zeroed or dangling when baking multisample splits (@57, @65, etc.).
+    const config::FmPatch sourceFm =
+        (i < source.genesisPatches.size() && source.genesisPatches[i].hasFm)
+            ? source.genesisPatches[i].fm
+            : voice.fm;
+
     FmBakeOptions bakeOptions = item.options;
     bakeOptions.useSmartLoop = true;
     if (bakeOptions.targetDriverId.empty()) bakeOptions.targetDriverId = plan.targetDriverId;
 
-    auto baked = bakeFmPatchToSample(voice.fm, bakeOptions);
+    auto baked = bakeFmPatchToSample(sourceFm, bakeOptions);
     if (!baked.ok()) {
       ++result.skippedFmRows;
       result.report.push_back("FM plan bake: row " + std::to_string(i) + " skipped (" +
@@ -3212,21 +3220,49 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
       return newRow;
     };
 
-    // Multi-sample splits: first anchor reuses row i; additional anchors append new rows & populate regions.
+    // Multi-sample splits: reuse row i for the anchor closest to bakeOptions.key; bake all other
+    // anchors fresh from immutable `sourceFm` with per-key auto-looping and matched ADSR.
     std::vector<int> splitKeys = item.options.multiSampleKeys;
     std::sort(splitKeys.begin(), splitKeys.end());
     splitKeys.erase(std::unique(splitKeys.begin(), splitKeys.end()), splitKeys.end());
     if (splitKeys.size() >= 2u) {
-      std::vector<std::size_t> splitRows;
-      splitRows.push_back(i);
+      std::size_t primarySplitIdx = 0u;
+      int bestKeyDist = std::abs(splitKeys[0] - bakeOptions.key);
       for (std::size_t sIdx = 1u; sIdx < splitKeys.size(); ++sIdx) {
+        const int d = std::abs(splitKeys[sIdx] - bakeOptions.key);
+        if (d < bestKeyDist) {
+          bestKeyDist = d;
+          primarySplitIdx = sIdx;
+        }
+      }
+      std::vector<std::size_t> splitRows(splitKeys.size(), i);
+      for (std::size_t sIdx = 0u; sIdx < splitKeys.size(); ++sIdx) {
+        if (sIdx == primarySplitIdx) {
+          splitRows[sIdx] = i;
+          continue;
+        }
         FmBakeOptions splitOpt = bakeOptions;
         splitOpt.key = splitKeys[sIdx];
         splitOpt.multiSampleKeys.clear();
         splitOpt.loopStartSamples = -1;
         splitOpt.loopEndSamples = 0;
         splitOpt.loopEndMs = 0.0;
-        auto sb = bakeFmPatchToSample(voice.fm, splitOpt);
+        if (splitOpt.loopMode != FmLoopMode::OneShot) {
+          const FmAutoLoopKind loopKind = (splitOpt.loopMode == FmLoopMode::PhaseCycleLoop)
+                                              ? FmAutoLoopKind::LongLoop
+                                              : FmAutoLoopKind::ShortLoop;
+          const FmAutoLoopResult sl = findAutoFmLoop(sourceFm, splitOpt, loopKind);
+          if (sl.found) {
+            splitOpt.loopStartSamples = static_cast<std::int32_t>(sl.loopStartSamples);
+            splitOpt.loopEndSamples = static_cast<std::int32_t>(sl.loopEndSamples);
+            splitOpt.loopPositionMs = sl.loopStartMs;
+            splitOpt.loopEndMs = sl.loopEndMs;
+            if (splitOpt.loopMode != FmLoopMode::PhaseCycleLoop) {
+              splitOpt.loopCycles = std::clamp(sl.detectedCycles, 1, 16);
+            }
+          }
+        }
+        auto sb = bakeFmPatchToSample(sourceFm, splitOpt);
         if (!sb.ok()) continue;
         result.totalBrrBytes += sb.value.brrBytes;
         result.totalSpuBytes += sb.value.spuBytes;
@@ -3235,6 +3271,13 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
         sArt.fineTuneCents = sb.value.fineTuneCents;
         sArt.storedRateHz = sb.value.sampleRate;
         sArt.sourceBrrBytes = sb.value.brrBytes;
+        if (sb.value.hasMatchedAdsr) {
+          sArt.adsrFields = sb.value.matchedPsxAdsrFields;
+          sArt.adsr = play::adsrFromFields(sArt.adsrFields.data());
+          sArt.sourceAdsr1 = sb.value.matchedSnesAdsr1;
+          sArt.sourceAdsr2 = sb.value.matchedSnesAdsr2;
+          sArt.hasSourceAdsr = true;
+        }
         ensureNonZeroAdsr(sArt);
         play::AkaoBank::SourcePcm sPcm;
         sPcm.pcm = std::move(sb.value.pcm);
@@ -3244,11 +3287,13 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
         sPcm.looped = sb.value.looped;
         sPcm.loopStart = sb.value.loopStart;
         sPcm.loopEnd = sb.value.loopEnd;
-        if (baked.value.volumeEnvelope.enabled && !baked.value.volumeEnvelope.points.empty()) {
+        if (sb.value.volumeEnvelope.enabled && !sb.value.volumeEnvelope.points.empty()) {
+          sPcm.volumeEnvelope = sb.value.volumeEnvelope;
+        } else if (baked.value.volumeEnvelope.enabled && !baked.value.volumeEnvelope.points.empty()) {
           sPcm.volumeEnvelope = baked.value.volumeEnvelope;
         }
         const std::size_t newRow = appendExtraRow(sArt, sPcm, item.name + " @" + std::to_string(splitKeys[sIdx]));
-        splitRows.push_back(newRow);
+        splitRows[sIdx] = newRow;
         ++result.bakedFmRows;
       }
       if (splitRows.size() >= 2u) {

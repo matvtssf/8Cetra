@@ -411,12 +411,16 @@ void AdaptationDialog::buildUi() {
   auto* footerRow = new QHBoxLayout();
   footerRow->setContentsMargins(0, 4, 0, 0);
   autoFitButton_ = new QPushButton(locText("adaptation.autoFit"), this);
+  previewSongBtn_ = new QPushButton(locText("modal.previewSong"), this);
+  previewSongBtn_->setToolTip(locText("modal.previewSong.desc"));
+  previewSongBtn_->setVisible(previewSongCallback_ != nullptr);
   auto* cancelButton = new QPushButton(locText("adaptation.cancel"), this);
   applyButton_ = new QPushButton(locText("adaptation.apply"), this);
   applyButton_->setObjectName(QStringLiteral("primaryButton"));
   applyButton_->setDefault(true);
 
   footerRow->addWidget(autoFitButton_);
+  footerRow->addWidget(previewSongBtn_);
   footerRow->addStretch(1);
   footerRow->addWidget(cancelButton);
   footerRow->addWidget(applyButton_);
@@ -443,7 +447,11 @@ void AdaptationDialog::buildUi() {
   connect(maxPreLoopSpin_, qOverload<int>(&QSpinBox::valueChanged), this, onPolicyChanged);
 
   connect(autoFitButton_, &QPushButton::clicked, this, &AdaptationDialog::applyRecommendedPreset);
-  connect(cancelButton, &QPushButton::clicked, this, &QDialog::reject);
+  connect(previewSongBtn_, &QPushButton::clicked, this, &AdaptationDialog::toggleSongPreview);
+  connect(cancelButton, &QPushButton::clicked, this, [this]() {
+    stopSongPreview();
+    reject();
+  });
   connect(applyButton_, &QPushButton::clicked, this, &AdaptationDialog::onAcceptClicked);
 }
 
@@ -534,6 +542,7 @@ void AdaptationDialog::populateSampleTable() {
     playBtn->setEnabled(sourceBank_ != nullptr && smp.sourceBytes > 0);
     connect(playBtn, &QPushButton::clicked, this, [this, idx = smp.articulationIndex]() {
       if (auditionCallback_) {
+        stopSongPreview();
         readOptionsFromControls();
         auto auditionOpts = options_.samples;
         auditionOpts.enabled = true;
@@ -698,7 +707,42 @@ void AdaptationDialog::applyRecommendedPreset() {
   recomputePreview();
 }
 
+AdaptationDialog::~AdaptationDialog() {
+  stopSongPreview();
+}
+
+void AdaptationDialog::setPreviewSongCallback(PreviewSongFn callback) {
+  previewSongCallback_ = std::move(callback);
+  if (previewSongBtn_ != nullptr) {
+    previewSongBtn_->setVisible(previewSongCallback_ != nullptr);
+  }
+}
+
+void AdaptationDialog::stopSongPreview() {
+  if (!songPreviewPlaying_) return;
+  songPreviewPlaying_ = false;
+  if (stopPreviewSongCallback_) stopPreviewSongCallback_();
+  if (previewSongBtn_ != nullptr) {
+    previewSongBtn_->setText(locText("modal.previewSong"));
+  }
+}
+
+void AdaptationDialog::toggleSongPreview() {
+  if (songPreviewPlaying_) {
+    stopSongPreview();
+    return;
+  }
+  if (!previewSongCallback_) return;
+  readOptionsFromControls();
+  songPreviewPlaying_ = true;
+  if (previewSongBtn_ != nullptr) {
+    previewSongBtn_->setText(locText("modal.stopPreview"));
+  }
+  previewSongCallback_(options_);
+}
+
 void AdaptationDialog::onAcceptClicked() {
+  stopSongPreview();
   readOptionsFromControls();
   if (options_.samples.enabled && sourceBank_ != nullptr) {
     options_.samples.buildOptimizedBank = true;

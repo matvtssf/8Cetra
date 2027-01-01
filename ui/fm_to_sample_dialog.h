@@ -59,6 +59,8 @@ class FmToSampleDialog : public QDialog {
   using AuditionConvertedFn =
       std::function<void(const akseq::codec::genesis::FmBakeResult& baked, int key)>;
   using StopAuditionFn = std::function<void()>;
+  using PreviewSongFn =
+      std::function<void(const akseq::codec::genesis::GenesisBankBakePlan& plan)>;
 
   FmToSampleDialog(const Theme& theme,
                    const akseq::play::AkaoBank& sourceBank,
@@ -71,6 +73,8 @@ class FmToSampleDialog : public QDialog {
   void setAuditionOriginalCallback(AuditionOriginalFn cb) { auditionOriginal_ = std::move(cb); }
   void setAuditionConvertedCallback(AuditionConvertedFn cb) { auditionConverted_ = std::move(cb); }
   void setStopAuditionCallback(StopAuditionFn cb) { stopAudition_ = std::move(cb); }
+  void setPreviewSongCallback(PreviewSongFn cb);
+  void setStopPreviewSongCallback(StopAuditionFn cb) { stopPreviewSong_ = std::move(cb); }
 
   [[nodiscard]] const akseq::codec::genesis::GenesisBankBakePlan& plan() const noexcept {
     return plan_;
@@ -101,6 +105,8 @@ class FmToSampleDialog : public QDialog {
   void onAutoFindLoop(akseq::codec::genesis::FmAutoLoopKind kind);
   void onAutoFitRam();
   void onApplyClicked();
+  void stopSongPreview();
+  void toggleSongPreview();
   [[nodiscard]] int resolvedCurrentLoopEnd(int index) const;
   void applyLoopStartChange(int newStart);
   void applyLoopEndChange(int newEnd);
@@ -132,6 +138,9 @@ class FmToSampleDialog : public QDialog {
   AuditionOriginalFn auditionOriginal_;
   AuditionConvertedFn auditionConverted_;
   StopAuditionFn stopAudition_;
+  PreviewSongFn previewSong_;
+  StopAuditionFn stopPreviewSong_;
+  bool songPreviewPlaying_ = false;
 
   // Header & toolbar
   QLabel* targetBadge_ = nullptr;
@@ -222,6 +231,7 @@ class FmToSampleDialog : public QDialog {
 
   // Footer
   QLabel* footerSummaryLabel_ = nullptr;
+  QPushButton* previewSongBtn_ = nullptr;
   QPushButton* applyBtn_ = nullptr;
 
   bool dragging_ = false;

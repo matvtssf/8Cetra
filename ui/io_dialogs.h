@@ -569,7 +569,12 @@ class InstrumentMappingDialog : public QDialog {
   // driven from: the demo must run after this method, because the constructor runs before the shell has
   // wired the engine (see the definition). Keeping it out of the header also keeps the playback layer's
   // definition out of every translation unit that includes this file.
+  using PreviewSongFn = std::function<void(const InstrumentMappingResult& answer)>;
+  using StopPreviewFn = std::function<void()>;
+
   void setPlayback(Playback* playback);
+  void setPreviewSongCallback(PreviewSongFn callback);
+  void setStopPreviewSongCallback(StopPreviewFn callback) { stopPreviewSongCallback_ = std::move(callback); }
 
   [[nodiscard]] QString tooltipFor(int snesId) const;
 
@@ -689,6 +694,8 @@ class InstrumentMappingDialog : public QDialog {
   // pitch and IGNORES the transpose; Output plays the transposed result.
   void startPreview(int snesId, bool output, QToolButton* button);
   void setPreviewButton(QToolButton* button, bool playing);
+  void stopSongPreview();
+  void toggleSongPreview();
   // The AKSEQ_MAP_PREVIEW_DEMO hook. Inert unless that variable is set; see the definition.
   void runPreviewDemo();
   // The AKSEQ_MAP_CANCEL_CHECK hook: exercise the accept path and the reject path on ONE dialog and print what
@@ -805,6 +812,10 @@ class InstrumentMappingDialog : public QDialog {
   // The button currently showing STOP. Typed as QToolButton because the painted class is local to the
   // .cpp; that file casts it back where the type is complete.
   QToolButton* playingButton_ = nullptr;
+  QPushButton* previewSongBtn_ = nullptr;
+  PreviewSongFn previewSongCallback_;
+  StopPreviewFn stopPreviewSongCallback_;
+  bool songPreviewPlaying_ = false;
   int previewCount_ = 0;
   int previewPeak_ = 0;
 };

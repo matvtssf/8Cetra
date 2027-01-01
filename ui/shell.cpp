@@ -20212,6 +20212,33 @@ void MainWindow::applyPreviewOutputTarget(
   }
 }
 
+void MainWindow::startModalSongPreview(
+    const akseq::codec::akao::Sequence& previewSeq,
+    const std::shared_ptr<const akseq::play::AkaoBank>& previewBank,
+    const std::string& targetDriverId) {
+  playback_.pause();
+  playback_.stopAudition();
+  playback_.stopSandbox();
+  akseq::play::PlayerOptions options;
+  options.sampleRate = playback_.audioSampleRate();
+  options.bank = previewBank;
+  options.image = flattened_;
+  options.loop = true;
+  options.playbackSeconds = loadedPlaybackSeconds_;
+  options.fadeSeconds = loadedFadeSeconds_;
+  if (const akseq::config::MusicSystemDriver* targetDriver = akseq::config::driverById(targetDriverId);
+      targetDriver != nullptr) {
+    applyPreviewOutputTarget(options, targetDriver, /*sourceIsSnesNative=*/false);
+  }
+  akseq::ui::applySourcePitchPolicy(options, targetDriverId, driverId_);
+  auto player = std::make_unique<akseq::play::Player>(previewSeq, options);
+  playback_.playSandbox(std::move(player));
+}
+
+void MainWindow::stopModalSongPreview() {
+  playback_.stopSandbox();
+}
+
 void MainWindow::applyPreviewTargetEffects(akseq::codec::akao::Sequence& sequence,
                                             const std::string& targetId) {
   // THE TARGET'S EFFECT VOCABULARY. FF4/FF5/FF6 write an S-DSP echo (docs/87 §4); FF7/FF8/FF9 keep the PS1
@@ -36965,6 +36992,10 @@ std::unique_ptr<akseq::ui::InstrumentMappingDialog> MainWindow::buildTargetBankM
   // where the source name looks right for the sources whose own bank is silent about them.
   std::shared_ptr<const akseq::play::AkaoBank> sourceBank =
       loadedSourceBank_ != nullptr ? loadedSourceBank_ : playback_.sharedBank();
+  if (sourceBank != nullptr && akseq::codec::genesis::hasUnbakedGenesisFm(*sourceBank) &&
+      customFmBakedBank_ != nullptr && !customFmBakedBank_->empty()) {
+    sourceBank = customFmBakedBank_;
+  }
   if (sourceBank != nullptr && sourceBank->programMapIsSourceDialect &&
       seq_.driver != akseq::codec::akao::SourceDriver::Akao) {
     sourceBank = akseq::play::bankForBridgedAkao(
@@ -37054,7 +37085,7 @@ std::unique_ptr<akseq::ui::InstrumentMappingDialog> MainWindow::buildTargetBankM
   }
   const int previewBaseKey = akseq::ui::driverReferenceKey(driverId_);
   const std::map<int, int> noInputPrograms;
-  return std::make_unique<akseq::ui::InstrumentMappingDialog>(
+  auto dialog = std::make_unique<akseq::ui::InstrumentMappingDialog>(
       theme_, rows, names, gmPatches, targetModel, this, kinds, preview, preferredPrograms, noNoiseRows,
       preferredTranspose, noInputPrograms,
       /*reverbChoice=*/-1,
@@ -37066,6 +37097,46 @@ std::unique_ptr<akseq::ui::InstrumentMappingDialog> MainWindow::buildTargetBankM
       /*targetRowNames=*/choice.rowNames,
       /*offerConvertOriginal=*/choice.offerConvertOriginal,
       /*previewBaseKey=*/previewBaseKey);
+  dialog->setPreviewSongCallback(
+      [this, targetId = currentDriverId_, fallbackBank = choice.bank](
+          const akseq::ui::InstrumentMappingResult& answer) {
+        std::shared_ptr<const akseq::play::AkaoBank> baseBank =
+            answer.targetBank != nullptr ? answer.targetBank : fallbackBank;
+        if (baseBank == nullptr || !hasSong()) return;
+        akseq::codec::akao::Sequence seqCopy = seq_;
+        if (answer.consolidateToTracks > 0 &&
+            seqCopy.tracks.size() > static_cast<std::size_t>(answer.consolidateToTracks)) {
+          akseq::codec::akao::ConsolidateReport rep{};
+          seqCopy = akseq::codec::akao::consolidateTracks(seqCopy, answer.consolidateToTracks, &rep);
+        }
+        auto previewBank = std::make_shared<akseq::play::AkaoBank>(*baseBank);
+        const std::size_t arts = previewBank->articulationCount();
+        for (const auto& [srcProg, artIdx] : answer.mapping) {
+          if (srcProg < 0 || artIdx < 0 || static_cast<std::size_t>(artIdx) >= arts) continue;
+          if (previewBank->programMap.size() <= static_cast<std::size_t>(srcProg)) {
+            previewBank->programMap.resize(static_cast<std::size_t>(srcProg) + 1u, -1);
+          }
+          previewBank->programMap[static_cast<std::size_t>(srcProg)] = artIdx;
+        }
+        if (!answer.transpose.empty()) {
+          for (auto& track : seqCopy.tracks) {
+            int curProg = 0;
+            for (auto& ev : track.events) {
+              if (ev.category == akseq::codec::akao::Category::Control && ev.opcode == 0xA1) {
+                curProg = ev.operand;
+              } else if (ev.category == akseq::codec::akao::Category::Note && ev.key >= 0) {
+                const auto it = answer.transpose.find(curProg);
+                if (it != answer.transpose.end() && it->second != 0) {
+                  ev.key = std::clamp(ev.key + it->second, 0, 127);
+                }
+              }
+            }
+          }
+        }
+        startModalSongPreview(seqCopy, previewBank, targetId);
+      });
+  dialog->setStopPreviewSongCallback([this]() { stopModalSongPreview(); });
+  return dialog;
 }
 
 void MainWindow::clearUnarrangedBase() noexcept {
@@ -37203,6 +37274,30 @@ bool MainWindow::maybeAdaptHubForTarget(akseq::hub::HubScore& hubScore,
                               const akseq::hub::SampleOptimizationOptions& sampleOpts) {
         if (bankPtr != nullptr) auditionAdaptedSample(*bankPtr, artIdx, target, sampleOpts);
       });
+  dialog.setPreviewSongCallback(
+      [this, hubScore, bank, target](const akseq::hub::AdaptationOptions& previewOpts) {
+        akseq::hub::AdaptationOptions opts = previewOpts;
+        opts.samples.buildOptimizedBank = opts.samples.enabled;
+        const akseq::hub::AdaptationResult adapted =
+            akseq::hub::applyAdaptation(hubScore, bank.get(), target, opts);
+        std::shared_ptr<const akseq::play::AkaoBank> previewBank =
+            adapted.optimizedBank.has_value()
+                ? std::make_shared<const akseq::play::AkaoBank>(*adapted.optimizedBank)
+                : bank;
+        const akseq::hub::AdaptationTargetLimits lim = akseq::hub::targetLimitsForDriver(target);
+        akseq::hub::PsxRealizeOptions realizeOpts;
+        realizeOpts.sourceDriverId = driverId_;
+        realizeOpts.targetDriverId = target;
+        realizeOpts.bakeMultiSampleForTarget = false;
+        realizeOpts.splitPolyphonicTracks = false;
+        realizeOpts.maxTracks = lim.maxTracks > 0 ? static_cast<std::size_t>(lim.maxTracks) : 63u;
+        const akseq::hub::PsxRealizeResult realized =
+            akseq::hub::realizePsxSequence(adapted.score, realizeOpts);
+        if (realized.ok) {
+          startModalSongPreview(realized.sequence, previewBank, target);
+        }
+      });
+  dialog.setStopPreviewSongCallback([this]() { stopModalSongPreview(); });
   if (dialog.exec() != QDialog::Accepted) return false;
   const akseq::hub::AdaptationResult& result = dialog.result();
   hubScore = result.score;
@@ -37613,6 +37708,16 @@ void MainWindow::openFmToSampleDialog() {
       });
 
   dialog.setStopAuditionCallback([this]() { playback_.stopAudition(); });
+  dialog.setPreviewSongCallback(
+      [this, fmSource, target](const akseq::codec::genesis::GenesisBankBakePlan& previewPlan) {
+        auto baked = akseq::codec::genesis::bakeGenesisBankWithPlan(*fmSource, previewPlan);
+        if (!baked.ok()) return;
+        akseq::codec::akao::Sequence seqCopy = seq_;
+        akseq::codec::genesis::applyFmBakePlanToSequence(seqCopy, *fmSource, previewPlan, baked.value);
+        auto previewBank = std::make_shared<const akseq::play::AkaoBank>(std::move(baked.value.bank));
+        startModalSongPreview(seqCopy, previewBank, target);
+      });
+  dialog.setStopPreviewSongCallback([this]() { stopModalSongPreview(); });
 
   if (dialog.exec() != QDialog::Accepted) return;
 
@@ -37798,8 +37903,10 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
     if (!suppressModals_ && akseq::ui::targetCarriesConvertedSourceBank(target) &&
         loadedSourceBank_ != nullptr && akseq::codec::genesis::hasUnbakedGenesisFm(*loadedSourceBank_)) {
       captureOrRestoreUnarrangedBase();
-      targetBankMappingSummary_ =
-          "target library unavailable; opening FM-to-Samples conversion directly";
+      const bool alreadyBaked = (customFmBakedBank_ != nullptr && !customFmBakedBank_->empty());
+      targetBankMappingSummary_ = alreadyBaked
+                                      ? "target library unavailable; converting already-baked FM bank directly"
+                                      : "target library unavailable; opening FM-to-Samples conversion directly";
       return convertLoadedSongToTarget(reason, /*preservePreAppliedEdits=*/true);
     }
     // A NAMED refusal, never a silent FF7 listing: the user's 2026-10-18 report was exactly that fallback.
@@ -38139,7 +38246,8 @@ void MainWindow::maybeOfferTargetLibraryMapping(const char* reason, bool legacyI
     }
     if (target == "it") {
       if (!suppressModals_ && loadedSourceBank_ != nullptr &&
-          akseq::codec::genesis::hasUnbakedGenesisFm(*loadedSourceBank_)) {
+          akseq::codec::genesis::hasUnbakedGenesisFm(*loadedSourceBank_) &&
+          (customFmBakedBank_ == nullptr || customFmBakedBank_->empty())) {
         openFmToSampleDialog();
         lastMappingModalDecision_ =
             "shown: " + source + " -> it opened FM-to-Samples conversion modal (PASS)";
@@ -38815,8 +38923,7 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
   // GENESIS FM -> SAMPLED TARGET: auto-pop the FM-to-Samples modal (pre-fitted to the target RAM budget)
   // so the user can tweak loops/decimation/detune/ADSR/chords before converting, or auto-bake headlessly.
   if (akseq::codec::genesis::hasUnbakedGenesisFm(*sourceBank)) {
-    if (customFmBakedBank_ != nullptr && !customFmBakedBank_->empty() &&
-        customFmBakePlan_.has_value() && customFmBakePlan_->targetDriverId == target) {
+    if (customFmBakedBank_ != nullptr && !customFmBakedBank_->empty()) {
       sourceBank = customFmBakedBank_;
     } else {
       const auto preset = akseq::codec::genesis::isSnesDriverId(target)
@@ -38930,6 +39037,16 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
               auditionOnePcm(baked, key);
             });
         dialog.setStopAuditionCallback([this]() { playback_.stopAudition(); });
+        dialog.setPreviewSongCallback(
+            [this, sourceBank, target](const akseq::codec::genesis::GenesisBankBakePlan& previewPlan) {
+              auto baked = akseq::codec::genesis::bakeGenesisBankWithPlan(*sourceBank, previewPlan);
+              if (!baked.ok()) return;
+              akseq::codec::akao::Sequence seqCopy = seq_;
+              akseq::codec::genesis::applyFmBakePlanToSequence(seqCopy, *sourceBank, previewPlan, baked.value);
+              auto previewBank = std::make_shared<const akseq::play::AkaoBank>(std::move(baked.value.bank));
+              startModalSongPreview(seqCopy, previewBank, target);
+            });
+        dialog.setStopPreviewSongCallback([this]() { stopModalSongPreview(); });
         if (dialog.exec() != QDialog::Accepted) {
           return fail("cancelled by user in FM-to-Samples modal");
         }

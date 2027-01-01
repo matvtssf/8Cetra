@@ -758,7 +758,38 @@ FmToSampleDialog::FmToSampleDialog(const Theme& theme,
 }
 
 FmToSampleDialog::~FmToSampleDialog() {
+  stopSongPreview();
   if (stopAudition_) stopAudition_();
+}
+
+void FmToSampleDialog::setPreviewSongCallback(PreviewSongFn cb) {
+  previewSong_ = std::move(cb);
+  if (previewSongBtn_ != nullptr) {
+    previewSongBtn_->setVisible(sequence_ != nullptr && previewSong_ != nullptr);
+  }
+}
+
+void FmToSampleDialog::stopSongPreview() {
+  if (!songPreviewPlaying_) return;
+  songPreviewPlaying_ = false;
+  if (stopPreviewSong_) stopPreviewSong_();
+  if (previewSongBtn_ != nullptr) {
+    previewSongBtn_->setText(locText("modal.previewSong"));
+  }
+}
+
+void FmToSampleDialog::toggleSongPreview() {
+  if (songPreviewPlaying_) {
+    stopSongPreview();
+    return;
+  }
+  if (!previewSong_) return;
+  if (stopAudition_) stopAudition_();
+  songPreviewPlaying_ = true;
+  if (previewSongBtn_ != nullptr) {
+    previewSongBtn_->setText(locText("modal.stopPreview"));
+  }
+  previewSong_(plan_);
 }
 
 void FmToSampleDialog::buildUi() {
@@ -977,6 +1008,7 @@ void FmToSampleDialog::buildUi() {
     recordTrainAction(selectedIndex_, QStringLiteral("play_orig"), QStringLiteral("clicked"));
 #endif
     if (auditionOriginal_) {
+      stopSongPreview();
       const auto& item = plan_.items[static_cast<std::size_t>(selectedIndex_)];
       auditionOriginal_(item.rowIndex,
                         item.sourceKind == GenesisInstrumentSourceKind::Fm ? item.options.key : item.suggestedRootKey,
@@ -989,6 +1021,7 @@ void FmToSampleDialog::buildUi() {
     recordTrainAction(selectedIndex_, QStringLiteral("play_conv"), QStringLiteral("clicked"));
 #endif
     if (auditionConverted_) {
+      stopSongPreview();
       const auto& item = plan_.items[static_cast<std::size_t>(selectedIndex_)];
       const bool useNoisePitch = item.sourceKind == GenesisInstrumentSourceKind::PsgNoise &&
                                  item.psgOptions.noiseMode == PsgNoiseConvertMode::SampledLoopedNoise &&
@@ -1519,8 +1552,17 @@ void FmToSampleDialog::buildUi() {
   footerSummaryLabel_ = new QLabel(this);
   footer->addWidget(footerSummaryLabel_, 1);
 
+  previewSongBtn_ = new QPushButton(locText("modal.previewSong"), this);
+  previewSongBtn_->setToolTip(locText("modal.previewSong.desc"));
+  previewSongBtn_->setVisible(sequence_ != nullptr && previewSong_ != nullptr);
+  connect(previewSongBtn_, &QPushButton::clicked, this, &FmToSampleDialog::toggleSongPreview);
+  footer->addWidget(previewSongBtn_);
+
   auto* cancelBtn = new QPushButton(locText("dialog.cancel"), this);
-  connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+  connect(cancelBtn, &QPushButton::clicked, this, [this]() {
+    stopSongPreview();
+    reject();
+  });
   footer->addWidget(cancelBtn);
 
   applyBtn_ = new QPushButton(locText("fm2smp.apply"), this);
@@ -2256,6 +2298,7 @@ void FmToSampleDialog::onAutoFitRam() {
 }
 
 void FmToSampleDialog::onApplyClicked() {
+  stopSongPreview();
   if (stopAudition_) stopAudition_();
   auto baked = bakeGenesisBankWithPlan(sourceBank_, plan_, nullptr);
   if (!baked.ok()) {

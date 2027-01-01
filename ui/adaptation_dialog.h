@@ -33,6 +33,8 @@ class AdaptationDialog : public QDialog {
  public:
   using AuditionSampleFn = std::function<void(std::size_t articulationIndex,
                                               const akseq::hub::SampleOptimizationOptions& sampleOpts)>;
+  using PreviewSongFn = std::function<void(const akseq::hub::AdaptationOptions& opts)>;
+  using StopPreviewFn = std::function<void()>;
 
   AdaptationDialog(const Theme& theme,
                    akseq::hub::HubScore sourceScore,
@@ -41,8 +43,11 @@ class AdaptationDialog : public QDialog {
                    const akseq::hub::AdaptationOptions& initialOptions,
                    bool autoApplyOnOpen = false,
                    QWidget* parent = nullptr);
+  ~AdaptationDialog() override;
 
   void setAuditionCallback(AuditionSampleFn callback) { auditionCallback_ = std::move(callback); }
+  void setPreviewSongCallback(PreviewSongFn callback);
+  void setStopPreviewSongCallback(StopPreviewFn callback) { stopPreviewSongCallback_ = std::move(callback); }
   void setInitialTab(int index);
 
   [[nodiscard]] const akseq::hub::AdaptationAnalysis& analysis() const noexcept {
@@ -65,6 +70,8 @@ class AdaptationDialog : public QDialog {
   void recomputePreview();
   void applyRecommendedPreset();
   void onAcceptClicked();
+  void stopSongPreview();
+  void toggleSongPreview();
 
   Theme theme_;
   akseq::hub::HubScore sourceScore_;
@@ -74,6 +81,9 @@ class AdaptationDialog : public QDialog {
   akseq::hub::AdaptationOptions options_;
   akseq::hub::AdaptationResult result_;
   AuditionSampleFn auditionCallback_;
+  PreviewSongFn previewSongCallback_;
+  StopPreviewFn stopPreviewSongCallback_;
+  bool songPreviewPlaying_ = false;
 
   // Header & Summary
   QLabel* subtitleLabel_ = nullptr;
@@ -108,6 +118,7 @@ class AdaptationDialog : public QDialog {
   // Driver Capabilities & Report
   QPlainTextEdit* reportView_ = nullptr;
   QPushButton* autoFitButton_ = nullptr;
+  QPushButton* previewSongBtn_ = nullptr;
   QPushButton* applyButton_ = nullptr;
 
   bool syncLock_ = false;

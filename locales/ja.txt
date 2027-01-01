@@ -3004,3 +3004,6 @@ smp2fm.col.rate = レート
 smp2fm.empty = 現在読み込まれているサンプルがありません。
 smp2fm.convertDisabled = FM に変換 (準備中)
 smp2fm.close = 閉じる
+modal.previewSong = 曲をプレビュー
+modal.stopPreview = プレビュー停止
+modal.previewSong.desc = 現在の設定を反映した曲をプレビュー再生します
