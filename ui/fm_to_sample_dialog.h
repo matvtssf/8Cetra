@@ -1,5 +1,10 @@
 #pragma once
 
+// DIAGNOSTIC ONLY: preset training session logger. Set to 0 before public release.
+#ifndef AKSEQ_FM_PRESET_TRAINER
+#define AKSEQ_FM_PRESET_TRAINER 1
+#endif
+
 #include "akseq/codec/genesis/fm_bake.h"
 #include "akseq/play/akao_bank.h"
 #include "theme.h"
@@ -99,6 +104,19 @@ class FmToSampleDialog : public QDialog {
   [[nodiscard]] int resolvedCurrentLoopEnd(int index) const;
   void applyLoopStartChange(int newStart);
   void applyLoopEndChange(int newEnd);
+#if AKSEQ_FM_PRESET_TRAINER
+  struct TrainActionEntry {
+    int itemIndex = -1;
+    QString action;
+    QString fromVal;
+    QString toVal;
+  };
+  void resetTrainingBaseline(const QString& reason);
+  void recordTrainAction(int itemIndex, const QString& action, const QString& value,
+                         bool coalesce = false);
+  [[nodiscard]] QString resolveTrainingLogPath() const;
+  bool saveTrainingLogEntry(const QString& overridePath = {}, QString* outPath = nullptr);
+#endif
 
   Theme theme_;
   akseq::play::AkaoBank sourceBank_;
@@ -120,6 +138,13 @@ class FmToSampleDialog : public QDialog {
   QLabel* ramReadoutLabel_ = nullptr;
   QComboBox* presetCombo_ = nullptr;
   QComboBox* globalOversampleCombo_ = nullptr;
+#if AKSEQ_FM_PRESET_TRAINER
+  QCheckBox* trainPresetCheck_ = nullptr;
+  QPushButton* trainSaveBtn_ = nullptr;
+  std::vector<akseq::codec::genesis::FmInstrumentBakePlan> trainBaselineItems_;
+  std::vector<TrainActionEntry> trainActionLog_;
+  bool trainDirty_ = false;
+#endif
 
   // Left table
   QTableWidget* table_ = nullptr;

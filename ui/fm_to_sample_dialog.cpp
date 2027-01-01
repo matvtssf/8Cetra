@@ -27,6 +27,17 @@
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QVBoxLayout>
+#if AKSEQ_FM_PRESET_TRAINER
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QTemporaryDir>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -177,6 +188,166 @@ std::uint32_t nonFmBankBytes(const akseq::play::AkaoBank& bank, std::string_view
   }
   return total;
 }
+
+#if AKSEQ_FM_PRESET_TRAINER
+QString presetIdString(FmConversionPreset preset) {
+  switch (preset) {
+    case FmConversionPreset::SnesAramSaver: return QStringLiteral("SnesAramSaver");
+    case FmConversionPreset::SnesBalanced: return QStringLiteral("SnesBalanced");
+    case FmConversionPreset::Ps1SpuQuality: return QStringLiteral("Ps1SpuQuality");
+    case FmConversionPreset::HighQualityIt: return QStringLiteral("HighQualityIt");
+  }
+  return QStringLiteral("Unknown");
+}
+
+QString loopModeString(FmLoopMode m) {
+  switch (m) {
+    case FmLoopMode::TrimmedSingleCycle: return QStringLiteral("TrimmedSingleCycle");
+    case FmLoopMode::AttackPlusShortLoop: return QStringLiteral("AttackPlusShortLoop");
+    case FmLoopMode::PhaseCycleLoop: return QStringLiteral("PhaseCycleLoop");
+    case FmLoopMode::ShortLoopWithPhaseEnvelope: return QStringLiteral("ShortLoopWithPhaseEnvelope");
+    case FmLoopMode::OneShot: return QStringLiteral("OneShot");
+  }
+  return QStringLiteral("Unknown");
+}
+
+QString detuneModeString(FmDetuneMode m) {
+  switch (m) {
+    case FmDetuneMode::StripForCleanLoop: return QStringLiteral("StripForCleanLoop");
+    case FmDetuneMode::RecordPhaseCycle: return QStringLiteral("RecordPhaseCycle");
+    case FmDetuneMode::MimicWithVolumeEnvelope: return QStringLiteral("MimicWithVolumeEnvelope");
+    case FmDetuneMode::KeepRaw: return QStringLiteral("KeepRaw");
+  }
+  return QStringLiteral("Unknown");
+}
+
+QString blockAlignString(FmBlockAlignTarget t) {
+  switch (t) {
+    case FmBlockAlignTarget::Auto: return QStringLiteral("Auto");
+    case FmBlockAlignTarget::None: return QStringLiteral("None");
+    case FmBlockAlignTarget::SnesBrr16: return QStringLiteral("SnesBrr16");
+    case FmBlockAlignTarget::PsxSpu28: return QStringLiteral("PsxSpu28");
+  }
+  return QStringLiteral("Unknown");
+}
+
+QString psgNoiseModeString(PsgNoiseConvertMode m) {
+  switch (m) {
+    case PsgNoiseConvertMode::SampledLoopedNoise: return QStringLiteral("SampledLoopedNoise");
+    case PsgNoiseConvertMode::ToneSample: return QStringLiteral("ToneSample");
+    case PsgNoiseConvertMode::HardwareNoiseGenerator: return QStringLiteral("HardwareNoiseGenerator");
+  }
+  return QStringLiteral("Unknown");
+}
+
+QString psgWaveformString(PsgToneWaveform w) {
+  switch (w) {
+    case PsgToneWaveform::Square50: return QStringLiteral("Square50");
+    case PsgToneWaveform::Pulse25: return QStringLiteral("Pulse25");
+    case PsgToneWaveform::Pulse12: return QStringLiteral("Pulse12");
+    case PsgToneWaveform::Triangle: return QStringLiteral("Triangle");
+  }
+  return QStringLiteral("Unknown");
+}
+
+QJsonObject fmPatchToJson(const akseq::config::FmPatch& patch) {
+  QJsonObject obj;
+  obj.insert(QStringLiteral("alg"), static_cast<int>(patch.algorithm));
+  obj.insert(QStringLiteral("fb"), static_cast<int>(patch.feedback));
+  QJsonArray ops;
+  for (const auto& op : patch.operators) {
+    QJsonObject o;
+    o.insert(QStringLiteral("mul"), static_cast<int>(op.mul));
+    o.insert(QStringLiteral("dt"), static_cast<int>(op.detune));
+    o.insert(QStringLiteral("tl"), static_cast<int>(op.totalLevel));
+    o.insert(QStringLiteral("rs"), static_cast<int>(op.rateScaling));
+    o.insert(QStringLiteral("ar"), static_cast<int>(op.attackRate));
+    o.insert(QStringLiteral("am"), op.amplitudeModulation ? 1 : 0);
+    o.insert(QStringLiteral("dr"), static_cast<int>(op.decayRate));
+    o.insert(QStringLiteral("sr"), static_cast<int>(op.sustainRate));
+    o.insert(QStringLiteral("sl"), static_cast<int>(op.sustainLevel));
+    o.insert(QStringLiteral("rr"), static_cast<int>(op.releaseRate));
+    o.insert(QStringLiteral("ssg"), static_cast<int>(op.ssgEg));
+    ops.push_back(o);
+  }
+  obj.insert(QStringLiteral("ops"), ops);
+  return obj;
+}
+
+QJsonObject fmOptionsToJson(const FmBakeOptions& opt) {
+  QJsonObject o;
+  o.insert(QStringLiteral("loopMode"), loopModeString(opt.loopMode));
+  o.insert(QStringLiteral("detuneMode"), detuneModeString(opt.detuneMode));
+  o.insert(QStringLiteral("blockAlign"), blockAlignString(opt.blockAlign));
+  o.insert(QStringLiteral("sampleRate"), static_cast<int>(opt.sampleRate));
+  o.insert(QStringLiteral("decimationFactor"), opt.decimationFactor);
+  o.insert(QStringLiteral("oversample"), opt.oversample);
+  o.insert(QStringLiteral("loopStartSamples"), opt.loopStartSamples);
+  o.insert(QStringLiteral("loopEndSamples"), opt.loopEndSamples);
+  o.insert(QStringLiteral("trimStart"), opt.trimStart);
+  o.insert(QStringLiteral("trimEnd"), opt.trimEnd);
+  o.insert(QStringLiteral("loopCycles"), opt.loopCycles);
+  o.insert(QStringLiteral("loopCrossfadeSamples"), opt.loopCrossfadeSamples);
+  o.insert(QStringLiteral("maxPhaseCycleMs"), opt.maxPhaseCycleMs);
+  o.insert(QStringLiteral("matchAdsr"), opt.matchAdsr);
+  o.insert(QStringLiteral("flattenCarrierEnvelope"), opt.flattenCarrierEnvelope);
+  o.insert(QStringLiteral("normalizePeak"), opt.normalizePeak);
+  o.insert(QStringLiteral("key"), opt.key);
+  QJsonArray chord;
+  for (int iv : opt.chordIntervals) chord.push_back(iv);
+  o.insert(QStringLiteral("chordIntervals"), chord);
+  return o;
+}
+
+QJsonObject psgOptionsToJson(const PsgBakeOptions& p) {
+  QJsonObject o;
+  o.insert(QStringLiteral("noiseMode"), psgNoiseModeString(p.noiseMode));
+  o.insert(QStringLiteral("toneWaveform"), psgWaveformString(p.toneWaveform));
+  o.insert(QStringLiteral("sampleRate"), static_cast<int>(p.sampleRate));
+  o.insert(QStringLiteral("loopLengthSamples"), p.loopLengthSamples);
+  o.insert(QStringLiteral("useHardwareNoiseGenerator"), p.useHardwareNoiseGenerator);
+  o.insert(QStringLiteral("hardwareNoiseClock"), p.hardwareNoiseClock);
+  o.insert(QStringLiteral("periodicNoise"), p.periodicNoise);
+  o.insert(QStringLiteral("gainPercent"), p.gainPercent);
+  return o;
+}
+
+QJsonArray diffFmOptions(const FmBakeOptions& base, const FmBakeOptions& cur) {
+  QJsonArray changed;
+  if (base.loopMode != cur.loopMode) changed.push_back(QStringLiteral("loopMode"));
+  if (base.detuneMode != cur.detuneMode) changed.push_back(QStringLiteral("detuneMode"));
+  if (base.blockAlign != cur.blockAlign) changed.push_back(QStringLiteral("blockAlign"));
+  if (base.sampleRate != cur.sampleRate) changed.push_back(QStringLiteral("sampleRate"));
+  if (base.decimationFactor != cur.decimationFactor) changed.push_back(QStringLiteral("decimationFactor"));
+  if (base.oversample != cur.oversample) changed.push_back(QStringLiteral("oversample"));
+  if (base.loopStartSamples != cur.loopStartSamples) changed.push_back(QStringLiteral("loopStartSamples"));
+  if (base.loopEndSamples != cur.loopEndSamples) changed.push_back(QStringLiteral("loopEndSamples"));
+  if (base.trimStart != cur.trimStart) changed.push_back(QStringLiteral("trimStart"));
+  if (base.trimEnd != cur.trimEnd) changed.push_back(QStringLiteral("trimEnd"));
+  if (base.loopCycles != cur.loopCycles) changed.push_back(QStringLiteral("loopCycles"));
+  if (base.loopCrossfadeSamples != cur.loopCrossfadeSamples) changed.push_back(QStringLiteral("loopCrossfadeSamples"));
+  if (std::abs(base.maxPhaseCycleMs - cur.maxPhaseCycleMs) > 0.5) changed.push_back(QStringLiteral("maxPhaseCycleMs"));
+  if (base.matchAdsr != cur.matchAdsr) changed.push_back(QStringLiteral("matchAdsr"));
+  if (base.flattenCarrierEnvelope != cur.flattenCarrierEnvelope) changed.push_back(QStringLiteral("flattenCarrierEnvelope"));
+  if (base.normalizePeak != cur.normalizePeak) changed.push_back(QStringLiteral("normalizePeak"));
+  if (base.key != cur.key) changed.push_back(QStringLiteral("key"));
+  if (base.chordIntervals != cur.chordIntervals) changed.push_back(QStringLiteral("chordIntervals"));
+  return changed;
+}
+
+QJsonArray diffPsgOptions(const PsgBakeOptions& base, const PsgBakeOptions& cur) {
+  QJsonArray changed;
+  if (base.noiseMode != cur.noiseMode) changed.push_back(QStringLiteral("noiseMode"));
+  if (base.toneWaveform != cur.toneWaveform) changed.push_back(QStringLiteral("toneWaveform"));
+  if (base.sampleRate != cur.sampleRate) changed.push_back(QStringLiteral("sampleRate"));
+  if (base.loopLengthSamples != cur.loopLengthSamples) changed.push_back(QStringLiteral("loopLengthSamples"));
+  if (base.useHardwareNoiseGenerator != cur.useHardwareNoiseGenerator) changed.push_back(QStringLiteral("useHardwareNoiseGenerator"));
+  if (base.hardwareNoiseClock != cur.hardwareNoiseClock) changed.push_back(QStringLiteral("hardwareNoiseClock"));
+  if (base.periodicNoise != cur.periodicNoise) changed.push_back(QStringLiteral("periodicNoise"));
+  if (base.gainPercent != cur.gainPercent) changed.push_back(QStringLiteral("gainPercent"));
+  return changed;
+}
+#endif
 
 }  // namespace
 
@@ -636,6 +807,51 @@ void FmToSampleDialog::buildUi() {
   autoFitBtn->setEnabled(plan_.ramBudgetBytes > 0u);
   toolbar->addWidget(autoFitBtn);
 
+#if AKSEQ_FM_PRESET_TRAINER
+  trainPresetCheck_ = new QCheckBox(locText("fm2smp.trainPreset"), this);
+  trainPresetCheck_->setToolTip(locText("fm2smp.trainPresetTip"));
+  trainPresetCheck_->setObjectName(QStringLiteral("fmTrainPresetCheck"));
+  toolbar->addWidget(trainPresetCheck_);
+
+  trainSaveBtn_ = new QPushButton(locText("fm2smp.trainSave"), this);
+  trainSaveBtn_->setObjectName(QStringLiteral("fmTrainSaveBtn"));
+  trainSaveBtn_->setVisible(false);
+  toolbar->addWidget(trainSaveBtn_);
+
+  connect(trainPresetCheck_, &QCheckBox::toggled, this, [this](bool checked) {
+    trainSaveBtn_->setVisible(checked);
+    if (checked) {
+      resetTrainingBaseline(QStringLiteral("training_enabled"));
+      const QString presetName = presetCombo_->currentText();
+      diagnosticLabel_->setText(
+          QStringLiteral("[Diagnostic] Training preset '%1' -> %2")
+              .arg(presetName, resolveTrainingLogPath()));
+    } else if (diagnosticLabel_) {
+      diagnosticLabel_->clear();
+    }
+  });
+  connect(presetCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+    if (trainPresetCheck_ && trainPresetCheck_->isChecked()) {
+      const auto preset = static_cast<FmConversionPreset>(presetCombo_->currentData().toInt());
+      recordTrainAction(-1, QStringLiteral("preset_selected"), presetIdString(preset));
+      diagnosticLabel_->setText(
+          QStringLiteral("[Diagnostic] Training preset '%1' -> %2")
+              .arg(presetCombo_->currentText(), resolveTrainingLogPath()));
+    }
+  });
+  connect(trainSaveBtn_, &QPushButton::clicked, this, [this]() {
+    QString savedPath;
+    if (saveTrainingLogEntry({}, &savedPath)) {
+      diagnosticLabel_->setText(
+          QStringLiteral("[Diagnostic] Saved training log (%1 actions) -> %2")
+              .arg(trainActionLog_.size())
+              .arg(savedPath));
+    } else {
+      diagnosticLabel_->setText(QStringLiteral("[Diagnostic] Failed to save training log"));
+    }
+  });
+#endif
+
   toolbar->addStretch(1);
   toolbar->addWidget(new QLabel(locText("fm2smp.globalOversample"), this));
   globalOversampleCombo_ = new QComboBox(this);
@@ -751,6 +967,9 @@ void FmToSampleDialog::buildUi() {
   stopBtn_ = new QPushButton(locText("fm2smp.stop"), rightFrame);
   connect(playOrigBtn_, &QPushButton::clicked, this, [this]() {
     if (selectedIndex_ < 0 || selectedIndex_ >= static_cast<int>(plan_.items.size())) return;
+#if AKSEQ_FM_PRESET_TRAINER
+    recordTrainAction(selectedIndex_, QStringLiteral("play_orig"), QStringLiteral("clicked"));
+#endif
     if (auditionOriginal_) {
       const auto& item = plan_.items[static_cast<std::size_t>(selectedIndex_)];
       auditionOriginal_(item.rowIndex,
@@ -760,6 +979,9 @@ void FmToSampleDialog::buildUi() {
   });
   connect(playConvBtn_, &QPushButton::clicked, this, [this]() {
     if (selectedIndex_ < 0 || selectedIndex_ >= static_cast<int>(cachedBakes_.size())) return;
+#if AKSEQ_FM_PRESET_TRAINER
+    recordTrainAction(selectedIndex_, QStringLiteral("play_conv"), QStringLiteral("clicked"));
+#endif
     if (auditionConverted_) {
       const auto& item = plan_.items[static_cast<std::size_t>(selectedIndex_)];
       const int key = item.sourceKind == GenesisInstrumentSourceKind::Fm
@@ -846,6 +1068,12 @@ void FmToSampleDialog::buildUi() {
     applyLoopEndChange(val);
   });
   connect(loopLockBtn_, &QPushButton::toggled, this, [this](bool checked) {
+#if AKSEQ_FM_PRESET_TRAINER
+    if (!syncLock_ && selectedIndex_ >= 0) {
+      recordTrainAction(selectedIndex_, QStringLiteral("loop_lock"),
+                        checked ? QStringLiteral("on") : QStringLiteral("off"));
+    }
+#endif
     if (!checked || syncLock_ || selectedIndex_ < 0 ||
         selectedIndex_ >= static_cast<int>(plan_.items.size())) {
       return;
@@ -1467,6 +1695,10 @@ void FmToSampleDialog::applyLoopStartChange(int newStart) {
     }
     lastLoopStart_ = newStart;
     lastLoopEnd_ = newEnd;
+#if AKSEQ_FM_PRESET_TRAINER
+    recordTrainAction(selectedIndex_, QStringLiteral("loop_start_locked"),
+                      QStringLiteral("%1..%2").arg(newStart).arg(newEnd), true);
+#endif
   } else {
     {
       QSignalBlocker b1(loopStartSlider_);
@@ -1476,6 +1708,10 @@ void FmToSampleDialog::applyLoopStartChange(int newStart) {
     }
     lastLoopStart_ = newStart;
     lockedLoopSpan_ = std::max(4, lastLoopEnd_ - lastLoopStart_);
+#if AKSEQ_FM_PRESET_TRAINER
+    recordTrainAction(selectedIndex_, QStringLiteral("loop_start"),
+                      QString::number(newStart), true);
+#endif
   }
   readControlsIntoItem(selectedIndex_);
 }
@@ -1502,6 +1738,10 @@ void FmToSampleDialog::applyLoopEndChange(int newEnd) {
     }
     lastLoopStart_ = newStart;
     lastLoopEnd_ = newEnd;
+#if AKSEQ_FM_PRESET_TRAINER
+    recordTrainAction(selectedIndex_, QStringLiteral("loop_end_locked"),
+                      QStringLiteral("%1..%2").arg(newStart).arg(newEnd), true);
+#endif
   } else {
     {
       QSignalBlocker b1(loopEndSlider_);
@@ -1511,6 +1751,10 @@ void FmToSampleDialog::applyLoopEndChange(int newEnd) {
     }
     lastLoopEnd_ = (newEnd > 0) ? newEnd : resolvedCurrentLoopEnd(selectedIndex_);
     lockedLoopSpan_ = std::max(4, lastLoopEnd_ - lastLoopStart_);
+#if AKSEQ_FM_PRESET_TRAINER
+    recordTrainAction(selectedIndex_, QStringLiteral("loop_end"),
+                      QString::number(newEnd), true);
+#endif
   }
   readControlsIntoItem(selectedIndex_);
 }
@@ -1521,6 +1765,9 @@ void FmToSampleDialog::readControlsIntoItem(int index) {
   if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone ||
       item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
     auto& p = item.psgOptions;
+#if AKSEQ_FM_PRESET_TRAINER
+    const PsgBakeOptions prevPsg = p;
+#endif
     if (item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
       p.noiseMode = static_cast<PsgNoiseConvertMode>(psgNoiseModeCombo_->currentData().toInt());
       p.useHardwareNoiseGenerator = psgHwNoiseCheck_->isChecked() ||
@@ -1533,6 +1780,16 @@ void FmToSampleDialog::readControlsIntoItem(int index) {
     p.sampleRate = psgSampleRateCombo_->currentData().toUInt();
     p.loopLengthSamples = psgLoopLenSpin_->value();
     p.gainPercent = psgGainSpin_->value();
+#if AKSEQ_FM_PRESET_TRAINER
+    if (prevPsg.noiseMode != p.noiseMode) recordTrainAction(index, QStringLiteral("psg_noise_mode"), psgNoiseModeString(p.noiseMode));
+    if (prevPsg.toneWaveform != p.toneWaveform) recordTrainAction(index, QStringLiteral("psg_waveform"), psgWaveformString(p.toneWaveform));
+    if (prevPsg.sampleRate != p.sampleRate) recordTrainAction(index, QStringLiteral("psg_sample_rate"), QString::number(p.sampleRate));
+    if (prevPsg.loopLengthSamples != p.loopLengthSamples) recordTrainAction(index, QStringLiteral("psg_loop_len"), QString::number(p.loopLengthSamples));
+    if (prevPsg.useHardwareNoiseGenerator != p.useHardwareNoiseGenerator) recordTrainAction(index, QStringLiteral("psg_hw_noise"), p.useHardwareNoiseGenerator ? QStringLiteral("on") : QStringLiteral("off"));
+    if (prevPsg.hardwareNoiseClock != p.hardwareNoiseClock) recordTrainAction(index, QStringLiteral("psg_hw_clock"), QString::number(p.hardwareNoiseClock), true);
+    if (prevPsg.periodicNoise != p.periodicNoise) recordTrainAction(index, QStringLiteral("psg_periodic"), p.periodicNoise ? QStringLiteral("periodic") : QStringLiteral("white"));
+    if (prevPsg.gainPercent != p.gainPercent) recordTrainAction(index, QStringLiteral("psg_gain"), QString::number(p.gainPercent), true);
+#endif
     rebakeItem(index);
     syncControlsFromItem(index);
     updateRamSummary();
@@ -1541,6 +1798,9 @@ void FmToSampleDialog::readControlsIntoItem(int index) {
   }
 
   auto& opt = item.options;
+#if AKSEQ_FM_PRESET_TRAINER
+  const FmBakeOptions prevOpt = opt;
+#endif
   const unsigned oldEffRate = std::clamp<unsigned>(
       opt.sampleRate / static_cast<unsigned>(std::max(1, opt.decimationFactor)), 4000u, 48000u);
   opt.useSmartLoop = true;
@@ -1578,6 +1838,25 @@ void FmToSampleDialog::readControlsIntoItem(int index) {
   opt.normalizePeak = normalizeCheck_->isChecked();
   opt.chordIntervals = parseIntervals(chordIntervalsEdit_->text());
   opt.key = rootKeySpin_->value();
+
+#if AKSEQ_FM_PRESET_TRAINER
+  if (prevOpt.loopMode != opt.loopMode) recordTrainAction(index, QStringLiteral("loop_mode"), loopModeString(opt.loopMode));
+  if (prevOpt.trimStart != opt.trimStart) recordTrainAction(index, QStringLiteral("trim_before"), opt.trimStart ? QStringLiteral("on") : QStringLiteral("off"));
+  if (prevOpt.trimEnd != opt.trimEnd) recordTrainAction(index, QStringLiteral("trim_after"), opt.trimEnd ? QStringLiteral("on") : QStringLiteral("off"));
+  if (prevOpt.loopCycles != opt.loopCycles) recordTrainAction(index, QStringLiteral("loop_cycles"), QString::number(opt.loopCycles));
+  if (prevOpt.loopCrossfadeSamples != opt.loopCrossfadeSamples) recordTrainAction(index, QStringLiteral("crossfade"), QString::number(opt.loopCrossfadeSamples));
+  if (prevOpt.sampleRate != opt.sampleRate) recordTrainAction(index, QStringLiteral("sample_rate"), QString::number(opt.sampleRate));
+  if (prevOpt.decimationFactor != opt.decimationFactor) recordTrainAction(index, QStringLiteral("decimation"), QString::number(opt.decimationFactor));
+  if (prevOpt.oversample != opt.oversample) recordTrainAction(index, QStringLiteral("oversample"), QString::number(opt.oversample));
+  if (prevOpt.blockAlign != opt.blockAlign) recordTrainAction(index, QStringLiteral("block_align"), blockAlignString(opt.blockAlign));
+  if (prevOpt.detuneMode != opt.detuneMode) recordTrainAction(index, QStringLiteral("detune_mode"), detuneModeString(opt.detuneMode));
+  if (std::abs(prevOpt.maxPhaseCycleMs - opt.maxPhaseCycleMs) > 0.5) recordTrainAction(index, QStringLiteral("max_phase_ms"), QString::number(opt.maxPhaseCycleMs), true);
+  if (prevOpt.matchAdsr != opt.matchAdsr) recordTrainAction(index, QStringLiteral("match_adsr"), opt.matchAdsr ? QStringLiteral("on") : QStringLiteral("off"));
+  if (prevOpt.flattenCarrierEnvelope != opt.flattenCarrierEnvelope) recordTrainAction(index, QStringLiteral("flatten_carrier"), opt.flattenCarrierEnvelope ? QStringLiteral("on") : QStringLiteral("off"));
+  if (prevOpt.normalizePeak != opt.normalizePeak) recordTrainAction(index, QStringLiteral("normalize"), opt.normalizePeak ? QStringLiteral("on") : QStringLiteral("off"));
+  if (prevOpt.chordIntervals != opt.chordIntervals) recordTrainAction(index, QStringLiteral("chord"), formatIntervals(opt.chordIntervals));
+  if (prevOpt.key != opt.key) recordTrainAction(index, QStringLiteral("root_key"), QString::number(opt.key));
+#endif
 
   rebakeItem(index);
   syncControlsFromItem(index);
@@ -1719,6 +1998,11 @@ void FmToSampleDialog::applyPresetToAll() {
     syncControlsFromItem(selectedIndex_);
     lockedLoopSpan_ = std::max(4, lastLoopEnd_ - lastLoopStart_);
   }
+#if AKSEQ_FM_PRESET_TRAINER
+  if (trainPresetCheck_ && trainPresetCheck_->isChecked()) {
+    resetTrainingBaseline(QStringLiteral("apply_preset"));
+  }
+#endif
 }
 
 void FmToSampleDialog::onAutoFindLoop(FmAutoLoopKind kind) {
@@ -1750,6 +2034,12 @@ void FmToSampleDialog::onAutoFindLoop(FmAutoLoopKind kind) {
       item.options.detuneMode = FmDetuneMode::KeepRaw;
     }
   }
+#if AKSEQ_FM_PRESET_TRAINER
+  recordTrainAction(
+      selectedIndex_,
+      kind == FmAutoLoopKind::ShortLoop ? QStringLiteral("auto_short_loop") : QStringLiteral("auto_long_loop"),
+      QStringLiteral("%1..%2 (%3 cyc)").arg(res.loopStartSamples).arg(res.loopEndSamples).arg(res.detectedCycles));
+#endif
   rebakeItem(selectedIndex_);
   syncControlsFromItem(selectedIndex_);
   lockedLoopSpan_ = std::max(4, lastLoopEnd_ - lastLoopStart_);
@@ -1762,6 +2052,9 @@ void FmToSampleDialog::onAutoFindLoop(FmAutoLoopKind kind) {
 
 void FmToSampleDialog::onAutoFitRam() {
   autoFitFmBakePlanToBudget(sourceBank_, plan_);
+#if AKSEQ_FM_PRESET_TRAINER
+  recordTrainAction(-1, QStringLiteral("auto_fit_ram"), QStringLiteral("applied"));
+#endif
   rebakeAll();
   sliderMaxSamples_ = 0;
   if (selectedIndex_ >= 0) {
@@ -1777,9 +2070,153 @@ void FmToSampleDialog::onApplyClicked() {
     diagnosticLabel_->setText(QString::fromStdString(baked.error.detail));
     return;
   }
+#if AKSEQ_FM_PRESET_TRAINER
+  if (trainPresetCheck_ && trainPresetCheck_->isChecked() && trainDirty_) {
+    (void)saveTrainingLogEntry();
+  }
+#endif
   result_ = std::move(baked.value);
   accept();
 }
+
+#if AKSEQ_FM_PRESET_TRAINER
+void FmToSampleDialog::resetTrainingBaseline(const QString& reason) {
+  trainBaselineItems_ = plan_.items;
+  trainActionLog_.clear();
+  trainDirty_ = false;
+  const auto preset = static_cast<FmConversionPreset>(presetCombo_->currentData().toInt());
+  TrainActionEntry entry;
+  entry.itemIndex = -1;
+  entry.action = reason;
+  entry.toVal = presetIdString(preset);
+  trainActionLog_.push_back(entry);
+}
+
+void FmToSampleDialog::recordTrainAction(int itemIndex, const QString& action,
+                                         const QString& value, bool coalesce) {
+  if (!trainPresetCheck_ || !trainPresetCheck_->isChecked() || syncLock_) return;
+  if (coalesce && !trainActionLog_.empty() &&
+      trainActionLog_.back().itemIndex == itemIndex &&
+      trainActionLog_.back().action == action) {
+    trainActionLog_.back().toVal = value;
+  } else {
+    TrainActionEntry entry;
+    entry.itemIndex = itemIndex;
+    entry.action = action;
+    entry.toVal = value;
+    trainActionLog_.push_back(entry);
+  }
+  trainDirty_ = true;
+}
+
+QString FmToSampleDialog::resolveTrainingLogPath() const {
+  const QString appDir = QCoreApplication::applicationDirPath();
+  const QStringList candidates = {
+      QDir::currentPath() + QStringLiteral("/scratch"),
+      QDir::cleanPath(appDir + QStringLiteral("/../../scratch")),
+      QStringLiteral("C:/AI_Work/Akao_Sequencer/scratch"),
+  };
+  for (const QString& dir : candidates) {
+    if (QFileInfo::exists(dir) && QFileInfo(dir).isDir()) {
+      return QDir(dir).filePath(QStringLiteral("fm_preset_training.jsonl"));
+    }
+  }
+  return QDir(appDir).filePath(QStringLiteral("fm_preset_training.jsonl"));
+}
+
+bool FmToSampleDialog::saveTrainingLogEntry(const QString& overridePath, QString* outPath) {
+  const QString path = overridePath.isEmpty() ? resolveTrainingLogPath() : overridePath;
+  if (outPath != nullptr) *outPath = path;
+  QDir().mkpath(QFileInfo(path).absolutePath());
+
+  const auto preset = static_cast<FmConversionPreset>(presetCombo_->currentData().toInt());
+  QJsonObject root;
+  root.insert(QStringLiteral("timestamp"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
+  root.insert(QStringLiteral("trainedPreset"), presetIdString(preset));
+  root.insert(QStringLiteral("targetDriverId"), QString::fromStdString(plan_.targetDriverId));
+  root.insert(QStringLiteral("ramBudgetBytes"), static_cast<qint64>(plan_.ramBudgetBytes));
+
+  QJsonArray itemsArr;
+  for (std::size_t i = 0; i < plan_.items.size(); ++i) {
+    const auto& cur = plan_.items[i];
+    QJsonObject io;
+    io.insert(QStringLiteral("index"), static_cast<int>(i));
+    io.insert(QStringLiteral("rowIndex"), static_cast<int>(cur.rowIndex));
+    io.insert(QStringLiteral("name"), QString::fromStdString(cur.name));
+    io.insert(QStringLiteral("suggestedRootKey"), cur.suggestedRootKey);
+    if (cur.sourceKind == GenesisInstrumentSourceKind::Fm) {
+      io.insert(QStringLiteral("sourceKind"), QStringLiteral("Fm"));
+      if (cur.rowIndex < sourceBank_.genesisPatches.size() && sourceBank_.genesisPatches[cur.rowIndex].hasFm) {
+        io.insert(QStringLiteral("patch"), fmPatchToJson(sourceBank_.genesisPatches[cur.rowIndex].fm));
+      }
+      QJsonObject analysisObj;
+      analysisObj.insert(QStringLiteral("alg"), static_cast<int>(cur.analysis.algorithm));
+      analysisObj.insert(QStringLiteral("carrierCount"), cur.analysis.carrierCount);
+      analysisObj.insert(QStringLiteral("hasDetune"), cur.analysis.hasDetune);
+      analysisObj.insert(QStringLiteral("hasCarrierDetune"), cur.analysis.hasCarrierDetune);
+      analysisObj.insert(QStringLiteral("estimatedBeatHz"), cur.analysis.estimatedBeatHz);
+      analysisObj.insert(QStringLiteral("estimatedPhaseCycleMs"), cur.analysis.estimatedPhaseCycleMs);
+      analysisObj.insert(QStringLiteral("estimatedModSettleMs"), cur.analysis.estimatedModSettleMs);
+      analysisObj.insert(QStringLiteral("isPercussive"), cur.analysis.isPercussive);
+      io.insert(QStringLiteral("analysis"), analysisObj);
+      if (i < trainBaselineItems_.size() &&
+          trainBaselineItems_[i].sourceKind == GenesisInstrumentSourceKind::Fm) {
+        io.insert(QStringLiteral("baseline"), fmOptionsToJson(trainBaselineItems_[i].options));
+        io.insert(QStringLiteral("changedFields"),
+                  diffFmOptions(trainBaselineItems_[i].options, cur.options));
+      }
+      io.insert(QStringLiteral("final"), fmOptionsToJson(cur.options));
+    } else {
+      io.insert(QStringLiteral("sourceKind"),
+                cur.sourceKind == GenesisInstrumentSourceKind::PsgTone
+                    ? QStringLiteral("PsgTone")
+                    : QStringLiteral("PsgNoise"));
+      if (i < trainBaselineItems_.size() &&
+          trainBaselineItems_[i].sourceKind == cur.sourceKind) {
+        io.insert(QStringLiteral("baseline"), psgOptionsToJson(trainBaselineItems_[i].psgOptions));
+        io.insert(QStringLiteral("changedFields"),
+                  diffPsgOptions(trainBaselineItems_[i].psgOptions, cur.psgOptions));
+      }
+      io.insert(QStringLiteral("final"), psgOptionsToJson(cur.psgOptions));
+    }
+    if (i < cachedBakes_.size()) {
+      const auto& b = cachedBakes_[i];
+      QJsonObject bakeObj;
+      bakeObj.insert(QStringLiteral("pcmSamples"), static_cast<qint64>(b.pcm.size()));
+      bakeObj.insert(QStringLiteral("sampleRate"), static_cast<int>(b.sampleRate));
+      bakeObj.insert(QStringLiteral("loopStart"), static_cast<qint64>(b.loopStart));
+      bakeObj.insert(QStringLiteral("loopEnd"), static_cast<qint64>(b.loopEnd));
+      bakeObj.insert(QStringLiteral("brrBytes"), static_cast<qint64>(b.brrBytes));
+      bakeObj.insert(QStringLiteral("spuBytes"), static_cast<qint64>(b.spuBytes));
+      bakeObj.insert(QStringLiteral("usesHardwareNoise"), b.usesHardwareNoise);
+      io.insert(QStringLiteral("baked"), bakeObj);
+    }
+    itemsArr.push_back(io);
+  }
+  root.insert(QStringLiteral("items"), itemsArr);
+
+  QJsonArray actionsArr;
+  for (const auto& entry : trainActionLog_) {
+    QJsonObject ao;
+    ao.insert(QStringLiteral("item"), entry.itemIndex);
+    ao.insert(QStringLiteral("action"), entry.action);
+    if (!entry.fromVal.isEmpty()) ao.insert(QStringLiteral("from"), entry.fromVal);
+    ao.insert(QStringLiteral("value"), entry.toVal);
+    actionsArr.push_back(ao);
+  }
+  root.insert(QStringLiteral("actions"), actionsArr);
+
+  QFile file(path);
+  if (!file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+    return false;
+  }
+  file.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+  file.write("\n");
+  file.close();
+  trainDirty_ = false;
+  return true;
+}
+#endif
 
 QString FmToSampleDialog::summary() const {
   std::uint32_t totalBrr = 0;
@@ -1887,8 +2324,51 @@ bool FmToSampleDialog::runLoopLockSelfTest(std::string* outReport) {
                 std::to_string(loopEndSpin_->value()));
   }
 
+#if AKSEQ_FM_PRESET_TRAINER
+  // 6. Diagnostic preset training mode JSONL logger round-trip.
+  {
+    QTemporaryDir tmpDir;
+    if (!tmpDir.isValid()) return fail("could not create temp dir for trainer test");
+    const QString logPath = tmpDir.filePath(QStringLiteral("train_test.jsonl"));
+    trainPresetCheck_->setChecked(true);
+    const bool prevTrim = trimBeforeCheck_->isChecked();
+    trimBeforeCheck_->setChecked(!prevTrim);
+    if (!saveTrainingLogEntry(logPath)) {
+      trainPresetCheck_->setChecked(false);
+      return fail("saveTrainingLogEntry returned false");
+    }
+    trimBeforeCheck_->setChecked(prevTrim);
+    trainPresetCheck_->setChecked(false);
+
+    QFile f(logPath);
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+      return fail("could not read back trainer log");
+    }
+    const QByteArray line = f.readLine().trimmed();
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(line, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+      return fail("trainer log JSON parse failed");
+    }
+    const QJsonObject obj = doc.object();
+    if (obj.value(QStringLiteral("trainedPreset")).toString().isEmpty() ||
+        obj.value(QStringLiteral("items")).toArray().isEmpty() ||
+        obj.value(QStringLiteral("actions")).toArray().isEmpty()) {
+      return fail("trainer log missing trainedPreset/items/actions");
+    }
+    bool sawTrimStart = false;
+    for (const auto& iv : obj.value(QStringLiteral("items")).toArray()) {
+      const QJsonArray changed = iv.toObject().value(QStringLiteral("changedFields")).toArray();
+      for (const auto& cv : changed) {
+        if (cv.toString() == QLatin1String("trimStart")) sawTrimStart = true;
+      }
+    }
+    if (!sawTrimStart) return fail("trainer log did not record trimStart change");
+  }
+#endif
+
   if (outReport != nullptr) {
-    *outReport = "PASS (default short loop, exact -553/+211 delta, auto-end materialize, stable range)";
+    *outReport = "PASS (default short loop, exact -553/+211 delta, auto-end materialize, stable range, trainer JSONL)";
   }
   return true;
 }
