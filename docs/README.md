@@ -308,6 +308,12 @@ Every factual claim in this dossier is tagged, because the difference between "t
   Module header at ARAM `$1AC1` (upstream `$1A00`), packed pattern grammar, measured timer law,
   software GAIN/envelope chain, extended M/Z ADSR and S echo/ZMODE commands, source-BRR bank rows
   with CT-style PWM wavetable, hub projection and AKAO playback bridge; 49/49 corpus sweep.
+- **[256](256-snes-drum-envelopes.md)** — Super Mario World and Final Fantasy IV drum envelopes
+  (the owner's "some of them sound like an ADSR is playing on them"): SMW's N-SPC Earlier GAIN-direct
+  percussion records are constant levels (bit 7 clear), not rates — the old builder inverted the bit
+  and turned `$7F/$70/$30` into decays and `$40` into a full-level hold; FF4's 0xDC-end GAIN decay is
+  exponential, not the linear ADSR ramp the hub projected. Includes the spcplay oracle A/B (Prologue
+  crash RMS before 0.54 → after 0.156 vs oracle 0.11) and the new `snes_drum_envelopes` gate.
 
 ## Konami SNES family
 

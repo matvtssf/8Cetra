@@ -84,6 +84,11 @@ struct AkaoArticulation {
   // nonzero it is the S-DSP GAIN register, and the envelope is a GAIN decay rather than ADSR;
   // `driverAdsr1 == 0` alone cannot say that (it also means "no raw bytes").
   std::uint8_t driverGain = 0;
+  // True when this row is a GAIN-MODE row even if its GAIN byte is $00 (direct level 0, silence).
+  // `driverGain` alone cannot say that because 0 is also its "no raw GAIN" sentinel. The N-SPC and
+  // Suzuki snapshot builders set this for every row whose ADSR1 has bit 7 clear; a GAIN direct row
+  // with a nonzero level is a CONSTANT level and a GAIN decrease row is a rate, neither an ADSR.
+  bool hasDriverGain = false;
   // A PERCUSSION ROW WHOSE NOTE KEY SELECTS THE HIT, NOT ITS PITCH (MMX2's $1200/$1210 cymbal rows): the live
   // S-DSP PITCH stays near $1000 across keys 77-90, so key-tracking the row is wrong by octaves. The projection
   // plays such a note at the row's unity root. False for every melodic row.

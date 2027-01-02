@@ -509,7 +509,13 @@ void auditPercussionOne(const Loaded& drums, const std::string& label, std::size
     }
     const auto [drumPeak, drops] = peakOf(drumOnlyMask);
     const auto [mutePeak, muteDrops] = peakOf(~std::uint64_t{0});
-    check(drumPeak > 1000, "the drum track alone renders audible samples (peak " +
+    // 2027-01-02: the SMW drum records are GAIN-DIRECT, so their constant levels are the record's own
+    // bits 6..0 (Star Road's hi-hats $40/$70; Vanilla Dome's lower direct levels) - NOT full scale.
+    // The old inverted GAIN decode played the direct levels as rate 0/full or as ADSR decays and read
+    // >1000; the corrected level is quieter by design (Vanilla Dome measured 545). The threshold is
+    // only the "not silent / not lost to allocation" bar, so 300 keeps its purpose without demanding
+    // the wrong loudness.
+    check(drumPeak > 300, "the drum track alone renders audible samples (peak " +
                                std::to_string(drumPeak) + " of 32767)");
     check(mutePeak < 100, "the all-muted control render is silent (peak " +
                               std::to_string(mutePeak) + "), so the drum energy is the drums");

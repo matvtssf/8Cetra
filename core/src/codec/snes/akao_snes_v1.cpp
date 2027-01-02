@@ -797,9 +797,6 @@ class SongDecoder {
   // driver re-arming the note envelope at every key-on (`$0C3C`), which is what makes a resident effect
   // sample's rising 0xDC program audible as a fade-in on every note.
   void emitVolumeEnvelopeRearm(TrackWalk& walk, std::int64_t noteTick);
-  // The nearest expression level any of the driver's own envelope programs contains (0 excluded). A decay
-  // target outside this vocabulary would be a number the cartridge never wrote.
-  [[nodiscard]] int snapToProgramLevel(int level);
   void convertCommand(TrackWalk& walk, std::uint8_t opcode,
                       const std::array<std::uint8_t, 3>& args);
   void pushFf7(TrackWalk& walk, std::uint8_t opcode, Category category, const char* mnemonic,
@@ -838,7 +835,6 @@ class SongDecoder {
   // another). `reverbUnionEvents()` sorts them before sweeping.
   std::vector<ReverbTransition> reverbTransitions_;
   std::vector<akseq::codec::akao::Sequence::DriverExpressionDecay> expressionDecays_;
-  std::vector<std::uint8_t> envelopeLevels_;
   // Note keys the FF7 key space could not hold, counted in `emitNote` and reported once. See the line
   // there: a clamped key is a partially applied transpose, and it used to be silent.
   std::size_t clampedNoteKeys_ = 0;
@@ -997,14 +993,15 @@ void SongDecoder::recordNoteEnvelope(TrackWalk& walk, std::int32_t noteTick, int
   const double tauSeconds = decayMs / 1000.0 / std::log(1000.0);
   const double span = static_cast<double>(std::clamp(decaySpan, 1, 255));
   const double endLevel = static_cast<double>(startLevel) * std::exp(-(span * secondsPerTick) / tauSeconds);
-  // THE END LEVEL. A song's decay target snaps to a level the driver's programs actually contain, because a
-  // decay that lands between two program steps would be a number the cartridge never wrote. A SOUND EFFECT's
-  // post-program decay is a continuous exponential, not a program step, so it may go all the way to 1: the
-  // snap made effect 108's long dive stop at 8/127 = 6.3% of full amplitude (the lowest level any program
-  // contains), which stays above the 1% audibility line and kept the tail audible to the note's end - the
-  // fixture goes quiet ~0.55 s earlier. Measured on 108: the recorded target was 8; the exponential asks 2.
-  const int target = effectsPath ? std::max(1, static_cast<int>(std::llround(endLevel)))
-                                 : snapToProgramLevel(static_cast<int>(std::llround(endLevel)));
+  // THE END LEVEL IS THE CONTINUOUS EXPONENTIAL, NOT A PROGRAM STEP. A song's 0xDC program is a sequence of
+  // volume levels, but the post-program decay it hands over to is the S-DSP's GAIN exponential — a continuous
+  // function of time, not a byte any program contains. Snapping the target to the program vocabulary (the old
+  // behaviour for songs) made the recorded ratio `to/from` NOT the ratio the GAIN rate produces (Prologue's
+  // crash: rate 13 over 190 ticks reaches 1.76/75, snapped to 5/75), and the hub projection — which has only
+  // `from`, `to` and `length` — then could not recover the true exponential time constant. Removing the snap
+  // (already done for effects: effect 108's long dive stopped at 8/127 and stayed audible ~0.55 s too long)
+  // makes `ln(from/to) = span/tau` exact, so the hub can reproduce the GAIN curve from the model alone.
+  const int target = std::max(1, static_cast<int>(std::llround(endLevel)));
   // BELOW ONE EXPRESSION STEP OF DROOP (or unrepresentable): a hold, and the model says so by recording
   // nothing - exactly the "no decay" answer a rate-0 hold gets above.
   if (target >= startLevel) return;
@@ -1065,32 +1062,6 @@ void SongDecoder::emitVolumeEnvelopeRearm(TrackWalk& walk, std::int64_t noteTick
     at = end;
   }
   ++envelopeRearms_;
-}
-
-int SongDecoder::snapToProgramLevel(int level) {
-  if (envelopeLevels_.empty()) {
-    std::set<std::uint8_t> levels;
-    for (int preset = 0; preset < 20; ++preset) {
-      const std::span<const std::uint8_t> program =
-          ff4EnvelopeProgram(rom_, std::span<const std::uint8_t>(aram_, kAramSize),
-                             static_cast<std::uint8_t>(preset));
-      for (const std::uint8_t byte : program) {
-        levels.insert(static_cast<std::uint8_t>((byte >> 1) & 0x7F));
-      }
-    }
-    levels.erase(0);
-    envelopeLevels_.assign(levels.begin(), levels.end());
-  }
-  int best = -1;
-  int bestDistance = 128;
-  for (const std::uint8_t candidate : envelopeLevels_) {
-    const int distance = std::abs(static_cast<int>(candidate) - level);
-    if (distance < bestDistance) {
-      bestDistance = distance;
-      best = static_cast<int>(candidate);
-    }
-  }
-  return best;
 }
 
 std::int32_t SongDecoder::emitLengthSpan(TrackWalk& walk, int ticks, Category category) {
@@ -2359,6 +2330,11 @@ Result<Ff4Song> decodeAram(std::span<const std::uint8_t> aram, const SnesConvert
 
   Sequence seq;
   seq.driverExpressionDecays = decoder.expressionDecays();
+  // FF4's GAIN decay is exponential in amplitude (docs/27 / docs/46), not a linear ADSR ramp. The
+  // Player's interpolation between the recorded endpoints must therefore be geometric for songs
+  // too, not only for the sound-effect path that already set this flag. The native S-DSP session
+  // ignores the flag and projects the same endpoints as an exponential hub sustain decay.
+  seq.driverExpressionDecaysExponential = true;
   seq.ppqn = kPpqn;
   seq.id = sequenceId;
   // WHICH PRESET. `options.reverbType` used to be written straight through, and the shell passed 7 -

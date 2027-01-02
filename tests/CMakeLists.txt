@@ -2517,6 +2517,19 @@ target_compile_definitions(ninspc_convert_audit PRIVATE
 add_test(NAME ninspc_convert_audit COMMAND ninspc_convert_audit)
 set_tests_properties(ninspc_convert_audit PROPERTIES SKIP_RETURN_CODE 3)
 
+# SMW + FF4 DRUM ENVELOPE ACCURACY (2027-01-02, the user's "some of them sound like an ADSR is
+# playing on them"): SMW's GAIN-mode drum records are direct CONSTANT levels (bit 7 clear), not rates;
+# FF4's 0xDC-end GAIN decay is exponential, projected as an exponential hub sustain decay, not a linear
+# ADSR ramp. Both pinned on the real fixtures and the app's own S-DSP session render.
+add_executable(snes_drum_envelopes snes_drum_envelopes.cpp)
+target_link_libraries(snes_drum_envelopes PRIVATE akseq_core)
+target_compile_options(snes_drum_envelopes PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(snes_drum_envelopes PRIVATE
+  "AKSEQ_SMW_DIR=\"${CMAKE_SOURCE_DIR}/SMW\""
+  "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"")
+add_test(NAME snes_drum_envelopes COMMAND snes_drum_envelopes)
+set_tests_properties(snes_drum_envelopes PROPERTIES SKIP_RETURN_CODE 3)
+
 add_executable(ninspc_lanes_audit ninspc_lanes_audit.cpp)
 target_link_libraries(ninspc_lanes_audit PRIVATE akseq_core)
 target_compile_options(ninspc_lanes_audit PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)

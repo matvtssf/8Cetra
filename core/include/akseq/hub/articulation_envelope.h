@@ -169,7 +169,9 @@ inline HubAdsrLane envelopeLaneFromSdspGain(std::uint8_t gain) noexcept {
 }
 
 inline HubAdsrLane envelopeLaneForArticulation(const play::AkaoArticulation& articulation) noexcept {
-  if (articulation.driverGain != 0) return envelopeLaneFromSdspGain(articulation.driverGain);
+  if (articulation.hasDriverGain || articulation.driverGain != 0) {
+    return envelopeLaneFromSdspGain(articulation.driverGain);
+  }
   if (articulation.driverAdsr1 != 0) {
     return envelopeLaneFromSdspRegisters(articulation.driverAdsr1, articulation.driverAdsr2);
   }

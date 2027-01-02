@@ -51,6 +51,8 @@
 
 #include <cmath>
 
+#include "akseq/chip/snes_gain.h"
+#include "akseq/chip/snes_sdsp_envelope.h"
 #include "akseq/chip/spu_adpcm.h"
 #include "akseq/chip/spu_rate.h"
 #include "akseq/codec/snes/ff5_rom_songs_generated.h"
@@ -88,6 +90,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <span>
 #include <string_view>
@@ -3876,6 +3879,107 @@ void appendSingleSampleInstrument(AkaoBank& bank, const std::string& name, bool 
   bank.instrumentLayout.push_back(std::move(layoutRow));
 }
 
+// THE S-DSP GAIN REGISTER'S OWN ENCODING, as the chip defines it (the same law `envelopeLaneFromSdspGain`
+// in hub/articulation_envelope.h implements):
+//
+//   bit 7 clear: DIRECT gain — bits 6..0 are the CONSTANT envelope level (0..127), not a rate.
+//   bit 7 set:   bits 7..5 select the mode — 100 linear decrease, 101 exponential decrease,
+//                110 linear increase, 111 bent increase — and bits 4..0 are the rate.
+//
+// `akaoSnesEnvelopeFor` only describes an ADSR pair, so an approximation is still needed for the
+// Player/export path (which has no raw driver bytes). The HUB path reads `driverGain` and uses the exact
+// S-DSP law; this helper only builds the fallback eight-field descriptor:
+//   * direct gain -> instant attack, constant sustain level (nearest 1/8 step),
+//   * decrease    -> instant attack, decay to that level (best of the 7 ADSR decay rates),
+//   * increase    -> closest ADSR attack rate, full sustain.
+[[nodiscard]] std::array<std::uint8_t, 8> snesGainAdsrFieldsApproximation(std::uint8_t gain) {
+  if ((gain & 0x80u) == 0u) {
+    // DIRECT: a constant level, NOT a decay. This is the SMW drum fault: the old builder inverted the
+    // test and read the low five bits of a direct level as an exponential-decrease rate, so the drum
+    // got an ADSR decay it never had on hardware (and a level it never had either).
+    //
+    // The eight-field descriptor has no "level, no decay" form: its sustain level is the nearest
+    // (sl+1)/8 and an ADSR decay always starts from full. Setting the decay RATE field to 0 (the
+    // PS1's fastest) makes that decay a few microseconds, so the voice is at the constant direct
+    // level for all practical purposes; `akaoSnesEnvelopeFor` would instead pick the SNES-DR0
+    // mapping (13), i.e. a slow fade from full to the direct level — an ADSR the cartridge never had.
+    const int level = static_cast<int>(gain) & 0x7F;
+    const int sl = std::clamp((level * 8 + 63) / 127 - 1, 0, 7);  // nearest of (sl+1)/8
+    return std::array<std::uint8_t, 8>{0x00, 0x00,
+                                       static_cast<std::uint8_t>(sl * 2 + 1),
+                                       0x7F, 0x06, 0x01, 0x01, 0x04};
+  }
+  const unsigned mode = static_cast<unsigned>(gain & 0xE0u);
+  const unsigned rate = static_cast<unsigned>(gain & 0x1Fu);
+  if (mode == 0x80u || mode == 0xA0u) {
+    // DECREASE. Rate 0 never ticks: a constant level (the old code also computed the rate from the
+    // wrong nibble, which turned $40/$70 direct levels into ADSR decays).
+    if (rate == 0u) return akaoSnesEnvelopeFor(0x8F, 0xE0);
+    double targetMs = 0.0;
+    if (mode == 0xA0u) {
+      targetMs = ff4GainDecayToSilenceMs(rate);
+    } else {
+      const double period = static_cast<double>(chip::snes::kGainPeriodSamples[rate]);
+      targetMs = 64.0 * period / 32.0;  // 64 updates * P samples / 32000 Hz, in ms
+    }
+    if (!std::isfinite(targetMs) || targetMs <= 0.0) return akaoSnesEnvelopeFor(0x8F, 0xE0);
+    int best = 1;
+    double bestErr = std::numeric_limits<double>::infinity();
+    for (int d = 1; d <= 7; ++d) {
+      const double err = std::fabs(ff4DecayToSilenceMs(44100, static_cast<unsigned>(d)) - targetMs);
+      if (err < bestErr) {
+        bestErr = err;
+        best = d;
+      }
+    }
+    return akaoSnesEnvelopeFor(static_cast<std::uint8_t>(0x8F | (best << 4)), 0x00);
+  }
+  // INCREASE. The GAIN starts at zero and rises to full over 64 (linear) or 75 (bent) updates;
+  // approximate it with the closest S-DSP ADSR attack rate.
+  double targetMs = 60000.0;
+  if (rate != 0u) {
+    const double period = static_cast<double>(chip::snes::kGainPeriodSamples[rate]);
+    targetMs = (mode == 0xE0u ? 75.0 : 64.0) * period / 32.0;
+  }
+  int bestAr = 0;
+  double bestErr = std::numeric_limits<double>::infinity();
+  for (int ar = 0; ar <= 15; ++ar) {
+    double ms = 0.0;
+    if (ar == 15) {
+      ms = 3.0 * 1000.0 / 32000.0;
+    } else {
+      const int period = chip::SdspEnvelope::periodForRate((ar << 1) | 1);
+      ms = 64.0 * static_cast<double>(period) / 32.0;
+    }
+    const double err = std::fabs(ms - targetMs);
+    if (err < bestErr) {
+      bestErr = err;
+      bestAr = ar;
+    }
+  }
+  return akaoSnesEnvelopeFor(static_cast<std::uint8_t>(0x80 | bestAr), 0xE0);
+}
+
+// A row's real envelope registers: ADSR mode carries its S-DSP pair; GAIN mode carries its GAIN byte
+// (including the direct level $00..$7F, which is NOT a rate). Both are stored on the articulation so
+// the hub projection reads the hardware law exactly instead of an ADSR approximation.
+void setSnesArticulationEnvelope(play::AkaoArticulation& art, std::uint8_t adsr1, std::uint8_t adsr2,
+                                 std::uint8_t gain) {
+  if ((adsr1 & 0x80u) != 0u) {
+    art.adsrFields = akaoSnesEnvelopeFor(adsr1, adsr2);
+    art.driverAdsr1 = adsr1;
+    art.driverAdsr2 = adsr2;
+    art.driverGain = 0;
+    art.hasDriverGain = false;
+    return;
+  }
+  art.adsrFields = snesGainAdsrFieldsApproximation(gain);
+  art.driverAdsr1 = 0;
+  art.driverAdsr2 = 0;
+  art.driverGain = gain;
+  art.hasDriverGain = true;
+}
+
 }  // namespace
 
 std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(
@@ -4026,57 +4130,11 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
     // every row after the first skip (the user's "samples are all wrong, just like Lufia", 2026-11-14).
     art.sourceDirSlot = static_cast<std::uint16_t>(slot.srcn);
     // The slot's own envelope. ADSR mode (ADSR1 bit 7 set) is the family's pair through docs/46's
-    // tables; a GAIN-mode slot has no attack/decay pair to read - it keeps the family default and
-    // is counted, because guessing an envelope is how a silent instrument looks like success.
-    if ((slot.adsr1 & 0x80) != 0) {
-      art.adsrFields = akaoSnesEnvelopeFor(slot.adsr1, slot.adsr2);
-    } else {
-      // A GAIN-MODE SLOT'S TAIL IS THE SOUND. Its ADSR1 mode bit is clear, so the S-DSP hands the
-      // level to the GAIN byte: direct level, or a linear/exponential DECREASE whose rate sets how
-      // long the note rings. The FIRST version gave these rows the FF4 declick envelope, which
-      // releases instantly — measured by ear as the user's "the notes are far too staccato" on
-      // Fillmoa, whose table has seven GAIN-mode slots. Map the GAIN rate to the ADSR decay field
-      // with the measured GAIN timing (docs/132 section 2.5), sustain level 0 (decay to silence,
-      // which is what a decrease mode does), and let the release follow the same field.
-      const std::uint8_t gain = slot.gain;
-      std::uint8_t adsr1 = 0;
-      std::uint8_t adsr2 = 0;
-      if ((gain & 0x80) != 0) {
-        // Direct gain: a constant level — INSTANT attack (nibble F; attack 0 is the S-DSP's
-        // SLOWEST, a seconds-long fade-in that reads as notes never starting, which is the
-        // user's "way too staccato" on Fillmoa) and hold for the gate.
-        const int level = (gain & 0x7f) * 7 / 127;
-        adsr1 = 0x0F;
-        adsr2 = static_cast<std::uint8_t>((level & 7) << 5);
-      } else {
-        const unsigned rate = gain & 0x1f;
-        double targetMs = ff4GainDecayToSilenceMs(rate);
-        if (!std::isfinite(targetMs)) {
-          // Rate 0 is a HOLD at full level. THE ATTACK MUST STILL BE INSTANT: `adsr1 = 0x00` is
-          // ADSR mode with attack rate 0, which the S-DSP plays as a seconds-long fade-IN — measured
-          // here as the SMW hi-hat rendering at peak 4/32767 (the drum records' gain bytes are $40
-          // and $70, both rate-0 GAIN modes). ADSR mode, attack F (instant), decay 0, sustain level
-          // 7 = hold, sustain rate 0: a constant full-level tone for the gate's life.
-          adsr1 = 0x8F;
-          adsr2 = 0xE0;
-        } else {
-          int best = 1;
-          double bestErr = 1e30;
-          for (int d = 1; d <= 7; ++d) {
-            const double ms = ff4DecayToSilenceMs(44100, static_cast<unsigned>(d));
-            const double err = std::fabs(ms - targetMs);
-            if (err < bestErr) {
-              bestErr = err;
-              best = d;
-            }
-          }
-          adsr1 = static_cast<std::uint8_t>(0x8F | (best << 4));  // ADSR mode, INSTANT attack (F), decay best
-          adsr2 = 0x00;  // sustain level 0, sustain rate 0: the note decays away
-        }
-      }
-      art.adsrFields = akaoSnesEnvelopeFor(adsr1, adsr2);
-      ++gainModeRows;
-    }
+    // tables; a GAIN-mode slot is the S-DSP GAIN register itself (bit 7 clear = direct level; bit 7 set
+    // = the four decrease/increase modes). Both raw forms are stored on the articulation, so the hub
+    // playback path uses the chip's own law instead of an ADSR guess.
+    setSnesArticulationEnvelope(art, slot.adsr1, slot.adsr2, slot.gain);
+    if ((slot.adsr1 & 0x80) == 0) ++gainModeRows;
     art.adsr = adsrFromFields(art.adsrFields.data());
     // THE SLOT'S OWN TUNING, then the transcode's stored-rate shift on top.
     int rootKey = 72;
@@ -4291,7 +4349,7 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
               "): " + std::to_string(melodicRows) + " melodic row(s) + " +
               std::to_string(bank.percussionRows) + " drum row(s); " +
               std::to_string(tunedRows) + " tuned from the instrument table's pitch bytes; " +
-              std::to_string(gainModeRows) + " GAIN-mode slot(s) keep the family envelope; " +
+              std::to_string(gainModeRows) + " GAIN-mode slot(s) modelled from the S-DSP GAIN register; " +
               std::to_string(skipped) + " slot(s) skipped (no usable DIR entry); " +
               std::to_string(bank.samples.size()) + " bytes of SPU-ADPCM";
   }
@@ -4439,49 +4497,12 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
     // entry - the user's "samples are all wrong, just like Lufia" covers this family too.
     art.sourceDirSlot = static_cast<std::uint16_t>(row.srcn);
     if ((row.adsr1 & 0x80) != 0) {
-      art.adsrFields = akaoSnesEnvelopeFor(row.adsr1, row.adsr2);
+      setSnesArticulationEnvelope(art, row.adsr1, row.adsr2, 0);
     } else {
-      // A GAIN-MODE ROW'S TAIL IS THE SOUND: ADSR1's mode bit is clear, so the S-DSP hands the
-      // level to the second byte, which is then the GAIN register. The mapping below is the
-      // N-SPC builder's measured law (docs/132 section 2.5; cloned rather than re-derived so
-      // the two families' GAIN rows cannot drift apart).
-      const std::uint8_t gain = row.adsr2;
-      std::uint8_t adsr1 = 0;
-      std::uint8_t adsr2 = 0;
-      if ((gain & 0x80) != 0) {
-        // Direct gain: a constant level — INSTANT attack (nibble F; attack 0 is the S-DSP's
-        // SLOWEST, a seconds-long fade-in that reads as notes never starting). The same byte law
-        // the N-SPC builder measures (docs/132 section 2.5); cloned here so the two families'
-        // GAIN rows cannot drift — this block kept the pre-fix bytes (0x00 / 0x80|best) when the
-        // N-SPC twin got its instant attacks, and every Suzuki GAIN row faded in for seconds.
-        const int level = (gain & 0x7f) * 7 / 127;
-        adsr1 = 0x0F;
-        adsr2 = static_cast<std::uint8_t>((level & 7) << 5);
-      } else {
-        const unsigned rate = gain & 0x1f;
-        double targetMs = ff4GainDecayToSilenceMs(rate);
-        if (!std::isfinite(targetMs)) {
-          // Rate 0 is a HOLD at full level, and the attack must still be INSTANT: `adsr1 = 0x00`
-          // is ADSR mode with attack rate 0, the S-DSP's seconds-long fade-IN (the N-SPC twin's
-          // SMW hi-hat measurement). 0x8F/E0: instant attack, decay 0, sustain level 7 = hold.
-          adsr1 = 0x8F;
-          adsr2 = 0xE0;
-        } else {
-          int best = 1;
-          double bestErr = 1e30;
-          for (int d = 1; d <= 7; ++d) {
-            const double ms = ff4DecayToSilenceMs(44100, static_cast<unsigned>(d));
-            const double err = std::fabs(ms - targetMs);
-            if (err < bestErr) {
-              bestErr = err;
-              best = d;
-            }
-          }
-          adsr1 = static_cast<std::uint8_t>(0x8F | (best << 4));  // ADSR mode, INSTANT attack (F), decay best
-          adsr2 = 0x00;  // sustain level 0, sustain rate 0: the note decays away
-        }
-      }
-      art.adsrFields = akaoSnesEnvelopeFor(adsr1, adsr2);
+      // ADSR1's mode bit is clear, so the second byte is the GAIN register (the N-SPC builder's
+      // law; shared through the helper so the two families cannot drift apart — including the
+      // direct-level vs decrease-mode bit, which the old code had inverted).
+      setSnesArticulationEnvelope(art, 0, 0, row.adsr2);
       ++gainModeRows;
     }
     art.adsr = adsrFromFields(art.adsrFields.data());

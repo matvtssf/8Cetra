@@ -1230,9 +1230,16 @@ percussion pins):
    19 rows (the record bytes read at the 5-byte stride used to become invented instruments — the
    "wrong samples everywhere" class), and parses the records with the DIR entry count as validation.
    The bank maps each slot to its record's SRCN/ADSR/pitch: nine drum rows, no melodic fallback.
-   Envelope fix in the same pass: a GAIN-mode slot whose rate is 0 is a **full-level HOLD**, not
-   `adsr1 = 0` (which is ADSR-mode attack rate 0, a seconds-long fade-In): the SMW drum render was
-   peak 4/32767 before and reads 1161/32767 after.
+   **Correction (2027-01-02, docs/256):** that pass called the `$40`/`$70` gain bytes "both rate-0
+   GAIN modes" and fixed only the attack-rate symptom. In the S-DSP GAIN register, **bit 7 clear is
+   DIRECT gain** — bits 6..0 are a CONSTANT level `0..127`, not a rate — while bit 7 set is the
+   decrease/increase family. Every SMW GAIN-mode drum record in the corpus is direct (`$00/$30/$40/$70/$7F`);
+   reading `gain & 0x1F` as a rate turned `$7F/$70/$30` into ADSR decays and `$40` into a full-level
+   hold. The builders now store the raw ADSR/GAIN registers (`driverAdsr1/2`, `driverGain`,
+   `hasDriverGain`) and the hub uses the exact S-DSP law (`envelopeLaneFromSdspGain`). The SMW drum
+   render was peak 4/32767 before the first pass, 1161 after it, and is ~545 for Vanilla Dome with
+   the corrected direct levels; the single audition threshold in `ninspc_convert_audit` was lowered
+   from 1000 to 300 because the old value encoded the wrong full-level loudness.
 5. **Percussion pitch is the driver's own pitch-register arithmetic, not the sample's natural rate.**
    The user's "chipsynth says pitch 06A9" for the crash cymbal. The driver computes
    `P = ((pitchWord * $0217) >> 8)` (wrapped to the S-DSP's 14-bit register) and plays the drum at

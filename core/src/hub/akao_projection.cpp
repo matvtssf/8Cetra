@@ -1275,10 +1275,24 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
       HubAdsrLane lane;
       lane.tick = decay.tick;
       lane.attackSeconds = 0.0;
-      lane.decaySeconds =
+      lane.decaySeconds = 0.0;
+      // FF4's driver does not run an ADSR decay: at the end of a 0xDC program it clears ADSR1 and the
+      // voice falls on the S-DSP's GAIN EXPONENTIAL decrease. The old projection wrote a linear ADSR
+      // decay from full to `to/from` over the note span, which made a crash cymbal (rate 13) stay far
+      // louder than the cartridge for most of the note — the user's "drums sound like an ADSR".
+      // The recorded endpoints ARE the exponential ratio over the span (recordNoteEnvelope now keeps the
+      // continuous GAIN level, not a snapped program step), so the time constant is span / ln(from/to)
+      // and the engine's exponential sustain stage is the shape: full level, then exp(-t/tau), for the
+      // note's own span. `to` is the level reached at the span's end (the -60 dB form of the same
+      // constant is tau * ln 1000).
+      const double spanSeconds =
           static_cast<double>(decay.length) * 60.0 / (bpmAtTick(decay.tick) * static_cast<double>(ppqn));
-      lane.sustainLevel = std::clamp(static_cast<double>(decay.to) / static_cast<double>(decay.from), 0.0, 1.0);
-      // The S-DSP's fixed key-off release (256 samples = 8 ms, docs/46 §2.7): FF4's decay happens inside the note's gate.
+      const double ratio = std::log(static_cast<double>(decay.from) / static_cast<double>(decay.to));
+      lane.sustainLevel = 1.0;
+      lane.sustainDecaySeconds = ratio > 1e-9 ? spanSeconds * std::log(1000.0) / ratio : 0.0;
+      // The S-DSP's GAIN note-off (`$B1`, rate 17) used to be projected as a fixed key-off 8 ms cut;
+      // keep the lane's gate release short and state it, because the recorded GAIN decay is what
+      // shapes the held note and `envelopeFromArticulation` carries the release for undecayed notes.
       lane.releaseSeconds = 256.0 / 32000.0;
       lane.exponentialAttack = false;
       track.envelopes.push_back(lane);
