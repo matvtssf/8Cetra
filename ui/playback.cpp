@@ -1705,6 +1705,19 @@ void Playback::playSandboxRenderer(std::unique_ptr<akseq::play::Renderer> render
   }
 }
 
+bool Playback::updateSandboxGenesisBankLive(
+    const std::shared_ptr<const akseq::play::AkaoBank>& bank) {
+  if (bank == nullptr) return false;
+  std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (!sandboxPlaying_.load(std::memory_order_relaxed) || sandboxRenderer_ == nullptr) {
+    return false;
+  }
+  auto* genesis = dynamic_cast<akseq::play::GenesisRenderer*>(sandboxRenderer_.get());
+  if (genesis == nullptr) return false;
+  genesis->updateBankLive(*bank);
+  return true;
+}
+
 std::string Playback::sandboxRendererLabelForCheck() const {
   std::lock_guard<std::mutex> lock(sandboxMutex_);
   return sandboxRenderer_ != nullptr ? sandboxRendererLabel_ : std::string("(no sandbox renderer)");
@@ -4072,6 +4085,32 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     genesisConfig.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
     genesisConfig.oversample = 2;
     genesisConfig.targetDriver = playbackTargetDriverId_;
+    const bool genesisSource =
+        playbackSourceDriverId_.empty() || playbackSourceDriverId_ == "genesis" ||
+        playbackSourceDriverId_ == "segacd" || playbackSourceDriverId_ == "genesis32x" ||
+        playbackSourceDriverId_ == "segacd32x";
+    bool hasSourceSamples = false;
+    if (bank_ != nullptr) {
+      hasSourceSamples = !bank_->samples.empty();
+      if (!hasSourceSamples) {
+        for (const auto& sp : bank_->sourcePcm) {
+          if (!sp.pcm.empty()) {
+            hasSourceSamples = true;
+            break;
+          }
+        }
+      }
+      if (!hasSourceSamples) {
+        for (const auto& art : bank_->articulations) {
+          if (art.sourceBrrOffset > 0 && art.sourceBrrBytes >= 18) {
+            hasSourceSamples = true;
+            break;
+          }
+        }
+      }
+    }
+    // Never play defaultFmPatch() placeholder sounds for an unconverted sample-based song.
+    genesisConfig.allowPlaceholderFallback = genesisSource || !hasSourceSamples;
     auto engine = std::make_unique<akseq::play::GenesisRenderer>(genesisConfig, *bank_);
     std::string engineError;
     if (!engine->configureFromPlan(plan, &engineError)) {

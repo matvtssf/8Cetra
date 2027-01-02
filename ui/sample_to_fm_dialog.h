@@ -35,6 +35,8 @@ class QTimer;
 
 namespace akseq::ui {
 
+class FmAlgorithmDiagram;
+class Knob;
 class Playback;
 class SampleToFmChart;
 class TransportButton;
@@ -85,7 +87,12 @@ class SampleToFmDialog : public QDialog {
   using StopPreviewFn = std::function<void()>;
   using PreviewSongFn =
       std::function<void(akseq::codec::genesis::SampleToFmTarget,
-                         const std::vector<akseq::codec::genesis::SampleToFmBatchEntry>&)>;
+                         const std::vector<akseq::codec::genesis::SampleToFmBatchEntry>&,
+                         const std::vector<akseq::play::AkaoBank::GenesisTrackRoute>&)>;
+  using UpdatePreviewSongFn =
+      std::function<bool(akseq::codec::genesis::SampleToFmTarget,
+                         const std::vector<akseq::codec::genesis::SampleToFmBatchEntry>&,
+                         const std::vector<akseq::play::AkaoBank::GenesisTrackRoute>&)>;
   using StopPreviewSongFn = std::function<void()>;
 
   SampleToFmDialog(const Theme& theme, const akseq::play::AkaoBank* sourceBank,
@@ -93,7 +100,11 @@ class SampleToFmDialog : public QDialog {
   ~SampleToFmDialog() override;
 
   void setPreviewCallback(PreviewFn fn, StopPreviewFn stop = {});
-  void setPreviewSongCallback(PreviewSongFn fn, StopPreviewSongFn stop = {});
+  void setPreviewSongCallback(PreviewSongFn fn, StopPreviewSongFn stop = {},
+                              UpdatePreviewSongFn liveUpdate = {});
+  // Optional existing converted bank so reopening Samples to FM on an already-converted
+  // song shows every sample with its current FM/PSG/DAC conversion ready to tweak/reconvert.
+  void setExistingConvertedBank(const akseq::play::AkaoBank* convertedBank);
   void setUsedBankRows(std::vector<int> bankRows);
   // The shell sets the hardware profile that matches the session's running
   // Genesis-family target before exec().  All four profiles stay selectable.
@@ -207,6 +218,7 @@ class SampleToFmDialog : public QDialog {
   void rebuildCandidateTable();
   void selectCandidate(int index);
   void loadPatchToControls();
+  void updateOperatorRolesAndDiagram(int algorithm, int feedback);
   [[nodiscard]] akseq::config::FmPatch readPatchFromControls() const;
   void schedulePatchEvaluation();
   void evaluateEditedPatchNow();
@@ -236,6 +248,7 @@ class SampleToFmDialog : public QDialog {
 
   Theme theme_;
   const akseq::play::AkaoBank* sourceBank_ = nullptr;
+  const akseq::play::AkaoBank* existingConvertedBank_ = nullptr;
   std::set<int> usedBankRows_;
   std::vector<SourceRow> sources_;
   std::vector<TrackRouteRow> trackRoutes_;
@@ -284,9 +297,12 @@ class SampleToFmDialog : public QDialog {
   PreviewFn previewCallback_;
   StopPreviewFn stopPreviewCallback_;
   PreviewSongFn previewSongCallback_;
+  UpdatePreviewSongFn updatePreviewSongCallback_;
   StopPreviewSongFn stopPreviewSongCallback_;
   QTimer* songPreviewRefreshTimer_ = nullptr;
   bool songPreviewPlaying_ = false;
+  akseq::codec::genesis::SampleToFmTarget songPreviewTarget_ =
+      akseq::codec::genesis::SampleToFmTarget::MegaDrive;
   bool lastPreviewWasSource_ = false;
   int previewRequests_ = 0;
   PreviewRequest::Kind lastPreviewKind_ = PreviewRequest::Kind::Pcm;
@@ -340,6 +356,7 @@ class SampleToFmDialog : public QDialog {
   SampleToFmChart* waveformChart_ = nullptr;
   SampleToFmChart* envelopeChart_ = nullptr;
   SampleToFmChart* harmonicChart_ = nullptr;
+  FmAlgorithmDiagram* algorithmDiagram_ = nullptr;
   QLabel* seedLabel_ = nullptr;
   ValueSpin* seedSpin_ = nullptr;
   ValueSpin* rootKeySpin_ = nullptr;
@@ -361,7 +378,7 @@ class SampleToFmDialog : public QDialog {
   std::array<QCheckBox*, 8> algorithmChecks_{};
   std::array<QSlider*, 3> weightSliders_{};
   std::array<QLabel*, 3> weightValueLabels_{};
-  std::array<std::array<QLineEdit*, 10>, 4> opSpins_{};
+  std::array<std::array<Knob*, 10>, 4> opKnobs_{};
   std::array<QCheckBox*, 4> opAmChecks_{};
   QPushButton* fitButton_ = nullptr;
   QPushButton* autoConvertButton_ = nullptr;

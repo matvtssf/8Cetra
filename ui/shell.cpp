@@ -7592,6 +7592,10 @@ void MainWindow::clearVelocityExtension() {
 
 void MainWindow::clearNativeSamples() {
   nativeSamples_.clear();
+  originalSampleSourceBank_.reset();
+  sampleToFmConvertedBank_.reset();
+  originalSampleSourceSongPath_.clear();
+  originalSampleSourceDriverId_.clear();
   if (instruments_ != nullptr) {
     instruments_->setNativeSamples(std::vector<SampleViewPane::NativeSample>{});
   }
@@ -26233,7 +26237,8 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
         !genesisSource);
     dialog->setPreviewSongCallback(
         [](akseq::codec::genesis::SampleToFmTarget,
-           const std::vector<akseq::codec::genesis::SampleToFmBatchEntry>&) {},
+           const std::vector<akseq::codec::genesis::SampleToFmBatchEntry>&,
+           const std::vector<akseq::play::AkaoBank::GenesisTrackRoute>&) {},
         []() {});
     return dialog;
   }
@@ -37673,6 +37678,10 @@ void MainWindow::clearUnarrangedBase() noexcept {
   customFmBakePlan_.reset();
   customFmBakedBank_.reset();
   customFmEnvelopes_.clear();
+  originalSampleSourceBank_.reset();
+  sampleToFmConvertedBank_.reset();
+  originalSampleSourceSongPath_.clear();
+  originalSampleSourceDriverId_.clear();
 }
 
 void MainWindow::captureOrRestoreUnarrangedBase() {
@@ -38333,9 +38342,72 @@ void MainWindow::openFmToSampleDialog() {
       6000);
 }
 
+bool MainWindow::hasConvertedGenesisInstruments() const {
+  if (!hasSong()) return true;
+  const bool genesisSource =
+      driverId_ == "genesis" || driverId_ == "segacd" ||
+      driverId_ == "genesis32x" || driverId_ == "segacd32x";
+  if (genesisSource) return true;
+  const akseq::play::AkaoBank* bank =
+      (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_.get()
+                                                                    : playback_.bank();
+  if (bank == nullptr) return true;
+  const std::span<const std::uint8_t> sourceImage =
+      !sourceSpcBytes_.empty() ? std::span<const std::uint8_t>(sourceSpcBytes_)
+                               : std::span<const std::uint8_t>(flattened_);
+  if (akseq::codec::genesis::sampleToFmSourceCount(*bank, sourceImage) == 0 &&
+      originalSampleSourceBank_ == nullptr) {
+    return true;
+  }
+  for (const auto& voice : bank->genesisPatches) {
+    if ((voice.kind == akseq::config::GenesisVoiceKind::Fm && voice.hasFm) ||
+        voice.kind == akseq::config::GenesisVoiceKind::PsgTone ||
+        voice.kind == akseq::config::GenesisVoiceKind::PsgNoise ||
+        voice.kind == akseq::config::GenesisVoiceKind::Dac ||
+        voice.kind == akseq::config::GenesisVoiceKind::Rf5c164 ||
+        voice.kind == akseq::config::GenesisVoiceKind::Pwm) {
+      return true;
+    }
+  }
+  for (const auto& route : bank->genesisTrackRoutes) {
+    if (route.active) return true;
+  }
+  return false;
+}
+
+bool MainWindow::warnIfUnconvertedGenesisTarget(bool allowReopenDialog) {
+  const bool genesisFamilyTarget =
+      currentDriverId_ == "genesis" || currentDriverId_ == "segacd" ||
+      currentDriverId_ == "genesis32x" || currentDriverId_ == "segacd32x";
+  if (!genesisFamilyTarget || hasConvertedGenesisInstruments()) return true;
+  statusBar()->showMessage(uiText("smp2fm.warn.unconverted.status"), 9000);
+  if (suppressModals_) return false;
+  QMessageBox box(this);
+  box.setIcon(QMessageBox::Warning);
+  box.setWindowTitle(uiText("smp2fm.warn.unconverted.title"));
+  box.setText(uiText("smp2fm.warn.unconverted.body"));
+  QPushButton* openBtn =
+      box.addButton(uiText("smp2fm.warn.unconverted.open"), QMessageBox::AcceptRole);
+  box.addButton(QMessageBox::Cancel);
+  box.setDefaultButton(openBtn);
+  box.exec();
+  if (allowReopenDialog && box.clickedButton() == openBtn) {
+    openSampleToFmDialog();
+    return hasConvertedGenesisInstruments();
+  }
+  return false;
+}
+
 void MainWindow::openSampleToFmDialog() {
+  const bool havePristineOriginal =
+      originalSampleSourceBank_ != nullptr && !originalSampleSourceBank_->empty() &&
+      sampleToFmConvertedBank_ == loadedSourceBank_ &&
+      originalSampleSourceSongPath_ == songPath_ &&
+      originalSampleSourceDriverId_ == driverId_;
   std::shared_ptr<const akseq::play::AkaoBank> baseBankSnapshot;
-  if (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) {
+  if (havePristineOriginal) {
+    baseBankSnapshot = originalSampleSourceBank_;
+  } else if (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) {
     baseBankSnapshot = loadedSourceBank_;
   } else if (playback_.sharedBank() != nullptr && !playback_.sharedBank()->empty()) {
     baseBankSnapshot = playback_.sharedBank();
@@ -38367,6 +38439,10 @@ void MainWindow::openSampleToFmDialog() {
     dialog.setInitialTarget(akseq::codec::genesis::SampleToFmTarget::MegaDrive);
   }
   dialog.setUsedBankRows(usedSampleIdsForSong());
+  if (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty() &&
+      (havePristineOriginal || !loadedSourceBank_->genesisPatches.empty())) {
+    dialog.setExistingConvertedBank(loadedSourceBank_.get());
+  }
   {
     const akseq::codec::akao::Sequence* played = &seq_;
     if (seq_.driver != akseq::codec::akao::SourceDriver::Akao) {
@@ -38383,19 +38459,32 @@ void MainWindow::openSampleToFmDialog() {
                             sessionHubScore_.tracks.empty() ? nullptr : &sessionHubScore_),
         !genesisSource);
   }
+  const auto buildPreviewBank =
+      [baseBankSnapshot](
+          const std::vector<akseq::codec::genesis::SampleToFmBatchEntry>& entries,
+          const std::vector<akseq::play::AkaoBank::GenesisTrackRoute>& trackRoutes)
+      -> std::shared_ptr<akseq::play::AkaoBank> {
+    if (baseBankSnapshot == nullptr) return nullptr;
+    auto previewBank = std::make_shared<akseq::play::AkaoBank>(*baseBankSnapshot);
+    if (!entries.empty()) {
+      std::string applyErr;
+      if (!akseq::codec::genesis::applySampleToFmBatchToBank(*previewBank, entries, &applyErr)) {
+        return nullptr;
+      }
+    }
+    if (!trackRoutes.empty()) {
+      previewBank->genesisTrackRoutes = trackRoutes;
+    }
+    return previewBank;
+  };
   dialog.setPreviewSongCallback(
-      [this, baseBankSnapshot](
+      [this, buildPreviewBank](
           akseq::codec::genesis::SampleToFmTarget target,
-          const std::vector<akseq::codec::genesis::SampleToFmBatchEntry>& entries) {
-        if (baseBankSnapshot == nullptr || !hasSong()) return;
-        auto previewBank = std::make_shared<akseq::play::AkaoBank>(*baseBankSnapshot);
-        if (!entries.empty()) {
-          std::string applyErr;
-          if (!akseq::codec::genesis::applySampleToFmBatchToBank(*previewBank, entries,
-                                                                 &applyErr)) {
-            return;
-          }
-        }
+          const std::vector<akseq::codec::genesis::SampleToFmBatchEntry>& entries,
+          const std::vector<akseq::play::AkaoBank::GenesisTrackRoute>& trackRoutes) {
+        if (!hasSong()) return;
+        auto previewBank = buildPreviewBank(entries, trackRoutes);
+        if (previewBank == nullptr) return;
         std::string targetId = "genesis";
         switch (target) {
           case akseq::codec::genesis::SampleToFmTarget::MegaDrive: targetId = "genesis"; break;
@@ -38418,6 +38507,7 @@ void MainWindow::openSampleToFmDialog() {
         cfg.sampleRate = playback_.audioSampleRate();
         cfg.oversample = 2;
         cfg.targetDriver = targetId;
+        cfg.allowPlaceholderFallback = false;
         auto engine = std::make_unique<akseq::play::GenesisRenderer>(cfg, *previewBank);
         std::string err;
         if (!engine->configureFromPlan(planned.plan, &err)) return;
@@ -38429,7 +38519,16 @@ void MainWindow::openSampleToFmDialog() {
                                       bpm0, planned.plan.loop.startTick,
                                       planned.plan.loop.endTick);
       },
-      [this]() { stopModalSongPreview(); });
+      [this]() { stopModalSongPreview(); },
+      [this, buildPreviewBank](
+          akseq::codec::genesis::SampleToFmTarget,
+          const std::vector<akseq::codec::genesis::SampleToFmBatchEntry>& entries,
+          const std::vector<akseq::play::AkaoBank::GenesisTrackRoute>& trackRoutes) -> bool {
+        if (!hasSong()) return false;
+        auto previewBank = buildPreviewBank(entries, trackRoutes);
+        if (previewBank == nullptr) return false;
+        return playback_.updateSandboxGenesisBankLive(previewBank);
+      });
   // Share the session's audio slot so previews go through the same device as
   // playback, without opening a second output stream while a song is loaded.
   dialog.setPreviewCallback(
@@ -38475,7 +38574,10 @@ void MainWindow::openSampleToFmDialog() {
         }
       },
       [this]() { playback_.stopAudition(); });
-  if (dialog.exec() != QDialog::Accepted) return;
+  if (dialog.exec() != QDialog::Accepted) {
+    warnIfUnconvertedGenesisTarget(/*allowReopenDialog=*/true);
+    return;
+  }
   const bool batch = dialog.hasBatchConversion();
   const std::vector<akseq::play::AkaoBank::GenesisTrackRoute> trackRoutes =
       dialog.genesisTrackRoutes();
@@ -38483,7 +38585,10 @@ void MainWindow::openSampleToFmDialog() {
       std::any_of(trackRoutes.begin(), trackRoutes.end(),
                   [](const akseq::play::AkaoBank::GenesisTrackRoute& route) { return route.active; });
   const bool hasConversion = batch || dialog.hasConversion();
-  if (!hasConversion && trackRoutes.empty() && !hasActiveTrackRoute) return;
+  if (!hasConversion && trackRoutes.empty() && !hasActiveTrackRoute) {
+    warnIfUnconvertedGenesisTarget(/*allowReopenDialog=*/true);
+    return;
+  }
   if (baseBankSnapshot == nullptr) {
     statusBar()->showMessage(uiText("smp2fm.status.noBank"), 8000);
     return;
@@ -38618,6 +38723,12 @@ void MainWindow::openSampleToFmDialog() {
     if (changed) importedInstrumentModel_ = std::move(updatedModel);
   }
 
+  if (!havePristineOriginal && baseBankSnapshot != nullptr) {
+    originalSampleSourceBank_ = baseBankSnapshot;
+    originalSampleSourceSongPath_ = songPath_;
+    originalSampleSourceDriverId_ = driverId_;
+  }
+  sampleToFmConvertedBank_ = updatedBank;
   loadedSourceBank_ = updatedBank;
   sessionHubAttempted_ = false;
   sessionHubScore_ = {};
@@ -43117,22 +43228,28 @@ void MainWindow::transportPlayPause() {
   if (!hasSong() || !playback_.hasPlayer()) return;
   if (playback_.isPlaying()) {
     playback_.pause();
-  } else if (metronomeOn_ && metronomeLeadInMeasures_ > 0 && playback_.displayTick() == 0) {
-    // A LEAD-IN ONLY ON A FRESH START FROM THE TOP: counting in before a RESUME would interrupt the song the user is
-    // already inside, which is not what a count-in is for.
-    startCountInThenPlay();
   } else {
-    // THE MARKER IS SET WHERE PLAYBACK ACTUALLY STARTS, and only on a fresh start: pausing and resuming must
-    // not move it, or Stop would creep forward every time.
-    //
-    // ORDER: play FIRST, then read. `displayTick()` answers zero while the transport is stopped — by design,
-    // "a stopped transport is at the start" — so reading before `play()` reports 0 rather than the tick the
-    // seek asked for. That is exactly what the check caught, with the numbers side by side:
-    // `start=400 reached=439 landed=0 markerTick=0`. Starting first makes the transport report where it is,
-    // and the marker is then the truth rather than the request.
-    playback_.play();
-    playbackStartTick_ = playback_.displayTick();
-    markerSet_ = true;
+    if (!warnIfUnconvertedGenesisTarget(/*allowReopenDialog=*/true)) {
+      transport_->setPlaying(false);
+      return;
+    }
+    if (metronomeOn_ && metronomeLeadInMeasures_ > 0 && playback_.displayTick() == 0) {
+      // A LEAD-IN ONLY ON A FRESH START FROM THE TOP: counting in before a RESUME would interrupt the song the user is
+      // already inside, which is not what a count-in is for.
+      startCountInThenPlay();
+    } else {
+      // THE MARKER IS SET WHERE PLAYBACK ACTUALLY STARTS, and only on a fresh start: pausing and resuming must
+      // not move it, or Stop would creep forward every time.
+      //
+      // ORDER: play FIRST, then read. `displayTick()` answers zero while the transport is stopped — by design,
+      // "a stopped transport is at the start" — so reading before `play()` reports 0 rather than the tick the
+      // seek asked for. That is exactly what the check caught, with the numbers side by side:
+      // `start=400 reached=439 landed=0 markerTick=0`. Starting first makes the transport report where it is,
+      // and the marker is then the truth rather than the request.
+      playback_.play();
+      playbackStartTick_ = playback_.displayTick();
+      markerSet_ = true;
+    }
   }
   transport_->setPlaying(playback_.isPlaying());
   transport_->setMarker(markerSet_);

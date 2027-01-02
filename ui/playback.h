@@ -882,6 +882,9 @@ void triggerMetronomeClick(int sound);
   void playSandboxRenderer(std::unique_ptr<akseq::play::Renderer> renderer, std::string label,
                            unsigned sampleRate, double tempoBpm = 0.0,
                            std::int32_t loopStartTick = 0, std::int32_t loopEndTick = 0);
+  // Hot-swap the Genesis bank on a currently playing sandbox GenesisRenderer without
+  // restarting playback.  Returns false if no Genesis sandbox is currently playing.
+  bool updateSandboxGenesisBankLive(const std::shared_ptr<const akseq::play::AkaoBank>& bank);
   [[nodiscard]] std::string sandboxRendererLabelForCheck() const;
   // The renderer preview's own facts for a check: its label, frames rendered, and the engine's counters.
   [[nodiscard]] std::string sandboxRendererReportForCheck() const;

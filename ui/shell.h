@@ -2296,6 +2296,8 @@ class MainWindow : public QMainWindow {
       const std::shared_ptr<const akseq::play::AkaoBank>& sourceBank,
       const std::string& targetDriverId);
   void openSampleToFmDialog();
+  [[nodiscard]] bool hasConvertedGenesisInstruments() const;
+  bool warnIfUnconvertedGenesisTarget(bool allowReopenDialog);
   void openPreferencesDialog();
  public:
   // `--mcp-port N` PUSHES THE FLAG THROUGH THE SAME TWO MEMBERS THE PANE SETS, so there is one path to
@@ -3011,6 +3013,14 @@ class MainWindow : public QMainWindow {
   // The FF7/FF8/FF9 bank the LOADED document carries, captured at load time (before any target-bank mapping
   // replaced the playback bank). Null for a song with no source sample set of its own.
   std::shared_ptr<const akseq::play::AkaoBank> loadedSourceBank_;
+  // Pristine pre-conversion source bank captured before Sample-to-FM replaces
+  // `loadedSourceBank_`, tagged with the song identity so reopening Samples to FM
+  // always restores original un-quantized samples for re-conversion while a newly
+  // loaded song never inherits an older song's samples.
+  std::shared_ptr<const akseq::play::AkaoBank> originalSampleSourceBank_;
+  std::shared_ptr<const akseq::play::AkaoBank> sampleToFmConvertedBank_;
+  QString originalSampleSourceSongPath_;
+  std::string originalSampleSourceDriverId_;
   // User-configured FM-to-Sample conversion plan and resulting baked bank/envelopes for the current song.
   std::optional<akseq::codec::genesis::GenesisBankBakePlan> customFmBakePlan_;
   std::shared_ptr<const akseq::play::AkaoBank> customFmBakedBank_;

@@ -7,6 +7,7 @@
 #include "akseq/play/loop_alignment.h"
 #include "akseq/sf2/sf2_export.h"
 #include "dialog_chrome.h"
+#include "knob.h"
 #include "transport_button.h"
 #include "value_spin.h"
 
@@ -58,6 +59,189 @@ namespace akseq::ui {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+
+constexpr std::array<std::uint8_t, 8> kYmAlgCarrierMask{
+    0x08u, 0x08u, 0x08u, 0x08u, 0x0Au, 0x0Eu, 0x0Eu, 0x0Fu};
+
+}  // namespace
+
+// Compact YM2612 4-operator algorithm topology diagram painted purely with Theme colors.
+// Highlights carriers with theme_.accent, modulators with neutral raised cards, routes
+// modulation arrows between operators, and draws OP1's self-feedback loop.
+class FmAlgorithmDiagram : public QWidget {
+ public:
+  explicit FmAlgorithmDiagram(const Theme& theme, QWidget* parent = nullptr)
+      : QWidget(parent), theme_(theme) {
+    setObjectName(QStringLiteral("sampleToFmAlgorithmDiagram"));
+    setFixedHeight(68);
+    setMinimumWidth(260);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+  }
+
+  void setAlgorithm(int algorithm, int feedback) {
+    const int alg = std::clamp(algorithm, 0, 7);
+    const int fb = std::clamp(feedback, 0, 7);
+    if (alg == algorithm_ && fb == feedback_) return;
+    algorithm_ = alg;
+    feedback_ = fb;
+    update();
+  }
+
+ protected:
+  void paintEvent(QPaintEvent*) override {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const QRectF bounds = rect().adjusted(1, 1, -1, -1);
+    p.setPen(QPen(theme_.border, 1.0));
+    p.setBrush(theme_.panelBg);
+    p.drawRoundedRect(bounds, 5.0, 5.0);
+
+    // Compact title badge on the left edge.
+    QFont tagFont = font();
+    tagFont.setPixelSize(10);
+    tagFont.setBold(true);
+    p.setFont(tagFont);
+    p.setPen(theme_.textDim);
+    p.drawText(QRectF(bounds.left() + 8, bounds.top() + 3, 66, 16),
+               Qt::AlignLeft | Qt::AlignVCenter,
+               QStringLiteral("ALG %1").arg(algorithm_));
+    QFont subFont = font();
+    subFont.setPixelSize(9);
+    p.setFont(subFont);
+    p.setPen(feedback_ > 0 ? theme_.accent : theme_.textFaint);
+    p.drawText(QRectF(bounds.left() + 8, bounds.top() + 20, 66, 14),
+               Qt::AlignLeft | Qt::AlignVCenter,
+               QStringLiteral("FB %1").arg(feedback_));
+    p.setPen(theme_.textDim);
+    p.drawText(QRectF(bounds.left() + 8, bounds.top() + 36, 66, 14),
+               Qt::AlignLeft | Qt::AlignVCenter,
+               QStringLiteral("CAR = accent"));
+
+    const QRectF area(bounds.left() + 78, bounds.top() + 5,
+                      std::max(140.0, bounds.width() - 122), bounds.height() - 10);
+    const qreal boxW = 34.0;
+    const qreal boxH = 16.0;
+    const qreal outX = bounds.right() - 34.0;
+
+    // Normalized (x 0..1, y 0..1) operator center coordinates for each YM2612 algorithm.
+    struct Pos { qreal x; qreal y; };
+    static constexpr std::array<std::array<Pos, 4>, 8> kPos{{
+        {{{0.08, 0.56}, {0.36, 0.56}, {0.64, 0.56}, {0.92, 0.56}}},  // 0: 1->2->3->4
+        {{{0.14, 0.30}, {0.14, 0.78}, {0.54, 0.54}, {0.92, 0.54}}},  // 1: (1+2)->3->4
+        {{{0.44, 0.28}, {0.12, 0.78}, {0.48, 0.78}, {0.92, 0.54}}},  // 2: 1->4, 2->3->4
+        {{{0.12, 0.28}, {0.48, 0.28}, {0.48, 0.78}, {0.92, 0.54}}},  // 3: 1->2->4, 3->4
+        {{{0.28, 0.28}, {0.82, 0.28}, {0.28, 0.78}, {0.82, 0.78}}},  // 4: 1->2, 3->4
+        {{{0.18, 0.50}, {0.78, 0.16}, {0.78, 0.50}, {0.78, 0.84}}},  // 5: 1->(2,3,4)
+        {{{0.24, 0.20}, {0.78, 0.16}, {0.78, 0.50}, {0.78, 0.84}}},  // 6: 1->2, 3, 4
+        {{{0.14, 0.44}, {0.40, 0.44}, {0.66, 0.44}, {0.92, 0.44}}},  // 7: 1,2,3,4 -> OUT
+    }};
+
+    std::array<QRectF, 4> boxes{};
+    for (int i = 0; i < 4; ++i) {
+      const qreal cx = area.left() + kPos[static_cast<std::size_t>(algorithm_)][static_cast<std::size_t>(i)].x * area.width();
+      const qreal cy = area.top() + kPos[static_cast<std::size_t>(algorithm_)][static_cast<std::size_t>(i)].y * area.height();
+      boxes[static_cast<std::size_t>(i)] = QRectF(cx - boxW * 0.5, cy - boxH * 0.5, boxW, boxH);
+    }
+
+    const auto drawArrow = [&](QPointF a, QPointF b, const QColor& col) {
+      p.setPen(QPen(col, 1.3));
+      p.drawLine(a, b);
+      const qreal dx = b.x() - a.x();
+      const qreal dy = b.y() - a.y();
+      const qreal len = std::hypot(dx, dy);
+      if (len > 4.0) {
+        const qreal ux = dx / len;
+        const qreal uy = dy / len;
+        const QPointF p1(b.x() - ux * 5.0 - uy * 2.6, b.y() - uy * 5.0 + ux * 2.6);
+        const QPointF p2(b.x() - ux * 5.0 + uy * 2.6, b.y() - uy * 5.0 - ux * 2.6);
+        p.setBrush(col);
+        p.drawPolygon(QPolygonF{b, p1, p2});
+      }
+    };
+
+    const auto connectOp = [&](int from, int to) {
+      const QRectF& a = boxes[static_cast<std::size_t>(from)];
+      const QRectF& b = boxes[static_cast<std::size_t>(to)];
+      drawArrow(QPointF(a.right(), a.center().y()), QPointF(b.left(), b.center().y()), theme_.textDim);
+    };
+
+    switch (algorithm_) {
+      case 0: connectOp(0, 1); connectOp(1, 2); connectOp(2, 3); break;
+      case 1: connectOp(0, 2); connectOp(1, 2); connectOp(2, 3); break;
+      case 2: connectOp(0, 3); connectOp(1, 2); connectOp(2, 3); break;
+      case 3: connectOp(0, 1); connectOp(1, 3); connectOp(2, 3); break;
+      case 4: connectOp(0, 1); connectOp(2, 3); break;
+      case 5: connectOp(0, 1); connectOp(0, 2); connectOp(0, 3); break;
+      case 6: connectOp(0, 1); break;
+      default: break;
+    }
+
+    // OP1 self-feedback loop above box 0.
+    {
+      const QRectF& b0 = boxes[0];
+      QPen fbPen(feedback_ > 0 ? theme_.accent : theme_.textFaint, feedback_ > 0 ? 1.3 : 1.0,
+                 feedback_ > 0 ? Qt::SolidLine : Qt::DotLine);
+      p.setPen(fbPen);
+      p.setBrush(Qt::NoBrush);
+      const qreal topY = std::max(bounds.top() + 3.0, b0.top() - 7.0);
+      QPainterPath path;
+      path.moveTo(b0.center().x() + 6.0, b0.top());
+      path.lineTo(b0.center().x() + 6.0, topY);
+      path.lineTo(b0.center().x() - 6.0, topY);
+      path.lineTo(b0.center().x() - 6.0, b0.top());
+      p.drawPath(path);
+    }
+
+    // Output bus & carrier taps.
+    const std::uint8_t carrierMask = kYmAlgCarrierMask[static_cast<std::size_t>(algorithm_)];
+    p.setPen(QPen(theme_.accent, 1.5));
+    p.drawLine(QPointF(outX, bounds.top() + 8), QPointF(outX, bounds.bottom() - 8));
+    p.setFont(subFont);
+    p.setPen(theme_.accent);
+    p.drawText(QRectF(outX + 3, bounds.top(), 28, bounds.height()), Qt::AlignCenter, QStringLiteral("OUT"));
+
+    if (algorithm_ == 7) {
+      // Four parallel carriers share a clean bottom bus into OUT.
+      const qreal busY = bounds.bottom() - 6.0;
+      p.setPen(QPen(theme_.accent, 1.3));
+      for (int i = 0; i < 4; ++i) {
+        const QRectF& bi = boxes[static_cast<std::size_t>(i)];
+        p.drawLine(QPointF(bi.center().x(), bi.bottom()), QPointF(bi.center().x(), busY));
+      }
+      drawArrow(QPointF(boxes[0].center().x(), busY), QPointF(outX, busY), theme_.accent);
+    } else {
+      for (int i = 0; i < 4; ++i) {
+        if ((carrierMask & (1u << i)) == 0) continue;
+        const QRectF& bi = boxes[static_cast<std::size_t>(i)];
+        drawArrow(QPointF(bi.right(), bi.center().y()), QPointF(outX, bi.center().y()), theme_.accent);
+      }
+    }
+
+    // Draw operator boxes last so labels sit crisp on top of arrows.
+    QFont opFont = font();
+    opFont.setPixelSize(10);
+    opFont.setBold(true);
+    p.setFont(opFont);
+    for (int i = 0; i < 4; ++i) {
+      const bool carrier = (carrierMask & (1u << i)) != 0;
+      QColor fill = carrier ? theme_.accent : theme_.panelAltBg;
+      if (carrier) fill.setAlpha(46);
+      p.setPen(QPen(carrier ? theme_.accent : theme_.border, carrier ? 1.5 : 1.0));
+      p.setBrush(fill);
+      p.drawRoundedRect(boxes[static_cast<std::size_t>(i)], 4.0, 4.0);
+      p.setPen(carrier ? theme_.textPrimary : theme_.textDim);
+      p.drawText(boxes[static_cast<std::size_t>(i)], Qt::AlignCenter,
+                 QStringLiteral("%1").arg(i + 1));
+    }
+  }
+
+ private:
+  Theme theme_;
+  int algorithm_ = 0;
+  int feedback_ = 0;
+};
+
+namespace {
 
 [[nodiscard]] QString locText(const char* key) {
   return QString::fromStdString(akseq::loc::tr(key));
@@ -351,8 +535,8 @@ SampleToFmDialog::SampleToFmDialog(const Theme& theme,
   setWindowTitle(locText("smp2fm.title"));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
-  setMinimumSize(1240, 720);
-  resize(1400, 820);
+  setMinimumSize(1240, 760);
+  resize(1400, 896);
   setStyleSheet(theme_.dialogStyleSheet());
   buildUi();
   populateSourceTable();
@@ -436,11 +620,11 @@ SampleToFmDialog::SampleToFmDialog(const Theme& theme,
         if (qEnvironmentVariableIsSet("AKSEQ_SMP2FM_UI_EDIT") &&
             selectedCandidate_ >= 0 && selectedCandidate_ < static_cast<int>(candidates_.size())) {
           const double beforeScore = candidates_[static_cast<std::size_t>(selectedCandidate_)].score;
-          const int beforeMul = opSpins_[0][0]->text().toInt();
-          opSpins_[0][0]->setText(QString::number(beforeMul == 1 ? 2 : 1));
+          const int beforeMul = opKnobs_[0][0]->value();
+          opKnobs_[0][0]->setValue(beforeMul == 1 ? 2 : 1);
           evaluateEditedPatchNow();
           const double afterScore = candidates_[static_cast<std::size_t>(selectedCandidate_)].score;
-          out << "edit=" << beforeMul << "->" << opSpins_[0][0]->text().toInt()
+          out << "edit=" << beforeMul << "->" << opKnobs_[0][0]->value()
               << " score=" << beforeScore << "->" << afterScore << "\n";
         }
         if (dacMode) {
@@ -450,7 +634,7 @@ SampleToFmDialog::SampleToFmDialog(const Theme& theme,
         if (selectedCandidate_ >= 0 && selectedCandidate_ < static_cast<int>(candidates_.size())) {
           out << "op0=";
           for (int col = 0; col < 10; ++col) {
-            out << (col == 0 ? "" : ",") << opSpins_[0][static_cast<std::size_t>(col)]->text().toInt();
+            out << (col == 0 ? "" : ",") << opKnobs_[0][static_cast<std::size_t>(col)]->value();
           }
           out << "\n";
           out << "feedback=" << feedbackSpin_->value() << " algorithm=" << algorithmSpin_->value() << "\n";
@@ -475,11 +659,28 @@ void SampleToFmDialog::setPreviewCallback(PreviewFn fn, StopPreviewFn stop) {
   stopPreviewCallback_ = std::move(stop);
 }
 
-void SampleToFmDialog::setPreviewSongCallback(PreviewSongFn fn, StopPreviewSongFn stop) {
+void SampleToFmDialog::setPreviewSongCallback(PreviewSongFn fn, StopPreviewSongFn stop,
+                                              UpdatePreviewSongFn liveUpdate) {
   previewSongCallback_ = std::move(fn);
   stopPreviewSongCallback_ = std::move(stop);
+  updatePreviewSongCallback_ = std::move(liveUpdate);
   if (previewSongBtn_ != nullptr) {
     previewSongBtn_->setVisible(previewSongCallback_ != nullptr);
+  }
+}
+
+void SampleToFmDialog::setExistingConvertedBank(const akseq::play::AkaoBank* convertedBank) {
+  existingConvertedBank_ = convertedBank;
+  populateSourceTable();
+  if (!sources_.empty()) {
+    int initialRow = 0;
+    for (int i = 0; i < static_cast<int>(sources_.size()); ++i) {
+      if (sources_[static_cast<std::size_t>(i)].usedInSong) {
+        initialRow = i;
+        break;
+      }
+    }
+    selectSourceRow(initialRow);
   }
 }
 
@@ -584,7 +785,21 @@ void SampleToFmDialog::populateTrackTable() {
     combo->addItem(locText("smp2fm.track.psg_tone"), 2);
     combo->addItem(locText("smp2fm.track.psg_noise"), 3);
     int defaultChoice = 0;
-    if (suggestOverflowRouting_ && !row.info.percussion) {
+    if (existingConvertedBank_ != nullptr && row.info.trackIndex >= 0 &&
+        static_cast<std::size_t>(row.info.trackIndex) <
+            existingConvertedBank_->genesisTrackRoutes.size()) {
+      const auto& saved =
+          existingConvertedBank_->genesisTrackRoutes[static_cast<std::size_t>(row.info.trackIndex)];
+      if (saved.active) {
+        if (saved.kind == akseq::config::GenesisVoiceKind::Fm) {
+          defaultChoice = 1;
+        } else if (saved.kind == akseq::config::GenesisVoiceKind::PsgTone) {
+          defaultChoice = 2;
+        } else if (saved.kind == akseq::config::GenesisVoiceKind::PsgNoise) {
+          defaultChoice = 3;
+        }
+      }
+    } else if (suggestOverflowRouting_ && !row.info.percussion) {
       const int listIndex = listIndexForBankRow(row.info.primaryBankRow);
       const bool melodicSource =
           listIndex < 0 ||
@@ -597,6 +812,9 @@ void SampleToFmDialog::populateTrackTable() {
     }
     const int index = combo->findData(defaultChoice);
     combo->setCurrentIndex(index >= 0 ? index : 0);
+    connect(combo, &QComboBox::currentIndexChanged, this, [this](int) {
+      scheduleSongPreviewRefresh();
+    });
     row.combo = combo;
     trackTable_->setCellWidget(i, 2, combo);
   }
@@ -643,8 +861,11 @@ void SampleToFmDialog::stopSongPreview() {
 }
 
 void SampleToFmDialog::scheduleSongPreviewRefresh() {
-  if (!songPreviewPlaying_ || !previewSongCallback_ || songPreviewRefreshTimer_ == nullptr) return;
-  songPreviewRefreshTimer_->start(180);
+  if (!songPreviewPlaying_ || (!previewSongCallback_ && !updatePreviewSongCallback_) ||
+      songPreviewRefreshTimer_ == nullptr) {
+    return;
+  }
+  songPreviewRefreshTimer_->start(75);
 }
 
 void SampleToFmDialog::toggleSongPreview() {
@@ -665,7 +886,8 @@ void SampleToFmDialog::toggleSongPreview() {
   }
   const auto target =
       static_cast<akseq::codec::genesis::SampleToFmTarget>(targetCombo_->currentData().toInt());
-  previewSongCallback_(target, collectPendingConversions());
+  songPreviewTarget_ = target;
+  previewSongCallback_(target, collectPendingConversions(), genesisTrackRoutes());
 }
 
 void SampleToFmDialog::setInitialTarget(akseq::codec::genesis::SampleToFmTarget target) {
@@ -1006,9 +1228,9 @@ void SampleToFmDialog::buildUi() {
   chartTabs_->addTab(waveformChart_, locText("smp2fm.chart.wave"));
   chartTabs_->addTab(envelopeChart_, locText("smp2fm.chart.envelope"));
   chartTabs_->addTab(harmonicChart_, locText("smp2fm.chart.harmonics"));
-  chartTabs_->setMinimumHeight(136);
-  chartTabs_->setMaximumHeight(158);
-  rightLayout->addWidget(chartTabs_, 1);
+  chartTabs_->setMinimumHeight(112);
+  chartTabs_->setMaximumHeight(134);
+  rightLayout->addWidget(chartTabs_, 0);
 
   // Lower row: candidates on the left, operator editor on the right.
   auto* lowerRow = new QHBoxLayout();
@@ -1046,74 +1268,8 @@ void SampleToFmDialog::buildUi() {
   editorBox_ = editorBox;
   editorBox->setObjectName(QStringLiteral("sampleToFmEditorBox"));
   auto* editorLayout = new QVBoxLayout(editorBox);
-  editorLayout->setContentsMargins(8, 8, 8, 6);
+  editorLayout->setContentsMargins(8, 6, 8, 6);
   editorLayout->setSpacing(5);
-  operatorTable_ = new QTableWidget(4, 12, editorBox);
-  operatorTable_->setObjectName(QStringLiteral("sampleToFmOperatorTable"));
-  operatorTable_->setHorizontalHeaderLabels(
-      {locText("smp2fm.editor.op"), QStringLiteral("MUL"), QStringLiteral("DT"), QStringLiteral("TL"),
-       QStringLiteral("RS"), QStringLiteral("AR"), QStringLiteral("DR"), QStringLiteral("SR"),
-       QStringLiteral("RR"), QStringLiteral("SL"), QStringLiteral("SSG"), QStringLiteral("AM")});
-  operatorTable_->verticalHeader()->setVisible(false);
-  operatorTable_->setSelectionMode(QAbstractItemView::NoSelection);
-  operatorTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-  operatorTable_->setShowGrid(false);
-  operatorTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-  operatorTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-  operatorTable_->horizontalHeader()->setMinimumSectionSize(28);
-  operatorTable_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-  operatorTable_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-  operatorTable_->verticalHeader()->setDefaultSectionSize(30);
-  operatorTable_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
-  operatorTable_->horizontalHeader()->setFixedHeight(26);
-  operatorTable_->setMinimumHeight(150);
-  operatorTable_->setStyleSheet(QStringLiteral(
-      "QTableWidget#sampleToFmOperatorTable QLineEdit { padding: 1px 2px; min-height: 0px; margin: 0px; }"));
-  const std::array<int, 10> spinMin{0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-  const std::array<int, 10> spinMax{15, 7, 127, 3, 31, 31, 31, 15, 15, 15};
-  const std::array<const char*, 10> spinNames{
-      "Mul", "Dt", "Tl", "Rs", "Ar", "Dr", "Sr", "Rr", "Sl", "Ssg"};
-  for (int row = 0; row < 4; ++row) {
-    auto* nameItem = new QTableWidgetItem(QStringLiteral("OP%1").arg(row + 1));
-    nameItem->setTextAlignment(Qt::AlignCenter);
-    operatorTable_->setItem(row, 0, nameItem);
-    for (int col = 0; col < 10; ++col) {
-      auto* cell = new QWidget(operatorTable_);
-      auto* cellLayout = new QHBoxLayout(cell);
-      cellLayout->setContentsMargins(2, 0, 2, 0);
-      cellLayout->setSpacing(0);
-      auto* edit = new QLineEdit(cell);
-      edit->setValidator(new QIntValidator(spinMin[static_cast<std::size_t>(col)],
-                                           spinMax[static_cast<std::size_t>(col)], edit));
-      edit->setText(QStringLiteral("0"));
-      edit->setAlignment(Qt::AlignCenter);
-      edit->setMaxLength(3);
-      edit->setFixedHeight(24);
-      edit->setMinimumWidth(0);
-      edit->setMaximumWidth(QWIDGETSIZE_MAX);
-      edit->setObjectName(QStringLiteral("sampleToFmOp%1%2")
-                              .arg(row + 1)
-                              .arg(QLatin1String(spinNames[static_cast<std::size_t>(col)])));
-      edit->setToolTip(QStringLiteral("%1 - type a value and press Enter")
-                           .arg(QString::fromLatin1(spinNames[static_cast<std::size_t>(col)])));
-      opSpins_[static_cast<std::size_t>(row)][static_cast<std::size_t>(col)] = edit;
-      cellLayout->addWidget(edit, 1, Qt::AlignVCenter);
-      operatorTable_->setCellWidget(row, col + 1, cell);
-      connect(edit, &QLineEdit::editingFinished, this, [this]() { onEditorChanged(); });
-    }
-    auto* amCell = new QWidget(operatorTable_);
-    auto* amLayout = new QHBoxLayout(amCell);
-    amLayout->setContentsMargins(0, 0, 0, 0);
-    amLayout->setSpacing(0);
-    amLayout->setAlignment(Qt::AlignCenter);
-    auto* am = new QCheckBox(amCell);
-    am->setObjectName(QStringLiteral("sampleToFmOp%1Am").arg(row + 1));
-    opAmChecks_[static_cast<std::size_t>(row)] = am;
-    amLayout->addWidget(am);
-    operatorTable_->setCellWidget(row, 11, amCell);
-    connect(am, &QCheckBox::toggled, this, [this](bool) { onEditorChanged(); });
-  }
-  editorLayout->addWidget(operatorTable_);
 
   auto* channelRow = new QHBoxLayout();
   channelRow->setSpacing(4);
@@ -1139,6 +1295,75 @@ void SampleToFmDialog::buildUi() {
   channelRow->addWidget(pmsSpin_);
   channelRow->addStretch(1);
   editorLayout->addLayout(channelRow);
+
+  algorithmDiagram_ = new FmAlgorithmDiagram(theme_, editorBox);
+  editorLayout->addWidget(algorithmDiagram_);
+
+  operatorTable_ = new QTableWidget(4, 12, editorBox);
+  operatorTable_->setObjectName(QStringLiteral("sampleToFmOperatorTable"));
+  operatorTable_->setHorizontalHeaderLabels(
+      {locText("smp2fm.editor.op"), QStringLiteral("MUL"), QStringLiteral("DT"), QStringLiteral("TL"),
+       QStringLiteral("RS"), QStringLiteral("AR"), QStringLiteral("DR"), QStringLiteral("SR"),
+       QStringLiteral("RR"), QStringLiteral("SL"), QStringLiteral("SSG"), QStringLiteral("AM")});
+  operatorTable_->verticalHeader()->setVisible(false);
+  operatorTable_->setSelectionMode(QAbstractItemView::NoSelection);
+  operatorTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+  operatorTable_->setShowGrid(false);
+  operatorTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+  operatorTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
+  operatorTable_->setColumnWidth(0, 52);
+  operatorTable_->horizontalHeader()->setSectionResizeMode(11, QHeaderView::Fixed);
+  operatorTable_->setColumnWidth(11, 30);
+  operatorTable_->horizontalHeader()->setMinimumSectionSize(36);
+  operatorTable_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  // 4 operators fit with zero scrolling; keep ScrollBarAsNeeded so future >4-op chips scroll cleanly.
+  operatorTable_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+  constexpr int kOpRowHeight = 42;
+  constexpr int kOpHeaderHeight = 24;
+  operatorTable_->verticalHeader()->setDefaultSectionSize(kOpRowHeight);
+  operatorTable_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+  operatorTable_->horizontalHeader()->setFixedHeight(kOpHeaderHeight);
+  operatorTable_->setMinimumHeight(kOpHeaderHeight + 4 * kOpRowHeight + 6);
+  const std::array<int, 10> spinMax{15, 7, 127, 3, 31, 31, 31, 15, 15, 15};
+  const std::array<const char*, 10> spinNames{
+      "Mul", "Dt", "Tl", "Rs", "Ar", "Dr", "Sr", "Rr", "Sl", "Ssg"};
+  for (int row = 0; row < 4; ++row) {
+    auto* nameItem = new QTableWidgetItem(QStringLiteral("OP%1").arg(row + 1));
+    nameItem->setTextAlignment(Qt::AlignCenter);
+    operatorTable_->setItem(row, 0, nameItem);
+    for (int col = 0; col < 10; ++col) {
+      auto* cell = new QWidget(operatorTable_);
+      auto* cellLayout = new QHBoxLayout(cell);
+      cellLayout->setContentsMargins(0, 2, 0, 2);
+      cellLayout->setSpacing(0);
+      cellLayout->setAlignment(Qt::AlignCenter);
+      auto* knob = new Knob(
+          theme_, spinMax[static_cast<std::size_t>(col)],
+          [this](int) { onEditorChanged(); }, cell, 34);
+      knob->setObjectName(QStringLiteral("sampleToFmOp%1%2")
+                              .arg(row + 1)
+                              .arg(QLatin1String(spinNames[static_cast<std::size_t>(col)])));
+      knob->setToolTip(QStringLiteral("%1 (0..%2) - drag, wheel, or double-click to type")
+                           .arg(QString::fromLatin1(spinNames[static_cast<std::size_t>(col)]))
+                           .arg(spinMax[static_cast<std::size_t>(col)]));
+      opKnobs_[static_cast<std::size_t>(row)][static_cast<std::size_t>(col)] = knob;
+      cellLayout->addWidget(knob, 0, Qt::AlignCenter);
+      operatorTable_->setCellWidget(row, col + 1, cell);
+    }
+    auto* amCell = new QWidget(operatorTable_);
+    auto* amLayout = new QHBoxLayout(amCell);
+    amLayout->setContentsMargins(0, 0, 0, 0);
+    amLayout->setSpacing(0);
+    amLayout->setAlignment(Qt::AlignCenter);
+    auto* am = new QCheckBox(amCell);
+    am->setObjectName(QStringLiteral("sampleToFmOp%1Am").arg(row + 1));
+    opAmChecks_[static_cast<std::size_t>(row)] = am;
+    amLayout->addWidget(am);
+    operatorTable_->setCellWidget(row, 11, amCell);
+    connect(am, &QCheckBox::toggled, this, [this](bool) { onEditorChanged(); });
+  }
+  updateOperatorRolesAndDiagram(0, 0);
+  editorLayout->addWidget(operatorTable_, 1);
   editorHintLabel_ = makeHint(locText("smp2fm.editor.hint"), editorBox);
   editorHintLabel_->setObjectName(QStringLiteral("sampleToFmEditorHint"));
   editorLayout->addWidget(editorHintLabel_);
@@ -1201,10 +1426,19 @@ void SampleToFmDialog::buildUi() {
   songPreviewRefreshTimer_ = new QTimer(this);
   songPreviewRefreshTimer_->setSingleShot(true);
   connect(songPreviewRefreshTimer_, &QTimer::timeout, this, [this]() {
-    if (!songPreviewPlaying_ || !previewSongCallback_) return;
+    if (!songPreviewPlaying_) return;
     const auto target =
         static_cast<akseq::codec::genesis::SampleToFmTarget>(targetCombo_->currentData().toInt());
-    previewSongCallback_(target, collectPendingConversions());
+    const auto entries = collectPendingConversions();
+    if (updatePreviewSongCallback_ && target == songPreviewTarget_) {
+      if (updatePreviewSongCallback_(target, entries, genesisTrackRoutes())) {
+        return;
+      }
+    }
+    if (previewSongCallback_) {
+      songPreviewTarget_ = target;
+      previewSongCallback_(target, entries, genesisTrackRoutes());
+    }
   });
 
   workerPollTimer_ = new QTimer(this);
@@ -1424,8 +1658,14 @@ void SampleToFmDialog::buildUi() {
   connect(loopCheck_, &QCheckBox::toggled, this, [this](bool) {
     if (!syncingControls_ && currentMode() == akseq::codec::genesis::SampleToFmMode::DacCopy) refreshDacPreview();
   });
-  algorithmSpin_->setChanged([this](int) { onEditorChanged(); });
-  feedbackSpin_->setChanged([this](int) { onEditorChanged(); });
+  algorithmSpin_->setChanged([this](int alg) {
+    updateOperatorRolesAndDiagram(alg, feedbackSpin_ != nullptr ? feedbackSpin_->value() : 0);
+    onEditorChanged();
+  });
+  feedbackSpin_->setChanged([this](int fb) {
+    updateOperatorRolesAndDiagram(algorithmSpin_ != nullptr ? algorithmSpin_->value() : 0, fb);
+    onEditorChanged();
+  });
   connect(lfoEnableCheck_, &QCheckBox::toggled, this, [this](bool) { onEditorChanged(); });
   lfoRateSpin_->setChanged([this](int) { onEditorChanged(); });
   amsSpin_->setChanged([this](int) { onEditorChanged(); });
@@ -1444,12 +1684,10 @@ void SampleToFmDialog::populateSourceTable() {
   sources_.clear();
   decodedPcm_.clear();
   if (sourceBank_ != nullptr) {
+    const akseq::play::AkaoBank* existingBank =
+        existingConvertedBank_ != nullptr ? existingConvertedBank_ : sourceBank_;
     const std::size_t rows = sourceBank_->articulations.size();
     for (std::size_t i = 0; i < rows; ++i) {
-      if (i < sourceBank_->genesisPatches.size()) {
-        const auto& voice = sourceBank_->genesisPatches[i];
-        if (voice.kind == akseq::config::GenesisVoiceKind::Fm && voice.hasFm) continue;
-      }
       SourceRow row;
       row.bankRow = i;
       bool hadPreviousChoice = false;
@@ -1462,10 +1700,16 @@ void SampleToFmDialog::populateSourceTable() {
         hadPreviousChoice = true;
         break;
       }
-      if (!hadPreviousChoice && i < sourceBank_->genesisPatches.size() &&
-          sourceBank_->genesisPatches[i].kind != akseq::config::GenesisVoiceKind::Fm &&
-          !sourceBank_->genesisPatches[i].hasFm) {
-        const auto kind = sourceBank_->genesisPatches[i].kind;
+      const bool hasExistingPatch =
+          existingBank != nullptr && i < existingBank->genesisPatches.size();
+      const auto existingVoice =
+          hasExistingPatch ? existingBank->genesisPatches[i] : akseq::config::GenesisPatch{};
+      const bool hasExistingConvertedFm =
+          hasExistingPatch && existingVoice.kind == akseq::config::GenesisVoiceKind::Fm &&
+          existingVoice.hasFm;
+      if (!hadPreviousChoice && hasExistingPatch &&
+          existingVoice.kind != akseq::config::GenesisVoiceKind::Fm && !existingVoice.hasFm) {
+        const auto kind = existingVoice.kind;
         if (kind == akseq::config::GenesisVoiceKind::PsgTone) {
           row.dac = false;
           row.mode = akseq::codec::genesis::SampleToFmMode::PsgTone;
@@ -1619,8 +1863,44 @@ void SampleToFmDialog::populateSourceTable() {
           }
         }
       }
-      if (!hadPreviousChoice && (i >= sourceBank_->genesisPatches.size() ||
-                                 sourceBank_->genesisPatches[i].kind == akseq::config::GenesisVoiceKind::Fm)) {
+      if (!hadPreviousChoice && hasExistingConvertedFm) {
+        // Reopening Samples to FM on an already-converted song: keep the row visible
+        // with its existing FM patch loaded so the user can tweak knobs or reconvert it.
+        row.mode = akseq::codec::genesis::SampleToFmMode::FmRebuild;
+        row.dac = false;
+        row.status = RowStatus::Converted;
+        row.matchScore = 1.0;
+        row.hasConvertedResult = true;
+        row.convertedCandidateIndex = 0;
+        row.convertedEntry.bankRow = row.bankRow;
+        row.convertedEntry.mode = akseq::codec::genesis::SampleToFmMode::FmRebuild;
+        row.convertedEntry.fmPatch = existingVoice.fm;
+        akseq::codec::genesis::SampleToFmCandidate existingCand;
+        existingCand.algorithm = existingVoice.fm.algorithm;
+        existingCand.score = 1.0;
+        existingCand.patch = existingVoice.fm;
+        existingCand.previewKey = row.rootKey;
+        existingCand.label = "Current FM patch (Algorithm " +
+                             std::to_string(static_cast<int>(existingVoice.fm.algorithm)) + ")";
+        row.convertedResult.ok = true;
+        row.convertedResult.options.mode = akseq::codec::genesis::SampleToFmMode::FmRebuild;
+        row.convertedResult.candidates.push_back(std::move(existingCand));
+        row.convertedResult.bestCandidate = 0;
+      } else if (!hadPreviousChoice && hasExistingPatch &&
+                 (existingVoice.kind == akseq::config::GenesisVoiceKind::PsgTone ||
+                  existingVoice.kind == akseq::config::GenesisVoiceKind::PsgNoise)) {
+        row.status = RowStatus::Converted;
+        row.matchScore = 1.0;
+        row.hasConvertedResult = true;
+        row.convertedEntry.bankRow = row.bankRow;
+        row.convertedEntry.mode = row.mode;
+        row.convertedEntry.psgPatch = existingVoice;
+        row.convertedResult.ok = true;
+        row.convertedResult.options.mode = row.mode;
+        row.convertedResult.psg.ok = true;
+        row.convertedResult.psg.patch = existingVoice;
+      } else if (!hadPreviousChoice && (!hasExistingPatch ||
+                                        existingVoice.kind == akseq::config::GenesisVoiceKind::Fm)) {
         // Auto-route drums -> DAC/PCM, 100% square waves -> PSG Tone, noise -> 2-ch PSG Noise.
         akseq::codec::genesis::SampleToFmSource probe;
         if (!decodedPcm.empty()) probe.pcm = decodedPcm;
@@ -2422,6 +2702,35 @@ void SampleToFmDialog::selectCandidate(int index) {
   }
 }
 
+void SampleToFmDialog::updateOperatorRolesAndDiagram(int algorithm, int feedback) {
+  const int alg = std::clamp(algorithm, 0, 7);
+  const int fb = std::clamp(feedback, 0, 7);
+  if (algorithmDiagram_ != nullptr) {
+    algorithmDiagram_->setAlgorithm(alg, fb);
+  }
+  if (operatorTable_ == nullptr) return;
+  const std::uint8_t carrierMask = kYmAlgCarrierMask[static_cast<std::size_t>(alg)];
+  const QString carTag = locText("smp2fm.op.carrier");
+  const QString modTag = locText("smp2fm.op.modulator");
+  const QString carTip = locText("smp2fm.op.carrier.tip");
+  const QString modTip = locText("smp2fm.op.modulator.tip");
+  QColor carTint = theme_.accent;
+  carTint.setAlpha(34);
+  for (int row = 0; row < 4; ++row) {
+    QTableWidgetItem* item = operatorTable_->item(row, 0);
+    if (item == nullptr) continue;
+    const bool carrier = (carrierMask & (1u << row)) != 0u;
+    item->setText(QStringLiteral("OP%1\n%2").arg(row + 1).arg(carrier ? carTag : modTag));
+    QFont f = item->font();
+    f.setBold(carrier);
+    f.setPixelSize(10);
+    item->setFont(f);
+    item->setForeground(carrier ? QBrush(theme_.accent) : QBrush(theme_.textDim));
+    item->setBackground(carrier ? QBrush(carTint) : QBrush());
+    item->setToolTip(carrier ? carTip : modTip);
+  }
+}
+
 void SampleToFmDialog::loadPatchToControls() {
   if (selectedCandidate_ < 0 || selectedCandidate_ >= static_cast<int>(candidates_.size())) return;
   const auto& patch = candidates_[static_cast<std::size_t>(selectedCandidate_)].patch;
@@ -2437,11 +2746,12 @@ void SampleToFmDialog::loadPatchToControls() {
     const std::array<int, 10> values{op.mul, op.detune, op.totalLevel, op.rateScaling, op.attackRate,
                                      op.decayRate, op.sustainRate, op.releaseRate, op.sustainLevel, op.ssgEg};
     for (int col = 0; col < 10; ++col) {
-      opSpins_[static_cast<std::size_t>(row)][static_cast<std::size_t>(col)]->setText(
-          QString::number(values[static_cast<std::size_t>(col)]));
+      opKnobs_[static_cast<std::size_t>(row)][static_cast<std::size_t>(col)]->setValue(
+          values[static_cast<std::size_t>(col)]);
     }
     opAmChecks_[static_cast<std::size_t>(row)]->setChecked(op.amplitudeModulation);
   }
+  updateOperatorRolesAndDiagram(patch.algorithm & 7u, patch.feedback & 7u);
   syncingControls_ = false;
 }
 
@@ -2456,7 +2766,7 @@ akseq::config::FmPatch SampleToFmDialog::readPatchFromControls() const {
   for (int row = 0; row < 4; ++row) {
     auto& op = patch.operators[static_cast<std::size_t>(row)];
     const auto value = [this, row](int col) {
-      return std::clamp(opSpins_[static_cast<std::size_t>(row)][static_cast<std::size_t>(col)]->text().toInt(),
+      return std::clamp(opKnobs_[static_cast<std::size_t>(row)][static_cast<std::size_t>(col)]->value(),
                         0, 127);
     };
     op.mul = static_cast<std::uint8_t>(std::min(value(0), 15));
@@ -2487,6 +2797,16 @@ void SampleToFmDialog::onEditorChanged() {
     return;
   }
   editorHintLabel_->setText(locText("smp2fm.editor.scoring"));
+  // Push live knob edits straight to the playing song preview without restarting!
+  if (songPreviewPlaying_ && selectedSource_ >= 0 &&
+      selectedSource_ < static_cast<int>(sources_.size())) {
+    SourceRow& src = sources_[static_cast<std::size_t>(selectedSource_)];
+    src.hasConvertedResult = true;
+    src.convertedEntry.bankRow = src.bankRow;
+    src.convertedEntry.mode = akseq::codec::genesis::SampleToFmMode::FmRebuild;
+    src.convertedEntry.fmPatch = readPatchFromControls();
+    scheduleSongPreviewRefresh();
+  }
   editDebounce_->start();
 }
 
@@ -2795,6 +3115,7 @@ void SampleToFmDialog::drainPendingBatchUpdates() {
     if (pendingBatchUpdates_.empty()) return;
     updates.swap(pendingBatchUpdates_);
   }
+  bool anyConverted = false;
   for (PendingBatchUpdate& upd : updates) {
     if (upd.listIndex < 0 || upd.listIndex >= static_cast<int>(sources_.size())) continue;
     SourceRow& src = sources_[static_cast<std::size_t>(upd.listIndex)];
@@ -2805,10 +3126,16 @@ void SampleToFmDialog::drainPendingBatchUpdates() {
       src.convertedResult = std::move(upd.result);
       src.convertedCandidateIndex = src.convertedResult.bestCandidate;
       src.convertedEntry = std::move(upd.entry);
+      anyConverted = true;
     } else {
       src.status = RowStatus::Failed;
     }
     updateSourceRowVisuals(upd.listIndex);
+  }
+  // If Preview Song is playing while Auto Convert All runs, hot-swap each newly
+  // converted instrument into playback immediately without restarting the song!
+  if (anyConverted && songPreviewPlaying_) {
+    scheduleSongPreviewRefresh();
   }
 }
 
