@@ -49,15 +49,29 @@ class SampleToFmDialog : public QDialog {
   Q_OBJECT
 
  public:
-  using PreviewPcmFn =
-      std::function<void(const std::vector<std::int16_t>& pcm, unsigned sampleRate, int key)>;
+  // One preview request. A PCM request carries the exact selected source sample (or DAC-copy
+  // result); an FM request carries the exact patch shown in the operator editor. Both become a
+  // one-row Genesis-family bank so audition uses the same GenesisRenderer voice path as the
+  // song once accepted.
+  struct PreviewRequest {
+    enum class Kind : std::uint8_t { Pcm = 0, FmPatch = 1 };
+    Kind kind = Kind::Pcm;
+    const std::vector<std::int16_t>* pcm = nullptr;
+    unsigned sampleRate = 44100;
+    int key = 60;
+    bool looped = false;
+    std::uint32_t loopStart = 0;
+    std::uint32_t loopEnd = 0;
+    akseq::config::FmPatch fmPatch{};
+  };
+  using PreviewFn = std::function<void(const PreviewRequest&)>;
   using StopPreviewFn = std::function<void()>;
 
   SampleToFmDialog(const Theme& theme, const akseq::play::AkaoBank* sourceBank,
                    QWidget* parent = nullptr);
   ~SampleToFmDialog() override;
 
-  void setPreviewPcmCallback(PreviewPcmFn fn, StopPreviewFn stop = {});
+  void setPreviewCallback(PreviewFn fn, StopPreviewFn stop = {});
   // The shell sets the hardware profile that matches the session's running
   // Genesis-family target before exec().  All four profiles stay selectable.
   void setInitialTarget(akseq::codec::genesis::SampleToFmTarget target);
@@ -76,6 +90,7 @@ class SampleToFmDialog : public QDialog {
   // Headless verification helpers.  They read the controls' own state rather
   // than a parallel model, so a check sees what the user would.
   [[nodiscard]] QString summary() const;
+  [[nodiscard]] QString previewSummary() const;
   [[nodiscard]] bool fitNowForCheck();
   [[nodiscard]] bool previewResultForCheck();
 
@@ -130,7 +145,8 @@ class SampleToFmDialog : public QDialog {
   void previewSource();
   void previewResult();
   void stopPreview();
-  void previewPcm(const std::vector<std::int16_t>& pcm, unsigned sampleRate, int key);
+  void previewInstrument(const PreviewRequest& request);
+  void recordPreview(const PreviewRequest& request);
   void applyAndAccept();
 
   Theme theme_;
@@ -169,9 +185,30 @@ class SampleToFmDialog : public QDialog {
 
   // Preview fallback.  Created lazily only when no callback was injected.
   std::unique_ptr<Playback> previewPlayback_;
-  PreviewPcmFn previewPcmCallback_;
+  PreviewFn previewCallback_;
   StopPreviewFn stopPreviewCallback_;
   bool lastPreviewWasSource_ = false;
+  int previewRequests_ = 0;
+  PreviewRequest::Kind lastPreviewKind_ = PreviewRequest::Kind::Pcm;
+  std::size_t lastPreviewFrames_ = 0;
+  unsigned lastPreviewRate_ = 0;
+  int lastPreviewKey_ = 60;
+  std::uint64_t lastPreviewPcmHash_ = 0;
+  int lastPreviewFmAlgorithm_ = 0;
+  int lastPreviewFmFeedback_ = 0;
+  int lastPreviewFmOp0Mul_ = 0;
+  struct PreviewRecord {
+    int calls = 0;
+    std::size_t frames = 0;
+    unsigned rate = 0;
+    int key = 60;
+    std::uint64_t hash = 0;
+    int fmAlgorithm = 0;
+    int fmFeedback = 0;
+    int fmOp0Mul = 0;
+  };
+  PreviewRecord sourcePreview_;
+  PreviewRecord resultPreview_;
 
   // Widgets
   QLabel* titleLabel_ = nullptr;

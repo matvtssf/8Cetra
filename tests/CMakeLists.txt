@@ -2956,6 +2956,12 @@ target_compile_definitions(sample_to_fm PRIVATE "AKSEQ_SONIC_DIR=\"${CMAKE_SOURC
 add_test(NAME sample_to_fm COMMAND sample_to_fm)
 set_tests_properties(sample_to_fm PROPERTIES TIMEOUT 120)
 
+add_executable(bank_instrument_model bank_instrument_model.cpp)
+target_link_libraries(bank_instrument_model PRIVATE akseq_core)
+target_compile_options(bank_instrument_model PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive- /utf-8,-Wall -Wextra -Wpedantic>)
+add_test(NAME bank_instrument_model COMMAND bank_instrument_model)
+set_tests_properties(bank_instrument_model PROPERTIES TIMEOUT 60)
+
 add_executable(sor_driver sor_driver.cpp)
 target_link_libraries(sor_driver PRIVATE akseq_core)
 target_compile_options(sor_driver PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive- /utf-8,-Wall -Wextra -Wpedantic>)

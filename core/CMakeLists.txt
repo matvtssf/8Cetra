@@ -448,6 +448,7 @@ if(NOT AKSEQ_NO_CHIP)
        src/play/snes_auto_bank.cpp src/play/snes_sample_transplant.cpp src/play/song_drum_bank.cpp
        src/play/streamed_sample_animation.cpp
        src/play/ps1_sample_transcode.cpp
+       src/play/bank_instrument_model.cpp
     src/play/hub_schedule.cpp
     src/play/sdsp_engine.cpp
     src/play/software_mixer_renderer.cpp

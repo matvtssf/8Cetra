@@ -15,6 +15,7 @@
 #include "akseq/export/instrument_export.h"
 #include "akseq/codec/genesis/tfi.h"
 #include "akseq/loc/loc.h"  // akseq::loc::tr — every user-visible word in this pane comes from the catalog
+#include "akseq/play/bank_instrument_model.h"
 
 #include <QApplication>
 #include <QButtonGroup>
@@ -764,7 +765,11 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
     if (row < 0 || loading_) return;
     // The panel's own list is the INSTRUMENT list: on the Samples tab it is not shown, because the sample
     // list lives in the sample view's left column.
-    if (tab_ == 0) showInstrument(row);
+    if (tab_ == 0) {
+      const int modelRow = row < static_cast<int>(listModelRows_.size()) ? listModelRows_[static_cast<std::size_t>(row)]
+                                                                         : row;
+      showInstrument(modelRow);
+    }
   });
 
   // THE STANDARD SECTIONS START FROM THE DEFAULT DRIVER. `setOutputDriverId` is called by the shell on song
@@ -927,6 +932,7 @@ void InstrumentPanel::setBank(std::shared_ptr<const akseq::play::AkaoBank> bank,
       count, effective, 128,
       bank_ == nullptr ? std::vector<akseq::config::BankInstrumentLayout>{} : bank_->instrumentLayout,
       bank_ == nullptr ? nullptr : &bank_->articulationSources);
+  syncModelToBank();
 
   // The bank's own hardware numbers are copied into the sample records so a view can report them
   // without holding the bank — the same thing the Win32 shell did, for the same reason.
@@ -983,6 +989,9 @@ void InstrumentPanel::setSourceModel(const akseq::config::InstrumentModel& model
   // instruments, translated from the importer's source set by shell.cpp, whose records the synthesized
   // bank's programs cannot describe. The panel owns its copy, exactly as it owns the bank-derived one.
   model_ = model;
+  // THE BANK'S GENESIS VOICES STILL DESCRIBE WHAT PLAYS. A source-model import (FF8/FF9/NDS) supplies the
+  // instrument records, while the genesisPatches rows carry the FM patch a conversion just committed.
+  if (bank_ != nullptr) akseq::play::copyBankGenesisPatchesToModel(*bank_, model_);
   // THE MODEL OWNS THE LIST FROM HERE ON. The synthesized bank carries `articulationNames`, so letting
   // `bankCarriesNames()` answer would make the list describe the bank's PROGRAMS instead of the source
   // instruments this model was built from — the two are different records by construction.
@@ -1143,6 +1152,33 @@ std::string displayedSampleName(const akseq::play::AkaoBank* bank, std::size_t i
 
 }  // namespace
 
+void InstrumentPanel::syncModelToBank() {
+  if (bank_ == nullptr) return;
+  akseq::play::alignModelInstrumentsToBank(*bank_, model_);
+  akseq::play::copyBankGenesisPatchesToModel(*bank_, model_);
+}
+
+void InstrumentPanel::setUsedSampleIds(std::vector<int> sampleIds) {
+  std::sort(sampleIds.begin(), sampleIds.end());
+  sampleIds.erase(std::unique(sampleIds.begin(), sampleIds.end()), sampleIds.end());
+  usedSampleIds_ = std::move(sampleIds);
+  pushSampleList();
+  updateSummary();
+}
+
+QString InstrumentPanel::sampleUsageSummary() const {
+  QString ids;
+  for (std::size_t i = 0; i < usedSampleIds_.size() && i < 24; ++i) {
+    if (i > 0) ids += QLatin1Char(',');
+    ids += QString::number(usedSampleIds_[i]);
+  }
+  return QStringLiteral("usedSamples=%1 ids=%2 %3")
+      .arg(usedSampleIds_.size())
+      .arg(ids)
+      .arg(sampleView_ != nullptr ? sampleView_->usedSampleSummary()
+                                  : QStringLiteral("usedRows=0"));
+}
+
 void InstrumentPanel::pushSampleList() {
   if (sampleView_ == nullptr) return;
   std::vector<SampleViewPane::Entry> entries;
@@ -1150,17 +1186,20 @@ void InstrumentPanel::pushSampleList() {
   for (std::size_t i = 0; i < model_.samples.size(); ++i) {
     const auto& sample = model_.samples[i];
     const std::string name = displayedSampleName(bank_, i, sample.name);
+    const bool used =
+        std::find(usedSampleIds_.begin(), usedSampleIds_.end(), sample.id) != usedSampleIds_.end();
     // The same row format the panel's own instrument list uses (a zero-padded id, then the name), so the
     // two lists read as one vocabulary rather than two.
     QString label = QStringLiteral("%1").arg(sample.id, 3, 10, QLatin1Char('0'));
     if (!name.empty()) label += QStringLiteral("  %1").arg(QString::fromStdString(name));
+    if (used) label.prepend(QStringLiteral("* "));
     // The hardware numbers travel as the row's TOOLTIP. They used to be a "Sample Details" block in this
     // pane (docs/19 item 5 removes it: "it's basically just a repeat of what's in the Samples tab"), but the
     // numbers themselves are read from the bank rather than inferred, so they stay reachable on hover.
     // Every WORD here is the catalog's own (`instrument.start`, `.loop`, `.unity`, `.finetune`,
     // `.gmbank`); only the layout, the hex formatting and the `cents` unit are code, because a catalog value
     // is ONE line (tools/locgen reads `key = text` line by line) and this readout is five.
-    const QString tip =
+    QString tip =
         QStringLiteral("SPU %1 0x%2\n%3 0x%4\n%5 %6\n%7 %8 cents\n%9 %10")
             .arg(QString::fromStdString(akseq::loc::tr("instrument.start")))
             .arg(sample.spuStart, 0, 16)
@@ -1172,7 +1211,11 @@ void InstrumentPanel::pushSampleList() {
             .arg(sample.fineTuneCents)
             .arg(QString::fromStdString(akseq::loc::tr("instrument.gmbank")))
             .arg(sample.generalMidiBank);
-    entries.push_back({sample.id, label, tip});
+    if (used) {
+      tip += QLatin1Char('\n');
+      tip += QString::fromStdString(akseq::loc::tr("sample.used.hint"));
+    }
+    entries.push_back({sample.id, label, tip, used});
   }
   sampleView_->setSampleList(entries);
   // The highlighted row is the sample the pane has RESOLVED to show: on tab 1 that is `currentSampleId_`
@@ -1319,9 +1362,13 @@ void InstrumentPanel::setTab(int tab) {
       pushKeyboardAssignments();
     }
   } else {
-    const int keepRow = (prevInstrumentRow >= 0 && prevInstrumentRow < list_->count())
-                            ? prevInstrumentRow
-                            : (list_->count() > 0 ? 0 : -1);
+    int keepRow = list_->count() > 0 ? 0 : -1;
+    for (int row = 0; row < static_cast<int>(listModelRows_.size()); ++row) {
+      if (listModelRows_[static_cast<std::size_t>(row)] == prevInstrumentRow) {
+        keepRow = row;
+        break;
+      }
+    }
     if (keepRow >= 0) {
       if (list_->currentRow() != keepRow) {
         list_->setCurrentRow(keepRow);
@@ -1368,6 +1415,7 @@ void InstrumentPanel::applyColumnVisibility() {
 void InstrumentPanel::rebuildList() {
   loading_ = true;
   list_->clear();
+  listModelRows_.clear();
 
   // THE SAMPLES TAB HAS NO LIST HERE. Its list is the sample view's left column, which `pushSampleList`
   // fills and which reports its own selection through `sampleSelected`. The panel's own list is the
@@ -1434,6 +1482,14 @@ void InstrumentPanel::rebuildList() {
       if (record != nullptr) {
         item->setToolTip(instrumentTip(*record));
       }
+      int modelRow = rowIndex < model_.instruments.size() ? static_cast<int>(rowIndex) : -1;
+      if (!modelOwnsList_ && !bankDeclaresInstrumentGroups()) {
+        if (const akseq::config::Instrument* found = model_.instrumentForProgram(program)) {
+          modelRow = static_cast<int>(found - model_.instruments.data());
+        }
+      }
+      if (modelRow < 0 || modelRow >= static_cast<int>(model_.instruments.size())) modelRow = 0;
+      listModelRows_.push_back(modelRow);
     }
   }
 
@@ -1901,7 +1957,8 @@ QString InstrumentPanel::sampleViewSummary() const {
   // third of the width the old one had.
   return QStringLiteral(
              "art=%1 samples=%2 hasWaveform=%3 loop=%4..%5 repeat=%6 addr=0x%7..0x%8"
-             "  listRows=%9 listW=%10 listH=%11 waveW=%12 waveH=%13 selected=%14 paneY=%15%16")
+             "  listRows=%9 listW=%10 listH=%11 waveW=%12 waveH=%13 selected=%14 paneY=%15%16"
+             "  %17")
       .arg(sampleView_->articulationId())
       .arg(sampleView_->sampleCount())
       .arg(sampleView_->hasWaveform() ? 1 : 0)
@@ -1917,9 +1974,10 @@ QString InstrumentPanel::sampleViewSummary() const {
       .arg(sampleView_->waveHeight())
       .arg(sampleView_->selectedSample())
       .arg(sampleView_->y())
-      .arg(sampleView_->emptyReason().isEmpty()
-               ? QString()
-               : QStringLiteral("  reason: %1").arg(sampleView_->emptyReason()));
+             .arg(sampleView_->emptyReason().isEmpty()
+                      ? QString()
+                      : QStringLiteral("  reason: %1").arg(sampleView_->emptyReason()))
+             .arg(sampleView_->usedSampleSummary());
 }
 
 QString InstrumentPanel::keyboardSummary() const {

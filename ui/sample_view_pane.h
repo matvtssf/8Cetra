@@ -89,6 +89,10 @@ class SampleViewPane : public QWidget {
     // row cannot hold them: the facts are still worth having on hover, and a row carrying SPU addresses
     // would be unreadable.
     QString tip;
+    // TRUE WHEN THE LOADED SONG PLAYS THIS SAMPLE. The row is marked in the
+    // list's own visual vocabulary (asterisk + bold accent), not by selecting
+    // it: selection belongs to the sample currently under the waveform.
+    bool used = false;
   };
   void setSampleList(const std::vector<Entry>& entries);
   // Select a sample without emitting `sampleSelected`: the caller is usually the one TELLING this pane what
@@ -96,6 +100,8 @@ class SampleViewPane : public QWidget {
   void setSelectedSample(int id);
   [[nodiscard]] int selectedSample() const;
   [[nodiscard]] int listCount() const;
+  [[nodiscard]] int usedSampleCount() const;
+  [[nodiscard]] QString usedSampleSummary() const;
 
   // THE METADATA UNDER THE WAVEFORM (the user: "The waveform view should be showing any sample loop start
   // values. Please also put the sample meta data under it"). The pane composes the hardware cells itself
@@ -168,6 +174,7 @@ class SampleViewPane : public QWidget {
   std::shared_ptr<const akseq::play::AkaoBank> bankOwner_;  // keeps the borrowed view alive
   const akseq::play::AkaoBank* bank_ = nullptr;
   std::vector<NativeSample> nativeSamples_;
+  std::vector<Entry> entries_;
   int articulationId_ = -1;
 
   std::vector<std::int16_t> samples_;

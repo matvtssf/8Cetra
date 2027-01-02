@@ -143,12 +143,6 @@ std::vector<float> displayHarmonics(const std::vector<std::int16_t>& pcm, double
 
 double midiToHz(double key) { return 440.0 * std::pow(2.0, (key - 69.0) / 12.0); }
 
-int peakMilliForUi(const std::vector<std::int16_t>& pcm) {
-  int peak = 0;
-  for (std::int16_t sample : pcm) peak = std::max(peak, std::abs(static_cast<int>(sample)));
-  return peak * 1000 / 32768;
-}
-
 QSpinBox* makeSpin(int lo, int hi, int value, const QString& objectName, QWidget* parent) {
   auto* spin = new QSpinBox(parent);
   spin->setRange(lo, hi);
@@ -366,6 +360,11 @@ SampleToFmDialog::SampleToFmDialog(const Theme& theme,
     updateModeUi();
     updateApplyState();
   }
+  // Headless selection aid: the dialog's source table uses zero-based row indices.
+  const int requestedSource = qEnvironmentVariableIntValue("AKSEQ_SMP2FM_UI_SOURCE");
+  if (requestedSource > 0 && requestedSource < static_cast<int>(sources_.size())) {
+    selectSourceRow(requestedSource);
+  }
   // Inert capture aid: lets a headless check photograph the DAC/Sega CD/X32
   // pages of the same dialog without a live click client.
   const QString uiState = qEnvironmentVariable("AKSEQ_SMP2FM_UI_STATE");
@@ -383,16 +382,9 @@ SampleToFmDialog::SampleToFmDialog(const Theme& theme,
   const QString uiReportPath = qEnvironmentVariable("AKSEQ_SMP2FM_UI_REPORT");
   const bool uiAutoAccept = qEnvironmentVariableIsSet("AKSEQ_SMP2FM_UI_ACCEPT");
   if (!uiReportPath.isEmpty() || uiAutoAccept) {
-    auto calls = std::make_shared<std::array<int, 3>>(std::array<int, 3>{0, 0, 0});
-    previewPcmCallback_ = [calls](const std::vector<std::int16_t>& pcm, unsigned rate, int key) {
-      (void)rate;
-      (void)key;
-      calls->at(0) += 1;
-      calls->at(1) = static_cast<int>(pcm.size());
-      calls->at(2) = peakMilliForUi(pcm);
-    };
+    previewCallback_ = [](const PreviewRequest&) {};
     stopPreviewCallback_ = []() {};
-    QTimer::singleShot(150, this, [this, uiReportPath, calls, uiAutoAccept]() {
+    QTimer::singleShot(150, this, [this, uiReportPath, uiAutoAccept]() {
       const bool dacMode = modeCombo_->currentIndex() == 0;
       const bool fitted = dacMode ? false : fitNowForCheck();
       previewSource();
@@ -405,8 +397,7 @@ SampleToFmDialog::SampleToFmDialog(const Theme& theme,
         out << summary() << "\n";
         out << "mode=" << modeCombo_->currentIndex() << " target=" << targetCombo_->currentIndex()
             << " destination=" << destinationCombo_->currentData().toInt() << "\n";
-        out << "previewCalls=" << calls->at(0) << " lastFrames=" << calls->at(1)
-            << " lastPeakMilli=" << calls->at(2) << "\n";
+        out << previewSummary() << "\n";
         if (qEnvironmentVariableIsSet("AKSEQ_SMP2FM_UI_EDIT") &&
             selectedCandidate_ >= 0 && selectedCandidate_ < static_cast<int>(candidates_.size())) {
           const double beforeScore = candidates_[static_cast<std::size_t>(selectedCandidate_)].score;
@@ -443,8 +434,8 @@ SampleToFmDialog::~SampleToFmDialog() {
   if (previewPlayback_ != nullptr) previewPlayback_->stopAudition();
 }
 
-void SampleToFmDialog::setPreviewPcmCallback(PreviewPcmFn fn, StopPreviewFn stop) {
-  previewPcmCallback_ = std::move(fn);
+void SampleToFmDialog::setPreviewCallback(PreviewFn fn, StopPreviewFn stop) {
+  previewCallback_ = std::move(fn);
   stopPreviewCallback_ = std::move(stop);
 }
 
@@ -1625,21 +1616,47 @@ void SampleToFmDialog::previewSource() {
   if (sourceData_.pcm.empty()) return;
   lastPreviewWasSource_ = true;
   const int key = sourceData_.rootKey >= 0 ? sourceData_.rootKey : rootKeySpin_->value();
-  previewPcm(sourceData_.pcm, sourceData_.sampleRate, key);
+  PreviewRequest request;
+  request.kind = PreviewRequest::Kind::Pcm;
+  request.pcm = &sourceData_.pcm;
+  request.sampleRate = sourceData_.sampleRate;
+  request.key = key;
+  request.looped = sourceData_.looped;
+  request.loopStart = sourceData_.loopStart;
+  request.loopEnd = sourceData_.loopEnd;
+  previewInstrument(request);
 }
 
 void SampleToFmDialog::previewResult() {
   if (modeCombo_->currentIndex() == 0) {
     if (!dacPreview_.ok || dacPreview_.pcm.empty()) return;
     lastPreviewWasSource_ = false;
-    previewPcm(dacPreview_.pcm, dacPreview_.sampleRate, dacPreview_.rootKey);
+    PreviewRequest request;
+    request.kind = PreviewRequest::Kind::Pcm;
+    request.pcm = &dacPreview_.pcm;
+    request.sampleRate = dacPreview_.sampleRate;
+    request.key = dacPreview_.rootKey;
+    request.looped = dacPreview_.looped;
+    request.loopStart = dacPreview_.loopStart;
+    request.loopEnd = dacPreview_.loopEnd;
+    previewInstrument(request);
     return;
+  }
+  // A Preview click must hear what the editor currently says, not the last
+  // debounced score. Flush a pending operator edit synchronously first.
+  if (editDebounce_ != nullptr && editDebounce_->isActive()) {
+    editDebounce_->stop();
+    evaluateEditedPatchNow();
   }
   if (selectedCandidate_ < 0 || selectedCandidate_ >= static_cast<int>(candidates_.size())) return;
   const auto& candidate = candidates_[static_cast<std::size_t>(selectedCandidate_)];
-  if (candidate.renderedPcm.empty()) return;
   lastPreviewWasSource_ = false;
-  previewPcm(candidate.renderedPcm, candidate.previewRate, candidate.previewKey);
+  PreviewRequest request;
+  request.kind = PreviewRequest::Kind::FmPatch;
+  request.sampleRate = static_cast<unsigned>(candidate.previewRate);
+  request.key = candidate.previewKey;
+  request.fmPatch = readPatchFromControls();
+  previewInstrument(request);
 }
 
 void SampleToFmDialog::stopPreview() {
@@ -1647,31 +1664,74 @@ void SampleToFmDialog::stopPreview() {
   else if (previewPlayback_ != nullptr) previewPlayback_->stopAudition();
 }
 
-void SampleToFmDialog::previewPcm(const std::vector<std::int16_t>& pcm, unsigned sampleRate, int key) {
-  if (pcm.empty() || sampleRate == 0) return;
-  if (previewPcmCallback_) {
-    previewPcmCallback_(pcm, sampleRate, std::clamp(key, 0, 127));
+void SampleToFmDialog::recordPreview(const PreviewRequest& request) {
+  ++previewRequests_;
+  lastPreviewKind_ = request.kind;
+  lastPreviewFrames_ = request.kind == PreviewRequest::Kind::Pcm && request.pcm != nullptr
+                           ? request.pcm->size()
+                           : 0;
+  lastPreviewRate_ = request.sampleRate;
+  lastPreviewKey_ = std::clamp(request.key, 0, 127);
+  std::uint64_t hash = 1469598103934665603ull;
+  if (request.kind == PreviewRequest::Kind::Pcm && request.pcm != nullptr) {
+    for (const std::int16_t sample : *request.pcm) {
+      const std::uint16_t raw = static_cast<std::uint16_t>(sample);
+      hash = (hash ^ (raw & 0xFFu)) * 1099511628211ull;
+      hash = (hash ^ ((raw >> 8) & 0xFFu)) * 1099511628211ull;
+    }
+  } else {
+    const auto& patch = request.fmPatch;
+    hash = (hash ^ patch.algorithm) * 1099511628211ull;
+    hash = (hash ^ patch.feedback) * 1099511628211ull;
+    for (const auto& op : patch.operators) {
+      hash = (hash ^ op.mul) * 1099511628211ull;
+      hash = (hash ^ op.totalLevel) * 1099511628211ull;
+      hash = (hash ^ op.attackRate) * 1099511628211ull;
+    }
+  }
+  lastPreviewPcmHash_ = hash;
+  lastPreviewFmAlgorithm_ = request.fmPatch.algorithm;
+  lastPreviewFmFeedback_ = request.fmPatch.feedback;
+  lastPreviewFmOp0Mul_ = request.fmPatch.operators[0].mul;
+  PreviewRecord& record = lastPreviewWasSource_ ? sourcePreview_ : resultPreview_;
+  ++record.calls;
+  record.frames = lastPreviewFrames_;
+  record.rate = lastPreviewRate_;
+  record.key = lastPreviewKey_;
+  record.hash = lastPreviewPcmHash_;
+  record.fmAlgorithm = lastPreviewFmAlgorithm_;
+  record.fmFeedback = lastPreviewFmFeedback_;
+  record.fmOp0Mul = lastPreviewFmOp0Mul_;
+}
+
+void SampleToFmDialog::previewInstrument(const PreviewRequest& request) {
+  if (request.kind == PreviewRequest::Kind::Pcm &&
+      (request.pcm == nullptr || request.pcm->empty() || request.sampleRate == 0)) {
+    return;
+  }
+  PreviewRequest normalized = request;
+  normalized.key = std::clamp(request.key, 0, 127);
+  recordPreview(normalized);
+  if (previewCallback_) {
+    previewCallback_(normalized);
     return;
   }
   if (previewPlayback_ == nullptr) previewPlayback_ = std::make_unique<Playback>();
-  auto bank = std::make_shared<akseq::play::AkaoBank>();
-  akseq::play::AkaoArticulation art;
-  art.unityKey = std::clamp(key, 0, 127);
-  art.storedRateHz = sampleRate;
-  art.sourceDirSlot = 0xFFFF;
-  art.adsrFields = {0, 15, 15, 0x7F, 8, 0, 0, 0};
-  art.adsr = akseq::play::adsrFromFields(art.adsrFields.data());
-  akseq::play::AkaoBank::SourcePcm spcm;
-  spcm.pcm = pcm;
-  spcm.sampleRate = sampleRate;
-  spcm.rootKey = art.unityKey;
-  spcm.looped = false;
-  spcm.loopStart = 0;
-  spcm.loopEnd = static_cast<std::uint32_t>(pcm.size());
-  bank->articulations.push_back(art);
-  bank->sourcePcm.push_back(std::move(spcm));
-  bank->programMap.push_back(0);
-  previewPlayback_->playAuditionSampleFromBank(bank, {}, 0, art.unityKey, 100, art.adsrFields, -1, 127, 64);
+  akseq::codec::genesis::SampleToFmAuditionRequest audition;
+  audition.kind = normalized.kind == PreviewRequest::Kind::FmPatch
+                      ? akseq::codec::genesis::SampleToFmAuditionRequest::Kind::FmPatch
+                      : akseq::codec::genesis::SampleToFmAuditionRequest::Kind::Pcm;
+  if (normalized.pcm != nullptr) audition.pcm = *normalized.pcm;
+  audition.sampleRate = normalized.sampleRate;
+  audition.key = normalized.key;
+  audition.looped = normalized.looped;
+  audition.loopStart = normalized.loopStart;
+  audition.loopEnd = normalized.loopEnd;
+  audition.fmPatch = normalized.fmPatch;
+  auto bank = std::make_shared<akseq::play::AkaoBank>(
+      akseq::codec::genesis::makeSampleToFmAuditionBank(audition));
+  previewPlayback_->playAuditionSampleFromBank(bank, {}, 0, normalized.key, 100,
+                                               bank->articulations[0].adsrFields, -1, 127, 64);
 }
 
 void SampleToFmDialog::applyAndAccept() {
@@ -1680,6 +1740,10 @@ void SampleToFmDialog::applyAndAccept() {
     if (!dacPreview_.ok) refreshDacPreview();
     if (!result_.ok || !result_.dac.ok) return;
   } else {
+    if (editDebounce_ != nullptr && editDebounce_->isActive()) {
+      editDebounce_->stop();
+      evaluateEditedPatchNow();
+    }
     if (selectedCandidate_ < 0 || selectedCandidate_ >= static_cast<int>(candidates_.size()) ||
         candidates_.empty()) {
       return;
@@ -1697,6 +1761,34 @@ void SampleToFmDialog::applyAndAccept() {
   stopPreview();
   applied_ = true;
   accept();
+}
+
+QString SampleToFmDialog::previewSummary() const {
+  const auto recordLine = [](const char* name, const PreviewRecord& row) {
+    return QStringLiteral("%1 calls=%2 frames=%3 rate=%4 key=%5 hash=%6 fmAlg=%7 fmFeedback=%8 fmOp0Mul=%9")
+        .arg(QString::fromLatin1(name))
+        .arg(row.calls)
+        .arg(static_cast<qulonglong>(row.frames))
+        .arg(row.rate)
+        .arg(row.key)
+        .arg(QStringLiteral("%1").arg(row.hash, 16, 16, QLatin1Char('0')))
+        .arg(row.fmAlgorithm)
+        .arg(row.fmFeedback)
+        .arg(row.fmOp0Mul);
+  };
+  return QStringLiteral("previewCalls=%1 lastKind=%2 lastFrames=%3 lastRate=%4 lastKey=%5 "
+                        "lastHash=%6 lastFmAlg=%7 lastFmFeedback=%8 lastFmOp0Mul=%9\n%10\n%11")
+      .arg(previewRequests_)
+      .arg(lastPreviewKind_ == PreviewRequest::Kind::FmPatch ? QStringLiteral("fm") : QStringLiteral("pcm"))
+      .arg(lastPreviewFrames_)
+      .arg(lastPreviewRate_)
+      .arg(lastPreviewKey_)
+      .arg(QStringLiteral("%1").arg(lastPreviewPcmHash_, 16, 16, QLatin1Char('0')))
+      .arg(lastPreviewFmAlgorithm_)
+      .arg(lastPreviewFmFeedback_)
+      .arg(lastPreviewFmOp0Mul_)
+      .arg(recordLine("sourcePreview", sourcePreview_))
+      .arg(recordLine("resultPreview", resultPreview_));
 }
 
 QString SampleToFmDialog::summary() const {

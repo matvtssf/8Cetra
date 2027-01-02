@@ -1941,7 +1941,9 @@ class MainWindow : public QMainWindow {
   // decide whether the carrier is current, and by the project loader to ADOPT a stored HUB0 without an immediate
   // re-projection overwriting it (docs/189 item E).
   [[nodiscard]] std::uint64_t sessionHubDocumentSignature() const;
-  // REBUILD THE OUTPUT CATALOGUE THE MAPPING MODAL'S SUGGESTIONS SCORE AGAINST.
+  // REBUILD THE SESSION'S OWN INSTRUMENT MODEL AND THE OUTPUT CATALOGUE THE MAPPING MODAL'S SUGGESTIONS SCORE
+  // AGAINST. The visible model comes from the loaded document (its imported model/bank, names and FM voices);
+  // the target catalogue is kept beside it and only mapping uses it.
   //
   // `refreshFromModel` builds it from the PLAYER's bank, which for a source import is the SOURCE game's bank,
   // and then overlays the catalogue at `targetInstrumentManifestPath()`. Every load path needs that same
@@ -2421,6 +2423,9 @@ class MainWindow : public QMainWindow {
   // The instrument/sample model. Three of the io_dialogs functions need it (MIDI, SF2 and the manifest),
   // and it is built from the bank the Player parsed — the same construction the instrument pane uses.
   akseq::config::InstrumentModel instrumentModel_;
+  // The catalogue a conversion maps INTO (FF7 in this build). Mapping dialogs score against this; the
+  // sequencer's visible model, panel, track rows and score labels read `instrumentModel_` (the loaded game).
+  akseq::config::InstrumentModel conversionTargetModel_;
   // THE FF8/FF9 INSTRUMENT STANDARD'S SOURCE DATA, kept from the import.
   //
   // The import's synthesized bank holds one program per (articulation, composed envelope) - the right shape
@@ -2438,6 +2443,9 @@ class MainWindow : public QMainWindow {
   // Push the source instrument model (when there is one) and the running output driver into the instrument
   // panel. Called from every load path through `refreshFromModel`, and from the driver Change dialog.
   void applyInstrumentPanelContext();
+  // The loaded song's used articulation rows, and their hand-off to the Samples list. Recomputed after every
+  // load/edit because a ProgramChange or note edit changes which library samples the song plays.
+  void refreshInstrumentSampleUsage();
   std::int32_t playheadTick_ = 0;
   std::int32_t lastTick_ = 0;
   // WHERE PLAYBACK LAST STARTED. Stop returns here rather than to zero, so a stop after working on bar 40
@@ -3092,6 +3100,8 @@ class MainWindow : public QMainWindow {
   mutable std::string loadedSourceProgramsSong_;
   // The programs the loaded sequence changes to, which are the modal's rows for an FF7-source song.
   [[nodiscard]] std::vector<int> programsUsedBySequence() const;
+  // The loaded song's used articulation rows in the bank/program namespace the sequence names.
+  [[nodiscard]] std::vector<int> usedSampleIdsForSong() const;
   // One line per fact about the last target-bank mapping attempt, for `snesMappingLatchReport`/`--report`.
   std::vector<std::string> targetBankMappingReport() const;
   // The bank the last accepted mapping built (program map -> target articulations), or null.

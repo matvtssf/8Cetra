@@ -116,10 +116,13 @@ Still open for the VGM compiler (not hidden by this landing):
   algorithm, feedback, LFO enable/rate, AMS and PMS.  Manual edits are
   re-rendered and rescored against the same target through
   `evaluateSampleToFmPatch`; they are not a silent local change;
-* Preview Source, Preview FM / Preview DAC Copy and Stop.  The modal has its
-  own `Playback` audition slot so the preview is useful before shell commit
-  wiring, and accepts an injected preview callback for a host that wants to
-  share one audio device;
+* Preview Source, Preview FM / Preview DAC Copy and Stop.  Each preview builds
+  a one-row Genesis-family bank (`makeSampleToFmAuditionBank`) and plays it
+  through `GenesisRenderer`, not through the PSX SPU sample path: a source
+  preview carries the exact selected PCM/rate/root/loop, and an FM preview
+  carries the exact four-operator patch currently shown in the editor.  A
+  pending operator edit is flushed synchronously before Preview or Apply, so
+  the sound and the committed row are the patch the user sees;
 * Create FM Instrument / Create DAC Sample returns the selected result and
   the original bank row; the shell commit path replaces that bank row in the
   session, reloads playback, and carries the chosen FM patch into matching
@@ -142,6 +145,18 @@ source bank, updates matching `InstrumentModel` rows, reloads playback with the
 converted bank, resets the hub cache, and refreshes the song/instrument panes.
 For a non-Genesis output target the converted bank is stored and the status
 makes clear that a Mega Drive-family target is needed to hear it.
+
+The visible session model and the mapping target are separate.
+`instrumentModel_` (and the Instruments tab) describes the loaded game's
+instruments, names, samples and FM voices; `conversionTargetModel_` is the
+catalogue the mapping modal converts into.  FF7's `instruments.json` is applied
+only when the loaded game itself is FF7.  `alignModelInstrumentsToBank` and
+`copyBankGenesisPatchesToModel` in `core/src/play/bank_instrument_model.cpp`
+make sparse `programMap` assignments (FF4, FF6 and mapped banks) and committed
+FM patches agree with what the Player resolves.  The Samples list marks every
+articulation the loaded sequence actually plays (an asterisk, bold accent
+text, and a tooltip), computed from the sequence's note-bearing programs and
+the playing bank's program map.
 
 The source list uses `sourcePcm` when present and falls back to the SF2
 exporter's `decodeBankArticulationPcm` for image-backed PS1-family rows, so an
@@ -174,6 +189,15 @@ The most recent captures are in `scratch/smp2fm-shots/`.
 * `driver_repository`, `driver_capabilities` and `gate_export_dialog` updated
   for the three writable VGM drivers and their VGM export tab/rows;
 
+`bank_instrument_model` is a second fixture-free CTest executable covering:
+
+* sparse program-map alignment, including the exact FM patch copied to the
+  matching model program and cleared when a row becomes DAC;
+* used-program and used-sample-row calculation from note events, including the
+  implicit initial program and a ProgramChange after the last note;
+* exact audition-bank contents for selected PCM and FM requests, plus a
+  `GenesisRenderer` render proving both previews are non-silent.
+
 The modal's UI diagnostic report (driver-thread fit, candidate selection,
 operator field readback, both preview callbacks, DAC Sega CD / 32X rates) was
 also read from the shipping dialog path using the alternate-harness switch.
@@ -182,11 +206,19 @@ FF7 Prelude fixture with the dialog's auto-accept capture seam: the modal ran,
 fitted in the worker, was accepted, the shell reloaded playback, and the app
 exited cleanly.  The same path on an FF6 SPC (`102 The Mines of Narshe.spc`)
 decoded the snapshot's BRR rows, fitted all eight algorithms and accepted
-(88.2% best match in the capture run).  `loc_catalog`,
-`sample_to_fm`, and both
+(88.2% best match in the capture run).  The FF6 preload reported source model
+`sfx1` beside the separate FF7 target model `Sine Wave Mid`; after acceptance
+the Instruments tab showed algorithm 2 / OP1 MUL 4 / TL 46, exactly the preview
+voice (preview peaks 13,775 for source and 12,414 for FM on the capture run).
+The Samples tab marked the seven rows the song plays (`usedRows=7
+usedMarked=7`).  FF7 Prelude and row 0 versus row 8 source previews produced
+different PCM hashes, frame counts, root keys and non-zero peaks.  `loc_catalog`,
+`bank_instrument_model`, `sample_to_fm`, and both
 `--ui-strings --locale en|ja` reports pass (497/497 strings resolved).
 The headless `--export-psf` path on Green Hill's `.vgz` session wrote and
-header-validated the VGM described above.
+header-validated the VGM described above.  After auto-accepting the FM
+conversion on FF7's Prelude, the same export path wrote a 306,257-byte VGM 1.71
+with 2,821 FM notes from the converted session bank.
 
 Open follow-ups:
 

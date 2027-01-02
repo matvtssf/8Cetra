@@ -1758,4 +1758,44 @@ bool applySampleToFmResultToBank(play::AkaoBank& bank, std::size_t row,
   return true;
 }
 
+play::AkaoBank makeSampleToFmAuditionBank(const SampleToFmAuditionRequest& request) {
+  play::AkaoBank bank;
+  play::AkaoArticulation art;
+  art.unityKey = std::clamp(request.key, 0, 127);
+  art.storedRateHz = request.sampleRate > 0 ? request.sampleRate : 44100u;
+  art.sourceDirSlot = 0xFFFF;
+  art.adsrFields = {0, 15, 15, 0x7F, 8, 0, 0, 0};
+  art.adsr = play::adsrFromFields(art.adsrFields.data());
+
+  config::GenesisPatch voice;
+  voice.sourceChannel = 0;
+  voice.hasFm = false;
+  if (request.kind == SampleToFmAuditionRequest::Kind::FmPatch) {
+    voice.kind = config::GenesisVoiceKind::Fm;
+    voice.hasFm = true;
+    voice.fm = request.fmPatch;
+  } else {
+    // A DAC row goes through GenesisRenderer with the exact PCM frames, preserving the
+    // request's rate, root key and loop instead of relying on the PSX Player's SPU path.
+    voice.kind = config::GenesisVoiceKind::Dac;
+    play::AkaoBank::SourcePcm source;
+    source.pcm = request.pcm;
+    source.sampleRate = art.storedRateHz;
+    source.rootKey = art.unityKey;
+    source.looped = request.looped && request.pcm.size() > 1;
+    const std::uint32_t end = source.pcm.empty()
+                                  ? 0u
+                                  : static_cast<std::uint32_t>(source.pcm.size());
+    source.loopStart = std::min(request.loopStart, end);
+    source.loopEnd = request.loopEnd == 0 ? end : std::min(request.loopEnd, end);
+    if (source.loopStart >= source.loopEnd) source.looped = false;
+    bank.sourcePcm.push_back(std::move(source));
+  }
+
+  bank.articulations.push_back(std::move(art));
+  bank.genesisPatches.push_back(std::move(voice));
+  bank.programMap.push_back(0);
+  return bank;
+}
+
 }  // namespace akseq::codec::genesis

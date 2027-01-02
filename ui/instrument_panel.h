@@ -206,6 +206,15 @@ class InstrumentPanel : public QWidget {
   // THE INSTRUMENTS TAB'S HEADLESS SELECTION (docs/221): select a 0-based instrument row through the same
   // path a list click takes, so a screenshot can show that instrument's tracker envelopes.
   void selectInstrumentForCheck(int row);
+  // THE LOADED SONG'S SAMPLE USE. The shell computes the articulation rows its programs actually reach and
+  // hands them here; the Samples list marks those rows without changing which sample is selected for the
+  // waveform.
+  void setUsedSampleIds(std::vector<int> sampleIds);
+  [[nodiscard]] const std::vector<int>& usedSampleIds() const noexcept { return usedSampleIds_; }
+  [[nodiscard]] int usedSampleCount() const noexcept {
+    return static_cast<int>(usedSampleIds_.size());
+  }
+  [[nodiscard]] QString sampleUsageSummary() const;
   // Which tracker envelope the section shows (0 volume, 1 panning, 2 pitch/filter), for a headless check.
   void selectEnvelopeKindForCheck(int kind);
   // The PWM pulse row is a BANK articulation with no model sample of its own, so it is selected by its
@@ -261,6 +270,9 @@ class InstrumentPanel : public QWidget {
   [[nodiscard]] QString listHeading(int shown) const;
   void showInstrument(int program);
   void showSample(int id);
+  // Make the one-sample assignments and FM patches describe the bank rows the Player will sound. Kept in
+  // core (`bank_instrument_model.h`) so the shell model and this pane cannot apply two different rules.
+  void syncModelToBank();
   // WHICH FIELD THE EDIT CAME FROM. A focus change emits `editingFinished` for the widget that lost focus,
   // and the old handler wrote EVERY field back: clicking Source re-committed the Name box (stale from the
   // previously selected row) onto the current instrument. Each field now commits only itself.
@@ -540,6 +552,11 @@ class InstrumentPanel : public QWidget {
   // deliberately carries documentation rather than hardware.
   std::shared_ptr<const akseq::play::AkaoBank> bankOwner_;  // keeps the borrowed view alive
   const akseq::play::AkaoBank* bank_ = nullptr;
+  // List row -> model instrument row. For a sparse bank programMap these differ (FF6 program 32 is list row
+  // 8), and selecting the list row must show that program's instrument, not model program 8.
+  std::vector<int> listModelRows_;
+  // Articulation rows the loaded song plays, handed over by the shell.
+  std::vector<int> usedSampleIds_;
 };
 
 }  // namespace akseq::ui

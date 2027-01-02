@@ -17,6 +17,7 @@
 #include <QPainterPath>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QStringList>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -442,12 +443,20 @@ void SampleViewPane::updateModelMetadataCells() {
 void SampleViewPane::setSampleList(const std::vector<Entry>& entries) {
   // Guarded, because clearing and refilling the list moves the current row and the selection signal is what
   // drives the rest of the pane: an unguarded rebuild would report a selection the user never made.
+  entries_ = entries;
   loading_ = true;
   list_->clear();
   for (const Entry& entry : entries) {
     auto* item = new QListWidgetItem(entry.label, list_);
     item->setData(Qt::UserRole, entry.id);
+    item->setData(Qt::UserRole + 1, entry.used);
     if (!entry.tip.isEmpty()) item->setToolTip(entry.tip);
+    if (entry.used) {
+      QFont font = item->font();
+      font.setBold(true);
+      item->setFont(font);
+      item->setForeground(theme_.accent);
+    }
   }
   loading_ = false;
   selectRowSilently(articulationId_);
@@ -481,6 +490,38 @@ int SampleViewPane::selectedSample() const {
 }
 
 int SampleViewPane::listCount() const { return list_ == nullptr ? 0 : list_->count(); }
+
+int SampleViewPane::usedSampleCount() const {
+  return static_cast<int>(std::count_if(entries_.begin(), entries_.end(),
+                                        [](const Entry& entry) { return entry.used; }));
+}
+
+QString SampleViewPane::usedSampleSummary() const {
+  int rows = 0;
+  int marked = 0;
+  int bold = 0;
+  int accented = 0;
+  QStringList ids;
+  if (list_ != nullptr) {
+    for (int i = 0; i < list_->count(); ++i) {
+      QListWidgetItem* item = list_->item(i);
+      if (item == nullptr || !item->data(Qt::UserRole + 1).toBool()) continue;
+      ++rows;
+      const bool isBold = item->font().bold();
+      const bool isAccent = item->foreground().color() == theme_.accent;
+      if (isBold) ++bold;
+      if (isAccent) ++accented;
+      if (isBold && isAccent) ++marked;
+      if (ids.size() < 24) ids << QString::number(item->data(Qt::UserRole).toInt());
+    }
+  }
+  return QStringLiteral("usedRows=%1 usedMarked=%2 usedBold=%3 usedAccent=%4 usedIds=%5")
+      .arg(rows)
+      .arg(marked)
+      .arg(bold)
+      .arg(accented)
+      .arg(ids.join(QLatin1Char(',')));
+}
 
 void SampleViewPane::setTheme(const Theme& theme) {
   theme_ = theme;
@@ -520,6 +561,20 @@ void SampleViewPane::setTheme(const Theme& theme) {
                theme_.accent.name(),          // %6
                theme_.textDim.name());        // %7
   setStyleSheet(baseSheet + buttonSheet);
+  // A stylesheet re-polish replaces the item palette. Re-assert the used-sample
+  // marker so a theme switch cannot silently erase the only visual difference
+  // between a sample the song plays and one it does not.
+  if (list_ != nullptr) {
+    for (int i = 0; i < list_->count(); ++i) {
+      QListWidgetItem* item = list_->item(i);
+      if (item == nullptr) continue;
+      const bool used = item->data(Qt::UserRole + 1).toBool();
+      QFont font = item->font();
+      font.setBold(used);
+      item->setFont(font);
+      if (used) item->setForeground(theme_.accent);
+    }
+  }
   if (listHeading_ != nullptr) listHeading_->setFont(theme_.uiFont(-1, true));
   if (loopStartSpin_ != nullptr) loopStartSpin_->setTheme(theme);
   if (auto* wave = static_cast<SampleWave*>(wave_)) wave->setTheme(theme);

@@ -183,6 +183,24 @@ struct SampleToFmResult {
   std::vector<std::string> diagnostics;
 };
 
+// One preview request from the workbench.  PCM requests carry the exact source (or DAC-copy)
+// frames; an FM request carries the exact four-operator patch shown in the editor.  The helper
+// below builds a one-row Genesis family bank for that request so audition goes through the same
+// GenesisRenderer voice path as the committed session bank.
+struct SampleToFmAuditionRequest {
+  enum class Kind : std::uint8_t { Pcm = 0, FmPatch = 1 };
+  Kind kind = Kind::Pcm;
+  std::vector<std::int16_t> pcm;
+  unsigned sampleRate = 44100;
+  int key = 60;
+  bool looped = false;
+  std::uint32_t loopStart = 0;
+  std::uint32_t loopEnd = 0;
+  config::FmPatch fmPatch{};
+};
+
+[[nodiscard]] play::AkaoBank makeSampleToFmAuditionBank(const SampleToFmAuditionRequest& request);
+
 using SampleToFmProgress =
     std::function<void(int done, int total, const std::string& stage)>;
 

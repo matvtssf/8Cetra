@@ -81,6 +81,7 @@
 #include "akseq/play/hub_schedule.h"        // the one plan builder the sequencer and the preview share
 #include "akseq/play/spc_material.h"        // the shared snapshot -> S-DSP material join
 #include "akseq/play/session_build.h"       // the ONE plan + native S-DSP session build (sequencer, preview, probe)
+#include "akseq/play/bank_instrument_model.h"
 #include "akseq/play/n64_renderer.h"        // the preview's N64 RSP engine (docs/189 189.18)
 #include "akseq/play/nes_apu_renderer.h"    // the preview's NES APU engine (docs/189 189.5)
 #include "akseq/play/software_mixer_renderer.h"  // the preview's software mixer (docs/189 189.17)
@@ -5703,7 +5704,9 @@ std::vector<std::string> MainWindow::scoreProgramNames() const {
         continue;
       }
     }
-    names[static_cast<std::size_t>(program)] = instrumentModel_.labelForProgram(program);
+    names[static_cast<std::size_t>(program)] =
+        (targetBankMapApplied_ && !sourceConvertActive_ ? conversionTargetModel_ : instrumentModel_)
+            .labelForProgram(program);
   }
   return names;
 }
@@ -10737,11 +10740,10 @@ std::vector<std::string> MainWindow::recoverySelfTest() {
 //
 // The user, 2026-11-16: "The midi export should be its own model / output driver ... FF7's model would
 // not be good because FF7 doesn't support a lot of the features that some other output drivers support."
-// `instrumentModel_` carries the TARGET catalogue (rebuildInstrumentModelFromTargetManifest applies FF7's
-// on every load path, because the mapping modal's OUTPUT column must name the set the sequence converts
-// INTO — the user's other rule: "it should only show FF4's manifest if you REPLACE the instruments. If
-// you MAP the instruments THEN it should show FF7's manifest"). A generic MIDI/SF2 export is not a
-// conversion, so its model is built from the song side: the loaded bank, the SOURCE driver's own names
+// `instrumentModel_` carries the loaded game's instruments; `conversionTargetModel_` carries the set the
+// mapping modal converts INTO (the mapping modal reads that one, so the user's "REPLACE shows the game,
+// MAP shows FF7" rule still holds). A generic MIDI/SF2 export is not a conversion, so its model is built
+// from the song side: the loaded bank, the SOURCE driver's own names
 // (FF4's "kick"/"rsnare" are what drumNoteFromName reads to export a real kit) and GM assignments, then
 // the user's beside-song instruments.json on top. FF7 sessions need none of this — the source catalogue
 // IS the target catalogue — and a hub-first import or the N64 route already carries its own model, which
@@ -26411,7 +26413,7 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
             preview.sourceBank = bank;
             preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "FF8 map shot");
             preview.image = flattened_;
-            auto* dlg = new InstrumentMappingDialog(theme_, rows, names, {}, instrumentModel_, this, {},
+            auto* dlg = new InstrumentMappingDialog(theme_, rows, names, {}, conversionTargetModel_, this, {},
                                                     preview, {}, {}, {}, inputPrograms,
                                                     /*reverbChoice=*/-1,
                                                     /*offerMergeTracks=*/true,
@@ -26464,7 +26466,7 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
             preview.sourceBank = bank;
             preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "FF9 map shot");
             preview.image = flattened_;
-            auto* dlg = new InstrumentMappingDialog(theme_, rows, names, {}, instrumentModel_, this, {},
+            auto* dlg = new InstrumentMappingDialog(theme_, rows, names, {}, conversionTargetModel_, this, {},
                                                     preview, {}, {}, {}, inputPrograms,
                                                     /*reverbChoice=*/-1,
                                                     /*offerMergeTracks=*/true,
@@ -26584,7 +26586,7 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
           preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "FF5 ROM map shot");
           preview.image = flattened_;
           InstrumentMappingDialog* dlg = new InstrumentMappingDialog(
-              theme_, ff5Ids, ff5LibraryNames, {}, instrumentModel_, this, {}, preview);
+              theme_, ff5Ids, ff5LibraryNames, {}, conversionTargetModel_, this, {}, preview);
           dlg->setPlayback(&playback_);
           return dlg;
         }
@@ -26642,7 +26644,7 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
       preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "FF6 ROM map shot");
       preview.image = flattened_;
       InstrumentMappingDialog* dlg =
-          new InstrumentMappingDialog(theme_, ids, names, gm, instrumentModel_, this, kinds, preview);
+          new InstrumentMappingDialog(theme_, ids, names, gm, conversionTargetModel_, this, kinds, preview);
       dlg->setPlayback(&playback_);
       return dlg;
     }
@@ -26712,7 +26714,7 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "screenshot path");
     preview.image = flattened_;
     InstrumentMappingDialog* mapDlg =
-        new InstrumentMappingDialog(theme_, ids, names, gm, instrumentModel_, this, kinds, preview);
+        new InstrumentMappingDialog(theme_, ids, names, gm, conversionTargetModel_, this, kinds, preview);
     // THE AUDITION PLAYS THROUGH THE DEVICE THE SHELL ALREADY OWNS. The dialog is given the player rather
     // than opening a second stream: one audio owner per process, and the preview is audible with the song
     // playing, which is the case that matters when auditioning a mapping.
@@ -31567,7 +31569,7 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
         std::fprintf(stderr, "names: FF5 preview source bank NOT built: %s\n", bankChoice.detail.c_str());
       }
     }
-    InstrumentMappingDialog mapDlg(theme_, ids, ff5Names, {}, instrumentModel_, this, {}, preview);
+    InstrumentMappingDialog mapDlg(theme_, ids, ff5Names, {}, conversionTargetModel_, this, {}, preview);
     mapDlg.setPlayback(&playback_);
     if (mapDlg.exec() != QDialog::Accepted) {
       // CANCEL DOES NOT IMPORT. The FF4 path records why: falling through with an empty mapping made
@@ -33262,7 +33264,7 @@ InstrumentMappingDialog* MainWindow::nesMapperDialog() {
   // THE REVERB ROW'S STARTING PRESET, from the same per-driver entry the import itself uses (2, Studio
   // Medium, for FF7). A negative value means the driver has no entry, and the row is then not built at all.
   const int reverbInitial = akseq::codec::nes::nesImportDefaultsFor(driver).reverbType;
-  return new InstrumentMappingDialog(theme_, ids, names, {}, instrumentModel_, this, kinds, preview, preferred,
+  return new InstrumentMappingDialog(theme_, ids, names, {}, conversionTargetModel_, this, kinds, preview, preferred,
                                      noiseRows, preferredTranspose, inputPrograms, reverbInitial);
 }
 
@@ -33298,7 +33300,7 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
       }
     }
   }
-  if (instrumentModel_.empty() && !flattened_.empty()) {
+  if (conversionTargetModel_.empty() && !flattened_.empty()) {
     // ONE CONSTRUCTION, EVERY PATH. This block was copied here, into the FF6 import and into
     // `refreshFromModel`; the helper is that same construction, so the FF5/FF6 imports and the session's
     // driver change cannot disagree about which catalogue the mapping scores against.
@@ -33501,7 +33503,10 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
   std::snprintf(bankLabel, sizeof(bankLabel), "NES 2A03 bank (%zu synthesized voice%s)",
                 bank->articulationCount(), bank->articulationCount() == 1 ? "" : "s");
   std::shared_ptr<const akseq::play::AkaoBank> loadBank = bank;
+  targetBankMapApplied_ = !replaceNesBank;
   if (!replaceNesBank) {
+    // The import-time Arrange writes the target's program numbers and plays the target's host bank, so this
+    // is a mapped-target session for naming exactly like an accepted mapping modal.
     // MAPPED: the RUNNING DRIVER'S bank plays, and the synthesized one is not handed over at all. The label
     // says which bank is in use for the same reason `bank in use:` does on the SNES path - a row named by one
     // bank while another sounds is exactly the disagreement that report exists to catch.
@@ -34501,22 +34506,8 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
 
     // The FF7 catalogue has to exist before the modal, for the reason the FF4 path documents at length:
     // the OUTPUT column is the set being mapped INTO, and an empty model makes every row "no suggestion".
-    if (instrumentModel_.empty() && !flattened_.empty()) {
-      std::size_t articulationCount = 0;
-      if (const auto found = akseq::play::AkaoBank::find(flattened_)) {
-        articulationCount = found->articulationCount();
-      }
-      instrumentModel_ = akseq::config::modelFromBank(articulationCount, instrumentNames_);
-      QString jsonPath = targetInstrumentManifestPath();
-      if (jsonPath.isEmpty()) jsonPath = instrumentManifestPath();
-      QFile jsonFile(jsonPath);
-      if (!jsonPath.isEmpty() && jsonFile.exists() &&
-          jsonFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        const std::string jsonText = jsonFile.readAll().toStdString();
-        jsonFile.close();
-        std::string jsonError;
-        akseq::config::loadInstrumentJson(jsonText, instrumentModel_, &jsonError);
-      }
+    if (conversionTargetModel_.empty() && !flattened_.empty()) {
+      rebuildInstrumentModelFromTargetManifest();
     }
 
     // THE ROWS, ASKED OF THE DRIVER. FF6 writes `$DC ProgramChange` straight into SRCN, so these numbers
@@ -34658,7 +34649,7 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
         }
         preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "import step");
         preview.image = flattened_;
-        InstrumentMappingDialog mapDlg(theme_, ids, ff6Names, ff6Gm, instrumentModel_, this, ff6Kinds,
+        InstrumentMappingDialog mapDlg(theme_, ids, ff6Names, ff6Gm, conversionTargetModel_, this, ff6Kinds,
                                        preview);
         mapDlg.setPlayback(&playback_);
         if (mapDlg.exec() != QDialog::Accepted) {
@@ -34914,7 +34905,7 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
   // catalogue through `targetInstrumentManifestPath()`, which answers the project's own FF7 catalogue for a
   // driver with none of its own -- the defect that put `FF5SNES/instruments.json`'s source sample names in
   // the OUTPUT column.
-  if (instrumentModel_.empty() && !flattened_.empty()) {
+  if (conversionTargetModel_.empty() && !flattened_.empty()) {
     rebuildInstrumentModelFromTargetManifest();
   }
 
@@ -34996,7 +34987,8 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
         const auto itKind = snesKinds.find(sampleId);
         if (itKind != snesKinds.end()) kind = itKind->second;
 
-        const auto match = akseq::config::matchInstrumentForName(instrumentModel_, wanted, patch, 0, kind);
+        const auto match =
+            akseq::config::matchInstrumentForName(conversionTargetModel_, wanted, patch, 0, kind);
         if (match.instrument != nullptr) {
           rememberedSnesMapping_[sampleId] = match.instrument->program;
         }
@@ -35029,7 +35021,7 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
         preview.sourceBank = bankChoice.bank;
         preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "import step");
         preview.image = flattened_;
-        InstrumentMappingDialog mapDlg(theme_, snesEntry.sampleIds, snesNames, snesGm, instrumentModel_,
+        InstrumentMappingDialog mapDlg(theme_, snesEntry.sampleIds, snesNames, snesGm, conversionTargetModel_,
                                        this, snesKinds, preview);
         // THE AUDITION COLUMNS PLAY THROUGH THE SHELL'S DEVICE. Given the player rather than opening a
         // second stream: one audio owner per process, and the preview is audible WITH the song playing,
@@ -35708,7 +35700,7 @@ std::vector<std::string> MainWindow::snesImportReport() const {
       const std::string name = akseq::codec::snes::ff4SampleName(id);
       const auto itMap = rememberedSnesMapping_.find(id);
       if (itMap != rememberedSnesMapping_.end()) {
-        const auto* inst = instrumentModel_.instrumentForProgram(itMap->second);
+        const auto* inst = conversionTargetModel_.instrumentForProgram(itMap->second);
         std::snprintf(buf, sizeof(buf), "   0x%02X  sample %2d %-12s -> program %3d %s",
                       static_cast<unsigned>(0x40 + k), id,
                       name.empty() ? "(unnamed)" : name.c_str(), itMap->second,
@@ -37210,7 +37202,7 @@ std::vector<std::string> MainWindow::snesMappingLatchReport() {
     // Program 1 is the probe because the two vocabularies differ there and both are on screen at once: the
     // driver's manifest calls it "Bsine", the FF4 manifest calls its row 1 "strings".
     const int probe = 1;
-    const std::string got = instrumentModel_.labelForProgram(probe);
+    const std::string got = conversionTargetModel_.labelForProgram(probe);
     std::string expected;
     {
       std::ifstream f(akseq::config::instrumentCatalogPath("ff7", "instruments"));
@@ -37306,6 +37298,59 @@ std::vector<int> MainWindow::programsUsedBySequence() const {
     return loadedSourcePrograms_;
   }
   return programs;
+}
+
+std::vector<int> MainWindow::usedSampleIdsForSong() const {
+  // The played sequence, not just the landed document: bridged SNES dialects carry the bank row indices the
+  // Player actually resolves in `playbackSequence()`.
+  const akseq::codec::akao::Sequence* played = &seq_;
+  if (seq_.driver != akseq::codec::akao::SourceDriver::Akao) {
+    if (const akseq::codec::akao::Sequence* bridge = playback_.playbackSequence();
+        bridge != nullptr) {
+      played = bridge;
+    }
+  }
+  // When the session is PLAYING a mapped target bank, the samples the song reaches are that bank's rows;
+  // when it keeps the source bank (including Convert Original), they are the source bank's rows.
+  const bool mappedTargetBank = targetBankMapApplied_ && !sourceConvertActive_;
+  const std::shared_ptr<const akseq::play::AkaoBank> sourceBank =
+      mappedTargetBank
+          ? playback_.sharedBank()
+          : ((loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_
+                                                                            : playback_.sharedBank());
+  if (sourceBank != nullptr && !sourceBank->empty()) {
+    std::shared_ptr<const akseq::play::AkaoBank> bank = sourceBank;
+    if (bank->programMapIsSourceDialect && seq_.driver != akseq::codec::akao::SourceDriver::Akao) {
+      bank = akseq::play::bankForBridgedAkao(
+          *bank, seq_.driver == akseq::codec::akao::SourceDriver::KonamiSnes);
+    }
+    return akseq::play::usedSampleRowsInSong(*bank, *played, seq_.id);
+  }
+  // No bank (a hub-only document): the loaded game's own instrument model still names the samples each used
+  // program reaches, including key-split and drum maps.
+  std::vector<int> ids;
+  for (const int program : akseq::play::programsUsedInSequence(*played)) {
+    const akseq::config::Instrument* instrument = instrumentModel_.instrumentForProgram(program);
+    if (instrument == nullptr) continue;
+    for (const int sample : instrument->samples) ids.push_back(sample);
+    for (const akseq::config::InstrumentRegion& region : instrument->regions) ids.push_back(region.sample);
+    for (const akseq::config::InstrumentDrumRecord& record : instrument->drumRecords) {
+      ids.push_back(record.sample);
+    }
+  }
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  return ids;
+}
+
+void MainWindow::refreshInstrumentSampleUsage() {
+  if (instruments_ == nullptr) return;
+  instruments_->setUsedSampleIds(usedSampleIdsForSong());
+  if (qEnvironmentVariableIsSet("AKSEQ_INSTRUMENT_USAGE_TRACE")) {
+    std::fprintf(stderr, "instrument usage: %s\n",
+                 instruments_->sampleUsageSummary().toUtf8().constData());
+    std::fflush(stderr);
+  }
 }
 
 // THE TARGET DRIVER'S OWN SOUND LIBRARY, for the mapping modal's OUTPUT column (2026-11-12).
@@ -38258,28 +38303,40 @@ void MainWindow::openSampleToFmDialog() {
   }
   // Share the session's audio slot so previews go through the same device as
   // playback, without opening a second output stream while a song is loaded.
-  dialog.setPreviewPcmCallback(
-      [this](const std::vector<std::int16_t>& pcm, unsigned sampleRate, int key) {
-        if (pcm.empty() || sampleRate == 0) return;
-        auto oneBank = std::make_shared<akseq::play::AkaoBank>();
-        akseq::play::AkaoArticulation art;
-        art.unityKey = std::clamp(key, 0, 127);
-        art.storedRateHz = sampleRate;
-        art.sourceDirSlot = 0xFFFF;
-        art.adsrFields = {0, 15, 15, 0x7F, 8, 0, 0, 0};
-        art.adsr = akseq::play::adsrFromFields(art.adsrFields.data());
-        akseq::play::AkaoBank::SourcePcm spcm;
-        spcm.pcm = pcm;
-        spcm.sampleRate = sampleRate;
-        spcm.rootKey = art.unityKey;
-        spcm.looped = false;
-        spcm.loopStart = 0;
-        spcm.loopEnd = static_cast<std::uint32_t>(pcm.size());
-        oneBank->articulations.push_back(art);
-        oneBank->sourcePcm.push_back(std::move(spcm));
-        oneBank->programMap.push_back(0);
-        playback_.playAuditionSampleFromBank(oneBank, {}, 0, art.unityKey, 100,
-                                             art.adsrFields, -1, 127, 64);
+  dialog.setPreviewCallback(
+      [this](const akseq::ui::SampleToFmDialog::PreviewRequest& request) {
+        if (request.kind == akseq::ui::SampleToFmDialog::PreviewRequest::Kind::Pcm &&
+            (request.pcm == nullptr || request.pcm->empty() || request.sampleRate == 0)) {
+          return;
+        }
+        akseq::codec::genesis::SampleToFmAuditionRequest audition;
+        audition.kind =
+            request.kind == akseq::ui::SampleToFmDialog::PreviewRequest::Kind::FmPatch
+                ? akseq::codec::genesis::SampleToFmAuditionRequest::Kind::FmPatch
+                : akseq::codec::genesis::SampleToFmAuditionRequest::Kind::Pcm;
+        if (request.pcm != nullptr) audition.pcm = *request.pcm;
+        audition.sampleRate = request.sampleRate;
+        audition.key = request.key;
+        audition.looped = request.looped;
+        audition.loopStart = request.loopStart;
+        audition.loopEnd = request.loopEnd;
+        audition.fmPatch = request.fmPatch;
+        auto oneBank = std::make_shared<akseq::play::AkaoBank>(
+            akseq::codec::genesis::makeSampleToFmAuditionBank(audition));
+        playback_.playAuditionSampleFromBank(oneBank, {}, 0, request.key, 100,
+                                             oneBank->articulations[0].adsrFields, -1, 127, 64);
+        if (qEnvironmentVariableIsSet("AKSEQ_SMP2FM_PREVIEW_TRACE")) {
+          // Diagnostic only: the rendered slot's peak and the exact voice bank
+          // the request produced, so a preview cannot silently resolve to silence.
+          const bool fm = request.kind == akseq::ui::SampleToFmDialog::PreviewRequest::Kind::FmPatch;
+          std::fprintf(stderr,
+                       "smp2fm preview: kind=%s key=%d frames=%zu peak=%d alg=%u fb=%u op0mul=%u\n",
+                       fm ? "fm" : "pcm", request.key,
+                       request.pcm != nullptr ? request.pcm->size() : std::size_t{0},
+                       playback_.auditionPeak(), request.fmPatch.algorithm, request.fmPatch.feedback,
+                       request.fmPatch.operators[0].mul);
+          std::fflush(stderr);
+        }
       },
       [this]() { playback_.stopAudition(); });
   if (dialog.exec() != QDialog::Accepted || !dialog.hasConversion()) return;
@@ -39171,11 +39228,11 @@ std::vector<std::string> MainWindow::mappingMatrixReport() {
       const akseq::config::InstrumentModel exportModel = midiSf2ExportModel();
       const akseq::config::Instrument* exportRow1 = exportModel.instrumentForProgram(1);
       const int exportGm1 = exportRow1 != nullptr ? exportRow1->generalMidiPatch : -2;
-      const akseq::config::Instrument* targetRow1 = instrumentModel_.instrumentForProgram(1);
+      const akseq::config::Instrument* targetRow1 = conversionTargetModel_.instrumentForProgram(1);
       const int targetGm1 = targetRow1 != nullptr ? targetRow1->generalMidiPatch : -2;
       out.push_back("export model check: ff4 session export row 1 gm=" + std::to_string(exportGm1) +
                     " (ff4's catalogue says 48); the mapping modal's model row 1 gm=" +
-                    std::to_string(targetGm1) + " '" + instrumentModel_.labelForProgram(1) +
+                    std::to_string(targetGm1) + " '" + conversionTargetModel_.labelForProgram(1) +
                     "' (FF7's target catalogue says 38 'Bsine')");
       if (exportGm1 != 48) {
         ++failed;
@@ -42229,7 +42286,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         preview.sourceBank = importedBank;
         preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "FF8 mapping modal");
         preview.image = flattened_;
-        InstrumentMappingDialog dialog(theme_, rows, names, {}, instrumentModel_, this, {}, preview, {},
+        InstrumentMappingDialog dialog(theme_, rows, names, {}, conversionTargetModel_, this, {}, preview, {},
                                        {}, {}, inputPrograms,
                                        /*reverbChoice=*/-1,
                                        // THE MERGE SWITCH IS A STATIC-TARGET AFFORDANCE. Under an FF8/FF9
@@ -42468,7 +42525,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         preview.sourceBank = importedBank;
         preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "FF9 mapping modal");
         preview.image = flattened_;
-        InstrumentMappingDialog dialog(theme_, rows, names, {}, instrumentModel_, this, {}, preview, {},
+        InstrumentMappingDialog dialog(theme_, rows, names, {}, conversionTargetModel_, this, {}, preview, {},
                                        {}, {}, inputPrograms,
                                        /*reverbChoice=*/-1,
                                        // The FF8 modal's rule (see above): a dynamic target keeps every
@@ -43045,80 +43102,40 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
   return QMainWindow::eventFilter(watched, event);
 }
 
+namespace {
+akseq::config::InstrumentModel instrumentModelFromSourceInstruments(
+    const akseq::codec::akao::SourceInstrumentSet& source, const akseq::play::AkaoBank& bank,
+    const std::vector<int>& programArtIds);
+}  // namespace
+
 void MainWindow::rebuildInstrumentModelFromTargetManifest() {
-  // A TARGET WITH NO SOUND LIBRARY MUST NOT BORROW FF7'S — AND A LOADED DOCUMENT'S OWN INSTRUMENT LIST IS THE
-  // TRUTH FOR IT.
+  // THE VISIBLE MODEL IS THE LOADED GAME'S; THE TARGET CATALOGUE IS A SEPARATE THING.
   //
-  // The user, 2026-11-21: "I just tried converting a twilight princess song to impulse tracker and all the
-  // instrument names are using FF7 instruments?? I thought we stopped making FF7 Akao the basis of the hub
-  // format?" They are right, and this function was the reason. Everything below is written to answer "which
-  // set is this sequence converted INTO", and `targetInstrumentManifestPath()` answers the project's FF7
-  // catalogue for EVERY driver (shell.cpp's own comment says so: "this build produces exactly one target:
-  // FF7"). For `it` that answer is not even wrong-but-approximate, it is meaningless: Impulse Tracker's
-  // output carries the module's own samples and the target-library resolver refuses it by name as the
-  // documented exception (ui/target_library.h). So changing the output driver to Impulse Tracker replaced a
-  // GameCube song's four instruments, named from its own bank, with FF7's 128 programs — and the pane, the
-  // mapping modal and every row that reads `instrumentModel_` called the result the song's instruments.
-  //
-  // WHAT THIS DOES INSTEAD. When the target has no library of its own and the loaded document brought its
-  // instrument list (a GC/Wii hub import, an N64 set, an `.it` module), that list stays the session model.
-  // Nothing is invented and nothing FF7-owned is shown. A target that DOES have a library keeps the behaviour
-  // below unchanged, FF7 included, because the mapping modal's OUTPUT column is a real question there.
-  if (!akseq::ui::targetHasSoundLibrary(runningDriver().id) && importedInstrumentModel_ != nullptr &&
-      !importedInstrumentModel_->empty()) {
-    instrumentModel_ = *importedInstrumentModel_;
-    // The pane gets the same model. `applyInstrumentPaneModel` prefers the imported model and is the load
-    // path's own call, so the screen and the shell cannot describe two different catalogues.
-    applyInstrumentPaneModel();
-    std::fprintf(stderr,
-                 "instruments: the target '%s' has no sound library of its own; the loaded document's %zu "
-                 "instrument(s) stay the session model (the FF7 catalogue is not borrowed)\n",
-                 std::string(runningDriver().id).c_str(), instrumentModel_.instruments.size());
-    return;
-  }
-  // THE SHAPE COMES FROM THE FF7 IMAGE, THE WORDS FROM THE TARGET CATALOGUE. `instrumentNames_` is the FF7
-  // bank's own name seed; the file at `targetInstrumentManifestPath()` is the set the sequence is converted
-  // INTO and it is what the mapping modal scores the INPUT rows against. The fallback is kept even though
-  // `targetInstrumentManifestPath()` answers the project catalogue for every driver today, because an empty
-  // answer means "this driver has no catalogue", and a model with the seed's names beats a model with none.
+  // The user has hit this twice: after switching to another output driver, and again after a Samples-to-FM
+  // conversion, the Instruments UI described FF7's 128 programs while the song was still the loaded game's.
+  // The cause was one model doing two jobs: this function built the model from the target manifest and gave
+  // that same object to the panel, track rows and score. The mapping modal needs the target catalogue, but
+  // the sequencer needs the game's own instruments, names, samples and FM patches. They are now two members:
+  // `instrumentModel_` (this model) and `conversionTargetModel_` (mapping only).
+  QString targetJsonText;
+  QString targetManifestText;
   {
     std::size_t articulationCount = 0;
     if (const auto found = akseq::play::AkaoBank::find(flattened_)) {
       articulationCount = found->articulationCount();
     }
-    instrumentModel_ = akseq::config::modelFromBank(articulationCount, instrumentNames_);
+    conversionTargetModel_ = akseq::config::modelFromBank(articulationCount, instrumentNames_);
     QString jsonPath = targetInstrumentManifestPath();
     if (jsonPath.isEmpty()) jsonPath = instrumentManifestPath();
     QFile jsonFile(jsonPath);
     if (!jsonPath.isEmpty() && jsonFile.exists() && jsonFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-      const std::string jsonText = jsonFile.readAll().toStdString();
+      targetJsonText = QString::fromStdString(jsonFile.readAll().toStdString());
       jsonFile.close();
-      // THE PANE GETS IT TOO, and this call is why the helper carries both: the pane SHOWS the model while
-      // the shell converts with it, so refreshing only one would put the screen and the export on two
-      // different catalogues.
-      if (instruments_ != nullptr) instruments_->applyInstrumentJson(jsonText);
       std::string jsonError;
-      akseq::config::loadInstrumentJson(jsonText, instrumentModel_, &jsonError);
+      akseq::config::loadInstrumentJson(targetJsonText.toStdString(), conversionTargetModel_, &jsonError);
     }
-  }
-  // AND THE MANIFEST, WHICH THE APPLICATION WROTE AND NEVER READ BACK.
-  //
-  // `onExportManifest` writes one through `config::writeManifest`, and `config::parseManifest` is its
-  // documented other half -- but NOTHING in the Qt shell ever called the parser. The retired Win32
-  // shell did (`app/main.cpp:1346`), so this is a gap the port left: an edit made in the pane could be
-  // exported to a `.manifest` and then lost on the next load, because the only file the load path
-  // read was `instruments.json`. That made the pane's fields effectively read-only for anything the
-  // JSON does not carry -- which is exactly the GM drum NOTE the drum-kit round added.
-  //
-  // IT RUNS AFTER `instruments.json` ON PURPOSE. `parseManifest` leaves fields it does not mention
-  // untouched, so the JSON establishes the catalogue and the manifest overlays the user's own edits on
-  // top. The reverse order would let a stale JSON overwrite an edit without saying so.
-  {
     QString manifestPath = targetInstrumentManifestPath();
     if (manifestPath.isEmpty()) manifestPath = instrumentManifestPath();
-    // THE MANIFEST IS THE CATALOGUE'S SIBLING, and the catalogue's file name changed when the
-    // definitions moved into `instruments/` (config/instrument_catalog.h). `instruments.json` keeps the
-    // historical `instruments.manifest` beside it; the migrated `ff7.instruments.json` gets `ff7.manifest`.
     if (manifestPath.endsWith(QStringLiteral(".instruments.json"))) {
       manifestPath.chop(QStringLiteral(".instruments.json").size());
       manifestPath += QStringLiteral(".manifest");
@@ -43129,20 +43146,80 @@ void MainWindow::rebuildInstrumentModelFromTargetManifest() {
     QFile manifestFile(manifestPath);
     if (!manifestPath.isEmpty() && manifestFile.exists() &&
         manifestFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-      const std::string manifestText = manifestFile.readAll().toStdString();
+      targetManifestText = QString::fromStdString(manifestFile.readAll().toStdString());
       manifestFile.close();
-      // THE PANE GETS IT TOO. Applying it only to the shell's copy would leave the screen showing one
-      // model and an export writing another, which is the failure the `instruments.json` block above
-      // was written to prevent, one file over.
-      if (instruments_ != nullptr) instruments_->applyManifest(manifestText);
       std::string manifestError;
-      akseq::config::parseManifest(manifestText, instrumentModel_, &manifestError);
-      // REPORTED, NOT SWALLOWED. A malformed line is a typo the user can fix, and the parser's whole
-      // contract is that it names them rather than dropping them in silence.
+      akseq::config::parseManifest(targetManifestText.toStdString(), conversionTargetModel_, &manifestError);
       if (!manifestError.empty()) {
         std::fprintf(stderr, "instruments.manifest: %s", manifestError.c_str());
       }
     }
+  }
+
+  // THE LOADED DOCUMENT'S OWN BANK and identity. `loadedSourceBank_` is the song's source bank, which a
+  // sample-to-FM commit replaces with the converted bank. Falling back to the playing bank covers a session
+  // reloaded from a project, where the bank override may be the only copy.
+  const std::shared_ptr<const akseq::play::AkaoBank> sourceBank =
+      (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty())
+          ? loadedSourceBank_
+          : ((playback_.bank() != nullptr && !playback_.bank()->empty()) ? playback_.sharedBank() : nullptr);
+  const bool loadedGameIsFf7 =
+      driverId_ == "ff7" || (sourceBank != nullptr && sourceBank->sourceDriverId == "ff7");
+  const bool carriesSourceInstruments =
+      driverId_ == "ff8" || driverId_ == "ff9" || driverId_ == "ctds" || driverId_ == "ff3ds" ||
+      driverId_ == "ff4ds" || driverId_ == "nds";
+
+  if (loadedGameIsFf7) {
+    // FF7 IS THIS SESSION'S GAME. Its catalogue is the game's own instrument list, not a foreign overlay.
+    instrumentModel_ = conversionTargetModel_;
+  } else if (importedInstrumentModel_ != nullptr && !importedInstrumentModel_->empty()) {
+    instrumentModel_ = *importedInstrumentModel_;
+  } else if (driverId_ == "n64" && n64InstrumentModel_ != nullptr) {
+    instrumentModel_ = *n64InstrumentModel_;
+  } else if (carriesSourceInstruments && sourceInstruments_ != nullptr && playback_.bank() != nullptr) {
+    const akseq::play::AkaoBank& modelBank =
+        sourceBank != nullptr ? *sourceBank : *playback_.bank();
+    instrumentModel_ = instrumentModelFromSourceInstruments(*sourceInstruments_, modelBank,
+                                                            sourceProgramArtIds_);
+  } else if (sourceBank != nullptr) {
+    akseq::config::InstrumentNames names;
+    if (!sourceBank->articulationNames.empty()) {
+      for (std::size_t i = 0; i < sourceBank->articulationNames.size(); ++i) {
+        if (!sourceBank->articulationNames[i].empty()) {
+          names.set(static_cast<int>(i), sourceBank->articulationNames[i]);
+        }
+      }
+    } else {
+      // A PSF/AKAO bank carries no articulation names by contract; its name seed is the game's own
+      // instruments.json/names.json. For every other game the bank's names are the truth.
+      names = instrumentNames_;
+    }
+    instrumentModel_ = akseq::config::modelFromBank(
+        sourceBank->articulationCount(), names, 128, sourceBank->instrumentLayout,
+        &sourceBank->articulationSources);
+    akseq::play::alignModelInstrumentsToBank(*sourceBank, instrumentModel_);
+  } else {
+    instrumentModel_ = conversionTargetModel_;
+  }
+  if (sourceBank != nullptr) {
+    akseq::play::copyBankGenesisPatchesToModel(*sourceBank, instrumentModel_);
+  }
+  if (qEnvironmentVariableIsSet("AKSEQ_INSTRUMENT_MODEL_TRACE")) {
+    std::fprintf(stderr,
+                 "instrument model: source=%s target=%s rows=%zu first='%s' targetRows=%zu "
+                 "targetFirst='%s'\n",
+                 driverId_.c_str(), currentDriverId_.c_str(), instrumentModel_.instruments.size(),
+                 instrumentModel_.labelForProgram(0).c_str(), conversionTargetModel_.instruments.size(),
+                 conversionTargetModel_.labelForProgram(0).c_str());
+    std::fflush(stderr);
+  }
+
+  // THE PANEL'S MODEL IS THE SOURCE GAME'S TOO. `applyInstrumentPaneModel` already set its bank/model; the
+  // target manifest is only applied when the loaded game IS FF7. Applying FF7's JSON to a foreign game's
+  // model was what renamed its instruments, replaced GM data and hid the FM patch the conversion created.
+  if (loadedGameIsFf7 && instruments_ != nullptr) {
+    if (!targetJsonText.isEmpty()) instruments_->applyInstrumentJson(targetJsonText.toStdString());
+    if (!targetManifestText.isEmpty()) instruments_->applyManifest(targetManifestText.toStdString());
   }
 }
 
@@ -43273,12 +43350,15 @@ void MainWindow::applyInstrumentPanelContext() {
   const bool driverCarriesSourceInstruments =
       driverId_ == "ff8" || driverId_ == "ff9" || driverId_ == "ctds" || driverId_ == "ff3ds" ||
       driverId_ == "ff4ds" || driverId_ == "nds";
-  if (sourceInstruments_ == nullptr || playback_.bank() == nullptr ||
+  const akseq::play::AkaoBank* sourceModelBank =
+      (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_.get()
+                                                                    : playback_.bank();
+  if (sourceInstruments_ == nullptr || sourceModelBank == nullptr ||
       !driverCarriesSourceInstruments) {
     return;
   }
   instruments_->setSourceModel(instrumentModelFromSourceInstruments(
-      *sourceInstruments_, *playback_.bank(), sourceProgramArtIds_));
+      *sourceInstruments_, *sourceModelBank, sourceProgramArtIds_));
 }
 
 void MainWindow::refreshSessionHubProjection() {
@@ -43453,6 +43533,9 @@ void MainWindow::refreshFromModel() {
   // import - the song's real instruments rather than the conversion's internal programs. AFTER the
   // catalogue overlay above, because the source model replaces the pane's model wholesale.
   applyInstrumentPanelContext();
+  // WHICH LIBRARY SAMPLES THIS SONG PLAYS. Handed to the panel after its bank/model are final, so the
+  // Samples list marks the rows the Player resolves for the sequence's used programs.
+  refreshInstrumentSampleUsage();
 
   // FF4'S OWN NAMES, BY SAMPLE ID, for an FF4 import's track rows. The block above loads the manifest
   // beside the SONG - which for a ROM import is nothing, and the model then carries whatever the FF7
@@ -45064,7 +45147,7 @@ void MainWindow::pushTrackInstrumentNames() {
   const auto& activeModel =
       (importedInstrumentModel_ != nullptr && !importedInstrumentModel_->empty())
           ? *importedInstrumentModel_
-          : instrumentModel_;
+          : ((targetBankMapApplied_ && !sourceConvertActive_) ? conversionTargetModel_ : instrumentModel_);
   for (std::size_t i = 0; i < seq_.tracks.size(); ++i) {
     const int program = programAtPlayhead(i);
     // AN FF4 IMPORT IN REPLACE MODE IS NAMED BY FF4'S OWN VOCABULARY, BY SAMPLE ID - AND ONLY IN REPLACE
