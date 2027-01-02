@@ -708,8 +708,28 @@ void SampleToFmDialog::buildUi() {
     algorithmChecks_[static_cast<std::size_t>(i)] = check;
     algorithmRow->addWidget(check);
   }
-  algorithmRow->addWidget(makeHint(locText("smp2fm.algorithms.hint"), fmPage), 1);
+  algorithmRow->addSpacing(10);
+  fitDetuneCheck_ = new QCheckBox(locText("smp2fm.fit.detune"), fmPage);
+  fitDetuneCheck_->setObjectName(QStringLiteral("sampleToFmFitDetune"));
+  fitDetuneCheck_->setChecked(true);
+  fitAttackSustainCheck_ = new QCheckBox(locText("smp2fm.fit.attacksustain"), fmPage);
+  fitAttackSustainCheck_->setObjectName(QStringLiteral("sampleToFmFitAttackSustain"));
+  fitAttackSustainCheck_->setChecked(true);
+  fitTimeMorphCheck_ = new QCheckBox(locText("smp2fm.fit.morph"), fmPage);
+  fitTimeMorphCheck_->setObjectName(QStringLiteral("sampleToFmFitMorph"));
+  fitTimeMorphCheck_->setChecked(false);
+  fitTimeMorphCheck_->setToolTip(locText("smp2fm.fit.morph.hint"));
+  morphStepSpin_ = makeSpin(15, 200, 40, QStringLiteral("sampleToFmMorphStep"), fmPage);
+  morphStepSpin_->setSuffix(QStringLiteral(" ms"));
+  morphStepSpin_->setEnabled(false);
+  algorithmRow->addWidget(fitDetuneCheck_);
+  algorithmRow->addWidget(fitAttackSustainCheck_);
+  algorithmRow->addWidget(fitTimeMorphCheck_);
+  algorithmRow->addWidget(morphStepSpin_);
+  algorithmRow->addStretch(1);
   fmLayout->addLayout(algorithmRow);
+  connect(fitTimeMorphCheck_, &QCheckBox::toggled, this,
+          [this](bool checked) { morphStepSpin_->setEnabled(checked); });
   modeOptionsStack_->addWidget(fmPage);
   rightLayout->addWidget(modeOptionsStack_);
 
@@ -1498,6 +1518,11 @@ akseq::codec::genesis::SampleToFmOptions SampleToFmDialog::collectOptions() cons
   opts.dacLoopStart = 0;
   opts.dacLoopEnd = 0;
   opts.dacSeed = 0x2612u;
+  opts.fitDetune = fitDetuneCheck_ != nullptr ? fitDetuneCheck_->isChecked() : true;
+  opts.fitAttackSustain =
+      fitAttackSustainCheck_ != nullptr ? fitAttackSustainCheck_->isChecked() : true;
+  opts.fitTimeMorph = fitTimeMorphCheck_ != nullptr ? fitTimeMorphCheck_->isChecked() : false;
+  opts.morphStepMs = morphStepSpin_ != nullptr ? morphStepSpin_->value() : 40;
   return opts;
 }
 
@@ -1633,6 +1658,13 @@ akseq::config::FmPatch SampleToFmDialog::readPatchFromControls() const {
     op.sustainLevel = static_cast<std::uint8_t>(std::min(value(8), 15));
     op.ssgEg = static_cast<std::uint8_t>(std::min(value(9), 15));
     op.amplitudeModulation = opAmChecks_[static_cast<std::size_t>(row)]->isChecked();
+  }
+  if (selectedCandidate_ >= 0 && selectedCandidate_ < static_cast<int>(candidates_.size())) {
+    const auto& srcPatch = candidates_[static_cast<std::size_t>(selectedCandidate_)].patch;
+    patch.morphFrames = srcPatch.morphFrames;
+    patch.morphLoop = srcPatch.morphLoop;
+    patch.morphLoopStartMs = srcPatch.morphLoopStartMs;
+    patch.morphLoopEndMs = srcPatch.morphLoopEndMs;
   }
   return patch;
 }

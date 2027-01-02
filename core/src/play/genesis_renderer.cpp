@@ -115,6 +115,9 @@ struct OpRuntime {
 
 struct FmRuntime {
   config::FmPatch patch{};
+  config::FmPatch basePatch{};
+  std::size_t morphIndex = 0;
+  double morphElapsedMs = 0.0;
   std::array<OpRuntime, 4> op{};
   std::uint16_t fnum = 0;
   std::uint8_t block = 0;
@@ -488,6 +491,9 @@ struct GenesisRenderer::Impl {
 
   void startFm(SlotRuntime& rt) {
     rt.fm.patch = rt.fmPatch;
+    rt.fm.basePatch = rt.fmPatch;
+    rt.fm.morphIndex = 0;
+    rt.fm.morphElapsedMs = 0.0;
     rt.fm.released = false;
     rt.fm.fbPrev[0] = rt.fm.fbPrev[1] = 0;
     rt.fm.memory = 0;
@@ -835,6 +841,48 @@ struct GenesisRenderer::Impl {
 
   std::int32_t fmSample(SlotRuntime& rt, int& amOffset) noexcept {
     FmRuntime& fm = rt.fm;
+    if (!fm.basePatch.morphFrames.empty()) {
+      fm.morphElapsedMs += 1000.0 / kYmNativeRate;
+      double tMs = fm.morphElapsedMs;
+      if (fm.basePatch.morphLoop && fm.basePatch.morphLoopEndMs > fm.basePatch.morphLoopStartMs) {
+        const double loopStart = static_cast<double>(fm.basePatch.morphLoopStartMs);
+        const double loopLen = static_cast<double>(fm.basePatch.morphLoopEndMs - fm.basePatch.morphLoopStartMs);
+        if (tMs >= loopStart + loopLen) {
+          tMs = loopStart + std::fmod(tMs - loopStart, loopLen);
+        }
+      }
+      const auto& frames = fm.basePatch.morphFrames;
+      std::size_t idx = 0;
+      for (std::size_t i = 0; i < frames.size(); ++i) {
+        if (static_cast<double>(frames[i].offsetMs) <= tMs) idx = i;
+        else break;
+      }
+      if (idx != fm.morphIndex) {
+        fm.morphIndex = idx;
+        const config::FmMorphKeyframe& kf = frames[idx];
+        bool mulChanged = false;
+        for (std::size_t i = 0; i < 4; ++i) {
+          fm.patch.operators[i].totalLevel = kf.tl[i] & 0x7Fu;
+          if (kf.hasMulChange && fm.patch.operators[i].mul != (kf.mul[i] & 0x0Fu)) {
+            fm.patch.operators[i].mul = kf.mul[i] & 0x0Fu;
+            mulChanged = true;
+          }
+        }
+        fm.patch.feedback = kf.feedback & 7u;
+        if (mulChanged) {
+          // Recompute phase increments without resetting operator phase or envelopes.
+          const int kc = chip::ym2612::keycode(fm.fnum, fm.block);
+          for (std::size_t i = 0; i < 4; ++i) {
+            const config::FmOperator& patchOp = fm.patch.operators[i];
+            int dt = kDetune[patchOp.detune & 3u][kc];
+            if ((patchOp.detune & 4u) != 0) dt = -dt;
+            const std::int32_t base = (static_cast<std::int32_t>(fm.fnum) << fm.block) >> 1;
+            const std::int32_t inc20 = patchOp.mul != 0 ? (base + dt) * patchOp.mul : (base + dt) >> 1;
+            fm.op[i].increment = static_cast<double>(inc20) / 1048576.0;
+          }
+        }
+      }
+    }
     if (fm.lfoHz > 0.0) {
       fm.lfoPhase += fm.lfoHz / kYmNativeRate;
       if (fm.lfoPhase >= 1.0) fm.lfoPhase -= std::floor(fm.lfoPhase);

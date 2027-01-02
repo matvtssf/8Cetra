@@ -2,6 +2,8 @@
 
 #include "akseq/chip/ym2612_eg.h"
 #include "akseq/codec/genesis/fm_bake.h"
+#include "akseq/play/psx_envelope_law.h"
+#include "fm_cycle_fit.h"
 
 #include <algorithm>
 #include <array>
@@ -307,13 +309,42 @@ PreparedSource prepareSource(const SampleToFmSource& source, const SampleToFmOpt
   else prep.sourceRootKey = 60;
   prep.fitKey = (options.fitKey >= 0 && options.fitKey <= 127) ? options.fitKey : prep.sourceRootKey;
   if (source.pcm.empty() || source.sampleRate == 0) return prep;
-  // FM analysis never needs the whole of a long source.  Resample a bounded
-  // prefix (enough for the analysis window plus any leading silence), so a
-  // multi-minute WAV does not pay a full-length resample just to show the
-  // first analysis strip; DAC Copy still converts the whole sample.
+
+  // Unfold looped source PCM up to the analysis cap before resampling so short
+  // sustain loops can be analysed across their full audible decay and morph span.
+  std::vector<std::int16_t> unfolded;
+  const std::vector<std::int16_t>* srcPcm = &source.pcm;
+  const std::size_t cap = static_cast<std::size_t>(
+      std::max(0.05, options.maxAnalysisSeconds) * kAnalysisRate);
+  if (source.looped && source.pcm.size() > 1) {
+    const std::size_t loopEnd =
+        (source.loopEnd > source.loopStart && source.loopEnd <= source.pcm.size())
+            ? static_cast<std::size_t>(source.loopEnd)
+            : source.pcm.size();
+    const std::size_t loopStart = std::min<std::size_t>(source.loopStart, loopEnd - 1);
+    const std::size_t loopLen = loopEnd - loopStart;
+    const double maxPitchUp = std::pow(2.0, 24.0 / 12.0);
+    const std::size_t neededSrc = std::min<std::size_t>(
+        static_cast<std::size_t>(std::ceil((std::max(0.25, options.maxAnalysisSeconds) + 0.25) *
+                                           static_cast<double>(source.sampleRate) * maxPitchUp)),
+        static_cast<std::size_t>(source.sampleRate) * 4u);
+    if (loopLen >= 2 && source.pcm.size() < neededSrc) {
+      unfolded.reserve(neededSrc);
+      unfolded.insert(unfolded.end(), source.pcm.begin(),
+                      source.pcm.begin() + static_cast<std::ptrdiff_t>(loopEnd));
+      while (unfolded.size() < neededSrc) {
+        const std::size_t take = std::min(loopLen, neededSrc - unfolded.size());
+        unfolded.insert(unfolded.end(),
+                        source.pcm.begin() + static_cast<std::ptrdiff_t>(loopStart),
+                        source.pcm.begin() + static_cast<std::ptrdiff_t>(loopStart + take));
+      }
+      srcPcm = &unfolded;
+    }
+  }
+
   const std::size_t prefixCap = static_cast<std::size_t>(
       std::ceil((std::max(0.25, options.maxAnalysisSeconds) + 0.65) * kAnalysisRate));
-  prep.rawPitchTarget = resampleToFloat(source.pcm, static_cast<double>(source.sampleRate),
+  prep.rawPitchTarget = resampleToFloat(*srcPcm, static_cast<double>(source.sampleRate),
                                         kAnalysisRate, 1.0, std::max<std::size_t>(prefixCap, 2u * 44100u));
   trimSilence(prep.rawPitchTarget);
   if (source.rootKey < 0 && options.fitKey < 0) {
@@ -324,14 +355,57 @@ PreparedSource prepareSource(const SampleToFmSource& source, const SampleToFmOpt
       prep.fitKey = prep.sourceRootKey;
     }
   }
-  const double ratio = std::pow(2.0, static_cast<double>(prep.fitKey - prep.sourceRootKey) / 12.0);
-  prep.fitTarget = resampleToFloat(source.pcm, static_cast<double>(source.sampleRate), kAnalysisRate,
+  const double semitones = static_cast<double>(prep.fitKey - prep.sourceRootKey) +
+                           static_cast<double>(source.fineTuneCents) / 100.0;
+  const double ratio = std::pow(2.0, semitones / 12.0);
+  prep.fitTarget = resampleToFloat(*srcPcm, static_cast<double>(source.sampleRate), kAnalysisRate,
                                    ratio, prefixCap);
   trimSilence(prep.fitTarget);
   removeDc(prep.fitTarget);
-  const std::size_t cap = static_cast<std::size_t>(
-      std::max(0.05, options.maxAnalysisSeconds) * kAnalysisRate);
   if (prep.fitTarget.size() > cap) prep.fitTarget.resize(cap);
+
+  // Apply the articulation's ADSR when present and non-neutral so the fitter
+  // matches the audible decayed voice rather than a flat raw sustain loop.
+  if (source.hasAdsr && !prep.fitTarget.empty()) {
+    const play::PsxEnvelopeTimes env = play::measurePsxEnvelope(source.adsrFields, kAnalysisRate);
+    const bool hasShape =
+        !env.attackHolds &&
+        (env.attackSeconds > 0.002 || env.sustainLevel < 0.99 || env.sustainDecaySeconds > 0.001);
+    if (hasShape) {
+      double g = env.attackSeconds > 0.002 ? 0.0 : 1.0;
+      int stage = env.attackSeconds > 0.002
+                      ? 0
+                      : ((env.sustainLevel < 0.99 && env.decaySeconds > 0.002) ? 1 : 2);
+      const double atkInc = 1.0 / std::max(1.0, env.attackSeconds * kAnalysisRate);
+      const double decMul =
+          env.decaySeconds > 0.0005 ? std::exp(-6.907755 / (env.decaySeconds * kAnalysisRate)) : 0.0;
+      const double susMul =
+          env.sustainDecaySeconds > 0.001
+              ? std::exp(-6.907755 / (env.sustainDecaySeconds * kAnalysisRate))
+              : 1.0;
+      const double susLvl = std::clamp(env.sustainLevel, 0.0, 1.0);
+      if (stage == 2 && susLvl < 0.99) g = susLvl;
+      for (float& s : prep.fitTarget) {
+        if (stage == 0) {
+          g += atkInc;
+          if (g >= 1.0) {
+            g = 1.0;
+            stage = susLvl < 0.99 ? 1 : 2;
+          }
+        } else if (stage == 1) {
+          g = susLvl + (g - susLvl) * decMul;
+          if (g <= susLvl + 1.0e-4) {
+            g = susLvl;
+            stage = 2;
+          }
+        } else {
+          g *= susMul;
+        }
+        s = static_cast<float>(static_cast<double>(s) * g);
+      }
+    }
+  }
+
   normalizeInPlace(prep.fitTarget, 0.92);
   return prep;
 }
@@ -855,7 +929,10 @@ class FastYmSynth {
         acc = o1 + o2 + o3 + o4;
         break;
     }
-    return acc;
+    // Apply YM2612 9-bit DAC discontinuity matching fm_cycle_fit / hardware.
+    std::int32_t scaled = std::clamp(acc >> 5, -257, 256);
+    scaled = scaled < 0 ? scaled - 3 : scaled + 4;
+    return scaled << 5;
   }
 
   config::FmPatch patch_{};
@@ -940,7 +1017,23 @@ Score scoreSignals(const TargetFeatures& target, const std::vector<float>& candi
   for (double v : tb) pb = std::max(pb, v);
   for (double v : ta) ha.push_back(pa > 1.0e-12 ? v / pa : 0.0);
   for (double v : tb) hb.push_back(pb > 1.0e-12 ? v / pb : 0.0);
-  score.harmonic = cosineSimilarity(ha, hb);
+  // Combine linear cosine similarity with log-dB harmonic match (BPS_Engine-style)
+  // so quiet partials and harmonic nulls matter, while keeping score in [0, 1].
+  const double cosineH = cosineSimilarity(ha, hb);
+  double dbErr = 0.0;
+  int dbCount = 0;
+  for (std::size_t i = 0; i < std::min(ha.size(), hb.size()); ++i) {
+    const double da = 20.0 * std::log10(std::max(ha[i], 0.00178));  // -55 dB floor
+    const double db = 20.0 * std::log10(std::max(hb[i], 0.00178));
+    if (da > -54.0 || db > -40.0) {
+      dbErr += std::abs(da - db);
+      ++dbCount;
+    }
+  }
+  const double logHarmonic =
+      dbCount > 0 ? std::clamp(1.0 - (dbErr / static_cast<double>(dbCount)) / 24.0, 0.0, 1.0)
+                  : cosineH;
+  score.harmonic = std::clamp(0.55 * cosineH + 0.45 * logHarmonic, 0.0, 1.0);
 
   // Waveform matching: a short body window with phase search.  Coarse lags
   // keep this cheap enough for thousands of screening evaluations.
@@ -973,7 +1066,7 @@ Score scoreSignals(const TargetFeatures& target, const std::vector<float>& candi
     }
   }
   for (int lag = std::max(-maxLag, coarseBestLag - coarse); lag <= std::min(maxLag, coarseBestLag + coarse); ++lag) {
-    const double c = corrAt(lag);
+    const double c = std::abs(corrAt(lag));
     if (c > bestCorr) bestCorr = c;
   }
   score.waveform = std::clamp(bestCorr, 0.0, 1.0);
@@ -1467,75 +1560,280 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
     result.error = "no algorithms selected";
     return result;
   }
-  const int screenCandidates = std::clamp(options.screenCandidates, 4, 96);
-  const int refineRounds = std::clamp(options.refineRounds, 0, 6);
-  const int refineBudget = std::clamp(options.refineBudget, 0, 128);
-  const int poolSize = std::min(3, screenCandidates);
-  const int totalEvals = algorithms *
-      (screenCandidates + poolSize * refineRounds * refineBudget + 2);
+  const int screenPerAlg = std::clamp(options.screenCandidates * 20, 128, 2400);
+  const int ilsStarts = std::clamp(options.refineBudget, 12, 96);
+  const int finalSweeps = std::clamp(options.refineRounds * 3, 2, 8);
+  const int totalUnits = algorithms * (options.fitAttackSustain ? 3 : 2) +
+                         (options.fitTimeMorph ? algorithms : 0);
   int done = 0;
   auto reportProgress = [&](const char* stage, bool force = false) {
-    if (progress && (force || (done % 16) == 0)) progress(done, std::max(1, totalEvals), stage);
+    if (progress && (force || true)) progress(done, std::max(1, totalUnits), stage);
   };
-  Rng rng(options.dacSeed == 0 ? 0x2612u : options.dacSeed);
+
+  // Stage A: Extract a clean folded sustain-loop cycle and run BPS_Engine's
+  // 4-stage integer YM2612 single-cycle optimizer across enabled algorithms.
+  const double periodSamples = std::clamp(kAnalysisRate / std::max(20.0, tf.f0), 6.0, 2048.0);
+  std::size_t sustainStart = prep.fitTarget.size() / 4;
+  if (source.looped && source.loopEnd > source.loopStart && source.sampleRate > 0) {
+    const double semitones = static_cast<double>(prep.fitKey - prep.sourceRootKey) +
+                             static_cast<double>(source.fineTuneCents) / 100.0;
+    const double step = (static_cast<double>(source.sampleRate) / kAnalysisRate) *
+                        std::pow(2.0, semitones / 12.0);
+    if (step > 0.0) {
+      const std::size_t mappedLoop = static_cast<std::size_t>(std::llround(source.loopStart / step));
+      if (mappedLoop + static_cast<std::size_t>(periodSamples) < prep.fitTarget.size()) {
+        sustainStart = mappedLoop;
+      }
+    }
+  }
+  const std::size_t sustainAvail = prep.fitTarget.size() > sustainStart
+                                       ? prep.fitTarget.size() - sustainStart
+                                       : prep.fitTarget.size();
+  const std::vector<double> sustainCycle =
+      extractFoldedCycle(prep.fitTarget, sustainStart,
+                         std::min<std::size_t>(sustainAvail, static_cast<std::size_t>(periodSamples * 8.0) + 16),
+                         periodSamples, 64);
+
+  CycleFitConfig cycleCfg;
+  cycleCfg.algorithmMask = algorithmMask;
+  cycleCfg.allowMul0 = true;
+  cycleCfg.fitFeedback = options.fitFeedback;
+  cycleCfg.fitDetune = options.fitDetune;
+  cycleCfg.screenPerAlgorithm = screenPerAlg;
+  cycleCfg.poolSize = 20;
+  cycleCfg.ilsStarts = ilsStarts;
+  cycleCfg.ilsSweeps = 2;
+  cycleCfg.ilsTlStep = 4;
+  cycleCfg.finalSweeps = finalSweeps;
+  cycleCfg.points = 128;
+  cycleCfg.harmonicWeight = std::max(0.1, options.harmonicWeight);
+  cycleCfg.waveformWeight = std::max(0.0, options.waveformWeight);
+  cycleCfg.seed = options.dacSeed == 0 ? 0x2612u : options.dacSeed;
+
+  reportProgress("Fitting sustain-loop timbre", true);
+  const CycleFitResult cycleFit = fitCycleToFm(sustainCycle, cycleCfg, cancel);
+  if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
+    result.error = "cancelled";
+    return result;
+  }
+  evaluator.evaluations += cycleFit.evaluations;
+  done += algorithms;
+  reportProgress("Fitting attack and envelopes", true);
+
   std::vector<std::pair<double, config::FmPatch>> perAlgorithmBest(8);
   for (int a = 0; a < 8; ++a) perAlgorithmBest[static_cast<std::size_t>(a)].first = -1.0;
-  for (int algorithm = 0; algorithm < 8; ++algorithm) {
-    if ((algorithmMask & (1 << algorithm)) == 0) continue;
-    reportProgress("Screening algorithms");
-    struct SeedResult {
-      double score = -1.0;
-      config::FmPatch patch{};
-    };
-    std::vector<SeedResult> pool;
-    for (int seedIndex = 0; seedIndex < screenCandidates; ++seedIndex) {
+
+  // Stage B: Attack + sustain-loop carrier & modulator envelope fitting.
+  const std::size_t atkLen = std::min<std::size_t>(
+      prep.fitTarget.size(),
+      std::max<std::size_t>(static_cast<std::size_t>(periodSamples * 2.0),
+                            static_cast<std::size_t>(0.045 * kAnalysisRate)));
+  std::vector<double> atkHarmonics;
+  std::vector<double> susHarmonics;
+  evaluateHarmonicBins(prep.fitTarget, 0, atkLen, tf.f0, kAnalysisRate, kFitHarmonics, atkHarmonics);
+  evaluateHarmonicBins(prep.fitTarget, sustainStart,
+                       std::min<std::size_t>(2048, sustainAvail), tf.f0, kAnalysisRate,
+                       kFitHarmonics, susHarmonics);
+  auto brightnessOf = [](const std::vector<double>& h) {
+    double num = 0.0, den = 0.0;
+    for (std::size_t i = 0; i < h.size(); ++i) {
+      const double e = h[i] * h[i];
+      num += e * static_cast<double>(i + 1);
+      den += e;
+    }
+    return den > 1.0e-12 ? num / den : 1.0;
+  };
+  const double attackBrightnessRatio = brightnessOf(atkHarmonics) / std::max(0.5, brightnessOf(susHarmonics));
+  const bool brightAttack = attackBrightnessRatio > 1.18;
+
+  for (const CycleFitCandidate& cf : cycleFit.perAlgorithm) {
+    if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
+      result.error = "cancelled";
+      return result;
+    }
+    const int algorithm = cf.algorithm & 7;
+    config::FmPatch bestPatch = cf.patch;
+    applyEnvelopeFit(bestPatch, tf.envelopeFeatures, tf.keyCode, 1, options.fitEnvelope);
+
+    if (options.fitAttackSustain) {
+      const std::uint8_t carriers = kAlgorithmCarrierMask[algorithm];
+      // Carrier template: hold sustain flat on sustained loops; otherwise follow measured decay.
+      const bool flatLoop = source.looped && tf.envelopeFeatures.tailDecayDb < 2.0 &&
+                            tf.envelopeFeatures.sustainRatio > 0.72;
+      if (flatLoop && options.fitEnvelope) {
+        for (int op = 0; op < 4; ++op) {
+          if ((carriers & (1u << op)) == 0) continue;
+          auto& o = bestPatch.operators[static_cast<std::size_t>(op)];
+          o.decayRate = 0;
+          o.sustainLevel = 0;
+          o.sustainRate = 0;
+        }
+      }
+
+      // Modulator attack->sustain envelope: start brighter at TL_attack and decay by
+      // SL * 3 dB (approx SL * 4 TL steps) to land on the fitted sustain-loop TL.
+      if (brightAttack && options.fitEnvelope) {
+        const int drAttack = std::clamp(
+            nearestDecayRate(std::max(0.015, tf.envelopeFeatures.decaySeconds * 0.65), 4, tf.keyCode),
+            4, 24);
+        for (int op = 0; op < 4; ++op) {
+          if ((carriers & (1u << op)) != 0) continue;
+          auto& o = bestPatch.operators[static_cast<std::size_t>(op)];
+          if (o.totalLevel >= 110) continue;
+          const int tlSus = o.totalLevel;
+          const int boostSteps = std::clamp(static_cast<int>(std::lround((attackBrightnessRatio - 1.0) * 18.0)), 4, 28);
+          const int tlAtk = std::max(0, tlSus - boostSteps);
+          const int sl = std::clamp((tlSus - tlAtk + 2) / 4, 1, 12);
+          o.totalLevel = static_cast<std::uint8_t>(tlAtk);
+          o.attackRate = 31;
+          o.decayRate = static_cast<std::uint8_t>(drAttack);
+          o.sustainLevel = static_cast<std::uint8_t>(sl);
+          o.sustainRate = 0;
+        }
+      }
+
+      Score bestScore = evaluator.evaluate(bestPatch);
+      // Try alternative envelope templates (bright pluck, fast mod decay, matched carrier+mod).
+      for (int tmpl : {0, 2, 3, 4}) {
+        config::FmPatch trial = cf.patch;
+        applyEnvelopeFit(trial, tf.envelopeFeatures, tf.keyCode, tmpl, options.fitEnvelope);
+        const Score s = evaluator.evaluate(trial);
+        if (s.total > bestScore.total + 1.0e-6) {
+          bestScore = s;
+          bestPatch = trial;
+        }
+      }
+      // Coordinate polish on modulator TL/DR/SL and carrier AR/DR/SL.
+      for (int op = 0; op < 4; ++op) {
+        const bool carrier = (carriers & (1u << op)) != 0u;
+        if (!carrier) {
+          for (int delta : {-12, -6, 6, 12}) {
+            config::FmPatch trial = bestPatch;
+            auto& o = trial.operators[static_cast<std::size_t>(op)];
+            o.totalLevel = static_cast<std::uint8_t>(std::clamp(static_cast<int>(o.totalLevel) + delta, 0, 127));
+            const Score s = evaluator.evaluate(trial);
+            if (s.total > bestScore.total + 1.0e-6) {
+              bestScore = s;
+              bestPatch = trial;
+            }
+          }
+          for (int dr : {0, 6, 12, 18, 24}) {
+            config::FmPatch trial = bestPatch;
+            trial.operators[static_cast<std::size_t>(op)].decayRate = static_cast<std::uint8_t>(dr);
+            const Score s = evaluator.evaluate(trial);
+            if (s.total > bestScore.total + 1.0e-6) {
+              bestScore = s;
+              bestPatch = trial;
+            }
+          }
+          for (int sl : {0, 2, 4, 7, 10}) {
+            config::FmPatch trial = bestPatch;
+            trial.operators[static_cast<std::size_t>(op)].sustainLevel = static_cast<std::uint8_t>(sl);
+            const Score s = evaluator.evaluate(trial);
+            if (s.total > bestScore.total + 1.0e-6) {
+              bestScore = s;
+              bestPatch = trial;
+            }
+          }
+        } else if (options.fitEnvelope) {
+          for (int ar : {18, 22, 26, 29, 31}) {
+            config::FmPatch trial = bestPatch;
+            trial.operators[static_cast<std::size_t>(op)].attackRate = static_cast<std::uint8_t>(ar);
+            const Score s = evaluator.evaluate(trial);
+            if (s.total > bestScore.total + 1.0e-6) {
+              bestScore = s;
+              bestPatch = trial;
+            }
+          }
+        }
+        if (options.fitDetune) {
+          for (int dt = 0; dt < 8; ++dt) {
+            config::FmPatch trial = bestPatch;
+            trial.operators[static_cast<std::size_t>(op)].detune = static_cast<std::uint8_t>(dt);
+            const Score s = evaluator.evaluate(trial);
+            if (s.total > bestScore.total + 2.0e-4) {
+              bestScore = s;
+              bestPatch = trial;
+            }
+          }
+        }
+      }
+      perAlgorithmBest[static_cast<std::size_t>(algorithm)] = {bestScore.total, bestPatch};
+      ++done;
+      reportProgress("Refining attack and modulator envelopes");
+    } else {
+      const Score s = evaluator.evaluate(bestPatch);
+      perAlgorithmBest[static_cast<std::size_t>(algorithm)] = {s.total, bestPatch};
+    }
+  }
+
+  // Stage C: Time-based FM morphing & loop capture (optional).
+  if (options.fitTimeMorph && prep.fitTarget.size() >= static_cast<std::size_t>(periodSamples * 2.0)) {
+    reportProgress("Capturing time-based FM morph frames", true);
+    const int stepMs = std::clamp(options.morphStepMs, 15, 200);
+    const int maxFrames = std::clamp(options.morphMaxFrames, 2, 64);
+    const double totalMs = static_cast<double>(prep.fitTarget.size()) * 1000.0 / kAnalysisRate;
+    const double semitones = static_cast<double>(prep.fitKey - prep.sourceRootKey) +
+                             static_cast<double>(source.fineTuneCents) / 100.0;
+    const double srcStep = (source.sampleRate > 0 ? static_cast<double>(source.sampleRate) / kAnalysisRate : 1.0) *
+                           std::pow(2.0, semitones / 12.0);
+    for (int algorithm = 0; algorithm < 8; ++algorithm) {
+      if ((algorithmMask & (1 << algorithm)) == 0) continue;
+      if (perAlgorithmBest[static_cast<std::size_t>(algorithm)].first < 0.0) continue;
       if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
         result.error = "cancelled";
         return result;
       }
-      const config::FmPatch patch = seedPatch(static_cast<std::uint8_t>(algorithm), rng,
-                                              static_cast<std::size_t>(seedIndex), tf.harmonics,
-                                              tf.envelopeFeatures, tf.keyCode, options);
-      const Score s = evaluator.evaluate(patch);
-      ++done;
-      SeedResult candidate;
-      candidate.score = s.total;
-      candidate.patch = patch;
-      pool.push_back(candidate);
-      if (pool.size() > static_cast<std::size_t>(poolSize)) {
-        std::sort(pool.begin(), pool.end(), [](const SeedResult& x, const SeedResult& y) {
-          return x.score > y.score;
-        });
-        pool.resize(static_cast<std::size_t>(poolSize));
+      config::FmPatch& patch = perAlgorithmBest[static_cast<std::size_t>(algorithm)].second;
+      std::array<std::uint8_t, 4> prevTl{};
+      std::array<std::uint8_t, 4> prevMul{};
+      for (int op = 0; op < 4; ++op) {
+        prevTl[static_cast<std::size_t>(op)] = patch.operators[static_cast<std::size_t>(op)].totalLevel;
+        prevMul[static_cast<std::size_t>(op)] = patch.operators[static_cast<std::size_t>(op)].mul;
       }
-      reportProgress("Screening algorithms");
-    }
-    for (int round = 0; round < refineRounds; ++round) {
-      reportProgress("Refining operator ratios and envelopes");
-      for (SeedResult& seed : pool) {
-        for (int step = 0; step < refineBudget; ++step) {
-          if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
-            result.error = "cancelled";
-            return result;
+      std::uint8_t prevFb = patch.feedback;
+      std::vector<config::FmMorphKeyframe> rawFrames;
+      for (int k = 0; k < maxFrames; ++k) {
+        const double offsetMs = static_cast<double>(k * stepMs);
+        if (offsetMs >= totalMs - 10.0) break;
+        const std::size_t startFrame = static_cast<std::size_t>(
+            std::min<double>(static_cast<double>(prep.fitTarget.size() - 1),
+                             offsetMs * kAnalysisRate / 1000.0));
+        const std::size_t avail = prep.fitTarget.size() - startFrame;
+        if (avail < static_cast<std::size_t>(periodSamples)) break;
+        const std::vector<double> slice =
+            extractFoldedCycle(prep.fitTarget, startFrame,
+                               std::min<std::size_t>(avail, static_cast<std::size_t>(periodSamples * 4.0) + 16),
+                               periodSamples, 64);
+        const config::FmMorphKeyframe kf = fitMorphSlice(
+            slice, patch, prevTl, prevMul, prevFb, options.morphAllowMul,
+            static_cast<std::uint32_t>(k * stepMs));
+        const bool changed = rawFrames.empty() || kf.tl != prevTl || kf.feedback != prevFb ||
+                             (kf.hasMulChange && kf.mul != prevMul);
+        if (changed) rawFrames.push_back(kf);
+        prevTl = kf.tl;
+        prevMul = kf.mul;
+        prevFb = kf.feedback;
+      }
+      if (rawFrames.size() >= 2) {
+        patch.morphFrames = std::move(rawFrames);
+        if (source.looped && source.loopEnd > source.loopStart && srcStep > 0.0) {
+          const double lsMs = (static_cast<double>(source.loopStart) / srcStep) * 1000.0 / kAnalysisRate;
+          const double leMs = (static_cast<double>(source.loopEnd) / srcStep) * 1000.0 / kAnalysisRate;
+          if (leMs > lsMs + stepMs && lsMs < totalMs) {
+            patch.morphLoop = true;
+            patch.morphLoopStartMs = static_cast<std::uint32_t>(std::max(0.0, lsMs));
+            patch.morphLoopEndMs = static_cast<std::uint32_t>(std::min(totalMs, leMs));
           }
-          config::FmPatch trial = seed.patch;
-          mutatePatch(trial, rng, options, tf.envelopeFeatures, tf.keyCode);
-          const Score s = evaluator.evaluate(trial);
-          ++done;
-          if (s.total > seed.score + 1.0e-7) {
-            seed.score = s.total;
-            seed.patch = trial;
-          }
-          reportProgress("Refining operator ratios and envelopes");
+        }
+        if (!patch.morphLoop && patch.morphFrames.back().offsetMs >= static_cast<std::uint32_t>(stepMs * 2)) {
+          patch.morphLoop = source.looped;
+          patch.morphLoopStartMs = patch.morphFrames.front().offsetMs;
+          patch.morphLoopEndMs = patch.morphFrames.back().offsetMs + static_cast<std::uint32_t>(stepMs);
         }
       }
-      std::sort(pool.begin(), pool.end(), [](const SeedResult& x, const SeedResult& y) {
-        return x.score > y.score;
-      });
-    }
-    if (!pool.empty()) {
-      perAlgorithmBest[static_cast<std::size_t>(algorithm)] =
-          {pool.front().score, pool.front().patch};
+      ++done;
+      reportProgress("Capturing time-based FM morph frames");
     }
   }
 

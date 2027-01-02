@@ -693,6 +693,71 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
       }
       if (effective > 0.0001) {
         emitPatchAndNote(body, note.startSample, note.voice, patch, note.pitch, effective, true);
+        if (!patch.morphFrames.empty()) {
+          static constexpr std::array<unsigned, 4> kSlotToLogical{{0, 2, 1, 3}};
+          static constexpr std::array<unsigned, 8> kCarrierMasks{{0x8, 0x8, 0x8, 0x8, 0xA, 0xE, 0xE, 0xF}};
+          const unsigned carrierMask = kCarrierMasks[patch.algorithm & 7u];
+          const std::uint8_t port = static_cast<std::uint8_t>(note.voice / 3);
+          const std::uint8_t local = static_cast<std::uint8_t>(note.voice % 3);
+          const double noteMs = static_cast<double>(note.endSample - note.startSample) * 1000.0 / 44100.0;
+          std::array<std::uint8_t, 4> lastTl{};
+          std::array<std::uint8_t, 4> lastMul{};
+          for (unsigned i = 0; i < 4; ++i) {
+            lastTl[i] = patch.operators[i].totalLevel;
+            lastMul[i] = patch.operators[i].mul;
+          }
+          std::uint8_t lastFb = patch.feedback;
+          const auto emitKf = [&](const config::FmMorphKeyframe& kf, double atMs) {
+            const std::uint64_t atSample =
+                note.startSample + static_cast<std::uint64_t>(std::llround(atMs * 44.1));
+            if (atSample >= note.endSample) return;
+            for (unsigned slot = 0; slot < 4; ++slot) {
+              const unsigned logical = kSlotToLogical[slot];
+              const std::uint8_t base = static_cast<std::uint8_t>((slot << 2) | local);
+              const bool isCar = (carrierMask & (1u << logical)) != 0u;
+              const std::uint8_t tl = static_cast<std::uint8_t>(
+                  std::min<int>(127, static_cast<int>(kf.tl[logical] & 0x7Fu) + (isCar ? extraTl : 0)));
+              if (tl != lastTl[logical]) {
+                body.addYm(atSample, 1, port, static_cast<std::uint8_t>(0x40 + base), tl);
+                lastTl[logical] = tl;
+              }
+              if (kf.hasMulChange) {
+                const std::uint8_t mul = kf.mul[logical] & 0x0Fu;
+                if (mul != lastMul[logical]) {
+                  const std::uint8_t dt = patch.operators[logical].detune & 7u;
+                  body.addYm(atSample, 1, port, static_cast<std::uint8_t>(0x30 + base),
+                             static_cast<std::uint8_t>((dt << 4) | mul));
+                  lastMul[logical] = mul;
+                }
+              }
+            }
+            const std::uint8_t fb = kf.feedback & 7u;
+            if (fb != lastFb) {
+              body.addYm(atSample, 1, port, static_cast<std::uint8_t>(0xB0 + local),
+                         static_cast<std::uint8_t>((fb << 3) | (patch.algorithm & 7u)));
+              lastFb = fb;
+            }
+          };
+          for (const auto& kf : patch.morphFrames) {
+            if (static_cast<double>(kf.offsetMs) >= noteMs) break;
+            emitKf(kf, static_cast<double>(kf.offsetMs));
+          }
+          if (patch.morphLoop && patch.morphLoopEndMs > patch.morphLoopStartMs) {
+            const double loopStart = static_cast<double>(patch.morphLoopStartMs);
+            const double loopLen = static_cast<double>(patch.morphLoopEndMs - patch.morphLoopStartMs);
+            int guard = 0;
+            for (double baseMs = loopStart + loopLen; baseMs < noteMs && guard < 256;
+                 baseMs += loopLen, ++guard) {
+              for (const auto& kf : patch.morphFrames) {
+                const double kfMs = static_cast<double>(kf.offsetMs);
+                if (kfMs < loopStart || kfMs >= loopStart + loopLen) continue;
+                const double atMs = baseMs + (kfMs - loopStart);
+                if (atMs >= noteMs) break;
+                emitKf(kf, atMs);
+              }
+            }
+          }
+        }
         body.addYm(note.endSample, 1, 0, 0x28,
                    static_cast<std::uint8_t>(((note.voice >= 3) ? 0x04u : 0u) | (note.voice % 3)));
         ++result.fmNotes;

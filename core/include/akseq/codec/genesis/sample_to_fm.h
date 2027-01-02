@@ -99,8 +99,13 @@ struct SampleToFmOptions {
   int refineRounds = 2;
   int refineBudget = 28;  // mutations per surviving seed per round
   bool fitFeedback = true;
-  bool fitDetune = false;
+  bool fitDetune = true;
   bool fitEnvelope = true;
+  bool fitAttackSustain = true;  // 2-stage sustain-loop cycle + attack modulator envelope fit
+  bool fitTimeMorph = false;     // capture timed FM morph keyframes + morph loop
+  int morphStepMs = 40;          // 15..200 ms between morph keyframes
+  int morphMaxFrames = 24;       // maximum keyframes per instrument
+  bool morphAllowMul = false;    // allow morph keyframes to change modulator MUL
 
   // Relative importance of the objective terms.  Zero is allowed; all four
   // zero falls back to the defaults.

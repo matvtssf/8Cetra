@@ -521,6 +521,122 @@ void testGenesisOutputDriverVgm() {
   check(!encoded.value.report.diagnostics.empty(), "the driver reports its VGM note counts");
 }
 
+void testAttackSustainAndTimeMorph() {
+  using namespace akseq::codec::genesis;
+
+  // 1. Bright harmonic attack decaying into a mellow sustained loop.
+  SampleToFmSource brightSrc;
+  brightSrc.sampleRate = 44100;
+  brightSrc.rootKey = 60;
+  brightSrc.looped = true;
+  brightSrc.loopStart = 8820;   // 200 ms
+  brightSrc.loopEnd = 17640;    // 400 ms
+  const double f0 = 440.0 * std::pow(2.0, (60.0 - 69.0) / 12.0);
+  brightSrc.pcm.resize(17640);
+  for (std::size_t i = 0; i < brightSrc.pcm.size(); ++i) {
+    const double t = static_cast<double>(i) / 44100.0;
+    const double brightEnv = std::exp(-t * 14.0);
+    const double y = 0.60 * std::sin(2.0 * 3.14159265358979323846 * f0 * t) +
+                     0.35 * brightEnv * std::sin(2.0 * 3.14159265358979323846 * 2.0 * f0 * t) +
+                     0.30 * brightEnv * std::sin(2.0 * 3.14159265358979323846 * 3.0 * f0 * t) +
+                     0.22 * brightEnv * std::sin(2.0 * 3.14159265358979323846 * 5.0 * f0 * t);
+    brightSrc.pcm[i] = static_cast<std::int16_t>(std::clamp(std::lround(y * 24000.0), -32767L, 32767L));
+  }
+
+  SampleToFmOptions atkOpts;
+  atkOpts.mode = SampleToFmMode::FmRebuild;
+  atkOpts.algorithmMask = (1 << 0) | (1 << 4);
+  atkOpts.screenCandidates = 12;
+  atkOpts.refineRounds = 1;
+  atkOpts.refineBudget = 16;
+  atkOpts.fitAttackSustain = true;
+  atkOpts.fitDetune = true;
+  atkOpts.maxAnalysisSeconds = 0.55;
+  const SampleToFmResult atkRes = convertSampleToFm(brightSrc, atkOpts);
+  check(atkRes.ok && !atkRes.candidates.empty(), "attack+sustain FM fit succeeds");
+  if (atkRes.ok && !atkRes.candidates.empty()) {
+    const auto& best = atkRes.candidates.front();
+    std::cout << "  attack+sustain fit: best=" << best.score << " harm=" << best.harmonicScore
+              << " env=" << best.envelopeScore << " alg=" << static_cast<int>(best.algorithm)
+              << " evals=" << atkRes.evaluations << " elapsed=" << atkRes.elapsedSeconds << "s\n";
+    check(best.score > 0.72, "attack+sustain fit achieves strong overall match");
+    check(best.harmonicScore > 0.80, "attack+sustain fit achieves strong harmonic match");
+  }
+
+  // 2. Time-based FM morphing on a sweeping waveform with loop capture.
+  SampleToFmSource morphSrc;
+  morphSrc.sampleRate = 44100;
+  morphSrc.rootKey = 60;
+  morphSrc.looped = true;
+  morphSrc.loopStart = 4410;   // 100 ms
+  morphSrc.loopEnd = 17640;    // 400 ms
+  morphSrc.pcm.resize(17640);
+  for (std::size_t i = 0; i < morphSrc.pcm.size(); ++i) {
+    const double t = static_cast<double>(i) / 44100.0;
+    const double sweep = 0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 * t / 0.4);
+    const double y = 0.55 * std::sin(2.0 * 3.14159265358979323846 * f0 * t) +
+                     0.40 * sweep * std::sin(2.0 * 3.14159265358979323846 * 2.0 * f0 * t) +
+                     0.35 * sweep * std::sin(2.0 * 3.14159265358979323846 * 4.0 * f0 * t);
+    morphSrc.pcm[i] = static_cast<std::int16_t>(std::clamp(std::lround(y * 24000.0), -32767L, 32767L));
+  }
+  SampleToFmOptions morphOpts = atkOpts;
+  morphOpts.algorithmMask = (1 << 4);
+  morphOpts.fitTimeMorph = true;
+  morphOpts.morphStepMs = 40;
+  morphOpts.morphMaxFrames = 12;
+  const SampleToFmResult morphRes = convertSampleToFm(morphSrc, morphOpts);
+  check(morphRes.ok && !morphRes.candidates.empty(), "time-morph FM fit succeeds");
+  if (morphRes.ok && !morphRes.candidates.empty()) {
+    const auto& patch = morphRes.candidates.front().patch;
+    std::cout << "  time-morph fit: frames=" << patch.morphFrames.size()
+              << " loop=" << (patch.morphLoop ? 1 : 0)
+              << " range=" << patch.morphLoopStartMs << ".." << patch.morphLoopEndMs << "ms\n";
+    check(patch.morphFrames.size() >= 2, "time-morph captures multiple FM keyframes");
+    check(patch.morphLoop && patch.morphLoopEndMs > patch.morphLoopStartMs,
+          "time-morph captures loop start/end on looped source");
+
+    // Verify exportGenesisVgm emits mid-note YM2612 TL updates (reg 0x40..0x4F) after sample 0.
+    akseq::play::AkaoBank bank = makeOneRowBank();
+    bank.genesisPatches[0].kind = akseq::config::GenesisVoiceKind::Fm;
+    bank.genesisPatches[0].hasFm = true;
+    bank.genesisPatches[0].fm = patch;
+    akseq::play::HubSchedule plan;
+    plan.ticksPerQuarter = 48;
+    plan.lengthTicks = 96;
+    akseq::hub::HubTempoPoint tempo;
+    tempo.tick = 0;
+    tempo.bpm = 120.0;
+    plan.tempoMap.push_back(tempo);
+    akseq::play::ScheduleTrack track;
+    track.id = 1;
+    akseq::play::ScheduleNote note;
+    note.track = 1;
+    note.startTick = 0;
+    note.durationTicks = 96;
+    note.program = 0;
+    note.pitch = 60.0;
+    note.velocity = 1.0;
+    track.notes.push_back(note);
+    plan.tracks.push_back(track);
+    const auto exported = exportGenesisVgm(plan, bank);
+    check(exported.ok(), "morph FM patch exports to VGM: " + exported.error.detail);
+    if (exported.ok()) {
+      std::string parseError;
+      const auto parsed = parseVgm(exported.value.bytes, &parseError);
+      int midNoteTlWrites = 0;
+      if (parsed.has_value()) {
+        for (const auto& w : parsed->writes) {
+          if (w.kind == VgmWriteKind::Ym2612 && w.sample > 0 && w.reg >= 0x40 && w.reg <= 0x4F) {
+            ++midNoteTlWrites;
+          }
+        }
+      }
+      check(midNoteTlWrites > 0,
+            "morph FM VGM emits mid-note YM2612 TL writes (count=" + std::to_string(midNoteTlWrites) + ")");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -530,6 +646,7 @@ int main() {
   testConvertedSampleVgm();
   testRealVgmSampleIfPresent();
   testGenesisOutputDriverVgm();
+  testAttackSustainAndTimeMorph();
   if (failures != 0) {
     std::cerr << failures << " check(s) failed\n";
     return 1;

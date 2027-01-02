@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cstdint>
+#include <vector>
 
 namespace akseq::config {
 
@@ -33,6 +34,16 @@ struct FmOperator {
   [[nodiscard]] bool operator==(const FmOperator&) const noexcept = default;
 };
 
+struct FmMorphKeyframe {
+  std::uint32_t offsetMs = 0;
+  std::array<std::uint8_t, 4> tl{};
+  std::array<std::uint8_t, 4> mul{};
+  std::uint8_t feedback = 0;
+  bool hasMulChange = false;
+
+  [[nodiscard]] bool operator==(const FmMorphKeyframe&) const noexcept = default;
+};
+
 struct FmPatch {
   std::array<FmOperator, 4> operators{};  // S1, S2, S3, S4
   std::uint8_t algorithm = 0;             // 0..7
@@ -45,6 +56,12 @@ struct FmPatch {
   std::uint8_t lfoRate = 0;               // 0..7, register $22 low bits
   std::uint8_t ams = 0;                   // 0..3, register $B4+ bits 5..4
   std::uint8_t pms = 0;                   // 0..7, register $B4+ bits 2..0
+  // Optional time-based FM morphing keyframes emitted mid-note by both
+  // GenesisRenderer and exportGenesisVgm.  Empty for static patches.
+  std::vector<FmMorphKeyframe> morphFrames{};
+  bool morphLoop = false;
+  std::uint32_t morphLoopStartMs = 0;
+  std::uint32_t morphLoopEndMs = 0;
 
   [[nodiscard]] bool operator==(const FmPatch&) const noexcept = default;
 };

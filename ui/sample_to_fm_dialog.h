@@ -274,6 +274,10 @@ class SampleToFmDialog : public QDialog {
   QCheckBox* quantizeCheck_ = nullptr;
   QCheckBox* jitterCheck_ = nullptr;
   QCheckBox* loopCheck_ = nullptr;
+  QCheckBox* fitDetuneCheck_ = nullptr;
+  QCheckBox* fitAttackSustainCheck_ = nullptr;
+  QCheckBox* fitTimeMorphCheck_ = nullptr;
+  QSpinBox* morphStepSpin_ = nullptr;
   QCheckBox* lfoEnableCheck_ = nullptr;
   std::array<QCheckBox*, 8> algorithmChecks_{};
   std::array<QSlider*, 3> weightSliders_{};
