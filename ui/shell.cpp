@@ -26194,7 +26194,13 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     const akseq::play::AkaoBank* bankPtr =
         (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_.get()
                                                                       : playback_.bank();
-    return new akseq::ui::SampleToFmDialog(theme_, bankPtr, this);
+    auto* dialog = new akseq::ui::SampleToFmDialog(theme_, bankPtr, this);
+    dialog->setUsedBankRows(usedSampleIdsForSong());
+    dialog->setPreviewSongCallback(
+        [](akseq::codec::genesis::SampleToFmTarget,
+           const std::vector<akseq::codec::genesis::SampleToFmBatchEntry>&) {},
+        []() {});
+    return dialog;
   }
   // THE EXPORT HARDWARE-LIMIT MODAL (docs/87 §3). Built from the SESSION's live target and figures, with a
   // track count one above the budget when the loaded song already fits — the photograph then shows the state
@@ -38313,6 +38319,53 @@ void MainWindow::openSampleToFmDialog() {
   } else {
     dialog.setInitialTarget(akseq::codec::genesis::SampleToFmTarget::MegaDrive);
   }
+  dialog.setUsedBankRows(usedSampleIdsForSong());
+  dialog.setPreviewSongCallback(
+      [this, baseBankSnapshot](
+          akseq::codec::genesis::SampleToFmTarget target,
+          const std::vector<akseq::codec::genesis::SampleToFmBatchEntry>& entries) {
+        if (baseBankSnapshot == nullptr || !hasSong()) return;
+        auto previewBank = std::make_shared<akseq::play::AkaoBank>(*baseBankSnapshot);
+        if (!entries.empty()) {
+          std::string applyErr;
+          if (!akseq::codec::genesis::applySampleToFmBatchToBank(*previewBank, entries,
+                                                                 &applyErr)) {
+            return;
+          }
+        }
+        std::string targetId = "genesis";
+        switch (target) {
+          case akseq::codec::genesis::SampleToFmTarget::MegaDrive: targetId = "genesis"; break;
+          case akseq::codec::genesis::SampleToFmTarget::MegaDriveSegaCd: targetId = "segacd"; break;
+          case akseq::codec::genesis::SampleToFmTarget::MegaDrive32X: targetId = "genesis32x"; break;
+          case akseq::codec::genesis::SampleToFmTarget::MegaDriveSegaCd32X:
+            targetId = "segacd32x";
+            break;
+        }
+        akseq::play::SessionPlanRequest planRequest;
+        planRequest.document = &seq_;
+        planRequest.hubCarrier = nullptr;
+        planRequest.bank = previewBank.get();
+        planRequest.velocities = noteVelocities();
+        planRequest.sourceDriverId = driverId_;
+        akseq::play::SessionPlan planned = akseq::play::buildSessionPlan(planRequest);
+        if (!planned.refusal.empty()) return;
+        akseq::play::GenesisRendererConfig cfg;
+        cfg.sampleRate = playback_.audioSampleRate();
+        cfg.oversample = 2;
+        cfg.targetDriver = targetId;
+        auto engine = std::make_unique<akseq::play::GenesisRenderer>(cfg, *previewBank);
+        std::string err;
+        if (!engine->configureFromPlan(planned.plan, &err)) return;
+        playback_.pause();
+        playback_.stopAudition();
+        const double bpm0 =
+            planned.plan.tempoMap.empty() ? 0.0 : planned.plan.tempoMap.front().bpm;
+        playback_.playSandboxRenderer(std::move(engine), "Sample-to-FM preview", cfg.sampleRate,
+                                      bpm0, planned.plan.loop.startTick,
+                                      planned.plan.loop.endTick);
+      },
+      [this]() { stopModalSongPreview(); });
   // Share the session's audio slot so previews go through the same device as
   // playback, without opening a second output stream while a song is loaded.
   dialog.setPreviewCallback(

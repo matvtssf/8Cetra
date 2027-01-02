@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -72,12 +73,18 @@ class SampleToFmDialog : public QDialog {
   };
   using PreviewFn = std::function<void(const PreviewRequest&)>;
   using StopPreviewFn = std::function<void()>;
+  using PreviewSongFn =
+      std::function<void(akseq::codec::genesis::SampleToFmTarget,
+                         const std::vector<akseq::codec::genesis::SampleToFmBatchEntry>&)>;
+  using StopPreviewSongFn = std::function<void()>;
 
   SampleToFmDialog(const Theme& theme, const akseq::play::AkaoBank* sourceBank,
                    QWidget* parent = nullptr);
   ~SampleToFmDialog() override;
 
   void setPreviewCallback(PreviewFn fn, StopPreviewFn stop = {});
+  void setPreviewSongCallback(PreviewSongFn fn, StopPreviewSongFn stop = {});
+  void setUsedBankRows(std::vector<int> bankRows);
   // The shell sets the hardware profile that matches the session's running
   // Genesis-family target before exec().  All four profiles stay selectable.
   void setInitialTarget(akseq::codec::genesis::SampleToFmTarget target);
@@ -116,6 +123,8 @@ class SampleToFmDialog : public QDialog {
   void closeEvent(QCloseEvent* event) override;
 
  private:
+  enum class RowStatus : std::uint8_t { Pending = 0, Analyzed = 1, Converted = 2, Failed = 3 };
+
   struct SourceRow {
     std::size_t bankRow = 0;
     std::string name;
@@ -129,16 +138,35 @@ class SampleToFmDialog : public QDialog {
     std::array<std::uint8_t, 8> adsrFields{0, 15, 15, 0x7F, 8, 0, 0, 0};
     bool hasAdsr = false;
     bool decodedFromBank = false;
+    bool usedInSong = false;
     // Per-row conversion routing: FM rebuild or DAC copy to YM DAC / Sega CD / 32X PWM.
     bool dac = false;
     akseq::codec::genesis::SampleToFmMode mode = akseq::codec::genesis::SampleToFmMode::FmRebuild;
     akseq::codec::genesis::SampleToFmDestination destination =
         akseq::codec::genesis::SampleToFmDestination::Ym2612Dac;
     bool usable = false;
+    RowStatus status = RowStatus::Pending;
+    double matchScore = -1.0;
+    bool hasConvertedResult = false;
+    akseq::codec::genesis::SampleToFmResult convertedResult{};
+    int convertedCandidateIndex = -1;
+    akseq::codec::genesis::SampleToFmBatchEntry convertedEntry{};
+  };
+
+  struct PendingBatchUpdate {
+    int listIndex = -1;
+    bool ok = false;
+    double score = -1.0;
+    akseq::codec::genesis::SampleToFmResult result{};
+    akseq::codec::genesis::SampleToFmBatchEntry entry{};
   };
 
   void buildUi();
   void populateSourceTable();
+  void updateSourceRowVisuals(int row);
+  void drainPendingBatchUpdates();
+  [[nodiscard]] std::vector<akseq::codec::genesis::SampleToFmBatchEntry> collectPendingConversions()
+      const;
   void applySourceFilter();
   void selectSourceRow(int listIndex);
   [[nodiscard]] akseq::codec::genesis::SampleToFmSource sourceAt(int listIndex) const;
@@ -170,12 +198,16 @@ class SampleToFmDialog : public QDialog {
   void previewSource();
   void previewResult();
   void stopPreview();
+  void toggleSongPreview();
+  void stopSongPreview();
+  void scheduleSongPreviewRefresh();
   void previewInstrument(const PreviewRequest& request);
   void recordPreview(const PreviewRequest& request);
   void applyAndAccept();
 
   Theme theme_;
   const akseq::play::AkaoBank* sourceBank_ = nullptr;
+  std::set<int> usedBankRows_;
   std::vector<SourceRow> sources_;
   std::vector<std::vector<std::int16_t>> decodedPcm_;
   std::vector<std::uint8_t> sourceImage_;
@@ -212,12 +244,17 @@ class SampleToFmDialog : public QDialog {
   std::string workerStage_;
   akseq::codec::genesis::SampleToFmResult pendingResult_{};
   std::vector<akseq::codec::genesis::SampleToFmBatchEntry> pendingBatch_;
+  std::vector<PendingBatchUpdate> pendingBatchUpdates_;
   int pendingBatchSkipped_ = 0;
 
   // Preview fallback.  Created lazily only when no callback was injected.
   std::unique_ptr<Playback> previewPlayback_;
   PreviewFn previewCallback_;
   StopPreviewFn stopPreviewCallback_;
+  PreviewSongFn previewSongCallback_;
+  StopPreviewSongFn stopPreviewSongCallback_;
+  QTimer* songPreviewRefreshTimer_ = nullptr;
+  bool songPreviewPlaying_ = false;
   bool lastPreviewWasSource_ = false;
   int previewRequests_ = 0;
   PreviewRequest::Kind lastPreviewKind_ = PreviewRequest::Kind::Pcm;
@@ -292,6 +329,7 @@ class SampleToFmDialog : public QDialog {
   TransportButton* previewSourceButton_ = nullptr;
   TransportButton* previewResultButton_ = nullptr;
   TransportButton* stopPreviewButton_ = nullptr;
+  TransportButton* previewSongBtn_ = nullptr;
   QPushButton* applyButton_ = nullptr;
   QPushButton* closeButton_ = nullptr;
   QProgressBar* progressBar_ = nullptr;

@@ -351,8 +351,8 @@ SampleToFmDialog::SampleToFmDialog(const Theme& theme,
   setWindowTitle(locText("smp2fm.title"));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
-  setMinimumSize(1080, 720);
-  resize(1240, 820);
+  setMinimumSize(1240, 720);
+  resize(1400, 820);
   setStyleSheet(theme_.dialogStyleSheet());
   buildUi();
   populateSourceTable();
@@ -458,6 +458,7 @@ SampleToFmDialog::SampleToFmDialog(const Theme& theme,
 }
 
 SampleToFmDialog::~SampleToFmDialog() {
+  stopSongPreview();
   cancelAndJoinWorker();
   if (previewPlayback_ != nullptr) previewPlayback_->stopAudition();
 }
@@ -465,6 +466,79 @@ SampleToFmDialog::~SampleToFmDialog() {
 void SampleToFmDialog::setPreviewCallback(PreviewFn fn, StopPreviewFn stop) {
   previewCallback_ = std::move(fn);
   stopPreviewCallback_ = std::move(stop);
+}
+
+void SampleToFmDialog::setPreviewSongCallback(PreviewSongFn fn, StopPreviewSongFn stop) {
+  previewSongCallback_ = std::move(fn);
+  stopPreviewSongCallback_ = std::move(stop);
+  if (previewSongBtn_ != nullptr) {
+    previewSongBtn_->setVisible(previewSongCallback_ != nullptr);
+  }
+}
+
+void SampleToFmDialog::setUsedBankRows(std::vector<int> bankRows) {
+  usedBankRows_.clear();
+  for (int row : bankRows) {
+    if (row >= 0) usedBankRows_.insert(row);
+  }
+  int firstUsedListIndex = -1;
+  if (sourceTable_ != nullptr) {
+    const QSignalBlocker blocker(sourceTable_);
+    for (int i = 0; i < static_cast<int>(sources_.size()); ++i) {
+      SourceRow& src = sources_[static_cast<std::size_t>(i)];
+      src.usedInSong = usedBankRows_.count(static_cast<int>(src.bankRow)) != 0;
+      if (src.usedInSong && firstUsedListIndex < 0) firstUsedListIndex = i;
+      updateSourceRowVisuals(i);
+    }
+  }
+  // Auto-select the first instrument actually used by the current song when
+  // no explicit headless row override is active.
+  if (firstUsedListIndex >= 0 && firstUsedListIndex != selectedSource_ &&
+      !qEnvironmentVariableIsSet("AKSEQ_SMP2FM_UI_SOURCE") && !(workerRunning_ && batchWorker_)) {
+    selectSourceRow(firstUsedListIndex);
+  }
+  if (firstUsedListIndex >= 0 && sourceTable_ != nullptr) {
+    if (QTableWidgetItem* firstItem = sourceTable_->item(firstUsedListIndex, 0)) {
+      sourceTable_->scrollToItem(firstItem, QAbstractItemView::PositionAtCenter);
+    }
+  }
+}
+
+void SampleToFmDialog::stopSongPreview() {
+  if (songPreviewRefreshTimer_ != nullptr) songPreviewRefreshTimer_->stop();
+  if (!songPreviewPlaying_) return;
+  songPreviewPlaying_ = false;
+  if (stopPreviewSongCallback_) stopPreviewSongCallback_();
+  if (previewSongBtn_ != nullptr) {
+    setModalSongPreviewButtonState(previewSongBtn_, theme_, false, locText("modal.previewSong"),
+                                   locText("modal.stopPreview"));
+  }
+}
+
+void SampleToFmDialog::scheduleSongPreviewRefresh() {
+  if (!songPreviewPlaying_ || !previewSongCallback_ || songPreviewRefreshTimer_ == nullptr) return;
+  songPreviewRefreshTimer_->start(180);
+}
+
+void SampleToFmDialog::toggleSongPreview() {
+  if (songPreviewPlaying_) {
+    stopSongPreview();
+    return;
+  }
+  if (!previewSongCallback_) return;
+  stopPreview();
+  if (editDebounce_ != nullptr && editDebounce_->isActive()) {
+    editDebounce_->stop();
+    evaluateEditedPatchNow();
+  }
+  songPreviewPlaying_ = true;
+  if (previewSongBtn_ != nullptr) {
+    setModalSongPreviewButtonState(previewSongBtn_, theme_, true, locText("modal.previewSong"),
+                                   locText("modal.stopPreview"));
+  }
+  const auto target =
+      static_cast<akseq::codec::genesis::SampleToFmTarget>(targetCombo_->currentData().toInt());
+  previewSongCallback_(target, collectPendingConversions());
 }
 
 void SampleToFmDialog::setInitialTarget(akseq::codec::genesis::SampleToFmTarget target) {
@@ -548,8 +622,8 @@ void SampleToFmDialog::buildUi() {
 
   auto* leftCard = new QFrame(splitter);
   leftCard->setObjectName(QStringLiteral("sampleToFmSourceCard"));
-  leftCard->setMinimumWidth(320);
-  leftCard->setMaximumWidth(420);
+  leftCard->setMinimumWidth(450);
+  leftCard->setMaximumWidth(560);
   auto* leftLayout = new QVBoxLayout(leftCard);
   leftLayout->setContentsMargins(10, 10, 10, 10);
   leftLayout->setSpacing(6);
@@ -561,19 +635,25 @@ void SampleToFmDialog::buildUi() {
   leftLayout->addWidget(sourceSearch_);
   sourceTable_ = new QTableWidget(leftCard);
   sourceTable_->setObjectName(QStringLiteral("sampleToFmSourceTable"));
-  sourceTable_->setColumnCount(4);
+  sourceTable_->setColumnCount(5);
   sourceTable_->setHorizontalHeaderLabels({QStringLiteral("#"), locText("smp2fm.source.col.name"),
                                            locText("smp2fm.source.col.info"),
-                                           locText("smp2fm.source.col.dac")});
+                                           locText("smp2fm.source.col.dac"),
+                                           locText("smp2fm.source.col.status")});
   sourceTable_->verticalHeader()->setVisible(false);
   sourceTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
   sourceTable_->setSelectionMode(QAbstractItemView::SingleSelection);
   sourceTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
   sourceTable_->setShowGrid(false);
+  sourceTable_->setStyleSheet(QStringLiteral(
+      "QTableWidget#sampleToFmSourceTable::item { padding: 2px 5px; } "
+      "QTableWidget#sampleToFmSourceTable QHeaderView::section { padding: 4px 5px; }"));
+  sourceTable_->horizontalHeader()->setMinimumSectionSize(28);
   sourceTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
   sourceTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
   sourceTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
   sourceTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+  sourceTable_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
   if (QTableWidgetItem* dacHeader = sourceTable_->horizontalHeaderItem(3)) {
     dacHeader->setToolTip(locText("smp2fm.source.dac.hint"));
   }
@@ -891,12 +971,17 @@ void SampleToFmDialog::buildUi() {
   stopPreviewButton_ =
       makeModalStopButton(theme_, locText("smp2fm.preview.stop"), rightCard, 30);
   stopPreviewButton_->setObjectName(QStringLiteral("sampleToFmStopPreview"));
+  previewSongBtn_ = makeModalPlayButton(theme_, locText("modal.previewSong"),
+                                        locText("modal.previewSong.desc"), rightCard);
+  previewSongBtn_->setObjectName(QStringLiteral("sampleToFmPreviewSong"));
+  previewSongBtn_->setVisible(previewSongCallback_ != nullptr);
   autoConvertButton_ = new QPushButton(locText("smp2fm.auto"), rightCard);
   autoConvertButton_->setObjectName(QStringLiteral("sampleToFmAutoConvert"));
   autoConvertButton_->setToolTip(locText("smp2fm.auto.hint"));
   footer->addWidget(previewSourceButton_);
   footer->addWidget(previewResultButton_);
   footer->addWidget(stopPreviewButton_);
+  footer->addWidget(previewSongBtn_);
   footer->addWidget(autoConvertButton_);
   footer->addStretch(1);
   applyButton_ = new QPushButton(locText("smp2fm.apply.fm"), rightCard);
@@ -912,8 +997,17 @@ void SampleToFmDialog::buildUi() {
   splitter->addWidget(rightCard);
   splitter->setStretchFactor(0, 0);
   splitter->setStretchFactor(1, 1);
-  splitter->setSizes({360, 900});
+  splitter->setSizes({470, 910});
   root->addWidget(splitter, 1);
+
+  songPreviewRefreshTimer_ = new QTimer(this);
+  songPreviewRefreshTimer_->setSingleShot(true);
+  connect(songPreviewRefreshTimer_, &QTimer::timeout, this, [this]() {
+    if (!songPreviewPlaying_ || !previewSongCallback_) return;
+    const auto target =
+        static_cast<akseq::codec::genesis::SampleToFmTarget>(targetCombo_->currentData().toInt());
+    previewSongCallback_(target, collectPendingConversions());
+  });
 
   workerPollTimer_ = new QTimer(this);
   workerPollTimer_->setInterval(60);
@@ -1042,9 +1136,10 @@ void SampleToFmDialog::buildUi() {
     }
   });
   connect(fitButton_, &QPushButton::clicked, this, &SampleToFmDialog::startFit);
-  connect(previewSourceButton_, &QPushButton::clicked, this, &SampleToFmDialog::previewSource);
-  connect(previewResultButton_, &QPushButton::clicked, this, &SampleToFmDialog::previewResult);
-  connect(stopPreviewButton_, &QPushButton::clicked, this, &SampleToFmDialog::stopPreview);
+  connect(previewSourceButton_, &QToolButton::clicked, this, &SampleToFmDialog::previewSource);
+  connect(previewResultButton_, &QToolButton::clicked, this, &SampleToFmDialog::previewResult);
+  connect(stopPreviewButton_, &QToolButton::clicked, this, &SampleToFmDialog::stopPreview);
+  connect(previewSongBtn_, &QToolButton::clicked, this, &SampleToFmDialog::toggleSongPreview);
   connect(autoConvertButton_, &QPushButton::clicked, this, [this]() {
     if (workerRunning_ && batchWorker_) {
       workerCancel_.store(true, std::memory_order_relaxed);
@@ -1053,7 +1148,10 @@ void SampleToFmDialog::buildUi() {
     startAutoConvert();
   });
   connect(applyButton_, &QPushButton::clicked, this, &SampleToFmDialog::applyAndAccept);
-  connect(closeButton_, &QPushButton::clicked, this, &QDialog::reject);
+  connect(closeButton_, &QPushButton::clicked, this, [this]() {
+    stopSongPreview();
+    reject();
+  });
   connect(candidateTable_, &QTableWidget::currentCellChanged, this,
           [this](int currentRow, int, int, int) {
             if (currentRow >= 0 && currentRow != selectedCandidate_ && currentRow < static_cast<int>(candidates_.size())) {
@@ -1248,6 +1346,7 @@ void SampleToFmDialog::populateSourceTable() {
                      : (!decodedName.empty() ? decodedName : "Sample " + std::to_string(i + 1));
       if (row.sampleRate == 0 || row.frames == 0) continue;
       row.rootKey = std::clamp(row.rootKey, 0, 127);
+      row.usedInSong = usedBankRows_.count(static_cast<int>(row.bankRow)) != 0;
       row.usable = true;
       sources_.push_back(std::move(row));
       decodedPcm_.push_back(std::move(decodedPcm));
@@ -1265,18 +1364,16 @@ void SampleToFmDialog::populateSourceTable() {
     sourceTable_->setItem(i, 2, new QTableWidgetItem(QStringLiteral("%1 / %2 s")
                                                          .arg(static_cast<qulonglong>(src.frames))
                                                          .arg(seconds, 0, 'f', 1)));
-    auto* routeItem = new QTableWidgetItem(
-        src.mode == akseq::codec::genesis::SampleToFmMode::FmRebuild
-            ? QStringLiteral("FM")
-            : (src.destination == akseq::codec::genesis::SampleToFmDestination::SegaCdRf5c164
-                   ? QStringLiteral("Sega CD")
-                   : (src.destination == akseq::codec::genesis::SampleToFmDestination::Pwm32x
-                          ? QStringLiteral("32X PWM")
-                          : QStringLiteral("YM DAC"))));
+    auto* routeItem = new QTableWidgetItem();
     routeItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
     routeItem->setTextAlignment(Qt::AlignCenter);
     routeItem->setToolTip(locText("smp2fm.source.route.hint"));
     sourceTable_->setItem(i, 3, routeItem);
+    auto* statusItem = new QTableWidgetItem();
+    statusItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    statusItem->setTextAlignment(Qt::AlignCenter);
+    sourceTable_->setItem(i, 4, statusItem);
+    updateSourceRowVisuals(i);
     sourceTable_->setRowHeight(i, 27);
   }
   sourceTable_->blockSignals(false);
@@ -1288,6 +1385,111 @@ void SampleToFmDialog::populateSourceTable() {
     analysisLabel_->setText(locText("smp2fm.analysis.waiting"));
     recommendationLabel_->setText(locText("smp2fm.source.hint"));
   }
+}
+
+void SampleToFmDialog::updateSourceRowVisuals(int row) {
+  if (sourceTable_ == nullptr || row < 0 || row >= static_cast<int>(sources_.size()) ||
+      row >= sourceTable_->rowCount()) {
+    return;
+  }
+  const SourceRow& src = sources_[static_cast<std::size_t>(row)];
+  const QSignalBlocker blocker(sourceTable_);
+
+  QColor tint = theme_.accent;
+  tint.setAlpha(28);
+  const QBrush usedBrush = src.usedInSong ? QBrush(tint) : QBrush();
+  const QString usedTip = src.usedInSong ? locText("smp2fm.source.used.hint") : QString();
+
+  if (QTableWidgetItem* numItem = sourceTable_->item(row, 0)) {
+    QFont f = numItem->font();
+    f.setBold(src.usedInSong);
+    numItem->setFont(f);
+    numItem->setForeground(src.usedInSong ? QBrush(theme_.accent) : QBrush(theme_.textDim));
+    numItem->setBackground(usedBrush);
+    numItem->setToolTip(usedTip);
+  }
+  if (QTableWidgetItem* nameItem = sourceTable_->item(row, 1)) {
+    const QString baseName = QString::fromStdString(src.name);
+    nameItem->setText(src.usedInSong ? (QStringLiteral("* ") + baseName) : baseName);
+    QFont f = nameItem->font();
+    f.setBold(src.usedInSong);
+    nameItem->setFont(f);
+    nameItem->setForeground(src.usedInSong ? QBrush(theme_.accent) : QBrush(theme_.textPrimary));
+    nameItem->setBackground(usedBrush);
+    nameItem->setToolTip(usedTip);
+  }
+  if (QTableWidgetItem* lenItem = sourceTable_->item(row, 2)) {
+    lenItem->setBackground(usedBrush);
+    if (!usedTip.isEmpty()) lenItem->setToolTip(usedTip);
+  }
+  if (QTableWidgetItem* routeItem = sourceTable_->item(row, 3)) {
+    routeItem->setText(src.mode == akseq::codec::genesis::SampleToFmMode::FmRebuild
+                           ? QStringLiteral("FM")
+                           : (src.destination == akseq::codec::genesis::SampleToFmDestination::SegaCdRf5c164
+                                  ? QStringLiteral("Sega CD")
+                                  : (src.destination == akseq::codec::genesis::SampleToFmDestination::Pwm32x
+                                         ? QStringLiteral("32X PWM")
+                                         : QStringLiteral("YM DAC"))));
+    routeItem->setBackground(usedBrush);
+  }
+  if (QTableWidgetItem* statusItem = sourceTable_->item(row, 4)) {
+    QFont f = statusItem->font();
+    f.setBold(src.status == RowStatus::Converted);
+    statusItem->setFont(f);
+    statusItem->setBackground(usedBrush);
+    switch (src.status) {
+      case RowStatus::Pending:
+        statusItem->setText(locText("smp2fm.row.pending"));
+        statusItem->setForeground(QBrush(theme_.textFaint));
+        break;
+      case RowStatus::Analyzed:
+        statusItem->setText(locText("smp2fm.row.analyzed"));
+        statusItem->setForeground(QBrush(theme_.textDim));
+        break;
+      case RowStatus::Converted: {
+        QString label;
+        if (src.convertedEntry.mode == akseq::codec::genesis::SampleToFmMode::FmRebuild) {
+          const int pct =
+              src.matchScore >= 0.0
+                  ? static_cast<int>(std::lround(std::clamp(src.matchScore, 0.0, 1.0) * 100.0))
+                  : 0;
+          label = QStringLiteral("FM %1%").arg(pct);
+        } else if (src.convertedEntry.dac.destination ==
+                   akseq::codec::genesis::SampleToFmDestination::SegaCdRf5c164) {
+          label = QStringLiteral("CD OK");
+        } else if (src.convertedEntry.dac.destination ==
+                   akseq::codec::genesis::SampleToFmDestination::Pwm32x) {
+          label = QStringLiteral("32X OK");
+        } else {
+          label = QStringLiteral("DAC OK");
+        }
+        statusItem->setText(label);
+        statusItem->setForeground(QBrush(theme_.transportPlay));
+        break;
+      }
+      case RowStatus::Failed:
+        statusItem->setText(locText("smp2fm.row.failed"));
+        statusItem->setForeground(QBrush(theme_.danger));
+        break;
+    }
+  }
+}
+
+std::vector<akseq::codec::genesis::SampleToFmBatchEntry>
+SampleToFmDialog::collectPendingConversions() const {
+  std::vector<akseq::codec::genesis::SampleToFmBatchEntry> entries;
+  for (int i = 0; i < static_cast<int>(sources_.size()); ++i) {
+    const SourceRow& src = sources_[static_cast<std::size_t>(i)];
+    if (!src.hasConvertedResult) continue;
+    auto entry = src.convertedEntry;
+    if (i == selectedSource_ && modeCombo_ != nullptr && modeCombo_->currentIndex() == 1 &&
+        selectedCandidate_ >= 0 && selectedCandidate_ < static_cast<int>(candidates_.size())) {
+      entry.mode = akseq::codec::genesis::SampleToFmMode::FmRebuild;
+      entry.fmPatch = readPatchFromControls();
+    }
+    entries.push_back(std::move(entry));
+  }
+  return entries;
 }
 
 void SampleToFmDialog::applySourceFilter() {
@@ -1401,6 +1603,26 @@ void SampleToFmDialog::selectSourceRow(int listIndex) {
     const int idx = destinationCombo_->findData(static_cast<int>(row.destination));
     if (idx >= 0) destinationCombo_->setCurrentIndex(idx);
   }
+  if (row.hasConvertedResult) {
+    result_ = row.convertedResult;
+    dacPreview_ = result_.dac;
+    candidates_ = result_.candidates;
+    selectedCandidate_ =
+        (row.convertedCandidateIndex >= 0 &&
+         row.convertedCandidateIndex < static_cast<int>(candidates_.size()))
+            ? row.convertedCandidateIndex
+            : (!candidates_.empty() ? 0 : -1);
+    updateSourceHeader();
+    refreshAnalysis();
+    rebuildCandidateTable();
+    if (selectedCandidate_ >= 0 && modeCombo_->currentIndex() == 1) {
+      selectCandidate(selectedCandidate_);
+    } else {
+      updateCharts();
+    }
+    updateModeUi();
+    return;
+  }
   candidates_.clear();
   selectedCandidate_ = -1;
   result_ = {};
@@ -1438,10 +1660,26 @@ void SampleToFmDialog::refreshAnalysis() {
   if (!analysis_.valid) {
     analysisLabel_->setText(locText("smp2fm.analysis.error", {{"error", analysis_.error}}));
     recommendationLabel_->clear();
+    if (selectedSource_ >= 0 && selectedSource_ < static_cast<int>(sources_.size())) {
+      SourceRow& src = sources_[static_cast<std::size_t>(selectedSource_)];
+      if (!src.hasConvertedResult) {
+        src.status = RowStatus::Failed;
+        updateSourceRowVisuals(selectedSource_);
+      }
+    }
     return;
   }
+  if (selectedSource_ >= 0 && selectedSource_ < static_cast<int>(sources_.size())) {
+    SourceRow& src = sources_[static_cast<std::size_t>(selectedSource_)];
+    if (src.status == RowStatus::Pending) {
+      src.status = RowStatus::Analyzed;
+      updateSourceRowVisuals(selectedSource_);
+    }
+  }
   analysis_.rootKey = rootKeySpin_ != nullptr ? rootKeySpin_->value() : analysis_.rootKey;
-  analysis_.fundamentalHz = midiToHz(static_cast<double>(analysis_.rootKey));
+  analysis_.fundamentalHz = analysis_.fundamentalHz > 0.0
+                                ? analysis_.fundamentalHz
+                                : midiToHz(static_cast<double>(analysis_.rootKey));
   analysisLabel_->setText(locText("smp2fm.analysis.info",
                                   {{"seconds", formatShortTime(analysis_.analysedSeconds).toStdString()},
                                    {"hz", QString::number(analysis_.fundamentalHz, 'f', 1).toStdString()},
@@ -1540,17 +1778,19 @@ void SampleToFmDialog::updateModeUi() {
 void SampleToFmDialog::updateApplyState() {
   if (applyButton_ == nullptr) return;
   const bool fm = modeCombo_->currentIndex() == 1;
+  const auto pendingEntries = collectPendingConversions();
+  const int pendingCount = static_cast<int>(pendingEntries.size());
   if (!sourceData_.pcm.empty()) {
     const bool ready = fm ? (selectedCandidate_ >= 0 && selectedCandidate_ < static_cast<int>(candidates_.size()) &&
                              !candidates_.empty() && selectedAlgorithmMask() != 0)
                           : (dacPreview_.ok && !dacPreview_.pcm.empty());
-    applyButton_->setEnabled(ready && !workerRunning_);
+    applyButton_->setEnabled((ready || pendingCount > 0) && !workerRunning_);
     previewSourceButton_->setEnabled(true);
     previewResultButton_->setEnabled(ready && !workerRunning_);
     fitButton_->setEnabled(fm && !workerRunning_ && selectedAlgorithmMask() != 0);
     fitButton_->setText(candidates_.empty() ? locText("smp2fm.fit") : locText("smp2fm.refit"));
   } else {
-    applyButton_->setEnabled(false);
+    applyButton_->setEnabled(pendingCount > 0 && !workerRunning_);
     previewSourceButton_->setEnabled(false);
     previewResultButton_->setEnabled(false);
     fitButton_->setEnabled(false);
@@ -1558,7 +1798,12 @@ void SampleToFmDialog::updateApplyState() {
   const QString previewLabel = fm ? locText("smp2fm.preview.fm") : locText("smp2fm.preview.dac");
   previewResultButton_->setLabel(previewLabel);
   previewResultButton_->setToolTip(previewLabel);
-  applyButton_->setText(fm ? locText("smp2fm.apply.fm") : locText("smp2fm.apply.dac"));
+  if (pendingCount >= 2) {
+    applyButton_->setText(
+        locText("smp2fm.apply.batch", {{"count", std::to_string(pendingCount)}}));
+  } else {
+    applyButton_->setText(fm ? locText("smp2fm.apply.fm") : locText("smp2fm.apply.dac"));
+  }
   if (autoConvertButton_ != nullptr) {
     const bool cancelling = workerRunning_ && batchWorker_;
     autoConvertButton_->setEnabled(cancelling || (!workerRunning_ && !sources_.empty()));
@@ -1661,11 +1906,30 @@ void SampleToFmDialog::refreshDacPreview() {
   result_.error = dacPreview_.error;
   if (!dacPreview_.ok) {
     recommendationLabel_->setText(locText("smp2fm.dac.error", {{"error", dacPreview_.error}}));
+    if (selectedSource_ >= 0 && selectedSource_ < static_cast<int>(sources_.size())) {
+      SourceRow& src = sources_[static_cast<std::size_t>(selectedSource_)];
+      src.status = RowStatus::Failed;
+      src.hasConvertedResult = false;
+      updateSourceRowVisuals(selectedSource_);
+    }
   } else {
     recommendationLabel_->setText(
         locText("smp2fm.dac.summary",
                 {{"destination", akseq::codec::genesis::sampleToFmDestinationName(dacPreview_.destination)},
                  {"summary", dacPreview_.summary}}));
+    if (selectedSource_ >= 0 && selectedSource_ < static_cast<int>(sources_.size())) {
+      SourceRow& src = sources_[static_cast<std::size_t>(selectedSource_)];
+      src.status = RowStatus::Converted;
+      src.matchScore = 1.0;
+      src.hasConvertedResult = true;
+      src.convertedResult = result_;
+      src.convertedCandidateIndex = -1;
+      src.convertedEntry.bankRow = src.bankRow;
+      src.convertedEntry.mode = akseq::codec::genesis::SampleToFmMode::DacCopy;
+      src.convertedEntry.dac = dacPreview_;
+      updateSourceRowVisuals(selectedSource_);
+      scheduleSongPreviewRefresh();
+    }
   }
   updateCharts();
   updateApplyState();
@@ -1767,6 +2031,7 @@ akseq::config::FmPatch SampleToFmDialog::readPatchFromControls() const {
   }
   if (selectedCandidate_ >= 0 && selectedCandidate_ < static_cast<int>(candidates_.size())) {
     const auto& srcPatch = candidates_[static_cast<std::size_t>(selectedCandidate_)].patch;
+    patch.pitchOffsetCents = srcPatch.pitchOffsetCents;
     patch.morphFrames = srcPatch.morphFrames;
     patch.morphLoop = srcPatch.morphLoop;
     patch.morphLoopStartMs = srcPatch.morphLoopStartMs;
@@ -1824,6 +2089,19 @@ void SampleToFmDialog::evaluateEditedPatchNow() {
   candidateTable_->blockSignals(false);
   editorHintLabel_->setText(QString::fromStdString(updated.label) + QStringLiteral("  |  ") +
                             locText("smp2fm.editor.edited"));
+  if (selectedSource_ >= 0 && selectedSource_ < static_cast<int>(sources_.size())) {
+    SourceRow& src = sources_[static_cast<std::size_t>(selectedSource_)];
+    src.status = RowStatus::Converted;
+    src.matchScore = updated.score;
+    src.hasConvertedResult = true;
+    src.convertedResult = result_;
+    src.convertedCandidateIndex = selectedCandidate_;
+    src.convertedEntry.bankRow = src.bankRow;
+    src.convertedEntry.mode = akseq::codec::genesis::SampleToFmMode::FmRebuild;
+    src.convertedEntry.fmPatch = updated.patch;
+    updateSourceRowVisuals(selectedSource_);
+    scheduleSongPreviewRefresh();
+  }
   updateCharts();
   updateApplyState();
 }
@@ -1889,8 +2167,10 @@ void SampleToFmDialog::startAutoConvert() {
   if (workerRunning_ || sources_.empty()) return;
   const akseq::codec::genesis::SampleToFmOptions baseOptions = collectOptions();
   struct Job {
+    int listIndex = -1;
     int bankRow = -1;
     std::string name;
+    bool usedInSong = false;
     bool dac = false;
     akseq::codec::genesis::SampleToFmDestination destination =
         akseq::codec::genesis::SampleToFmDestination::Ym2612Dac;
@@ -1904,14 +2184,20 @@ void SampleToFmDialog::startAutoConvert() {
     auto source = sourceAt(i);
     if (source.pcm.empty()) continue;
     Job job;
+    job.listIndex = i;
     job.bankRow = static_cast<int>(row.bankRow);
     job.name = row.name;
+    job.usedInSong = row.usedInSong;
     job.dac = row.dac;
     job.destination = row.destination;
     job.source = std::move(source);
     jobs.push_back(std::move(job));
   }
   if (jobs.empty()) return;
+  // Convert the current song's instruments first so status turns green immediately.
+  std::stable_sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) {
+    return a.usedInSong && !b.usedInSong;
+  });
   cancelAndJoinWorker();
   stopPreview();
   batchApplied_ = false;
@@ -1920,6 +2206,7 @@ void SampleToFmDialog::startAutoConvert() {
   {
     std::lock_guard<std::mutex> lock(workerMutex_);
     pendingBatch_.clear();
+    pendingBatchUpdates_.clear();
     pendingBatchSkipped_ = 0;
     pendingResult_ = {};
   }
@@ -1952,6 +2239,8 @@ void SampleToFmDialog::startAutoConvert() {
         std::lock_guard<std::mutex> lock(stageMutex_);
         workerStage_ = prefix + (job.dac ? " - DAC copy" : " - FM rebuild");
       }
+      PendingBatchUpdate upd;
+      upd.listIndex = job.listIndex;
       akseq::codec::genesis::SampleToFmBatchEntry entry;
       entry.bankRow = static_cast<std::size_t>(job.bankRow);
       if (job.dac) {
@@ -1963,7 +2252,15 @@ void SampleToFmDialog::startAutoConvert() {
         entry.dac = akseq::codec::genesis::convertSampleToYmDac(job.source, opts);
         if (!entry.dac.ok || entry.dac.pcm.empty()) {
           ++skipped;
+          upd.ok = false;
         } else {
+          upd.ok = true;
+          upd.score = 1.0;
+          upd.result.ok = true;
+          upd.result.source = job.source;
+          upd.result.options = opts;
+          upd.result.dac = entry.dac;
+          upd.entry = entry;
           entries.push_back(std::move(entry));
         }
         workerDoneCount_.store((i + 1) * 1000, std::memory_order_relaxed);
@@ -1986,13 +2283,23 @@ void SampleToFmDialog::startAutoConvert() {
         if (!converted.ok || converted.bestCandidate < 0 ||
             converted.bestCandidate >= static_cast<int>(converted.candidates.size())) {
           ++skipped;
+          upd.ok = false;
         } else {
+          const auto& best =
+              converted.candidates[static_cast<std::size_t>(converted.bestCandidate)];
           entry.mode = akseq::codec::genesis::SampleToFmMode::FmRebuild;
-          entry.fmPatch =
-              converted.candidates[static_cast<std::size_t>(converted.bestCandidate)].patch;
+          entry.fmPatch = best.patch;
+          upd.ok = true;
+          upd.score = best.score;
+          upd.result = std::move(converted);
+          upd.entry = entry;
           entries.push_back(std::move(entry));
         }
         workerDoneCount_.store((i + 1) * 1000, std::memory_order_relaxed);
+      }
+      {
+        std::lock_guard<std::mutex> lock(workerMutex_);
+        pendingBatchUpdates_.push_back(std::move(upd));
       }
     }
     {
@@ -2002,6 +2309,30 @@ void SampleToFmDialog::startAutoConvert() {
     }
     workerDone_.store(true, std::memory_order_release);
   });
+}
+
+void SampleToFmDialog::drainPendingBatchUpdates() {
+  std::vector<PendingBatchUpdate> updates;
+  {
+    std::lock_guard<std::mutex> lock(workerMutex_);
+    if (pendingBatchUpdates_.empty()) return;
+    updates.swap(pendingBatchUpdates_);
+  }
+  for (PendingBatchUpdate& upd : updates) {
+    if (upd.listIndex < 0 || upd.listIndex >= static_cast<int>(sources_.size())) continue;
+    SourceRow& src = sources_[static_cast<std::size_t>(upd.listIndex)];
+    if (upd.ok) {
+      src.status = RowStatus::Converted;
+      src.matchScore = upd.score;
+      src.hasConvertedResult = true;
+      src.convertedResult = std::move(upd.result);
+      src.convertedCandidateIndex = src.convertedResult.bestCandidate;
+      src.convertedEntry = std::move(upd.entry);
+    } else {
+      src.status = RowStatus::Failed;
+    }
+    updateSourceRowVisuals(upd.listIndex);
+  }
 }
 
 void SampleToFmDialog::cancelAndJoinWorker() {
@@ -2023,6 +2354,7 @@ void SampleToFmDialog::cancelAndJoinWorker() {
 void SampleToFmDialog::pollWorker() {
   if (!workerRunning_) return;
   const bool batch = batchWorker_;
+  if (batch) drainPendingBatchUpdates();
   const int total = std::max(1, workerTotalCount_.load(std::memory_order_relaxed));
   const int done = std::clamp(workerDoneCount_.load(std::memory_order_relaxed), 0, total);
   progressBar_->setValue(std::clamp(static_cast<int>(1000LL * done / total), 0, 1000));
@@ -2036,6 +2368,7 @@ void SampleToFmDialog::pollWorker() {
   if (worker_.joinable()) worker_.join();
   workerRunning_ = false;
   workerDone_.store(false, std::memory_order_relaxed);
+  if (batch) drainPendingBatchUpdates();
   akseq::codec::genesis::SampleToFmResult converted;
   std::vector<akseq::codec::genesis::SampleToFmBatchEntry> batchEntries;
   int batchSkipped = 0;
@@ -2055,6 +2388,8 @@ void SampleToFmDialog::pollWorker() {
     workerCancel_.store(false, std::memory_order_relaxed);
     if (batch) {
       batchWorker_ = false;
+      batchResults_ = collectPendingConversions();
+      batchSkipped_ = batchSkipped;
       setBatchControlsEnabled(true);
     }
     updateApplyState();
@@ -2062,7 +2397,7 @@ void SampleToFmDialog::pollWorker() {
   }
   if (batch) {
     batchWorker_ = false;
-    batchResults_ = std::move(batchEntries);
+    batchResults_ = collectPendingConversions();
     batchSkipped_ = batchSkipped;
     batchApplied_ = false;
     setBatchControlsEnabled(true);
@@ -2072,15 +2407,48 @@ void SampleToFmDialog::pollWorker() {
       updateApplyState();
       return;
     }
-    stopPreview();
-    batchApplied_ = true;
-    applied_ = true;
-    accept();
+    // Reload the selected row from its converted cache so the user can inspect
+    // or tweak it immediately without closing the modal.
+    if (selectedSource_ >= 0 && selectedSource_ < static_cast<int>(sources_.size()) &&
+        sources_[static_cast<std::size_t>(selectedSource_)].hasConvertedResult) {
+      const auto& row = sources_[static_cast<std::size_t>(selectedSource_)];
+      result_ = row.convertedResult;
+      dacPreview_ = result_.dac;
+      candidates_ = result_.candidates;
+      selectedCandidate_ = row.convertedCandidateIndex;
+      rebuildCandidateTable();
+      if (selectedCandidate_ >= 0 && modeCombo_->currentIndex() == 1) {
+        selectCandidate(selectedCandidate_);
+      } else {
+        updateCharts();
+      }
+    }
+    const QString doneText = locText(
+        "smp2fm.auto.done",
+        {{"count", std::to_string(batchResults_.size())}, {"skipped", std::to_string(batchSkipped)}});
+    recommendationLabel_->setText(doneText);
+    editorHintLabel_->setText(doneText);
+    scheduleSongPreviewRefresh();
+    updateApplyState();
+    if (qEnvironmentVariableIsSet("AKSEQ_SMP2FM_UI_ACCEPT")) {
+      stopSongPreview();
+      stopPreview();
+      batchApplied_ = true;
+      applied_ = true;
+      accept();
+    }
     return;
   }
   if (!converted.ok) {
     recommendationLabel_->setText(locText("smp2fm.fit.error", {{"error", converted.error}}));
     editorHintLabel_->setText(locText("smp2fm.editor.hint.disabled"));
+    if (selectedSource_ >= 0 && selectedSource_ < static_cast<int>(sources_.size())) {
+      SourceRow& src = sources_[static_cast<std::size_t>(selectedSource_)];
+      if (!src.hasConvertedResult) {
+        src.status = RowStatus::Failed;
+        updateSourceRowVisuals(selectedSource_);
+      }
+    }
     updateCharts();
     updateApplyState();
     return;
@@ -2090,6 +2458,21 @@ void SampleToFmDialog::pollWorker() {
   analysis_ = converted.analysis;
   candidates_ = converted.candidates;
   selectedCandidate_ = converted.bestCandidate;
+  if (selectedSource_ >= 0 && selectedSource_ < static_cast<int>(sources_.size()) &&
+      selectedCandidate_ >= 0 && selectedCandidate_ < static_cast<int>(candidates_.size())) {
+    SourceRow& src = sources_[static_cast<std::size_t>(selectedSource_)];
+    const auto& best = candidates_[static_cast<std::size_t>(selectedCandidate_)];
+    src.status = RowStatus::Converted;
+    src.matchScore = best.score;
+    src.hasConvertedResult = true;
+    src.convertedResult = result_;
+    src.convertedCandidateIndex = selectedCandidate_;
+    src.convertedEntry.bankRow = src.bankRow;
+    src.convertedEntry.mode = akseq::codec::genesis::SampleToFmMode::FmRebuild;
+    src.convertedEntry.fmPatch = best.patch;
+    updateSourceRowVisuals(selectedSource_);
+    scheduleSongPreviewRefresh();
+  }
   rebuildCandidateTable();
   if (selectedCandidate_ >= 0) {
     selectCandidate(selectedCandidate_);
@@ -2106,6 +2489,7 @@ void SampleToFmDialog::pollWorker() {
 
 void SampleToFmDialog::previewSource() {
   if (sourceData_.pcm.empty()) return;
+  stopSongPreview();
   lastPreviewWasSource_ = true;
   const int fitKey = rootKeySpin_ != nullptr ? rootKeySpin_->value()
                                              : (sourceData_.rootKey >= 0 ? sourceData_.rootKey : 60);
@@ -2130,6 +2514,7 @@ void SampleToFmDialog::previewSource() {
 }
 
 void SampleToFmDialog::previewResult() {
+  stopSongPreview();
   const int fitKey = rootKeySpin_ != nullptr ? rootKeySpin_->value()
                                              : (sourceData_.rootKey >= 0 ? sourceData_.rootKey : 60);
   if (modeCombo_->currentIndex() == 0) {
@@ -2251,15 +2636,36 @@ void SampleToFmDialog::previewInstrument(const PreviewRequest& request) {
 }
 
 void SampleToFmDialog::applyAndAccept() {
-  if (workerRunning_ || sourceData_.pcm.empty()) return;
+  if (workerRunning_) return;
+  if (editDebounce_ != nullptr && editDebounce_->isActive()) {
+    editDebounce_->stop();
+    evaluateEditedPatchNow();
+  }
+  auto pendingEntries = collectPendingConversions();
+  if (pendingEntries.size() >= 2) {
+    stopSongPreview();
+    stopPreview();
+    batchResults_ = std::move(pendingEntries);
+    batchApplied_ = true;
+    applied_ = true;
+    accept();
+    return;
+  }
+  if (sourceData_.pcm.empty()) {
+    if (pendingEntries.size() == 1) {
+      stopSongPreview();
+      stopPreview();
+      batchResults_ = std::move(pendingEntries);
+      batchApplied_ = true;
+      applied_ = true;
+      accept();
+    }
+    return;
+  }
   if (modeCombo_->currentIndex() == 0) {
     if (!dacPreview_.ok) refreshDacPreview();
     if (!result_.ok || !result_.dac.ok) return;
   } else {
-    if (editDebounce_ != nullptr && editDebounce_->isActive()) {
-      editDebounce_->stop();
-      evaluateEditedPatchNow();
-    }
     if (selectedCandidate_ < 0 || selectedCandidate_ >= static_cast<int>(candidates_.size()) ||
         candidates_.empty()) {
       return;
@@ -2274,6 +2680,7 @@ void SampleToFmDialog::applyAndAccept() {
     if (!dacPreview_.ok) dacPreview_ = akseq::codec::genesis::convertSampleToYmDac(sourceData_, opts);
     result_.dac = dacPreview_;
   }
+  stopSongPreview();
   stopPreview();
   applied_ = true;
   accept();
@@ -2380,6 +2787,7 @@ void SampleToFmDialog::mouseReleaseEvent(QMouseEvent* event) {
 }
 
 void SampleToFmDialog::closeEvent(QCloseEvent* event) {
+  stopSongPreview();
   stopPreview();
   cancelAndJoinWorker();
   QDialog::closeEvent(event);
