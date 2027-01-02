@@ -306,7 +306,25 @@ struct Build {
         pushEvent(e);
     }
 
-    void pushRest(std::int32_t span) {
+    void pushRest(std::int32_t span, std::int32_t splitTick = -1) {
+        if (span <= 0) return;
+        if (splitTick > tick && splitTick < tick + span) {
+            const std::int32_t first = splitTick - tick;
+            pushRest(first, -1);
+            pushRest(span - first, -1);
+            return;
+        }
+        while (span > 192) {
+            Event e;
+            e.opcode = restOpcode(0);
+            e.category = Category::Rest;
+            e.mnemonic = "Rest";
+            e.tick = tick;
+            e.deltaTime = 192;
+            e.key = -1;
+            pushEvent(e);
+            span -= 192;
+        }
         const int byteIndex = nearestDeltaIndex(span);
         pushCueIfSpacingNeedsIt(span, byteIndex);
         Event e;
@@ -488,6 +506,9 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
 
         for (std::size_t sourceIndex = 0; sourceIndex < landed.tracks[t].events.size(); ++sourceIndex) {
             const Event& e = landed.tracks[t].events[sourceIndex];
+            if (e.tick > build.tick) {
+                build.pushRest(e.tick - build.tick, options.loopStartTick);
+            }
             build.sourceBinding = static_cast<std::uint32_t>(sourceIndex) + 1;
             // NOTE PARAMS first: they set the gate/velocity state the following notes read, and
             // the velocity rides the expression cell exactly as VGMTrans's volume/2 law does —
@@ -845,12 +866,6 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
         // them, placed in tick order once the whole track is known.
         build.flushBends();
         build.flushVolumeFades();
-        // THE TRACK'S ONE TERMINATOR, at its true end: a byte stream needs a single 0xA0 to stop the
-        // driver, and the raw Ends mid-track no longer supply one (see the End case above).
-        if (!out.tracks[t].events.empty() &&
-            out.tracks[t].events.back().category != Category::End) {
-            build.pushRaw(0xA0, Category::End, "End", {});
-        }
         for (const std::string& line : build.tally) result.tally.push_back(line);
         if (noteCurve && curveTunings > 0) {
             result.tally.push_back(
@@ -942,6 +957,17 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                 if (e.opcode == 0xC9) track.loopEnd = static_cast<std::uint32_t>(i);
             }
             track.loops = true;
+        }
+        // THE TRACK'S ONE TERMINATOR, placed AFTER any inserted 0xC9 LoopUntil so exported AKAO
+        // streams do not terminate before closing the loop pair.
+        if (!track.events.empty() && track.events.back().category != Category::End) {
+            Event endEv;
+            endEv.opcode = 0xA0;
+            endEv.category = Category::End;
+            endEv.mnemonic = "End";
+            endEv.tick = loopInTrack ? std::max(build.tick, options.loopEndTick) : build.tick;
+            if (loopInTrack) endEv.offset = static_cast<std::uint32_t>(track.events.size());
+            track.events.push_back(endEv);
         }
 
         track.endTick = build.tick;

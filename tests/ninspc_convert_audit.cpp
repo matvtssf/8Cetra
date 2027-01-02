@@ -1034,6 +1034,64 @@ void auditActrDrumPitch(const Loaded& opening, const Loaded& cart) {
 // ---------------------------------------------------------------------------------------------
 // The media: one song from each audited route + the sound-effect template.
 // ---------------------------------------------------------------------------------------------
+void auditSmwTrackAlignment(const Loaded& smw) {
+    std::printf("\n[12] SMW TRACK ALIGNMENT — silent N-SPC sections keep exact note ticks\n");
+    std::size_t totalNotes = 0;
+    std::size_t mismatched = 0;
+    for (std::size_t t = 0; t < smw.song.sequence.tracks.size() && t < smw.sequence.tracks.size(); ++t) {
+        std::vector<std::int32_t> srcTicks;
+        for (const Event& e : smw.song.sequence.tracks[t].events) {
+            if (e.category == Category::Note) srcTicks.push_back(e.tick);
+        }
+        std::vector<std::int32_t> dstTicks;
+        for (const Event& e : smw.sequence.tracks[t].events) {
+            if (e.category == Category::Note) dstTicks.push_back(e.tick);
+        }
+        totalNotes += srcTicks.size();
+        const std::size_t n = std::min(srcTicks.size(), dstTicks.size());
+        if (srcTicks.size() != dstTicks.size()) {
+            mismatched += srcTicks.size() > dstTicks.size()
+                              ? srcTicks.size() - dstTicks.size()
+                              : dstTicks.size() - srcTicks.size();
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            if (srcTicks[i] != dstTicks[i]) ++mismatched;
+        }
+    }
+    check(mismatched == 0 && totalNotes == 662,
+          "every SMW Title bridged note keeps its decoded tick (" +
+              std::to_string(totalNotes) + " notes, " + std::to_string(mismatched) + " mismatch(es))");
+
+    const auto noteTicksOf = [&](std::size_t trackIdx) {
+        std::vector<std::int32_t> ticks;
+        if (trackIdx < smw.sequence.tracks.size()) {
+            for (const Event& e : smw.sequence.tracks[trackIdx].events) {
+                if (e.category == Category::Note) ticks.push_back(e.tick);
+            }
+        }
+        return ticks;
+    };
+    const auto t2 = noteTicksOf(2);
+    check(!t2.empty() && t2.front() == 408,
+          "SMW Title track 2 (ch3) first bridged note starts at tick 408 (got " +
+              (t2.empty() ? std::string("none") : std::to_string(t2.front())) + ")");
+    const auto t4 = noteTicksOf(4);
+    bool t4ResumesAt4200 = false;
+    for (std::int32_t tick : t4) {
+        if (tick >= 4200) {
+            t4ResumesAt4200 = true;
+            break;
+        }
+    }
+    check(t4ResumesAt4200, "SMW Title track 4 (ch5) resumes at tick >= 4200");
+    const std::vector<std::int32_t> expectedT6{1152, 1248, 1344, 1440, 1536, 1632, 1728};
+    const auto t6 = noteTicksOf(6);
+    check(t6 == expectedT6,
+          "SMW Title track 6 (ch7) bridged notes sit at 1152..1728 (got " +
+              std::to_string(t6.size()) + " note(s), first=" +
+              (t6.empty() ? std::string("none") : std::to_string(t6.front())) + ")");
+}
+
 void auditSongs() {
     const std::string romA1 = std::string(AKSEQ_ACTRAISER_DIR) + "/1/ActRaiser (USA).sfc";
     const std::string romSmw = AKSEQ_SMW_ROM;
@@ -1078,6 +1136,7 @@ void auditSongs() {
     auditTempo(opening, smw);
     auditSfxTempo(romA1);
     auditLoop(opening, smw);
+    auditSmwTrackAlignment(smw);
     // The ActRaiser CTX fixtures exist too (the cartridge's own song), so a ROM-only build still
     // exercises the assembly path: both routes must agree on the melodic bank.
     check(countNotes(cart.sequence) == countNotes(opening.sequence),
