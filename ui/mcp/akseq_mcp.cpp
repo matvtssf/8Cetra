@@ -788,6 +788,49 @@ const ToolDef kToolsP2[] = {
      "Generalizes the patch-then-request experiment: apply byte patches to a copy, run a tool request "
      "against both sides, return both results and the diff. CANNOT: change engine behaviour, only bytes.",
      true},
+    {"akseq_list_drivers", kNoArgs,
+     "List all registered music system drivers with channel/ARAM budgets, plus the session's current "
+     "source and output drivers. CANNOT: report external plugins not registered in this build.",
+     false},
+    {"akseq_set_output_driver",
+     "{\"type\":\"object\",\"properties\":{\"driver\":{\"type\":\"string\"}},"
+     "\"required\":[\"driver\"],\"additionalProperties\":false}",
+     "Switch the session's output driver (e.g. genesis, segacd, genesis32x, segacd32x, ff7, ff6, smw, it) "
+     "through the real shell path with interactive modals suppressed. Returns driver state plus "
+     "has_converted_genesis and has_unbaked_fm flags.",
+     true},
+    {"akseq_sample_to_fm_analyze",
+     "{\"type\":\"object\",\"properties\":{\"row\":{\"type\":\"integer\"},\"target\":{\"type\":\"string\"}},"
+     "\"additionalProperties\":false}",
+     "Analyze one bank row (row >= 0) or all convertible sample rows (row omitted or -1) from the pristine "
+     "pre-conversion source bank for Samples-to-FM conversion, reporting detected timbre class, pitch, "
+     "attack transient ratio, square/noise metrics, recommended mode/destination, and existing conversion status.",
+     true},
+    {"akseq_sample_to_fm_convert",
+     "{\"type\":\"object\",\"properties\":{\"row\":{\"type\":\"integer\"},\"all\":{\"type\":\"boolean\"},"
+     "\"used_only\":{\"type\":\"boolean\"},\"target\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"},"
+     "\"destination\":{\"type\":\"string\"},\"timbre_hint\":{\"type\":\"string\"},"
+     "\"quality\":{\"type\":\"string\"},\"seed\":{\"type\":\"integer\"},\"apply\":{\"type\":\"boolean\"}},"
+     "\"additionalProperties\":false}",
+     "Convert one bank row or all convertible sample rows to Mega Drive FM/PSG/DAC (with optional target, "
+     "mode, destination, timbre_hint for LLM-assisted sound classification, quality, and seed). When apply "
+     "is true, commits to the session bank while preserving the original source bank for reconversion, "
+     "reloads Genesis playback, and live-swaps any active Genesis preview.",
+     true},
+    {"akseq_fm_to_sample_analyze",
+     "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"preset\":{\"type\":\"string\"}},"
+     "\"additionalProperties\":false}",
+     "Inspect FM/PSG instruments in the loaded Genesis-family bank and return the default FM-to-Sample "
+     "conversion plan (loop modes, detune handling, RAM budget, chord groups, root/played key ranges).",
+     true},
+    {"akseq_fm_to_sample_bake",
+     "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"preset\":{\"type\":\"string\"},"
+     "\"auto_fit_budget\":{\"type\":\"boolean\"},\"apply\":{\"type\":\"boolean\"}},"
+     "\"additionalProperties\":false}",
+     "Bake FM/PSG instruments in the loaded Genesis-family bank into sampled instruments for a non-FM "
+     "target (SNES/PS1/IT/etc.) using the chosen preset. When apply is true, installs the baked bank, "
+     "volume envelopes, and sequence automations and reloads playback on non-Genesis targets.",
+     true},
 };
 
 [[nodiscard]] std::size_t toolCountAll() {

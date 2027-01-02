@@ -511,6 +511,69 @@ int main(int argc, char** argv) {
           "akseq_screenshot refuses writing outside scratch/ or temp");
   }
 
+  // ---- [10] DRIVERS + SAMPLES-TO-FM + FM-TO-SAMPLES MCP WORKFLOW ----
+  {
+    const std::string drivers = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"akseq_list_drivers","arguments":{}}})"));
+    check(drivers.find("\"id\":\"genesis\"") != std::string::npos &&
+              drivers.find("\"id\":\"ff7\"") != std::string::npos,
+          "akseq_list_drivers exposes genesis and ff7");
+
+    const std::string toGen = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"akseq_set_output_driver","arguments":{"driver":"genesis"}}})"));
+    std::string outDrv;
+    bool hasConvBefore = true;
+    check(findString(toGen, "output_driver", &outDrv) && outDrv == "genesis",
+          "akseq_set_output_driver switches output driver to genesis", toGen.substr(0, 140));
+    check(findBool(toGen, "has_converted_genesis", &hasConvBefore) && !hasConvBefore,
+          "unconverted PS1 song on genesis reports has_converted_genesis=false");
+
+    const std::string s2fAnalyze = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"akseq_sample_to_fm_analyze","arguments":{"row":0,"target":"genesis"}}})"));
+    check(s2fAnalyze.find("\"detected_timbre\":\"") != std::string::npos &&
+              s2fAnalyze.find("\"recommended_mode\":\"") != std::string::npos,
+          "akseq_sample_to_fm_analyze returns timbre and recommended mode for row 0",
+          s2fAnalyze.substr(0, 180));
+
+    const std::string s2fConvert = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"akseq_sample_to_fm_convert","arguments":{"row":0,"mode":"fm","quality":"fast","timbre_hint":"bowed_string","apply":true}}})"));
+    long long convCount = 0;
+    bool appliedFlag = false;
+    bool hasConvAfter = false;
+    check(findNumber(s2fConvert, "converted", &convCount) && convCount == 1 &&
+              findBool(s2fConvert, "applied", &appliedFlag) && appliedFlag &&
+              findBool(s2fConvert, "has_converted_genesis", &hasConvAfter) && hasConvAfter,
+          "akseq_sample_to_fm_convert converts row 0 with timbre_hint and applies live",
+          s2fConvert.substr(0, 200));
+
+    // Reconvert check: pristine original source bank must stay analyzable after apply.
+    const std::string s2fReanalyze = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"akseq_sample_to_fm_analyze","arguments":{"row":0}}})"));
+    bool alreadyConv = false;
+    check(findBool(s2fReanalyze, "already_converted", &alreadyConv) && alreadyConv,
+          "akseq_sample_to_fm_analyze keeps pristine source bank after conversion for reconvert");
+
+    const std::string f2sAnalyze = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"name":"akseq_fm_to_sample_analyze","arguments":{"target":"ff7","preset":"ps1_spu_quality"}}})"));
+    check(f2sAnalyze.find("\"source_kind\":\"fm\"") != std::string::npos &&
+              f2sAnalyze.find("\"loop_mode\":\"") != std::string::npos,
+          "akseq_fm_to_sample_analyze plans FM row 0 for PS1 SPU bake", f2sAnalyze.substr(0, 180));
+
+    const std::string f2sBake = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":106,"method":"tools/call","params":{"name":"akseq_fm_to_sample_bake","arguments":{"target":"ff7","preset":"ps1_spu_quality","apply":true}}})"));
+    long long bakedRows = 0;
+    long long spuBytes = 0;
+    bool bakeApplied = false;
+    check(findNumber(f2sBake, "baked_fm_rows", &bakedRows) && bakedRows >= 1 &&
+              findNumber(f2sBake, "total_spu_bytes", &spuBytes) && spuBytes > 0 &&
+              findBool(f2sBake, "applied", &bakeApplied) && bakeApplied,
+          "akseq_fm_to_sample_bake bakes FM voice to SPU-ADPCM and applies",
+          f2sBake.substr(0, 200));
+
+    (void)akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":107,"method":"tools/call","params":{"name":"akseq_set_output_driver","arguments":{"driver":"ff7"}}})");
+  }
+
   seam->setTraceEnabled(false);
   delete seam;
 

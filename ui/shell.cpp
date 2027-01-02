@@ -51024,6 +51024,12 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
     if (name == "akseq_analyze") return invokeAnalyze(args, out, error);
     if (name == "akseq_oracle_trace") return invokeOracleTrace(args, out, error);
     if (name == "akseq_run_gate") return invokeRunGate(args, out, error);
+    if (name == "akseq_list_drivers") return invokeListDrivers(out);
+    if (name == "akseq_set_output_driver") return invokeSetOutputDriver(args, out, error);
+    if (name == "akseq_sample_to_fm_analyze") return invokeSampleToFmAnalyze(args, out, error);
+    if (name == "akseq_sample_to_fm_convert") return invokeSampleToFmConvert(args, out, error);
+    if (name == "akseq_fm_to_sample_analyze") return invokeFmToSampleAnalyze(args, out, error);
+    if (name == "akseq_fm_to_sample_bake") return invokeFmToSampleBake(args, out, error);
     *error = "'" + name +
              "' is declared but not implemented in this build (docs/47 §6 — the P1 and P2 surface ships "
              "first; see the tool's own description for what it will do)";
@@ -51113,6 +51119,708 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
     }
     o += "}";
     *out = o;
+  }
+
+  // ---- akseq_list_drivers / akseq_set_output_driver ------------------------------------------------
+
+  bool invokeListDrivers(std::string* out) const {
+    std::string o = "{";
+    o += "\"source_driver\":\"" + jsonEscapeLocal(w_->driverId_) + "\",";
+    o += "\"output_driver\":\"" + jsonEscapeLocal(w_->currentDriverId_) + "\",";
+    o += "\"has_song\":" + std::string(w_->hasSong() ? "true" : "false") + ",";
+    o += "\"drivers\":[";
+    bool first = true;
+    for (const akseq::config::MusicSystemDriver& d : akseq::config::drivers()) {
+      if (!first) o += ",";
+      first = false;
+      const bool hasWriter = akseq::driver::outputDriverById(std::string(d.id)) != nullptr;
+      o += "{\"id\":\"" + jsonEscapeLocal(std::string(d.id)) + "\",";
+      o += "\"title\":\"" + jsonEscapeLocal(akseq::loc::tr(d.title)) + "\",";
+      o += "\"channels\":" + std::to_string(d.budget.channels) + ",";
+      o += "\"aram_bytes\":" + std::to_string(d.budget.aramBytes) + ",";
+      o += "\"output_supported\":" + std::string(hasWriter ? "true" : "false") + "}";
+    }
+    o += "]}";
+    *out = o;
+    return true;
+  }
+
+  bool invokeSetOutputDriver(const std::string& args, std::string* out, std::string* error) {
+    std::string driverId;
+    if (!argStr2(args, "driver", &driverId) || driverId.empty()) {
+      *error = "driver id is required";
+      return false;
+    }
+    if (akseq::config::driverById(driverId) == nullptr) {
+      *error = "unknown driver id '" + driverId + "' (call akseq_list_drivers for valid ids)";
+      return false;
+    }
+    const bool prevSuppress = w_->suppressModals_;
+    w_->suppressModals_ = true;
+    const std::string applied = w_->setOutputDriverForCheck(QString::fromStdString(driverId));
+    w_->suppressModals_ = prevSuppress;
+    const akseq::play::AkaoBank* activeBank =
+        (w_->loadedSourceBank_ != nullptr && !w_->loadedSourceBank_->empty())
+            ? w_->loadedSourceBank_.get()
+            : w_->playback_.bank();
+    const bool hasUnbakedFm =
+        activeBank != nullptr && akseq::codec::genesis::hasUnbakedGenesisFm(*activeBank);
+    std::string o = "{";
+    o += "\"requested\":\"" + jsonEscapeLocal(driverId) + "\",";
+    o += "\"source_driver\":\"" + jsonEscapeLocal(w_->driverId_) + "\",";
+    o += "\"output_driver\":\"" + jsonEscapeLocal(w_->currentDriverId_) + "\",";
+    o += "\"applied\":\"" + jsonEscapeLocal(applied) + "\",";
+    o += "\"has_converted_genesis\":" +
+         std::string(w_->hasConvertedGenesisInstruments() ? "true" : "false") + ",";
+    o += "\"has_unbaked_fm\":" + std::string(hasUnbakedFm ? "true" : "false");
+    o += "}";
+    *out = o;
+    return true;
+  }
+
+  // ---- akseq_sample_to_fm_analyze / akseq_sample_to_fm_convert -------------------------------------
+
+  [[nodiscard]] std::shared_ptr<const akseq::play::AkaoBank> pristineSampleSourceBank() const {
+    const bool havePristineOriginal =
+        w_->originalSampleSourceBank_ != nullptr && !w_->originalSampleSourceBank_->empty() &&
+        w_->sampleToFmConvertedBank_ == w_->loadedSourceBank_ &&
+        w_->originalSampleSourceSongPath_ == w_->songPath_ &&
+        w_->originalSampleSourceDriverId_ == w_->driverId_;
+    if (havePristineOriginal) return w_->originalSampleSourceBank_;
+    if (w_->loadedSourceBank_ != nullptr && !w_->loadedSourceBank_->empty()) {
+      return w_->loadedSourceBank_;
+    }
+    if (w_->playback_.sharedBank() != nullptr && !w_->playback_.sharedBank()->empty()) {
+      return w_->playback_.sharedBank();
+    }
+    return nullptr;
+  }
+
+  [[nodiscard]] bool extractSampleToFmSourceForRow(const akseq::play::AkaoBank& bank,
+                                                   std::size_t rowIdx,
+                                                   akseq::codec::genesis::SampleToFmSource* out,
+                                                   std::string* outName = nullptr) const {
+    if (out == nullptr || rowIdx >= bank.articulationCount()) return false;
+    akseq::codec::genesis::SampleToFmSource src;
+    const akseq::play::AkaoArticulation& art = bank.articulations[rowIdx];
+    if (outName != nullptr) {
+      *outName = "Instrument " + std::to_string(rowIdx);
+    }
+    src.adsrFields = art.adsrFields;
+    src.hasAdsr = true;
+    if (rowIdx < bank.sourcePcm.size() && !bank.sourcePcm[rowIdx].pcm.empty()) {
+      const auto& sp = bank.sourcePcm[rowIdx];
+      src.pcm = sp.pcm;
+      src.sampleRate = sp.sampleRate > 0 ? sp.sampleRate : (art.storedRateHz > 0 ? art.storedRateHz : 44100u);
+      src.rootKey = sp.rootKey >= 0 ? sp.rootKey : art.unityKey;
+      src.fineTuneCents = sp.rootKey >= 0 ? sp.tuneCents : (art.fineTuneCents + sp.tuneCents);
+      src.looped = sp.looped;
+      src.loopStart = sp.loopStart;
+      src.loopEnd = sp.loopEnd;
+      *out = std::move(src);
+      return true;
+    }
+    const std::vector<std::uint8_t>& img =
+        !w_->sourceSpcBytes_.empty() ? w_->sourceSpcBytes_ : w_->flattened_;
+    if (!img.empty() && art.sourceBrrOffset > 0 && art.sourceBrrBytes >= 18 &&
+        static_cast<std::uint64_t>(art.sourceBrrOffset) + art.sourceBrrBytes <= img.size()) {
+      const auto brr = akseq::play::decodeBrr(
+          std::span<const std::uint8_t>(img.data() + art.sourceBrrOffset, art.sourceBrrBytes));
+      if (!brr.pcm.empty()) {
+        const akseq::play::RateTuningShift rateShift = akseq::play::rateTuningShift(
+            art.storedRateHz > 0 ? static_cast<double>(art.storedRateHz) : 44100.0);
+        src.pcm = brr.pcm;
+        src.sampleRate = 32000;
+        src.rootKey = art.unityKey + rateShift.semitones;
+        src.fineTuneCents = art.fineTuneCents - rateShift.cents - art.loopPitchCorrectionCents;
+        while (src.fineTuneCents > 50) { src.fineTuneCents -= 100; --src.rootKey; }
+        while (src.fineTuneCents < -50) { src.fineTuneCents += 100; ++src.rootKey; }
+        src.looped = brr.looped && brr.pcm.size() > 16;
+        src.loopStart = 0;
+        src.loopEnd = static_cast<std::uint32_t>(brr.pcm.size());
+        if (src.looped) {
+          std::uint32_t loopByte = 0;
+          if (art.sourceBrrLoop > 0 && art.sourceBrrLoop < art.sourceBrrBytes) {
+            loopByte = art.sourceBrrLoop;
+          } else if (art.sourceBrrLoop >= art.sourceBrrOffset &&
+                     art.sourceBrrLoop < art.sourceBrrOffset + art.sourceBrrBytes) {
+            loopByte = art.sourceBrrLoop - art.sourceBrrOffset;
+          }
+          const std::size_t loopSample = static_cast<std::size_t>(loopByte / 9u) * 16u;
+          src.loopStart = static_cast<std::uint32_t>(
+              std::min(loopSample, brr.pcm.size() > 16 ? brr.pcm.size() - 16 : std::size_t{0}));
+        }
+        *out = std::move(src);
+        return true;
+      }
+    }
+    if (bank.sourceDriverId.empty() || akseq::codec::genesis::isPsxDriverId(bank.sourceDriverId)) {
+      akseq::sf2::Sf2PcmSample decoded;
+      if (akseq::sf2::decodeBankArticulationPcm(bank, rowIdx, &decoded) && !decoded.pcm.empty()) {
+        src.pcm = std::move(decoded.pcm);
+        src.sampleRate = decoded.sampleRate > 0 ? static_cast<unsigned>(decoded.sampleRate)
+                                                : (art.storedRateHz > 0 ? art.storedRateHz : 44100u);
+        src.rootKey = decoded.unityKey;
+        src.fineTuneCents = decoded.fineTuneCents;
+        src.looped = decoded.loopRepeat;
+        src.loopStart = decoded.loopStart;
+        src.loopEnd = decoded.loopEnd;
+        *out = std::move(src);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] static akseq::codec::genesis::SampleToFmTarget parseSampleToFmTarget(
+      const std::string& s, const std::string& fallbackDriver) {
+    const std::string& id = s.empty() ? fallbackDriver : s;
+    if (id == "segacd" || id == "megadrive_segacd") {
+      return akseq::codec::genesis::SampleToFmTarget::MegaDriveSegaCd;
+    }
+    if (id == "genesis32x" || id == "32x" || id == "megadrive_32x") {
+      return akseq::codec::genesis::SampleToFmTarget::MegaDrive32X;
+    }
+    if (id == "segacd32x" || id == "megadrive_segacd_32x") {
+      return akseq::codec::genesis::SampleToFmTarget::MegaDriveSegaCd32X;
+    }
+    return akseq::codec::genesis::SampleToFmTarget::MegaDrive;
+  }
+
+  [[nodiscard]] static akseq::codec::genesis::SampleTimbreClass parseTimbreHint(const std::string& s) {
+    using akseq::codec::genesis::SampleTimbreClass;
+    if (s == "generic_melodic") return SampleTimbreClass::GenericMelodic;
+    if (s == "percussive_melodic" || s == "mallet" || s == "timpani" || s == "marimba") {
+      return SampleTimbreClass::PercussiveMelodic;
+    }
+    if (s == "bowed_string" || s == "string" || s == "strings") return SampleTimbreClass::BowedString;
+    if (s == "brass_wind" || s == "brass" || s == "wind") return SampleTimbreClass::BrassWind;
+    if (s == "plucked_key" || s == "plucked" || s == "piano" || s == "guitar") {
+      return SampleTimbreClass::PluckedKey;
+    }
+    if (s == "organ_pad" || s == "organ" || s == "pad") return SampleTimbreClass::OrganPad;
+    if (s == "square_synth" || s == "square") return SampleTimbreClass::SquareSynth;
+    if (s == "percussion_drum" || s == "drum" || s == "percussion") {
+      return SampleTimbreClass::PercussionDrum;
+    }
+    if (s == "noise_effect" || s == "noise" || s == "sfx") return SampleTimbreClass::NoiseEffect;
+    return SampleTimbreClass::Auto;
+  }
+
+  [[nodiscard]] static const char* sampleToFmModeToken(akseq::codec::genesis::SampleToFmMode m) {
+    switch (m) {
+      case akseq::codec::genesis::SampleToFmMode::DacCopy: return "dac";
+      case akseq::codec::genesis::SampleToFmMode::FmRebuild: return "fm";
+      case akseq::codec::genesis::SampleToFmMode::PsgTone: return "psg_tone";
+      case akseq::codec::genesis::SampleToFmMode::PsgNoise: return "psg_noise";
+    }
+    return "fm";
+  }
+
+  [[nodiscard]] static const char* genesisVoiceKindToken(akseq::config::GenesisVoiceKind k) {
+    switch (k) {
+      case akseq::config::GenesisVoiceKind::Fm: return "fm";
+      case akseq::config::GenesisVoiceKind::PsgTone: return "psg_tone";
+      case akseq::config::GenesisVoiceKind::PsgNoise: return "psg_noise";
+      case akseq::config::GenesisVoiceKind::Dac: return "dac";
+      case akseq::config::GenesisVoiceKind::Rf5c164: return "segacd_pcm";
+      case akseq::config::GenesisVoiceKind::Pwm: return "32x_pwm";
+      case akseq::config::GenesisVoiceKind::Cda: return "cda";
+    }
+    return "unknown";
+  }
+
+  bool invokeSampleToFmAnalyze(const std::string& args, std::string* out, std::string* error) const {
+    if (!w_->hasSong()) {
+      *error = "no song is loaded";
+      return false;
+    }
+    const auto baseBank = pristineSampleSourceBank();
+    if (baseBank == nullptr || baseBank->empty()) {
+      *error = "the loaded song has no sample bank to analyze";
+      return false;
+    }
+    double rowNum = -1.0;
+    const bool hasRow = argNum2(args, "row", &rowNum) && rowNum >= 0.0;
+    std::string targetStr;
+    (void)argStr2(args, "target", &targetStr);
+    akseq::codec::genesis::SampleToFmOptions opts;
+    opts.target = parseSampleToFmTarget(targetStr, w_->currentDriverId_);
+
+    const std::vector<int> usedVec = w_->usedSampleIdsForSong();
+    const std::set<int> usedSet(usedVec.begin(), usedVec.end());
+    const akseq::play::AkaoBank* currentBank = w_->loadedSourceBank_.get();
+
+    const std::size_t startRow = hasRow ? static_cast<std::size_t>(rowNum) : 0u;
+    const std::size_t endRow = hasRow ? std::min(startRow + 1u, baseBank->articulationCount())
+                                      : baseBank->articulationCount();
+    if (hasRow && startRow >= baseBank->articulationCount()) {
+      *error = "row " + std::to_string(startRow) + " out of range (bank has " +
+               std::to_string(baseBank->articulationCount()) + " rows)";
+      return false;
+    }
+
+    std::string o = "{";
+    o += "\"target\":\"" + jsonEscapeLocal(akseq::codec::genesis::sampleToFmTargetName(opts.target)) + "\",";
+    o += "\"has_converted_genesis\":" +
+         std::string(w_->hasConvertedGenesisInstruments() ? "true" : "false") + ",";
+    o += "\"total_articulations\":" + std::to_string(baseBank->articulationCount()) + ",";
+    o += "\"used_rows\":[";
+    for (std::size_t i = 0; i < usedVec.size(); ++i) {
+      if (i > 0) o += ",";
+      o += std::to_string(usedVec[i]);
+    }
+    o += "],\"rows\":[";
+    bool first = true;
+    for (std::size_t r = startRow; r < endRow; ++r) {
+      akseq::codec::genesis::SampleToFmSource src;
+      std::string rowName;
+      if (!extractSampleToFmSourceForRow(*baseBank, r, &src, &rowName)) continue;
+      const akseq::codec::genesis::SampleToFmAnalysis an =
+          akseq::codec::genesis::analyzeSampleToFm(src, opts);
+      bool alreadyConverted = false;
+      std::string existingKind = "none";
+      if (currentBank != nullptr && r < currentBank->genesisPatches.size()) {
+        const auto& v = currentBank->genesisPatches[r];
+        if ((v.kind == akseq::config::GenesisVoiceKind::Fm && v.hasFm) ||
+            v.kind == akseq::config::GenesisVoiceKind::PsgTone ||
+            v.kind == akseq::config::GenesisVoiceKind::PsgNoise ||
+            v.kind == akseq::config::GenesisVoiceKind::Dac ||
+            v.kind == akseq::config::GenesisVoiceKind::Rf5c164 ||
+            v.kind == akseq::config::GenesisVoiceKind::Pwm) {
+          alreadyConverted = true;
+          existingKind = genesisVoiceKindToken(v.kind);
+        }
+      }
+      if (!first) o += ",";
+      first = false;
+      o += "{\"row\":" + std::to_string(r) + ",";
+      o += "\"name\":\"" + jsonEscapeLocal(rowName) + "\",";
+      o += "\"used_in_song\":" + std::string(usedSet.count(static_cast<int>(r)) != 0 ? "true" : "false") + ",";
+      o += "\"already_converted\":" + std::string(alreadyConverted ? "true" : "false") + ",";
+      o += "\"existing_kind\":\"" + existingKind + "\",";
+      o += "\"frames\":" + std::to_string(src.pcm.size()) + ",";
+      o += "\"sample_rate\":" + std::to_string(src.sampleRate) + ",";
+      o += "\"root_key\":" + std::to_string(src.rootKey) + ",";
+      o += "\"fundamental_hz\":" + std::to_string(an.fundamentalHz) + ",";
+      o += "\"noise_ratio\":" + std::to_string(an.noiseRatio) + ",";
+      o += "\"square_score\":" + std::to_string(an.squareScore) + ",";
+      o += "\"attack_ms\":" + std::to_string(an.attackMs) + ",";
+      o += "\"attack_transient_ratio\":" + std::to_string(an.attackTransientRatio) + ",";
+      o += "\"detected_timbre\":\"" +
+           jsonEscapeLocal(akseq::codec::genesis::sampleTimbreClassName(an.detectedTimbre)) + "\",";
+      o += "\"recommended_mode\":\"" + std::string(sampleToFmModeToken(an.recommendedMode)) + "\",";
+      o += "\"recommended_destination\":\"" +
+           jsonEscapeLocal(akseq::codec::genesis::sampleToFmDestinationName(an.recommendedDestination)) + "\",";
+      o += "\"summary\":\"" + jsonEscapeLocal(an.summary) + "\"}";
+    }
+    o += "]}";
+    *out = o;
+    return true;
+  }
+
+  bool invokeSampleToFmConvert(const std::string& args, std::string* out, std::string* error) {
+    if (!w_->hasSong()) {
+      *error = "no song is loaded";
+      return false;
+    }
+    const auto baseBank = pristineSampleSourceBank();
+    if (baseBank == nullptr || baseBank->empty()) {
+      *error = "the loaded song has no sample bank to convert";
+      return false;
+    }
+    double rowNum = -1.0;
+    const bool hasRow = argNum2(args, "row", &rowNum) && rowNum >= 0.0;
+    bool allRows = !hasRow;
+    (void)argBool2(args, "all", &allRows);
+    if (hasRow && !allRows) allRows = false;
+    bool usedOnly = false;
+    (void)argBool2(args, "used_only", &usedOnly);
+    bool apply = false;
+    (void)argBool2(args, "apply", &apply);
+
+    std::string targetStr;
+    std::string modeStr;
+    std::string destStr;
+    std::string timbreStr;
+    std::string qualityStr;
+    (void)argStr2(args, "target", &targetStr);
+    (void)argStr2(args, "mode", &modeStr);
+    (void)argStr2(args, "destination", &destStr);
+    (void)argStr2(args, "timbre_hint", &timbreStr);
+    (void)argStr2(args, "quality", &qualityStr);
+    double seedNum = 0.0;
+    (void)argNum2(args, "seed", &seedNum);
+
+    akseq::codec::genesis::SampleToFmOptions baseOpts;
+    baseOpts.target = parseSampleToFmTarget(targetStr, w_->currentDriverId_);
+    baseOpts.timbreHint = parseTimbreHint(timbreStr);
+    if (seedNum > 0.0) {
+      baseOpts.dacSeed = 0x2612u + static_cast<std::uint32_t>(seedNum) * 7919u;
+    }
+    if (qualityStr == "thorough") {
+      baseOpts.screenCandidates = 40;
+      baseOpts.refineRounds = 3;
+      baseOpts.refineBudget = 44;
+    } else if (qualityStr == "balanced") {
+      baseOpts.screenCandidates = 24;
+      baseOpts.refineRounds = 2;
+      baseOpts.refineBudget = 28;
+    } else if (qualityStr == "fast" || allRows) {
+      baseOpts.screenCandidates = 10;
+      baseOpts.refineRounds = 1;
+      baseOpts.refineBudget = 12;
+    } else {
+      baseOpts.screenCandidates = 24;
+      baseOpts.refineRounds = 2;
+      baseOpts.refineBudget = 28;
+    }
+
+    const std::vector<int> usedVec = w_->usedSampleIdsForSong();
+    const std::set<int> usedSet(usedVec.begin(), usedVec.end());
+
+    std::vector<std::size_t> targetRows;
+    if (hasRow && !allRows) {
+      const std::size_t r = static_cast<std::size_t>(rowNum);
+      if (r >= baseBank->articulationCount()) {
+        *error = "row " + std::to_string(r) + " out of range";
+        return false;
+      }
+      targetRows.push_back(r);
+    } else {
+      for (std::size_t r = 0; r < baseBank->articulationCount(); ++r) {
+        if (usedOnly && !usedSet.empty() && usedSet.count(static_cast<int>(r)) == 0) continue;
+        targetRows.push_back(r);
+      }
+    }
+
+    std::vector<akseq::codec::genesis::SampleToFmBatchEntry> batch;
+    std::string rowsJson = "[";
+    bool first = true;
+    int skipped = 0;
+    for (std::size_t r : targetRows) {
+      akseq::codec::genesis::SampleToFmSource src;
+      std::string rowName;
+      if (!extractSampleToFmSourceForRow(*baseBank, r, &src, &rowName)) {
+        ++skipped;
+        continue;
+      }
+      akseq::codec::genesis::SampleToFmOptions opts = baseOpts;
+      const akseq::codec::genesis::SampleToFmAnalysis an =
+          akseq::codec::genesis::analyzeSampleToFm(src, opts);
+      if (modeStr == "fm") {
+        opts.mode = akseq::codec::genesis::SampleToFmMode::FmRebuild;
+      } else if (modeStr == "dac") {
+        opts.mode = akseq::codec::genesis::SampleToFmMode::DacCopy;
+      } else if (modeStr == "psg_tone") {
+        opts.mode = akseq::codec::genesis::SampleToFmMode::PsgTone;
+      } else if (modeStr == "psg_noise") {
+        opts.mode = akseq::codec::genesis::SampleToFmMode::PsgNoise;
+      } else {
+        opts.mode = an.recommendedMode;
+      }
+      if (destStr == "segacd_pcm") {
+        opts.destination = akseq::codec::genesis::SampleToFmDestination::SegaCdRf5c164;
+      } else if (destStr == "x32_pwm" || destStr == "32x_pwm") {
+        opts.destination = akseq::codec::genesis::SampleToFmDestination::Pwm32x;
+      } else if (destStr == "ym_dac") {
+        opts.destination = akseq::codec::genesis::SampleToFmDestination::Ym2612Dac;
+      } else {
+        opts.destination = an.recommendedDestination;
+      }
+
+      const akseq::codec::genesis::SampleToFmResult res =
+          akseq::codec::genesis::convertSampleToFm(src, opts);
+      if (!res.ok) {
+        ++skipped;
+        continue;
+      }
+      akseq::codec::genesis::SampleToFmBatchEntry entry;
+      entry.bankRow = r;
+      entry.mode = opts.mode;
+      double score = 0.0;
+      int alg = -1;
+      int fb = -1;
+      if (opts.mode == akseq::codec::genesis::SampleToFmMode::FmRebuild) {
+        if (res.candidates.empty()) {
+          ++skipped;
+          continue;
+        }
+        entry.fmPatch = res.candidates.front().patch;
+        score = res.candidates.front().score;
+        alg = entry.fmPatch.algorithm;
+        fb = entry.fmPatch.feedback;
+      } else if (opts.mode == akseq::codec::genesis::SampleToFmMode::PsgTone ||
+                 opts.mode == akseq::codec::genesis::SampleToFmMode::PsgNoise) {
+        entry.psgPatch = res.psg.patch;
+        score = res.psg.score;
+      } else {
+        entry.dac = res.dac;
+        score = 1.0;
+      }
+      batch.push_back(entry);
+
+      if (!first) rowsJson += ",";
+      first = false;
+      rowsJson += "{\"row\":" + std::to_string(r) + ",";
+      rowsJson += "\"name\":\"" + jsonEscapeLocal(rowName) + "\",";
+      rowsJson += "\"mode\":\"" + std::string(sampleToFmModeToken(opts.mode)) + "\",";
+      rowsJson += "\"destination\":\"" +
+                  jsonEscapeLocal(akseq::codec::genesis::sampleToFmDestinationName(opts.destination)) + "\",";
+      rowsJson += "\"detected_timbre\":\"" +
+                  jsonEscapeLocal(akseq::codec::genesis::sampleTimbreClassName(res.analysis.detectedTimbre)) + "\",";
+      rowsJson += "\"overall_score\":" + std::to_string(score);
+      if (alg >= 0) {
+        rowsJson += ",\"algorithm\":" + std::to_string(alg) + ",\"feedback\":" + std::to_string(fb);
+      }
+      rowsJson += "}";
+    }
+    rowsJson += "]";
+
+    bool appliedOk = false;
+    if (apply && !batch.empty()) {
+      auto updatedBank = std::make_shared<akseq::play::AkaoBank>(
+          w_->loadedSourceBank_ != nullptr && !w_->loadedSourceBank_->empty()
+              ? *w_->loadedSourceBank_
+              : *baseBank);
+      std::string applyErr;
+      if (!akseq::codec::genesis::applySampleToFmBatchToBank(*updatedBank, batch, &applyErr)) {
+        *error = "apply failed: " + applyErr;
+        return false;
+      }
+      const bool alreadyTracked =
+          w_->originalSampleSourceBank_ != nullptr &&
+          w_->sampleToFmConvertedBank_ == w_->loadedSourceBank_ &&
+          w_->originalSampleSourceSongPath_ == w_->songPath_ &&
+          w_->originalSampleSourceDriverId_ == w_->driverId_;
+      if (!alreadyTracked) {
+        w_->originalSampleSourceBank_ = baseBank;
+        w_->originalSampleSourceSongPath_ = w_->songPath_;
+        w_->originalSampleSourceDriverId_ = w_->driverId_;
+      }
+      w_->sampleToFmConvertedBank_ = updatedBank;
+      w_->loadedSourceBank_ = updatedBank;
+      w_->sessionHubAttempted_ = false;
+      w_->sessionHubScore_ = {};
+      const bool genesisFamilyTarget =
+          w_->currentDriverId_ == "genesis" || w_->currentDriverId_ == "segacd" ||
+          w_->currentDriverId_ == "genesis32x" || w_->currentDriverId_ == "segacd32x";
+      if (genesisFamilyTarget) {
+        std::string loadErr;
+        if (!w_->playback_.load(w_->seq_, w_->flattened_, w_->loadedPlaybackSeconds_,
+                                w_->loadedFadeSeconds_, &loadErr, updatedBank,
+                                "Sample-to-FM converted bank (MCP)")) {
+          *error = "playback reload failed: " + loadErr;
+          return false;
+        }
+        w_->clearAudioAlert();
+        w_->applyMixer();
+        w_->applyMuteSolo();
+      }
+      (void)w_->playback_.updateSandboxGenesisBankLive(updatedBank);
+      w_->refreshFromModel();
+      w_->refreshSongPanel();
+      w_->refreshEditActions();
+      appliedOk = true;
+    }
+
+    std::string o = "{";
+    o += "\"converted\":" + std::to_string(batch.size()) + ",";
+    o += "\"skipped\":" + std::to_string(skipped) + ",";
+    o += "\"applied\":" + std::string(appliedOk ? "true" : "false") + ",";
+    o += "\"has_converted_genesis\":" +
+         std::string(w_->hasConvertedGenesisInstruments() ? "true" : "false") + ",";
+    o += "\"rows\":" + rowsJson + "}";
+    *out = o;
+    return true;
+  }
+
+  // ---- akseq_fm_to_sample_analyze / akseq_fm_to_sample_bake ----------------------------------------
+
+  [[nodiscard]] static akseq::codec::genesis::FmConversionPreset parseFmPreset(
+      const std::string& s, const std::string& target) {
+    using akseq::codec::genesis::FmConversionPreset;
+    if (s == "snes_aram_saver") return FmConversionPreset::SnesAramSaver;
+    if (s == "snes_balanced") return FmConversionPreset::SnesBalanced;
+    if (s == "ps1_spu_quality") return FmConversionPreset::Ps1SpuQuality;
+    if (s == "high_quality_it") return FmConversionPreset::HighQualityIt;
+    if (target == "it") return FmConversionPreset::HighQualityIt;
+    if (target == "ff7" || target == "ff8" || target == "ff9" || target == "cc" ||
+        target == "psx") {
+      return FmConversionPreset::Ps1SpuQuality;
+    }
+    return FmConversionPreset::SnesBalanced;
+  }
+
+  [[nodiscard]] static const char* fmLoopModeToken(akseq::codec::genesis::FmLoopMode m) {
+    using akseq::codec::genesis::FmLoopMode;
+    switch (m) {
+      case FmLoopMode::TrimmedSingleCycle: return "trimmed_single_cycle";
+      case FmLoopMode::AttackPlusShortLoop: return "attack_plus_short_loop";
+      case FmLoopMode::PhaseCycleLoop: return "phase_cycle_loop";
+      case FmLoopMode::ShortLoopWithPhaseEnvelope: return "short_loop_with_phase_envelope";
+      case FmLoopMode::OneShot: return "one_shot";
+    }
+    return "unknown";
+  }
+
+  [[nodiscard]] static const char* fmSourceKindToken(
+      akseq::codec::genesis::GenesisInstrumentSourceKind k) {
+    using akseq::codec::genesis::GenesisInstrumentSourceKind;
+    switch (k) {
+      case GenesisInstrumentSourceKind::Fm: return "fm";
+      case GenesisInstrumentSourceKind::PsgTone: return "psg_tone";
+      case GenesisInstrumentSourceKind::PsgNoise: return "psg_noise";
+    }
+    return "fm";
+  }
+
+  [[nodiscard]] std::shared_ptr<const akseq::play::AkaoBank> fmSourceBankForBake() const {
+    if (w_->loadedSourceBank_ != nullptr && !w_->loadedSourceBank_->empty() &&
+        !w_->loadedSourceBank_->genesisPatches.empty()) {
+      return w_->loadedSourceBank_;
+    }
+    if (w_->playback_.sharedBank() != nullptr && !w_->playback_.sharedBank()->empty() &&
+        !w_->playback_.sharedBank()->genesisPatches.empty()) {
+      return w_->playback_.sharedBank();
+    }
+    return nullptr;
+  }
+
+  bool invokeFmToSampleAnalyze(const std::string& args, std::string* out, std::string* error) const {
+    if (!w_->hasSong()) {
+      *error = "no song is loaded";
+      return false;
+    }
+    const auto fmSource = fmSourceBankForBake();
+    if (fmSource == nullptr) {
+      *error = "the loaded song has no Genesis FM/PSG instruments to analyze";
+      return false;
+    }
+    std::string target;
+    std::string presetStr;
+    (void)argStr2(args, "target", &target);
+    (void)argStr2(args, "preset", &presetStr);
+    if (target.empty()) {
+      const bool onGenesis =
+          w_->currentDriverId_ == "genesis" || w_->currentDriverId_ == "segacd" ||
+          w_->currentDriverId_ == "genesis32x" || w_->currentDriverId_ == "segacd32x";
+      target = onGenesis ? "snes" : w_->currentDriverId_;
+    }
+    const auto preset = parseFmPreset(presetStr, target);
+    const akseq::codec::genesis::GenesisBankBakePlan plan =
+        akseq::codec::genesis::buildDefaultFmBakePlan(*fmSource, &w_->seq_, target, preset);
+
+    std::string o = "{";
+    o += "\"target\":\"" + jsonEscapeLocal(plan.targetDriverId) + "\",";
+    o += "\"has_unbaked_fm\":" +
+         std::string(akseq::codec::genesis::hasUnbakedGenesisFm(*fmSource) ? "true" : "false") + ",";
+    o += "\"ram_budget_bytes\":" + std::to_string(plan.ramBudgetBytes) + ",";
+    o += "\"chord_groups\":" + std::to_string(plan.chordGroups.size()) + ",";
+    o += "\"items\":[";
+    for (std::size_t i = 0; i < plan.items.size(); ++i) {
+      const auto& item = plan.items[i];
+      if (i > 0) o += ",";
+      o += "{\"row\":" + std::to_string(item.rowIndex) + ",";
+      o += "\"name\":\"" + jsonEscapeLocal(item.name) + "\",";
+      o += "\"source_kind\":\"" + std::string(fmSourceKindToken(item.sourceKind)) + "\",";
+      o += "\"algorithm\":" + std::to_string(item.analysis.algorithm) + ",";
+      o += "\"carrier_count\":" + std::to_string(item.analysis.carrierCount) + ",";
+      o += "\"is_percussive\":" + std::string(item.analysis.isPercussive ? "true" : "false") + ",";
+      o += "\"has_detune\":" + std::string(item.analysis.hasDetune ? "true" : "false") + ",";
+      o += "\"loop_mode\":\"" + std::string(fmLoopModeToken(item.options.loopMode)) + "\",";
+      o += "\"suggested_root_key\":" + std::to_string(item.suggestedRootKey) + ",";
+      o += "\"min_key\":" + std::to_string(item.minPlayedKey) + ",";
+      o += "\"max_key\":" + std::to_string(item.maxPlayedKey) + ",";
+      o += "\"sample_rate\":" + std::to_string(item.options.sampleRate) + "}";
+    }
+    o += "]}";
+    *out = o;
+    return true;
+  }
+
+  bool invokeFmToSampleBake(const std::string& args, std::string* out, std::string* error) {
+    if (!w_->hasSong()) {
+      *error = "no song is loaded";
+      return false;
+    }
+    const auto fmSource = fmSourceBankForBake();
+    if (fmSource == nullptr) {
+      *error = "the loaded song has no Genesis FM/PSG instruments to bake";
+      return false;
+    }
+    std::string target;
+    std::string presetStr;
+    (void)argStr2(args, "target", &target);
+    (void)argStr2(args, "preset", &presetStr);
+    bool autoFitBudget = false;
+    bool apply = false;
+    (void)argBool2(args, "auto_fit_budget", &autoFitBudget);
+    (void)argBool2(args, "apply", &apply);
+    if (target.empty()) {
+      const bool onGenesis =
+          w_->currentDriverId_ == "genesis" || w_->currentDriverId_ == "segacd" ||
+          w_->currentDriverId_ == "genesis32x" || w_->currentDriverId_ == "segacd32x";
+      target = onGenesis ? "snes" : w_->currentDriverId_;
+    }
+    const auto preset = parseFmPreset(presetStr, target);
+    akseq::codec::genesis::GenesisBankBakePlan plan =
+        akseq::codec::genesis::buildDefaultFmBakePlan(*fmSource, &w_->seq_, target, preset);
+    if (autoFitBudget && plan.ramBudgetBytes > 0) {
+      (void)akseq::codec::genesis::autoFitFmBakePlanToBudget(*fmSource, plan);
+    }
+    auto baked = akseq::codec::genesis::bakeGenesisBankWithPlan(*fmSource, plan);
+    if (!baked.ok()) {
+      *error = "FM-to-sample bake failed: " + baked.error.detail;
+      return false;
+    }
+
+    bool appliedOk = false;
+    if (apply) {
+      const auto& res = baked.value;
+      w_->customFmBakePlan_ = plan;
+      w_->customFmBakedBank_ = std::make_shared<const akseq::play::AkaoBank>(res.bank);
+      w_->customFmEnvelopes_ = res.volumeEnvelopes;
+      if (akseq::codec::genesis::applyFmBakePlanToSequence(w_->seq_, *fmSource, plan, res) > 0) {
+        w_->undo_.reset(w_->seq_);
+        w_->refreshEditActions();
+      }
+      w_->sessionHubAttempted_ = false;
+      w_->sessionHubScore_ = {};
+      const bool onGenesis =
+          w_->currentDriverId_ == "genesis" || w_->currentDriverId_ == "genesis32x" ||
+          w_->currentDriverId_ == "segacd" || w_->currentDriverId_ == "segacd32x";
+      if (!onGenesis && w_->customFmBakedBank_ != nullptr) {
+        std::string loadErr;
+        if (w_->playback_.load(w_->seq_, w_->flattened_, w_->loadedPlaybackSeconds_,
+                               w_->loadedFadeSeconds_, &loadErr, w_->customFmBakedBank_,
+                               "FM-to-Samples converted bank (MCP)")) {
+          w_->clearAudioAlert();
+        }
+        w_->applyMixer();
+        w_->applyMuteSolo();
+        w_->refreshFromModel();
+        w_->refreshSongPanel();
+      }
+      appliedOk = true;
+    }
+
+    std::string o = "{";
+    o += "\"target\":\"" + jsonEscapeLocal(plan.targetDriverId) + "\",";
+    o += "\"baked_fm_rows\":" + std::to_string(baked.value.bakedFmRows) + ",";
+    o += "\"skipped_fm_rows\":" + std::to_string(baked.value.skippedFmRows) + ",";
+    o += "\"already_sampled_rows\":" + std::to_string(baked.value.alreadySampledRows) + ",";
+    o += "\"total_brr_bytes\":" + std::to_string(baked.value.totalBrrBytes) + ",";
+    o += "\"total_spu_bytes\":" + std::to_string(baked.value.totalSpuBytes) + ",";
+    o += "\"applied\":" + std::string(appliedOk ? "true" : "false") + ",";
+    o += "\"report\":[";
+    for (std::size_t i = 0; i < baked.value.report.size(); ++i) {
+      if (i > 0) o += ",";
+      o += "\"" + jsonEscapeLocal(baked.value.report[i]) + "\"";
+    }
+    o += "]}";
+    *out = o;
+    return true;
   }
 
   // ---- akseq_screenshot -----------------------------------------------------------------------------
