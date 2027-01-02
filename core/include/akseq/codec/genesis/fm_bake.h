@@ -212,6 +212,8 @@ struct PsgBakeOptions {
   PsgNoiseConvertMode noiseMode = PsgNoiseConvertMode::SampledLoopedNoise;
   unsigned sampleRate = 16000;
   int loopLengthSamples = 128;
+  int cyclesPerLoop = 1;
+  bool autoHighOctaveSplit = false;
   std::uint8_t psgNoiseControl = 0;
   bool useHardwareNoiseGenerator = false;
   int hardwareNoiseClock = 24;  // S-DSP NCK (0..31); auto-mapped for PS1 SPU

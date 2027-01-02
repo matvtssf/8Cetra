@@ -4134,6 +4134,294 @@ void testFmBakeProgressCallbacks() {
         "bakeGenesisBankWithPlan progress reached completion with item names");
 }
 
+void testSor2PsgPitchLimits() {
+  using namespace akseq::codec::genesis;
+
+  const auto checkPitchInRange = [&](const std::string& label,
+                                     const std::string& target,
+                                     const akseq::play::AkaoBank& sourceBank,
+                                     const akseq::play::AkaoBank& bakedBank,
+                                     const akseq::codec::akao::Sequence& seq,
+                                     const GenesisBankBakeResult& bakedRes) {
+    const bool isPsx = isPsxDriverId(target);
+    std::set<std::size_t> psgRows;
+    for (std::size_t r = 0; r < sourceBank.genesisPatches.size(); ++r) {
+      const auto k = sourceBank.genesisPatches[r].kind;
+      if (k == akseq::config::GenesisVoiceKind::PsgTone ||
+          k == akseq::config::GenesisVoiceKind::PsgNoise) {
+        psgRows.insert(r);
+        const auto spIt = bakedRes.multiSampleSplits.find(r);
+        if (spIt != bakedRes.multiSampleSplits.end()) {
+          for (const auto& reg : spIt->second) {
+            if (reg.articulation >= 0) psgRows.insert(static_cast<std::size_t>(reg.articulation));
+          }
+        }
+      }
+    }
+
+    int checkedNotes = 0;
+    int checkedSlides = 0;
+    int violations = 0;
+    int worstKey = -1;
+    long worstPitch = 0;
+    std::size_t worstRow = 0;
+
+    const auto verifyKey = [&](int key, std::size_t row, bool isSlide) {
+      if (row >= bakedBank.articulations.size() || psgRows.count(row) == 0) return;
+      if (isSlide) ++checkedSlides;
+      else ++checkedNotes;
+      const auto& art = bakedBank.articulations[row];
+      if (isPsx) {
+        const double semi = static_cast<double>(key - art.unityKey) + art.fineTuneCents / 100.0;
+        const long nativePitch = std::lround(static_cast<double>(akseq::chip::spu::kPitchUnity) *
+                                             std::pow(2.0, semi / 12.0));
+        const std::uint16_t wrapped = bakedBank.pitchFor(key, row, 44100u, false, false, true);
+        const std::uint16_t unwrapped = bakedBank.pitchFor(key, row, 44100u, false, true, false);
+        if (nativePitch >= static_cast<long>(akseq::chip::spu::kPitchMax) || wrapped != unwrapped) {
+          ++violations;
+          if (nativePitch > worstPitch) {
+            worstPitch = nativePitch;
+            worstKey = key;
+            worstRow = row;
+          }
+        }
+      } else {
+        if (row >= bakedBank.sourcePcm.size()) return;
+        const auto& spcm = bakedBank.sourcePcm[row];
+        const double semi = static_cast<double>(key - spcm.rootKey) + spcm.tuneCents / 100.0;
+        const long dspPitch = std::lround(static_cast<double>(akseq::chip::spu::kPitchUnity) *
+                                          (static_cast<double>(spcm.sampleRate) / 32000.0) *
+                                          std::pow(2.0, semi / 12.0));
+        if (spcm.sampleRate > 32000u || dspPitch >= static_cast<long>(akseq::chip::spu::kPitchMax)) {
+          ++violations;
+          if (dspPitch > worstPitch) {
+            worstPitch = dspPitch;
+            worstKey = key;
+            worstRow = row;
+          }
+        }
+      }
+    };
+
+    std::vector<std::vector<std::pair<std::int32_t, std::size_t>>> progTimeline(seq.tracks.size());
+    for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+      int curProg = 0;
+      int lastNoteKey = -1;
+      for (const auto& ev : seq.tracks[t].events) {
+        if (ev.category == akseq::codec::akao::Category::Control && ev.opcode == 0xA1) {
+          curProg = ev.operand;
+          progTimeline[t].emplace_back(ev.tick, bakedBank.articulationForProgram(curProg));
+        } else if (ev.category == akseq::codec::akao::Category::Note && ev.key >= 0 && ev.key <= 127) {
+          lastNoteKey = ev.key;
+          verifyKey(ev.key, bakedBank.articulationForProgram(curProg), false);
+        } else if (ev.category == akseq::codec::akao::Category::Control && ev.opcode == 0xA4 &&
+                   lastNoteKey >= 0) {
+          const int delta = static_cast<int>(static_cast<std::int8_t>(ev.raw[1]));
+          verifyKey(std::clamp(lastNoteKey + delta, 0, 127),
+                    bakedBank.articulationForProgram(curProg), true);
+        }
+      }
+    }
+    for (const auto& slide : seq.sourcePitchSlides) {
+      if (slide.track >= seq.tracks.size() || !std::isfinite(slide.endPitch)) continue;
+      const auto& tl = progTimeline[slide.track];
+      std::size_t row = bakedBank.articulationForProgram(0);
+      for (const auto& [tick, r] : tl) {
+        if (tick <= slide.tick) row = r;
+        else break;
+      }
+      verifyKey(std::clamp(static_cast<int>(std::lround(slide.endPitch)), 0, 127), row, true);
+    }
+
+    std::cout << "  PSG pitch limit " << label << " -> " << target
+              << ": notes=" << checkedNotes << " slides=" << checkedSlides
+              << " violations=" << violations;
+    if (violations > 0) {
+      const auto& wArt = bakedBank.articulations[worstRow];
+      std::cout << " (worst key=" << worstKey << " row=" << worstRow
+                << " pitch=" << worstPitch
+                << " artUnity=" << wArt.unityKey << " artRate=" << wArt.storedRateHz;
+      if (worstRow < bakedBank.sourcePcm.size()) {
+        const auto& wPcm = bakedBank.sourcePcm[worstRow];
+        std::cout << " pcmRoot=" << wPcm.rootKey << " pcmRate=" << wPcm.sampleRate
+                  << " pcmLen=" << wPcm.pcm.size();
+      }
+      if (worstRow < sourceBank.genesisPatches.size()) {
+        std::cout << " srcKind=" << static_cast<int>(sourceBank.genesisPatches[worstRow].kind)
+                  << " noiseCtrl=" << static_cast<int>(sourceBank.genesisPatches[worstRow].psgNoiseControl);
+      }
+      std::cout << ")";
+    }
+    std::cout << "\n";
+    check(violations == 0,
+          label + " -> " + target + " has 0 PSG pitch-limit violations (worst key=" +
+              std::to_string(worstKey) + " pitch=" + std::to_string(worstPitch) + ")");
+  };
+
+  // 1. Torn same-sample 2-byte SN76489 write must not produce an ultrasonic start pitch.
+  {
+    VgmFile vgm;
+    vgm.header.version = 0x171;
+    vgm.header.sn76489Clock = 3579545;
+    vgm.header.totalSamples = 16000;
+    const auto pushPsg = [&](std::uint64_t sample, std::uint8_t val) {
+      VgmWrite w;
+      w.sample = sample;
+      w.kind = VgmWriteKind::Sn76489;
+      w.value = val;
+      vgm.writes.push_back(w);
+    };
+    pushPsg(0, 0x9F);
+    pushPsg(0, 0xBF);
+    pushPsg(0, 0xDF);
+    pushPsg(0, 0xFF);
+    pushPsg(1000, 0x90);  // volume 0 (audible)
+    pushPsg(1000, 0x81);  // latch ch0 low nibble = 1 (torn period 1 -> ~MIDI 152.9)
+    pushPsg(1000, 0x10);  // high 6 bits = 0x10 -> full period 0x101 (~435 Hz, ~MIDI 69)
+    pushPsg(6000, 0x9F);  // note off
+    GenesisImportOptions imp;
+    auto imported = importGenesisVgmFile(vgm, imp);
+    check(imported.ok(), "torn SN76489 synthetic VGM imports");
+    if (imported.ok()) {
+      bool sawNote = false;
+      int firstKey = -1;
+      for (const auto& tr : imported.value.sequence.tracks) {
+        for (const auto& ev : tr.events) {
+          if (ev.category == akseq::codec::akao::Category::Note) {
+            sawNote = true;
+            firstKey = ev.key;
+            break;
+          }
+        }
+        if (sawNote) break;
+      }
+      check(sawNote && std::abs(firstKey - 69) <= 1,
+            "same-sample 2-byte SN76489 write yields clean MIDI ~69 start pitch (got " +
+                std::to_string(firstKey) + ")");
+    }
+  }
+
+  // 2. Synthetic wide-range PSG tone (45..127 + upward slide 98->118) & NF=3 noise (69..127).
+  {
+    akseq::play::AkaoBank bank;
+    for (int r = 0; r < 2; ++r) {
+      akseq::play::AkaoArticulation art;
+      art.unityKey = r == 0 ? 71 : 95;
+      art.storedRateHz = 16000u;
+      bank.articulations.push_back(art);
+      bank.articulationNames.push_back(r == 0 ? "PSG Tone" : "PSG Noise");
+      bank.programMap.push_back(r);
+      akseq::config::GenesisPatch gp;
+      gp.kind = r == 0 ? akseq::config::GenesisVoiceKind::PsgTone
+                       : akseq::config::GenesisVoiceKind::PsgNoise;
+      gp.psgNoiseControl = r == 0 ? 0 : 7;  // NF=3 max-rate white noise
+      bank.genesisPatches.push_back(gp);
+    }
+
+    akseq::codec::akao::Sequence seq;
+    seq.ppqn = 48;
+    seq.tracks.resize(2);
+    const auto addPc = [](akseq::codec::akao::Track& tr, std::int32_t tick, std::uint8_t prog) {
+      akseq::codec::akao::Event e;
+      e.tick = tick;
+      e.category = akseq::codec::akao::Category::Control;
+      e.opcode = 0xA1;
+      e.operandBytes = 1;
+      e.operand = prog;
+      e.raw[0] = prog;
+      tr.events.push_back(e);
+    };
+    const auto addNote = [](akseq::codec::akao::Track& tr, std::int32_t tick, int key, int dur) {
+      akseq::codec::akao::Event e;
+      e.tick = tick;
+      e.category = akseq::codec::akao::Category::Note;
+      e.key = key;
+      e.duration = dur;
+      tr.events.push_back(e);
+    };
+    addPc(seq.tracks[0], 0, 0);
+    addNote(seq.tracks[0], 0, 45, 24);
+    addNote(seq.tracks[0], 24, 72, 24);
+    addNote(seq.tracks[0], 48, 98, 24);
+    addNote(seq.tracks[0], 72, 106, 24);
+    addNote(seq.tracks[0], 96, 127, 24);
+    akseq::codec::akao::SourcePitchSlide sl;
+    sl.track = 0;
+    sl.tick = 52;
+    sl.durationTicks = 12;
+    sl.endPitch = 118.0;
+    seq.sourcePitchSlides.push_back(sl);
+
+    addPc(seq.tracks[1], 0, 1);
+    addNote(seq.tracks[1], 0, 69, 24);
+    addNote(seq.tracks[1], 24, 127, 24);
+
+    for (const std::string& target : {"ff7", "ff8", "snesmod"}) {
+      const FmConversionPreset preset =
+          isSnesDriverId(target) ? FmConversionPreset::SnesAramSaver : FmConversionPreset::Ps1SpuQuality;
+      const auto plan = buildDefaultFmBakePlan(bank, &seq, target, preset);
+      auto baked = bakeGenesisBankWithPlan(bank, plan);
+      check(baked.ok(), "synthetic PSG pitch-limit bake succeeds for " + target);
+      if (!baked.ok()) continue;
+      akseq::codec::akao::Sequence seqCopy = seq;
+      applyFmBakePlanToSequence(seqCopy, bank, plan, baked.value);
+      checkPitchInRange("synthetic-wide-PSG", target, bank, baked.value.bank, seqCopy, baked.value);
+
+      // Verify baked PSG tone loop frequency matches unityKey + fineTuneCents within ±5 cents.
+      for (std::size_t r : {std::size_t{0}}) {
+        const auto& spcm = baked.value.bank.sourcePcm[r];
+        const auto& art = baked.value.bank.articulations[r];
+        const int cyc = (r == 0 && plan.items[0].psgOptions.cyclesPerLoop > 0)
+                            ? plan.items[0].psgOptions.cyclesPerLoop
+                            : 1;
+        const double actualHz = (static_cast<double>(spcm.sampleRate) * static_cast<double>(cyc)) /
+                                static_cast<double>(std::max<std::size_t>(1u, spcm.pcm.size()));
+        const double artRate = art.storedRateHz > 0 ? static_cast<double>(art.storedRateHz) : 44100.0;
+        const double expectedHz =
+            440.0 * std::pow(2.0, ((static_cast<double>(art.unityKey) - art.fineTuneCents / 100.0) - 69.0) / 12.0) *
+            (artRate / 44100.0);
+        const double errCents = 1200.0 * std::log2(actualHz / expectedHz);
+        check(std::abs(errCents) <= 5.0,
+              "synthetic PSG tone tuning matches within +-5 cents for " + target +
+                  " (err=" + std::to_string(errCents) + " c)");
+      }
+    }
+  }
+
+  // 3. Real Streets of Rage 2 fixtures.
+  const std::filesystem::path sor2Dir = "SoR123/2";
+  const auto checkRealFixture = [&](const std::string& label, const akseq::driver::ImportedSong& song) {
+    for (const std::string& target : {"ff7", "ff8", "snesmod"}) {
+      const FmConversionPreset preset =
+          isSnesDriverId(target) ? FmConversionPreset::SnesAramSaver : FmConversionPreset::Ps1SpuQuality;
+      const auto plan = buildDefaultFmBakePlan(song.bank, &song.sequence, target, preset);
+      auto baked = bakeGenesisBankWithPlan(song.bank, plan);
+      check(baked.ok(), label + " bake succeeds for " + target);
+      if (!baked.ok()) continue;
+      akseq::codec::akao::Sequence seqCopy = song.sequence;
+      applyFmBakePlanToSequence(seqCopy, song.bank, plan, baked.value);
+      checkPitchInRange(label, target, song.bank, baked.value.bank, seqCopy, baked.value);
+    }
+  };
+  for (const char* vgmName :
+       {"02 - Go Straight.vgm", "03 - In the Bar.vgm", "05 - Spin on the Bridge.vgm"}) {
+    const std::filesystem::path vgmPath = sor2Dir / vgmName;
+    if (!std::filesystem::exists(vgmPath)) continue;
+    GenesisImportOptions impOpts;
+    impOpts.maxSeconds = 0.0;
+    auto imported = importGenesisVgm(readBytes(vgmPath), impOpts);
+    check(imported.ok(), std::string(vgmName) + " imports for PSG pitch-limit check");
+    if (imported.ok()) checkRealFixture(vgmName, imported.value);
+  }
+  const std::filesystem::path romPath = sor2Dir / "Streets of Rage 2 (USA).md";
+  if (std::filesystem::exists(romPath)) {
+    SorDriverRunReport rep;
+    auto romSong = importSor2DriverSound(readBytes(romPath), 0x100, 30.0, &rep);
+    check(romSong.ok(), "SoR2 ROM 0x100 imports for PSG pitch-limit check");
+    if (romSong.ok()) checkRealFixture("SoR2 ROM 0x100 (30s)", romSong.value);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -4151,6 +4439,7 @@ int main() {
   testRefinedAutoLoopQuality();
   testMultisampleSplitsUseValidSourcePatch();
   testSor2PitchBendsAndNoteOffsToPsx();
+  testSor2PsgPitchLimits();
   testFmBakeProgressCallbacks();
   testGenesisFmBankBakeForSampledTarget();
   testGenesisSampleAudition();

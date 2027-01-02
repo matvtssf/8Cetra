@@ -131,17 +131,19 @@ void synthesizePsgPlaceholders(play::AkaoBank& bank) {
     ensureNonZeroAdsr(art);
     if (!spcm.pcm.empty()) continue;
     if (voice.kind == config::GenesisVoiceKind::PsgTone) {
-      // 32-sample 50% square wave at 16 kHz (500 Hz -> ~A4-ish; rootKey 71 = B4 / 493.88 Hz)
+      // 32-sample 50% square wave at 32 kHz (1000 Hz -> rootKey 83 = B5, fine -20 c; ceiling ~MIDI 107).
       spcm.pcm.resize(32);
       constexpr std::int16_t kAmp = 14745;  // ~0.45 full scale (matches PSG balance)
       for (std::size_t s = 0; s < 32; ++s) spcm.pcm[s] = (s < 16) ? kAmp : static_cast<std::int16_t>(-kAmp);
-      spcm.sampleRate = 16000;
-      spcm.rootKey = 71;
+      spcm.sampleRate = 32000;
+      spcm.rootKey = 83;
+      spcm.tuneCents = -20;
       spcm.looped = true;
       spcm.loopStart = 0;
       spcm.loopEnd = 32;
-      art.unityKey = 71;
-      art.storedRateHz = 16000;
+      art.unityKey = 83;
+      art.fineTuneCents = -20;
+      art.storedRateHz = 32000;
       art.sourceBrrBytes = brrByteSize(32);
     } else if (voice.kind == config::GenesisVoiceKind::PsgNoise) {
       // Deterministic LFSR noise at 16 kHz: 128 samples for periodic metallic, 1024 for long white noise.
@@ -2294,9 +2296,12 @@ FmBakeResult bakePsgVoiceToSample(GenesisInstrumentSourceKind kind,
   const auto amp = static_cast<std::int16_t>(std::lround(ampScale * 26800.0));
 
   auto fillWaveform = [&](std::vector<std::int16_t>& pcm, int len, PsgToneWaveform wf) {
+    int cycles = std::clamp(options.cyclesPerLoop, 1, 8);
+    if (len / cycles < 4) cycles = 1;
     pcm.resize(static_cast<std::size_t>(len));
     for (int s = 0; s < len; ++s) {
-      const double phase = static_cast<double>(s) / static_cast<double>(len);
+      const double phase = std::fmod(
+          (static_cast<double>(s) * static_cast<double>(cycles)) / static_cast<double>(len), 1.0);
       double v = 0.0;
       switch (wf) {
         case PsgToneWaveform::Square50:
@@ -2314,13 +2319,13 @@ FmBakeResult bakePsgVoiceToSample(GenesisInstrumentSourceKind kind,
       }
       pcm[static_cast<std::size_t>(s)] = static_cast<std::int16_t>(std::lround(v * static_cast<double>(amp)));
     }
-    const double hz = static_cast<double>(rate) / static_cast<double>(len);
+    const double hz = (static_cast<double>(rate) * static_cast<double>(cycles)) / static_cast<double>(len);
     const double unityFull = 69.0 + 12.0 * std::log2(std::max(1.0, hz) / 440.0);
     int unityInt = static_cast<int>(std::lround(unityFull));
     int fineCents = static_cast<int>(std::lround((static_cast<double>(unityInt) - unityFull) * 100.0));
     while (fineCents > 50) { --unityInt; fineCents -= 100; }
     while (fineCents < -50) { ++unityInt; fineCents += 100; }
-    out.rootKey = std::clamp(unityInt, 12, 108);
+    out.rootKey = std::clamp(unityInt, 12, 115);
     out.fineTuneCents = fineCents;
   };
 
@@ -2487,20 +2492,47 @@ GenesisBankBakePlan buildDefaultFmBakePlan(const play::AkaoBank& bank,
     plan.ramBudgetBytes = 0u;  // unlimited (IT / host)
   }
 
-  // Gather played MIDI keys per bank row if sequence is available.
+  // Gather played MIDI keys (including upward/downward pitch slide endpoints) per bank row.
   std::map<std::size_t, std::vector<int>> pitchesByRow;
   if (seq != nullptr) {
-    for (const auto& track : seq->tracks) {
+    std::vector<std::vector<std::pair<std::int32_t, std::size_t>>> progTimeline(seq->tracks.size());
+    for (std::size_t t = 0; t < seq->tracks.size(); ++t) {
       int currentProg = 0;
-      for (const auto& ev : track.events) {
+      int lastNoteKey = -1;
+      for (const auto& ev : seq->tracks[t].events) {
         if (ev.category == codec::akao::Category::Control && ev.opcode == 0xA1) {
           currentProg = ev.operand;
+          const std::size_t row = bank.articulationForProgram(currentProg);
+          if (row < bank.articulations.size()) {
+            progTimeline[t].emplace_back(ev.tick, row);
+          }
         } else if (ev.category == codec::akao::Category::Note && ev.key >= 0 && ev.key <= 127) {
+          lastNoteKey = ev.key;
           const std::size_t row = bank.articulationForProgram(currentProg);
           if (row < bank.articulations.size()) {
             pitchesByRow[row].push_back(ev.key);
           }
+        } else if (ev.category == codec::akao::Category::Control && ev.opcode == 0xA4 &&
+                   lastNoteKey >= 0) {
+          const int delta = static_cast<int>(static_cast<std::int8_t>(ev.raw[1]));
+          const int slideEnd = std::clamp(lastNoteKey + delta, 0, 127);
+          const std::size_t row = bank.articulationForProgram(currentProg);
+          if (row < bank.articulations.size()) {
+            pitchesByRow[row].push_back(slideEnd);
+          }
         }
+      }
+    }
+    for (const auto& slide : seq->sourcePitchSlides) {
+      if (slide.track >= seq->tracks.size() || !std::isfinite(slide.endPitch)) continue;
+      const auto& tl = progTimeline[slide.track];
+      std::size_t row = bank.articulationForProgram(0);
+      for (const auto& [tick, r] : tl) {
+        if (tick <= slide.tick) row = r;
+        else break;
+      }
+      if (row < bank.articulations.size()) {
+        pitchesByRow[row].push_back(std::clamp(static_cast<int>(std::lround(slide.endPitch)), 0, 127));
       }
     }
   }
@@ -2544,6 +2576,11 @@ GenesisBankBakePlan buildDefaultFmBakePlan(const play::AkaoBank& bank,
     } else if (voice.kind == config::GenesisVoiceKind::PsgTone) {
       if (psgToneGroupIdx >= 0) {
         plan.items[static_cast<std::size_t>(psgToneGroupIdx)].duplicateRowIndices.push_back(i);
+        const auto pit = pitchesByRow.find(i);
+        if (pit != pitchesByRow.end()) {
+          auto& gp = groupPitches[static_cast<std::size_t>(psgToneGroupIdx)];
+          gp.insert(gp.end(), pit->second.begin(), pit->second.end());
+        }
         continue;
       }
       psgToneGroupIdx = static_cast<int>(plan.items.size());
@@ -2557,7 +2594,8 @@ GenesisBankBakePlan buildDefaultFmBakePlan(const play::AkaoBank& bank,
       item.psgOptions = recommendPsgBakeOptions(item.sourceKind, voice.psgNoiseControl,
                                                 targetDriverId, preset);
       plan.items.push_back(std::move(item));
-      groupPitches.emplace_back();
+      const auto pit = pitchesByRow.find(i);
+      groupPitches.push_back(pit != pitchesByRow.end() ? pit->second : std::vector<int>{});
     } else if (voice.kind == config::GenesisVoiceKind::PsgNoise) {
       const auto found = psgNoiseGroupByCtrl.find(voice.psgNoiseControl);
       if (found != psgNoiseGroupByCtrl.end()) {
@@ -2591,13 +2629,62 @@ GenesisBankBakePlan buildDefaultFmBakePlan(const play::AkaoBank& bank,
   for (std::size_t k = 0; k < plan.items.size(); ++k) {
     auto& item = plan.items[k];
     if (progress) progress(static_cast<int>(k), progressTotal, item.name);
+    if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone) {
+      if (k < groupPitches.size() && !groupPitches[k].empty()) {
+        std::vector<int> sorted = groupPitches[k];
+        std::sort(sorted.begin(), sorted.end());
+        item.minPlayedKey = std::clamp(sorted.front(), 0, 127);
+        item.maxPlayedKey = std::clamp(sorted.back(), 0, 127);
+        item.psgOptions.autoHighOctaveSplit = false;
+        item.psgOptions.cyclesPerLoop = 1;
+        if (item.maxPlayedKey <= 91) {
+          item.psgOptions.sampleRate = 16000u;
+          item.psgOptions.loopLengthSamples = 32;
+          item.suggestedRootKey = 71;
+        } else if (item.maxPlayedKey <= 103) {
+          item.psgOptions.sampleRate = 32000u;
+          item.psgOptions.loopLengthSamples = 32;
+          item.suggestedRootKey = 83;
+        } else if (item.maxPlayedKey <= 115) {
+          if (item.minPlayedKey >= 60) {
+            item.psgOptions.sampleRate = 32000u;
+            item.psgOptions.loopLengthSamples = 16;
+            item.suggestedRootKey = 95;
+          } else {
+            item.psgOptions.sampleRate = 32000u;
+            item.psgOptions.loopLengthSamples = 32;
+            item.psgOptions.autoHighOctaveSplit = true;
+            item.suggestedRootKey = 83;
+          }
+        } else {
+          if (item.minPlayedKey >= 72) {
+            item.psgOptions.sampleRate = 32000u;
+            item.psgOptions.loopLengthSamples = 16;
+            item.psgOptions.cyclesPerLoop = 2;
+            item.suggestedRootKey = 107;
+          } else {
+            item.psgOptions.sampleRate = 32000u;
+            item.psgOptions.loopLengthSamples = 32;
+            item.psgOptions.autoHighOctaveSplit = true;
+            item.suggestedRootKey = 83;
+          }
+        }
+      }
+      continue;
+    }
     if (item.sourceKind == GenesisInstrumentSourceKind::PsgNoise) {
       if (k < groupPitches.size() && !groupPitches[k].empty()) {
         std::vector<int> sorted = groupPitches[k];
         std::sort(sorted.begin(), sorted.end());
-        item.minPlayedKey = sorted.front();
-        item.maxPlayedKey = sorted.back();
+        item.minPlayedKey = std::clamp(sorted.front(), 0, 127);
+        item.maxPlayedKey = std::clamp(sorted.back(), 0, 127);
         item.suggestedRootKey = std::clamp(sorted[sorted.size() / 2u], 36, 115);
+        if (item.maxPlayedKey > 115 &&
+            !item.psgOptions.useHardwareNoiseGenerator &&
+            item.psgOptions.noiseMode == PsgNoiseConvertMode::SampledLoopedNoise) {
+          item.psgOptions.sampleRate = 32000u;
+          item.suggestedRootKey = 107;
+        }
       }
       continue;
     }
@@ -3142,6 +3229,89 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
         result.bank.genesisPatches[dup].hasFm = false;
         result.bank.genesisPatches[dup].sourceChannel = -1;
       }
+      if (item.sourceKind == GenesisInstrumentSourceKind::PsgTone &&
+          psgBaked.rootKey < 107 &&
+          (psgOpt.autoHighOctaveSplit || item.maxPlayedKey > psgBaked.rootKey + 20) &&
+          result.bank.articulations.size() < 256u) {
+        PsgBakeOptions highOpt = psgOpt;
+        highOpt.sampleRate = 32000u;
+        highOpt.loopLengthSamples = 16;
+        highOpt.cyclesPerLoop = 2;
+        highOpt.autoHighOctaveSplit = false;
+        FmBakeResult highBaked = bakePsgVoiceToSample(GenesisInstrumentSourceKind::PsgTone, highOpt);
+        result.totalBrrBytes += highBaked.brrBytes;
+        result.totalSpuBytes += highBaked.spuBytes;
+        play::AkaoArticulation highArt = art;
+        highArt.unityKey = highBaked.rootKey;
+        highArt.fineTuneCents = highBaked.fineTuneCents;
+        highArt.storedRateHz = highBaked.sampleRate;
+        highArt.sourceBrrBytes = highBaked.brrBytes;
+        ensureNonZeroAdsr(highArt);
+        play::AkaoBank::SourcePcm highPcm;
+        highPcm.pcm = std::move(highBaked.pcm);
+        highPcm.sampleRate = highBaked.sampleRate;
+        highPcm.rootKey = highBaked.rootKey;
+        highPcm.tuneCents = highBaked.fineTuneCents;
+        highPcm.looped = highBaked.looped;
+        highPcm.loopStart = highBaked.loopStart;
+        highPcm.loopEnd = highBaked.loopEnd;
+        const std::size_t newRow = result.bank.articulations.size();
+        result.bank.articulations.push_back(highArt);
+        result.bank.sourcePcm.push_back(std::move(highPcm));
+        config::GenesisPatch extraPatch;
+        extraPatch.kind = config::GenesisVoiceKind::Dac;
+        extraPatch.hasFm = false;
+        extraPatch.sourceChannel = -1;
+        result.bank.genesisPatches.push_back(extraPatch);
+        if (result.bank.articulationNames.size() < newRow) {
+          result.bank.articulationNames.resize(newRow);
+        }
+        result.bank.articulationNames.push_back(item.name + " (High)");
+        if (!result.bank.programMap.empty() && newRow < 256u) {
+          if (result.bank.programMap.size() <= newRow) {
+            result.bank.programMap.resize(newRow + 1u, -1);
+          }
+          result.bank.programMap[newRow] = static_cast<std::int32_t>(newRow);
+        }
+        const int splitKey = std::clamp(psgBaked.rootKey + 18, 60, 105);
+        config::BankRegionLayout lowReg;
+        lowReg.articulation = static_cast<int>(i);
+        lowReg.keyLow = 0;
+        lowReg.keyHigh = splitKey;
+        lowReg.pan = 64;
+        config::BankRegionLayout highReg;
+        highReg.articulation = static_cast<int>(newRow);
+        highReg.keyLow = splitKey + 1;
+        highReg.keyHigh = 127;
+        highReg.pan = 64;
+        std::vector<config::BankRegionLayout> regions{lowReg, highReg};
+        result.multiSampleSplits[i] = regions;
+        for (std::size_t dup : item.duplicateRowIndices) {
+          result.multiSampleSplits[dup] = regions;
+        }
+        config::BankInstrumentLayout layout;
+        layout.name = item.name;
+        layout.regions = regions;
+        result.bank.instrumentLayout.push_back(std::move(layout));
+        if (outModel != nullptr) {
+          for (auto& inst : outModel->instruments) {
+            const bool matches = (std::find(inst.samples.begin(), inst.samples.end(), static_cast<int>(i)) !=
+                                  inst.samples.end()) ||
+                                 (inst.program == static_cast<int>(i) && inst.samples.empty());
+            if (!matches) continue;
+            inst.regions.clear();
+            inst.samples.clear();
+            for (const auto& reg : regions) {
+              config::InstrumentRegion ir;
+              ir.sample = reg.articulation;
+              ir.lowKey = reg.keyLow;
+              ir.highKey = reg.keyHigh;
+              inst.regions.push_back(ir);
+              inst.samples.push_back(reg.articulation);
+            }
+          }
+        }
+      }
       advanceItem();
       continue;
     }
@@ -3437,15 +3607,16 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
   }
 
   // Bake enabled sequence chord & chorus-overlap helper samples.
-  auto bakePsgMulti = [](const std::vector<int>& intervals, bool chorus, unsigned rate, int len) -> play::AkaoBank::SourcePcm {
+  auto bakePsgMulti = [](const std::vector<int>& intervals, bool chorus, unsigned rate, int len,
+                         int rootKey) -> play::AkaoBank::SourcePcm {
     play::AkaoBank::SourcePcm out;
     out.sampleRate = rate;
-    out.rootKey = 60;
+    out.rootKey = std::clamp(rootKey, 48, 108);
     out.looped = true;
     out.loopStart = 0;
     out.loopEnd = static_cast<std::uint32_t>(len);
     out.pcm.resize(static_cast<std::size_t>(len));
-    const double baseHz = midiToHz(60.0);
+    const double baseHz = midiToHz(static_cast<double>(out.rootKey));
     std::vector<double> freqs;
     if (chorus) {
       freqs.push_back(baseHz * std::pow(2.0, -8.0 / 1200.0));
@@ -3492,6 +3663,22 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
     return newRow;
   };
 
+  auto psgChordRootForRow = [&](std::size_t row) -> int {
+    int maxKey = 0;
+    for (const auto& it : plan.items) {
+      bool match = (it.rowIndex == row);
+      if (!match) {
+        match = (std::find(it.duplicateRowIndices.begin(), it.duplicateRowIndices.end(), row) !=
+                 it.duplicateRowIndices.end());
+      }
+      if (match) {
+        maxKey = std::max(maxKey, it.maxPlayedKey);
+        break;
+      }
+    }
+    return std::clamp(maxKey > 0 ? std::max(72, maxKey - 12) : 72, 60, 96);
+  };
+
   for (std::size_t gIdx = 0; gIdx < plan.chordGroups.size(); ++gIdx) {
     const auto& group = plan.chordGroups[gIdx];
     if (!group.enabled) continue;
@@ -3509,7 +3696,7 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
         play::AkaoArticulation hArt = result.bank.articulations[srcRow];
         play::AkaoBank::SourcePcm hPcm;
         if (group.sourceKind == GenesisInstrumentSourceKind::PsgTone) {
-          hPcm = bakePsgMulti(ivs, false, 16000u, 256);
+          hPcm = bakePsgMulti(ivs, false, 16000u, 256, psgChordRootForRow(srcRow));
           hArt.unityKey = hPcm.rootKey;
           hArt.fineTuneCents = 0;
           hArt.storedRateHz = hPcm.sampleRate;
@@ -3549,7 +3736,7 @@ base::Result<GenesisBankBakeResult> bakeGenesisBankWithPlan(
       play::AkaoArticulation hArt = result.bank.articulations[srcRow];
       play::AkaoBank::SourcePcm hPcm;
       if (group.sourceKind == GenesisInstrumentSourceKind::PsgTone) {
-        hPcm = bakePsgMulti({0}, true, 16000u, 512);
+        hPcm = bakePsgMulti({0}, true, 16000u, 512, psgChordRootForRow(srcRow));
         hArt.unityKey = hPcm.rootKey;
         hArt.fineTuneCents = 0;
         hArt.storedRateHz = hPcm.sampleRate;
@@ -3648,85 +3835,8 @@ int applyFmBakePlanToSequence(codec::akao::Sequence& seq,
     return static_cast<std::uint8_t>(bestCode);
   };
 
-  // 1. Multi-sample key-split switches & 2. Native SNES phase tremolo (0xB8/0xB9/0xBA).
-  if (!baked.multiSampleSplits.empty() || !baked.snesPhaseTremoloHz.empty()) {
-    for (auto& track : seq.tracks) {
-      std::vector<codec::akao::Event> rebuilt;
-      rebuilt.reserve(track.events.size() + 16u);
-      std::size_t activeBaseRow = 0;
-      std::size_t emittedRow = static_cast<std::size_t>(-1);
-      bool tremoloOn = false;
-      for (const auto& ev : track.events) {
-        if (ev.category == codec::akao::Category::Control && ev.opcode == 0xA1) {
-          activeBaseRow = sourceBank.articulationForProgram(ev.operand);
-          emittedRow = activeBaseRow;
-          rebuilt.push_back(ev);
-          const auto tIt = baked.snesPhaseTremoloHz.find(activeBaseRow);
-          if (tIt != baked.snesPhaseTremoloHz.end()) {
-            const std::uint8_t rateCode = closestTremoloRate(tIt->second);
-            const auto dIt = baked.snesPhaseTremoloDepth.find(activeBaseRow);
-            const double dFrac = (dIt != baked.snesPhaseTremoloDepth.end()) ? dIt->second : 0.35;
-            const std::uint8_t depthByte = static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround(dFrac * 127.0)), 8, 127));
-            codec::akao::Event tr;
-            tr.offset = ev.offset;
-            tr.tick = ev.tick;
-            tr.category = codec::akao::Category::Control;
-            tr.opcode = 0xB8;
-            tr.operandBytes = 3;
-            tr.raw = {0, rateCode, 0};
-            tr.operand = rateCode;
-            tr.mnemonic = "Tremolo";
-            rebuilt.push_back(tr);
-            codec::akao::Event td;
-            td.offset = ev.offset;
-            td.tick = ev.tick;
-            td.category = codec::akao::Category::Control;
-            td.opcode = 0xB9;
-            td.operandBytes = 1;
-            td.raw = {depthByte, 0, 0};
-            td.operand = depthByte;
-            td.mnemonic = "TremoloDepth";
-            rebuilt.push_back(td);
-            tremoloOn = true;
-            edits += 2;
-          } else if (tremoloOn) {
-            codec::akao::Event off;
-            off.offset = ev.offset;
-            off.tick = ev.tick;
-            off.category = codec::akao::Category::Control;
-            off.opcode = 0xBA;
-            off.operandBytes = 0;
-            off.mnemonic = "TremoloOff";
-            rebuilt.push_back(off);
-            tremoloOn = false;
-            ++edits;
-          }
-          continue;
-        }
-        if (ev.category == codec::akao::Category::Note && ev.key >= 0 && ev.key <= 127) {
-          const auto spIt = baked.multiSampleSplits.find(activeBaseRow);
-          if (spIt != baked.multiSampleSplits.end()) {
-            std::size_t targetRow = activeBaseRow;
-            for (const auto& reg : spIt->second) {
-              if (ev.key >= reg.keyLow && ev.key <= reg.keyHigh && reg.articulation >= 0) {
-                targetRow = static_cast<std::size_t>(reg.articulation);
-                break;
-              }
-            }
-            if (targetRow != emittedRow) {
-              rebuilt.push_back(makePc(ev.tick, ev.offset, programForRow(targetRow)));
-              emittedRow = targetRow;
-              ++edits;
-            }
-          }
-        }
-        rebuilt.push_back(ev);
-      }
-      track.events = std::move(rebuilt);
-    }
-  }
-
-  // 3. Enabled sequence chord / arpeggio / chorus-overlap automations.
+  // 1. Enabled sequence chord / arpeggio / chorus-overlap automations (run before key-split
+  //    switching so restoring `baseProg` after a chord/chorus hit never clobbers a high-octave split).
   for (std::size_t gIdx = 0; gIdx < plan.chordGroups.size(); ++gIdx) {
     const auto& group = plan.chordGroups[gIdx];
     if (!group.enabled || group.strategy == SequenceChordStrategy::None) continue;
@@ -3926,6 +4036,118 @@ int applyFmBakePlanToSequence(codec::akao::Sequence& seq,
         }
         seq.tracks[mt].events = std::move(filtered);
       }
+    }
+  }
+
+  // 2. Multi-sample key-split switches & 3. Native SNES phase tremolo (0xB8/0xB9/0xBA).
+  if (!baked.multiSampleSplits.empty() || !baked.snesPhaseTremoloHz.empty()) {
+    for (std::size_t trackIdx = 0; trackIdx < seq.tracks.size(); ++trackIdx) {
+      auto& track = seq.tracks[trackIdx];
+      std::vector<codec::akao::Event> rebuilt;
+      rebuilt.reserve(track.events.size() + 16u);
+      std::size_t activeBaseRow = 0;
+      std::size_t emittedRow = static_cast<std::size_t>(-1);
+      bool tremoloOn = false;
+      for (std::size_t evIdx = 0; evIdx < track.events.size(); ++evIdx) {
+        const auto& ev = track.events[evIdx];
+        if (ev.category == codec::akao::Category::Control && ev.opcode == 0xA1) {
+          activeBaseRow = baked.bank.articulationForProgram(ev.operand);
+          emittedRow = activeBaseRow;
+          rebuilt.push_back(ev);
+          const auto tIt = baked.snesPhaseTremoloHz.find(activeBaseRow);
+          if (tIt != baked.snesPhaseTremoloHz.end()) {
+            const std::uint8_t rateCode = closestTremoloRate(tIt->second);
+            const auto dIt = baked.snesPhaseTremoloDepth.find(activeBaseRow);
+            const double dFrac = (dIt != baked.snesPhaseTremoloDepth.end()) ? dIt->second : 0.35;
+            const std::uint8_t depthByte = static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround(dFrac * 127.0)), 8, 127));
+            codec::akao::Event tr;
+            tr.offset = ev.offset;
+            tr.tick = ev.tick;
+            tr.category = codec::akao::Category::Control;
+            tr.opcode = 0xB8;
+            tr.operandBytes = 3;
+            tr.raw = {0, rateCode, 0};
+            tr.operand = rateCode;
+            tr.mnemonic = "Tremolo";
+            rebuilt.push_back(tr);
+            codec::akao::Event td;
+            td.offset = ev.offset;
+            td.tick = ev.tick;
+            td.category = codec::akao::Category::Control;
+            td.opcode = 0xB9;
+            td.operandBytes = 1;
+            td.raw = {depthByte, 0, 0};
+            td.operand = depthByte;
+            td.mnemonic = "TremoloDepth";
+            rebuilt.push_back(td);
+            tremoloOn = true;
+            edits += 2;
+          } else if (tremoloOn) {
+            codec::akao::Event off;
+            off.offset = ev.offset;
+            off.tick = ev.tick;
+            off.category = codec::akao::Category::Control;
+            off.opcode = 0xBA;
+            off.operandBytes = 0;
+            off.mnemonic = "TremoloOff";
+            rebuilt.push_back(off);
+            tremoloOn = false;
+            ++edits;
+          }
+          continue;
+        }
+        if (ev.category == codec::akao::Category::Note && ev.key >= 0 && ev.key <= 127) {
+          const auto spIt = baked.multiSampleSplits.find(activeBaseRow);
+          if (spIt != baked.multiSampleSplits.end()) {
+            int effectiveKey = ev.key;
+            int peakSlideKey = ev.key;
+            for (std::size_t nextIdx = evIdx + 1u; nextIdx < track.events.size(); ++nextIdx) {
+              const auto& nextEv = track.events[nextIdx];
+              if (nextEv.category == codec::akao::Category::Note ||
+                  nextEv.category == codec::akao::Category::Rest) {
+                break;
+              }
+              if (nextEv.category == codec::akao::Category::Control && nextEv.opcode == 0xA4) {
+                const int delta = static_cast<int>(static_cast<std::int8_t>(nextEv.raw[1]));
+                peakSlideKey = std::max(peakSlideKey, std::clamp(ev.key + delta, 0, 127));
+              }
+            }
+            const std::int32_t noteEnd = ev.tick + std::max<std::int32_t>(1, ev.duration);
+            for (const auto& slide : seq.sourcePitchSlides) {
+              if (slide.track != trackIdx || !std::isfinite(slide.endPitch)) continue;
+              if (slide.tick >= ev.tick && slide.tick <= noteEnd) {
+                peakSlideKey = std::max(
+                    peakSlideKey, std::clamp(static_cast<int>(std::lround(slide.endPitch)), 0, 127));
+              }
+            }
+            if (peakSlideKey > ev.key && !spIt->second.empty()) {
+              const int highArtIdx = spIt->second.back().articulation;
+              const int highRootKey =
+                  (highArtIdx >= 0 &&
+                   static_cast<std::size_t>(highArtIdx) < baked.bank.articulations.size())
+                      ? baked.bank.articulations[static_cast<std::size_t>(highArtIdx)].unityKey
+                      : 107;
+              if (ev.key >= highRootKey - 48) {
+                effectiveKey = peakSlideKey;
+              }
+            }
+            std::size_t targetRow = activeBaseRow;
+            for (const auto& reg : spIt->second) {
+              if (effectiveKey >= reg.keyLow && effectiveKey <= reg.keyHigh && reg.articulation >= 0) {
+                targetRow = static_cast<std::size_t>(reg.articulation);
+                break;
+              }
+            }
+            if (targetRow != emittedRow) {
+              rebuilt.push_back(makePc(ev.tick, ev.offset, programForRow(targetRow)));
+              emittedRow = targetRow;
+              ++edits;
+            }
+          }
+        }
+        rebuilt.push_back(ev);
+      }
+      track.events = std::move(rebuilt);
     }
   }
   return edits;

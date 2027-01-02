@@ -1087,6 +1087,12 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
       }
       channel.basePitchForVibrato = pitch;
     }
+    if (atSample == channel.startSample && channel.pitchChanges.empty()) {
+      channel.pitch = pitch;
+      channel.activePeriod = channel.period;
+      channel.basePitchForVibrato = pitch;
+      return;
+    }
     if (!channel.pitchChanges.empty() && channel.pitchChanges.back().first == atSample) {
       channel.pitchChanges.back().second = pitch;
       return;
