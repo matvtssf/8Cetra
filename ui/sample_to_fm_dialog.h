@@ -335,16 +335,15 @@ class SampleToFmDialog : public QDialog {
   QLabel* recommendationLabel_ = nullptr;
   QLabel* capabilityLabel_ = nullptr;
   QLabel* destinationLabel_ = nullptr;
-  QLabel* candidatesEmptyLabel_ = nullptr;
+  QLabel* candidateInfoLabel_ = nullptr;
   QLabel* editorHintLabel_ = nullptr;
   QLineEdit* sourceSearch_ = nullptr;
   QTableWidget* sourceTable_ = nullptr;
-  QTableWidget* candidateTable_ = nullptr;
   QTableWidget* operatorTable_ = nullptr;
   QTableWidget* trackTable_ = nullptr;
   QLabel* trackTitleLabel_ = nullptr;
   QLabel* trackHintLabel_ = nullptr;
-  QWidget* candidateColumn_ = nullptr;
+  QGroupBox* algorithmBox_ = nullptr;
   QGroupBox* editorBox_ = nullptr;
   QComboBox* targetCombo_ = nullptr;
   QComboBox* modeCombo_ = nullptr;
@@ -367,6 +366,7 @@ class SampleToFmDialog : public QDialog {
   ValueSpin* lfoRateSpin_ = nullptr;
   ValueSpin* amsSpin_ = nullptr;
   ValueSpin* pmsSpin_ = nullptr;
+  ValueSpin* candidateSpin_ = nullptr;
   QCheckBox* normalizeCheck_ = nullptr;
   QCheckBox* quantizeCheck_ = nullptr;
   QCheckBox* jitterCheck_ = nullptr;

@@ -18,9 +18,13 @@
 #include "mcp/akseq_debug_seams.h"
 #include "shell.h"
 #include "cakewalk_zoom_widget.h"
+#include "sample_to_fm_dialog.h"
+#include "theme.h"
 
 #include <QApplication>
 #include <QByteArray>
+#include <QLabel>
+#include <QTableWidget>
 #include <QThread>
 #include <QTimer>
 
@@ -579,6 +583,63 @@ int main(int argc, char** argv) {
     check(afterCancel == "ff7",
           "cancelling a driver-change modal reverts output driver back to original (ff7)",
           "got '" + afterCancel + "'");
+  }
+
+  // ---- [11] SAMPLE-TO-FM OPERATOR LAYOUT, KNOB CONTAINMENT, BADGES & TOOLTIPS ----
+  {
+    akseq::ui::SampleToFmDialog dlg(akseq::ui::Theme::dark(), nullptr, &window);
+    dlg.show();
+    QApplication::processEvents();
+    auto* table = dlg.findChild<QTableWidget*>(QStringLiteral("sampleToFmOperatorTable"));
+    auto* diag = dlg.findChild<QWidget*>(QStringLiteral("sampleToFmAlgorithmDiagram"));
+    auto* cand = dlg.findChild<QWidget*>(QStringLiteral("sampleToFmCandidate"));
+    check(table != nullptr && diag != nullptr && cand != nullptr,
+          "SampleToFmDialog has operator table, left algorithm diagram, and top-right candidate spin");
+    if (table != nullptr && diag != nullptr) {
+      check(diag->width() >= 200 && diag->height() >= 150,
+            "algorithm diagram lives in the full-height left pane",
+            std::to_string(diag->width()) + "x" + std::to_string(diag->height()));
+      int clippedKnobs = 0;
+      const char* names[10] = {"Mul", "Dt", "Tl", "Rs", "Ar", "Dr", "Sr", "Rr", "Sl", "Ssg"};
+      for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 10; ++c) {
+          auto* knob = dlg.findChild<QWidget*>(
+              QStringLiteral("sampleToFmOp%1%2").arg(r + 1).arg(QLatin1String(names[c])));
+          if (knob == nullptr || knob->parentWidget() == nullptr) {
+            ++clippedKnobs;
+            continue;
+          }
+          const QWidget* cell = knob->parentWidget();
+          if (cell->width() < knob->width() || cell->height() < knob->height()) {
+            ++clippedKnobs;
+          }
+        }
+      }
+      check(clippedKnobs == 0, "all 40 operator knobs fit inside their cells without clipping",
+            "clipped=" + std::to_string(clippedKnobs));
+      int headerTips = 0;
+      for (int col = 0; col < 12; ++col) {
+        if (const QTableWidgetItem* hdr = table->horizontalHeaderItem(col);
+            hdr != nullptr && !hdr->toolTip().isEmpty()) {
+          ++headerTips;
+        }
+      }
+      check(headerTips == 12, "all 12 operator table headers have full hover tooltips",
+            std::to_string(headerTips) + "/12");
+      int badgesOk = 0;
+      for (int r = 0; r < 4; ++r) {
+        auto* badge = dlg.findChild<QLabel*>(QStringLiteral("sampleToFmOp%1Role").arg(r + 1));
+        if (badge != nullptr && !badge->text().isEmpty() && badge->width() >= 34) ++badgesOk;
+      }
+      check(badgesOk == 4, "all 4 operator rows show unclipped MOD/CAR role badges",
+            std::to_string(badgesOk) + "/4");
+    }
+    const QString shotPath = qEnvironmentVariable("AKSEQ_SHOT_SMP2FM");
+    if (!shotPath.isEmpty()) {
+      QApplication::processEvents();
+      dlg.grab().save(shotPath);
+    }
+    dlg.close();
   }
 
   seam->setTraceEnabled(false);

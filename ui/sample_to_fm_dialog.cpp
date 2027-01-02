@@ -65,7 +65,7 @@ constexpr std::array<std::uint8_t, 8> kYmAlgCarrierMask{
 
 }  // namespace
 
-// Compact YM2612 4-operator algorithm topology diagram painted purely with Theme colors.
+// Dedicated YM2612 4-operator algorithm topology diagram painted purely with Theme colors.
 // Highlights carriers with theme_.accent, modulators with neutral raised cards, routes
 // modulation arrows between operators, and draws OP1's self-feedback loop.
 class FmAlgorithmDiagram : public QWidget {
@@ -73,9 +73,8 @@ class FmAlgorithmDiagram : public QWidget {
   explicit FmAlgorithmDiagram(const Theme& theme, QWidget* parent = nullptr)
       : QWidget(parent), theme_(theme) {
     setObjectName(QStringLiteral("sampleToFmAlgorithmDiagram"));
-    setFixedHeight(68);
-    setMinimumWidth(260);
-    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    setMinimumSize(210, 176);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
   }
 
   void setAlgorithm(int algorithm, int feedback) {
@@ -96,44 +95,24 @@ class FmAlgorithmDiagram : public QWidget {
     p.setBrush(theme_.panelBg);
     p.drawRoundedRect(bounds, 5.0, 5.0);
 
-    // Compact title badge on the left edge.
-    QFont tagFont = font();
-    tagFont.setPixelSize(10);
-    tagFont.setBold(true);
-    p.setFont(tagFont);
-    p.setPen(theme_.textDim);
-    p.drawText(QRectF(bounds.left() + 8, bounds.top() + 3, 66, 16),
-               Qt::AlignLeft | Qt::AlignVCenter,
-               QStringLiteral("ALG %1").arg(algorithm_));
-    QFont subFont = font();
-    subFont.setPixelSize(9);
-    p.setFont(subFont);
-    p.setPen(feedback_ > 0 ? theme_.accent : theme_.textFaint);
-    p.drawText(QRectF(bounds.left() + 8, bounds.top() + 20, 66, 14),
-               Qt::AlignLeft | Qt::AlignVCenter,
-               QStringLiteral("FB %1").arg(feedback_));
-    p.setPen(theme_.textDim);
-    p.drawText(QRectF(bounds.left() + 8, bounds.top() + 36, 66, 14),
-               Qt::AlignLeft | Qt::AlignVCenter,
-               QStringLiteral("CAR = accent"));
-
-    const QRectF area(bounds.left() + 78, bounds.top() + 5,
-                      std::max(140.0, bounds.width() - 122), bounds.height() - 10);
-    const qreal boxW = 34.0;
-    const qreal boxH = 16.0;
-    const qreal outX = bounds.right() - 34.0;
+    const qreal outX = bounds.right() - 32.0;
+    const QRectF area(bounds.left() + 10, bounds.top() + 16,
+                      std::max(120.0, (outX - 10.0) - (bounds.left() + 10)),
+                      std::max(96.0, bounds.height() - 40));
+    const qreal boxW = std::clamp(area.width() * 0.18, 24.0, 32.0);
+    const qreal boxH = std::clamp(area.height() * 0.16, 18.0, 24.0);
 
     // Normalized (x 0..1, y 0..1) operator center coordinates for each YM2612 algorithm.
     struct Pos { qreal x; qreal y; };
     static constexpr std::array<std::array<Pos, 4>, 8> kPos{{
-        {{{0.08, 0.56}, {0.36, 0.56}, {0.64, 0.56}, {0.92, 0.56}}},  // 0: 1->2->3->4
-        {{{0.14, 0.30}, {0.14, 0.78}, {0.54, 0.54}, {0.92, 0.54}}},  // 1: (1+2)->3->4
-        {{{0.44, 0.28}, {0.12, 0.78}, {0.48, 0.78}, {0.92, 0.54}}},  // 2: 1->4, 2->3->4
-        {{{0.12, 0.28}, {0.48, 0.28}, {0.48, 0.78}, {0.92, 0.54}}},  // 3: 1->2->4, 3->4
-        {{{0.28, 0.28}, {0.82, 0.28}, {0.28, 0.78}, {0.82, 0.78}}},  // 4: 1->2, 3->4
-        {{{0.18, 0.50}, {0.78, 0.16}, {0.78, 0.50}, {0.78, 0.84}}},  // 5: 1->(2,3,4)
-        {{{0.24, 0.20}, {0.78, 0.16}, {0.78, 0.50}, {0.78, 0.84}}},  // 6: 1->2, 3, 4
-        {{{0.14, 0.44}, {0.40, 0.44}, {0.66, 0.44}, {0.92, 0.44}}},  // 7: 1,2,3,4 -> OUT
+        {{{0.11, 0.54}, {0.37, 0.54}, {0.63, 0.54}, {0.89, 0.54}}},  // 0: 1->2->3->4
+        {{{0.15, 0.30}, {0.15, 0.74}, {0.52, 0.52}, {0.88, 0.52}}},  // 1: (1+2)->3->4
+        {{{0.48, 0.28}, {0.15, 0.74}, {0.50, 0.74}, {0.88, 0.52}}},  // 2: 1->4, 2->3->4
+        {{{0.15, 0.28}, {0.50, 0.28}, {0.50, 0.74}, {0.88, 0.52}}},  // 3: 1->2->4, 3->4
+        {{{0.28, 0.30}, {0.80, 0.30}, {0.28, 0.74}, {0.80, 0.74}}},  // 4: 1->2, 3->4
+        {{{0.20, 0.52}, {0.80, 0.20}, {0.80, 0.52}, {0.80, 0.84}}},  // 5: 1->(2,3,4)
+        {{{0.26, 0.22}, {0.80, 0.22}, {0.80, 0.54}, {0.80, 0.86}}},  // 6: 1->2, 3, 4
+        {{{0.52, 0.16}, {0.52, 0.40}, {0.52, 0.64}, {0.52, 0.88}}},  // 7: 1,2,3,4 -> OUT
     }};
 
     std::array<QRectF, 4> boxes{};
@@ -144,7 +123,7 @@ class FmAlgorithmDiagram : public QWidget {
     }
 
     const auto drawArrow = [&](QPointF a, QPointF b, const QColor& col) {
-      p.setPen(QPen(col, 1.3));
+      p.setPen(QPen(col, 1.4));
       p.drawLine(a, b);
       const qreal dx = b.x() - a.x();
       const qreal dy = b.y() - a.y();
@@ -152,8 +131,8 @@ class FmAlgorithmDiagram : public QWidget {
       if (len > 4.0) {
         const qreal ux = dx / len;
         const qreal uy = dy / len;
-        const QPointF p1(b.x() - ux * 5.0 - uy * 2.6, b.y() - uy * 5.0 + ux * 2.6);
-        const QPointF p2(b.x() - ux * 5.0 + uy * 2.6, b.y() - uy * 5.0 - ux * 2.6);
+        const QPointF p1(b.x() - ux * 5.0 - uy * 2.8, b.y() - uy * 5.0 + ux * 2.8);
+        const QPointF p2(b.x() - ux * 5.0 + uy * 2.8, b.y() - uy * 5.0 - ux * 2.8);
         p.setBrush(col);
         p.drawPolygon(QPolygonF{b, p1, p2});
       }
@@ -179,11 +158,11 @@ class FmAlgorithmDiagram : public QWidget {
     // OP1 self-feedback loop above box 0.
     {
       const QRectF& b0 = boxes[0];
-      QPen fbPen(feedback_ > 0 ? theme_.accent : theme_.textFaint, feedback_ > 0 ? 1.3 : 1.0,
+      QPen fbPen(feedback_ > 0 ? theme_.accent : theme_.textFaint, feedback_ > 0 ? 1.4 : 1.0,
                  feedback_ > 0 ? Qt::SolidLine : Qt::DotLine);
       p.setPen(fbPen);
       p.setBrush(Qt::NoBrush);
-      const qreal topY = std::max(bounds.top() + 3.0, b0.top() - 7.0);
+      const qreal topY = std::max(area.top() - 6.0, b0.top() - 10.0);
       QPainterPath path;
       path.moveTo(b0.center().x() + 6.0, b0.top());
       path.lineTo(b0.center().x() + 6.0, topY);
@@ -194,45 +173,57 @@ class FmAlgorithmDiagram : public QWidget {
 
     // Output bus & carrier taps.
     const std::uint8_t carrierMask = kYmAlgCarrierMask[static_cast<std::size_t>(algorithm_)];
-    p.setPen(QPen(theme_.accent, 1.5));
-    p.drawLine(QPointF(outX, bounds.top() + 8), QPointF(outX, bounds.bottom() - 8));
-    p.setFont(subFont);
+    p.setPen(QPen(theme_.accent, 1.6));
+    p.drawLine(QPointF(outX, area.top() + 4), QPointF(outX, area.bottom() - 4));
+    QFont outFont = font();
+    outFont.setPixelSize(9);
+    outFont.setBold(true);
+    p.setFont(outFont);
     p.setPen(theme_.accent);
-    p.drawText(QRectF(outX + 3, bounds.top(), 28, bounds.height()), Qt::AlignCenter, QStringLiteral("OUT"));
+    p.drawText(QRectF(outX + 2, area.top(), 28, area.height()), Qt::AlignCenter, QStringLiteral("OUT"));
 
-    if (algorithm_ == 7) {
-      // Four parallel carriers share a clean bottom bus into OUT.
-      const qreal busY = bounds.bottom() - 6.0;
-      p.setPen(QPen(theme_.accent, 1.3));
-      for (int i = 0; i < 4; ++i) {
-        const QRectF& bi = boxes[static_cast<std::size_t>(i)];
-        p.drawLine(QPointF(bi.center().x(), bi.bottom()), QPointF(bi.center().x(), busY));
-      }
-      drawArrow(QPointF(boxes[0].center().x(), busY), QPointF(outX, busY), theme_.accent);
-    } else {
-      for (int i = 0; i < 4; ++i) {
-        if ((carrierMask & (1u << i)) == 0) continue;
-        const QRectF& bi = boxes[static_cast<std::size_t>(i)];
-        drawArrow(QPointF(bi.right(), bi.center().y()), QPointF(outX, bi.center().y()), theme_.accent);
-      }
+    for (int i = 0; i < 4; ++i) {
+      if ((carrierMask & (1u << i)) == 0) continue;
+      const QRectF& bi = boxes[static_cast<std::size_t>(i)];
+      drawArrow(QPointF(bi.right(), bi.center().y()), QPointF(outX, bi.center().y()), theme_.accent);
     }
 
     // Draw operator boxes last so labels sit crisp on top of arrows.
     QFont opFont = font();
-    opFont.setPixelSize(10);
+    opFont.setPixelSize(11);
     opFont.setBold(true);
     p.setFont(opFont);
     for (int i = 0; i < 4; ++i) {
       const bool carrier = (carrierMask & (1u << i)) != 0;
       QColor fill = carrier ? theme_.accent : theme_.panelAltBg;
-      if (carrier) fill.setAlpha(46);
-      p.setPen(QPen(carrier ? theme_.accent : theme_.border, carrier ? 1.5 : 1.0));
+      if (carrier) fill.setAlpha(48);
+      p.setPen(QPen(carrier ? theme_.accent : theme_.border, carrier ? 1.6 : 1.0));
       p.setBrush(fill);
       p.drawRoundedRect(boxes[static_cast<std::size_t>(i)], 4.0, 4.0);
       p.setPen(carrier ? theme_.textPrimary : theme_.textDim);
       p.drawText(boxes[static_cast<std::size_t>(i)], Qt::AlignCenter,
                  QStringLiteral("%1").arg(i + 1));
     }
+
+    // Bottom legend chips: Carrier vs Modulator.
+    const qreal legY = bounds.bottom() - 18.0;
+    QFont legFont = font();
+    legFont.setPixelSize(9);
+    p.setFont(legFont);
+    QColor carFill = theme_.accent;
+    carFill.setAlpha(48);
+    p.setPen(QPen(theme_.accent, 1.2));
+    p.setBrush(carFill);
+    p.drawRoundedRect(QRectF(bounds.left() + 10, legY + 2, 10, 10), 2.5, 2.5);
+    p.setPen(theme_.textDim);
+    p.drawText(QRectF(bounds.left() + 24, legY, 54, 14), Qt::AlignLeft | Qt::AlignVCenter,
+               QStringLiteral("Carrier"));
+    p.setPen(QPen(theme_.border, 1.0));
+    p.setBrush(theme_.panelAltBg);
+    p.drawRoundedRect(QRectF(bounds.left() + 86, legY + 2, 10, 10), 2.5, 2.5);
+    p.setPen(theme_.textDim);
+    p.drawText(QRectF(bounds.left() + 100, legY, 68, 14), Qt::AlignLeft | Qt::AlignVCenter,
+               QStringLiteral("Modulator"));
   }
 
  private:
@@ -1232,72 +1223,79 @@ void SampleToFmDialog::buildUi() {
   chartTabs_->setMaximumHeight(134);
   rightLayout->addWidget(chartTabs_, 0);
 
-  // Lower row: candidates on the left, operator editor on the right.
+  // Lower row: dedicated algorithm diagram pane on the left, operator editor on the right.
   auto* lowerRow = new QHBoxLayout();
   lowerRow->setSpacing(8);
-  auto* candidateColumn = new QWidget(rightCard);
-  candidateColumn_ = candidateColumn;
-  candidateColumn->setObjectName(QStringLiteral("sampleToFmCandidateColumn"));
-  auto* candidateLayout = new QVBoxLayout(candidateColumn);
-  candidateLayout->setContentsMargins(0, 0, 0, 0);
-  candidateLayout->setSpacing(4);
-  candidateLayout->addWidget(makeCaption(locText("smp2fm.candidates.title"), candidateColumn));
-  candidateTable_ = new QTableWidget(0, 3, candidateColumn);
-  candidateTable_->setObjectName(QStringLiteral("sampleToFmCandidates"));
-  candidateTable_->setHorizontalHeaderLabels(
-      {locText("smp2fm.candidate.algorithm"), locText("smp2fm.candidate.match"),
-       locText("smp2fm.candidate.profile")});
-  candidateTable_->verticalHeader()->setVisible(false);
-  candidateTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
-  candidateTable_->setSelectionMode(QAbstractItemView::SingleSelection);
-  candidateTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-  candidateTable_->setShowGrid(false);
-  candidateTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-  candidateTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-  candidateTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
-  candidateTable_->setMinimumWidth(270);
-  candidateTable_->setMaximumWidth(360);
-  candidateTable_->setMinimumHeight(120);
-  candidateLayout->addWidget(candidateTable_, 1);
-  candidatesEmptyLabel_ = makeHint(locText("smp2fm.candidates.empty"), candidateColumn);
-  candidatesEmptyLabel_->setObjectName(QStringLiteral("sampleToFmCandidatesEmpty"));
-  candidateLayout->addWidget(candidatesEmptyLabel_);
-  lowerRow->addWidget(candidateColumn, 0);
+  algorithmBox_ = new QGroupBox(
+      locText("smp2fm.alg.diagram", {{"alg", "0"}, {"fb", "0"}}), rightCard);
+  algorithmBox_->setObjectName(QStringLiteral("sampleToFmAlgorithmBox"));
+  algorithmBox_->setMinimumWidth(210);
+  algorithmBox_->setMaximumWidth(226);
+  auto* algBoxLayout = new QVBoxLayout(algorithmBox_);
+  algBoxLayout->setContentsMargins(6, 6, 6, 6);
+  algBoxLayout->setSpacing(4);
+  algorithmDiagram_ = new FmAlgorithmDiagram(theme_, algorithmBox_);
+  algBoxLayout->addWidget(algorithmDiagram_, 1);
+  lowerRow->addWidget(algorithmBox_, 0);
 
   auto* editorBox = new QGroupBox(locText("smp2fm.editor.title"), rightCard);
   editorBox_ = editorBox;
   editorBox->setObjectName(QStringLiteral("sampleToFmEditorBox"));
   auto* editorLayout = new QVBoxLayout(editorBox);
   editorLayout->setContentsMargins(8, 6, 8, 6);
-  editorLayout->setSpacing(5);
+  editorLayout->setSpacing(6);
 
   auto* channelRow = new QHBoxLayout();
   channelRow->setSpacing(4);
-  channelRow->addWidget(makeCaption(locText("smp2fm.editor.algorithm"), editorBox));
-  algorithmSpin_ = makeValueSpin(theme_, 0, 7, 0, 46, QStringLiteral("sampleToFmAlgorithm"), editorBox);
+  auto* algCap = makeCaption(QStringLiteral("Alg"), editorBox);
+  algCap->setToolTip(QStringLiteral("YM2612 Algorithm (0..7) - operator modulation routing topology"));
+  channelRow->addWidget(algCap);
+  algorithmSpin_ = makeValueSpin(theme_, 0, 7, 0, 50, QStringLiteral("sampleToFmAlgorithm"), editorBox);
+  algorithmSpin_->setToolTip(algCap->toolTip());
   channelRow->addWidget(algorithmSpin_);
   channelRow->addSpacing(2);
-  channelRow->addWidget(makeCaption(locText("smp2fm.editor.feedback"), editorBox));
-  feedbackSpin_ = makeValueSpin(theme_, 0, 7, 0, 46, QStringLiteral("sampleToFmFeedback"), editorBox);
+  auto* fbCap = makeCaption(QStringLiteral("FB"), editorBox);
+  fbCap->setToolTip(QStringLiteral("OP1 Self-Feedback (0..7) - adds harmonics and grit to Operator 1"));
+  channelRow->addWidget(fbCap);
+  feedbackSpin_ = makeValueSpin(theme_, 0, 7, 0, 50, QStringLiteral("sampleToFmFeedback"), editorBox);
+  feedbackSpin_->setToolTip(fbCap->toolTip());
   channelRow->addWidget(feedbackSpin_);
-  channelRow->addSpacing(2);
+  channelRow->addSpacing(4);
   lfoEnableCheck_ = new QCheckBox(locText("smp2fm.editor.lfo"), editorBox);
   lfoEnableCheck_->setObjectName(QStringLiteral("sampleToFmLfoEnable"));
+  lfoEnableCheck_->setToolTip(QStringLiteral("Global YM2612 Low-Frequency Oscillator (vibrato / tremolo)"));
   channelRow->addWidget(lfoEnableCheck_);
-  channelRow->addWidget(makeCaption(locText("smp2fm.editor.lfo.rate"), editorBox));
-  lfoRateSpin_ = makeValueSpin(theme_, 0, 7, 0, 46, QStringLiteral("sampleToFmLfoRate"), editorBox);
+  auto* rateCap = makeCaption(locText("smp2fm.editor.lfo.rate"), editorBox);
+  rateCap->setToolTip(QStringLiteral("LFO Rate (0..7) - speed of global LFO modulation"));
+  channelRow->addWidget(rateCap);
+  lfoRateSpin_ = makeValueSpin(theme_, 0, 7, 0, 50, QStringLiteral("sampleToFmLfoRate"), editorBox);
+  lfoRateSpin_->setToolTip(rateCap->toolTip());
   channelRow->addWidget(lfoRateSpin_);
-  channelRow->addWidget(makeCaption(QStringLiteral("AMS"), editorBox));
-  amsSpin_ = makeValueSpin(theme_, 0, 3, 0, 46, QStringLiteral("sampleToFmAms"), editorBox);
+  auto* amsCap = makeCaption(QStringLiteral("AMS"), editorBox);
+  amsCap->setToolTip(QStringLiteral("Amplitude Modulation Sensitivity (0..3) - LFO tremolo depth for AM-enabled operators"));
+  channelRow->addWidget(amsCap);
+  amsSpin_ = makeValueSpin(theme_, 0, 3, 0, 50, QStringLiteral("sampleToFmAms"), editorBox);
+  amsSpin_->setToolTip(amsCap->toolTip());
   channelRow->addWidget(amsSpin_);
-  channelRow->addWidget(makeCaption(QStringLiteral("PMS"), editorBox));
-  pmsSpin_ = makeValueSpin(theme_, 0, 7, 0, 46, QStringLiteral("sampleToFmPms"), editorBox);
+  auto* pmsCap = makeCaption(QStringLiteral("PMS"), editorBox);
+  pmsCap->setToolTip(QStringLiteral("Phase Modulation Sensitivity (0..7) - LFO vibrato depth"));
+  channelRow->addWidget(pmsCap);
+  pmsSpin_ = makeValueSpin(theme_, 0, 7, 0, 50, QStringLiteral("sampleToFmPms"), editorBox);
+  pmsSpin_->setToolTip(pmsCap->toolTip());
   channelRow->addWidget(pmsSpin_);
   channelRow->addStretch(1);
-  editorLayout->addLayout(channelRow);
 
-  algorithmDiagram_ = new FmAlgorithmDiagram(theme_, editorBox);
-  editorLayout->addWidget(algorithmDiagram_);
+  auto* candCap = makeCaption(QStringLiteral("Candidate"), editorBox);
+  candCap->setToolTip(QStringLiteral("Step through fitted FM candidates ranked by match score"));
+  channelRow->addWidget(candCap);
+  candidateSpin_ = makeValueSpin(theme_, 1, 1, 1, 52, QStringLiteral("sampleToFmCandidate"), editorBox);
+  candidateSpin_->setToolTip(candCap->toolTip());
+  candidateSpin_->setEnabled(false);
+  channelRow->addWidget(candidateSpin_);
+  candidateInfoLabel_ = makeHint(QStringLiteral("-"), editorBox);
+  candidateInfoLabel_->setObjectName(QStringLiteral("sampleToFmCandidateInfo"));
+  channelRow->addWidget(candidateInfoLabel_);
+  editorLayout->addLayout(channelRow);
 
   operatorTable_ = new QTableWidget(4, 12, editorBox);
   operatorTable_->setObjectName(QStringLiteral("sampleToFmOperatorTable"));
@@ -1305,6 +1303,24 @@ void SampleToFmDialog::buildUi() {
       {locText("smp2fm.editor.op"), QStringLiteral("MUL"), QStringLiteral("DT"), QStringLiteral("TL"),
        QStringLiteral("RS"), QStringLiteral("AR"), QStringLiteral("DR"), QStringLiteral("SR"),
        QStringLiteral("RR"), QStringLiteral("SL"), QStringLiteral("SSG"), QStringLiteral("AM")});
+  const std::array<QString, 12> kOpHeaderTips{
+      QStringLiteral("Operator & Role - Modulator (MOD) shapes tone; Carrier (CAR) outputs audio"),
+      QStringLiteral("Multiplier (MUL, 0..15) - frequency multiple of note pitch (0 = 0.5x)"),
+      QStringLiteral("Detune (DT, 0..7) - fine frequency offset for chorus and warmth"),
+      QStringLiteral("Total Level (TL, 0..127) - operator attenuation (0 = loudest, 127 = silent)"),
+      QStringLiteral("Rate Scaling (RS, 0..3) - speeds up envelopes on higher pitches"),
+      QStringLiteral("Attack Rate (AR, 0..31) - how fast the operator rises on note-on"),
+      QStringLiteral("Decay Rate (DR, 0..31) - fall speed from peak to sustain level"),
+      QStringLiteral("Sustain Rate (SR, 0..31) - secondary decay rate while note is held"),
+      QStringLiteral("Release Rate (RR, 0..15) - fade-out speed after note-off"),
+      QStringLiteral("Sustain Level (SL, 0..15) - level where decay transitions to sustain"),
+      QStringLiteral("SSG-EG Mode (0..15) - hardware envelope repeat / invert shape"),
+      QStringLiteral("Amplitude Modulation (AM) - enables global LFO tremolo on this operator")};
+  for (int col = 0; col < 12; ++col) {
+    if (QTableWidgetItem* hdr = operatorTable_->horizontalHeaderItem(col)) {
+      hdr->setToolTip(kOpHeaderTips[static_cast<std::size_t>(col)]);
+    }
+  }
   operatorTable_->verticalHeader()->setVisible(false);
   operatorTable_->setSelectionMode(QAbstractItemView::NoSelection);
   operatorTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -1312,33 +1328,50 @@ void SampleToFmDialog::buildUi() {
   operatorTable_->setTextElideMode(Qt::ElideNone);
   operatorTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
   operatorTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
-  operatorTable_->setColumnWidth(0, 66);
+  operatorTable_->setColumnWidth(0, 88);
   operatorTable_->horizontalHeader()->setSectionResizeMode(11, QHeaderView::Fixed);
-  operatorTable_->setColumnWidth(11, 30);
-  operatorTable_->horizontalHeader()->setMinimumSectionSize(36);
+  operatorTable_->setColumnWidth(11, 42);
+  operatorTable_->horizontalHeader()->setMinimumSectionSize(34);
   operatorTable_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-  // 4 operators fit with zero scrolling; keep ScrollBarAsNeeded so future >4-op chips scroll cleanly.
+  // 4 operators stretch evenly across the pane height with zero scrolling; keep ScrollBarAsNeeded
+  // (and switch to fixed row height when rowCount > 4) for future >4-op chips.
   operatorTable_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-  constexpr int kOpRowHeight = 36;
+  constexpr int kOpMinRowHeight = 40;
   constexpr int kOpHeaderHeight = 24;
-  operatorTable_->verticalHeader()->setDefaultSectionSize(kOpRowHeight);
-  operatorTable_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+  operatorTable_->verticalHeader()->setDefaultSectionSize(kOpMinRowHeight);
+  operatorTable_->verticalHeader()->setMinimumSectionSize(kOpMinRowHeight);
+  operatorTable_->verticalHeader()->setSectionResizeMode(
+      operatorTable_->rowCount() <= 4 ? QHeaderView::Stretch : QHeaderView::Fixed);
   operatorTable_->horizontalHeader()->setFixedHeight(kOpHeaderHeight);
-  operatorTable_->setMinimumHeight(kOpHeaderHeight + 4 * kOpRowHeight + 6);
+  operatorTable_->setMinimumHeight(kOpHeaderHeight + 4 * kOpMinRowHeight + 4);
   const std::array<int, 10> spinMax{15, 7, 127, 3, 31, 31, 31, 15, 15, 15};
   const std::array<const char*, 10> spinNames{
       "Mul", "Dt", "Tl", "Rs", "Ar", "Dr", "Sr", "Rr", "Sl", "Ssg"};
   for (int row = 0; row < 4; ++row) {
-    auto* roleLabel = new QLabel(QStringLiteral("OP%1").arg(row + 1), operatorTable_);
-    roleLabel->setObjectName(QStringLiteral("sampleToFmOp%1Role").arg(row + 1));
-    roleLabel->setAlignment(Qt::AlignCenter);
-    roleLabel->setContentsMargins(4, 0, 4, 0);
-    opRoleLabels_[static_cast<std::size_t>(row)] = roleLabel;
-    operatorTable_->setCellWidget(row, 0, roleLabel);
+    auto* roleCell = new QWidget(operatorTable_);
+    roleCell->setStyleSheet(QStringLiteral("background: transparent;"));
+    auto* roleLayout = new QHBoxLayout(roleCell);
+    roleLayout->setContentsMargins(6, 0, 4, 0);
+    roleLayout->setSpacing(5);
+    roleLayout->setAlignment(Qt::AlignVCenter | Qt::AlignLeft);
+    auto* opNumLabel = new QLabel(QStringLiteral("OP%1").arg(row + 1), roleCell);
+    opNumLabel->setStyleSheet(
+        QStringLiteral("QLabel { color: %1; font-weight: 700; font-size: 11px; background: transparent; }")
+            .arg(theme_.textPrimary.name()));
+    auto* badgeLabel = new QLabel(locText("smp2fm.op.modulator"), roleCell);
+    badgeLabel->setObjectName(QStringLiteral("sampleToFmOp%1Role").arg(row + 1));
+    badgeLabel->setAlignment(Qt::AlignCenter);
+    badgeLabel->setFixedSize(38, 18);
+    opRoleLabels_[static_cast<std::size_t>(row)] = badgeLabel;
+    roleLayout->addWidget(opNumLabel);
+    roleLayout->addWidget(badgeLabel);
+    roleLayout->addStretch(1);
+    operatorTable_->setCellWidget(row, 0, roleCell);
     for (int col = 0; col < 10; ++col) {
       auto* cell = new QWidget(operatorTable_);
+      cell->setStyleSheet(QStringLiteral("background: transparent;"));
       auto* cellLayout = new QHBoxLayout(cell);
-      cellLayout->setContentsMargins(0, 2, 0, 2);
+      cellLayout->setContentsMargins(0, 0, 0, 0);
       cellLayout->setSpacing(0);
       cellLayout->setAlignment(Qt::AlignCenter);
       auto* knob = new Knob(
@@ -1348,20 +1381,21 @@ void SampleToFmDialog::buildUi() {
       knob->setObjectName(QStringLiteral("sampleToFmOp%1%2")
                               .arg(row + 1)
                               .arg(QLatin1String(spinNames[static_cast<std::size_t>(col)])));
-      knob->setToolTip(QStringLiteral("%1 (0..%2) - drag, wheel, or double-click to type")
-                           .arg(QString::fromLatin1(spinNames[static_cast<std::size_t>(col)]))
-                           .arg(spinMax[static_cast<std::size_t>(col)]));
+      knob->setToolTip(QStringLiteral("%1 - drag, wheel, or double-click to type")
+                           .arg(kOpHeaderTips[static_cast<std::size_t>(col + 1)]));
       opKnobs_[static_cast<std::size_t>(row)][static_cast<std::size_t>(col)] = knob;
       cellLayout->addWidget(knob, 0, Qt::AlignCenter);
       operatorTable_->setCellWidget(row, col + 1, cell);
     }
     auto* amCell = new QWidget(operatorTable_);
+    amCell->setStyleSheet(QStringLiteral("background: transparent;"));
     auto* amLayout = new QHBoxLayout(amCell);
     amLayout->setContentsMargins(0, 0, 0, 0);
     amLayout->setSpacing(0);
     amLayout->setAlignment(Qt::AlignCenter);
     auto* am = new QCheckBox(amCell);
     am->setObjectName(QStringLiteral("sampleToFmOp%1Am").arg(row + 1));
+    am->setToolTip(kOpHeaderTips[11]);
     opAmChecks_[static_cast<std::size_t>(row)] = am;
     amLayout->addWidget(am);
     operatorTable_->setCellWidget(row, 11, amCell);
@@ -1597,12 +1631,12 @@ void SampleToFmDialog::buildUi() {
     stopSongPreview();
     reject();
   });
-  connect(candidateTable_, &QTableWidget::currentCellChanged, this,
-          [this](int currentRow, int, int, int) {
-            if (currentRow >= 0 && currentRow != selectedCandidate_ && currentRow < static_cast<int>(candidates_.size())) {
-              selectCandidate(currentRow);
-            }
-          });
+  candidateSpin_->setChanged([this](int value) {
+    const int idx = value - 1;
+    if (idx >= 0 && idx != selectedCandidate_ && idx < static_cast<int>(candidates_.size())) {
+      selectCandidate(idx);
+    }
+  });
 
   for (QCheckBox* check : algorithmChecks_) {
     connect(check, &QCheckBox::toggled, this, [this](bool) {
@@ -2395,7 +2429,7 @@ void SampleToFmDialog::updateModeUi() {
   if (seedLabel_ != nullptr) seedLabel_->setVisible(fm);
   if (seedSpin_ != nullptr) seedSpin_->setVisible(fm);
   fitButton_->setVisible(fm);
-  if (candidateColumn_ != nullptr) candidateColumn_->setVisible(fm);
+  if (algorithmBox_ != nullptr) algorithmBox_->setVisible(fm);
   if (editorBox_ != nullptr) editorBox_->setVisible(fm);
   chartTabs_->setMaximumHeight(fm ? 158 : QWIDGETSIZE_MAX);
   chartTabs_->setMinimumHeight(fm ? 136 : 220);
@@ -2651,42 +2685,39 @@ void SampleToFmDialog::refreshPsgPreview() {
 }
 
 void SampleToFmDialog::rebuildCandidateTable() {
-  if (candidateTable_ == nullptr) return;
-  candidateTable_->blockSignals(true);
-  candidateTable_->setRowCount(static_cast<int>(candidates_.size()));
-  for (int i = 0; i < static_cast<int>(candidates_.size()); ++i) {
-    const auto& c = candidates_[static_cast<std::size_t>(i)];
-    const auto percent = [](double value) {
-      return QStringLiteral("%1%").arg(static_cast<int>(std::lround(std::clamp(value, 0.0, 1.0) * 100.0)));
-    };
-    const QStringList cells{
-        QString::number(c.algorithm), percent(c.score),
-        QStringLiteral("%1 / %2 / %3 / %4")
+  if (candidateSpin_ == nullptr) return;
+  const int count = static_cast<int>(candidates_.size());
+  if (count <= 0) {
+    candidateSpin_->configure(1, 1, 1, std::numeric_limits<int>::min());
+    candidateSpin_->setEnabled(false);
+    if (candidateInfoLabel_ != nullptr) {
+      candidateInfoLabel_->setText(QStringLiteral("-"));
+      candidateInfoLabel_->setToolTip(locText("smp2fm.candidates.empty"));
+    }
+    return;
+  }
+  const int clamped = std::clamp(selectedCandidate_, 0, count - 1);
+  candidateSpin_->configure(1, count, clamped + 1, std::numeric_limits<int>::min());
+  candidateSpin_->setEnabled(!workerRunning_);
+  const auto& c = candidates_[static_cast<std::size_t>(clamped)];
+  if (candidateInfoLabel_ != nullptr) {
+    const int pct = static_cast<int>(std::lround(std::clamp(c.score, 0.0, 1.0) * 100.0));
+    candidateInfoLabel_->setText(QStringLiteral("/ %1 (%2%)").arg(count).arg(pct));
+    candidateInfoLabel_->setToolTip(
+        QStringLiteral("Algorithm %1 | Match %2% (Harmonic %3% / Envelope %4% / Attack %5% / Wave %6%)")
+            .arg(c.algorithm)
+            .arg(pct)
             .arg(static_cast<int>(std::lround(std::clamp(c.harmonicScore, 0.0, 1.0) * 100.0)))
             .arg(static_cast<int>(std::lround(std::clamp(c.envelopeScore, 0.0, 1.0) * 100.0)))
             .arg(static_cast<int>(std::lround(std::clamp(c.attackScore, 0.0, 1.0) * 100.0)))
-            .arg(static_cast<int>(std::lround(std::clamp(c.waveformScore, 0.0, 1.0) * 100.0)))};
-    for (int col = 0; col < cells.size(); ++col) {
-      auto* item = new QTableWidgetItem(cells[col]);
-      item->setTextAlignment(Qt::AlignCenter);
-      candidateTable_->setItem(i, col, item);
-    }
-    candidateTable_->setRowHeight(i, 25);
+            .arg(static_cast<int>(std::lround(std::clamp(c.waveformScore, 0.0, 1.0) * 100.0))));
   }
-  if (selectedCandidate_ >= 0 && selectedCandidate_ < static_cast<int>(candidates_.size())) {
-    candidateTable_->setCurrentCell(selectedCandidate_, 0);
-  }
-  candidateTable_->blockSignals(false);
-  candidatesEmptyLabel_->setVisible(candidates_.empty());
-  candidateTable_->setVisible(!candidates_.empty() || workerRunning_);
 }
 
 void SampleToFmDialog::selectCandidate(int index) {
   if (index < 0 || index >= static_cast<int>(candidates_.size())) return;
   selectedCandidate_ = index;
-  candidateTable_->blockSignals(true);
-  candidateTable_->setCurrentCell(index, 0);
-  candidateTable_->blockSignals(false);
+  rebuildCandidateTable();
   loadPatchToControls();
   updateCharts();
   updateApplyState();
@@ -2710,6 +2741,10 @@ void SampleToFmDialog::selectCandidate(int index) {
 void SampleToFmDialog::updateOperatorRolesAndDiagram(int algorithm, int feedback) {
   const int alg = std::clamp(algorithm, 0, 7);
   const int fb = std::clamp(feedback, 0, 7);
+  if (algorithmBox_ != nullptr) {
+    algorithmBox_->setTitle(
+        locText("smp2fm.alg.diagram", {{"alg", std::to_string(alg)}, {"fb", std::to_string(fb)}}));
+  }
   if (algorithmDiagram_ != nullptr) {
     algorithmDiagram_->setAlgorithm(alg, fb);
   }
@@ -2720,22 +2755,25 @@ void SampleToFmDialog::updateOperatorRolesAndDiagram(int algorithm, int feedback
   const QString carTip = locText("smp2fm.op.carrier.tip");
   const QString modTip = locText("smp2fm.op.modulator.tip");
   for (int row = 0; row < 4; ++row) {
-    QLabel* label = opRoleLabels_[static_cast<std::size_t>(row)];
-    if (label == nullptr) continue;
+    QLabel* badge = opRoleLabels_[static_cast<std::size_t>(row)];
+    if (badge == nullptr) continue;
     const bool carrier = (carrierMask & (1u << row)) != 0u;
-    label->setText(QStringLiteral("OP%1 %2").arg(row + 1).arg(carrier ? carTag : modTag));
-    label->setStyleSheet(
-        carrier ? QStringLiteral("QLabel { color: %1; background: rgba(%2,%3,%4,38); "
-                                 "border-radius: 4px; font-weight: 700; font-size: 10px; "
-                                 "padding: 2px 4px; margin: 4px 2px; }")
+    badge->setText(carrier ? carTag : modTag);
+    badge->setStyleSheet(
+        carrier ? QStringLiteral("QLabel { color: %1; background: rgba(%2,%3,%4,46); "
+                                 "border: 1px solid %1; border-radius: 4px; "
+                                 "font-weight: 700; font-size: 9px; padding: 0px; }")
                       .arg(theme_.accent.name())
                       .arg(theme_.accent.red())
                       .arg(theme_.accent.green())
                       .arg(theme_.accent.blue())
-                : QStringLiteral("QLabel { color: %1; background: transparent; "
-                                 "font-weight: 500; font-size: 10px; padding: 2px 4px; margin: 4px 2px; }")
-                      .arg(theme_.textDim.name()));
-    label->setToolTip(carrier ? carTip : modTip);
+                : QStringLiteral("QLabel { color: %1; background: %2; "
+                                 "border: 1px solid %3; border-radius: 4px; "
+                                 "font-weight: 600; font-size: 9px; padding: 0px; }")
+                      .arg(theme_.textDim.name())
+                      .arg(theme_.panelAltBg.name())
+                      .arg(theme_.border.name()));
+    badge->setToolTip(carrier ? carTip : modTip);
   }
 }
 
@@ -2843,20 +2881,7 @@ void SampleToFmDialog::evaluateEditedPatchNow() {
   result_.analysis = evaluated.analysis;
   result_.candidates = candidates_;
   result_.bestCandidate = selectedCandidate_;
-  candidateTable_->blockSignals(true);
-  const int row = selectedCandidate_;
-  if (auto* item = candidateTable_->item(row, 0)) item->setText(QString::number(updated.algorithm));
-  if (auto* item = candidateTable_->item(row, 1)) {
-    item->setText(QStringLiteral("%1%").arg(static_cast<int>(std::lround(updated.score * 100.0))));
-  }
-  if (auto* item = candidateTable_->item(row, 2)) {
-    item->setText(QStringLiteral("%1 / %2 / %3 / %4")
-                      .arg(static_cast<int>(std::lround(updated.harmonicScore * 100.0)))
-                      .arg(static_cast<int>(std::lround(updated.envelopeScore * 100.0)))
-                      .arg(static_cast<int>(std::lround(updated.attackScore * 100.0)))
-                      .arg(static_cast<int>(std::lround(updated.waveformScore * 100.0))));
-  }
-  candidateTable_->blockSignals(false);
+  rebuildCandidateTable();
   editorHintLabel_->setText(QString::fromStdString(updated.label) + QStringLiteral("  |  ") +
                             locText("smp2fm.editor.edited"));
   if (selectedSource_ >= 0 && selectedSource_ < static_cast<int>(sources_.size())) {
@@ -2932,7 +2957,7 @@ void SampleToFmDialog::setBatchControlsEnabled(bool enabled) {
   if (modeCombo_ != nullptr) modeCombo_->setEnabled(enabled);
   if (modeOptionsStack_ != nullptr) modeOptionsStack_->setEnabled(enabled);
   if (seedSpin_ != nullptr) seedSpin_->setEnabled(enabled);
-  if (candidateTable_ != nullptr) candidateTable_->setEnabled(enabled);
+  if (candidateSpin_ != nullptr) candidateSpin_->setEnabled(enabled && !candidates_.empty());
   if (editorBox_ != nullptr) editorBox_->setEnabled(enabled);
   updateApplyState();
 }
