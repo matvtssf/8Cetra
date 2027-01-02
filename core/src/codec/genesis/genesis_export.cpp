@@ -1,6 +1,7 @@
 #include "akseq/codec/genesis/genesis_export.h"
 
 #include "akseq/play/lfo_forms.h"
+#include "akseq/play/psg_envelope.h"
 
 #include "akseq/config/fm_patch.h"
 #include "akseq/play/psx_envelope_law.h"
@@ -133,12 +134,6 @@ int psgAttenuation(double gain) noexcept {
   if (gain >= 1.0) return 0;
   const double db = -20.0 * std::log10(gain);
   return std::clamp(static_cast<int>(std::lround(db / 2.0)), 0, 15);
-}
-
-bool instrumentEnvelopeHasShape(const hub::HubAdsrLane& lane) noexcept {
-  return lane.decaySeconds > 0.001 || lane.sustainLevel < 0.99 ||
-         lane.sustainDecaySeconds > 0.001 || lane.attackSeconds > 0.005 ||
-         lane.releaseSeconds > 0.02;
 }
 
 bool isGenesisSourceDriver(const std::string& id) noexcept {
@@ -567,22 +562,29 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
       }
       if (out.kind == config::GenesisVoiceKind::PsgTone ||
           out.kind == config::GenesisVoiceKind::PsgNoise) {
+        // Keep the sample amplitude contour in the converted patch and attenuate it with
+        // the instrument ADSR; the lane alone must not erase a decaying sample envelope.
         const play::ScheduleTrack& sourceTrack = plan.tracks[trackIndex];
         const hub::HubAdsrLane* lane = nullptr;
         for (const hub::HubAdsrLane& candidate : sourceTrack.envelopes) {
           if (candidate.tick > note.startTick) break;
           lane = &candidate;
         }
-        if (lane != nullptr && instrumentEnvelopeHasShape(*lane)) {
-          out.psgEnvActive = true;
-          out.psgAttackSec = static_cast<float>(std::clamp(lane->attackSeconds, 0.0, 0.5));
-          out.psgDecaySec = static_cast<float>(std::clamp(lane->decaySeconds, 0.005, 1.5));
-          out.psgSustainLevel =
-              static_cast<float>(std::clamp(lane->sustainLevel, 0.02, 1.0));
-          out.psgSustainDecaySec =
-              static_cast<float>(std::clamp(lane->sustainDecaySeconds, 0.0, 4.0));
-          out.psgReleaseSec =
-              static_cast<float>(std::clamp(lane->releaseSeconds, 0.008, 2.0));
+        if (lane != nullptr && play::instrumentEnvelopeHasShape(*lane)) {
+          play::PsgEnvelopeShape sampleShape;
+          sampleShape.active = out.psgEnvActive;
+          sampleShape.attackSec = out.psgAttackSec;
+          sampleShape.decaySec = out.psgDecaySec;
+          sampleShape.sustainLevel = out.psgSustainLevel;
+          sampleShape.sustainDecaySec = out.psgSustainDecaySec;
+          sampleShape.releaseSec = out.psgReleaseSec;
+          const play::PsgEnvelopeShape combined = play::combinePsgEnvelope(sampleShape, *lane);
+          out.psgEnvActive = combined.active;
+          out.psgAttackSec = combined.attackSec;
+          out.psgDecaySec = combined.decaySec;
+          out.psgSustainLevel = combined.sustainLevel;
+          out.psgSustainDecaySec = combined.sustainDecaySec;
+          out.psgReleaseSec = combined.releaseSec;
         }
       }
       if (out.kind != config::GenesisVoiceKind::Fm &&
@@ -1254,22 +1256,6 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
       float psgSus = note.psgSustainLevel;
       float psgSusDec = note.psgSustainDecaySec;
       float psgRel = note.psgReleaseSec;
-      if (note.trackIndex < plan.tracks.size()) {
-        const hub::HubAdsrLane* lane = nullptr;
-        for (const hub::HubAdsrLane& candidate : plan.tracks[note.trackIndex].envelopes) {
-          if (candidate.tick > note.startTick) break;
-          lane = &candidate;
-        }
-        if (lane != nullptr && instrumentEnvelopeHasShape(*lane)) {
-          psgEnvOn = true;
-          psgAtk = static_cast<float>(std::clamp(lane->attackSeconds, 0.0, 0.5));
-          psgDec = static_cast<float>(std::clamp(lane->decaySeconds, 0.005, 1.5));
-          psgSus = static_cast<float>(std::clamp(lane->sustainLevel, 0.02, 1.0));
-          psgSusDec =
-              static_cast<float>(std::clamp(lane->sustainDecaySeconds, 0.0, 4.0));
-          psgRel = static_cast<float>(std::clamp(lane->releaseSeconds, 0.008, 2.0));
-        }
-      }
       if (psgEnvOn && note.voice >= 0 && note.voice < 4) {
         constexpr std::uint64_t kTickSamples = 735;  // 60 Hz envelope stepping at 44.1 kHz
         const double dtSec = static_cast<double>(kTickSamples) / 44100.0;

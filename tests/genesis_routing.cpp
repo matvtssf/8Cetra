@@ -364,6 +364,50 @@ void testTrackRouteProjectRoundtrip() {
         "project roundtrip keeps per-track Genesis chip routes and PSG patch fields");
 }
 
+void testPsgSampleAmplitudeWithSustainingInstrumentAdsr() {
+  using namespace akseq::config;
+  akseq::play::AkaoBank bank = makeBank(GenesisVoiceKind::PsgTone);
+  akseq::config::GenesisPatch& patch = bank.genesisPatches[0];
+  patch.psgEnvActive = true;
+  patch.psgAttackSec = 0.001f;
+  patch.psgDecaySec = 0.03f;
+  patch.psgSustainLevel = 0.10f;
+  patch.psgSustainDecaySec = 0.05f;
+  patch.psgReleaseSec = 0.02f;
+  akseq::play::HubSchedule plan = makePlan(1);
+  akseq::hub::HubAdsrLane lane;
+  lane.tick = 0;
+  lane.attackSeconds = 0.002;
+  lane.decaySeconds = 0.05;
+  lane.sustainLevel = 0.8;
+  lane.releaseSeconds = 0.05;
+  plan.tracks[0].envelopes.push_back(lane);
+  akseq::play::GenesisRendererConfig cfg;
+  cfg.sampleRate = 44100;
+  cfg.oversample = 2;
+  cfg.targetDriver = "genesis";
+  akseq::play::GenesisRenderer renderer(cfg, bank);
+  std::string error;
+  check(renderer.configureFromPlan(plan, &error),
+        "PSG sample-amplitude plan configures: " + error);
+  const std::size_t frames = 44100 * 2 / 5;
+  std::vector<float> left(frames, 0.0f);
+  std::vector<float> right(frames, 0.0f);
+  renderer.render(left.data(), right.data(), frames);
+  const auto rmsIn = [&](std::size_t from, std::size_t to) {
+    double sum = 0.0;
+    for (std::size_t i = from; i < std::min(to, frames); ++i) {
+      sum += static_cast<double>(left[i]) * left[i];
+    }
+    return std::sqrt(sum / static_cast<double>(std::max<std::size_t>(1, to - from)));
+  };
+  const double early = rmsIn(0, 2205);
+  const double late = rmsIn(frames - 4410, frames);
+  check(early > 1.0e-4 && late < early * 0.4,
+        "PSG overflow keeps the sample amplitude decay under a sustaining instrument ADSR "
+        "(early=" + std::to_string(early) + " late=" + std::to_string(late) + ")");
+}
+
 }  // namespace
 
 int main() {
@@ -372,6 +416,7 @@ int main() {
   testGenesisHardPanThreshold();
   testSlowAttackFitting();
   testTrackRouteProjectRoundtrip();
+  testPsgSampleAmplitudeWithSustainingInstrumentAdsr();
   std::cout << (failures == 0 ? "genesis_routing: all checks passed\n"
                               : "genesis_routing: " + std::to_string(failures) + " check(s) failed\n");
   return failures == 0 ? 0 : 1;

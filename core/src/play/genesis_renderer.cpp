@@ -4,6 +4,7 @@
 #include "akseq/config/fm_patch.h"
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/lfo_forms.h"
+#include "akseq/play/psg_envelope.h"
 #include "akseq/play/psx_envelope_law.h"
 
 #include <algorithm>
@@ -267,12 +268,6 @@ bool isSampleKind(config::GenesisVoiceKind kind) noexcept {
   return kind == config::GenesisVoiceKind::Rf5c164 || kind == config::GenesisVoiceKind::Pwm ||
          kind == config::GenesisVoiceKind::Dac || kind == config::GenesisVoiceKind::Cda ||
          kind == config::GenesisVoiceKind::Stream;
-}
-
-bool instrumentEnvelopeHasShape(const hub::HubAdsrLane& lane) noexcept {
-  return lane.decaySeconds > 0.001 || lane.sustainLevel < 0.99 ||
-         lane.sustainDecaySeconds > 0.001 || lane.attackSeconds > 0.005 ||
-         lane.releaseSeconds > 0.02;
 }
 
 config::GenesisPatch defaultPsgTonePatch() noexcept {
@@ -1696,25 +1691,30 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
       }
       if (slotNote.kind == config::GenesisVoiceKind::PsgTone ||
           slotNote.kind == config::GenesisVoiceKind::PsgNoise) {
-        // THE INSTRUMENT'S VOLUME ENVELOPE SHAPES THE PSG TOO.  The converted patch's own
-        // envelope is only a fallback fitted from the sample; a track whose source
-        // instrument states an ADSR lane should have the PSG follow that envelope, which is
-        // what the user hears from the instrument on the source hardware.
+        // THE SAMPLE'S AMPLITUDE CONTOUR AND THE INSTRUMENT ADSR BOTH SHAPE THE PSG.
+        // The converted patch carries the sample-fitted envelope; the track's hub lane
+        // adds the instrument ADSR on top of it.  Combining (rather than replacing) keeps
+        // a decaying timpani sample decaying even when the instrument ADSR sustains.
         const hub::HubAdsrLane* lane = nullptr;
         for (const hub::HubAdsrLane& candidate : track.envelopes) {
           if (candidate.tick > note.startTick) break;
           lane = &candidate;
         }
         if (lane != nullptr && instrumentEnvelopeHasShape(*lane)) {
-          slotNote.psgEnvActive = true;
-          slotNote.psgAttackSec = static_cast<float>(std::clamp(lane->attackSeconds, 0.0, 0.5));
-          slotNote.psgDecaySec = static_cast<float>(std::clamp(lane->decaySeconds, 0.005, 1.5));
-          slotNote.psgSustainLevel =
-              static_cast<float>(std::clamp(lane->sustainLevel, 0.02, 1.0));
-          slotNote.psgSustainDecaySec =
-              static_cast<float>(std::clamp(lane->sustainDecaySeconds, 0.0, 4.0));
-          slotNote.psgReleaseSec =
-              static_cast<float>(std::clamp(lane->releaseSeconds, 0.008, 2.0));
+          PsgEnvelopeShape sampleShape;
+          sampleShape.active = slotNote.psgEnvActive;
+          sampleShape.attackSec = slotNote.psgAttackSec;
+          sampleShape.decaySec = slotNote.psgDecaySec;
+          sampleShape.sustainLevel = slotNote.psgSustainLevel;
+          sampleShape.sustainDecaySec = slotNote.psgSustainDecaySec;
+          sampleShape.releaseSec = slotNote.psgReleaseSec;
+          const PsgEnvelopeShape combined = combinePsgEnvelope(sampleShape, *lane);
+          slotNote.psgEnvActive = combined.active;
+          slotNote.psgAttackSec = combined.attackSec;
+          slotNote.psgDecaySec = combined.decaySec;
+          slotNote.psgSustainLevel = combined.sustainLevel;
+          slotNote.psgSustainDecaySec = combined.sustainDecaySec;
+          slotNote.psgReleaseSec = combined.releaseSec;
         }
       }
       // Decide the internal pool and a preferred slot.
