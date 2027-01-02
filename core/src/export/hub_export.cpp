@@ -57,6 +57,79 @@ std::optional<int> psxArticulationId(const std::string& id) {
   return value;
 }
 
+bool isGenesisSourceDriver(std::string_view sourceDriver) noexcept {
+  return sourceDriver == "genesis" || sourceDriver == "genesis32x" || sourceDriver == "segacd";
+}
+
+bool usesLinearHardwareGain(std::string_view sourceDriver) noexcept {
+  return sourceDriver == "n64" || isGenesisSourceDriver(sourceDriver);
+}
+
+std::optional<int> preferredGmDrumKeyForName(const std::string& rawName) {
+  std::string name;
+  name.reserve(rawName.size());
+  for (const char c : rawName) {
+    if (c >= 'A' && c <= 'Z') {
+      name.push_back(static_cast<char>(c - 'A' + 'a'));
+    } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+      name.push_back(c);
+    } else {
+      name.push_back(' ');
+    }
+  }
+  if (name.empty()) return std::nullopt;
+  struct Entry {
+    const char* keyword;
+    int key;
+  };
+  static constexpr Entry kTable[] = {
+      {"bass drum", 36},
+      {"kick", 36},
+      {"side stick", 37},
+      {"rim", 37},
+      {"stick", 37},
+      {"snare", 38},
+      {"clap", 39},
+      {"floor tom", 41},
+      {"low tom", 41},
+      {"closed hat", 42},
+      {"closed hi", 42},
+      {"hi-hat", 42},
+      {"hihat", 42},
+      {"chh", 42},
+      {"pedal hat", 44},
+      {"mid tom", 45},
+      {"open hat", 46},
+      {"open hi", 46},
+      {"ohh", 46},
+      {"timpani", 47},
+      {"high tom", 48},
+      {"hi tom", 48},
+      {"tom", 45},
+      {"crash", 49},
+      {"ride", 51},
+      {"tambourine", 54},
+      {"cowbell", 56},
+      {"bongo", 60},
+      {"conga", 63},
+      {"scratch", 69},
+      {"cabasa", 70},
+      {"maraca", 70},
+      {"shaker", 70},
+  };
+  const Entry* best = nullptr;
+  std::size_t bestLen = 0;
+  for (const Entry& entry : kTable) {
+    const std::size_t len = std::char_traits<char>::length(entry.keyword);
+    if (len <= bestLen) continue;
+    if (name.find(entry.keyword) != std::string::npos) {
+      best = &entry;
+      bestLen = len;
+    }
+  }
+  return best != nullptr ? std::optional<int>(best->key) : std::nullopt;
+}
+
 // GM'S CC7/CC11 CURVE IS CONCAVE; THE N64 HUB'S GAIN IS LINEAR. A General MIDI synth applies roughly
 // gain = (cc/127)^2 to channel volume and expression, while a `sourceDriver == "n64"` HubScore states the
 // hardware's linear `channelVol * masterVol * volScale * gain` in 0..1. Writing that linear value straight into
@@ -597,6 +670,7 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
   constexpr int kFirstDrumKey = 36;  // General MIDI's first percussion key
   int mergedDrumVariant = -1;
   int nextDrumKey = kFirstDrumKey;
+  std::set<int> usedDrumKeys;
   std::size_t drumNotesMerged = 0;
   std::size_t percussionNotesWithoutDrumChannel = 0;  // notes written as melodic presets because the option is off
   std::set<std::string> percussionKitsOffDrumChannel;  // the distinct kits that keep their own preset
@@ -692,11 +766,23 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
     if (const auto existing = drumPieceKey.find(signature); existing != drumPieceKey.end()) {
       return existing->second;
     }
-    if (nextDrumKey > 127) {
-      ++drumKeysExhausted;
-      return -1;
+    int assignedKey = -1;
+    if (isGenesisSourceDriver(score.provenance.sourceDriver)) {
+      std::optional<int> pref = preferredGmDrumKeyForName(instrument->name);
+      if (!pref.has_value()) pref = preferredGmDrumKeyForName(sample.name);
+      if (pref.has_value() && usedDrumKeys.count(*pref) == 0) {
+        assignedKey = *pref;
+      }
     }
-    const int assignedKey = nextDrumKey++;
+    if (assignedKey < 0) {
+      while (nextDrumKey <= 127 && usedDrumKeys.count(nextDrumKey) != 0) ++nextDrumKey;
+      if (nextDrumKey > 127) {
+        ++drumKeysExhausted;
+        return -1;
+      }
+      assignedKey = nextDrumKey++;
+    }
+    usedDrumKeys.insert(assignedKey);
     HubExportZone zone;
     zone.lowKey = assignedKey;
     zone.highKey = assignedKey;
@@ -849,7 +935,8 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
         // really is articulation-based; an N64 track can mix 0xEC kit hits with melodic notes and must keep
         // following its own instrument (the "do not break N64 mixed tracks" rule).
         if (options.percussionOnDrumChannel &&
-            (score.provenance.sourceDriver == "ff8" || score.provenance.sourceDriver == "ff9") &&
+            (score.provenance.sourceDriver == "ff8" || score.provenance.sourceDriver == "ff9" ||
+             isGenesisSourceDriver(score.provenance.sourceDriver)) &&
             track.voiceKind == "percussion") {
           return true;
         }
@@ -1012,11 +1099,14 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
         "recognise the part as percussion");
   }
   if (drumNotesMerged > 0) {
+    const int minDrumKey = usedDrumKeys.empty() ? kFirstDrumKey : *usedDrumKeys.begin();
+    const int maxDrumKey = usedDrumKeys.empty() ? (nextDrumKey - 1) : *usedDrumKeys.rbegin();
     plan->report.push_back(
         "hub export plan: " + std::to_string(drumNotesMerged) + " drum hit(s) from " +
         std::to_string(drumInstrumentIds.size()) + " source kit(s) merged into ONE bank-128 preset at program " +
         std::to_string(plan->variants.empty() ? 0 : plan->variants[static_cast<std::size_t>(mergedDrumVariant)].patch) +
-        " with " + std::to_string(drumPieces) + " keyed piece(s) (keys 36.." + std::to_string(nextDrumKey - 1) +
+        " with " + std::to_string(drumPieces) + " keyed piece(s) (keys " + std::to_string(minDrumKey) + ".." +
+        std::to_string(maxDrumKey) +
         "); every percussion track shares MIDI channel 10, so per-kit program changes could sound one kit's notes "
         "with another kit's samples");
   }
@@ -1777,7 +1867,7 @@ bool writeConsolidatedMidi(const std::string& path, const hub::HubScore& score, 
     // ---- level lanes: every controller is carried over; panning only in MatchVolumePan ----------------
     if (t < score.tracks.size()) {
       if (!matchMix) omittedPanLfoLanes += score.tracks[t].panLfos.size();
-      const bool linearGain = score.provenance.sourceDriver == "n64";
+      const bool linearGain = usesLinearHardwareGain(score.provenance.sourceDriver);
       std::array<double, 4> current = {1.0, 1.0, 0.0, 0.0};
       for (const hub::HubControlPoint& point : score.tracks[t].controls) {
         if (point.param == hub::HubLevelParam::Pan && !matchMix) {
@@ -2033,7 +2123,7 @@ bool writePackIdleMidi(const std::string& path, const hub::HubScore& score, cons
   const double rangeSemitones =
       clampValue(std::max(options.pitchBendRangeSemitones, plan.pitchBendRangeSemitones), 1.0, 96.0);
   const PackIdleLayout layout = computePackIdleLayout(score, plan);
-  const bool linearGain = score.provenance.sourceDriver == "n64";
+  const bool linearGain = usesLinearHardwareGain(score.provenance.sourceDriver);
 
   std::vector<Slot> slots(static_cast<std::size_t>(layout.slotCount));
   for (std::size_t i = 0; i < slots.size(); ++i) {
@@ -2883,7 +2973,7 @@ bool exportMidiFromHub(const std::string& path, const hub::HubScore& score, cons
 
     // ---- level lanes ------------------------------------------------------------------------
     if (t < score.tracks.size()) {
-      const bool linearGain = score.provenance.sourceDriver == "n64";
+      const bool linearGain = usesLinearHardwareGain(score.provenance.sourceDriver);
       std::array<double, 4> current = {1.0, 1.0, 0.0, 0.0};  // volume, expression, pan, reverb
       for (const hub::HubControlPoint& point : score.tracks[t].controls) {
         const std::uint8_t channel = hasMelodic[t] ? melodicCh : static_cast<std::uint8_t>(kMidiDrumChannel);

@@ -112,6 +112,7 @@ class SongListDialog;
 // The export modal is built by `onExportDialog` and by the `--shot-dialog export` branch; its definition is in
 // `export_dialog.h`.
 class ExportDialog;
+class FmToSampleDialog;
 
 // WHERE THE SETTINGS FILE LIVES, in the order it should be looked for. Exposed because `main()` has to read the
 // persisted language BEFORE it constructs the window: every label in the window is resolved at construction, so
@@ -1353,7 +1354,9 @@ class MainWindow : public QMainWindow {
   // body the Export modal's MID/SF2 tab runs, save pickers included.
   [[nodiscard]] bool exportMidiSf2Pair(const QString& midiPath, const QString& sf2Path, bool includeSf2,
                                        const akseq::exporter::MidiSf2ExportOptions& options,
-                                       std::vector<std::string>* report, std::string* error);
+                                       std::vector<std::string>* report, std::string* error,
+                                       const akseq::play::AkaoBank* bankOverride = nullptr,
+                                       const akseq::codec::akao::Sequence* sequenceOverride = nullptr);
   void onExportMidiSf2WithOptions(const akseq::exporter::MidiSf2ExportOptions& options, bool includeSf2);
   // The session's stored preference as the exporter's option struct (settings.h's `midiSf2*` keys).
   [[nodiscard]] akseq::exporter::MidiSf2ExportOptions midiSf2ExportOptions() const;
@@ -1361,7 +1364,8 @@ class MainWindow : public QMainWindow {
   // sample names. Rows are identified by `HubSample::id`, so the SF2 writer can never serve a zone a neighbour's
   // audio. `report` names whatever could not be decoded.
   [[nodiscard]] std::vector<akseq::sf2::Sf2PcmSample> hubPcmSamples(
-      std::vector<std::string>* report, const akseq::hub::HubScore* score = nullptr);
+      std::vector<std::string>* report, const akseq::hub::HubScore* score = nullptr,
+      const akseq::play::AkaoBank* bankOverride = nullptr);
   // THE SAME TWO WRITES WITHOUT A FILE DIALOG (the `--export-psf` seam's pattern): `--export-mid-sf2
   // <stem>` calls this so a script — and the user's own verification — can read what the export actually
   // CONTAINS rather than trusting the dialog path. Writes `<stem>.mid` + `<stem>.sf2` from the hub.
@@ -1374,7 +1378,8 @@ class MainWindow : public QMainWindow {
   // intermediate — and the bank decode for everything else. See the definition beside
   // `exportMidiSf2ForCheck`.
   [[nodiscard]] bool writeSf2Half(const QString& path, const akseq::config::InstrumentModel& model,
-                                  std::string* error);
+                                  std::string* error,
+                                  const akseq::play::AkaoBank* bankOverride = nullptr);
   // The model the generic MIDI/SF2 export describes: the song's own bank + the SOURCE driver's names and
   // GM assignments, never the FF7 target catalogue (that stays with the mapping modal). See the
   // definition, next to `onExportMidiSf2`.
@@ -2276,6 +2281,10 @@ class MainWindow : public QMainWindow {
   void openNewSongDialog();
   void openAdaptationDialog();
   void openFmToSampleDialog();
+  void wireFmToSampleDialogCallbacks(
+      akseq::ui::FmToSampleDialog& dialog,
+      const std::shared_ptr<const akseq::play::AkaoBank>& sourceBank,
+      const std::string& targetDriverId);
   void openSampleToFmDialog();
   void openPreferencesDialog();
  public:

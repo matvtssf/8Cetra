@@ -80,6 +80,18 @@ void writeFixedString(std::vector<std::uint8_t>& buf, const std::string& str, st
   }
 }
 
+std::size_t mirrorPingPongLoop(std::vector<std::int16_t>* pcm, std::size_t begin, std::size_t end) {
+  if (pcm == nullptr || begin + 3 > end || end > pcm->size()) return end;
+  const std::size_t body = end - begin;
+  const std::size_t mirroredEnd = end + body - 2;
+  pcm->resize(mirroredEnd);
+  for (std::size_t index = end - 2, write = end; write < mirroredEnd; --index, ++write) {
+    (*pcm)[write] = (*pcm)[index];
+    if (index == begin + 1) break;
+  }
+  return mirroredEnd;
+}
+
 struct DecodedSample {
   std::string name;
   std::vector<std::int16_t> pcm;
@@ -88,6 +100,7 @@ struct DecodedSample {
   bool loopRepeat = false;
   int unityKey = 72;
   int fineTuneCents = 0;
+  int sampleRate = 44100;
 };
 
 DecodedSample decodeArticulation(const play::AkaoBank& bank, std::size_t index, const std::string& name) {
@@ -98,6 +111,26 @@ DecodedSample decodeArticulation(const play::AkaoBank& bank, std::size_t index, 
   const auto& art = bank.articulations[index];
   res.unityKey = art.unityKey;
   res.fineTuneCents = art.fineTuneCents;
+
+  if (index < bank.sourcePcm.size() && !bank.sourcePcm[index].pcm.empty()) {
+    const play::AkaoBank::SourcePcm& spcm = bank.sourcePcm[index];
+    res.pcm = spcm.pcm;
+    const std::size_t pcmSize = res.pcm.size();
+    std::size_t loopEnd = spcm.loopEnd == 0 ? pcmSize : std::min<std::size_t>(spcm.loopEnd, pcmSize);
+    std::size_t loopStart = std::min<std::size_t>(spcm.loopStart, loopEnd);
+    const bool looped = spcm.looped && (loopStart + 1 < loopEnd);
+    if (looped && spcm.pingPong && !spcm.sustainLooped) {
+      loopEnd = mirrorPingPongLoop(&res.pcm, loopStart, loopEnd);
+    }
+    res.loopRepeat = looped;
+    res.loopStart = looped ? static_cast<std::uint32_t>(loopStart) : 0u;
+    res.loopEnd = looped ? static_cast<std::uint32_t>(loopEnd) : static_cast<std::uint32_t>(res.pcm.size());
+    res.sampleRate = spcm.sampleRate > 0 ? static_cast<int>(spcm.sampleRate)
+                                         : (art.storedRateHz > 0 ? static_cast<int>(art.storedRateHz) : 44100);
+    res.unityKey = spcm.rootKey >= 0 ? spcm.rootKey : art.unityKey;
+    res.fineTuneCents = spcm.rootKey >= 0 ? spcm.tuneCents : (art.fineTuneCents + spcm.tuneCents);
+    return res;
+  }
 
   const auto* coll = bank.collectionForArticulation(index);
   const std::uint8_t* sampleData = coll ? coll->samples.data() : bank.samples.data();
@@ -263,7 +296,14 @@ bool exportSf2(const std::string& path,
                const config::InstrumentModel& model,
                const codec::akao::Sequence* sequence,
                std::string* error) {
-  if (bank.empty()) {
+  bool hasSourcePcm = false;
+  for (const auto& spcm : bank.sourcePcm) {
+    if (!spcm.pcm.empty()) {
+      hasSourcePcm = true;
+      break;
+    }
+  }
+  if (bank.empty() && (bank.articulations.empty() || !hasSourcePcm)) {
     if (error) *error = "Cannot export SF2: bank is empty";
     return false;
   }
@@ -319,18 +359,33 @@ bool exportSf2(const std::string& path,
     SampleBounds b;
     b.startWord = currentSampleWord;
     b.endWord = currentSampleWord + static_cast<std::uint32_t>(s.pcm.size());
-    b.startLoopWord = b.startWord + s.loopStart;
-    b.endLoopWord = b.startWord + s.loopEnd;
+    b.startLoopWord =
+        b.startWord + std::min<std::uint32_t>(s.loopStart, static_cast<std::uint32_t>(s.pcm.size()));
+    b.endLoopWord =
+        b.startWord + std::min<std::uint32_t>(s.loopEnd, static_cast<std::uint32_t>(s.pcm.size()));
 
+    // SF2 2.01 §7.10: `dwEnd` must be at least 16 sample frames past `dwEndloop` with loop-continuation audio.
+    const bool wrapLoop = s.loopRepeat && s.loopEnd > s.loopStart + 1 && s.loopEnd <= s.pcm.size();
+    const std::uint32_t loopLen = wrapLoop ? s.loopEnd - s.loopStart : 0;
+    const std::uint32_t existingPost =
+        wrapLoop ? static_cast<std::uint32_t>(s.pcm.size()) - s.loopEnd : 0;
     for (const std::int16_t sampleVal : s.pcm) {
       writeU16LE(smplChunk, static_cast<std::uint16_t>(sampleVal));
+    }
+    if (wrapLoop && existingPost < 16) {
+      const std::uint32_t fill = 16 - existingPost;
+      for (std::uint32_t k = 0; k < fill; ++k) {
+        const std::int16_t val = s.pcm[s.loopStart + ((existingPost + k) % loopLen)];
+        writeU16LE(smplChunk, static_cast<std::uint16_t>(val));
+      }
+      b.endWord += fill;
     }
     // 46 zero samples padding required by SF2 2.04
     for (int p = 0; p < 46; ++p) {
       writeU16LE(smplChunk, 0);
     }
 
-    currentSampleWord += static_cast<std::uint32_t>(s.pcm.size() + 46);
+    currentSampleWord = b.endWord + 46;
     bounds.push_back(b);
   }
 
@@ -355,7 +410,7 @@ bool exportSf2(const std::string& path,
       writeU32LE(shdrChunk, b.endWord);
       writeU32LE(shdrChunk, b.startLoopWord);
       writeU32LE(shdrChunk, b.endLoopWord);
-      writeU32LE(shdrChunk, 44100);  // dwSampleRate
+      writeU32LE(shdrChunk, static_cast<std::uint32_t>(s.sampleRate > 0 ? s.sampleRate : 44100));  // dwSampleRate
       shdrChunk.push_back(static_cast<std::uint8_t>(std::clamp(s.unityKey, 0, 127)));  // byOriginalPitch
       shdrChunk.push_back(0);  // chPitchCorrection (tuning carried in igen coarseTune/fineTune, no 2x detune)
       writeU16LE(shdrChunk, 0);  // wSampleLink
@@ -923,10 +978,9 @@ bool decodeBankArticulationPcm(const play::AkaoBank& bank, std::size_t index, Sf
   out->loopEnd = decoded.loopEnd;
   out->loopRepeat = decoded.loopRepeat;
   out->name = decoded.name;
-  // THE BANK'S OWN LAW: SPU-ADPCM rows are stored at 44100 and their key/tuning fields fold the source rate
-  // into the key (akao_projection's rateTuningShift comment). The hub's sample row states the native-hardware
-  // law instead (32 kHz BRR rows), which is not the law this PCM was decoded under - so the decoded row wins.
-  out->sampleRate = 44100;
+  // THE BANK'S OWN LAW: SPU-ADPCM rows decode at 44100 with their stored rate folded into key/tuning;
+  // native `sourcePcm` rows carry their own source sample rate and exact tuning directly.
+  out->sampleRate = decoded.sampleRate > 0 ? decoded.sampleRate : 44100;
   out->unityKey = decoded.unityKey;
   out->fineTuneCents = decoded.fineTuneCents;
   return true;
@@ -974,8 +1028,10 @@ bool exportSf2FromHub(const std::string& path, const hub::HubScore& score, const
                       const std::vector<sf2::Sf2PcmSample>& samples, const MidiSf2ExportOptions& options,
                       std::vector<std::string>* report, std::string* error) {
   using namespace akseq::sf2;  // the chunk writers this module owns
-  (void)score;
   (void)options;
+  const bool isGenesisSource = score.provenance.sourceDriver == "genesis" ||
+                               score.provenance.sourceDriver == "genesis32x" ||
+                               score.provenance.sourceDriver == "segacd";
   if (plan.variants.empty()) {
     if (error != nullptr) *error = "Cannot export SF2: the hub document states no instrument";
     return false;
@@ -1170,39 +1226,62 @@ bool exportSf2FromHub(const std::string& path, const hub::HubScore& score, const
         }
         // A MERGED KIT PIECE CARRIES ITS OWN LANE (zone.envelopeBaked); a melodic preset carries one lane for all
         // its zones (variant.envelopeBaked). The zone's statement wins when both exist.
+        const Sf2PcmSample& zoneSample = samples[usedSamples[variantZoneSample[v][z]]];
         if (zone.envelopeBaked || variant.envelopeBaked) {
           const HubExportEnvelope& env = zone.envelopeBaked ? zone.envelope : variant.envelope;
-          // An exponential-attack lane cannot be stated by the SF2 volume envelope (it is linear-in-dB); the
-          // attack time is kept and the curvature is named in the report, not silently pretended.
-          writeU16LE(igenChunk, 34);
-          writeU16LE(igenChunk, signedGenerator(hubTimecents(env.attackSeconds)));
-          writeU16LE(igenChunk, 35);
-          writeU16LE(igenChunk, signedGenerator(0));  // hold
-          double decaySeconds = env.decaySeconds;
-          double sustainLevel = env.sustainLevel;
-          // A PSX/S-DSP sustain-decrease is an exponential fall from sustain to silence while the key is held.
-          // The SF2 envelope expresses it exactly when the lane holds at full level first: a decay of that
-          // length ending at silence. Otherwise the two-stage shape is approximated by the first stage.
-          if (env.sustainDecaySeconds > 0.005 && env.sustainLevel > 0.99) {
-            decaySeconds = env.sustainDecaySeconds;
-            sustainLevel = 0.0;
+          if (isGenesisSource && variant.drum && !zoneSample.loopRepeat) {
+            // One-shot Genesis DAC drum hit: keep full sustain and a generous ring-out release so short
+            // MIDI channel-10 triggers never choke off kick/snare/tom/crash/vocal DAC tails.
+            writeU16LE(igenChunk, 34);
+            writeU16LE(igenChunk, signedGenerator(-12000));
+            writeU16LE(igenChunk, 35);
+            writeU16LE(igenChunk, signedGenerator(0));
+            writeU16LE(igenChunk, 36);
+            writeU16LE(igenChunk, signedGenerator(-12000));
+            writeU16LE(igenChunk, 37);
+            writeU16LE(igenChunk, static_cast<std::uint16_t>(0));
+            writeU16LE(igenChunk, 38);
+            writeU16LE(igenChunk, signedGenerator(hubTimecents(std::max(env.releaseSeconds, 1.5))));
+            igenCount += 5;
+          } else {
+            // An exponential-attack lane cannot be stated by the SF2 volume envelope (it is linear-in-dB); the
+            // attack time is kept and the curvature is named in the report, not silently pretended.
+            writeU16LE(igenChunk, 34);
+            writeU16LE(igenChunk, signedGenerator(hubTimecents(env.attackSeconds)));
+            writeU16LE(igenChunk, 35);
+            writeU16LE(igenChunk, signedGenerator(0));  // hold
+            double decaySeconds = env.decaySeconds;
+            double sustainLevel = env.sustainLevel;
+            // A PSX/S-DSP sustain-decrease is an exponential fall from sustain to silence while the key is held.
+            // The SF2 envelope expresses it exactly when the lane holds at full level first: a decay of that
+            // length ending at silence. Otherwise the two-stage shape is approximated by the first stage.
+            if (env.sustainDecaySeconds > 0.005 && env.sustainLevel > 0.99) {
+              decaySeconds = env.sustainDecaySeconds;
+              sustainLevel = 0.0;
+            } else if (isGenesisSource && sustainLevel < 0.99 && decaySeconds > 0.001) {
+              // SF2 2.04 §8.1.2: decayVolEnv states the time for a full 100 dB (1000 cB) drop, so scale
+              // YM2612 time-to-sustain to the full 1000 cB slope.
+              const double attenCb =
+                  std::clamp(-200.0 * std::log10(std::clamp(sustainLevel, 1e-5, 1.0)), 1.0, 1000.0);
+              decaySeconds = decaySeconds * (1000.0 / attenCb);
+            }
+            writeU16LE(igenChunk, 36);
+            writeU16LE(igenChunk, signedGenerator(hubTimecents(decaySeconds)));
+            writeU16LE(igenChunk, 37);
+            writeU16LE(igenChunk, hubCentibels(sustainLevel));
+            writeU16LE(igenChunk, 38);
+            // An N64 key-off release is linear in gain; the SF2 releaseVolEnv is exponential in dB. Scaling the
+            // stated time by 3.5 makes the exponential segment fall at the same average rate as the linear one
+            // while the release is short enough to hear; a >=30 s lane is a hold and is left alone.
+            const double releaseSec = env.linearRelease
+                                          ? (env.releaseSeconds >= 30.0 ? env.releaseSeconds
+                                                                        : env.releaseSeconds * 3.5)
+                                          : env.releaseSeconds;
+            writeU16LE(igenChunk, signedGenerator(hubTimecents(std::max(releaseSec, 0.002))));
+            // attack(34), hold(35), decay(36), sustain(37), release(38): five records. The delay generator is not
+            // written - the lane's delay is the depth ramp, which is a MIDI CC1 shape, not an SF2 envelope segment.
+            igenCount += 5;
           }
-          writeU16LE(igenChunk, 36);
-          writeU16LE(igenChunk, signedGenerator(hubTimecents(decaySeconds)));
-          writeU16LE(igenChunk, 37);
-          writeU16LE(igenChunk, hubCentibels(sustainLevel));
-          writeU16LE(igenChunk, 38);
-          // An N64 key-off release is linear in gain; the SF2 releaseVolEnv is exponential in dB. Scaling the
-          // stated time by 3.5 makes the exponential segment fall at the same average rate as the linear one
-          // while the release is short enough to hear; a >=30 s lane is a hold and is left alone.
-          const double releaseSec = env.linearRelease
-                                        ? (env.releaseSeconds >= 30.0 ? env.releaseSeconds
-                                                                      : env.releaseSeconds * 3.5)
-                                        : env.releaseSeconds;
-          writeU16LE(igenChunk, signedGenerator(hubTimecents(std::max(releaseSec, 0.002))));
-          // attack(34), hold(35), decay(36), sustain(37), release(38): five records. The delay generator is not
-          // written - the lane's delay is the depth ramp, which is a MIDI CC1 shape, not an SF2 envelope segment.
-          igenCount += 5;
         }
         // initialAttenuation: the hub region's level, in centibels. A region above unity cannot be expressed
         // (the generator has no gain) and is clamped to 0 dB; the plan's report counts those.
@@ -1212,7 +1291,6 @@ bool exportSf2FromHub(const std::string& path, const hub::HubScore& score, const
         ++igenCount;
         // Tuning: the PCM row's own cents plus the region's ratio. The row owns the rate/root it was decoded
         // at; the zone owns only what the region states.
-        const Sf2PcmSample& zoneSample = samples[usedSamples[variantZoneSample[v][z]]];
         const double zonePitchCents = static_cast<double>(zoneSample.fineTuneCents) + zone.ratioCents;
         int coarse = static_cast<int>(std::lround(zonePitchCents / 100.0));
         int fine = static_cast<int>(std::lround(zonePitchCents - static_cast<double>(coarse) * 100.0));

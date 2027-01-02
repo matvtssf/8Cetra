@@ -29,6 +29,10 @@
 #include "akseq/play/ps1_sample_transcode.h"
 #include "akseq/codec/snes/snes_export_base.h"
 #include "akseq/codec/snes/snes_spc.h"
+#include "akseq/driver/import_hub.h"
+#include "akseq/export/hub_export.h"
+#include "akseq/sf2/sf2_export.h"
+#include "akseq/sf2/sf2_import.h"
 
 #include <algorithm>
 #include <cmath>
@@ -4820,6 +4824,611 @@ void testSor2Track20FullConversion() {
   }
 }
 
+void testGenesisMidiSf2ExportWithSamples() {
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "akseq_genesis_mid_sf2_test";
+  std::error_code ec;
+  fs::create_directories(tmpDir, ec);
+
+  auto verifyExportedPair = [&](const std::string& label,
+                                const akseq::codec::akao::Sequence& srcSeq,
+                                const akseq::play::AkaoBank& srcBank) {
+    auto plan = akseq::codec::genesis::buildDefaultFmBakePlan(
+        srcBank, &srcSeq, "sf2", akseq::codec::genesis::FmConversionPreset::HighQualityIt);
+    auto baked = akseq::codec::genesis::bakeGenesisBankWithPlan(srcBank, plan);
+    check(baked.ok(), label + ": FM-to-Samples bake for SF2 succeeds: " + baked.error.detail);
+    if (!baked.ok()) return;
+
+    akseq::codec::akao::Sequence localSeq = srcSeq;
+    akseq::codec::genesis::applyFmBakePlanToSequence(localSeq, srcBank, plan, baked.value);
+    const akseq::play::AkaoBank& bakedBank = baked.value.bank;
+
+    auto hubRes = akseq::driver::projectToHub(localSeq, &bakedBank, "genesis", label);
+    check(hubRes.projected && !hubRes.score.tracks.empty(),
+          label + ": hub projection succeeds for baked Genesis bank");
+    if (!hubRes.projected || hubRes.score.tracks.empty()) return;
+
+    akseq::hub::HubScore exportScore = std::move(hubRes.score);
+    for (akseq::hub::HubSample& sample : exportScore.samples) {
+      const std::size_t colon = sample.id.rfind(':');
+      if (colon == std::string::npos || colon + 1 >= sample.id.size()) continue;
+      std::size_t idx = 0;
+      bool numeric = true;
+      for (std::size_t c = colon + 1; c < sample.id.size(); ++c) {
+        if (sample.id[c] < '0' || sample.id[c] > '9') { numeric = false; break; }
+        idx = idx * 10 + static_cast<std::size_t>(sample.id[c] - '0');
+      }
+      if (!numeric || idx >= bakedBank.sourcePcm.size() || idx >= bakedBank.articulations.size()) continue;
+      const auto& spcm = bakedBank.sourcePcm[idx];
+      if (spcm.pcm.empty()) continue;
+      const auto& art = bakedBank.articulations[idx];
+      sample.sampleRate = spcm.sampleRate > 0 ? spcm.sampleRate
+                                              : (art.storedRateHz > 0 ? art.storedRateHz : 44100u);
+      sample.rootKey = spcm.rootKey >= 0 ? spcm.rootKey : art.unityKey;
+      sample.tuneCents = spcm.rootKey >= 0 ? spcm.tuneCents : (art.fineTuneCents + spcm.tuneCents);
+    }
+
+    if (!bakedBank.instrumentLayout.empty()) {
+      akseq::exporter::applyBankInstrumentLayoutForExport(&exportScore, bakedBank, nullptr);
+    }
+
+    akseq::exporter::MidiSf2ExportOptions opts;
+    akseq::exporter::HubExportPlan exportPlan;
+    std::string err;
+    check(akseq::exporter::buildHubExportPlan(exportScore, opts, &exportPlan, &err),
+          label + ": buildHubExportPlan succeeds: " + err);
+    if (exportPlan.variants.empty()) return;
+
+    const fs::path midPath = tmpDir / (label + ".mid");
+    const fs::path sf2Path = tmpDir / (label + ".sf2");
+    check(akseq::exporter::exportMidiFromHub(midPath.string(), exportScore, exportPlan, opts, nullptr, &err),
+          label + ": exportMidiFromHub succeeds: " + err);
+
+    std::vector<akseq::sf2::Sf2PcmSample> pcm;
+    for (const auto& hs : exportScore.samples) {
+      const std::size_t colon = hs.id.rfind(':');
+      if (colon == std::string::npos || colon + 1 >= hs.id.size()) continue;
+      std::size_t idx = 0;
+      bool numeric = true;
+      for (std::size_t c = colon + 1; c < hs.id.size(); ++c) {
+        if (hs.id[c] < '0' || hs.id[c] > '9') { numeric = false; break; }
+        idx = idx * 10 + static_cast<std::size_t>(hs.id[c] - '0');
+      }
+      if (!numeric) continue;
+      akseq::sf2::Sf2PcmSample row;
+      if (akseq::sf2::decodeBankArticulationPcm(bakedBank, idx, &row)) {
+        row.id = hs.id;
+        if (!hs.name.empty()) row.name = hs.name;
+        pcm.push_back(std::move(row));
+      }
+    }
+    check(!pcm.empty(), label + ": decoded non-empty PCM list from baked Genesis bank");
+    check(akseq::exporter::exportSf2FromHub(sf2Path.string(), exportScore, exportPlan, pcm, opts, nullptr, &err),
+          label + ": exportSf2FromHub succeeds: " + err);
+
+    check(fs::exists(midPath) && fs::file_size(midPath) > 32, label + ": .mid file is non-empty");
+    check(fs::exists(sf2Path) && fs::file_size(sf2Path) > 128, label + ": .sf2 file is non-empty");
+
+    const auto imported = akseq::sf2::importSf2File(sf2Path.string(), &err);
+    check(imported.has_value(), label + ": generated .sf2 re-imports cleanly: " + err);
+    if (imported.has_value()) {
+      check(!imported->file.samples.empty(), label + ": re-imported .sf2 contains samples");
+      check(!imported->file.presets.empty(), label + ": re-imported .sf2 contains presets");
+      std::size_t nonSilent = 0;
+      std::size_t loopedCount = 0;
+      for (const auto& s : imported->file.samples) {
+        check(!s.pcm.empty(), label + ": SF2 sample '" + s.name + "' has non-empty PCM");
+        check(s.sampleRate >= 4000u && s.sampleRate <= 192000u,
+              label + ": SF2 sample '" + s.name + "' has valid sampleRate=" + std::to_string(s.sampleRate));
+        std::int16_t peak = 0;
+        for (const std::int16_t v : s.pcm) {
+          const int av = std::abs(static_cast<int>(v));
+          if (av > peak) peak = static_cast<std::int16_t>(av);
+        }
+        if (peak > 100) ++nonSilent;
+        if (s.loop && s.loopEnd > s.loopStart) ++loopedCount;
+      }
+      check(nonSilent > 0, label + ": re-imported .sf2 has non-silent samples");
+      check(loopedCount > 0, label + ": re-imported .sf2 has at least one looped FM/PSG sample");
+      std::cout << "MID+SF2 " << label << ": mid=" << fs::file_size(midPath)
+                << "B sf2=" << fs::file_size(sf2Path)
+                << "B samples=" << imported->file.samples.size()
+                << " nonSilent=" << nonSilent
+                << " looped=" << loopedCount
+                << " presets=" << imported->file.presets.size() << "\n";
+    }
+    fs::remove(midPath, ec);
+    fs::remove(sf2Path, ec);
+  };
+
+  // 1. Synthetic FM + PSG Tone + PSG Noise + DAC song (always runs without external fixtures).
+  {
+    akseq::play::AkaoBank synBank;
+    // Row 0: FM patch
+    {
+      akseq::play::AkaoArticulation art;
+      art.unityKey = 60;
+      synBank.articulations.push_back(art);
+      synBank.articulationNames.push_back("FM Lead");
+      akseq::config::GenesisPatch gp;
+      gp.kind = akseq::config::GenesisVoiceKind::Fm;
+      gp.hasFm = true;
+      gp.fm.algorithm = 4;
+      gp.fm.feedback = 3;
+      gp.fm.operators[0].totalLevel = 24;
+      gp.fm.operators[0].mul = 2;
+      gp.fm.operators[0].attackRate = 31;
+      gp.fm.operators[0].decayRate = 10;
+      gp.fm.operators[0].sustainLevel = 2;
+      gp.fm.operators[0].releaseRate = 7;
+      gp.fm.operators[1].totalLevel = 8;
+      gp.fm.operators[1].mul = 1;
+      gp.fm.operators[1].attackRate = 31;
+      gp.fm.operators[1].decayRate = 8;
+      gp.fm.operators[1].sustainLevel = 2;
+      gp.fm.operators[1].releaseRate = 7;
+      gp.fm.operators[3].totalLevel = 12;
+      gp.fm.operators[3].mul = 1;
+      gp.fm.operators[3].attackRate = 31;
+      gp.fm.operators[3].decayRate = 8;
+      gp.fm.operators[3].sustainLevel = 3;
+      gp.fm.operators[3].releaseRate = 7;
+      synBank.genesisPatches.push_back(gp);
+    }
+    // Row 1: PSG Tone
+    {
+      akseq::play::AkaoArticulation art;
+      art.unityKey = 72;
+      synBank.articulations.push_back(art);
+      synBank.articulationNames.push_back("PSG Square");
+      akseq::config::GenesisPatch gp;
+      gp.kind = akseq::config::GenesisVoiceKind::PsgTone;
+      synBank.genesisPatches.push_back(gp);
+    }
+    // Row 2: PSG Noise
+    {
+      akseq::play::AkaoArticulation art;
+      art.unityKey = 60;
+      synBank.articulations.push_back(art);
+      synBank.articulationNames.push_back("PSG Noise");
+      akseq::config::GenesisPatch gp;
+      gp.kind = akseq::config::GenesisVoiceKind::PsgNoise;
+      gp.psgNoiseControl = 0x05;
+      synBank.genesisPatches.push_back(gp);
+    }
+    // Row 3: DAC PCM
+    {
+      akseq::play::AkaoArticulation art;
+      art.unityKey = 60;
+      art.storedRateHz = 22050;
+      synBank.articulations.push_back(art);
+      synBank.articulationNames.push_back("DAC Kick");
+      akseq::config::GenesisPatch gp;
+      gp.kind = akseq::config::GenesisVoiceKind::Dac;
+      synBank.genesisPatches.push_back(gp);
+    }
+    synBank.sourcePcm.resize(4);
+    synBank.sourcePcm[3].sampleRate = 22050;
+    synBank.sourcePcm[3].rootKey = 60;
+    synBank.sourcePcm[3].pcm.resize(512);
+    for (std::size_t i = 0; i < 512; ++i) {
+      const double t = static_cast<double>(i) / 22050.0;
+      synBank.sourcePcm[3].pcm[i] = static_cast<std::int16_t>(
+          std::lround(20000.0 * std::exp(-t * 40.0) * std::sin(2.0 * 3.14159265358979 * 110.0 * t)));
+    }
+    synBank.programMap = {0, 1, 2, 3};
+
+    akseq::codec::akao::Sequence synSeq;
+    synSeq.driver = akseq::codec::akao::SourceDriver::Akao;
+    synSeq.ppqn = 48;
+    for (int t = 0; t < 4; ++t) {
+      akseq::codec::akao::Track tr;
+      akseq::codec::akao::Event pc;
+      pc.tick = 0; pc.category = akseq::codec::akao::Category::Control; pc.opcode = 0xA1;
+      pc.operandBytes = 1; pc.raw[0] = static_cast<std::uint8_t>(t); pc.operand = t;
+      tr.events.push_back(pc);
+      const int noteKey = t == 1 ? 72 : (t == 2 ? 48 : 60);
+      for (int n = 0; n < 4; ++n) {
+        akseq::codec::akao::Event ev;
+        ev.tick = n * 48; ev.category = akseq::codec::akao::Category::Note;
+        ev.key = noteKey + (t == 0 ? n * 2 : 0);
+        ev.duration = 24; ev.deltaTime = 48;
+        tr.events.push_back(ev);
+      }
+      tr.endTick = 192;
+      synSeq.tracks.push_back(std::move(tr));
+    }
+    verifyExportedPair("synthetic_fm_psg_dac", synSeq, synBank);
+
+    // Also test legacy akseq::sf2::exportSf2 on a sourcePcm-only bank (empty SPU samples).
+    akseq::play::AkaoBank pcmOnly;
+    akseq::play::AkaoArticulation a0;
+    a0.unityKey = 64;
+    a0.storedRateHz = 22050;
+    pcmOnly.articulations.push_back(a0);
+    pcmOnly.articulationNames.push_back("CustomPcm");
+    pcmOnly.sourcePcm.resize(1);
+    pcmOnly.sourcePcm[0].sampleRate = 22050;
+    pcmOnly.sourcePcm[0].rootKey = 64;
+    pcmOnly.sourcePcm[0].looped = true;
+    pcmOnly.sourcePcm[0].loopStart = 16;
+    pcmOnly.sourcePcm[0].loopEnd = 128;
+    pcmOnly.sourcePcm[0].pcm.resize(130);
+    for (std::size_t i = 0; i < 130; ++i) {
+      pcmOnly.sourcePcm[0].pcm[i] = static_cast<std::int16_t>((i % 32) < 16 ? 12000 : -12000);
+    }
+    akseq::config::InstrumentModel model;
+    akseq::config::Sample sm; sm.id = 0; sm.name = "CustomPcm"; sm.unityKey = 64;
+    model.samples.push_back(sm);
+    akseq::config::Instrument inst; inst.program = 0; inst.name = "CustomPcm"; inst.samples = {0};
+    model.instruments.push_back(inst);
+    const fs::path legacySf2 = tmpDir / "legacy_source_pcm.sf2";
+    std::string legacyErr;
+    const bool legacyOk = akseq::sf2::exportSf2(legacySf2.string(), pcmOnly, model, nullptr, &legacyErr);
+    check(legacyOk, "legacy exportSf2 succeeds on sourcePcm-only bank: " + legacyErr);
+    const auto legacyImp = akseq::sf2::importSf2File(legacySf2.string(), &legacyErr);
+    check(legacyImp.has_value() && !legacyImp->file.samples.empty(),
+          "legacy sourcePcm SF2 re-imports cleanly: " + legacyErr);
+    if (legacyImp.has_value() && !legacyImp->file.samples.empty()) {
+      const auto& ls = legacyImp->file.samples[0];
+      check(ls.sampleRate == 22050u,
+            "legacy sourcePcm SF2 preserves 22050 Hz sampleRate (got " + std::to_string(ls.sampleRate) + ")");
+      check(ls.loop && ls.loopStart == 16u && ls.loopEnd == 128u,
+            "legacy sourcePcm SF2 preserves exact loop points");
+      check(ls.pcm.size() >= ls.loopEnd + 16u,
+            "legacy sourcePcm SF2 writes SF2 §7.10 continuation tail past loopEnd");
+    }
+    fs::remove(legacySf2, ec);
+  }
+
+  // 2. Real Sonic 1 Green Hill VGM fixture (when present).
+  const fs::path ghPath = fs::path(AKSEQ_SONIC_DIR) / "s1" / "02 Green Hill Zone.vgz";
+  if (fs::exists(ghPath)) {
+    akseq::codec::genesis::GenesisImportOptions impOpts;
+    impOpts.maxSeconds = 4.0;
+    auto imported = akseq::codec::genesis::importGenesisVgm(readBytes(ghPath), impOpts, nullptr);
+    check(imported.ok(), "Green Hill imports for MID+SF2 test: " + imported.error.detail);
+    if (imported.ok()) {
+      verifyExportedPair("green_hill_vgz", imported.value.sequence, imported.value.bank);
+    }
+  }
+  fs::remove_all(tmpDir, ec);
+}
+
+void testGenesisMidiSf2AccuracyAudit() {
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "akseq_genesis_mid_sf2_audit";
+  std::error_code ec;
+  fs::create_directories(tmpDir, ec);
+
+  auto parseMidiAudit = [](const std::vector<std::uint8_t>& bytes,
+                           std::vector<int>* melodicCc7,
+                           std::set<int>* ch10Keys,
+                           std::size_t* ch10Notes,
+                           std::size_t* melodicNotes,
+                           std::size_t* bendEvents,
+                           std::set<int>* panValues) {
+    auto readU32 = [&](std::size_t p) -> std::uint32_t {
+      return (static_cast<std::uint32_t>(bytes[p]) << 24) |
+             (static_cast<std::uint32_t>(bytes[p + 1]) << 16) |
+             (static_cast<std::uint32_t>(bytes[p + 2]) << 8) |
+             static_cast<std::uint32_t>(bytes[p + 3]);
+    };
+    auto readVlq = [&](std::size_t& p, std::size_t end) -> std::uint32_t {
+      std::uint32_t v = 0;
+      while (p < end) {
+        const std::uint8_t b = bytes[p++];
+        v = (v << 7) | (b & 0x7Fu);
+        if ((b & 0x80u) == 0) break;
+      }
+      return v;
+    };
+    if (bytes.size() < 14 || bytes[0] != 'M' || bytes[1] != 'T' || bytes[2] != 'h' || bytes[3] != 'd') return;
+    std::size_t pos = 8 + readU32(4);
+    while (pos + 8 <= bytes.size()) {
+      const bool isTrk = bytes[pos] == 'M' && bytes[pos + 1] == 'T' &&
+                         bytes[pos + 2] == 'r' && bytes[pos + 3] == 'k';
+      const std::uint32_t len = readU32(pos + 4);
+      const std::size_t start = pos + 8;
+      const std::size_t end = std::min(bytes.size(), start + len);
+      pos = end;
+      if (!isTrk) continue;
+      std::size_t p = start;
+      std::uint8_t running = 0;
+      while (p < end) {
+        (void)readVlq(p, end);
+        if (p >= end) break;
+        std::uint8_t status = bytes[p];
+        if (status == 0xFF) {
+          ++p;
+          if (p >= end) break;
+          ++p;
+          const std::uint32_t mlen = readVlq(p, end);
+          p = std::min(end, p + mlen);
+          continue;
+        }
+        if (status == 0xF0 || status == 0xF7) {
+          ++p;
+          const std::uint32_t slen = readVlq(p, end);
+          p = std::min(end, p + slen);
+          continue;
+        }
+        if (status & 0x80u) {
+          running = status;
+          ++p;
+        } else {
+          status = running;
+        }
+        const std::uint8_t type = status & 0xF0u;
+        const std::uint8_t ch = status & 0x0Fu;
+        if (type == 0xC0 || type == 0xD0) {
+          if (p < end) ++p;
+          continue;
+        }
+        if (p + 1 >= end) break;
+        const std::uint8_t d1 = bytes[p++];
+        const std::uint8_t d2 = bytes[p++];
+        if (type == 0x90 && d2 > 0) {
+          if (ch == 9) {
+            ++(*ch10Notes);
+            ch10Keys->insert(d1);
+          } else {
+            ++(*melodicNotes);
+          }
+        } else if (type == 0xB0) {
+          if (ch != 9 && d1 == 7) melodicCc7->push_back(d2);
+          if (d1 == 10) panValues->insert(d2);
+        } else if (type == 0xE0) {
+          ++(*bendEvents);
+        }
+      }
+    }
+  };
+
+  auto auditSong = [&](const std::string& label,
+                       const akseq::codec::akao::Sequence& srcSeq,
+                       const akseq::play::AkaoBank& srcBank,
+                       bool expectDrumKit,
+                       const std::vector<int>& expectedGmKeys,
+                       bool expectBendsAndPan) {
+    auto plan = akseq::codec::genesis::buildDefaultFmBakePlan(
+        srcBank, &srcSeq, "sf2", akseq::codec::genesis::FmConversionPreset::HighQualityIt);
+    auto baked = akseq::codec::genesis::bakeGenesisBankWithPlan(srcBank, plan);
+    check(baked.ok(), label + " audit: FM bake succeeds: " + baked.error.detail);
+    if (!baked.ok()) return;
+
+    akseq::codec::akao::Sequence localSeq = srcSeq;
+    akseq::codec::genesis::applyFmBakePlanToSequence(localSeq, srcBank, plan, baked.value);
+    const akseq::play::AkaoBank& bakedBank = baked.value.bank;
+
+    auto hubRes = akseq::driver::projectToHub(localSeq, &bakedBank, "genesis", label);
+    check(hubRes.projected && !hubRes.score.tracks.empty(), label + " audit: hub projects");
+    if (!hubRes.projected || hubRes.score.tracks.empty()) return;
+
+    akseq::hub::HubScore exportScore = std::move(hubRes.score);
+    for (akseq::hub::HubSample& sample : exportScore.samples) {
+      const std::size_t colon = sample.id.rfind(':');
+      if (colon == std::string::npos || colon + 1 >= sample.id.size()) continue;
+      std::size_t idx = 0;
+      bool numeric = true;
+      for (std::size_t c = colon + 1; c < sample.id.size(); ++c) {
+        if (sample.id[c] < '0' || sample.id[c] > '9') { numeric = false; break; }
+        idx = idx * 10 + static_cast<std::size_t>(sample.id[c] - '0');
+      }
+      if (!numeric || idx >= bakedBank.sourcePcm.size() || idx >= bakedBank.articulations.size()) continue;
+      const auto& spcm = bakedBank.sourcePcm[idx];
+      if (spcm.pcm.empty()) continue;
+      const auto& art = bakedBank.articulations[idx];
+      sample.sampleRate = spcm.sampleRate > 0 ? spcm.sampleRate
+                                              : (art.storedRateHz > 0 ? art.storedRateHz : 44100u);
+      sample.rootKey = spcm.rootKey >= 0 ? spcm.rootKey : art.unityKey;
+      sample.tuneCents = spcm.rootKey >= 0 ? spcm.tuneCents : (art.fineTuneCents + spcm.tuneCents);
+    }
+    if (!bakedBank.instrumentLayout.empty()) {
+      akseq::exporter::applyBankInstrumentLayoutForExport(&exportScore, bakedBank, nullptr);
+    }
+
+    // Measure source linear volume gains for CC7 comparison.
+    std::vector<double> hubLinearVols;
+    for (const auto& tr : exportScore.tracks) {
+      if (tr.voiceKind == "percussion") continue;
+      for (const auto& c : tr.controls) {
+        if (c.param == akseq::hub::HubLevelParam::Volume) hubLinearVols.push_back(c.value);
+      }
+    }
+
+    akseq::exporter::MidiSf2ExportOptions opts;
+    opts.percussionOnDrumChannel = true;
+    akseq::exporter::HubExportPlan exportPlan;
+    std::string err;
+    check(akseq::exporter::buildHubExportPlan(exportScore, opts, &exportPlan, &err),
+          label + " audit: buildHubExportPlan succeeds: " + err);
+
+    const fs::path midPath = tmpDir / (label + ".mid");
+    const fs::path sf2Path = tmpDir / (label + ".sf2");
+    std::vector<std::string> midReport;
+    check(akseq::exporter::exportMidiFromHub(midPath.string(), exportScore, exportPlan, opts, &midReport, &err),
+          label + " audit: exportMidiFromHub succeeds: " + err);
+
+    std::vector<akseq::sf2::Sf2PcmSample> pcm;
+    for (const auto& hs : exportScore.samples) {
+      const std::size_t colon = hs.id.rfind(':');
+      if (colon == std::string::npos || colon + 1 >= hs.id.size()) continue;
+      std::size_t idx = 0;
+      bool numeric = true;
+      for (std::size_t c = colon + 1; c < hs.id.size(); ++c) {
+        if (hs.id[c] < '0' || hs.id[c] > '9') { numeric = false; break; }
+        idx = idx * 10 + static_cast<std::size_t>(hs.id[c] - '0');
+      }
+      if (!numeric) continue;
+      akseq::sf2::Sf2PcmSample row;
+      if (akseq::sf2::decodeBankArticulationPcm(bakedBank, idx, &row)) {
+        row.id = hs.id;
+        if (!hs.name.empty()) row.name = hs.name;
+        pcm.push_back(std::move(row));
+      }
+    }
+    check(akseq::exporter::exportSf2FromHub(sf2Path.string(), exportScore, exportPlan, pcm, opts, nullptr, &err),
+          label + " audit: exportSf2FromHub succeeds: " + err);
+
+    // Audit MIDI contents.
+    const auto midBytes = readBytes(midPath);
+    std::vector<int> melodicCc7;
+    std::set<int> ch10Keys;
+    std::size_t ch10Notes = 0;
+    std::size_t melodicNotes = 0;
+    std::size_t bendEvents = 0;
+    std::set<int> panValues;
+    parseMidiAudit(midBytes, &melodicCc7, &ch10Keys, &ch10Notes, &melodicNotes, &bendEvents, &panValues);
+
+    double avgCc7 = 0.0;
+    double avgExpectedSqrtCc7 = 0.0;
+    if (!melodicCc7.empty()) {
+      for (int v : melodicCc7) avgCc7 += v;
+      avgCc7 /= static_cast<double>(melodicCc7.size());
+    }
+    if (!hubLinearVols.empty()) {
+      for (double g : hubLinearVols) avgExpectedSqrtCc7 += std::sqrt(std::clamp(g, 0.0, 1.0)) * 127.0;
+      avgExpectedSqrtCc7 /= static_cast<double>(hubLinearVols.size());
+    }
+    if (!melodicCc7.empty() && !hubLinearVols.empty()) {
+      check(avgCc7 + 2.0 >= avgExpectedSqrtCc7 && avgCc7 - 2.0 <= avgExpectedSqrtCc7,
+            label + " audit: CC7 avg=" + std::to_string(avgCc7) +
+                " matches sqrt-compensated avg=" + std::to_string(avgExpectedSqrtCc7));
+    }
+
+    // Audit SF2 contents & bank-128 drum kit.
+    const auto imp = akseq::sf2::importSf2File(sf2Path.string(), &err);
+    check(imp.has_value(), label + " audit: SF2 re-imports cleanly: " + err);
+    int drumPresets = 0;
+    std::set<int> sf2DrumZoneKeys;
+    int fmSampleCount = 0;
+    int fmHotPeaks = 0;
+    if (imp.has_value()) {
+      for (const auto& pr : imp->file.presets) {
+        if (pr.bank == 128) {
+          ++drumPresets;
+          for (const auto& pz : pr.zones) {
+            if (pz.instrumentIndex >= 0 &&
+                static_cast<std::size_t>(pz.instrumentIndex) < imp->file.instruments.size()) {
+              for (const auto& iz : imp->file.instruments[static_cast<std::size_t>(pz.instrumentIndex)].zones) {
+                for (int k = iz.keyLow; k <= iz.keyHigh; ++k) sf2DrumZoneKeys.insert(k);
+              }
+            }
+          }
+        }
+      }
+      for (const auto& s : imp->file.samples) {
+        std::int16_t peak = 0;
+        for (const std::int16_t v : s.pcm) {
+          const int av = std::abs(static_cast<int>(v));
+          if (av > peak) peak = static_cast<std::int16_t>(av);
+        }
+        if (s.loop) {
+          ++fmSampleCount;
+          const bool isPsg = s.name.find("PSG") != std::string::npos ||
+                             s.name.find("psg") != std::string::npos ||
+                             s.name.find("Square") != std::string::npos ||
+                             s.name.find("Noise") != std::string::npos;
+          const double minPeak = isPsg ? 0.35 : 0.85;
+          if (static_cast<double>(peak) / 32768.0 >= minPeak) ++fmHotPeaks;
+        }
+      }
+      if (expectDrumKit) {
+        check(drumPresets == 1, label + " audit: exactly 1 bank-128 drum kit preset (got " +
+                                    std::to_string(drumPresets) + ")");
+        check(ch10Notes > 0, label + " audit: MIDI channel 10 has drum notes");
+        for (int k : ch10Keys) {
+          check(sf2DrumZoneKeys.count(k) == 1,
+                label + " audit: ch10 key " + std::to_string(k) + " resolves to a bank-128 SF2 zone");
+        }
+        for (int expectedKey : expectedGmKeys) {
+          check(sf2DrumZoneKeys.count(expectedKey) == 1,
+                label + " audit: expected GM drum key " + std::to_string(expectedKey) + " present in kit");
+        }
+      }
+      if (fmSampleCount > 0) {
+        check(fmHotPeaks == fmSampleCount,
+              label + " audit: all looped FM samples >= 0.85 FS and PSG samples >= 0.35 FS (" +
+                  std::to_string(fmHotPeaks) + "/" + std::to_string(fmSampleCount) + ")");
+      }
+    }
+    if (expectBendsAndPan) {
+      check(bendEvents > 0, label + " audit: MIDI contains pitch bend events");
+      check(panValues.size() >= 2, label + " audit: MIDI contains stereo CC10 pan values");
+    }
+
+    // Measure effective loudness ratio vs GenesisRenderer (first 2s) when possible.
+    double genRms = 0.0;
+    {
+      akseq::play::GenesisRendererConfig cfg;
+      cfg.sampleRate = 44100;
+      cfg.targetDriver = "genesis";
+      akseq::play::GenesisRenderer ren(cfg, srcBank);
+      const akseq::play::HubSchedule sched =
+          akseq::play::scheduleFromHub(exportScore);
+      std::string rerr;
+      if (ren.configureFromPlan(sched, &rerr)) {
+        std::vector<float> l(44100), r(44100);
+        ren.render(l.data(), r.data(), l.size());
+        double sq = 0.0;
+        for (std::size_t i = 0; i < l.size(); ++i) sq += 0.5 * (l[i] * l[i] + r[i] * r[i]);
+        genRms = std::sqrt(sq / static_cast<double>(l.size()));
+      }
+    }
+
+    std::cout << "AUDIT " << label
+              << ": melNotes=" << melodicNotes
+              << " ch10Notes=" << ch10Notes
+              << " drumPresets=" << drumPresets
+              << " drumKeys=" << sf2DrumZoneKeys.size()
+              << " cc7Avg=" << avgCc7
+              << " cc7ExpSqrt=" << avgExpectedSqrtCc7
+              << " bends=" << bendEvents
+              << " pans=" << panValues.size()
+              << " fmHot=" << fmHotPeaks << "/" << fmSampleCount
+              << " genRms=" << genRms << "\n";
+    fs::remove(midPath, ec);
+    fs::remove(sf2Path, ec);
+  };
+
+  // Sonic 1 ROM Green Hill (0x81): Kick(36), Snare(38) in Bank-128 kit.
+  const fs::path s1Rom = fs::path(AKSEQ_SONIC_DIR) / "s1" / "Sonic the Hedgehog.md";
+  if (fs::exists(s1Rom)) {
+    auto s1 = akseq::codec::genesis::importSonic1DriverSound(readBytes(s1Rom), 0x81, 6.0);
+    if (s1.ok()) {
+      auditSong("sonic1_rom_ghz", s1.value.sequence, s1.value.bank, true, {36, 38}, false);
+    }
+  }
+
+  // SoR2 ROM 0x100 & Track 20 (0x115)
+  const fs::path sor2Rom = fs::path("SoR123") / "2" / "Streets of Rage 2 (USA).md";
+  if (fs::exists(sor2Rom)) {
+    const auto rom = readBytes(sor2Rom);
+    auto t0 = akseq::codec::genesis::importSor2DriverSound(rom, 0x100, 20.0);
+    if (t0.ok()) {
+      auditSong("sor2_rom_0x100", t0.value.sequence, t0.value.bank, true, {}, false);
+    }
+    auto t20 = akseq::codec::genesis::importSor2DriverSound(rom, 0x115, 6.0);
+    if (t20.ok()) {
+      auditSong("sor2_rom_track20", t20.value.sequence, t20.value.bank, true, {}, true);
+    }
+  }
+
+  // SoR2 Track 20 VGM
+  const fs::path sor2Vgm = fs::path("SoR123") / "2" / "20 - Level Complete.vgm";
+  if (fs::exists(sor2Vgm)) {
+    akseq::codec::genesis::GenesisImportOptions impOpts;
+    impOpts.maxSeconds = 6.0;
+    auto v20 = akseq::codec::genesis::importGenesisVgm(readBytes(sor2Vgm), impOpts, nullptr);
+    if (v20.ok()) {
+      auditSong("sor2_vgm_track20", v20.value.sequence, v20.value.bank, false, {}, false);
+    }
+  }
+
+  fs::remove_all(tmpDir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -4842,6 +5451,8 @@ int main() {
   testFmBakeProgressCallbacks();
   testGenesisFmBankBakeForSampledTarget();
   testGenesisSampleAudition();
+  testGenesisMidiSf2ExportWithSamples();
+  testGenesisMidiSf2AccuracyAudit();
   testSonic1SfxScan();
   testSonic1SfxPitchBends();
   testPwmVgmRoundtrip();

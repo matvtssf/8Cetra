@@ -1490,9 +1490,19 @@ base::Result<FmBakeResult> bakeFmPatchToSample(const config::FmPatch& patch,
 
   if (options.matchAdsr) {
     result.hasMatchedAdsr = true;
-    result.matchedPsxAdsrFields = analysis.matchedPsxAdsrFields;
-    result.matchedSnesAdsr1 = analysis.matchedSnesAdsr1;
-    result.matchedSnesAdsr2 = analysis.matchedSnesAdsr2;
+    if (wantsLoop && !options.drumLoopWithDecayEnvelope && options.flattenCarrierEnvelope) {
+      result.matchedPsxAdsrFields = analysis.matchedPsxAdsrFields;
+      result.matchedSnesAdsr1 = analysis.matchedSnesAdsr1;
+      result.matchedSnesAdsr2 = analysis.matchedSnesAdsr2;
+    } else {
+      // One-shot or unflattened FM render already bakes the YM2612 attack/decay/sustain into the PCM;
+      // keep only the matched release rate so playback never double-decays the voice.
+      result.matchedPsxAdsrFields = kNeutralFullAdsrFields;
+      result.matchedPsxAdsrFields[4] = analysis.matchedPsxAdsrFields[4];
+      result.matchedPsxAdsrFields[7] = 4;
+      result.matchedSnesAdsr1 = 0xFFu;
+      result.matchedSnesAdsr2 = 0xE0u;
+    }
   }
 
   // Decide the render patch (carrier flatten + detune stripping).

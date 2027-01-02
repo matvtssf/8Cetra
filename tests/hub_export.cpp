@@ -14,6 +14,7 @@
 #include "akseq/export/hub_export.h"
 #include "akseq/hub/document.h"
 #include "akseq/midi/midi_import.h"
+#include "akseq/sf2/sf2_export.h"
 #include "akseq/sf2/sf2_import.h"
 
 #include <algorithm>
@@ -2459,6 +2460,267 @@ void testLinearReleaseAndLateTrackEnvelope() {
   fs::remove(path, ec);
 }
 
+void testDecodeBankArticulationPrefersSourcePcm() {
+  std::printf("  decodeBankArticulationPcm prefers native sourcePcm (rate/loop/ping-pong)\n");
+  akseq::play::AkaoBank bank;
+  // Row 0: forward loop at 22050 Hz, empty SPU samples.
+  {
+    akseq::play::AkaoArticulation art;
+    art.unityKey = 60;
+    art.fineTuneCents = 10;
+    art.storedRateHz = 44100;
+    bank.articulations.push_back(art);
+    akseq::play::AkaoBank::SourcePcm spcm;
+    spcm.sampleRate = 22050;
+    spcm.rootKey = 65;
+    spcm.tuneCents = -12;
+    spcm.looped = true;
+    spcm.loopStart = 8;
+    spcm.loopEnd = 32;
+    spcm.pcm.resize(40);
+    for (std::size_t i = 0; i < 40; ++i) spcm.pcm[i] = static_cast<std::int16_t>(i * 500 - 10000);
+    bank.sourcePcm.push_back(spcm);
+  }
+  // Row 1: ping-pong loop unfolded to forward loop.
+  {
+    akseq::play::AkaoArticulation art;
+    art.unityKey = 60;
+    bank.articulations.push_back(art);
+    akseq::play::AkaoBank::SourcePcm spcm;
+    spcm.sampleRate = 32000;
+    spcm.rootKey = 72;
+    spcm.looped = true;
+    spcm.pingPong = true;
+    spcm.loopStart = 2;
+    spcm.loopEnd = 6;  // body=4 -> mirroredEnd = 6 + 4 - 2 = 8
+    spcm.pcm = {100, 200, 300, 400, 500, 600};
+    bank.sourcePcm.push_back(spcm);
+  }
+
+  akseq::sf2::Sf2PcmSample fwd;
+  check(akseq::sf2::decodeBankArticulationPcm(bank, 0, &fwd),
+        "sourcePcm row 0 decodes even when bank.samples is empty");
+  check(fwd.sampleRate == 22050, "row 0 preserves 22050 Hz sampleRate");
+  check(fwd.unityKey == 65 && fwd.fineTuneCents == -12, "row 0 preserves rootKey/fineTuneCents");
+  check(fwd.loopRepeat && fwd.loopStart == 8u && fwd.loopEnd == 32u,
+        "row 0 preserves exact forward loop bounds");
+  check(fwd.pcm.size() == 40u && fwd.pcm[10] == bank.sourcePcm[0].pcm[10],
+        "row 0 returns exact native PCM samples");
+
+  akseq::sf2::Sf2PcmSample pp;
+  check(akseq::sf2::decodeBankArticulationPcm(bank, 1, &pp),
+        "sourcePcm row 1 (ping-pong) decodes");
+  check(pp.sampleRate == 32000 && pp.unityKey == 72, "row 1 preserves rate and rootKey");
+  check(pp.loopRepeat && pp.loopStart == 2u && pp.loopEnd == 8u,
+        "row 1 unfolds ping-pong loop end from 6 to 8");
+  check(pp.pcm.size() == 8u && pp.pcm[6] == 500 && pp.pcm[7] == 400,
+        "row 1 mirrors ping-pong loop tail samples (500, 400)");
+}
+
+void testGenesisLinearGainAndDrumKit() {
+  std::printf("  genesis linear gain (sqrt CC7/11), GM drum kit, SF2 decay scale & one-shot ringout\n");
+  HubScore hub;
+  hub.provenance.sourceDriver = "genesis";
+  hub.timing.ticksPerQuarter = 48;
+  hub.timing.tempoMap.push_back({0, 120.0});
+  hub.samples.push_back(makeSample("gen:fm", "FM Lead", 60, 44100));
+  hub.samples.push_back(makeSample("gen:kick", "Kick", 69, 22050));
+  hub.samples.push_back(makeSample("gen:snare", "Snare", 69, 22050));
+  hub.samples.push_back(makeSample("gen:timp", "Timpani", 69, 22050));
+
+  HubInstrument fm;
+  fm.id = "gen:fm";
+  fm.name = "FM Lead";
+  fm.kind = HubInstrument::Kind::Melodic;
+  {
+    HubRegion r;
+    r.lowKey = 0;
+    r.highKey = 127;
+    r.sample = "gen:fm";
+    r.volume = 1.0;
+    r.pitchRatio = 1.0;
+    fm.regions.push_back(r);
+  }
+  hub.instruments.push_back(fm);
+
+  auto addDacInst = [&](const std::string& id, const std::string& name) {
+    HubInstrument inst;
+    inst.id = id;
+    inst.name = name;
+    // Simulate original ROM driver / VGM DAC rows: single full-range region, marked Melodic or Drum.
+    inst.kind = HubInstrument::Kind::Melodic;
+    HubRegion r;
+    r.lowKey = 0;
+    r.highKey = 127;
+    r.sample = id;
+    r.volume = 1.0;
+    r.pitchRatio = 1.0;
+    inst.regions.push_back(r);
+    hub.instruments.push_back(inst);
+  };
+  addDacInst("gen:kick", "Kick");
+  addDacInst("gen:snare", "Snare");
+  addDacInst("gen:timp", "Timpani");
+
+  // Track 0: FM melodic with linear gain 0.25 -> sqrt(0.25)*127 = 64 (NOT 32!)
+  HubTrack mel;
+  mel.id = 0;
+  mel.voiceKind = "melodic";
+  mel.endTick = 192;
+  {
+    HubProgramChange pc;
+    pc.tick = 0;
+    pc.program = 0;
+    pc.instrumentId = "gen:fm";
+    mel.programs.push_back(pc);
+  }
+  mel.controls.push_back(HubControlPoint{0, HubLevelParam::Volume, 0.25, 0});
+  HubAdsrLane fmLane;
+  fmLane.tick = 0;
+  fmLane.attackSeconds = 0.005;
+  fmLane.decaySeconds = 0.20;
+  fmLane.sustainLevel = 0.5;   // 60.2 cB attenuation -> SF2 decay = 0.20 * (1000 / 60.206)
+  fmLane.releaseSeconds = 0.15;
+  mel.envelopes.push_back(fmLane);
+  mel.notes.push_back(HubNote{0, 48, 60.0, 1.0, false});
+  hub.tracks.push_back(mel);
+
+  // Track 1: Genesis percussion track (Kick, Snare, Timpani @ two pitches)
+  HubTrack dac;
+  dac.id = 1;
+  dac.voiceKind = "percussion";
+  dac.endTick = 192;
+  {
+    HubProgramChange p1{0, 1, "gen:kick"};
+    HubProgramChange p2{48, 2, "gen:snare"};
+    HubProgramChange p3{96, 3, "gen:timp"};
+    dac.programs.push_back(p1);
+    dac.programs.push_back(p2);
+    dac.programs.push_back(p3);
+  }
+  dac.notes.push_back(HubNote{0, 12, 69.0, 1.0, false});
+  dac.notes.push_back(HubNote{48, 12, 69.0, 1.0, false});
+  dac.notes.push_back(HubNote{96, 12, 69.0, 1.0, false});
+  dac.notes.push_back(HubNote{144, 12, 74.0, 1.0, false});
+  HubAdsrLane dacLane;
+  dacLane.tick = 0;
+  dacLane.attackSeconds = 0.01;
+  dacLane.decaySeconds = 0.05;
+  dacLane.sustainLevel = 0.2;
+  dacLane.releaseSeconds = 0.02;
+  dac.envelopes.push_back(dacLane);
+  hub.tracks.push_back(dac);
+
+  MidiSf2ExportOptions options;
+  options.percussionOnDrumChannel = true;
+  HubExportPlan plan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error),
+        "genesis plan builds: " + error);
+
+  // Verify ONE Bank-128 drum kit preset with Kick=36, Snare=38, Timpani=47 + second Timpani key.
+  int drumVariantIdx = -1;
+  for (std::size_t v = 0; v < plan.variants.size(); ++v) {
+    if (plan.variants[v].drum) drumVariantIdx = static_cast<int>(v);
+  }
+  check(drumVariantIdx >= 0, "genesis DAC track routes into a bank-128 drum kit preset");
+  std::map<std::string, std::vector<int>> keysBySample;
+  if (drumVariantIdx >= 0) {
+    for (const HubExportZone& z : plan.variants[static_cast<std::size_t>(drumVariantIdx)].zones) {
+      keysBySample[z.sampleId].push_back(z.lowKey);
+    }
+  }
+  check(keysBySample["gen:kick"] == std::vector<int>{36}, "genesis Kick maps to GM key 36");
+  check(keysBySample["gen:snare"] == std::vector<int>{38}, "genesis Snare maps to GM key 38");
+  check(!keysBySample["gen:timp"].empty() && keysBySample["gen:timp"].front() == 47,
+        "genesis Timpani maps to GM key 47");
+  check(keysBySample["gen:timp"].size() == 2 &&
+            keysBySample["gen:timp"][0] != keysBySample["gen:timp"][1],
+        "genesis multi-pitch Timpani hits get distinct kit keys");
+
+  const fs::path midPath = scratchDir() / "genesis_gain_kit.mid";
+  const fs::path sf2Path = scratchDir() / "genesis_gain_kit.sf2";
+  std::vector<std::string> report;
+  check(akseq::exporter::exportMidiFromHub(midPath.string(), hub, plan, options, &report, &error),
+        "genesis MIDI writes: " + error);
+
+  // Check CC7 = sqrt(0.25)*127 = 64 on channel 0 and drum notes on channel 9 (MIDI ch 10).
+  std::vector<std::vector<SmfEvent>> tracks;
+  int division = 0;
+  check(readSmf(midPath, &tracks, &division), "genesis MIDI parses back");
+  int ch0Cc7 = -1;
+  std::set<int> ch10Keys;
+  for (const auto& track : tracks) {
+    for (const SmfEvent& ev : track) {
+      if (ev.type == 0xB0 && ev.channel == 0 && ev.data1 == 7) ch0Cc7 = ev.data2;
+      if (ev.type == 0x90 && ev.channel == 9 && ev.data2 > 0) ch10Keys.insert(ev.data1);
+    }
+  }
+  check(ch0Cc7 == 64, "genesis linear gain 0.25 emits sqrt-compensated CC7=64 (got " +
+                          std::to_string(ch0Cc7) + ")");
+  check(ch10Keys.count(36) == 1 && ch10Keys.count(38) == 1 && ch10Keys.count(47) == 1 &&
+            ch10Keys.size() == 4,
+        "genesis MIDI channel 10 hits Kick(36), Snare(38), Timpani(47) + pitched Timpani");
+
+  std::vector<akseq::sf2::Sf2PcmSample> pcm;
+  pcm.push_back(makePcm("gen:fm", "FM Lead", 60, 44100, 64));
+  akseq::sf2::Sf2PcmSample kPcm = makePcm("gen:kick", "Kick", 69, 22050, 0);
+  kPcm.loopRepeat = false;
+  pcm.push_back(kPcm);
+  akseq::sf2::Sf2PcmSample sPcm = makePcm("gen:snare", "Snare", 69, 22050, 0);
+  sPcm.loopRepeat = false;
+  pcm.push_back(sPcm);
+  akseq::sf2::Sf2PcmSample tPcm = makePcm("gen:timp", "Timpani", 69, 22050, 0);
+  tPcm.loopRepeat = false;
+  pcm.push_back(tPcm);
+
+  std::vector<std::string> sf2Report;
+  check(akseq::exporter::exportSf2FromHub(sf2Path.string(), hub, plan, pcm, options, &sf2Report, &error),
+        "genesis SF2 writes: " + error);
+
+  // Verify SF2 instrument generators: melodic decay scaled by 1000/attenCb, drum one-shots sustain=0 & release>=1.5s.
+  const std::vector<std::uint8_t> sf2Bytes = readAll(sf2Path);
+  const auto flatGens = instrumentGenerators(sf2Bytes);
+  std::vector<std::map<int, int>> zoneMaps;
+  {
+    std::map<int, int> cur;
+    for (const auto& [op, val] : flatGens) {
+      cur[op] = val;
+      if (op == 53) {
+        zoneMaps.push_back(std::move(cur));
+        cur.clear();
+      }
+    }
+  }
+  bool checkedFmDecay = false;
+  int checkedDrumZones = 0;
+  for (const auto& g : zoneMaps) {
+    const int lo = g.count(43) ? (g.at(43) & 0xFF) : 0;
+    const int hi = g.count(43) ? ((g.at(43) >> 8) & 0xFF) : 127;
+    if (lo == 0 && hi == 127) {
+      const double attenCb = -200.0 * std::log10(0.5);
+      const double expectedTc = 1200.0 * std::log2(0.20 * (1000.0 / attenCb));
+      check(g.count(36) && std::abs(static_cast<double>(g.at(36)) - expectedTc) <= 4.0,
+            "genesis FM SF2 decayVolEnv scaled to 1000 cB slope (got " +
+                std::to_string(g.count(36) ? g.at(36) : 0) + ", expected ~" +
+                std::to_string(static_cast<int>(std::lround(expectedTc))) + ")");
+      checkedFmDecay = true;
+    } else if (lo == hi && (lo == 36 || lo == 38 || lo == 47)) {
+      const int minRelTc = static_cast<int>(std::lround(1200.0 * std::log2(1.5))) - 2;
+      check(g.count(37) && g.at(37) == 0, "genesis one-shot drum zone has full sustain (0 cB)");
+      check(g.count(38) && g.at(38) >= minRelTc,
+            "genesis one-shot drum zone has >=1.5s ringout release (got tc=" +
+                std::to_string(g.count(38) ? g.at(38) : 0) + ")");
+      ++checkedDrumZones;
+    }
+  }
+  check(checkedFmDecay && checkedDrumZones == 3,
+        "genesis SF2 envelope audit checked FM melodic zone and all 3 drum zones");
+  std::error_code ec;
+  fs::remove(midPath, ec);
+  fs::remove(sf2Path, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -2488,6 +2750,8 @@ int main() {
   testProjectionResolvesOwaChoirAndNoAttack();
   testN64LinearGainUsesGmConcaveCurve();
   testLinearReleaseAndLateTrackEnvelope();
+  testDecodeBankArticulationPrefersSourcePcm();
+  testGenesisLinearGainAndDrumKit();
   std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

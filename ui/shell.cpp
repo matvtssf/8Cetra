@@ -10960,6 +10960,37 @@ void applyNativeSampleMetadata(akseq::hub::HubScore* score,
   }
 }
 
+bool hasUnbakedGenesisVoices(const akseq::play::AkaoBank& bank) noexcept {
+  if (akseq::codec::genesis::hasUnbakedGenesisFm(bank)) return true;
+  for (std::size_t i = 0; i < bank.genesisPatches.size(); ++i) {
+    const auto kind = bank.genesisPatches[i].kind;
+    if (kind != akseq::config::GenesisVoiceKind::PsgTone &&
+        kind != akseq::config::GenesisVoiceKind::PsgNoise) {
+      continue;
+    }
+    if (i >= bank.sourcePcm.size() || bank.sourcePcm[i].pcm.empty()) return true;
+  }
+  return false;
+}
+
+void applySourcePcmMetadata(akseq::hub::HubScore* score, const akseq::play::AkaoBank& bank) {
+  if (score == nullptr || bank.sourcePcm.empty()) return;
+  for (akseq::hub::HubSample& sample : score->samples) {
+    const NativeSampleId parsed = parseNativeSampleId(sample.id);
+    if (!parsed.ok || parsed.index >= bank.sourcePcm.size() ||
+        parsed.index >= bank.articulations.size()) {
+      continue;
+    }
+    const akseq::play::AkaoBank::SourcePcm& spcm = bank.sourcePcm[parsed.index];
+    if (spcm.pcm.empty()) continue;
+    const akseq::play::AkaoArticulation& art = bank.articulations[parsed.index];
+    sample.sampleRate = spcm.sampleRate > 0 ? spcm.sampleRate
+                                            : (art.storedRateHz > 0 ? art.storedRateHz : 44100u);
+    sample.rootKey = spcm.rootKey >= 0 ? spcm.rootKey : art.unityKey;
+    sample.tuneCents = spcm.rootKey >= 0 ? spcm.tuneCents : (art.fineTuneCents + spcm.tuneCents);
+  }
+}
+
 }  // namespace
 
 // THE PCM THE HUB'S OWN SAMPLES DECODE TO (docs/205). Two sources, both keyed by the hub's sample id:
@@ -10967,69 +10998,78 @@ void applyNativeSampleMetadata(akseq::hub::HubScore* score,
 //   * the bank row a PlayStation-family sample names (`psx:smp:N` -> articulation N).
 // A row that cannot be decoded is COUNTED and named, never replaced by a neighbour: an SF2 zone that silently
 // plays another instrument's audio is the "wrong voice samples" failure this export exists to end.
-std::vector<akseq::sf2::Sf2PcmSample> MainWindow::hubPcmSamples(std::vector<std::string>* report,
-                                                               const akseq::hub::HubScore* score) {
+std::vector<akseq::sf2::Sf2PcmSample> MainWindow::hubPcmSamples(
+    std::vector<std::string>* report, const akseq::hub::HubScore* score,
+    const akseq::play::AkaoBank* bankOverride) {
   std::vector<akseq::sf2::Sf2PcmSample> out;
   const akseq::hub::HubScore& hubScore = score != nullptr ? *score : sessionHubScore_;
-  if (!sessionHubAttempted_ || hubScore.samples.empty()) return out;
+  if ((score == nullptr && !sessionHubAttempted_) || hubScore.samples.empty()) return out;
   const std::vector<akseq::hub::HubSample>& hubSamples = hubScore.samples;
   // THE NATIVE N64 MATERIAL IS THE SOURCE'S OWN PCM (docs/189 189.18). The PSX transcode is a lossy copy whose
   // 28-sample block grid moves the loop by up to a block; exporting that copy made a Zelda 64/MM loop wrap at the
   // wrong sample (measured 3310-sample shifts and 8204-unit discontinuities). When the session holds the native
   // bank, an `psx:smp:N` row is decoded from ITS PCM with the exact source rate, root key and loop points.
-  const std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64Bank = playback_.n64NativeBank();
-  if (n64Bank != nullptr && !n64Bank->samples.empty()) {
-    out.reserve(hubSamples.size());
-    std::size_t missing = 0;
-    std::size_t nativeRows = 0;
-    for (std::size_t i = 0; i < hubSamples.size(); ++i) {
-      const NativeSampleId parsed = parseNativeSampleId(hubSamples[i].id);
-      if (!parsed.ok || parsed.index >= n64Bank->samples.size()) {
-        ++missing;
-        continue;
+  if (bankOverride == nullptr) {
+    const std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64Bank = playback_.n64NativeBank();
+    if (n64Bank != nullptr && !n64Bank->samples.empty()) {
+      out.reserve(hubSamples.size());
+      std::size_t missing = 0;
+      std::size_t nativeRows = 0;
+      for (std::size_t i = 0; i < hubSamples.size(); ++i) {
+        const NativeSampleId parsed = parseNativeSampleId(hubSamples[i].id);
+        if (!parsed.ok || parsed.index >= n64Bank->samples.size()) {
+          ++missing;
+          continue;
+        }
+        const std::string name =
+            hubSamples[i].name.empty() ? ("sample " + std::to_string(i)) : hubSamples[i].name;
+        akseq::sf2::Sf2PcmSample row;
+        if (!fillNativeSf2Sample(n64Bank->samples[parsed.index], parsed.noAttack, hubSamples[i].id, name,
+                                 &row)) {
+          ++missing;
+          continue;
+        }
+        ++nativeRows;
+        out.push_back(std::move(row));
       }
-      const std::string name =
-          hubSamples[i].name.empty() ? ("sample " + std::to_string(i)) : hubSamples[i].name;
-      akseq::sf2::Sf2PcmSample row;
-      if (!fillNativeSf2Sample(n64Bank->samples[parsed.index], parsed.noAttack, hubSamples[i].id, name,
-                               &row)) {
-        ++missing;
-        continue;
+      if (report != nullptr) {
+        report->push_back("hub SF2: native N64 VADPCM PCM for " + std::to_string(nativeRows) + " sample(s)" +
+                          (missing == 0 ? std::string()
+                                        : ", " + std::to_string(missing) +
+                                              " row(s) name no native PCM (named, not aliased)"));
       }
-      ++nativeRows;
-      out.push_back(std::move(row));
+      return out;
     }
-    if (report != nullptr) {
-      report->push_back("hub SF2: native N64 VADPCM PCM for " + std::to_string(nativeRows) + " sample(s)" +
-                        (missing == 0 ? std::string()
-                                      : ", " + std::to_string(missing) +
-                                            " row(s) name no native PCM (named, not aliased)"));
+    if (!nativeSamples_.empty() && nativeSamples_.size() == hubSamples.size()) {
+      out.reserve(hubSamples.size());
+      for (std::size_t i = 0; i < hubSamples.size(); ++i) {
+        const SampleViewPane::NativeSample& native = nativeSamples_[i];
+        akseq::sf2::Sf2PcmSample row;
+        row.id = hubSamples[i].id;
+        row.name = hubSamples[i].name.empty() ? ("sample " + std::to_string(i)) : hubSamples[i].name;
+        row.pcm = native.samples;
+        const int pcmSize = static_cast<int>(row.pcm.size());
+        row.loopStart = static_cast<std::uint32_t>(std::clamp(native.loopStart, 0, pcmSize));
+        row.loopEnd = static_cast<std::uint32_t>(std::clamp(native.loopEnd, 0, pcmSize));
+        row.loopRepeat = native.loopRepeats && row.loopEnd > row.loopStart + 1;
+        row.unityKey = native.rootKey;
+        row.fineTuneCents = hubSamples[i].tuneCents;
+        row.sampleRate = native.sampleRate > 0 ? native.sampleRate : static_cast<int>(hubSamples[i].sampleRate);
+        out.push_back(std::move(row));
+      }
+      if (report != nullptr) {
+        report->push_back("hub SF2: native PCM for " + std::to_string(out.size()) + " sample(s)");
+      }
+      return out;
     }
-    return out;
   }
-  if (!nativeSamples_.empty() && nativeSamples_.size() == hubSamples.size()) {
-    out.reserve(hubSamples.size());
-    for (std::size_t i = 0; i < hubSamples.size(); ++i) {
-      const SampleViewPane::NativeSample& native = nativeSamples_[i];
-      akseq::sf2::Sf2PcmSample row;
-      row.id = hubSamples[i].id;
-      row.name = hubSamples[i].name.empty() ? ("sample " + std::to_string(i)) : hubSamples[i].name;
-      row.pcm = native.samples;
-      const int pcmSize = static_cast<int>(row.pcm.size());
-      row.loopStart = static_cast<std::uint32_t>(std::clamp(native.loopStart, 0, pcmSize));
-      row.loopEnd = static_cast<std::uint32_t>(std::clamp(native.loopEnd, 0, pcmSize));
-      row.loopRepeat = native.loopRepeats && row.loopEnd > row.loopStart + 1;
-      row.unityKey = native.rootKey;
-      row.fineTuneCents = hubSamples[i].tuneCents;
-      row.sampleRate = native.sampleRate > 0 ? native.sampleRate : static_cast<int>(hubSamples[i].sampleRate);
-      out.push_back(std::move(row));
-    }
-    if (report != nullptr) {
-      report->push_back("hub SF2: native PCM for " + std::to_string(out.size()) + " sample(s)");
-    }
-    return out;
-  }
-  const akseq::play::AkaoBank* bank = playback_.bank();
+  const akseq::play::AkaoBank* bank =
+      bankOverride != nullptr
+          ? bankOverride
+          : ((customFmBakedBank_ != nullptr && !customFmBakedBank_->empty() &&
+              (playback_.bank() == nullptr || hasUnbakedGenesisVoices(*playback_.bank())))
+                 ? customFmBakedBank_.get()
+                 : playback_.bank());
   if (bank == nullptr) return out;
   std::size_t missing = 0;
   for (std::size_t i = 0; i < hubSamples.size(); ++i) {
@@ -11092,36 +11132,94 @@ std::vector<akseq::sf2::Sf2PcmSample> MainWindow::hubPcmSamples(std::vector<std:
 
 bool MainWindow::exportMidiSf2Pair(const QString& midiPath, const QString& sf2Path, bool includeSf2,
                                    const akseq::exporter::MidiSf2ExportOptions& options,
-                                   std::vector<std::string>* report, std::string* error) {
+                                   std::vector<std::string>* report, std::string* error,
+                                   const akseq::play::AkaoBank* bankOverride,
+                                   const akseq::codec::akao::Sequence* sequenceOverride) {
   if (!hasSong()) {
     if (error != nullptr) *error = "no song is loaded";
     return false;
   }
+  const akseq::play::AkaoBank* effectiveBank = bankOverride;
+  const akseq::codec::akao::Sequence* effectiveSeq = sequenceOverride != nullptr ? sequenceOverride : &seq_;
+  std::shared_ptr<const akseq::play::AkaoBank> localBakedBank;
+  akseq::codec::akao::Sequence localSeq;
+  if (effectiveBank == nullptr) {
+    if (customFmBakedBank_ != nullptr && !customFmBakedBank_->empty() &&
+        (playback_.bank() == nullptr || hasUnbakedGenesisVoices(*playback_.bank()))) {
+      effectiveBank = customFmBakedBank_.get();
+    } else if (includeSf2) {
+      const akseq::play::AkaoBank* candidate =
+          loadedSourceBank_ != nullptr ? loadedSourceBank_.get() : playback_.bank();
+      if (candidate != nullptr && hasUnbakedGenesisVoices(*candidate)) {
+        auto plan = akseq::codec::genesis::buildDefaultFmBakePlan(
+            *candidate, &seq_, "sf2", akseq::codec::genesis::FmConversionPreset::HighQualityIt);
+        auto baked = akseq::codec::genesis::bakeGenesisBankWithPlan(*candidate, plan);
+        if (!baked.ok()) {
+          if (error != nullptr) {
+            *error = "FM-to-Samples bake for SF2 export failed: " + baked.error.detail;
+          }
+          return false;
+        }
+        if (report != nullptr) {
+          for (const std::string& line : baked.value.report) report->push_back("mid/sf2: " + line);
+        }
+        localSeq = seq_;
+        akseq::codec::genesis::applyFmBakePlanToSequence(localSeq, *candidate, plan, baked.value);
+        localBakedBank = std::make_shared<const akseq::play::AkaoBank>(std::move(baked.value.bank));
+        effectiveBank = localBakedBank.get();
+        effectiveSeq = &localSeq;
+      }
+    }
+  }
+  const akseq::play::AkaoBank* activeBank = effectiveBank != nullptr ? effectiveBank : playback_.bank();
+  const bool needFreshProjection =
+      (effectiveBank != nullptr && effectiveBank != playback_.bank()) ||
+      (effectiveSeq != &seq_) ||
+      (!sessionHubAttempted_ && customFmBakedBank_ != nullptr && !customFmBakedBank_->empty());
+
+  akseq::hub::HubScore exportScore;
+  bool useHub = false;
+  if (needFreshProjection) {
+    const akseq::driver::HubCarrierResult projected =
+        akseq::driver::projectToHub(*effectiveSeq, activeBank, driverId_, songPathString(songPath_),
+                                    velocities_.get());
+    if (projected.projected && !projected.score.tracks.empty()) {
+      exportScore = projected.score;
+      useHub = true;
+    }
+  } else if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
+    exportScore = sessionHubScore_;
+    useHub = true;
+  }
+
   // THE HUB IS THE TARGET (the user: "we shouldn't be targetting output drivers, basically it's whatever the
   // internal central hub is"). A family with no hub projection at all keeps the legacy writers so nothing that
   // exported before stops exporting; the report says which path ran.
-  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) {
+  if (!useHub) {
     const akseq::config::InstrumentModel exportModel = midiSf2ExportModel();
     if (report != nullptr) {
       report->push_back(
           "midi/sf2: this source family has no hub projection, so the legacy sequence/model export is written");
     }
-    if (!akseq::midi::exportMidi(akseq::ui::songPathString(midiPath), seq_, exportModel, velocities_.get(),
-                                 error)) {
+    if (!akseq::midi::exportMidi(akseq::ui::songPathString(midiPath), *effectiveSeq, exportModel,
+                                 velocities_.get(), error)) {
       return false;
     }
     if (!includeSf2) return true;
-    return writeSf2Half(sf2Path, exportModel, error);
+    return writeSf2Half(sf2Path, exportModel, error, activeBank);
   }
   // THE SF2'S TUNING COMES FROM THE PCM, NOT FROM THE PSX COPY. The export plan states each zone's root from
   // `HubSample::rootKey`, and the SF2 writer takes the sample's own rate/root from `Sf2PcmSample`. For a native
   // N64 session both must be the VADPCM decode's exact facts: `rootKeyFull` can be fractional (the source states
   // it that way), and the PSX copy's 44.1 kHz storage rate is not the N64 source rate. Rewriting a LOCAL copy keeps
   // the editor's session document untouched while the plan, the MIDI and both halves of the SF2 see one truth.
-  akseq::hub::HubScore exportScore = sessionHubScore_;
-  if (const std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64Bank = playback_.n64NativeBank();
-      n64Bank != nullptr && !n64Bank->samples.empty()) {
+  const std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64Bank = playback_.n64NativeBank();
+  if (n64Bank != nullptr && !n64Bank->samples.empty()) {
     applyNativeSampleMetadata(&exportScore, *n64Bank);
+  } else if (activeBank != nullptr && !activeBank->sourcePcm.empty() &&
+             !(nativeSamples_.size() == exportScore.samples.size() && !nativeSamples_.empty() &&
+               effectiveBank == nullptr)) {
+    applySourcePcmMetadata(&exportScore, *activeBank);
   }
   // THE N64 HUB PROJECTION PUBLISHES ONE `psx:art:N` PER ARTICULATION so the Player resolves every program through
   // the bank. That drops the bank's declared instrument grouping (the guitar's pre-sampled phrases, the pitched
@@ -11129,9 +11227,12 @@ bool MainWindow::exportMidiSf2Pair(const QString& midiPath, const QString& sf2Pa
   // into key-mapped export instruments before planning; outliers whose key lies outside the group's region stay
   // on their own articulation, so the key can never pick the wrong sample. This edits only this local export copy.
   std::size_t restoredSourceGroups = 0;
-  if (exportScore.provenance.sourceDriver == "n64" && playback_.bank() != nullptr) {
+  const bool genesisSource =
+      driverId_ == "genesis" || driverId_ == "genesis32x" || driverId_ == "segacd";
+  if (activeBank != nullptr && !activeBank->instrumentLayout.empty() &&
+      (exportScore.provenance.sourceDriver == "n64" || genesisSource)) {
     restoredSourceGroups =
-        akseq::exporter::applyBankInstrumentLayoutForExport(&exportScore, *playback_.bank(), report);
+        akseq::exporter::applyBankInstrumentLayoutForExport(&exportScore, *activeBank, report);
   }
   // N64 source-instrument grouping gives one instrument per bank group, but DK Rap still has 24 source tracks
   // for MIDI's 15 melodic channels. `Off` would put 9 pairs on shared channels and the writer must then restate
@@ -11158,7 +11259,7 @@ bool MainWindow::exportMidiSf2Pair(const QString& midiPath, const QString& sf2Pa
     return false;
   }
   if (!includeSf2) return true;
-  const std::vector<akseq::sf2::Sf2PcmSample> pcm = hubPcmSamples(report, &exportScore);
+  const std::vector<akseq::sf2::Sf2PcmSample> pcm = hubPcmSamples(report, &exportScore, activeBank);
   if (pcm.empty()) {
     if (error != nullptr) {
       *error = "the song's samples could not be decoded, so there is no SF2 half (the MIDI was written)";
@@ -11200,71 +11301,202 @@ bool MainWindow::exportHubForCheck(const QString& path, std::string* error) {
 }
 
 bool MainWindow::writeSf2Half(const QString& path, const akseq::config::InstrumentModel& model,
-                              std::string* error) {
+                              std::string* error, const akseq::play::AkaoBank* bankOverride) {
   // THE NATIVE N64 BANK BEFORE THE PSX COPY (the same law as `hubPcmSamples`). A legacy N64 export whose
   // session never built a hub still holds the source's VADPCM decode; using the PSX transcode here moved every
   // loop onto the 28-sample block grid and transposed each row by its stored-rate difference. The model's sample
   // rows are articulation-ordered, so a positional row can be filled from the native decode and only a row with
   // no native PCM falls back to the bank (or an empty placeholder, which keeps the positions aligned).
-  if (const std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64Bank = playback_.n64NativeBank();
-      n64Bank != nullptr && !n64Bank->samples.empty()) {
-    std::vector<akseq::sf2::Sf2PcmSample> pcmSamples;
-    pcmSamples.reserve(model.samples.size());
-    bool anyNative = false;
-    for (std::size_t i = 0; i < model.samples.size(); ++i) {
-      const config::Sample& modelSample = model.samples[i];
-      const std::size_t index =
-          modelSample.id >= 0 ? static_cast<std::size_t>(modelSample.id) : i;
-      const std::string name =
-          modelSample.name.empty() ? ("sample " + std::to_string(i)) : modelSample.name;
-      akseq::sf2::Sf2PcmSample out;
-      if (index < n64Bank->samples.size() &&
-          fillNativeSf2Sample(n64Bank->samples[index], /*noAttack=*/false, std::string(), name, &out)) {
-        anyNative = true;
-      } else if (playback_.bank() != nullptr &&
-                 akseq::sf2::decodeBankArticulationPcm(*playback_.bank(), index, &out)) {
-        out.name = name;  // the bank decode carries the source's own name; the model's label wins
-      } else {
-        out.name = name;
+  if (bankOverride == nullptr) {
+    if (const std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64Bank = playback_.n64NativeBank();
+        n64Bank != nullptr && !n64Bank->samples.empty()) {
+      std::vector<akseq::sf2::Sf2PcmSample> pcmSamples;
+      pcmSamples.reserve(model.samples.size());
+      bool anyNative = false;
+      for (std::size_t i = 0; i < model.samples.size(); ++i) {
+        const config::Sample& modelSample = model.samples[i];
+        const std::size_t index =
+            modelSample.id >= 0 ? static_cast<std::size_t>(modelSample.id) : i;
+        const std::string name =
+            modelSample.name.empty() ? ("sample " + std::to_string(i)) : modelSample.name;
+        akseq::sf2::Sf2PcmSample out;
+        if (index < n64Bank->samples.size() &&
+            fillNativeSf2Sample(n64Bank->samples[index], /*noAttack=*/false, std::string(), name, &out)) {
+          anyNative = true;
+        } else if (playback_.bank() != nullptr &&
+                   akseq::sf2::decodeBankArticulationPcm(*playback_.bank(), index, &out)) {
+          out.name = name;  // the bank decode carries the source's own name; the model's label wins
+        } else {
+          out.name = name;
+        }
+        pcmSamples.push_back(std::move(out));
       }
-      pcmSamples.push_back(std::move(out));
+      if (anyNative) {
+        return akseq::sf2::exportSf2FromSamples(akseq::ui::songPathString(path), pcmSamples, model, error);
+      }
     }
-    if (anyNative) {
+    // HUB-FIRST FAMILIES EXPORT THE NATIVE PCM. The user's law, 2026-11-16: "the midi export should be its
+    // own format that is based on what the central format is doing" — an SF2 is plain PCM, and for a GC/Wii
+    // session the native decoded PCM is already in hand (nativeSamples_, aligned 0..N-1 with the model's
+    // sample rows). Re-encoding it into the PSX-shaped bank just to decode it again was a lossy round-trip
+    // and the source of the "why is PlayStation in this" confusion. PS1-family sessions keep the bank path:
+    // there the SPU-ADPCM decode IS reading the game's own source format.
+    if (!nativeSamples_.empty() && driverId_ == "gc") {
+      std::vector<akseq::sf2::Sf2PcmSample> pcmSamples;
+      pcmSamples.reserve(nativeSamples_.size());
+      for (const SampleViewPane::NativeSample& native : nativeSamples_) {
+        akseq::sf2::Sf2PcmSample out;
+        for (const config::Sample& row : model.samples) {
+          if (row.id == native.id) {
+            out.name = row.name;
+            break;
+          }
+        }
+        out.pcm = native.samples;
+        out.loopStart = static_cast<std::uint32_t>(native.loopStart);
+        out.loopEnd = static_cast<std::uint32_t>(native.loopEnd);
+        out.loopRepeat = native.loopRepeats;
+        out.unityKey = native.rootKey;
+        out.sampleRate = native.sampleRate;
+        pcmSamples.push_back(std::move(out));
+      }
       return akseq::sf2::exportSf2FromSamples(akseq::ui::songPathString(path), pcmSamples, model, error);
     }
   }
-  // HUB-FIRST FAMILIES EXPORT THE NATIVE PCM. The user's law, 2026-11-16: "the midi export should be its
-  // own format that is based on what the central format is doing" — an SF2 is plain PCM, and for a GC/Wii
-  // session the native decoded PCM is already in hand (nativeSamples_, aligned 0..N-1 with the model's
-  // sample rows). Re-encoding it into the PSX-shaped bank just to decode it again was a lossy round-trip
-  // and the source of the "why is PlayStation in this" confusion. PS1-family sessions keep the bank path:
-  // there the SPU-ADPCM decode IS reading the game's own source format.
-  if (!nativeSamples_.empty() && driverId_ == "gc") {
-    std::vector<akseq::sf2::Sf2PcmSample> pcmSamples;
-    pcmSamples.reserve(nativeSamples_.size());
-    for (const SampleViewPane::NativeSample& native : nativeSamples_) {
-      akseq::sf2::Sf2PcmSample out;
-      for (const config::Sample& row : model.samples) {
-        if (row.id == native.id) {
-          out.name = row.name;
-          break;
-        }
-      }
-      out.pcm = native.samples;
-      out.loopStart = static_cast<std::uint32_t>(native.loopStart);
-      out.loopEnd = static_cast<std::uint32_t>(native.loopEnd);
-      out.loopRepeat = native.loopRepeats;
-      out.unityKey = native.rootKey;
-      out.sampleRate = native.sampleRate;
-      pcmSamples.push_back(std::move(out));
-    }
-    return akseq::sf2::exportSf2FromSamples(akseq::ui::songPathString(path), pcmSamples, model, error);
-  }
-  if (playback_.bank() == nullptr) {
+  const akseq::play::AkaoBank* bank =
+      bankOverride != nullptr
+          ? bankOverride
+          : ((customFmBakedBank_ != nullptr && !customFmBakedBank_->empty() &&
+              (playback_.bank() == nullptr || hasUnbakedGenesisVoices(*playback_.bank())))
+                 ? customFmBakedBank_.get()
+                 : playback_.bank());
+  if (bank == nullptr) {
     if (error != nullptr) *error = "this song carries no sample bank, so there is no SF2 half";
     return false;
   }
-  return akseq::sf2::exportSf2(akseq::ui::songPathString(path), *playback_.bank(), model, &seq_, error);
+  return akseq::sf2::exportSf2(akseq::ui::songPathString(path), *bank, model, &seq_, error);
+}
+
+void MainWindow::wireFmToSampleDialogCallbacks(
+    akseq::ui::FmToSampleDialog& dialog,
+    const std::shared_ptr<const akseq::play::AkaoBank>& sourceBank,
+    const std::string& targetDriverId) {
+  auto auditionOnePcm = [this](const akseq::codec::genesis::FmBakeResult& baked, int key) {
+    if (baked.pcm.empty()) return;
+    auto oneBank = std::make_shared<akseq::play::AkaoBank>();
+    akseq::play::AkaoArticulation art;
+    const double sourceRate = baked.sampleRate > 0u ? static_cast<double>(baked.sampleRate) : 44100.0;
+    art.unityKey = baked.rootKey;
+    art.fineTuneCents = baked.fineTuneCents;
+    art.storedRateHz = static_cast<std::uint32_t>(std::lround(sourceRate));
+    art.sourceDirSlot = 0xFFFF;
+    art.adsrFields = baked.hasMatchedAdsr
+                         ? baked.matchedPsxAdsrFields
+                         : std::array<std::uint8_t, 8>{0, 15, 15, 0x7F, 8, 0, 0, 0};
+    art.adsr = akseq::play::adsrFromFields(art.adsrFields.data());
+    akseq::play::AkaoBank::SourcePcm spcm;
+    spcm.pcm = baked.pcm;
+    spcm.sampleRate = art.storedRateHz;
+    spcm.rootKey = baked.rootKey;
+    spcm.tuneCents = baked.fineTuneCents;
+    spcm.looped = baked.looped;
+    spcm.loopStart = baked.loopStart;
+    spcm.loopEnd = baked.loopEnd;
+
+    std::vector<std::int16_t> encPcm;
+    std::size_t encLoopStart = 0;
+    bool encLooped = false;
+    double encodedRate = 44100.0;
+    if (baked.looped && baked.loopEnd > baked.loopStart + 1u && baked.loopEnd <= baked.pcm.size()) {
+      encPcm.assign(baked.pcm.begin(), baked.pcm.begin() + static_cast<std::ptrdiff_t>(baked.loopEnd));
+      akseq::play::HardwareLoopAlignOptions alignOpts;
+      alignOpts.sourceRate = sourceRate;
+      alignOpts.preferredRate = 44100.0;
+      alignOpts.blockSamples = akseq::play::kPsxSamplesPerBlock;
+      alignOpts.maxCopies = 8;
+      const akseq::play::HardwareLoopAlignResult aligned =
+          akseq::play::alignLoopedPcmForHardwareBlock(encPcm, baked.loopStart, alignOpts);
+      if (!aligned.pcm.empty()) {
+        encPcm = aligned.pcm;
+        encLoopStart = aligned.loopStart;
+        encodedRate = aligned.encodedRateHz > 0.0 ? aligned.encodedRateHz : 44100.0;
+        encLooped = encPcm.size() > encLoopStart + akseq::play::kPsxSamplesPerBlock;
+      }
+    } else {
+      encPcm = baked.pcm;
+      if (std::abs(sourceRate - 44100.0) > 0.5) {
+        encPcm = akseq::play::resamplePcm(encPcm, sourceRate, 44100.0, -1, false);
+      }
+    }
+    const double unityFull = static_cast<double>(baked.rootKey) + 12.0 * std::log2(44100.0 / encodedRate);
+    int unityInt = static_cast<int>(std::lround(unityFull));
+    int fineCents = static_cast<int>(std::lround((static_cast<double>(unityInt) - unityFull) * 100.0)) +
+                    baked.fineTuneCents;
+    while (fineCents > 50) { --unityInt; fineCents -= 100; }
+    while (fineCents < -50) { ++unityInt; fineCents += 100; }
+    art.unityKey = std::clamp(unityInt, 0, 127);
+    art.fineTuneCents = fineCents;
+    art.storedRateHz = static_cast<std::uint32_t>(std::lround(encodedRate));
+
+    const akseq::play::AdpcmStream adpcm = akseq::play::encodeSpuAdpcm(
+        encPcm, encLooped ? static_cast<std::int64_t>(encLoopStart) : -1);
+    oneBank->spuDest = 0x1010;
+    art.spuStart = 0x1010;
+    art.spuLoop = adpcm.looped ? (0x1010u + static_cast<std::uint32_t>(adpcm.loopBlock * 16u)) : 0x1010u;
+    oneBank->samples = adpcm.blocks;
+    oneBank->sampleSize = static_cast<std::uint32_t>(adpcm.blocks.size());
+    oneBank->articulations.push_back(art);
+    oneBank->sourcePcm.push_back(std::move(spcm));
+    oneBank->programMap.push_back(0);
+    playback_.playAuditionSampleFromBank(oneBank, {}, 0, key, 100, art.adsrFields, -1, 127, 64);
+  };
+
+  dialog.setAuditionOriginalCallback(
+      [sourceBank, auditionOnePcm, targetDriverId](std::size_t rowIndex, int key,
+                                                   const std::vector<int>& chordIntervals) {
+        if (rowIndex >= sourceBank->genesisPatches.size()) return;
+        const auto& voice = sourceBank->genesisPatches[rowIndex];
+        if (!voice.hasFm) {
+          if (voice.kind == akseq::config::GenesisVoiceKind::PsgTone ||
+              voice.kind == akseq::config::GenesisVoiceKind::PsgNoise) {
+            const auto srcKind = voice.kind == akseq::config::GenesisVoiceKind::PsgTone
+                                     ? akseq::codec::genesis::GenesisInstrumentSourceKind::PsgTone
+                                     : akseq::codec::genesis::GenesisInstrumentSourceKind::PsgNoise;
+            auto psgOpt = akseq::codec::genesis::recommendPsgBakeOptions(
+                srcKind, voice.psgNoiseControl, targetDriverId,
+                akseq::codec::genesis::FmConversionPreset::SnesBalanced);
+            auto baked = akseq::codec::genesis::bakePsgVoiceToSample(srcKind, psgOpt);
+            auditionOnePcm(baked, baked.rootKey);
+          }
+          return;
+        }
+        akseq::codec::genesis::FmBakeOptions rawOpt;
+        rawOpt.useSmartLoop = false;
+        rawOpt.sampleRate = 44100u;
+        rawOpt.oversample = 2;
+        rawOpt.key = key;
+        rawOpt.holdSeconds = 0.65;
+        rawOpt.tailSeconds = 0.20;
+        rawOpt.suggestLoop = false;
+        rawOpt.chordIntervals = chordIntervals;
+        auto baked = akseq::codec::genesis::bakeFmPatchToSample(voice.fm, rawOpt);
+        if (baked.ok()) auditionOnePcm(baked.value, key);
+      });
+  dialog.setAuditionConvertedCallback(
+      [auditionOnePcm](const akseq::codec::genesis::FmBakeResult& baked, int key) {
+        auditionOnePcm(baked, key);
+      });
+  dialog.setStopAuditionCallback([this]() { playback_.stopAudition(); });
+  dialog.setPreviewSongCallback(
+      [this, sourceBank, targetDriverId](const akseq::codec::genesis::GenesisBankBakePlan& previewPlan) {
+        auto baked = akseq::codec::genesis::bakeGenesisBankWithPlan(*sourceBank, previewPlan);
+        if (!baked.ok()) return;
+        akseq::codec::akao::Sequence seqCopy = seq_;
+        akseq::codec::genesis::applyFmBakePlanToSequence(seqCopy, *sourceBank, previewPlan, baked.value);
+        auto previewBank = std::make_shared<const akseq::play::AkaoBank>(std::move(baked.value.bank));
+        startModalSongPreview(seqCopy, previewBank, targetDriverId, playback_.isSandboxPlaying());
+      });
+  dialog.setStopPreviewSongCallback([this]() { stopModalSongPreview(); });
 }
 
 void MainWindow::onExportMidiSf2WithOptions(const akseq::exporter::MidiSf2ExportOptions& options,
@@ -11273,12 +11505,69 @@ void MainWindow::onExportMidiSf2WithOptions(const akseq::exporter::MidiSf2Export
   const QString stem =
       songPath_.isEmpty() ? QStringLiteral("song") : QFileInfo(songPath_).completeBaseName();
   const bool hasHub = sessionHubAttempted_ && !sessionHubScore_.tracks.empty();
+
+  std::shared_ptr<const akseq::play::AkaoBank> localBakedBank;
+  akseq::codec::akao::Sequence localSeq;
+  if (includeSf2 && (customFmBakedBank_ == nullptr || customFmBakedBank_->empty())) {
+    const std::shared_ptr<const akseq::play::AkaoBank> rawBank =
+        loadedSourceBank_ != nullptr ? loadedSourceBank_ : playback_.sharedBank();
+    if (rawBank != nullptr && hasUnbakedGenesisVoices(*rawBank)) {
+      auto plan = akseq::ui::runWithLoadingProgress(
+          this, theme_, suppressModals_, uiText("fm2smp.progress.title"),
+          uiText("fm2smp.progress.analyzing"),
+          [&](akseq::ui::LoadingProgressReporter& reporter) {
+            return akseq::codec::genesis::buildDefaultFmBakePlan(
+                *rawBank, &seq_, "sf2", akseq::codec::genesis::FmConversionPreset::HighQualityIt,
+                [&](int done, int total, std::string_view itemName) {
+                  const int pct = total > 0 ? std::clamp((done * 100) / total, 0, 100) : 0;
+                  reporter.setProgress(pct, std::string(itemName));
+                });
+          });
+      if (!suppressModals_) {
+        akseq::ui::FmToSampleDialog dialog(theme_, *rawBank, &seq_, "sf2", &plan, this);
+        wireFmToSampleDialogCallbacks(dialog, rawBank, "sf2");
+        if (dialog.exec() != QDialog::Accepted) {
+          statusBar()->showMessage(uiText("status.export.cancelled", {{"what", "MID/SF2 export"}}), 4000);
+          return;
+        }
+        const auto& res = dialog.result();
+        const auto& bakedPlan = dialog.plan();
+        localSeq = seq_;
+        akseq::codec::genesis::applyFmBakePlanToSequence(localSeq, *rawBank, bakedPlan, res);
+        localBakedBank = std::make_shared<const akseq::play::AkaoBank>(res.bank);
+      } else {
+        auto baked = akseq::ui::runWithLoadingProgress(
+            this, theme_, suppressModals_, uiText("fm2smp.progress.title"),
+            uiText("fm2smp.progress.baking"),
+            [&](akseq::ui::LoadingProgressReporter& reporter) {
+              return akseq::codec::genesis::bakeGenesisBankWithPlan(
+                  *rawBank, plan, nullptr,
+                  [&](int done, int total, std::string_view itemName) {
+                    const int pct = total > 0 ? std::clamp((done * 100) / total, 0, 100) : 0;
+                    reporter.setProgress(pct, std::string(itemName));
+                  });
+            });
+        if (!baked.ok()) {
+          reportIoResult(this, statusBar(), false, QString::fromStdString(baked.error.detail),
+                         uiText("io.sf2.export"));
+          return;
+        }
+        localSeq = seq_;
+        akseq::codec::genesis::applyFmBakePlanToSequence(localSeq, *rawBank, plan, baked.value);
+        localBakedBank = std::make_shared<const akseq::play::AkaoBank>(std::move(baked.value.bank));
+      }
+    }
+  }
+
   // Whether the SF2 half can be written at all: the hub's samples need PCM, and a session with neither native
   // material nor a bank has none. Saying so BEFORE the second save picker is the difference between "no SF2 was
   // offered" and "the picker accepted a path the writer then refused".
-  const bool canWriteSf2 = hasHub
-                               ? !hubPcmSamples(nullptr).empty()
-                               : (playback_.bank() != nullptr || (!nativeSamples_.empty() && driverId_ == "gc"));
+  const bool hasBakedBank =
+      localBakedBank != nullptr || (customFmBakedBank_ != nullptr && !customFmBakedBank_->empty());
+  const bool canWriteSf2 = hasBakedBank ||
+                           (hasHub ? !hubPcmSamples(nullptr).empty()
+                                   : (playback_.bank() != nullptr ||
+                                      (!nativeSamples_.empty() && driverId_ == "gc")));
   QString midiPath;
   if (!akseq::ui::chooseMidiSavePath(this, stem + QStringLiteral(".mid"), midiPath)) return;
   QString sf2Path;
@@ -11290,7 +11579,9 @@ void MainWindow::onExportMidiSf2WithOptions(const akseq::exporter::MidiSf2Export
   std::vector<std::string> report;
   std::string failure;
   const bool singleHalf = !(includeSf2 && canWriteSf2);
-  const bool wrote = exportMidiSf2Pair(midiPath, sf2Path, !singleHalf, options, &report, &failure);
+  const bool wrote =
+      exportMidiSf2Pair(midiPath, sf2Path, !singleHalf, options, &report, &failure,
+                        localBakedBank.get(), localBakedBank != nullptr ? &localSeq : nullptr);
   reportIoResult(this, statusBar(), wrote, QString::fromStdString(failure),
                  uiText(singleHalf ? "io.midi.export" : "io.sf2.export"));
   // THE CHANNEL-LIMIT CONSEQUENCE IS SAID WHERE THE USER IS LOOKING (2026-12-03). The report line is not enough

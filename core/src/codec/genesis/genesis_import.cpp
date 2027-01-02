@@ -1265,6 +1265,7 @@ void captureDac(const VgmFile& file, const GenesisImportOptions& options, Builde
     }
   }
   const int track = builder.ensureTrack(config::GenesisVoiceKind::Dac, 5, "DAC", true);
+  std::map<std::uint64_t, std::vector<int>> dacRowByHash;
   int clipIndex = 0;
   std::size_t first = 0;
   while (first < points.size()) {
@@ -1299,9 +1300,27 @@ void captureDac(const VgmFile& file, const GenesisImportOptions& options, Builde
         }
         pcm[i] = static_cast<std::int16_t>((static_cast<int>(value) - 128) * 256);
       }
-      const std::string name = "DAC " + std::to_string(++clipIndex);
-      const int row = builder.addSampleRow(config::GenesisVoiceKind::Dac, std::move(pcm), 44100u,
-                                           69, 0, 0, false, 5, name, true);
+      // Deduplicate identical DAC bursts so repeated VGM drum hits share one bank row and MIDI drum key.
+      std::uint64_t hash = 14695981039346656037ULL;
+      for (const std::int16_t s : pcm) {
+        hash ^= static_cast<std::uint16_t>(s);
+        hash *= 1099511628211ULL;
+      }
+      int row = -1;
+      auto& bucket = dacRowByHash[hash];
+      for (const int existing : bucket) {
+        if (existing >= 0 && static_cast<std::size_t>(existing) < builder.rows.size() &&
+            builder.rows[static_cast<std::size_t>(existing)].pcm == pcm) {
+          row = existing;
+          break;
+        }
+      }
+      if (row < 0) {
+        const std::string name = "DAC " + std::to_string(++clipIndex);
+        row = builder.addSampleRow(config::GenesisVoiceKind::Dac, std::move(pcm), 44100u,
+                                   69, 0, 0, false, 5, name, true);
+        bucket.push_back(row);
+      }
       builder.addNote(track, startSample, startSample + frames, row, 69.0);
     }
     first = last;
