@@ -873,11 +873,13 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
         }
         op.totalLevel = newTl;
         channel.absoluteTl[logical] = op.totalLevel;
-        channel.carrierGain =
-            normalizeFmCarrierLevels(channel.patch, channel.absoluteTl, channel.relativeTl);
-        if (channel.active) {
-          const int track = builder.trackFor(config::GenesisVoiceKind::Fm, c);
-          builder.addVolume(track, write.sample, channel.panMuted ? 0.0 : channel.carrierGain);
+        if ((fmCarrierMask(channel.patch.algorithm) & (1u << logical)) != 0) {
+          channel.carrierGain =
+              normalizeFmCarrierLevels(channel.patch, channel.absoluteTl, channel.relativeTl);
+          if (channel.active) {
+            const int track = builder.trackFor(config::GenesisVoiceKind::Fm, c);
+            builder.addVolume(track, write.sample, channel.panMuted ? 0.0 : channel.carrierGain);
+          }
         }
         break;
       }
@@ -1705,27 +1707,57 @@ base::Result<driver::ImportedSong> Builder::finish(const VgmFile& file,
         push(off.tick, 0, off);
       }
     }
-    for (const DirtyControl& control : source.controls) {
-      const std::int32_t controlTick = tickAt(control.sample);
-      if (controlTick >= totalTick) continue;
-      codec::akao::Event ev;
-      ev.tick = controlTick;
-      ev.category = codec::akao::Category::Control;
-      ev.operandBytes = 1;
-      if (control.pan) {
-        ev.opcode = 0xAA;
-        ev.mnemonic = "Pan";
-        const int raw = std::clamp(static_cast<int>(std::lround((control.value + 1.0) * 63.5)), 0, 127);
-        ev.raw = {static_cast<std::uint8_t>(raw), 0, 0};
-        ev.operand = raw;
-      } else {
+    {
+      // Coalesce same-tick Volume/Pan writes (keep last) and drop unchanged state writes.
+      std::vector<std::pair<std::int32_t, int>> volPoints;
+      std::vector<std::pair<std::int32_t, int>> panPoints;
+      for (const DirtyControl& control : source.controls) {
+        const std::int32_t controlTick = tickAt(control.sample);
+        if (controlTick >= totalTick) continue;
+        if (control.pan) {
+          const int raw = std::clamp(static_cast<int>(std::lround((control.value + 1.0) * 63.5)), 0, 127);
+          if (!panPoints.empty() && panPoints.back().first == controlTick) {
+            panPoints.back().second = raw;
+          } else {
+            panPoints.emplace_back(controlTick, raw);
+          }
+        } else {
+          const int raw = std::clamp(static_cast<int>(std::lround(control.value * 127.0)), 0, 127);
+          if (!volPoints.empty() && volPoints.back().first == controlTick) {
+            volPoints.back().second = raw;
+          } else {
+            volPoints.emplace_back(controlTick, raw);
+          }
+        }
+      }
+      int previousVolume = -1;
+      for (const auto& [controlTick, raw] : volPoints) {
+        if (raw == previousVolume) continue;
+        previousVolume = raw;
+        codec::akao::Event ev;
+        ev.tick = controlTick;
+        ev.category = codec::akao::Category::Control;
+        ev.operandBytes = 1;
         ev.opcode = 0xA3;
         ev.mnemonic = "Volume";
-        const int raw = std::clamp(static_cast<int>(std::lround(control.value * 127.0)), 0, 127);
         ev.raw = {static_cast<std::uint8_t>(raw), 0, 0};
         ev.operand = raw;
+        push(controlTick, 0, ev);
       }
-      push(controlTick, 0, ev);
+      int previousPan = -1;
+      for (const auto& [controlTick, raw] : panPoints) {
+        if (raw == previousPan) continue;
+        previousPan = raw;
+        codec::akao::Event ev;
+        ev.tick = controlTick;
+        ev.category = codec::akao::Category::Control;
+        ev.operandBytes = 1;
+        ev.opcode = 0xAA;
+        ev.mnemonic = "Pan";
+        ev.raw = {static_cast<std::uint8_t>(raw), 0, 0};
+        ev.operand = raw;
+        push(controlTick, 0, ev);
+      }
     }
     for (const DirtyVibrato& vibrato : source.vibratos) {
       const std::int32_t vibratoTick = tickAt(vibrato.sample);

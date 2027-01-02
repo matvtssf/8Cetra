@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -216,6 +217,13 @@ std::int32_t ticksFromEventByte(const Event& event) noexcept {
   return 0;  // commands do not advance the clock
 }
 
+int deltaTableIndexFor(std::int32_t ticks) noexcept {
+  for (std::size_t i = 0; i < kV3DeltaTable.size(); ++i) {
+    if (static_cast<std::int32_t>(kV3DeltaTable[i]) == ticks) return static_cast<int>(i);
+  }
+  return -1;
+}
+
 void fillTrackGaps(Track& track) {
   std::vector<Event> filled;
   filled.reserve(track.events.size() + 16);
@@ -224,9 +232,16 @@ void fillTrackGaps(Track& track) {
   std::size_t lastOwnIdx = std::numeric_limits<std::size_t>::max();
   const auto appendRest = [&filled](std::int32_t tick, std::int32_t ticks) {
     Event rest;
-    rest.opcode = 0xFD;  // explicit-length rest: operand byte is ticks (0 = 256)
-    rest.operandBytes = 1;
-    rest.raw[0] = ticks >= kMaxRestChunk ? 0 : static_cast<std::uint8_t>(ticks);
+    const int tbl = deltaTableIndexFor(ticks);
+    if (tbl >= 0) {
+      rest.opcode = static_cast<std::uint8_t>(0x8F + tbl);
+      rest.operandBytes = 0;
+      rest.raw[0] = 0;
+    } else {
+      rest.opcode = 0xFD;  // explicit-length rest: operand byte is ticks (0 = 256)
+      rest.operandBytes = 1;
+      rest.raw[0] = ticks >= kMaxRestChunk ? 0 : static_cast<std::uint8_t>(ticks);
+    }
     rest.category = Category::Rest;
     rest.mnemonic = "Rest (gap)";
     rest.tick = tick;
@@ -236,9 +251,16 @@ void fillTrackGaps(Track& track) {
   };
   const auto appendTie = [&filled](std::int32_t tick, std::int32_t ticks) {
     Event tie;
-    tie.opcode = 0xFC;  // explicit-length tie: operand byte is ticks (0 = 256)
-    tie.operandBytes = 1;
-    tie.raw[0] = ticks >= kMaxRestChunk ? 0 : static_cast<std::uint8_t>(ticks);
+    const int tbl = deltaTableIndexFor(ticks);
+    if (tbl >= 0) {
+      tie.opcode = static_cast<std::uint8_t>(0x84 + tbl);
+      tie.operandBytes = 0;
+      tie.raw[0] = 0;
+    } else {
+      tie.opcode = 0xFC;  // explicit-length tie: operand byte is ticks (0 = 256)
+      tie.operandBytes = 1;
+      tie.raw[0] = ticks >= kMaxRestChunk ? 0 : static_cast<std::uint8_t>(ticks);
+    }
     tie.category = Category::Tie;
     tie.mnemonic = "Tie (mid-note split)";
     tie.tick = tick;
@@ -250,7 +272,8 @@ void fillTrackGaps(Track& track) {
   const auto fillRestsTo = [&appendRest](std::int32_t from, std::int32_t to) {
     std::int32_t at = from;
     while (at < to) {
-      const std::int32_t chunk = std::min<std::int32_t>(to - at, kMaxRestChunk);
+      const std::int32_t rem = to - at;
+      const std::int32_t chunk = (deltaTableIndexFor(rem) >= 0) ? rem : std::min<std::int32_t>(rem, kMaxRestChunk);
       appendRest(at, chunk);
       at += chunk;
     }
@@ -258,28 +281,50 @@ void fillTrackGaps(Track& track) {
   const auto fillTiesTo = [&appendTie](std::int32_t from, std::int32_t to) {
     std::int32_t at = from;
     while (at < to) {
-      const std::int32_t chunk = std::min<std::int32_t>(to - at, kMaxRestChunk);
+      const std::int32_t rem = to - at;
+      const std::int32_t chunk = (deltaTableIndexFor(rem) >= 0) ? rem : std::min<std::int32_t>(rem, kMaxRestChunk);
       appendTie(at, chunk);
       at += chunk;
     }
   };
   const auto setEventSpan = [](Event& ev, std::int32_t ticks) {
     const std::int32_t clamped = std::clamp<std::int32_t>(ticks, 1, kMaxRestChunk);
+    const int tbl = deltaTableIndexFor(clamped);
     const std::uint8_t op = ev.opcode;
-    if (op <= 0x83) {
-      const int pc = op / 11;
-      ev.opcode = static_cast<std::uint8_t>(0xF0 + pc);
-    } else if (op >= 0xF0 && op <= 0xFB) {
-      ev.opcode = op;
+    if (op <= 0x83 || (op >= 0xF0 && op <= 0xFB)) {
+      const int pc = (op <= 0x83) ? (op / 11) : (op - 0xF0);
+      if (tbl >= 0) {
+        ev.opcode = static_cast<std::uint8_t>(pc * 11 + tbl);
+        ev.operandBytes = 0;
+        ev.raw[0] = 0;
+      } else {
+        ev.opcode = static_cast<std::uint8_t>(0xF0 + pc);
+        ev.operandBytes = 1;
+        ev.raw[0] = clamped >= kMaxRestChunk ? 0 : static_cast<std::uint8_t>(clamped);
+      }
     } else if ((op >= 0x84 && op <= 0x8E) || op == 0xFC) {
-      ev.opcode = 0xFC;
+      if (tbl >= 0) {
+        ev.opcode = static_cast<std::uint8_t>(0x84 + tbl);
+        ev.operandBytes = 0;
+        ev.raw[0] = 0;
+      } else {
+        ev.opcode = 0xFC;
+        ev.operandBytes = 1;
+        ev.raw[0] = clamped >= kMaxRestChunk ? 0 : static_cast<std::uint8_t>(clamped);
+      }
     } else if ((op >= 0x8F && op <= 0x99) || op == 0xFD) {
-      ev.opcode = 0xFD;
+      if (tbl >= 0) {
+        ev.opcode = static_cast<std::uint8_t>(0x8F + tbl);
+        ev.operandBytes = 0;
+        ev.raw[0] = 0;
+      } else {
+        ev.opcode = 0xFD;
+        ev.operandBytes = 1;
+        ev.raw[0] = clamped >= kMaxRestChunk ? 0 : static_cast<std::uint8_t>(clamped);
+      }
     } else {
       return;
     }
-    ev.operandBytes = 1;
-    ev.raw[0] = clamped >= kMaxRestChunk ? 0 : static_cast<std::uint8_t>(clamped);
     ev.deltaTime = clamped;
     ev.duration = clamped;
   };
@@ -646,6 +691,122 @@ Result<std::vector<std::uint8_t>> serialiseInstrumentSet(const BuiltInstrumentSe
   return Result<std::vector<std::uint8_t>>{.value = std::move(bytes), .error = {}};
 }
 
+std::size_t stripRedundantControls(std::vector<Track>& tracks, int aggressiveness) {
+  std::size_t dropped = 0;
+  auto isDedupOp = [](std::uint8_t op) noexcept {
+    return op == 0xA3 || op == 0xA8 || op == 0xAA || op == 0xD8;
+  };
+  auto isLevelOp = [](std::uint8_t op) noexcept {
+    return op == 0xA3 || op == 0xA8 || op == 0xAA;
+  };
+  auto isAdsrOp = [](std::uint8_t op) noexcept {
+    return (op >= 0xAD && op <= 0xB2) || op == 0xB7 || op == 0xBB || op == 0xBF;
+  };
+
+  for (Track& track : tracks) {
+    std::set<std::uint32_t> branchTargets;
+    for (const Event& ev : track.events) {
+      if (isBranch(ev) && ev.target != 0) branchTargets.insert(ev.target);
+    }
+    std::set<std::int32_t> noteTicks;
+    std::set<std::int32_t> progTicks;
+    std::int32_t lastNoteEnd = -1;
+    std::vector<std::pair<std::int32_t, std::int32_t>> noteSpans;
+    for (const Event& ev : track.events) {
+      if (ev.category == Category::Note) {
+        noteTicks.insert(ev.tick);
+        const std::int32_t span = ticksFromEventByte(ev);
+        if (span > 0) {
+          noteSpans.emplace_back(ev.tick, ev.tick + span);
+          lastNoteEnd = std::max(lastNoteEnd, ev.tick + span);
+        }
+      } else if (ev.opcode == 0xA1) {
+        progTicks.insert(ev.tick);
+      }
+    }
+    auto isMidNote = [&](std::int32_t tick) -> bool {
+      if (noteTicks.count(tick) != 0) return false;
+      for (const auto& [st, en] : noteSpans) {
+        if (tick > st && tick < en) return true;
+        if (st > tick) break;
+      }
+      return false;
+    };
+
+    // First remove same-tick duplicate dedup controls (keeping the last value at that tick).
+    std::vector<bool> keep(track.events.size(), true);
+    for (std::size_t i = 0; i < track.events.size(); ++i) {
+      const Event& ev = track.events[i];
+      if (!isDedupOp(ev.opcode) || ev.operandBytes == 0) continue;
+      if (ev.offset != 0 && branchTargets.count(ev.offset) != 0) continue;
+      for (std::size_t j = i + 1; j < track.events.size(); ++j) {
+        const Event& nxt = track.events[j];
+        if (nxt.tick != ev.tick) break;
+        if (nxt.opcode == ev.opcode && nxt.operandBytes > 0) {
+          keep[i] = false;
+          ++dropped;
+          break;
+        }
+      }
+    }
+
+    int lastVal[256];
+    std::int32_t lastTick[256];
+    std::fill(std::begin(lastVal), std::end(lastVal), -1);
+    std::fill(std::begin(lastTick), std::end(lastTick), -100000);
+    std::vector<Event> rebuilt;
+    rebuilt.reserve(track.events.size());
+    for (std::size_t i = 0; i < track.events.size(); ++i) {
+      if (!keep[i]) continue;
+      const Event& ev = track.events[i];
+      const bool isTarget = (ev.offset != 0 && branchTargets.count(ev.offset) != 0);
+      if (isTarget || ev.opcode == 0xC8 || isBranch(ev)) {
+        std::fill(std::begin(lastVal), std::end(lastVal), -1);
+        std::fill(std::begin(lastTick), std::end(lastTick), -100000);
+      }
+      if (!isTarget && ev.operandBytes > 0) {
+        const std::uint8_t op = ev.opcode;
+        const int val = static_cast<int>(ev.raw[0]);
+        if (isDedupOp(op)) {
+          const bool midNote = isMidNote(ev.tick);
+          // Level 0 (lossless): drop consecutive identical operand writes.
+          if (lastVal[op] == val) {
+            ++dropped;
+            continue;
+          }
+          // Level 3: drop mid-note level splits (keep note-boundary controls).
+          if (aggressiveness >= 3 && isLevelOp(op) && midNote) {
+            ++dropped;
+            continue;
+          }
+          // Level 2: drop non-zero mid-note 0xD8 fractional tuning tweaks (keep 0xA4 & resets).
+          if (aggressiveness >= 2 && op == 0xD8 && val != 0 && midNote) {
+            ++dropped;
+            continue;
+          }
+          // Level 1/2: thin small or rapid mid-note level changes.
+          if (aggressiveness >= 1 && isLevelOp(op) && midNote && lastVal[op] >= 0) {
+            const int minStep = (aggressiveness >= 2) ? 8 : 4;
+            const int minGap = (aggressiveness >= 2) ? 12 : 6;
+            if (std::abs(val - lastVal[op]) < minStep || (ev.tick - lastTick[op]) < minGap) {
+              ++dropped;
+              continue;
+            }
+          }
+          lastVal[op] = val;
+          lastTick[op] = ev.tick;
+        } else if (aggressiveness >= 3 && isAdsrOp(op) && progTicks.count(ev.tick) != 0) {
+          ++dropped;
+          continue;
+        }
+      }
+      rebuilt.push_back(ev);
+    }
+    track.events = std::move(rebuilt);
+  }
+  return dropped;
+}
+
 }  // namespace
 
 Result<V3SequenceBlock> encodeV3Sequence(const Sequence& sequence, const play::AkaoBank* bank,
@@ -665,23 +826,11 @@ Result<V3SequenceBlock> encodeV3Sequence(const Sequence& sequence, const play::A
         "the V3.x track mask is one u32, so at most 32 tracks fit; this model has " +
             std::to_string(sequence.tracks.size()));
   }
-  std::size_t eventCount = 0;
-  for (const Track& track : sequence.tracks) eventCount += track.events.size();
-  if (eventCount > kMaxEvents) {
+  std::size_t rawEventCount = 0;
+  for (const Track& track : sequence.tracks) rawEventCount += track.events.size();
+  if (rawEventCount > kMaxEvents) {
     return fail<V3SequenceBlock>(Code::EventLimit,
-                                 "the sequence carries " + std::to_string(eventCount) + " events");
-  }
-
-  // THE TIME BASE FIRST, THEN THE TERMINATOR. `fillTrackGaps` appends each track's 0xA0 itself (at the
-  // track's final tick) after filling the clock; appending one here too would leave two terminators and
-  // would let a gap-collapsed stream through unchanged.
-  std::vector<Track> tracks = sequence.tracks;
-  // ABSOLUTE KEYS BECOME `A5` OCTAVE STATE + PITCH-CLASS NOTE BYTES FIRST, and this includes the note
-  // byte of a long-span expansion (the chained 0xFC ties carry no pitch). See the helper's comment.
-  applyAbsoluteNoteOctaves(tracks);
-  for (std::size_t t = 0; t < tracks.size(); ++t) {
-    fillTrackGaps(tracks[t]);
-    eventCount = eventCount + 1;  // the appended END
+                                 "the sequence carries " + std::to_string(rawEventCount) + " events");
   }
 
   // The A1 / FE 0A rewrite: a program becomes the absolute art id of the articulation the bank selects.
@@ -698,93 +847,121 @@ Result<V3SequenceBlock> encodeV3Sequence(const Sequence& sequence, const play::A
     return Result<std::uint8_t>{.value = static_cast<std::uint8_t>(absolute), .error = {}};
   };
 
-  // Pass 1: widths. This is where an opcode outside the V3.x vocabulary is refused.
-  std::vector<std::vector<std::size_t>> widths(tracks.size());
-  int emittedEvents = 0;
-  for (std::size_t t = 0; t < tracks.size(); ++t) {
-    widths[t].reserve(tracks[t].events.size());
-    for (const Event& event : tracks[t].events) {
-      const std::size_t bytes = eventBytes(event);
-      if (bytes == 0) {
-        return fail<V3SequenceBlock>(Code::UnsupportedValue,
-                                     "event opcode 0x" + std::to_string(event.opcode) +
-                                         " is not in the V3.x vocabulary (operandBytes " +
-                                         std::to_string(event.operandBytes) + ")");
-      }
-      widths[t].push_back(bytes);
-    }
-    emittedEvents += static_cast<int>(tracks[t].events.size());
-  }
-
-  // Pass 2: layout. Header, then the 0x40-based u16 pointer table (`target = slot + value`, no +2 bias:
-  // docs/71 Section 1), then the track streams in track order.
-  std::vector<std::uint32_t> trackStarts(tracks.size(), 0);
-  std::vector<std::vector<std::uint32_t>> offsets(tracks.size());
-  std::uint32_t cursor = kV3TrackTableOffset + static_cast<std::uint32_t>(tracks.size()) * 2;
-  for (std::size_t t = 0; t < tracks.size(); ++t) {
-    trackStarts[t] = cursor;
-    offsets[t].reserve(tracks[t].events.size());
-    for (const std::size_t bytes : widths[t]) {
-      offsets[t].push_back(cursor);
-      cursor += static_cast<std::uint32_t>(bytes);
-    }
-  }
-  // THE FF9 INSTRUMENT SET. The detection predicate requires a non-zero `instrRel` whose target lies
-  // inside the block (docs/69 Section 8; every one of the 108 documents has a set). V3_2 therefore always
-  // writes the sixteen-slot pointer table, and what sits behind it is either the caller's declared set or
-  // the per-program derivation described in `deriveInstrumentSet` (docs/104 Section 4.5.3 Phase 2). The
-  // FF8 header has no such requirement and six retail songs carry no set at all, so V3_1 keeps the zero
-  // docs/83 Section 6 specifies.
+  std::vector<Track> tracks;
+  std::vector<std::vector<std::size_t>> widths;
+  std::vector<std::uint32_t> trackStarts;
+  std::vector<std::vector<std::uint32_t>> offsets;
   std::uint32_t instrRel = 0;
   std::uint32_t instrOffset = 0;
   std::vector<std::uint8_t> instrumentSetBytes;
-  if (options.version == AkaoVersion::V3_2) {
-    if (options.instrumentSet == nullptr &&
-        options.instrumentSetMode == V3InstrumentSetMode::Declared) {
-      return fail<V3SequenceBlock>(
-          Code::UnsupportedValue,
-          "instrumentSetMode is Declared but no instrument set was supplied to the writer");
+  std::uint32_t total = 0;
+  int emittedEvents = 0;
+  int appliedLevel = 0;
+  std::uint32_t initialOverflowBytes = 0;
+
+  for (int level = 0; level <= 3; ++level) {
+    tracks = sequence.tracks;
+    applyAbsoluteNoteOctaves(tracks);
+    (void)stripRedundantControls(tracks, level);
+    for (std::size_t t = 0; t < tracks.size(); ++t) {
+      fillTrackGaps(tracks[t]);
     }
-    const bool declared = options.instrumentSet != nullptr;
-    const bool derive =
-        !declared && options.instrumentSetMode == V3InstrumentSetMode::DerivePerProgram;
-    BuiltInstrumentSet built;
-    if (declared) {
-      if (bank == nullptr) {
+
+    widths.assign(tracks.size(), {});
+    emittedEvents = 0;
+    for (std::size_t t = 0; t < tracks.size(); ++t) {
+      widths[t].reserve(tracks[t].events.size());
+      for (const Event& event : tracks[t].events) {
+        const std::size_t bytes = eventBytes(event);
+        if (bytes == 0) {
+          return fail<V3SequenceBlock>(Code::UnsupportedValue,
+                                       "event opcode 0x" + std::to_string(event.opcode) +
+                                           " is not in the V3.x vocabulary (operandBytes " +
+                                           std::to_string(event.operandBytes) + ")");
+        }
+        widths[t].push_back(bytes);
+      }
+      emittedEvents += static_cast<int>(tracks[t].events.size());
+    }
+
+    trackStarts.assign(tracks.size(), 0);
+    offsets.assign(tracks.size(), {});
+    std::uint32_t cursor = kV3TrackTableOffset + static_cast<std::uint32_t>(tracks.size()) * 2;
+    for (std::size_t t = 0; t < tracks.size(); ++t) {
+      trackStarts[t] = cursor;
+      offsets[t].reserve(tracks[t].events.size());
+      for (const std::size_t bytes : widths[t]) {
+        offsets[t].push_back(cursor);
+        cursor += static_cast<std::uint32_t>(bytes);
+      }
+    }
+
+    instrRel = 0;
+    instrOffset = 0;
+    instrumentSetBytes.clear();
+    block.instrumentSlots = 0;
+    block.instrumentRegions = 0;
+    block.diagnostics.clear();
+    if (options.version == AkaoVersion::V3_2) {
+      if (options.instrumentSet == nullptr &&
+          options.instrumentSetMode == V3InstrumentSetMode::Declared) {
         return fail<V3SequenceBlock>(
             Code::UnsupportedValue,
-            "an instrument set names bank articulations, but no bank was supplied to the writer");
+            "instrumentSetMode is Declared but no instrument set was supplied to the writer");
       }
-      auto declaredSet = buildDeclaredInstrumentSet(*options.instrumentSet, *bank);
-      if (!declaredSet.ok()) {
-        return fail<V3SequenceBlock>(declaredSet.error.code, declaredSet.error.detail);
+      const bool declared = options.instrumentSet != nullptr;
+      const bool derive =
+          !declared && options.instrumentSetMode == V3InstrumentSetMode::DerivePerProgram;
+      BuiltInstrumentSet built;
+      if (declared) {
+        if (bank == nullptr) {
+          return fail<V3SequenceBlock>(
+              Code::UnsupportedValue,
+              "an instrument set names bank articulations, but no bank was supplied to the writer");
+        }
+        auto declaredSet = buildDeclaredInstrumentSet(*options.instrumentSet, *bank);
+        if (!declaredSet.ok()) {
+          return fail<V3SequenceBlock>(declaredSet.error.code, declaredSet.error.detail);
+        }
+        built = std::move(declaredSet.value);
+      } else if (derive && bank != nullptr) {
+        built = deriveInstrumentSet(tracks, *bank);
       }
-      built = std::move(declaredSet.value);
-    } else if (derive && bank != nullptr) {
-      built = deriveInstrumentSet(tracks, *bank);
+      const std::size_t articulationCount = bank != nullptr ? bank->articulations.size() : 0;
+      auto serialised = serialiseInstrumentSet(built, options, articulationCount);
+      if (!serialised.ok()) {
+        return fail<V3SequenceBlock>(serialised.error.code, serialised.error.detail);
+      }
+      instrumentSetBytes = std::move(serialised.value);
+      for (std::size_t slot = 0; slot < built.slots.size(); ++slot) {
+        if (built.slots[slot].empty()) continue;
+        ++block.instrumentSlots;
+        block.instrumentRegions += static_cast<int>(built.slots[slot].size());
+      }
+      for (std::string& line : built.diagnostics) block.diagnostics.push_back(std::move(line));
+      instrOffset = cursor;
+      instrRel = instrOffset - 0x30;
+      cursor += static_cast<std::uint32_t>(instrumentSetBytes.size());
+    } else if (options.instrumentSet != nullptr ||
+               options.instrumentSetMode != V3InstrumentSetMode::Empty) {
+      block.diagnostics.push_back(
+          "the FF8 overlay carries no instrument set; the V3_2 instrument-set request was ignored");
     }
-    const std::size_t articulationCount = bank != nullptr ? bank->articulations.size() : 0;
-    auto serialised = serialiseInstrumentSet(built, options, articulationCount);
-    if (!serialised.ok()) {
-      return fail<V3SequenceBlock>(serialised.error.code, serialised.error.detail);
-    }
-    instrumentSetBytes = std::move(serialised.value);
-    for (std::size_t slot = 0; slot < built.slots.size(); ++slot) {
-      if (built.slots[slot].empty()) continue;
-      ++block.instrumentSlots;
-      block.instrumentRegions += static_cast<int>(built.slots[slot].size());
-    }
-    for (std::string& line : built.diagnostics) block.diagnostics.push_back(std::move(line));
-    instrOffset = cursor;
-    instrRel = instrOffset - 0x30;
-    cursor += static_cast<std::uint32_t>(instrumentSetBytes.size());
-  } else if (options.instrumentSet != nullptr ||
-             options.instrumentSetMode != V3InstrumentSetMode::Empty) {
-    block.diagnostics.push_back(
-        "the FF8 overlay carries no instrument set; the V3_2 instrument-set request was ignored");
+
+    const std::uint32_t minimum = std::max(options.minimumBlockBytes, 4u);
+    total = std::max(cursor, minimum);
+    appliedLevel = level;
+    if (level == 0) initialOverflowBytes = total;
+    if (total <= kMaxSequenceBytes && total - 4 <= 0xFFFFu) break;
   }
-  const std::uint32_t minimum = std::max(options.minimumBlockBytes, 4u);
-  std::uint32_t total = std::max(cursor, minimum);
+
+  if (appliedLevel > 0 && total <= kMaxSequenceBytes) {
+    block.diagnostics.push_back(
+        "V3 sequence size fit: compacted level " + std::to_string(appliedLevel) +
+        " (" + std::to_string(initialOverflowBytes) + " -> " + std::to_string(total) +
+        " bytes, saving " + std::to_string(initialOverflowBytes - total) +
+        " bytes to fit u16 limit " + std::to_string(kMaxSequenceBytes) + ")");
+  }
   if (total > kMaxSequenceBytes) {
     return fail<V3SequenceBlock>(Code::UnsupportedValue,
                                  "the sequence block needs " + std::to_string(total) +

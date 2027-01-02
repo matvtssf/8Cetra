@@ -391,6 +391,7 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
     std::uint8_t lastArticulation = 0;
     bool hasArticulation = false;
     std::size_t articulationDropped = 0;
+    std::vector<std::pair<std::int32_t, std::uint8_t>> programEvents;
     for (const HubProgramChange& change : hubTrack.programs) {
       std::uint8_t articulation = 0;
       if (!articulationOf(change.instrumentId, &articulation)) {
@@ -402,10 +403,13 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
         }
       }
       track.events.push_back(makeControl(change.tick, 0xA1, "ProgramChange", articulation));
+      programEvents.emplace_back(std::max<std::int32_t>(0, change.tick), articulation);
       ++result.programChanges;
       lastArticulation = articulation;
       hasArticulation = true;
     }
+    std::stable_sort(programEvents.begin(), programEvents.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
     if (articulationDropped > 0) {
       result.report.push_back("psx realize: " + std::to_string(articulationDropped) +
                               " program change(s) dropped on track " + std::to_string(hubTrack.id) +
@@ -414,79 +418,130 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
     // THE LEVEL LANES (docs/189 C/D): volume/expression/pan and their fades become the AKAO model's own level commands,
     // and the per-track reverb send becomes `0xC2`/`0xC3`. The operands are the model's units (volume/expression 0..127,
     // pan 0..127 with 64 centre). TYPED lanes have no measured inverse here and stay NAMED at the end.
-    for (const HubControlPoint& control : hubTrack.controls) {
-      Event event;
-      event.category = Category::Control;
-      event.tick = std::max<std::int32_t>(0, control.tick);
-      const auto level = [](double value) {
-        return static_cast<std::uint8_t>(
-            std::clamp<long long>(static_cast<long long>(std::llround(value * 127.0)), 0, 127));
-      };
-      const auto pan = [](double value) {
-        return static_cast<std::uint8_t>(std::clamp<long long>(
-            static_cast<long long>(std::llround((std::clamp(value, -1.0, 1.0) + 1.0) * 63.5)), 0,
-            127));
-      };
-      // THE FADE OPERAND ORDER IS THE PLAYER'S, NOT A GUESS (docs/189 C/D correction): `0xA9 ExpressionFade` and
-      // `0xAB PanFade` carry `raw[0] = LENGTH (0 means 256)`, `raw[1] = TARGET` - the Player expands them as a linear
-      // slide (player.cpp cases 0xA9/0xAB). An earlier version wrote target-then-length, which made every realized
-      // fade read as "fade to the LENGTH over the TARGET ticks". Also: AKAO has no volume-fade command, so a hub
-      // VOLUME fade is approximated with `0xA9 ExpressionFade` (the same multiplicative level path) and NAMED.
-      switch (control.param) {
-        case HubLevelParam::Volume:
-          event.opcode = control.fadeTicks > 0 ? 0xA9 : 0xA3;
-          event.mnemonic = control.fadeTicks > 0 ? "ExpressionFade" : "Volume";
-          if (control.fadeTicks > 0) {
-            event.raw[0] = static_cast<std::uint8_t>(std::min(control.fadeTicks, 255));
-            event.raw[1] = level(control.value);
-            event.operand = event.raw[0];
-            event.operandBytes = 2;
-            ++volumeFadesApproximated;
-          } else {
-            event.raw[0] = level(control.value);
-            event.operand = event.raw[0];
-            event.operandBytes = 1;
+    {
+      // Sort stably by tick, coalesce same-tick non-fade writes per parameter, and skip
+      // non-fade writes whose quantized byte matches the state already in force.
+      std::vector<HubControlPoint> sortedControls = hubTrack.controls;
+      std::stable_sort(sortedControls.begin(), sortedControls.end(),
+                       [](const HubControlPoint& a, const HubControlPoint& b) { return a.tick < b.tick; });
+      std::vector<HubControlPoint> coalescedControls;
+      coalescedControls.reserve(sortedControls.size());
+      for (const HubControlPoint& cp : sortedControls) {
+        const std::int32_t tick = std::max<std::int32_t>(0, cp.tick);
+        HubControlPoint norm = cp;
+        norm.tick = tick;
+        if (norm.fadeTicks <= 0) {
+          bool replaced = false;
+          for (std::size_t back = coalescedControls.size(); back-- > 0; ) {
+            if (coalescedControls[back].tick != tick) break;
+            if (coalescedControls[back].param == norm.param &&
+                coalescedControls[back].fadeTicks <= 0) {
+              coalescedControls[back] = norm;
+              replaced = true;
+              break;
+            }
           }
-          break;
-        case HubLevelParam::Expression:
-          if (control.fadeTicks > 0) {
-            event.opcode = 0xA9;
-            event.mnemonic = "ExpressionFade";
-            event.raw[0] = static_cast<std::uint8_t>(std::min(control.fadeTicks, 255));
-            event.raw[1] = level(control.value);
-            event.operand = event.raw[0];
-            event.operandBytes = 2;
-          } else {
-            event.opcode = 0xA8;
-            event.mnemonic = "Expression";
-            event.raw[0] = level(control.value);
-            event.operand = event.raw[0];
-            event.operandBytes = 1;
-          }
-          break;
-        case HubLevelParam::Pan:
-          event.opcode = control.fadeTicks > 0 ? 0xAB : 0xAA;
-          event.mnemonic = control.fadeTicks > 0 ? "PanFade" : "Pan";
-          if (control.fadeTicks > 0) {
-            event.raw[0] = static_cast<std::uint8_t>(std::min(control.fadeTicks, 255));
-            event.raw[1] = pan(control.value);
-            event.operand = event.raw[0];
-            event.operandBytes = 2;
-          } else {
-            event.raw[0] = pan(control.value);
-            event.operand = event.raw[0];
-            event.operandBytes = 1;
-          }
-          break;
-        case HubLevelParam::ReverbSend:
-          event.opcode = control.value > 0.5 ? 0xC2 : 0xC3;
-          event.mnemonic = control.value > 0.5 ? "ReverbOn" : "ReverbOff";
-          event.operandBytes = 0;
-          event.operand = 0;
-          break;
+          if (replaced) continue;
+        }
+        coalescedControls.push_back(norm);
       }
-      track.events.push_back(event);
-      ++result.controlPointsRealized;
+
+      int lastVol = -1;
+      int lastExpr = -1;
+      int lastPan = -1;
+      int lastReverb = -1;
+      for (const HubControlPoint& control : coalescedControls) {
+        Event event;
+        event.category = Category::Control;
+        event.tick = control.tick;
+        const auto level = [](double value) {
+          return static_cast<std::uint8_t>(
+              std::clamp<long long>(static_cast<long long>(std::llround(value * 127.0)), 0, 127));
+        };
+        const auto pan = [](double value) {
+          return static_cast<std::uint8_t>(std::clamp<long long>(
+              static_cast<long long>(std::llround((std::clamp(value, -1.0, 1.0) + 1.0) * 63.5)), 0,
+              127));
+        };
+        switch (control.param) {
+          case HubLevelParam::Volume:
+            if (control.fadeTicks > 0) {
+              const std::uint8_t targetVal = level(control.value);
+              event.opcode = 0xA9;
+              event.mnemonic = "ExpressionFade";
+              event.raw[0] = static_cast<std::uint8_t>(std::min(control.fadeTicks, 255));
+              event.raw[1] = targetVal;
+              event.operand = event.raw[0];
+              event.operandBytes = 2;
+              lastExpr = targetVal;
+              ++volumeFadesApproximated;
+            } else {
+              const std::uint8_t val = level(control.value);
+              if (val == lastVol) continue;
+              lastVol = val;
+              event.opcode = 0xA3;
+              event.mnemonic = "Volume";
+              event.raw[0] = val;
+              event.operand = val;
+              event.operandBytes = 1;
+            }
+            break;
+          case HubLevelParam::Expression:
+            if (control.fadeTicks > 0) {
+              const std::uint8_t targetVal = level(control.value);
+              event.opcode = 0xA9;
+              event.mnemonic = "ExpressionFade";
+              event.raw[0] = static_cast<std::uint8_t>(std::min(control.fadeTicks, 255));
+              event.raw[1] = targetVal;
+              event.operand = event.raw[0];
+              event.operandBytes = 2;
+              lastExpr = targetVal;
+            } else {
+              const std::uint8_t val = level(control.value);
+              if (val == lastExpr) continue;
+              lastExpr = val;
+              event.opcode = 0xA8;
+              event.mnemonic = "Expression";
+              event.raw[0] = val;
+              event.operand = val;
+              event.operandBytes = 1;
+            }
+            break;
+          case HubLevelParam::Pan:
+            if (control.fadeTicks > 0) {
+              const std::uint8_t targetVal = pan(control.value);
+              event.opcode = 0xAB;
+              event.mnemonic = "PanFade";
+              event.raw[0] = static_cast<std::uint8_t>(std::min(control.fadeTicks, 255));
+              event.raw[1] = targetVal;
+              event.operand = event.raw[0];
+              event.operandBytes = 2;
+              lastPan = targetVal;
+            } else {
+              const std::uint8_t val = pan(control.value);
+              if (val == lastPan) continue;
+              lastPan = val;
+              event.opcode = 0xAA;
+              event.mnemonic = "Pan";
+              event.raw[0] = val;
+              event.operand = val;
+              event.operandBytes = 1;
+            }
+            break;
+          case HubLevelParam::ReverbSend: {
+            const int rVal = control.value > 0.5 ? 1 : 0;
+            if (rVal == lastReverb) continue;
+            lastReverb = rVal;
+            event.opcode = rVal ? 0xC2 : 0xC3;
+            event.mnemonic = rVal ? "ReverbOn" : "ReverbOff";
+            event.operandBytes = 0;
+            event.operand = 0;
+            break;
+          }
+        }
+        track.events.push_back(event);
+        ++result.controlPointsRealized;
+      }
     }
     // LOOP STRUCTURE (docs/189 C/D): a COUNTED loop is AKAO's `0xC8 LoopStart` .. `0xC9 LoopUntil(count)` pair, per
     // track; the operand is the repeat count (the decoder's own law, and the Player's). An INFINITE loop is AKAO's
@@ -749,29 +804,81 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
     }
     // THE ADSR ENVELOPE LANE (docs/189 C/D, docs/214): realize through the shared target ADSR matrix
     // (`akaoAdsrSpecForTarget`) so bank articulations and per-note AKAO stream commands agree on rates
-    // and mode flags (`0xB7`/`0xBB`/`0xBF`) for the selected output driver.
-    for (const HubAdsrLane& lane : hubTrack.envelopes) {
-      const std::int32_t tick = std::max<std::int32_t>(0, lane.tick);
-      const AkaoTargetAdsrSpec spec = akaoAdsrSpecForTarget(lane, options.targetDriverId);
-      track.events.push_back(makeControl(tick, 0xAD, "AdsrAttackRate", spec.fields[0]));
-      if (spec.emitModes) {
-        track.events.push_back(makeControl(tick, 0xB7, "AdsrAttackMode", spec.fields[5]));
-      }
-      track.events.push_back(makeControl(tick, 0xAE, "AdsrDecayRate", spec.fields[1]));
-      track.events.push_back(makeControl(tick, 0xAF, "AdsrSustainLevel", spec.fields[2]));
-      if (spec.emitSustainRate) {
-        track.events.push_back(makeControl(tick, 0xB1, "AdsrSustainRate", spec.fields[3]));
-        if (spec.emitModes) {
-          track.events.push_back(makeControl(tick, 0xBB, "AdsrSustainMode", spec.fields[6]));
+    // and mode flags (`0xB7`/`0xBB`/`0xBF`) for the selected output driver. Coalesce same-tick entries
+    // and delta-emit only changed fields to avoid huge redundant 16-byte bursts on every program switch.
+    {
+      std::vector<HubAdsrLane> sortedEnvs = hubTrack.envelopes;
+      std::stable_sort(sortedEnvs.begin(), sortedEnvs.end(),
+                       [](const HubAdsrLane& a, const HubAdsrLane& b) { return a.tick < b.tick; });
+      std::vector<HubAdsrLane> coalescedEnvs;
+      coalescedEnvs.reserve(sortedEnvs.size());
+      for (const HubAdsrLane& env : sortedEnvs) {
+        const std::int32_t tick = std::max<std::int32_t>(0, env.tick);
+        HubAdsrLane norm = env;
+        norm.tick = tick;
+        if (!coalescedEnvs.empty() && coalescedEnvs.back().tick == tick) {
+          coalescedEnvs.back() = norm;
+        } else {
+          coalescedEnvs.push_back(norm);
         }
       }
-      if (spec.emitRelease) {
-        track.events.push_back(makeControl(tick, 0xB2, "AdsrReleaseRate", spec.fields[4]));
-        if (spec.emitModes) {
-          track.events.push_back(makeControl(tick, 0xBF, "AdsrReleaseMode", spec.fields[7]));
+
+      const bool genesisSource = (options.sourceDriverId == "genesis" ||
+                                  options.sourceDriverId == "genesis32x" ||
+                                  options.sourceDriverId == "segacd");
+      bool hasActiveAdsr = false;
+      std::array<std::uint8_t, 8> activeFields{};
+      int lastProgArt = -1;
+      std::size_t progCursor = 0;
+      for (const HubAdsrLane& lane : coalescedEnvs) {
+        const std::int32_t tick = lane.tick;
+        bool progChangedAtTick = false;
+        while (progCursor < programEvents.size() && programEvents[progCursor].first <= tick) {
+          const int art = static_cast<int>(programEvents[progCursor].second);
+          if (art != lastProgArt) {
+            lastProgArt = art;
+            if (programEvents[progCursor].first == tick) {
+              progChangedAtTick = true;
+            }
+            if (!genesisSource) {
+              hasActiveAdsr = false;
+            }
+          }
+          ++progCursor;
+        }
+        const AkaoTargetAdsrSpec spec = akaoAdsrSpecForTarget(lane, options.targetDriverId);
+        // For Genesis sources whose bank articulations already carry the baked ADSR, skip
+        // re-emitting an identical 16-byte burst at a program change tick (still emitted on
+        // the first envelope of the track and whenever any field actually changes).
+        if (hasActiveAdsr && spec.fields == activeFields) {
+          (void)progChangedAtTick;
+          continue;
+        }
+        bool emittedAny = false;
+        const auto emitField = [&](std::size_t idx, std::uint8_t op, const char* name) {
+          if (!hasActiveAdsr || spec.fields[idx] != activeFields[idx]) {
+            track.events.push_back(makeControl(tick, op, name, spec.fields[idx]));
+            emittedAny = true;
+          }
+        };
+        emitField(0, 0xAD, "AdsrAttackRate");
+        if (spec.emitModes) emitField(5, 0xB7, "AdsrAttackMode");
+        emitField(1, 0xAE, "AdsrDecayRate");
+        emitField(2, 0xAF, "AdsrSustainLevel");
+        if (spec.emitSustainRate) {
+          emitField(3, 0xB1, "AdsrSustainRate");
+          if (spec.emitModes) emitField(6, 0xBB, "AdsrSustainMode");
+        }
+        if (spec.emitRelease) {
+          emitField(4, 0xB2, "AdsrReleaseRate");
+          if (spec.emitModes) emitField(7, 0xBF, "AdsrReleaseMode");
+        }
+        if (emittedAny) {
+          activeFields = spec.fields;
+          hasActiveAdsr = true;
+          ++result.envelopePointsApproximated;
         }
       }
-      ++result.envelopePointsApproximated;
     }
     for (const HubNote& hubNote : hubTrack.notes) {
       static constexpr std::array<std::int32_t, 11> kDeltaTicks = {192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};

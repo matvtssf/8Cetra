@@ -3984,6 +3984,60 @@ void testSor2PitchBendsAndNoteOffsToPsx() {
       checkRealSor2Song("SoR2 ROM 0x100", romSong.value);
     }
   }
+
+  // 3. Full-length SoR2 VGM & ROM V3 (FF8/FF9) sequence block size check (must fit <= 65,539 B).
+  const auto checkFullSongV3Fit = [&](const std::string& label,
+                                      const akseq::driver::ImportedSong& song) {
+    akseq::hub::DocumentProjectionOptions pOpt;
+    pOpt.sourceDriver = "genesis";
+    const auto proj = akseq::hub::projectDocument(song.sequence, &song.bank, pOpt);
+    check(proj.projected, label + " full-song projects to HubScore");
+    if (!proj.projected) return;
+    for (const std::string& target : {"ff8", "ff9"}) {
+      akseq::hub::PsxRealizeOptions rOpt;
+      rOpt.sourceDriverId = "genesis";
+      rOpt.targetDriverId = target;
+      rOpt.splitPolyphonicTracks = false;
+      const auto realized = akseq::hub::realizePsxSequence(proj.score, rOpt);
+      check(realized.ok, label + " full-song -> " + target + " realize succeeds");
+      const auto ver = target == "ff8" ? akseq::config::AkaoVersion::V3_1
+                                       : akseq::config::AkaoVersion::V3_2;
+      const auto form = target == "ff8" ? akseq::codec::akao::V3Form::Ff8Overlay
+                                        : akseq::codec::akao::V3Form::Ff9TextTail;
+      const auto mapped = akseq::codec::akao::mapEffects(realized.sequence, ver, nullptr);
+      akseq::codec::akao::V3EncodeOptions encOpt;
+      encOpt.version = ver;
+      encOpt.form = form;
+      const auto enc = akseq::codec::akao::encodeV3Sequence(mapped.sequence, nullptr, encOpt);
+      std::cout << "  V3 size " << label << " -> " << target << ": "
+                << (enc.ok() ? std::to_string(enc.value.bytes.size()) : ("FAIL: " + enc.error.detail))
+                << " B";
+      if (enc.ok()) {
+        for (const auto& d : enc.value.diagnostics) {
+          if (d.find("size fit") != std::string::npos) std::cout << " [" << d << "]";
+        }
+      }
+      std::cout << "\n";
+      check(enc.ok() && enc.value.bytes.size() <= 65539u,
+            label + " full-song -> " + target + " fits u16 V3 sequence limit (<= 65539 B): " +
+                (enc.ok() ? std::to_string(enc.value.bytes.size()) : enc.error.detail));
+    }
+  };
+  for (const char* fullVgm : {"02 - Go Straight.vgm", "05 - Spin on the Bridge.vgm"}) {
+    const std::filesystem::path vgmPath = sor2Dir / fullVgm;
+    if (!std::filesystem::exists(vgmPath)) continue;
+    GenesisImportOptions impOpts;
+    impOpts.maxSeconds = 0.0;
+    auto imported = importGenesisVgm(readBytes(vgmPath), impOpts);
+    check(imported.ok(), std::string(fullVgm) + " full-length imports cleanly");
+    if (imported.ok()) checkFullSongV3Fit(fullVgm, imported.value);
+  }
+  if (std::filesystem::exists(romPath)) {
+    SorDriverRunReport rep;
+    auto romFull = importSor2DriverSound(readBytes(romPath), 0x100, 180.0, &rep);
+    check(romFull.ok(), "SoR2 ROM 0x100 full-length imports cleanly");
+    if (romFull.ok()) checkFullSongV3Fit("SoR2 ROM 0x100 (180s)", romFull.value);
+  }
 }
 
 void testFmBakeProgressCallbacks() {
