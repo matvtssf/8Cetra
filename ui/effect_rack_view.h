@@ -412,6 +412,7 @@ class EffectRackView : public QWidget {
 
   Theme theme_ = Theme::dark();
   const akseq::codec::akao::Sequence* seq_ = nullptr;
+  std::shared_ptr<const akseq::hub::HubTrack> hubTrack_;
   int track_ = -1;
   // THE SESSION'S PER-NOTE VELOCITY TABLE, when it has one (docs/138 §4.6). Not owned; see
   // `setNoteVelocities`. Pushed into every page by `applyNoteVelocities`.

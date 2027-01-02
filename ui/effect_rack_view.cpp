@@ -27,6 +27,9 @@
 #include "akseq/loc/loc.h"
 #include "akseq/view/song_layout.h"  // the bar grid the track list draws
 
+#include <memory>
+#include <utility>
+
 #include <QElapsedTimer>
 #include <QFontMetrics>
 #include <QComboBox>
@@ -866,9 +869,12 @@ class LaneCanvas : public QWidget {
     rebuild();
   }
   // A HUB-DRIVEN SONG: the lanes come from the hub score, not from an AKAO event stream (docs/194 §194.21).
-  void setHubTrack(const akseq::hub::HubTrack* track) {
-    hubTrack_ = track;
+  void setHubTrack(std::shared_ptr<const akseq::hub::HubTrack> track) {
+    hubTrack_ = std::move(track);
     rebuild();
+  }
+  void setHubTrackQuiet(std::shared_ptr<const akseq::hub::HubTrack> track) {
+    hubTrack_ = std::move(track);
   }
   // The one effect this page shows. Ignored on the Main page.
   void setKind(EffectKind kind) {
@@ -1455,7 +1461,7 @@ class LaneCanvas : public QWidget {
   // The PitchWheel insert's SNES opcode selector: false = V3's $D6, true = V4's $C8.
   bool snesSlideIsV4_ = false;
   std::vector<EffectLane> lanes_;
-  const akseq::hub::HubTrack* hubTrack_ = nullptr;  // non-null: lanes come from the hub (C++ JAI songs)
+  std::shared_ptr<const akseq::hub::HubTrack> hubTrack_;  // owned snapshot: lanes come from the hub (C++ JAI/Genesis/MusyX songs)
   // THE SONG'S TEMPO MAP, tick -> BPM, sorted by tick. Collected in `rebuild` from the 0xE8 events of an AKAO
   // document or, for an N-SPC document, from its own tempo vcmd through the bridge's period law; drawn as the
   // Main page's TOP row and as the Tempo page.
@@ -7293,6 +7299,12 @@ void EffectRackView::applyTheme() {
 
 void EffectRackView::setSequence(const akseq::codec::akao::Sequence* seq) {
   seq_ = seq;
+  if (seq_ == nullptr) {
+    hubTrack_.reset();
+    for (LaneCanvas* page : pages_) {
+      if (page != nullptr) page->setHubTrackQuiet(nullptr);
+    }
+  }
   applySequence();
   // The Markers tab follows the DOCUMENT, so a load can change whether it is offered. Called here as well as
   // in rebuildTabs because a load does not necessarily rebuild the tab list (`setTabs` is a no-op when the
@@ -7301,12 +7313,15 @@ void EffectRackView::setSequence(const akseq::codec::akao::Sequence* seq) {
 }
 
 void EffectRackView::setHubTrack(const akseq::hub::HubTrack* track) {
+  hubTrack_ = track != nullptr
+                  ? std::make_shared<const akseq::hub::HubTrack>(*track)
+                  : std::shared_ptr<const akseq::hub::HubTrack>{};
   for (LaneCanvas* page : pages_) {
-    if (page != nullptr) page->setHubTrack(track);
+    if (page != nullptr) page->setHubTrack(hubTrack_);
   }
   // NO INSERT ON A HUB-DRIVEN SONG: its display model is synthesized from the hub and is never re-encoded, so an
   // inserted AKAO effect would draw a lane the audio does not play. The tabs still show what the hub states.
-  if (addTabBtn_ != nullptr) addTabBtn_->setVisible(track == nullptr);
+  if (addTabBtn_ != nullptr) addTabBtn_->setVisible(hubTrack_ == nullptr);
 }
 
 // THE MARKERS TAB EXISTS ONLY WHEN THERE IS A MARKER TO SHOW.
@@ -7859,6 +7874,7 @@ void EffectRackView::rebuildTabs() {
   main->setSnesSlideIsV4(snesSlideIsV4_);
   main->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
   main->setDriverTempoRange(driverTempoMin_, driverTempoMax_);
+  main->setHubTrackQuiet(hubTrack_);
   main->setModel(seq_, track_);
   main->setVerticalZoom(verticalZoom_);
   main->setTimeline(originX_, pixelsPerTick_, scrollX_);
@@ -7875,6 +7891,7 @@ void EffectRackView::rebuildTabs() {
   tempoPage->setSnesSlideIsV4(snesSlideIsV4_);
   tempoPage->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
   tempoPage->setDriverTempoRange(driverTempoMin_, driverTempoMax_);
+  tempoPage->setHubTrackQuiet(hubTrack_);
   tempoPage->setModel(seq_, track_);
   tempoPage->setVerticalZoom(verticalZoom_);
   tempoPage->setTimeline(originX_, pixelsPerTick_, scrollX_);
@@ -7891,6 +7908,7 @@ void EffectRackView::rebuildTabs() {
   markerPage->setSnesSlideIsV4(snesSlideIsV4_);
   markerPage->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
   markerPage->setDriverTempoRange(driverTempoMin_, driverTempoMax_);
+  markerPage->setHubTrackQuiet(hubTrack_);
   markerPage->setModel(seq_, track_);
   markerPage->setVerticalZoom(verticalZoom_);
   markerPage->setTimeline(originX_, pixelsPerTick_, scrollX_);
@@ -7918,6 +7936,7 @@ void EffectRackView::rebuildTabs() {
     // THE MODEL FIRST. `setKind` rebuilds the page's lanes immediately; doing that before the new track's
     // model is attached meant a PitchWheel page could rebuild against the previous track/sequence (the MM9
     // pitch page crashed on a second-track selection when this order was reversed).
+    page->setHubTrackQuiet(hubTrack_);
     page->setModel(seq_, track_);
     page->setKind(kind);
     page->setVerticalZoom(verticalZoom_);

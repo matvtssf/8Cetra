@@ -18,9 +18,11 @@
 #include "akseq/codec/akao/akao_v3_encode.h"
 #include "akseq/codec/it/it_write.h"
 #include "akseq/project/project_file.h"
+#include "akseq/hub/adaptation.h"
 #include "akseq/hub/document.h"
 #include "akseq/hub/envelope_matrix.h"
 #include "akseq/hub/psx_realize.h"
+#include "akseq/edit/effect_lanes.h"
 #include "akseq/play/genesis_renderer.h"
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/player.h"
@@ -4422,6 +4424,101 @@ void testSor2PsgPitchLimits() {
   }
 }
 
+void testSor2Track20FullConversion() {
+  using namespace akseq::codec::genesis;
+
+  const auto runFullConversion = [&](const std::string& label,
+                                     const akseq::driver::ImportedSong& song) {
+    // 1. Verify hub effect lane / rack extraction on every projected track (same path EffectRackView uses).
+    akseq::hub::DocumentProjectionOptions pOpt;
+    pOpt.sourceDriver = "genesis";
+    const auto projSrc = akseq::hub::projectDocument(song.sequence, &song.bank, pOpt);
+    check(projSrc.projected, label + " projects to HubScore");
+    if (projSrc.projected) {
+      for (const auto& tr : projSrc.score.tracks) {
+        const auto lanes = akseq::edit::hubEffectLanes(tr);
+        const auto rack = akseq::edit::hubEffectRack(tr);
+        (void)lanes;
+        (void)rack;
+      }
+      const auto preAnalysis = akseq::hub::analyzeAdaptation(projSrc.score, &song.bank, "ff8");
+      (void)preAnalysis;
+    }
+
+    // 2. Full FM/PSG bake + sequence apply + PSX realize + FF7/FF8/FF9 encode.
+    for (const std::string& target : {"ff7", "ff8", "ff9"}) {
+      const FmConversionPreset preset = FmConversionPreset::Ps1SpuQuality;
+      const auto plan = buildDefaultFmBakePlan(song.bank, &song.sequence, target, preset);
+      auto baked = bakeGenesisBankWithPlan(song.bank, plan);
+      check(baked.ok(), label + " bake succeeds for " + target);
+      if (!baked.ok()) continue;
+      akseq::codec::akao::Sequence seqCopy = song.sequence;
+      applyFmBakePlanToSequence(seqCopy, song.bank, plan, baked.value);
+
+      akseq::hub::DocumentProjectionOptions postOpt;
+      postOpt.sourceDriver = "genesis";
+      const auto proj = akseq::hub::projectDocument(seqCopy, &baked.value.bank, postOpt);
+      check(proj.projected, label + " baked sequence projects for " + target);
+      if (!proj.projected) continue;
+
+      akseq::hub::PsxRealizeOptions rOpt;
+      rOpt.sourceDriverId = "genesis";
+      rOpt.targetDriverId = target;
+      rOpt.splitPolyphonicTracks = false;
+      const auto realized = akseq::hub::realizePsxSequence(proj.score, rOpt);
+      check(realized.ok, label + " -> " + target + " realize succeeds");
+      if (!realized.ok) continue;
+
+      if (target == "ff7") {
+        akseq::codec::akao::Sequence laid = realized.sequence;
+        akseq::codec::akao::layoutImageLessSequence(laid);
+        const auto enc = akseq::codec::akao::encode(laid);
+        check(enc.ok() && enc.value.size() <= 65551u,
+              label + " -> ff7 encodes cleanly: " +
+                  (enc.ok() ? std::to_string(enc.value.size()) + " B" : enc.error.detail));
+      } else {
+        const auto ver = target == "ff8" ? akseq::config::AkaoVersion::V3_1
+                                         : akseq::config::AkaoVersion::V3_2;
+        const auto form = target == "ff8" ? akseq::codec::akao::V3Form::Ff8Overlay
+                                          : akseq::codec::akao::V3Form::Ff9TextTail;
+        const auto mapped = akseq::codec::akao::mapEffects(realized.sequence, ver, nullptr);
+        akseq::codec::akao::V3EncodeOptions encOpt;
+        encOpt.version = ver;
+        encOpt.form = form;
+        const auto enc = akseq::codec::akao::encodeV3Sequence(mapped.sequence, nullptr, encOpt);
+        check(enc.ok() && enc.value.bytes.size() <= 65539u,
+              label + " -> " + target + " encodes cleanly: " +
+                  (enc.ok() ? std::to_string(enc.value.bytes.size()) + " B" : enc.error.detail));
+      }
+      std::cout << "  SoR2 track 20 full convert " << label << " -> " << target << ": OK\n";
+    }
+  };
+
+  const std::filesystem::path sor2Dir = "SoR123/2";
+  const std::filesystem::path vgm20 = sor2Dir / "20 - Level Complete.vgm";
+  if (std::filesystem::exists(vgm20)) {
+    GenesisImportOptions impOpts;
+    impOpts.maxSeconds = 0.0;
+    auto imported = importGenesisVgm(readBytes(vgm20), impOpts);
+    check(imported.ok(), "SoR2 20 - Level Complete.vgm imports cleanly");
+    if (imported.ok()) runFullConversion("20 - Level Complete.vgm", imported.value);
+  }
+  const std::filesystem::path romPath = sor2Dir / "Streets of Rage 2 (USA).md";
+  if (std::filesystem::exists(romPath)) {
+    const auto romBytes = readBytes(romPath);
+    for (std::uint32_t soundId : {0x113u, 0x114u}) {
+      SorDriverRunReport rep;
+      auto romSong = importSor2DriverSound(romBytes, soundId, 15.0, &rep);
+      check(romSong.ok(), "SoR2 ROM sound 0x" + std::to_string(soundId) + " imports cleanly");
+      if (romSong.ok()) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "SoR2 ROM 0x%X", soundId);
+        runFullConversion(buf, romSong.value);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -4440,6 +4537,7 @@ int main() {
   testMultisampleSplitsUseValidSourcePatch();
   testSor2PitchBendsAndNoteOffsToPsx();
   testSor2PsgPitchLimits();
+  testSor2Track20FullConversion();
   testFmBakeProgressCallbacks();
   testGenesisFmBankBakeForSampledTarget();
   testGenesisSampleAudition();
