@@ -135,6 +135,12 @@ makes clear that a Mega Drive-family target is needed to hear it.
 The source list uses `sourcePcm` when present and falls back to the SF2
 exporter's `decodeBankArticulationPcm` for image-backed PS1-family rows, so an
 FF7/FF8/FF9/PE bank does not appear empty merely because it has no `sourcePcm`.
+For SPC sessions it also decodes SNES BRR rows through `decodeBrr`, using the
+session's original snapshot bytes (`sourceSpcBytes_`) and each row's
+`sourceBrrOffset`/`sourceBrrBytes`; this is the same image the cross-SNES
+transplant exports from.  The automatic trigger's source count receives the same
+image, so an FF6 SPC switched to Mega Drive opens the workbench with real
+samples instead of an empty list.
 
 Visual verification was done with three captures of the real dialog:
 `samples-to-fm` with the FM page, `dac-segacd` and `dac-32x`.  The capture seam
@@ -161,7 +167,10 @@ also read from the shipping dialog path using the alternate-harness switch.
 The automatic trigger was exercised through `--driver-change genesis` on the
 FF7 Prelude fixture with the dialog's auto-accept capture seam: the modal ran,
 fitted in the worker, was accepted, the shell reloaded playback, and the app
-exited cleanly.  `loc_catalog`, `sample_to_fm`, and both
+exited cleanly.  The same path on an FF6 SPC (`102 The Mines of Narshe.spc`)
+decoded the snapshot's BRR rows, fitted all eight algorithms and accepted
+(88.2% best match in the capture run).  `loc_catalog`,
+`sample_to_fm`, and both
 `--ui-strings --locale en|ja` reports pass (497/497 strings resolved).
 
 Open follow-ups:

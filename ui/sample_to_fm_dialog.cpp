@@ -452,6 +452,38 @@ void SampleToFmDialog::setInitialTarget(akseq::codec::genesis::SampleToFmTarget 
   if (targetCombo_ != nullptr) targetCombo_->setCurrentIndex(static_cast<int>(target));
 }
 
+void SampleToFmDialog::setSourceImage(std::vector<std::uint8_t> image) {
+  sourceImage_ = std::move(image);
+  const int keepBankRow = selectedBankRow_;
+  cancelAndJoinWorker();
+  stopPreview();
+  populateSourceTable();
+  if (!sources_.empty()) {
+    int pick = 0;
+    if (keepBankRow >= 0) {
+      for (int i = 0; i < static_cast<int>(sources_.size()); ++i) {
+        if (static_cast<int>(sources_[static_cast<std::size_t>(i)].bankRow) == keepBankRow) {
+          pick = i;
+          break;
+        }
+      }
+    }
+    selectSourceRow(pick);
+  } else {
+    selectedSource_ = -1;
+    selectedBankRow_ = -1;
+    sourceData_ = {};
+    candidates_.clear();
+    selectedCandidate_ = -1;
+    result_ = {};
+    dacPreview_ = {};
+    rebuildCandidateTable();
+    updateSourceHeader();
+    updateCharts();
+    updateApplyState();
+  }
+}
+
 void SampleToFmDialog::buildUi() {
   auto* root = new QVBoxLayout(this);
   root->setContentsMargins(14, 12, 14, 12);
@@ -950,29 +982,57 @@ void SampleToFmDialog::populateSourceTable() {
         row.looped = sp.looped;
         row.loopStart = sp.loopStart;
         row.loopEnd = sp.loopEnd;
-      } else if (sourceBank_->sourceDriverId.empty() ||
-                 akseq::codec::genesis::isPsxDriverId(sourceBank_->sourceDriverId)) {
-        // Sample-domain banks from PS1 and other image-backed families keep
-        // their PCM in the firmware encoding rather than SourcePcm.  Decode
-        // through the same helper the SF2 exporter uses, so a sample-based
-        // driver can be converted without first opening an IT/SF2 target.
-        akseq::sf2::Sf2PcmSample decoded;
-        if (!akseq::sf2::decodeBankArticulationPcm(*sourceBank_, i, &decoded) || decoded.pcm.empty()) {
-          continue;
-        }
-        row.frames = decoded.pcm.size();
-        row.sampleRate = decoded.sampleRate > 0 ? static_cast<unsigned>(decoded.sampleRate)
-                                                : sourceBank_->articulations[i].storedRateHz;
-        row.rootKey = decoded.unityKey;
-        row.fineTuneCents = decoded.fineTuneCents;
-        row.looped = decoded.loopRepeat;
-        row.loopStart = decoded.loopStart;
-        row.loopEnd = decoded.loopEnd;
-        row.decodedFromBank = true;
-        decodedName = decoded.name;
-        decodedPcm = std::move(decoded.pcm);
       } else {
-        continue;
+        const akseq::play::AkaoArticulation& art = sourceBank_->articulations[i];
+        bool decodedOk = false;
+        if (!sourceImage_.empty() && art.sourceBrrOffset > 0 && art.sourceBrrBytes >= 18 &&
+            static_cast<std::uint64_t>(art.sourceBrrOffset) + art.sourceBrrBytes <=
+                sourceImage_.size()) {
+          const auto brr = akseq::play::decodeBrr(std::span<const std::uint8_t>(
+              sourceImage_.data() + art.sourceBrrOffset, art.sourceBrrBytes));
+          if (!brr.pcm.empty()) {
+            row.frames = brr.pcm.size();
+            row.sampleRate = 32000;
+            row.rootKey = art.unityKey;
+            row.fineTuneCents = art.fineTuneCents;
+            row.looped = brr.looped && brr.pcm.size() > 16;
+            row.loopStart = 0;
+            row.loopEnd = static_cast<std::uint32_t>(brr.pcm.size());
+            if (row.looped) {
+              const std::uint32_t loopByte =
+                  art.sourceBrrLoop >= art.sourceBrrOffset ? art.sourceBrrLoop - art.sourceBrrOffset : 0;
+              const std::size_t loopSample = static_cast<std::size_t>(loopByte / 9u) * 16u;
+              row.loopStart = static_cast<std::uint32_t>(
+                  std::min(loopSample, brr.pcm.size() > 16 ? brr.pcm.size() - 16 : static_cast<std::size_t>(0)));
+            }
+            row.decodedFromBank = true;
+            decodedPcm = std::move(brr.pcm);
+            decodedOk = true;
+          }
+        }
+        if (!decodedOk && (sourceBank_->sourceDriverId.empty() ||
+                           akseq::codec::genesis::isPsxDriverId(sourceBank_->sourceDriverId))) {
+          // Sample-domain banks from PS1 and other image-backed families keep
+          // their PCM in the firmware encoding rather than SourcePcm.  Decode
+          // through the same helper the SF2 exporter uses.
+          akseq::sf2::Sf2PcmSample decoded;
+          if (akseq::sf2::decodeBankArticulationPcm(*sourceBank_, i, &decoded) &&
+              !decoded.pcm.empty()) {
+            row.frames = decoded.pcm.size();
+            row.sampleRate = decoded.sampleRate > 0 ? static_cast<unsigned>(decoded.sampleRate)
+                                                    : sourceBank_->articulations[i].storedRateHz;
+            row.rootKey = decoded.unityKey;
+            row.fineTuneCents = decoded.fineTuneCents;
+            row.looped = decoded.loopRepeat;
+            row.loopStart = decoded.loopStart;
+            row.loopEnd = decoded.loopEnd;
+            row.decodedFromBank = true;
+            decodedName = decoded.name;
+            decodedPcm = std::move(decoded.pcm);
+            decodedOk = true;
+          }
+        }
+        if (!decodedOk) continue;
       }
       row.name = (i < sourceBank_->articulationNames.size() && !sourceBank_->articulationNames[i].empty())
                      ? sourceBank_->articulationNames[i]

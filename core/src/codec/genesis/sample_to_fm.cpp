@@ -1172,7 +1172,8 @@ const char* sampleToFmDestinationName(SampleToFmDestination destination) noexcep
   return "YM2612 channel-6 DAC";
 }
 
-std::size_t sampleToFmSourceCount(const play::AkaoBank& bank) noexcept {
+std::size_t sampleToFmSourceCount(const play::AkaoBank& bank,
+                                  std::span<const std::uint8_t> sourceImage) noexcept {
   std::size_t count = 0;
   const bool imageBacked = bank.sourceDriverId.empty() || isPsxDriverId(bank.sourceDriverId);
   for (std::size_t i = 0; i < bank.articulations.size(); ++i) {
@@ -1186,13 +1187,21 @@ std::size_t sampleToFmSourceCount(const play::AkaoBank& bank) noexcept {
       if (rate > 0) ++count;
       continue;
     }
+    const play::AkaoArticulation& articulation = bank.articulations[i];
+    if (!sourceImage.empty() && articulation.sourceBrrOffset > 0 &&
+        articulation.sourceBrrBytes >= 18 &&
+        static_cast<std::uint64_t>(articulation.sourceBrrOffset) + articulation.sourceBrrBytes <=
+            sourceImage.size()) {
+      ++count;
+      continue;
+    }
     if (!imageBacked || bank.samples.empty()) continue;
     const play::AkaoSampleCollection* collection = bank.collectionForArticulation(i);
     const std::uint8_t* data = collection != nullptr ? collection->samples.data() : bank.samples.data();
     const std::size_t size = collection != nullptr ? collection->samples.size() : bank.samples.size();
     const std::uint32_t dest = collection != nullptr ? collection->spuDest : bank.spuDest;
-    if (data != nullptr && size >= 16 && bank.articulations[i].spuStart >= dest &&
-        bank.articulations[i].spuStart - dest + 16 <= size) {
+    if (data != nullptr && size >= 16 && articulation.spuStart >= dest &&
+        articulation.spuStart - dest + 16 <= size) {
       ++count;
     }
   }

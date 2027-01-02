@@ -17533,8 +17533,11 @@ void MainWindow::onDriverChange(const QString& driverId) {
     const akseq::play::AkaoBank* sourceBank =
         (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_.get()
                                                                       : playback_.bank();
+    const std::span<const std::uint8_t> sourceImage =
+        !sourceSpcBytes_.empty() ? std::span<const std::uint8_t>(sourceSpcBytes_)
+                                 : std::span<const std::uint8_t>(flattened_);
     if (sourceBank != nullptr &&
-        akseq::codec::genesis::sampleToFmSourceCount(*sourceBank) > 0) {
+        akseq::codec::genesis::sampleToFmSourceCount(*sourceBank, sourceImage) > 0) {
       QTimer::singleShot(0, this, [this]() {
         if ((!suppressModals_ || qEnvironmentVariableIsSet("AKSEQ_SMP2FM_UI_ACCEPT")) && hasSong()) {
           openSampleToFmDialog();
@@ -38158,6 +38161,21 @@ void MainWindow::openSampleToFmDialog() {
   }
   const akseq::play::AkaoBank* bankPtr = baseBankSnapshot.get();
   akseq::ui::SampleToFmDialog dialog(theme_, bankPtr, this);
+  // SPC and cartridge imports carry sample bytes by image offset instead of
+  // SourcePcm.  Hand the session image over so the modal can decode those BRR
+  // rows through the same decoder the SNES engine uses.
+  const std::vector<std::uint8_t>& sourceImageBytes =
+      !sourceSpcBytes_.empty() ? sourceSpcBytes_ : flattened_;
+  if (bankPtr != nullptr && !sourceImageBytes.empty()) {
+    bool needsImage = false;
+    for (const auto& articulation : bankPtr->articulations) {
+      if (articulation.sourceBrrOffset > 0 && articulation.sourceBrrBytes >= 18) {
+        needsImage = true;
+        break;
+      }
+    }
+    if (needsImage) dialog.setSourceImage(sourceImageBytes);
+  }
   if (currentDriverId_ == "segacd") {
     dialog.setInitialTarget(akseq::codec::genesis::SampleToFmTarget::MegaDriveSegaCd);
   } else if (currentDriverId_ == "genesis32x") {

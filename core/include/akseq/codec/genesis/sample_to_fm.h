@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -67,7 +68,9 @@ struct SampleToFmTargetCapabilities {
 // non-FM rows with sourcePcm, plus image-backed PS1-family rows with decodable
 // SPU data.  The shell uses this to decide whether a change to a Mega Drive
 // target should offer the modal automatically.
-[[nodiscard]] std::size_t sampleToFmSourceCount(const play::AkaoBank& bank) noexcept;
+[[nodiscard]] std::size_t sampleToFmSourceCount(
+    const play::AkaoBank& bank,
+    std::span<const std::uint8_t> sourceImage = {}) noexcept;
 
 // Mono source PCM.  `rootKey` is the MIDI key at which the frames play at
 // `sampleRate`; -1 means unknown (the UI normally fills it from the bank row).

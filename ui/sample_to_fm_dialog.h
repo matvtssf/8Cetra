@@ -61,6 +61,9 @@ class SampleToFmDialog : public QDialog {
   // The shell sets the hardware profile that matches the session's running
   // Genesis-family target before exec().  All four profiles stay selectable.
   void setInitialTarget(akseq::codec::genesis::SampleToFmTarget target);
+  // Optional source image (the flattened .spc/.psf/ROM bytes) for sample rows
+  // whose PCM lives in BRR form in that image instead of SourcePcm.
+  void setSourceImage(std::vector<std::uint8_t> image);
 
   [[nodiscard]] bool hasConversion() const noexcept { return applied_ && result_.ok; }
   [[nodiscard]] const akseq::codec::genesis::SampleToFmResult& result() const noexcept {
@@ -134,6 +137,7 @@ class SampleToFmDialog : public QDialog {
   const akseq::play::AkaoBank* sourceBank_ = nullptr;
   std::vector<SourceRow> sources_;
   std::vector<std::vector<std::int16_t>> decodedPcm_;
+  std::vector<std::uint8_t> sourceImage_;
   int selectedSource_ = -1;
   int selectedBankRow_ = -1;
   akseq::codec::genesis::SampleToFmSource sourceData_{};
