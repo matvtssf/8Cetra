@@ -21,7 +21,7 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kYmNativeRate = 7670453.0 / 144.0;
-constexpr int kInternalSlots = 22;
+constexpr int kInternalSlots = 34;
 constexpr int kFmFirst = 0;
 constexpr int kFmCount = 6;
 constexpr int kPsgFirst = 6;
@@ -29,7 +29,8 @@ constexpr int kPsgCount = 4;
 constexpr int kRf5First = 10;
 constexpr int kRf5Count = 8;
 constexpr int kPwmFirst = 18;
-constexpr int kPwmCount = 4;  // the 32X PWM chip has four stereo sample voices
+constexpr int kPwmCount = 16;      // 16 internal PWM software-mixed voices
+constexpr int kPwmExposed = 4;     // 4 exposed PWM VU cells (folding 4 voices per cell)
 
 const std::uint8_t kDetune[4][32] = {
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -1282,10 +1283,14 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
   impl_->plannedNotesWithVoice = 0;
 
   const std::string& target = impl_->config.targetDriver;
-  if (target == "genesis32x" || target.find("32x") != std::string::npos) {
+  if (target == "segacd32x") {
+    impl_->exposedSlots.clear();
+    for (int i = 0; i < 18; ++i) impl_->exposedSlots.push_back(i);
+    for (int i = 0; i < kPwmExposed; ++i) impl_->exposedSlots.push_back(kPwmFirst + i);
+  } else if (target == "genesis32x" || target.find("32x") != std::string::npos) {
     impl_->exposedSlots.clear();
     for (int i = 0; i < 10; ++i) impl_->exposedSlots.push_back(i);
-    for (int i = 0; i < kPwmCount; ++i) impl_->exposedSlots.push_back(kPwmFirst + i);
+    for (int i = 0; i < kPwmExposed; ++i) impl_->exposedSlots.push_back(kPwmFirst + i);
   } else if (target == "segacd") {
     impl_->exposedSlots.resize(18);
     for (int i = 0; i < 18; ++i) impl_->exposedSlots[static_cast<std::size_t>(i)] = i;
@@ -1528,6 +1533,20 @@ SdspVoiceView GenesisRenderer::voiceView(std::size_t slot) const noexcept {
   SdspVoiceView view;
   if (slot >= impl_->exposedSlots.size()) return view;
   const int internal = impl_->exposedSlots[slot];
+  if (internal >= kPwmFirst) {
+    const int lane = (internal - kPwmFirst) % kPwmExposed;
+    double bestEnv = 0.0;
+    for (int p = lane; p < kPwmCount; p += kPwmExposed) {
+      const SlotRuntime& prt = impl_->runtime[static_cast<std::size_t>(kPwmFirst + p)];
+      if (!prt.active) continue;
+      view.active = true;
+      view.track = prt.note.trackIndex;
+      const double g = prt.sample.envActive ? prt.sample.envGain : prt.sample.smoothedGain;
+      bestEnv = std::max(bestEnv, std::clamp(g, 0.0, 1.0));
+    }
+    view.envelope = bestEnv;
+    return view;
+  }
   const SlotRuntime& rt = impl_->runtime[static_cast<std::size_t>(internal)];
   if (!rt.active) return view;
   view.active = true;
@@ -1545,7 +1564,8 @@ SdspVoiceView GenesisRenderer::voiceView(std::size_t slot) const noexcept {
              rt.note.kind == config::GenesisVoiceKind::PsgNoise) {
     view.envelope = std::clamp(rt.psg.smoothedGain, 0.0, 1.0);
   } else {
-    view.envelope = std::clamp(rt.sample.smoothedGain, 0.0, 1.0);
+    const double g = rt.sample.envActive ? rt.sample.envGain : rt.sample.smoothedGain;
+    view.envelope = std::clamp(g, 0.0, 1.0);
   }
   return view;
 }

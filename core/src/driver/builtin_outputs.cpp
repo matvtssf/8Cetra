@@ -1709,7 +1709,8 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
                                                  &kXgOutput,
                                                  builtinGenesisOutputDriver(0),
                                                  builtinGenesisOutputDriver(1),
-                                                 builtinGenesisOutputDriver(2)};
+                                                 builtinGenesisOutputDriver(2),
+                                                 builtinGenesisOutputDriver(3)};
   return kOutputs;
 }
 

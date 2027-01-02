@@ -161,10 +161,11 @@ class GenesisOutputDriver final : public OutputDriver {
 };
 
 const GenesisInputDriver kGenesisInput;
-const std::array<GenesisOutputDriver, 3> kGenesisOutputs{{
+const std::array<GenesisOutputDriver, 4> kGenesisOutputs{{
     GenesisOutputDriver("genesis"),
     GenesisOutputDriver("segacd"),
     GenesisOutputDriver("genesis32x"),
+    GenesisOutputDriver("segacd32x"),
 }};
 
 }  // namespace

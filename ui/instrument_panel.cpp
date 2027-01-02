@@ -2407,7 +2407,7 @@ void InstrumentPanel::refreshFmSection() {
   const QString driver = runningDriverId();
   const bool genesisTarget =
       driver == QStringLiteral("genesis") || driver == QStringLiteral("segacd") ||
-      driver == QStringLiteral("genesis32x");
+      driver == QStringLiteral("genesis32x") || driver == QStringLiteral("segacd32x");
   const bool show = instrument != nullptr && (instrument->hasFm || genesisTarget);
   fmSection_->setVisible(show);
   if (!show) return;

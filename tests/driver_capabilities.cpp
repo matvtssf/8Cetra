@@ -168,12 +168,12 @@ int main() {
             wordFor("konamisnes") == "playbackOnly",
         "GC/XG/Capcom V3/Konami are playback-only drivers, not FF7-stream fallbacks");
   check(wordFor("genesis") == "encoded" && wordFor("segacd") == "encoded" &&
-            wordFor("genesis32x") == "encoded",
-        "Genesis/Sega CD/32X are writable writers through the VGM encoder");
+            wordFor("genesis32x") == "encoded" && wordFor("segacd32x") == "encoded",
+        "Genesis/Sega CD/32X/Sega CD+32X are writable writers through the VGM encoder");
   check(wordFor("ff1") == "noEncoder" && wordFor("pe") == "noEncoder" && wordFor("nds") == "noEncoder",
         "drivers without a writer are noEncoder");
-  check(writableWriters == 23 && readOnlyWriters == 6 && noWriter == 18,
-        "writer counts match the registry (23 writable, 6 read-only, 18 without a writer)");
+  check(writableWriters == 24 && readOnlyWriters == 6 && noWriter == 18,
+        "writer counts match the registry (24 writable, 6 read-only, 18 without a writer)");
   for (const config::MusicSystemDriver& d : drivers) {
     const driver::OutputDriver* writer = driver::outputDriverById(d.id);
     if (writer != nullptr && !writer->isReadOnly()) {

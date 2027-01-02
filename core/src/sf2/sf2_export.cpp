@@ -1031,7 +1031,8 @@ bool exportSf2FromHub(const std::string& path, const hub::HubScore& score, const
   (void)options;
   const bool isGenesisSource = score.provenance.sourceDriver == "genesis" ||
                                score.provenance.sourceDriver == "genesis32x" ||
-                               score.provenance.sourceDriver == "segacd";
+                               score.provenance.sourceDriver == "segacd" ||
+                               score.provenance.sourceDriver == "segacd32x";
   if (plan.variants.empty()) {
     if (error != nullptr) *error = "Cannot export SF2: the hub document states no instrument";
     return false;

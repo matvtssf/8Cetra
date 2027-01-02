@@ -798,10 +798,10 @@ void SampleToFmDialog::buildUi() {
   operatorTable_->horizontalHeader()->setMinimumSectionSize(28);
   operatorTable_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
   operatorTable_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-  operatorTable_->verticalHeader()->setDefaultSectionSize(25);
+  operatorTable_->verticalHeader()->setDefaultSectionSize(28);
   operatorTable_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
   operatorTable_->horizontalHeader()->setFixedHeight(26);
-  operatorTable_->setMinimumHeight(132);
+  operatorTable_->setMinimumHeight(144);
   const std::array<int, 10> spinMin{0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
   const std::array<int, 10> spinMax{15, 7, 127, 3, 31, 31, 31, 15, 15, 15};
   const std::array<const char*, 10> spinNames{
@@ -933,16 +933,46 @@ void SampleToFmDialog::buildUi() {
             const bool dac = index == 0;
             if (!syncingSources_ && selectedSource_ >= 0 &&
                 selectedSource_ < static_cast<int>(sources_.size())) {
-              sources_[static_cast<std::size_t>(selectedSource_)].dac = dac;
+              SourceRow& src = sources_[static_cast<std::size_t>(selectedSource_)];
+              src.dac = dac;
+              src.mode = dac ? akseq::codec::genesis::SampleToFmMode::DacCopy
+                             : akseq::codec::genesis::SampleToFmMode::FmRebuild;
+              if (dac && destinationCombo_ != nullptr && destinationCombo_->currentData().isValid()) {
+                src.destination = static_cast<akseq::codec::genesis::SampleToFmDestination>(
+                    destinationCombo_->currentData().toInt());
+              }
               if (QTableWidgetItem* item = sourceTable_->item(selectedSource_, 3)) {
                 const QSignalBlocker blocker(sourceTable_);
-                item->setCheckState(dac ? Qt::Checked : Qt::Unchecked);
+                item->setText(src.mode == akseq::codec::genesis::SampleToFmMode::FmRebuild
+                                  ? QStringLiteral("FM")
+                                  : (src.destination == akseq::codec::genesis::SampleToFmDestination::SegaCdRf5c164
+                                         ? QStringLiteral("Sega CD")
+                                         : (src.destination == akseq::codec::genesis::SampleToFmDestination::Pwm32x
+                                                ? QStringLiteral("32X PWM")
+                                                : QStringLiteral("YM DAC"))));
               }
             }
             updateModeUi();
           });
   connect(destinationCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
-          [this](int) { if (modeCombo_->currentIndex() == 0) refreshDacPreview(); });
+          [this](int) {
+            if (!syncingSources_ && selectedSource_ >= 0 &&
+                selectedSource_ < static_cast<int>(sources_.size()) &&
+                modeCombo_->currentIndex() == 0 && destinationCombo_->currentData().isValid()) {
+              SourceRow& src = sources_[static_cast<std::size_t>(selectedSource_)];
+              src.destination = static_cast<akseq::codec::genesis::SampleToFmDestination>(
+                  destinationCombo_->currentData().toInt());
+              if (QTableWidgetItem* item = sourceTable_->item(selectedSource_, 3)) {
+                const QSignalBlocker blocker(sourceTable_);
+                item->setText(src.destination == akseq::codec::genesis::SampleToFmDestination::SegaCdRf5c164
+                                  ? QStringLiteral("Sega CD")
+                                  : (src.destination == akseq::codec::genesis::SampleToFmDestination::Pwm32x
+                                         ? QStringLiteral("32X PWM")
+                                         : QStringLiteral("YM DAC")));
+              }
+            }
+            if (modeCombo_->currentIndex() == 0) refreshDacPreview();
+          });
   connect(sourceSearch_, &QLineEdit::textChanged, this, [this](const QString&) {
     applySourceFilter();
     if (selectedSource_ >= 0 && selectedSource_ < sourceTable_->rowCount() &&
@@ -961,21 +991,51 @@ void SampleToFmDialog::buildUi() {
               selectSourceRow(currentRow);
             }
           });
-  connect(sourceTable_, &QTableWidget::itemChanged, this, [this](QTableWidgetItem* item) {
-    if (syncingSources_ || item == nullptr || item->column() != 3 || item->row() < 0 ||
-        item->row() >= static_cast<int>(sources_.size())) {
-      return;
+  connect(sourceTable_, &QTableWidget::cellClicked, this, [this](int row, int col) {
+    if (syncingSources_ || col != 3 || row < 0 || row >= static_cast<int>(sources_.size())) return;
+    using namespace akseq::codec::genesis;
+    const auto target = static_cast<SampleToFmTarget>(targetCombo_->currentData().toInt());
+    SourceRow& src = sources_[static_cast<std::size_t>(row)];
+    // Cycle: FM -> YM DAC -> Sega CD (if enabled) -> 32X PWM (if enabled) -> FM.
+    if (src.mode == SampleToFmMode::FmRebuild) {
+      src.mode = SampleToFmMode::DacCopy;
+      src.destination = SampleToFmDestination::Ym2612Dac;
+      src.dac = true;
+    } else if (src.destination == SampleToFmDestination::Ym2612Dac &&
+               sampleToFmDestinationAvailable(target, SampleToFmDestination::SegaCdRf5c164)) {
+      src.destination = SampleToFmDestination::SegaCdRf5c164;
+      src.dac = true;
+    } else if ((src.destination == SampleToFmDestination::Ym2612Dac ||
+                src.destination == SampleToFmDestination::SegaCdRf5c164) &&
+               sampleToFmDestinationAvailable(target, SampleToFmDestination::Pwm32x)) {
+      src.destination = SampleToFmDestination::Pwm32x;
+      src.dac = true;
+    } else {
+      src.mode = SampleToFmMode::FmRebuild;
+      src.destination = SampleToFmDestination::Ym2612Dac;
+      src.dac = false;
     }
-    const bool dac = item->checkState() == Qt::Checked;
-    sources_[static_cast<std::size_t>(item->row())].dac = dac;
-    if (item->row() != selectedSource_) return;
-    if (modeCombo_ != nullptr) {
-      const QSignalBlocker blocker(modeCombo_);
-      modeCombo_->setCurrentIndex(dac ? 0 : 1);
+    if (QTableWidgetItem* item = sourceTable_->item(row, 3)) {
+      const QSignalBlocker blocker(sourceTable_);
+      item->setText(src.mode == SampleToFmMode::FmRebuild
+                        ? QStringLiteral("FM")
+                        : (src.destination == SampleToFmDestination::SegaCdRf5c164
+                               ? QStringLiteral("Sega CD")
+                               : (src.destination == SampleToFmDestination::Pwm32x
+                                      ? QStringLiteral("32X PWM")
+                                      : QStringLiteral("YM DAC"))));
     }
-    syncingSources_ = true;
-    updateModeUi();
-    syncingSources_ = false;
+    if (row == selectedSource_) {
+      syncingSources_ = true;
+      modeCombo_->setCurrentIndex(src.dac ? 0 : 1);
+      if (src.dac && destinationCombo_ != nullptr) {
+        const int idx = destinationCombo_->findData(static_cast<int>(src.destination));
+        if (idx >= 0) destinationCombo_->setCurrentIndex(idx);
+      }
+      updateModeUi();
+      syncingSources_ = false;
+      if (src.dac) refreshDacPreview();
+    }
   });
   connect(fitButton_, &QPushButton::clicked, this, &SampleToFmDialog::startFit);
   connect(previewSourceButton_, &QPushButton::clicked, this, &SampleToFmDialog::previewSource);
@@ -1071,6 +1131,8 @@ void SampleToFmDialog::populateSourceTable() {
       for (const SourceRow& previous : previousRows) {
         if (previous.bankRow != i) continue;
         row.dac = previous.dac;
+        row.mode = previous.mode;
+        row.destination = previous.destination;
         hadPreviousChoice = true;
         break;
       }
@@ -1078,6 +1140,15 @@ void SampleToFmDialog::populateSourceTable() {
           sourceBank_->genesisPatches[i].kind != akseq::config::GenesisVoiceKind::Fm &&
           !sourceBank_->genesisPatches[i].hasFm) {
         row.dac = true;
+        row.mode = akseq::codec::genesis::SampleToFmMode::DacCopy;
+        const auto kind = sourceBank_->genesisPatches[i].kind;
+        if (kind == akseq::config::GenesisVoiceKind::Rf5c164) {
+          row.destination = akseq::codec::genesis::SampleToFmDestination::SegaCdRf5c164;
+        } else if (kind == akseq::config::GenesisVoiceKind::Pwm) {
+          row.destination = akseq::codec::genesis::SampleToFmDestination::Pwm32x;
+        } else {
+          row.destination = akseq::codec::genesis::SampleToFmDestination::Ym2612Dac;
+        }
       }
       const bool hasPcm = i < sourceBank_->sourcePcm.size() && !sourceBank_->sourcePcm[i].pcm.empty();
       std::vector<std::int16_t> decodedPcm;
@@ -1190,12 +1261,18 @@ void SampleToFmDialog::populateSourceTable() {
     sourceTable_->setItem(i, 2, new QTableWidgetItem(QStringLiteral("%1 / %2 s")
                                                          .arg(static_cast<qulonglong>(src.frames))
                                                          .arg(seconds, 0, 'f', 1)));
-    auto* dacItem = new QTableWidgetItem();
-    dacItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
-    dacItem->setCheckState(src.dac ? Qt::Checked : Qt::Unchecked);
-    dacItem->setTextAlignment(Qt::AlignCenter);
-    dacItem->setToolTip(locText("smp2fm.source.dac.hint"));
-    sourceTable_->setItem(i, 3, dacItem);
+    auto* routeItem = new QTableWidgetItem(
+        src.mode == akseq::codec::genesis::SampleToFmMode::FmRebuild
+            ? QStringLiteral("FM")
+            : (src.destination == akseq::codec::genesis::SampleToFmDestination::SegaCdRf5c164
+                   ? QStringLiteral("Sega CD")
+                   : (src.destination == akseq::codec::genesis::SampleToFmDestination::Pwm32x
+                          ? QStringLiteral("32X PWM")
+                          : QStringLiteral("YM DAC"))));
+    routeItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    routeItem->setTextAlignment(Qt::AlignCenter);
+    routeItem->setToolTip(locText("smp2fm.source.route.hint"));
+    sourceTable_->setItem(i, 3, routeItem);
     sourceTable_->setRowHeight(i, 27);
   }
   sourceTable_->blockSignals(false);
@@ -1245,10 +1322,14 @@ void SampleToFmDialog::setSourceSearchText(const QString& text) {
 void SampleToFmDialog::setSampleDacForCheck(int bankRow, bool dac) {
   for (int i = 0; i < static_cast<int>(sources_.size()); ++i) {
     if (static_cast<int>(sources_[static_cast<std::size_t>(i)].bankRow) != bankRow) continue;
-    sources_[static_cast<std::size_t>(i)].dac = dac;
+    SourceRow& src = sources_[static_cast<std::size_t>(i)];
+    src.dac = dac;
+    src.mode = dac ? akseq::codec::genesis::SampleToFmMode::DacCopy
+                   : akseq::codec::genesis::SampleToFmMode::FmRebuild;
+    if (dac) src.destination = akseq::codec::genesis::SampleToFmDestination::Ym2612Dac;
     if (QTableWidgetItem* item = sourceTable_->item(i, 3)) {
       const QSignalBlocker blocker(sourceTable_);
-      item->setCheckState(dac ? Qt::Checked : Qt::Unchecked);
+      item->setText(dac ? QStringLiteral("YM DAC") : QStringLiteral("FM"));
     }
     if (i == selectedSource_ && modeCombo_ != nullptr) {
       {
@@ -1311,6 +1392,11 @@ void SampleToFmDialog::selectSourceRow(int listIndex) {
     const QSignalBlocker blocker(modeCombo_);
     modeCombo_->setCurrentIndex(row.dac ? 0 : 1);
   }
+  if (row.dac && destinationCombo_ != nullptr) {
+    const QSignalBlocker blocker(destinationCombo_);
+    const int idx = destinationCombo_->findData(static_cast<int>(row.destination));
+    if (idx >= 0) destinationCombo_->setCurrentIndex(idx);
+  }
   candidates_.clear();
   selectedCandidate_ = -1;
   result_ = {};
@@ -1372,6 +1458,20 @@ void SampleToFmDialog::updateTargetUi() {
   if (caps.pwm32x) text += QStringLiteral("  |  %1 PWM").arg(caps.pwmChannels);
   capabilityLabel_->setText(text);
   updateDestinationOptions();
+  // Fall back any per-row route whose chip is not present on the new target profile.
+  if (sourceTable_ != nullptr) {
+    const QSignalBlocker blocker(sourceTable_);
+    for (int i = 0; i < static_cast<int>(sources_.size()); ++i) {
+      SourceRow& src = sources_[static_cast<std::size_t>(i)];
+      if (src.mode == akseq::codec::genesis::SampleToFmMode::DacCopy &&
+          !akseq::codec::genesis::sampleToFmDestinationAvailable(target, src.destination)) {
+        src.destination = akseq::codec::genesis::SampleToFmDestination::Ym2612Dac;
+        if (QTableWidgetItem* item = sourceTable_->item(i, 3)) {
+          item->setText(QStringLiteral("YM DAC"));
+        }
+      }
+    }
+  }
   updateSourceHeader();
 }
 
@@ -1786,6 +1886,8 @@ void SampleToFmDialog::startAutoConvert() {
     int bankRow = -1;
     std::string name;
     bool dac = false;
+    akseq::codec::genesis::SampleToFmDestination destination =
+        akseq::codec::genesis::SampleToFmDestination::Ym2612Dac;
     akseq::codec::genesis::SampleToFmSource source;
   };
   std::vector<Job> jobs;
@@ -1799,6 +1901,7 @@ void SampleToFmDialog::startAutoConvert() {
     job.bankRow = static_cast<int>(row.bankRow);
     job.name = row.name;
     job.dac = row.dac;
+    job.destination = row.destination;
     job.source = std::move(source);
     jobs.push_back(std::move(job));
   }
@@ -1848,6 +1951,7 @@ void SampleToFmDialog::startAutoConvert() {
       if (job.dac) {
         akseq::codec::genesis::SampleToFmOptions opts = baseOptions;
         opts.mode = akseq::codec::genesis::SampleToFmMode::DacCopy;
+        opts.destination = job.destination;
         opts.fitKey = job.source.rootKey >= 0 ? job.source.rootKey : baseOptions.fitKey;
         entry.mode = akseq::codec::genesis::SampleToFmMode::DacCopy;
         entry.dac = akseq::codec::genesis::convertSampleToYmDac(job.source, opts);

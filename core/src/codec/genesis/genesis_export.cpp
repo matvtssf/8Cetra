@@ -1,6 +1,7 @@
 #include "akseq/codec/genesis/genesis_export.h"
 
 #include "akseq/config/fm_patch.h"
+#include "akseq/play/psx_envelope_law.h"
 
 #include <algorithm>
 #include <array>
@@ -377,6 +378,27 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
     return a.serial < b.serial;
   });
 
+  // Pre-compute YM2612 DAC active intervals so FM allocation avoids channel 5
+  // (FM6) while the shared DAC is sounding whenever channels 0..4 are free.
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> dacIntervals;
+  for (const OutNote& note : notes) {
+    if (note.kind != config::GenesisVoiceKind::Dac) continue;
+    if (note.row < 0 || static_cast<std::size_t>(note.row) >= bank.sourcePcm.size()) continue;
+    const auto& pcm = bank.sourcePcm[static_cast<std::size_t>(note.row)];
+    if (pcm.pcm.empty()) continue;
+    const double rate = pcm.sampleRate > 0 ? static_cast<double>(pcm.sampleRate) : 44100.0;
+    const std::uint64_t clipSamples =
+        static_cast<std::uint64_t>(std::max(1.0, std::ceil(static_cast<double>(pcm.pcm.size()) * 44100.0 / rate)));
+    const std::uint64_t end = pcm.looped ? note.endSample : std::max(note.endSample, note.startSample + clipSamples);
+    dacIntervals.emplace_back(note.startSample, end);
+  }
+  const auto overlapsDac = [&](std::uint64_t start, std::uint64_t end) noexcept {
+    for (const auto& iv : dacIntervals) {
+      if (start < iv.second && iv.first < end) return true;
+    }
+    return false;
+  };
+
   // Allocate physical channels by note interval, keeping a track's preferred
   // source channel whenever it is free.
   std::array<std::int64_t, 6> fmEnd{{-1, -1, -1, -1, -1, -1}};
@@ -388,13 +410,16 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
     OutNote& note = notes[i];
     const bool fm = note.kind == config::GenesisVoiceKind::Fm;
     if (fm) {
+      const bool avoidCh6 = overlapsDac(note.startSample, note.endSample);
+      const int poolCount = avoidCh6 ? 5 : 6;
       int preferred = (note.row >= 0 && static_cast<std::size_t>(note.row) < bank.genesisPatches.size())
                           ? bank.genesisPatches[static_cast<std::size_t>(note.row)].sourceChannel
                           : static_cast<int>(note.trackIndex);
-      preferred = std::clamp(preferred, 0, 5);
+      if (preferred < 0) preferred = static_cast<int>(note.trackIndex);
+      preferred = std::clamp(preferred, 0, poolCount - 1);
       int chosen = -1;
-      for (int offset = 0; offset < 6; ++offset) {
-        const int candidate = (preferred + offset) % 6;
+      for (int offset = 0; offset < poolCount; ++offset) {
+        const int candidate = (preferred + offset) % poolCount;
         if (fmEnd[static_cast<std::size_t>(candidate)] <= static_cast<std::int64_t>(note.startSample)) {
           chosen = candidate;
           break;
@@ -402,7 +427,7 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
       }
       if (chosen < 0) {
         chosen = 0;
-        for (int c = 1; c < 6; ++c) {
+        for (int c = 1; c < poolCount; ++c) {
           if (fmEnd[static_cast<std::size_t>(c)] < fmEnd[static_cast<std::size_t>(chosen)]) chosen = c;
         }
         const int owner = fmOwner[static_cast<std::size_t>(chosen)];
@@ -505,16 +530,24 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
     }
   }
 
-  // RF5C164 PCM image: every distinct source sample the RF5C notes use is
-  // placed at a 256-byte-aligned address (the start-address register carries
-  // only the high byte and 0xFF terminates a sample).  Samples are stored in
-  // the chip's own sign-magnitude byte format, not as signed 16-bit PCM.
+  // RF5C164 PCM image & optional dynamic 64 KiB RAM paging.
+  // Every distinct source sample is encoded into sign-magnitude bytes at a
+  // 256-byte-aligned offset in one VGM ROM data block (type 0x02), terminating
+  // at `loopEnd` when looped (so loopEnd is never overrun).  If the total bank
+  // exceeds 64 KiB, a 256-page RAM manager streams samples on demand via 0x68
+  // RAM writes right before each note-on, evicting inactive pages first.
   constexpr double kRf5cClock = 12500000.0;
   constexpr double kRf5cRate = kRf5cClock / 384.0;
-  std::array<std::uint8_t, 65536> rfRam{};
-  rfRam.fill(0xFF);
-  std::vector<std::uint32_t> rfRowAddress(bank.sourcePcm.size(), 0xFFFFFFFFu);
-  std::uint32_t rfCursor = 0;
+  struct RfRomSample {
+    std::uint32_t romOffset = 0;
+    std::uint32_t byteLen = 0;    // includes 0xFF terminator
+    std::uint32_t pages = 0;      // ceil(byteLen / 256)
+    std::uint32_t loopOffset = 0; // relative byte offset of loop start (or byteLen-1 for one-shot)
+    std::int32_t residentPage = -1;
+  };
+  std::vector<std::uint8_t> rfRomBlock;
+  std::vector<RfRomSample> rfSamples(bank.sourcePcm.size());
+  std::vector<bool> rfUsed(bank.sourcePcm.size(), false);
   bool hasRf5c = false;
   std::size_t rfSkipped = 0;
   for (OutNote& note : notes) {
@@ -525,34 +558,58 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
       continue;
     }
     const std::size_t row = static_cast<std::size_t>(note.row);
-    if (rfRowAddress[row] == 0xFFFFFFFFu) {
+    if (!rfUsed[row]) {
       const play::AkaoBank::SourcePcm& pcm = bank.sourcePcm[row];
       if (pcm.pcm.empty()) {
         note.voice = -1;
         ++rfSkipped;
         continue;
       }
-      const std::uint32_t aligned = (rfCursor + 255u) & ~255u;
-      if (aligned > 65535u || pcm.pcm.size() + 1u > 65536u - aligned) {
-        note.voice = -1;
-        ++rfSkipped;
-        continue;
-      }
-      rfRowAddress[row] = aligned;
-      for (std::size_t i = 0; i < pcm.pcm.size(); ++i) {
+      const std::size_t effectiveLen =
+          (pcm.looped && pcm.loopEnd > pcm.loopStart)
+              ? std::min<std::size_t>(pcm.loopEnd, pcm.pcm.size())
+              : pcm.pcm.size();
+      const std::size_t cappedLen = std::min<std::size_t>(effectiveLen, 65534u);
+      const std::uint32_t aligned =
+          static_cast<std::uint32_t>((rfRomBlock.size() + 255u) & ~255u);
+      rfRomBlock.resize(aligned + cappedLen + 1u, 0xFFu);
+      for (std::size_t i = 0; i < cappedLen; ++i) {
         const int value = pcm.pcm[i];
         int magnitude = std::abs(value) >> 8;
         magnitude = std::min(magnitude, value >= 0 ? 126 : 127);
-        rfRam[aligned + i] = static_cast<std::uint8_t>(value >= 0 ? (0x80 | magnitude) : magnitude);
+        rfRomBlock[aligned + i] = static_cast<std::uint8_t>(value >= 0 ? (0x80 | magnitude) : magnitude);
       }
-      rfRam[aligned + pcm.pcm.size()] = 0xFF;
-      rfCursor = aligned + static_cast<std::uint32_t>(pcm.pcm.size()) + 1u;
+      rfRomBlock[aligned + cappedLen] = 0xFFu;
+      const std::uint32_t totalBytes = static_cast<std::uint32_t>(cappedLen + 1u);
+      const std::uint32_t pages = (totalBytes + 255u) / 256u;
+      const std::uint32_t loopFrame =
+          pcm.looped ? std::min<std::uint32_t>(pcm.loopStart, static_cast<std::uint32_t>(cappedLen))
+                     : static_cast<std::uint32_t>(cappedLen);
+      rfSamples[row] = {aligned, totalBytes, pages, loopFrame, -1};
+      rfUsed[row] = true;
     }
     hasRf5c = true;
   }
+  const bool rfDynamicPaging = hasRf5c && rfRomBlock.size() > 65536u;
+  if (hasRf5c && !rfDynamicPaging) {
+    // Pad static <=64 KiB image to 64 KiB for exact single-shot bank 0 upload.
+    rfRomBlock.resize(65536u, 0xFFu);
+    for (std::size_t row = 0; row < rfSamples.size(); ++row) {
+      if (rfUsed[row]) rfSamples[row].residentPage = static_cast<std::int32_t>(rfSamples[row].romOffset >> 8);
+    }
+  }
+  // 256-page (64 KiB) RAM tracker for dynamic paging.
+  std::array<int, 256> rfPageOwner;
+  rfPageOwner.fill(-1);
+  std::array<int, 8> rfChannelRow;
+  std::array<std::uint64_t, 8> rfChannelEnd;
+  rfChannelRow.fill(-1);
+  rfChannelEnd.fill(0);
+  int rfDynamicLoads = 0;
+
   if (rfSkipped != 0) {
     result.diagnostics.push_back("VGM export: " + std::to_string(rfSkipped) +
-                                 " RF5C164 note(s) had no sample data or did not fit the 64 KiB PCM bank");
+                                 " RF5C164 note(s) had no sample data");
   }
 
   struct RfGate {
@@ -564,63 +621,170 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
   std::vector<RfGate> rfGates;
   VgmBody body;
   if (hasRf5c) {
-    body.addDataBlock(0x02, std::vector<std::uint8_t>(rfRam.begin(), rfRam.end()));
-    // Load the whole 64 KiB image into bank 0 while the master is disabled,
-    // then turn the master on.  Data blocks do not consume sample time.
-    body.add(0, -3000, std::vector<std::uint8_t>{0xB1, 0x07, 0x00});
-    body.add(0, -2990, std::vector<std::uint8_t>{0x68, 0x66, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                                                 0x00, 0x00, 0x01});
-    body.add(0, -2980, std::vector<std::uint8_t>{0xB1, 0x07, 0x80});
-    body.add(0, -2970, std::vector<std::uint8_t>{0xB1, 0x08, 0xFF});
+    body.addDataBlock(0x02, rfRomBlock);
+    if (!rfDynamicPaging) {
+      body.add(0, -3000, std::vector<std::uint8_t>{0xB1, 0x07, 0x00});
+      body.add(0, -2990, std::vector<std::uint8_t>{0x68, 0x66, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                                   0x00, 0x00, 0x01});
+      body.add(0, -2980, std::vector<std::uint8_t>{0xB1, 0x07, 0x80});
+      body.add(0, -2970, std::vector<std::uint8_t>{0xB1, 0x08, 0xFF});
+    } else {
+      body.add(0, -2980, std::vector<std::uint8_t>{0xB1, 0x07, 0x80});
+      body.add(0, -2970, std::vector<std::uint8_t>{0xB1, 0x08, 0xFF});
+    }
   }
-  // 32X PWM: rebuild the interleaved stereo DAC stream from the two source
-  // rows.  Each 2-byte command is a 12-bit duty value; left/right are selected
-  // by the stream's write-command nibble (2 = left, 3 = right), so the block
-  // is an alternating pair of little-endian 12-bit words.
+
+  // Compute preliminary song end & loop window BEFORE offline 32X PWM mixing.
+  std::uint64_t preTotalSamples = tempo.sampleAt(std::max<std::int32_t>(plan.lengthTicks, 1));
+  for (const OutNote& note : notes) preTotalSamples = std::max(preTotalSamples, note.endSample + 1);
+  const bool preLooped = plan.loop.kind != hub::HubLoopKind::None && plan.loop.endTick > plan.loop.startTick;
+  const std::uint64_t preLoopStartSample = preLooped ? tempo.sampleAt(plan.loop.startTick) : 0;
+  if (preLooped) preTotalSamples = std::max(preTotalSamples, tempo.sampleAt(plan.loop.endTick));
+
+  // 32X PWM stereo software downmixer: mix ALL PWM-assigned notes offline at
+  // 22,020 Hz honoring pitch (rootKey + tuneCents), loops, track volume/expr/pan,
+  // note velocity, and articulation ADSR envelopes into one stereo 12-bit PWM stream.
   constexpr double kPwmClock = 23011361.0;
-  constexpr int kPwmCycle = 1047;  // the Chaotix cycle register value (0xB2 port 1 = 0x417)
+  constexpr int kPwmCycle = 1047;  // Chaotix cycle register value (0xB2 port 1 = 0x417)
+  constexpr double kPwmRate = 22020.0;
   bool hasPwm = false;
-  std::uint64_t pwmStartSample = std::numeric_limits<std::uint64_t>::max();
   std::vector<std::uint8_t> pwmBlock;
-  double pwmRate = 22020.0;
+  int pwmMixedNotes = 0;
   {
-    int rows[2] = {-1, -1};
-    int pwmNoteCount = 0;
+    std::vector<const OutNote*> pwmNotes;
     for (const OutNote& note : notes) {
       if (note.kind != config::GenesisVoiceKind::Pwm) continue;
-      ++pwmNoteCount;
-      if (note.voice >= 0 && note.voice < 2) rows[note.voice] = note.row;
-      pwmStartSample = std::min(pwmStartSample, note.startSample);
+      if (note.row < 0 || static_cast<std::size_t>(note.row) >= bank.sourcePcm.size() ||
+          bank.sourcePcm[static_cast<std::size_t>(note.row)].pcm.empty()) {
+        ++result.skippedNotes;
+        continue;
+      }
+      pwmNotes.push_back(&note);
     }
-    // A converted / imported single-row PWM instrument is mono-compatible:
-    // feed the same source into both halves of the stereo PWM stream.  The VGM
-    // format carries one generated stereo stream, not two independent sample
-    // fetch channels, so this is the faithful export of a one-shot row.
-    if (pwmNoteCount > 0 && (rows[0] >= 0 || rows[1] >= 0)) {
-      if (rows[0] < 0) rows[0] = rows[1];
-      if (rows[1] < 0) rows[1] = rows[0];
-    }
-    if (pwmNoteCount > 0 && rows[0] >= 0 && rows[1] >= 0 &&
-        static_cast<std::size_t>(rows[0]) < bank.sourcePcm.size() &&
-        static_cast<std::size_t>(rows[1]) < bank.sourcePcm.size()) {
-      const play::AkaoBank::SourcePcm& left = bank.sourcePcm[static_cast<std::size_t>(rows[0])];
-      const play::AkaoBank::SourcePcm& right = bank.sourcePcm[static_cast<std::size_t>(rows[1])];
-      const std::size_t frames = std::min(left.pcm.size(), right.pcm.size());
-      if (frames > 0) {
-        pwmRate = left.sampleRate > 0 ? static_cast<double>(left.sampleRate) : pwmRate;
-        if (right.sampleRate > 0 && left.sampleRate == 0) pwmRate = static_cast<double>(right.sampleRate);
-        pwmBlock.resize(frames * 4);
+    if (!pwmNotes.empty()) {
+      const std::size_t totalFrames = static_cast<std::size_t>(
+          std::max<std::uint64_t>(1, static_cast<std::uint64_t>(
+                                         std::ceil(static_cast<double>(preTotalSamples) * kPwmRate / 44100.0))));
+      std::vector<float> mixL(totalFrames, 0.0f);
+      std::vector<float> mixR(totalFrames, 0.0f);
+      for (const OutNote* notePtr : pwmNotes) {
+        const OutNote& note = *notePtr;
+        const play::AkaoBank::SourcePcm& pcm = bank.sourcePcm[static_cast<std::size_t>(note.row)];
+        const GainState gain = gainAt(controls[note.trackIndex], note.startTick);
+        const double effective = gain.volume * gain.expression * note.velocity;
+        if (effective <= 0.0001) continue;
+        const double pan = std::clamp(gain.pan, -1.0, 1.0);
+        const double gL = effective * std::clamp(1.0 - pan, 0.0, 1.0);
+        const double gR = effective * std::clamp(1.0 + pan, 0.0, 1.0);
+        const double srcRate = pcm.sampleRate > 0 ? static_cast<double>(pcm.sampleRate) : kPwmRate;
+        const double root = static_cast<double>(pcm.rootKey >= 0 ? pcm.rootKey : 60);
+        const double step = (srcRate / kPwmRate) *
+                            std::pow(2.0, (note.pitch - root + static_cast<double>(pcm.tuneCents) / 100.0) / 12.0);
+        const bool looped = pcm.looped && pcm.pcm.size() > 1;
+        const std::uint32_t loopEnd =
+            pcm.loopEnd == 0 ? static_cast<std::uint32_t>(pcm.pcm.size())
+                             : std::min<std::uint32_t>(pcm.loopEnd, static_cast<std::uint32_t>(pcm.pcm.size()));
+        const std::uint32_t loopStart = std::min(pcm.loopStart, loopEnd > 0 ? loopEnd - 1 : 0);
+        const bool validLoop = looped && loopEnd > loopStart;
+        const double loopLen = validLoop ? static_cast<double>(loopEnd - loopStart) : 0.0;
+
+        // Articulation ADSR (optional; inactive on neutral/all-zero envelopes).
+        bool envActive = false;
+        int envStage = 0;
+        double envGain = 1.0;
+        double atkInc = 1.0, decMul = 1.0, susLvl = 1.0, susMul = 1.0, relMul = 0.0;
+        std::size_t relFrames = static_cast<std::size_t>(std::lround(0.015 * kPwmRate));
+        if (note.row >= 0 && static_cast<std::size_t>(note.row) < bank.articulations.size()) {
+          const auto& art = bank.articulations[static_cast<std::size_t>(note.row)];
+          bool anyAdsr = false;
+          for (std::uint8_t b : art.adsrFields) if (b != 0) { anyAdsr = true; break; }
+          if (anyAdsr) {
+            const play::PsxEnvelopeTimes env = play::measurePsxEnvelope(art.adsr, kPwmRate);
+            envActive = !env.attackHolds &&
+                        (env.attackSeconds > 0.002 || env.sustainLevel < 0.99 ||
+                         env.sustainDecaySeconds > 0.001);
+            if (envActive) {
+              susLvl = std::clamp(env.sustainLevel, 0.0, 1.0);
+              if (env.attackSeconds > 0.002) {
+                envStage = 0;
+                envGain = 0.0;
+                atkInc = 1.0 / std::max(1.0, env.attackSeconds * kPwmRate);
+              } else if (susLvl < 0.99 && env.decaySeconds > 0.002) {
+                envStage = 1;
+                envGain = 1.0;
+              } else {
+                envStage = 2;
+                envGain = susLvl < 0.99 ? susLvl : 1.0;
+              }
+              decMul = env.decaySeconds > 0.0005 ? std::exp(-6.907755 / (env.decaySeconds * kPwmRate)) : 0.0;
+              susMul = env.sustainDecaySeconds > 0.001 ? std::exp(-6.907755 / (env.sustainDecaySeconds * kPwmRate)) : 1.0;
+              const double relSec = env.releaseHolds ? 0.05 : std::max(0.005, env.releaseSeconds);
+              relMul = std::exp(-6.907755 / (relSec * kPwmRate));
+              relFrames = static_cast<std::size_t>(std::min<double>(kPwmRate * 2.0, std::ceil(relSec * kPwmRate)));
+            }
+          }
+        }
+        if (!envActive) relMul = std::exp(-6.907755 / std::max(1.0, static_cast<double>(relFrames)));
+
+        const std::size_t fStart = std::min(totalFrames, static_cast<std::size_t>(
+            std::llround(static_cast<double>(note.startSample) * kPwmRate / 44100.0)));
+        const std::size_t fNoteEnd = std::min(totalFrames, static_cast<std::size_t>(
+            std::llround(static_cast<double>(note.endSample) * kPwmRate / 44100.0)));
+        const std::size_t fLimit = std::min(totalFrames, fNoteEnd + relFrames);
+        double pos = 0.0;
+        for (std::size_t f = fStart; f < fLimit; ++f) {
+          if (pos >= static_cast<double>(pcm.pcm.size())) break;
+          const std::size_t i0 = static_cast<std::size_t>(pos);
+          const std::size_t i1 = std::min(pcm.pcm.size() - 1, i0 + 1);
+          const double frac = pos - static_cast<double>(i0);
+          const double sample =
+              (static_cast<double>(pcm.pcm[i0]) * (1.0 - frac) +
+               static_cast<double>(pcm.pcm[i1]) * frac) /
+              32768.0;
+          if (f >= fNoteEnd) envStage = 3;
+          if (envActive) {
+            switch (envStage) {
+              case 0:
+                envGain += atkInc;
+                if (envGain >= 1.0) { envGain = 1.0; envStage = susLvl < 0.99 ? 1 : 2; }
+                break;
+              case 1:
+                envGain = susLvl + (envGain - susLvl) * decMul;
+                if (envGain <= susLvl + 1.0e-4) { envGain = susLvl; envStage = 2; }
+                break;
+              case 2:
+                envGain *= susMul;
+                break;
+              default:
+                envGain *= relMul;
+                break;
+            }
+          } else if (f >= fNoteEnd) {
+            envGain *= relMul;
+          }
+          if (f >= fNoteEnd && envGain < 1.0e-4) break;
+          const double v = sample * envGain * 0.55;
+          mixL[f] += static_cast<float>(v * gL);
+          mixR[f] += static_cast<float>(v * gR);
+          pos += step;
+          if (validLoop && pos >= static_cast<double>(loopEnd)) {
+            pos = static_cast<double>(loopStart) + std::fmod(pos - static_cast<double>(loopStart), loopLen);
+          }
+        }
+        ++pwmMixedNotes;
+      }
+      if (pwmMixedNotes > 0) {
+        pwmBlock.resize(totalFrames * 4u);
         const double offset = static_cast<double>((kPwmCycle >> 1) + 1);
-        const auto toDuty = [offset](std::int16_t sample) -> std::uint16_t {
-          // Inverse of the importer's quarter-full-scale centring: preserve at
-          // least the full source swing even when a caller had a different gain.
-          const double value = offset + static_cast<double>(sample) * (offset * 4.0 / 32767.0);
-          return static_cast<std::uint16_t>(
-              std::clamp<long>(std::lround(value), 0, kPwmCycle) & 0x0FFFL);
+        const auto toDuty = [offset](float s) -> std::uint16_t {
+          // Gentle soft-clip above linear range so heavy polyphony stays clean.
+          const double shaped = std::abs(s) > 0.85f ? std::tanh(static_cast<double>(s)) : static_cast<double>(s);
+          const double val = offset + shaped * (static_cast<double>(kPwmCycle) * 0.48);
+          return static_cast<std::uint16_t>(std::clamp<long>(std::lround(val), 0, kPwmCycle) & 0x0FFFL);
         };
-        for (std::size_t i = 0; i < frames; ++i) {
-          const std::uint16_t l = toDuty(left.pcm[i]);
-          const std::uint16_t r = toDuty(right.pcm[i]);
+        for (std::size_t i = 0; i < totalFrames; ++i) {
+          const std::uint16_t l = toDuty(mixL[i]);
+          const std::uint16_t r = toDuty(mixR[i]);
           pwmBlock[i * 4 + 0] = static_cast<std::uint8_t>(l & 0xFFu);
           pwmBlock[i * 4 + 1] = static_cast<std::uint8_t>((l >> 8) & 0x0Fu);
           pwmBlock[i * 4 + 2] = static_cast<std::uint8_t>(r & 0xFFu);
@@ -629,28 +793,18 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
         hasPwm = true;
       }
     }
-    if (pwmNoteCount > 0 && !hasPwm) {
-      result.skippedNotes += pwmNoteCount;
-      result.diagnostics.push_back("VGM export: " + std::to_string(pwmNoteCount) +
-                                   " 32X PWM note(s) had no paired left/right source PCM");
-    }
   }
   if (hasPwm) {
     body.addDataBlock(0x03, pwmBlock);
-    const std::uint64_t at = pwmStartSample == std::numeric_limits<std::uint64_t>::max() ? 0
-                                                                                         : pwmStartSample;
-    // Control (PWM interval/control) and cycle registers, then the two DAC
-    // streams with the observed Chaotix write commands (2=left, 3=right).
-    body.add(at, -4005, std::vector<std::uint8_t>{0xB2, 0x01, 0x00});
-    body.add(at, -4004, std::vector<std::uint8_t>{0xB2, 0x14, 0x17});
-    body.add(at, -4000, std::vector<std::uint8_t>{0x90, 0x00, 0x11, 0x00, 0x02});
-    body.add(at, -3999, std::vector<std::uint8_t>{0x91, 0x00, 0x03, 0x02, 0x00});
-    body.add(at, -3998, std::vector<std::uint8_t>{0x90, 0x01, 0x11, 0x00, 0x03});
-    body.add(at, -3997, std::vector<std::uint8_t>{0x91, 0x01, 0x03, 0x02, 0x01});
-    const std::uint32_t rate = static_cast<std::uint32_t>(
-        std::max(1L, std::lround(pwmRate)));
+    body.add(0, -4005, std::vector<std::uint8_t>{0xB2, 0x01, 0x00});
+    body.add(0, -4004, std::vector<std::uint8_t>{0xB2, 0x14, 0x17});
+    body.add(0, -4000, std::vector<std::uint8_t>{0x90, 0x00, 0x11, 0x00, 0x02});
+    body.add(0, -3999, std::vector<std::uint8_t>{0x91, 0x00, 0x03, 0x02, 0x00});
+    body.add(0, -3998, std::vector<std::uint8_t>{0x90, 0x01, 0x11, 0x00, 0x03});
+    body.add(0, -3997, std::vector<std::uint8_t>{0x91, 0x01, 0x03, 0x02, 0x01});
+    const std::uint32_t rate = static_cast<std::uint32_t>(std::lround(kPwmRate));
     for (int stream = 0; stream < 2; ++stream) {
-      body.add(at, -3990 + stream,
+      body.add(0, -3990 + stream,
                std::vector<std::uint8_t>{0x92, static_cast<std::uint8_t>(stream),
                                         static_cast<std::uint8_t>(rate & 0xFFu),
                                         static_cast<std::uint8_t>((rate >> 8) & 0xFFu),
@@ -658,13 +812,25 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
                                         static_cast<std::uint8_t>((rate >> 24) & 0xFFu)});
     }
     for (int stream = 0; stream < 2; ++stream) {
-      body.add(at, -3980 + stream,
+      body.add(0, -3980 + stream,
                std::vector<std::uint8_t>{0x93, static_cast<std::uint8_t>(stream), 0x00, 0x00, 0x00,
                                          0x00, 0x03, 0x00, 0x00, 0x00, 0x00});
     }
-    if (plan.loop.kind != hub::HubLoopKind::None && plan.loop.endTick > plan.loop.startTick) {
-      result.diagnostics.push_back("VGM export: 32X PWM stream is started once before the loop point; "
-                                   "it is not re-armed when the VGM loops");
+    // Loop re-arm: restart both PWM streams at the exact loop-point byte offset.
+    if (preLooped && preLoopStartSample > 0) {
+      const std::uint32_t loopFrame = static_cast<std::uint32_t>(
+          std::llround(static_cast<double>(preLoopStartSample) * kPwmRate / 44100.0));
+      const std::uint32_t loopByte = std::min<std::uint32_t>(
+          loopFrame * 4u, static_cast<std::uint32_t>(pwmBlock.size() > 4 ? pwmBlock.size() - 4 : 0));
+      for (int stream = 0; stream < 2; ++stream) {
+        body.add(preLoopStartSample, -150 + stream,
+                 std::vector<std::uint8_t>{0x93, static_cast<std::uint8_t>(stream),
+                                           static_cast<std::uint8_t>(loopByte & 0xFFu),
+                                           static_cast<std::uint8_t>((loopByte >> 8) & 0xFFu),
+                                           static_cast<std::uint8_t>((loopByte >> 16) & 0xFFu),
+                                           static_cast<std::uint8_t>((loopByte >> 24) & 0xFFu),
+                                           0x03, 0x00, 0x00, 0x00, 0x00});
+      }
     }
   }
   std::size_t rfGateSerial = 0;
@@ -781,15 +947,17 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
     } else if (note.kind == config::GenesisVoiceKind::Rf5c164) {
       if (note.voice < 0 || note.row < 0 ||
           static_cast<std::size_t>(note.row) >= bank.sourcePcm.size() ||
-          rfRowAddress[static_cast<std::size_t>(note.row)] == 0xFFFFFFFFu) {
+          !rfUsed[static_cast<std::size_t>(note.row)]) {
         continue;
       }
+      const std::size_t row = static_cast<std::size_t>(note.row);
       const int channel = std::clamp(note.voice, 0, 7);
-      const play::AkaoBank::SourcePcm& pcm = bank.sourcePcm[static_cast<std::size_t>(note.row)];
+      const play::AkaoBank::SourcePcm& pcm = bank.sourcePcm[row];
       const int rootKey = pcm.rootKey >= 0 ? pcm.rootKey : 69;
       const double sourceRatio = pcm.sampleRate > 0 ? static_cast<double>(pcm.sampleRate) / kRf5cRate : 1.0;
       const double stepValue =
-          2048.0 * sourceRatio * std::pow(2.0, (note.pitch - static_cast<double>(rootKey)) / 12.0);
+          2048.0 * sourceRatio *
+          std::pow(2.0, (note.pitch - static_cast<double>(rootKey) + static_cast<double>(pcm.tuneCents) / 100.0) / 12.0);
       if (!std::isfinite(stepValue) || stepValue < 1.0 || stepValue > 65535.0) {
         ++rfBadStep;
         continue;
@@ -797,11 +965,65 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
       const GainState gain = gainAt(controls[note.trackIndex], note.startTick);
       const double effective = gain.volume * gain.expression * note.velocity;
       if (effective <= 0.0001) continue;
-      const std::uint32_t address = rfRowAddress[static_cast<std::size_t>(note.row)];
-      const std::uint32_t loopFrame = std::min<std::uint32_t>(
-          pcm.loopStart, static_cast<std::uint32_t>(pcm.pcm.size()));
-      const std::uint16_t loopAddress =
-          static_cast<std::uint16_t>(address + (pcm.looped ? loopFrame : pcm.pcm.size()));
+
+      RfRomSample& sampleInfo = rfSamples[row];
+      if (rfDynamicPaging && sampleInfo.residentPage < 0) {
+        // Find a contiguous run of `sampleInfo.pages` preferring pages whose owner is inactive.
+        const int need = static_cast<int>(std::min<std::uint32_t>(sampleInfo.pages, 256u));
+        int bestStart = 0;
+        int bestActive = 1000;
+        for (int start = 0; start <= 256 - need; ++start) {
+          int activeCount = 0;
+          for (int p = start; p < start + need; ++p) {
+            const int owner = rfPageOwner[static_cast<std::size_t>(p)];
+            if (owner < 0) continue;
+            for (int c = 0; c < 8; ++c) {
+              if (rfChannelRow[static_cast<std::size_t>(c)] == owner &&
+                  rfChannelEnd[static_cast<std::size_t>(c)] > note.startSample) {
+                ++activeCount;
+                break;
+              }
+            }
+          }
+          if (activeCount < bestActive) {
+            bestActive = activeCount;
+            bestStart = start;
+            if (activeCount == 0) break;
+          }
+        }
+        // Evict previous residents overlapping [bestStart, bestStart + need).
+        for (int p = bestStart; p < bestStart + need; ++p) {
+          const int owner = rfPageOwner[static_cast<std::size_t>(p)];
+          if (owner >= 0 && owner < static_cast<int>(rfSamples.size())) {
+            rfSamples[static_cast<std::size_t>(owner)].residentPage = -1;
+          }
+        }
+        sampleInfo.residentPage = bestStart;
+        for (int p = bestStart; p < bestStart + need; ++p) {
+          rfPageOwner[static_cast<std::size_t>(p)] = static_cast<int>(row);
+        }
+        const std::uint32_t srcOff = sampleInfo.romOffset;
+        const std::uint32_t dstOff = static_cast<std::uint32_t>(bestStart) << 8;
+        const std::uint32_t len = sampleInfo.byteLen;
+        body.add(note.startSample, -26, std::vector<std::uint8_t>{0xB1, 0x07, 0x80});
+        body.add(note.startSample, -25,
+                 std::vector<std::uint8_t>{0x68, 0x66, 0x02,
+                                           static_cast<std::uint8_t>(srcOff & 0xFFu),
+                                           static_cast<std::uint8_t>((srcOff >> 8) & 0xFFu),
+                                           static_cast<std::uint8_t>((srcOff >> 16) & 0xFFu),
+                                           static_cast<std::uint8_t>(dstOff & 0xFFu),
+                                           static_cast<std::uint8_t>((dstOff >> 8) & 0xFFu),
+                                           static_cast<std::uint8_t>((dstOff >> 16) & 0xFFu),
+                                           static_cast<std::uint8_t>(len & 0xFFu),
+                                           static_cast<std::uint8_t>((len >> 8) & 0xFFu),
+                                           static_cast<std::uint8_t>((len >> 16) & 0xFFu)});
+        ++rfDynamicLoads;
+      }
+      const std::uint32_t address = static_cast<std::uint32_t>(sampleInfo.residentPage) << 8;
+      const std::uint16_t loopAddress = static_cast<std::uint16_t>(address + sampleInfo.loopOffset);
+      rfChannelRow[static_cast<std::size_t>(channel)] = static_cast<int>(row);
+      rfChannelEnd[static_cast<std::size_t>(channel)] = note.endSample;
+
       const std::uint16_t step = static_cast<std::uint16_t>(std::lround(stepValue));
       const double pan = std::clamp(gain.pan, -1.0, 1.0);
       const int left = pan <= 0.0 ? 15 : static_cast<int>(std::lround(15.0 * (1.0 - pan)));
@@ -824,7 +1046,7 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
       rfGates.push_back({note.endSample, channel, false, rfGateSerial++});
       ++result.rf5c164Notes;
     } else if (note.kind == config::GenesisVoiceKind::Pwm) {
-      if (hasPwm && note.voice >= 0 && note.voice < 2) ++result.pwmNotes;
+      if (hasPwm) ++result.pwmNotes;
     } else if (note.kind == config::GenesisVoiceKind::Dac) {
       const int row = note.row;
       if (row < 0 || static_cast<std::size_t>(row) >= bank.sourcePcm.size() ||
@@ -835,10 +1057,9 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
       }
       const play::AkaoBank::SourcePcm& pcm = bank.sourcePcm[static_cast<std::size_t>(row)];
       const double rate = pcm.sampleRate > 0 ? static_cast<double>(pcm.sampleRate) : 44100.0;
-      // The importer's Dac row is original 8-bit DAC data (value-128)*256.
-      // Reverse that to the register byte and feed it on a 44.1 kHz VGM grid.
-      // 0x2B bit7 enables the channel-6 DAC; 0x2A is the sample register.
-      body.addYm(note.startSample, -20, 0, 0x2B, 0x80);
+      // 0x2B enable/disable is emitted once per merged DAC interval below so
+      // back-to-back or overlapping DAC clips never glitch 0x2B off mid-hit.
+      std::uint64_t clipEnd = note.startSample + 1;
       for (std::size_t i = 0; i < pcm.pcm.size(); ++i) {
         const std::uint64_t at = note.startSample + static_cast<std::uint64_t>(
             std::llround(static_cast<double>(i) * 44100.0 / rate));
@@ -846,10 +1067,31 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
             static_cast<int>(std::lround(static_cast<double>(pcm.pcm[i]) / 256.0)) + 128, 0, 255);
         body.addYm(at, 4000 + static_cast<int>(i & 0x0FFFFFFF), 0, 0x2A,
                    static_cast<std::uint8_t>(value));
-        dacMaxSample = std::max(dacMaxSample, at + 1);
+        clipEnd = std::max(clipEnd, at + 1);
       }
+      dacMaxSample = std::max(dacMaxSample, clipEnd + 1);
       ++result.dacNotes;
     }
+  }
+  if (!dacIntervals.empty()) {
+    std::sort(dacIntervals.begin(), dacIntervals.end());
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
+    for (const auto& iv : dacIntervals) {
+      if (merged.empty() || iv.first > merged.back().second) {
+        merged.push_back(iv);
+      } else {
+        merged.back().second = std::max(merged.back().second, iv.second);
+      }
+    }
+    for (const auto& iv : merged) {
+      body.addYm(iv.first, -20, 0, 0x2B, 0x80);
+      body.addYm(iv.second, 4001, 0, 0x2B, 0x00);
+    }
+  }
+  if (rfDynamicLoads > 0) {
+    result.diagnostics.push_back("VGM export: RF5C164 bank exceeded 64 KiB (" +
+                                 std::to_string(rfRomBlock.size()) + " B); emitted " +
+                                 std::to_string(rfDynamicLoads) + " dynamic RAM load(s)");
   }
   if (rfBadStep != 0) {
     result.diagnostics.push_back("VGM export: " + std::to_string(rfBadStep) +

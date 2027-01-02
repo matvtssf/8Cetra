@@ -547,6 +547,7 @@ driver.title.it = インパルス・トラッカー (IT2)
 driver.title.genesis = セガ メガドライブ
 driver.title.segacd = セガCD
 driver.title.genesis32x = セガ32X
+driver.title.segacd32x = セガCD + 32X
 #. Radical Dreamers (2026-10-24, docs/137): AKAO SNES V4 の BSGAME マイナーバージョンです。スクウェアの
 #. サテラビュー系タイトル共通のプロファイル (ドライバー、ARAM ベース $2424、DT の vcmd 長テーブル、BS イベント
 #. マップ) を持ち、専用の入力リーダーと専用の .spc ライターを持ちます。RD セッションの出力先は `rd` で、
@@ -3008,10 +3009,11 @@ smp2fm.target = 出力先ハードウェア
 smp2fm.source.title = 変換元サンプル
 smp2fm.source.col.name = サンプル
 smp2fm.source.col.info = 長さ
-smp2fm.source.col.dac = DAC
+smp2fm.source.col.dac = 割当
 smp2fm.source.hint = 解析するサンプルを選択してください。FM フィットはルートキーと読み込み済みバンクの PCM を使用します。
 smp2fm.source.search = サンプルを検索...
-smp2fm.source.dac.hint = このサンプルを FM ではなく DAC サンプルとして扱います。
+smp2fm.source.dac.hint = クリックしてこのサンプルの出力先を切り替えます (FM / YM DAC / Sega CD / 32X PWM)。
+smp2fm.source.route.hint = クリックして出力チップを切り替えます: FM / YM DAC / Sega CD RF5C164 / 32X PWM。
 smp2fm.source.empty = PCM サンプルが読み込まれていません。先に曲または WAV サンプルを開いてください。
 smp2fm.source.meta = {frames} フレーム  |  {rate} Hz  |  ルート MIDI {key}  |  {seconds}
 smp2fm.analysis.waiting = サンプルを選択すると、音程・エンベロープ・倍音を解析します。

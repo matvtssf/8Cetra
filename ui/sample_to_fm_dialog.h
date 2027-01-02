@@ -128,9 +128,11 @@ class SampleToFmDialog : public QDialog {
     std::array<std::uint8_t, 8> adsrFields{0, 15, 15, 0x7F, 8, 0, 0, 0};
     bool hasAdsr = false;
     bool decodedFromBank = false;
-    // TRUE = Auto Convert All (and the method editor) treat this row as a DAC sample instead of
-    // rebuilding it as FM.
+    // Per-row conversion routing: FM rebuild or DAC copy to YM DAC / Sega CD / 32X PWM.
     bool dac = false;
+    akseq::codec::genesis::SampleToFmMode mode = akseq::codec::genesis::SampleToFmMode::FmRebuild;
+    akseq::codec::genesis::SampleToFmDestination destination =
+        akseq::codec::genesis::SampleToFmDestination::Ym2612Dac;
     bool usable = false;
   };
 

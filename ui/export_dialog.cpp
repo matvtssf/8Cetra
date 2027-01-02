@@ -94,7 +94,8 @@ bool driverWritesVgm(const QString& driverId) {
   if (driverId.isEmpty()) return false;
   const akseq::driver::OutputDriver* driver = akseq::driver::outputDriverById(driverId.toStdString());
   return driver != nullptr &&
-         (driver->id() == "genesis" || driver->id() == "segacd" || driver->id() == "genesis32x");
+         (driver->id() == "genesis" || driver->id() == "segacd" || driver->id() == "genesis32x" ||
+          driver->id() == "segacd32x");
 }
 
 // THE OTHER TWO NON-PSF NATIVE FORMATS, named by the writer that actually produces them: FFX emits a

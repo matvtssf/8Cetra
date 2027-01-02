@@ -58,7 +58,8 @@ std::optional<int> psxArticulationId(const std::string& id) {
 }
 
 bool isGenesisSourceDriver(std::string_view sourceDriver) noexcept {
-  return sourceDriver == "genesis" || sourceDriver == "genesis32x" || sourceDriver == "segacd";
+  return sourceDriver == "genesis" || sourceDriver == "genesis32x" || sourceDriver == "segacd" ||
+         sourceDriver == "segacd32x";
 }
 
 bool usesLinearHardwareGain(std::string_view sourceDriver) noexcept {

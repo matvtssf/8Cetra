@@ -613,6 +613,7 @@ constexpr Methods kGenesisMethods{
 constexpr DriverInstrumentProfile kGenesis = makeProfile("genesis", false, kGenesisMethods, kGenesisMethods);
 constexpr DriverInstrumentProfile kSegaCd = makeProfile("segacd", false, kGenesisMethods, kGenesisMethods);
 constexpr DriverInstrumentProfile kGenesis32x = makeProfile("genesis32x", false, kGenesisMethods, kGenesisMethods);
+constexpr DriverInstrumentProfile kSegaCd32x = makeProfile("segacd32x", false, kGenesisMethods, kGenesisMethods);
 
 // ---- NINTENDO 64: EAD AUDIOSEQ / MUSIC MACRO LANGUAGE (2026-11-08, docs/165-170) --------------------
 //
@@ -714,7 +715,7 @@ constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf
                                                  kXgPsx,  kFftPsx, kPe,     kFfx,    kCtDs,   kFf3Ds,  kFf4Ds,
                                                  kNds,    kN64,     kMusyx,  kActraiser, kActraiser2, kSmw,
                                                  kAlttp,  kKonamiNinSpc, kSmas,    kSuperMetroid, kSd2, kSd3,    kSmrpg,  kLufia1, kLufia2, kIt,
-                                                 kGc,     kGenesis, kSegaCd,      kGenesis32x};
+                                                 kGc,     kGenesis, kSegaCd,      kGenesis32x, kSegaCd32x};
 
 constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexcept {
   for (const DriverInstrumentProfile& profile : kProfiles) {

@@ -1,8 +1,11 @@
 #include "akseq/codec/genesis/tfi.h"
 #include "akseq/codec/genesis/vgm.h"
+#include "akseq/codec/genesis/genesis_export.h"
 #include "akseq/codec/genesis/genesis_import.h"
+#include "akseq/play/genesis_renderer.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -236,6 +239,175 @@ void testFastPitchWritesBecomeSlides() {
   check(notes == 1, "fast modulation does not expand one held note into a run of new attacks");
 }
 
+void testCombinedMultiChipVgmAndRenderer() {
+  using namespace akseq::codec::genesis;
+  using namespace akseq::config;
+  using namespace akseq::play;
+
+  AkaoBank bank;
+  auto addRow = [&](GenesisVoiceKind kind, int sourceCh) -> std::size_t {
+    AkaoArticulation art;
+    art.unityKey = 60;
+    art.storedRateHz = 32000;
+    art.adsrFields = {0, 15, 15, 0x7F, 8, 0, 0, 0};
+    art.adsr = adsrFromFields(art.adsrFields.data());
+    bank.articulations.push_back(art);
+    GenesisPatch gp;
+    gp.kind = kind;
+    gp.sourceChannel = sourceCh;
+    if (kind == GenesisVoiceKind::Fm) {
+      gp.hasFm = true;
+      gp.fm.algorithm = 4;
+      gp.fm.feedback = 3;
+      for (auto& op : gp.fm.operators) {
+        op.mul = 1;
+        op.totalLevel = 0;
+        op.attackRate = 31;
+        op.releaseRate = 12;
+      }
+    }
+    bank.genesisPatches.push_back(gp);
+    bank.sourcePcm.emplace_back();
+    const std::size_t row = bank.articulations.size() - 1;
+    bank.programMap.push_back(static_cast<std::int32_t>(row));
+    return row;
+  };
+  auto fillSine = [](AkaoBank::SourcePcm& sp, std::size_t len, unsigned rate, double hz, int root,
+                     bool looped, std::uint32_t ls, std::uint32_t le) {
+    sp.pcm.resize(len);
+    sp.sampleRate = rate;
+    sp.rootKey = root;
+    sp.looped = looped;
+    sp.loopStart = ls;
+    sp.loopEnd = le;
+    for (std::size_t i = 0; i < len; ++i) {
+      sp.pcm[i] = static_cast<std::int16_t>(
+          std::lround(std::sin(2.0 * 3.14159265358979323846 * hz * i / rate) * 20000.0));
+    }
+  };
+
+  const std::size_t rowFm = addRow(GenesisVoiceKind::Fm, 0);
+  const std::size_t rowPsg = addRow(GenesisVoiceKind::PsgTone, 0);
+  const std::size_t rowDac = addRow(GenesisVoiceKind::Dac, 5);
+  fillSine(bank.sourcePcm[rowDac], 4000, 22050, 180.0, 60, false, 0, 0);
+
+  // Two large RF5C164 samples totaling > 64 KiB to exercise dynamic 0x68 RAM paging + loopEnd.
+  const std::size_t rowRfA = addRow(GenesisVoiceKind::Rf5c164, -1);
+  fillSine(bank.sourcePcm[rowRfA], 40000, 32552, 261.63, 60, true, 1000, 38000);
+  const std::size_t rowRfB = addRow(GenesisVoiceKind::Rf5c164, -1);
+  fillSine(bank.sourcePcm[rowRfB], 40000, 32552, 329.63, 60, true, 2000, 36000);
+
+  // PWM sample played polyphonically across two panned/pitched tracks.
+  const std::size_t rowPwm = addRow(GenesisVoiceKind::Pwm, -1);
+  fillSine(bank.sourcePcm[rowPwm], 6000, 22020, 440.0, 69, true, 500, 4500);
+
+  HubSchedule plan;
+  plan.ticksPerQuarter = 48;
+  plan.lengthTicks = 96;
+  plan.loop.kind = akseq::hub::HubLoopKind::Infinite;
+  plan.loop.startTick = 24;
+  plan.loop.endTick = 96;
+  plan.tempoMap.push_back({0, 120.0});
+
+  auto addTrackNote = [&](int id, int prog, int start, int dur, double pitch, double pan) {
+    ScheduleTrack tr;
+    tr.id = id;
+    ScheduleNote n;
+    n.track = id;
+    n.program = prog;
+    n.startTick = start;
+    n.durationTicks = dur;
+    n.pitch = pitch;
+    n.velocity = 1.0;
+    tr.notes.push_back(n);
+    akseq::hub::HubControlPoint cp;
+    cp.tick = 0;
+    cp.param = akseq::hub::HubLevelParam::Pan;
+    cp.value = pan;
+    tr.controls.push_back(cp);
+    plan.tracks.push_back(tr);
+  };
+
+  addTrackNote(1, static_cast<int>(rowFm), 0, 72, 60.0, 0.0);
+  addTrackNote(2, static_cast<int>(rowPsg), 0, 48, 72.0, 0.0);
+  addTrackNote(3, static_cast<int>(rowDac), 0, 18, 60.0, 0.0);
+  addTrackNote(4, static_cast<int>(rowRfA), 0, 36, 60.0, -0.5);
+  addTrackNote(5, static_cast<int>(rowRfB), 48, 36, 64.0, 0.5);
+  addTrackNote(6, static_cast<int>(rowPwm), 0, 80, 60.0, -1.0);
+  addTrackNote(7, static_cast<int>(rowPwm), 24, 60, 72.0, 1.0);
+
+  const auto exported = exportGenesisVgm(plan, bank);
+  check(exported.ok(), "combined multi-chip VGM exports: " + exported.error.detail);
+  if (!exported.ok()) return;
+  check(exported.value.fmNotes == 1 && exported.value.psgNotes == 1 &&
+            exported.value.dacNotes == 1 && exported.value.rf5c164Notes == 2 &&
+            exported.value.pwmNotes == 2,
+        "combined VGM counts every chip's notes (FM+PSG+DAC+RF5C164+PWM)");
+
+  // Verify VGM header declares all 4 chips, >64KiB RF5C164 ROM block, PWM block,
+  // dynamic 0x68 RAM writes, 0x2B enable+disable toggle, and PWM loop re-arm.
+  std::string parseError;
+  const auto parsed = parseVgm(exported.value.bytes, &parseError);
+  check(parsed.has_value(), "combined multi-chip VGM parses back: " + parseError);
+  if (parsed.has_value()) {
+    check(parsed->header.hasYm2612() && parsed->header.hasSn76489() &&
+              parsed->header.rf5c164Clock == 12500000 && parsed->header.pwmClock == 23011361,
+          "combined VGM declares YM2612, SN76489, RF5C164 and 32X PWM clocks");
+    bool hasLargeRf = false;
+    bool hasPwmBlock = false;
+    for (const auto& b : parsed->blocks) {
+      if (b.type == 2 && b.size > 65536u) hasLargeRf = true;
+      if (b.type == 3 && b.size > 16000u) hasPwmBlock = true;
+    }
+    check(hasLargeRf, "RF5C164 data block exceeds 64 KiB for dynamic RAM paging");
+    check(hasPwmBlock, "32X PWM data block contains full stereo downmixed stream");
+    bool sawDacOn = false;
+    bool sawDacOff = false;
+    for (const auto& w : parsed->writes) {
+      if (w.kind == VgmWriteKind::Ym2612 && w.port == 0 && w.reg == 0x2B) {
+        if (w.value == 0x80) sawDacOn = true;
+        if (w.value == 0x00) sawDacOff = true;
+      }
+    }
+    check(sawDacOn && sawDacOff, "YM2612 DAC toggles 0x2B on (0x80) and back off (0x00) for FM6");
+    int pwmStarts = 0;
+    for (const auto& sc : parsed->streamCommands) {
+      if (sc.command == 0x93) ++pwmStarts;
+    }
+    check(pwmStarts >= 4, "32X PWM emits initial start + loop-point re-arm (count=" +
+                              std::to_string(pwmStarts) + ")");
+  }
+
+  // Verify 0x68 RAM write commands exist (>= 2 dynamic loads).
+  std::size_t ramWriteCmds = 0;
+  for (std::size_t i = 0x100; i + 11 < exported.value.bytes.size(); ++i) {
+    if (exported.value.bytes[i] == 0x68 && exported.value.bytes[i + 1] == 0x66 &&
+        exported.value.bytes[i + 2] == 0x02) {
+      ++ramWriteCmds;
+      i += 11;
+    }
+  }
+  check(ramWriteCmds >= 2, "dynamic RF5C164 paging emits multiple 0x68 RAM loads (count=" +
+                               std::to_string(ramWriteCmds) + ")");
+
+  // Verify GenesisRenderer with "segacd32x" exposes all 22 VU cells and renders audio.
+  GenesisRendererConfig cfg;
+  cfg.sampleRate = 44100;
+  cfg.oversample = 2;
+  cfg.targetDriver = "segacd32x";
+  GenesisRenderer renderer(cfg, bank);
+  std::string rerr;
+  check(renderer.configureFromPlan(plan, &rerr), "segacd32x GenesisRenderer configures: " + rerr);
+  check(renderer.voiceCapacity() == 22, "segacd32x GenesisRenderer exposes 22 VU cells");
+  std::vector<float> left(4096, 0.0f), right(4096, 0.0f);
+  renderer.render(left.data(), right.data(), left.size());
+  float peak = 0.0f;
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    peak = std::max(peak, std::max(std::abs(left[i]), std::abs(right[i])));
+  }
+  check(peak > 0.05f, "segacd32x GenesisRenderer renders combined FM+PSG+DAC+RF5C164+PWM audio");
+}
+
 }  // namespace
 
 int main() {
@@ -243,6 +415,7 @@ int main() {
   testMinimalVgm();
   testDacStreamKeepsExactTiming();
   testFastPitchWritesBecomeSlides();
+  testCombinedMultiChipVgmAndRenderer();
   testFixtures();
   if (failures != 0) {
     std::cerr << failures << " genesis VGM/TFI check(s) failed\n";

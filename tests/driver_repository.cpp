@@ -121,7 +121,7 @@ int main() {
   }
   for (const char* id : {"ff7", "ff8", "ff9", "ff4", "ff5", "ff6", "ct", "rd", "ffx", "actraiser",
                          "actraiser2", "smw", "sd2", "sd3", "smrpg", "lufia1", "lufia2", "it", "n64",
-                         "genesis", "segacd", "genesis32x"}) {
+                         "genesis", "segacd", "genesis32x", "segacd32x"}) {
     const std::string label = std::string("driverIsReadOnly(") + id + ") is false";
     check(!akseq::driver::driverIsReadOnly(id), label.c_str());
   }

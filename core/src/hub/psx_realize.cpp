@@ -861,7 +861,8 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
 
       const bool genesisSource = (options.sourceDriverId == "genesis" ||
                                   options.sourceDriverId == "genesis32x" ||
-                                  options.sourceDriverId == "segacd");
+                                  options.sourceDriverId == "segacd" ||
+                                  options.sourceDriverId == "segacd32x");
       bool hasActiveAdsr = false;
       std::array<std::uint8_t, 8> activeFields{};
       int lastProgArt = -1;

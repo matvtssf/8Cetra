@@ -11230,7 +11230,8 @@ bool MainWindow::exportMidiSf2Pair(const QString& midiPath, const QString& sf2Pa
   // on their own articulation, so the key can never pick the wrong sample. This edits only this local export copy.
   std::size_t restoredSourceGroups = 0;
   const bool genesisSource =
-      driverId_ == "genesis" || driverId_ == "genesis32x" || driverId_ == "segacd";
+      driverId_ == "genesis" || driverId_ == "genesis32x" || driverId_ == "segacd" ||
+      driverId_ == "segacd32x";
   if (activeBank != nullptr && !activeBank->instrumentLayout.empty() &&
       (exportScore.provenance.sourceDriver == "n64" || genesisSource)) {
     restoredSourceGroups =
@@ -12551,7 +12552,7 @@ void MainWindow::onExportPsf() {
   const QString exportLabel =
       akseq::config::isSnesWriterDriverId(psfOutputDriverId_) ? QStringLiteral("SPC export")
       : (psfOutputDriverId_ == "genesis" || psfOutputDriverId_ == "segacd" ||
-         psfOutputDriverId_ == "genesis32x") ? uiText("io.vgm.export")
+         psfOutputDriverId_ == "genesis32x" || psfOutputDriverId_ == "segacd32x") ? uiText("io.vgm.export")
       : psfOutputDriverId_ == "it" ? QStringLiteral("IT export")
       : psfOutputDriverId_ == "n64" ? QStringLiteral("N64 export")
       : psfOutputDriverId_ == "ffx" ? QStringLiteral("PSF2 export")
@@ -12622,7 +12623,7 @@ bool MainWindow::exportPsfInteractive(QString* error) {
     const bool n64Target = pluginDriver != nullptr && pluginDriver->id() == "n64";
     const bool vgmTarget = pluginDriver != nullptr &&
                            (pluginDriver->id() == "genesis" || pluginDriver->id() == "genesis32x" ||
-                            pluginDriver->id() == "segacd");
+                            pluginDriver->id() == "segacd" || pluginDriver->id() == "segacd32x");
     const QString suggested =
         vgmTarget ? pluginStem + QStringLiteral("_export.vgm")
         : itTarget ? pluginStem + QStringLiteral("_edited.it")
@@ -13019,7 +13020,7 @@ bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QSt
     realizeOpts.targetDriverId = "ff7";
     realizeOpts.bakeMultiSampleForTarget = true;
     const bool genesisSrc = (driverId_ == "genesis" || driverId_ == "genesis32x" ||
-                             driverId_ == "segacd");
+                             driverId_ == "segacd" || driverId_ == "segacd32x");
     realizeOpts.enableLegatoMode =
         customFmBakePlan_.has_value() ? customFmBakePlan_->enableAkaoLegatoMode : genesisSrc;
     akseq::hub::PsxRealizeResult realized =
@@ -13556,7 +13557,8 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   // bank (including FM patches / RF5C164 / 32X PWM rows created by the Samples
   // to FM workbench) are the whole source.  Dispatching here keeps the generic
   // PSF path from asking for a driver base that these writers never use.
-  if (driver->id() == "genesis" || driver->id() == "segacd" || driver->id() == "genesis32x") {
+  if (driver->id() == "genesis" || driver->id() == "segacd" || driver->id() == "genesis32x" ||
+      driver->id() == "segacd32x") {
     if (!hasSong()) {
       if (error != nullptr) *error = QStringLiteral("no song is loaded");
       return false;
@@ -13811,7 +13813,7 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
     realizeOpts.bakeMultiSampleForTarget = true;
     realizeOpts.splitPolyphonicTracks = hasPolyChords(exportHubSource);
     const bool genesisSrc = (driverId_ == "genesis" || driverId_ == "genesis32x" ||
-                             driverId_ == "segacd");
+                             driverId_ == "segacd" || driverId_ == "segacd32x");
     realizeOpts.enableLegatoMode =
         customFmBakePlan_.has_value()
             ? customFmBakePlan_->enableAkaoLegatoMode
@@ -13852,7 +13854,7 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   std::shared_ptr<const akseq::play::AkaoBank> hubBankKeep;
   const std::string psfTargetId(driver->id());
   const bool psfTargetIsGenesis = psfTargetId == "genesis" || psfTargetId == "genesis32x" ||
-                                  psfTargetId == "segacd";
+                                  psfTargetId == "segacd" || psfTargetId == "segacd32x";
   const auto psfBank = playback_.sharedBankForAkaoExport();
   const bool psfSourceHasGenesisFm =
       psfBank != nullptr && akseq::codec::genesis::hasUnbakedGenesisFm(*psfBank);
@@ -14261,7 +14263,7 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
   // their operator rows. The baked bank is held for the lifetime of the request below.
   std::shared_ptr<const akseq::play::AkaoBank> spcBankKeep;
   const bool spcTargetIsGenesis = targetId == "genesis" || targetId == "genesis32x" ||
-                                  targetId == "segacd";
+                                  targetId == "segacd" || targetId == "segacd32x";
   const auto spcBank = playback_.sharedBank();
   const bool spcSourceHasGenesisFm =
       (spcBank != nullptr && akseq::codec::genesis::hasUnbakedGenesisFm(*spcBank)) ||
@@ -17359,7 +17361,8 @@ std::string MainWindow::setOutputDriverForCheck(const QString& driverId) {
       std::shared_ptr<const akseq::play::AkaoBank> keepBank =
           playback_.bankWasOverridden() ? playback_.sharedBank() : nullptr;
       if (keepBank == nullptr && customFmBakedBank_ != nullptr && !customFmBakedBank_->empty() &&
-          currentDriverId_ != "genesis" && currentDriverId_ != "genesis32x" && currentDriverId_ != "segacd") {
+          currentDriverId_ != "genesis" && currentDriverId_ != "genesis32x" &&
+          currentDriverId_ != "segacd" && currentDriverId_ != "segacd32x") {
         keepBank = customFmBakedBank_;
       }
       if (keepBank == nullptr && loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) {
@@ -17505,7 +17508,8 @@ void MainWindow::onDriverChange(const QString& driverId) {
         keepBank = loadedSourceBank_;
       }
       if (keepBank == nullptr && customFmBakedBank_ != nullptr && !customFmBakedBank_->empty() &&
-          currentDriverId_ != "genesis" && currentDriverId_ != "genesis32x" && currentDriverId_ != "segacd") {
+          currentDriverId_ != "genesis" && currentDriverId_ != "genesis32x" &&
+          currentDriverId_ != "segacd" && currentDriverId_ != "segacd32x") {
         keepBank = customFmBakedBank_;
       }
       if (keepBank == nullptr && loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) {
@@ -17599,9 +17603,11 @@ void MainWindow::onDriverChange(const QString& driverId) {
   // and 32X is a chip change, not a sample-to-FM conversion), while a check run
   // is active, or when the bank has no convertible sample rows.
   const bool genesisFamilyTarget =
-      currentDriverId_ == "genesis" || currentDriverId_ == "segacd" || currentDriverId_ == "genesis32x";
+      currentDriverId_ == "genesis" || currentDriverId_ == "segacd" ||
+      currentDriverId_ == "genesis32x" || currentDriverId_ == "segacd32x";
   const bool genesisFamilySource =
-      driverId_ == "genesis" || driverId_ == "segacd" || driverId_ == "genesis32x";
+      driverId_ == "genesis" || driverId_ == "segacd" || driverId_ == "genesis32x" ||
+      driverId_ == "segacd32x";
   const bool sampleToFmAutoTrigger =
       !suppressModals_ || qEnvironmentVariableIsSet("AKSEQ_SMP2FM_UI_ACCEPT");
   if (hasSong() && sampleToFmAutoTrigger && genesisFamilyTarget && !genesisFamilySource) {
@@ -21045,7 +21051,9 @@ bool MainWindow::startGenesisPreviewEngine(const akseq::codec::akao::Sequence& s
                                            const std::string& sourceDriverId, unsigned sampleRate) {
   if (bank == nullptr || bank->empty()) return false;
   const std::string target =
-      sourceDriverId == "segacd" || sourceDriverId == "genesis32x" ? sourceDriverId : "genesis";
+      sourceDriverId == "segacd" || sourceDriverId == "genesis32x" || sourceDriverId == "segacd32x"
+          ? sourceDriverId
+          : "genesis";
   return startPreviewPlanRenderer(
       sequence, bank, target, "Genesis YM2612 + PSG engine (preview)",
       [sampleRate, target, bank](std::string*) -> std::unique_ptr<akseq::play::Renderer> {
@@ -21856,7 +21864,7 @@ void MainWindow::previewPlaySongImpl(int row) {
       romBank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.value.bank));
     }
     std::string sourceId = imported.value.sourceDriverId;
-    if (sourceId != "segacd" && sourceId != "genesis32x") sourceId = "genesis";
+    if (sourceId != "segacd" && sourceId != "genesis32x" && sourceId != "segacd32x") sourceId = "genesis";
     previewTargetDriverId_ = sourceId;
     if (!startGenesisPreviewEngine(imported.value.sequence, romBank, sourceId, previewSampleRate)) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
@@ -22776,7 +22784,7 @@ void MainWindow::previewPlaySongImpl(int row) {
         vgmBank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.value.bank));
       }
       std::string sourceId = imported.value.sourceDriverId;
-      if (sourceId != "segacd" && sourceId != "genesis32x") sourceId = "genesis";
+      if (sourceId != "segacd" && sourceId != "genesis32x" && sourceId != "segacd32x") sourceId = "genesis";
       previewTargetDriverId_ = sourceId;
       if (startGenesisPreviewEngine(imported.value.sequence, vgmBank, sourceId, previewSampleRate)) return;
       songListPane_->setPreviewStatus(false,
@@ -38046,7 +38054,8 @@ void MainWindow::openFmToSampleDialog() {
   }
 
   const std::string target =
-      (currentDriverId_ == "genesis" || currentDriverId_ == "genesis32x" || currentDriverId_ == "segacd")
+      (currentDriverId_ == "genesis" || currentDriverId_ == "genesis32x" ||
+       currentDriverId_ == "segacd" || currentDriverId_ == "segacd32x")
           ? std::string("snesmod")
           : currentDriverId_;
   const akseq::codec::genesis::GenesisBankBakePlan* initialPlan =
@@ -38249,7 +38258,8 @@ void MainWindow::openFmToSampleDialog() {
 
   // If currently on a non-Genesis target, immediately reload playback with the user's baked bank.
   const bool onGenesis =
-      currentDriverId_ == "genesis" || currentDriverId_ == "genesis32x" || currentDriverId_ == "segacd";
+      currentDriverId_ == "genesis" || currentDriverId_ == "genesis32x" ||
+      currentDriverId_ == "segacd" || currentDriverId_ == "segacd32x";
   if (!onGenesis && customFmBakedBank_ != nullptr) {
     std::string loadError;
     if (playback_.load(seq_, flattened_, loadedPlaybackSeconds_, loadedFadeSeconds_, &loadError,
@@ -38296,6 +38306,8 @@ void MainWindow::openSampleToFmDialog() {
   }
   if (currentDriverId_ == "segacd") {
     dialog.setInitialTarget(akseq::codec::genesis::SampleToFmTarget::MegaDriveSegaCd);
+  } else if (currentDriverId_ == "segacd32x") {
+    dialog.setInitialTarget(akseq::codec::genesis::SampleToFmTarget::MegaDriveSegaCd32X);
   } else if (currentDriverId_ == "genesis32x") {
     dialog.setInitialTarget(akseq::codec::genesis::SampleToFmTarget::MegaDrive32X);
   } else {
@@ -38389,7 +38401,8 @@ void MainWindow::openSampleToFmDialog() {
     }
   }
   const bool genesisFamilyTarget =
-      currentDriverId_ == "genesis" || currentDriverId_ == "segacd" || currentDriverId_ == "genesis32x";
+      currentDriverId_ == "genesis" || currentDriverId_ == "segacd" ||
+      currentDriverId_ == "genesis32x" || currentDriverId_ == "segacd32x";
   if (genesisFamilyTarget) {
     std::string loadError;
     if (!playback_.load(seq_, flattened_, loadedPlaybackSeconds_, loadedFadeSeconds_,

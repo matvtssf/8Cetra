@@ -1185,6 +1185,8 @@ inline constexpr MusicSystemDriver kDrivers[] = {
      ChannelAllocation::OneToOne, {18, 64u * 1024u, 18}, false, true},
     {"genesis32x", "driver.title.genesis32x", AkaoVersion::Genesis, DriverStatus::Current,
      ChannelAllocation::OneToOne, {14, 8u * 1024u, 14}, false, true},
+    {"segacd32x", "driver.title.segacd32x", AkaoVersion::Genesis, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {22, 64u * 1024u, 22}, false, true},
 };
 
 // =============================================================================
@@ -1290,6 +1292,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
   if (driver.id == "genesis") return "GENESIS";
   if (driver.id == "segacd") return "SEGA CD";
   if (driver.id == "genesis32x") return "32X";
+  if (driver.id == "segacd32x") return "SCD+32X";
   return driver.budget.aramBytes >= 512u * 1024u ? "PSX" : "SNES/SFC";
 }
 

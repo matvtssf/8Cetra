@@ -204,7 +204,8 @@ EnvelopeHardwareSystem envelopeSystemForDriver(std::string_view driverId) {
     return EnvelopeHardwareSystem::N64Adsr;
   }
   if (lower == "genesis" || lower == "megadrive" || lower == "md" || lower == "genesis32x" ||
-      lower == "32x" || lower == "segacd" || startsWithAny(lower, {"genesis", "megadrive"})) {
+      lower == "32x" || lower == "segacd" || lower == "segacd32x" ||
+      startsWithAny(lower, {"genesis", "megadrive"})) {
     return EnvelopeHardwareSystem::Ym2612Adsr;
   }
   return EnvelopeHardwareSystem::PsxSpuAdsr;

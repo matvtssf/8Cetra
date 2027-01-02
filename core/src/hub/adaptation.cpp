@@ -1374,8 +1374,8 @@ enum class HardwareTier : int {
       lower == "nds" || lower == "nitro" || lower == "2sf") {
     return HardwareTier::Host;
   }
-  if (lower == "genesis" || lower == "segacd" || lower == "genesis32x" || lower == "md" ||
-      lower == "mega-drive" || lower == "32x") {
+  if (lower == "genesis" || lower == "segacd" || lower == "genesis32x" || lower == "segacd32x" ||
+      lower == "md" || lower == "mega-drive" || lower == "32x") {
     return HardwareTier::Genesis;
   }
   return HardwareTier::Unknown;

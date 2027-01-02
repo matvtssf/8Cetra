@@ -2034,7 +2034,9 @@ bool applySampleToFmResultToBank(play::AkaoBank& bank, std::size_t row,
   config::GenesisPatch& voice = bank.genesisPatches[row];
   voice.hasFm = false;
   voice.fm = config::FmPatch{};
-  voice.sourceChannel = 0;
+  // Leave sourceChannel unassigned (-1) so GenesisRenderer and exportGenesisVgm
+  // spread voices across all 8 RF5C164 channels / the PWM software mixer pool.
+  voice.sourceChannel = -1;
   switch (result.dac.destination) {
     case SampleToFmDestination::Ym2612Dac:
       voice.kind = config::GenesisVoiceKind::Dac;
