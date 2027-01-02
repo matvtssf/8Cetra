@@ -3,9 +3,13 @@
 #include "akseq/codec/genesis/genesis_import.h"
 #include "akseq/codec/genesis/vgm.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/snes/ninspc_spc.h"
 #include "akseq/driver/registry.h"
 #include "akseq/hub/hub_score.h"
 #include "akseq/play/genesis_renderer.h"
+#include "akseq/play/loop_alignment.h"
+#include "akseq/psf/psf_file.h"
+#include "akseq/sf2/sf2_export.h"
 
 #include <algorithm>
 #include <chrono>
@@ -933,6 +937,406 @@ void testDetunedAndOctaveShiftedSampleInTune() {
   }
 }
 
+void testInSongMultiRegionAndTransposedTuning() {
+  using namespace akseq::codec::genesis;
+
+  auto measureYinHz = [](const std::vector<float>& buf, double sr) -> double {
+    const std::size_t start = buf.size() >= 8192 ? 4096 : 0;
+    const std::size_t len = std::min<std::size_t>(4096, buf.size() - start);
+    if (len < 128) return 0.0;
+    const std::size_t minLag = std::max<std::size_t>(4, static_cast<std::size_t>(sr / 4500.0));
+    const std::size_t maxLag = std::min<std::size_t>(len / 2, static_cast<std::size_t>(sr / 45.0));
+    if (maxLag <= minLag + 2) return 0.0;
+    std::vector<double> cmndf(maxLag + 1, 1.0);
+    double rsum = 0.0;
+    for (std::size_t tau = 1; tau <= maxLag; ++tau) {
+      const std::size_t n = std::min<std::size_t>(len - tau, 1024);
+      double diff = 0.0;
+      for (std::size_t i = 0; i < n; ++i) {
+        const double d = static_cast<double>(buf[start + i]) - static_cast<double>(buf[start + i + tau]);
+        diff += d * d;
+      }
+      rsum += diff;
+      cmndf[tau] = rsum > 1.0e-15 ? (diff * static_cast<double>(tau)) / rsum : 1.0;
+    }
+    std::size_t bestTau = 0;
+    for (std::size_t tau = minLag; tau <= maxLag; ++tau) {
+      if (cmndf[tau] < 0.15) {
+        while (tau + 1 <= maxLag && cmndf[tau + 1] < cmndf[tau]) ++tau;
+        bestTau = tau;
+        break;
+      }
+    }
+    if (bestTau == 0) {
+      double bestVal = 1.0e9;
+      for (std::size_t tau = minLag; tau <= maxLag; ++tau) {
+        if (cmndf[tau] < bestVal) {
+          bestVal = cmndf[tau];
+          bestTau = tau;
+        }
+      }
+    }
+    if (bestTau == 0) return 0.0;
+    double refined = static_cast<double>(bestTau);
+    if (bestTau > minLag && bestTau < maxLag) {
+      const double y0 = cmndf[bestTau - 1], y1 = cmndf[bestTau], y2 = cmndf[bestTau + 1];
+      const double denom = y0 - 2.0 * y1 + y2;
+      if (std::abs(denom) > 1.0e-12) refined += std::clamp(0.5 * (y0 - y2) / denom, -0.5, 0.5);
+    }
+    return sr / refined;
+  };
+
+  auto midiHz = [](double midi) { return 440.0 * std::pow(2.0, (midi - 69.0) / 12.0); };
+
+  // 1) Multi-region key-split + pitchRatio + key-mapped drum routing test.
+  {
+    akseq::play::AkaoBank bank;
+    bank.articulations.resize(3);
+    bank.genesisPatches.resize(3);
+    bank.sourcePcm.resize(3);
+    bank.programMap = {0};
+
+    auto makeSineFm = [](int offsetCents) {
+      akseq::config::FmPatch p;
+      p.algorithm = 7;
+      p.feedback = 0;
+      p.pitchOffsetCents = offsetCents;
+      for (int op = 0; op < 4; ++op) {
+        p.operators[static_cast<std::size_t>(op)].mul = 1;
+        p.operators[static_cast<std::size_t>(op)].totalLevel = (op == 3) ? 8 : 127;
+        p.operators[static_cast<std::size_t>(op)].attackRate = 31;
+        p.operators[static_cast<std::size_t>(op)].releaseRate = 12;
+      }
+      return p;
+    };
+
+    // Row 0: low split (+1235c offset); Row 1: high split (-525c offset); Row 2: drum (unity 60, +200c offset).
+    const std::array<int, 3> offsets{1235, -525, 200};
+    const std::array<int, 3> roots{60, 60, 60};
+    for (int i = 0; i < 3; ++i) {
+      bank.articulations[static_cast<std::size_t>(i)].unityKey = roots[static_cast<std::size_t>(i)];
+      bank.articulations[static_cast<std::size_t>(i)].storedRateHz = 44100;
+      bank.genesisPatches[static_cast<std::size_t>(i)].kind = akseq::config::GenesisVoiceKind::Fm;
+      bank.genesisPatches[static_cast<std::size_t>(i)].hasFm = true;
+      bank.genesisPatches[static_cast<std::size_t>(i)].fm = makeSineFm(offsets[static_cast<std::size_t>(i)]);
+    }
+
+    akseq::play::HubSchedule plan;
+    plan.ticksPerQuarter = 48;
+    plan.lengthTicks = 96;
+    plan.tempoMap.push_back({0, 120.0});
+
+    akseq::hub::HubInstrument splitInst;
+    splitInst.id = "test:split";
+    splitInst.kind = akseq::hub::HubInstrument::Kind::Melodic;
+    {
+      akseq::hub::HubRegion low;
+      low.lowKey = 0;
+      low.highKey = 59;
+      low.sample = "test:smp:0";
+      low.pitchRatio = 1.0;
+      splitInst.regions.push_back(low);
+      akseq::hub::HubRegion high;
+      high.lowKey = 60;
+      high.highKey = 127;
+      high.sample = "test:smp:1";
+      high.pitchRatio = 1.5;  // +701.955 cents
+      splitInst.regions.push_back(high);
+    }
+    plan.instruments.push_back(splitInst);
+
+    akseq::hub::HubInstrument drumInst;
+    drumInst.id = "test:drum";
+    drumInst.kind = akseq::hub::HubInstrument::Kind::Drum;
+    {
+      akseq::hub::HubRegion r;
+      r.lowKey = 24;
+      r.highKey = 48;
+      r.sample = "test:smp:2";
+      r.pitchRatio = 1.0;
+      drumInst.regions.push_back(r);
+    }
+    plan.instruments.push_back(drumInst);
+
+    for (int i = 0; i < 3; ++i) {
+      akseq::hub::HubSample s;
+      s.id = "test:smp:" + std::to_string(i);
+      s.rootKey = roots[static_cast<std::size_t>(i)];
+      s.sampleRate = 44100;
+      plan.samples.push_back(s);
+    }
+
+    struct Case {
+      const char* label;
+      std::string instId;
+      bool drum;
+      double noteKey;
+      double expectedPitch;
+    };
+    const std::vector<Case> cases{
+        {"low split key 48", "test:split", false, 48.0, 48.0 + 12.35},
+        {"low split key 55", "test:split", false, 55.0, 55.0 + 12.35},
+        {"high split+ratio key 67", "test:split", false, 67.0, 67.0 - 5.25 + 12.0 * std::log2(1.5)},
+        {"high split+ratio key 74", "test:split", false, 74.0, 74.0 - 5.25 + 12.0 * std::log2(1.5)},
+        {"key-mapped drum key 36", "test:drum", true, 36.0, 60.0 + 2.00},
+    };
+    for (const auto& c : cases) {
+      akseq::play::HubSchedule p = plan;
+      akseq::play::ScheduleTrack t;
+      t.id = 1;
+      t.percussion = c.drum;
+      akseq::play::ScheduleNote n;
+      n.track = 1;
+      n.startTick = 0;
+      n.durationTicks = 96;
+      n.program = 0;
+      n.instrumentId = c.instId;
+      n.pitch = c.noteKey;
+      n.velocity = 1.0;
+      n.percussion = c.drum;
+      t.notes.push_back(n);
+      p.tracks.push_back(t);
+
+      akseq::play::GenesisRendererConfig cfg;
+      cfg.sampleRate = 44100;
+      cfg.oversample = 2;
+      cfg.targetDriver = "genesis";
+      std::string err;
+      akseq::play::GenesisRenderer r(cfg, bank);
+      check(r.configureFromPlan(p, &err), std::string("multi-region configures renderer: ") + err);
+      std::vector<float> L(22050, 0.0f), R(22050, 0.0f);
+      r.render(L.data(), R.data(), L.size());
+      const double expectedHz = midiHz(c.expectedPitch);
+      const double gotHz = measureYinHz(L, 44100.0);
+      const double diff = 1200.0 * std::log2(std::max(1.0, gotHz) / std::max(1.0, expectedHz));
+      std::cout << "  in-song " << c.label << ": expected=" << expectedHz
+                << " Hz got=" << gotHz << " Hz diff=" << diff << " c\n";
+      check(std::abs(diff) <= 20.0,
+            std::string("in-song ") + c.label + " pitch within 20c (diff=" + std::to_string(diff) + "c)");
+
+      const auto exported = exportGenesisVgm(p, bank);
+      check(exported.ok(), std::string("in-song VGM export ") + c.label + ": " + exported.error.detail);
+      if (exported.ok()) {
+        std::string parseErr;
+        const auto parsed = parseVgm(exported.value.bytes, &parseErr);
+        int a0 = -1, a4 = -1;
+        if (parsed.has_value()) {
+          for (const auto& w : parsed->writes) {
+            if (w.kind == VgmWriteKind::Ym2612 && w.port == 0 && w.reg == 0xA0) a0 = w.value;
+            if (w.kind == VgmWriteKind::Ym2612 && w.port == 0 && w.reg == 0xA4) a4 = w.value;
+          }
+        }
+        check(a0 >= 0 && a4 >= 0, std::string("VGM writes FNUM/BLOCK for ") + c.label);
+        if (a0 >= 0 && a4 >= 0) {
+          const int fnum = a0 | ((a4 & 0x07) << 8);
+          const int block = (a4 >> 3) & 0x07;
+          constexpr double kYmNativeRate = 7670453.0 / 144.0;
+          const double vgmHz = static_cast<double>(fnum) * std::ldexp(1.0, block - 1) * kYmNativeRate / 1048576.0;
+          const double vgmDiff = 1200.0 * std::log2(std::max(1.0, vgmHz) / std::max(1.0, expectedHz));
+          check(std::abs(vgmDiff) <= 20.0,
+                std::string("VGM ") + c.label + " pitch within 20c (diff=" + std::to_string(vgmDiff) + "c)");
+        }
+      }
+    }
+  }
+
+  // 2) Seed variation check: two distinct seeds run deterministically and succeed.
+  {
+    SampleToFmSource src;
+    src.sampleRate = 44100;
+    src.rootKey = 60;
+    src.pcm = makeTone(0.35, midiHz(60.0), 44100.0, 60);
+    SampleToFmOptions o1;
+    o1.dacSeed = 0x2612u;
+    o1.screenCandidates = 8;
+    o1.refineRounds = 1;
+    o1.refineBudget = 12;
+    SampleToFmOptions o2 = o1;
+    o2.dacSeed = std::max<std::uint32_t>(1u, 0x2612u ^ (2u * 0x9E3779B9u));
+    const SampleToFmResult r1 = convertSampleToFm(src, o1);
+    const SampleToFmResult r2 = convertSampleToFm(src, o2);
+    check(r1.ok && !r1.candidates.empty() && r2.ok && !r2.candidates.empty(),
+          "both fit seeds succeed");
+    const SampleToFmResult r1b = convertSampleToFm(src, o1);
+    check(r1b.ok && !r1b.candidates.empty() && r1.candidates.front().patch == r1b.candidates.front().patch,
+          "same seed produces deterministic FM patch");
+    std::cout << "  seed check: s1=" << r1.candidates.front().score
+              << " alg=" << static_cast<int>(r1.candidates.front().algorithm)
+              << " | s2=" << r2.candidates.front().score
+              << " alg=" << static_cast<int>(r2.candidates.front().algorithm) << "\n";
+  }
+
+  // 3) Real-fixture in-song transposed pitch check (guarded if fixtures absent).
+  const std::filesystem::path repoRoot = std::filesystem::path(AKSEQ_SONIC_DIR).parent_path();
+  auto verifyRealSourceAtTransposedKey = [&](const char* label, const SampleToFmSource& src,
+                                             int playKey) {
+    SampleToFmOptions opts;
+    opts.fitKey = src.rootKey;
+    opts.screenCandidates = 12;
+    opts.refineRounds = 1;
+    opts.refineBudget = 16;
+    const SampleToFmResult fit = convertSampleToFm(src, opts);
+    check(fit.ok && !fit.candidates.empty(), std::string(label) + ": FM fit succeeds");
+    if (!fit.ok || fit.candidates.empty()) return;
+    const auto& best = fit.candidates.front();
+
+    akseq::play::HubSchedule plan;
+    plan.ticksPerQuarter = 48;
+    plan.lengthTicks = 96;
+    plan.tempoMap.push_back({0, 120.0});
+    akseq::play::ScheduleTrack tr;
+    tr.id = 1;
+    akseq::play::ScheduleNote note;
+    note.track = 1;
+    note.startTick = 0;
+    note.durationTicks = 96;
+    note.program = 0;
+    note.pitch = static_cast<double>(playKey);
+    note.velocity = 1.0;
+    tr.notes.push_back(note);
+    plan.tracks.push_back(tr);
+
+    SampleToFmAuditionRequest srcReq;
+    srcReq.kind = SampleToFmAuditionRequest::Kind::Pcm;
+    srcReq.pcm = src.pcm;
+    srcReq.sampleRate = src.sampleRate;
+    srcReq.key = playKey;
+    srcReq.rootKey = src.rootKey;
+    srcReq.fineTuneCents = src.fineTuneCents;
+    srcReq.looped = src.looped;
+    srcReq.loopStart = src.loopStart;
+    srcReq.loopEnd = src.loopEnd;
+    akseq::play::AkaoBank srcBank = makeSampleToFmAuditionBank(srcReq);
+
+    SampleToFmAuditionRequest fmReq;
+    fmReq.kind = SampleToFmAuditionRequest::Kind::FmPatch;
+    fmReq.key = playKey;
+    fmReq.fmPatch = best.patch;
+    akseq::play::AkaoBank fmBank = makeSampleToFmAuditionBank(fmReq);
+
+    akseq::play::GenesisRendererConfig cfg;
+    cfg.sampleRate = 44100;
+    cfg.oversample = 2;
+    cfg.targetDriver = "genesis";
+    std::string err;
+    std::vector<float> srcL(22050, 0.0f), srcR(22050, 0.0f);
+    std::vector<float> fmL(22050, 0.0f), fmR(22050, 0.0f);
+    {
+      akseq::play::GenesisRenderer r(cfg, srcBank);
+      if (!r.configureFromPlan(plan, &err)) {
+        check(false, std::string(label) + ": src configure failed: " + err);
+        return;
+      }
+      r.render(srcL.data(), srcR.data(), srcL.size());
+    }
+    {
+      akseq::play::GenesisRenderer r(cfg, fmBank);
+      if (!r.configureFromPlan(plan, &err)) {
+        check(false, std::string(label) + ": fm configure failed: " + err);
+        return;
+      }
+      r.render(fmL.data(), fmR.data(), fmL.size());
+    }
+    const double srcHz = measureYinHz(srcL, 44100.0);
+    const double fmHz = measureYinHz(fmL, 44100.0);
+    const double centsDiff = 1200.0 * std::log2(std::max(1.0, fmHz) / std::max(1.0, srcHz));
+    std::cout << "  real in-song " << label << " (root=" << src.rootKey << " play=" << playKey
+              << " offsetCents=" << best.patch.pitchOffsetCents
+              << " best=" << best.score << "): src=" << srcHz << " Hz fm=" << fmHz
+              << " Hz diff=" << centsDiff << " c\n";
+    check(std::abs(centsDiff) <= 25.0,
+          std::string(label) + " in-song pitch within 25c (diff=" + std::to_string(centsDiff) + "c)");
+  };
+
+  // SMW 02 Title.spc (if present)
+  const std::filesystem::path smwPath = repoRoot / "SMW" / "02 Title.spc";
+  if (std::filesystem::exists(smwPath)) {
+    std::ifstream in(smwPath, std::ios::binary);
+    const std::vector<std::uint8_t> spc((std::istreambuf_iterator<char>(in)),
+                                        std::istreambuf_iterator<char>());
+    const auto songRes = akseq::codec::snes::decodeNinSpcSpc(spc);
+    if (songRes.ok()) {
+      std::string detail;
+      const auto bank = akseq::play::buildNinSpcBankForImport(spc, songRes.value, &detail);
+      if (bank != nullptr && !bank->articulations.empty()) {
+        for (std::size_t i = 0; i < std::min<std::size_t>(3, bank->articulations.size()); ++i) {
+          const auto& art = bank->articulations[i];
+          if (art.sourceBrrOffset == 0 || art.sourceBrrBytes < 18 ||
+              static_cast<std::uint64_t>(art.sourceBrrOffset) + art.sourceBrrBytes > spc.size()) {
+            continue;
+          }
+          const auto brr = akseq::play::decodeBrr(
+              std::span<const std::uint8_t>(spc.data() + art.sourceBrrOffset, art.sourceBrrBytes));
+          if (brr.pcm.size() < 64) continue;
+          const akseq::play::RateTuningShift rateShift = akseq::play::rateTuningShift(
+              art.storedRateHz > 0 ? static_cast<double>(art.storedRateHz) : 44100.0);
+          SampleToFmSource src;
+          src.pcm = brr.pcm;
+          src.sampleRate = 32000;
+          src.rootKey = art.unityKey + rateShift.semitones;
+          src.fineTuneCents = art.fineTuneCents - rateShift.cents - art.loopPitchCorrectionCents;
+          while (src.fineTuneCents > 50) { src.fineTuneCents -= 100; --src.rootKey; }
+          while (src.fineTuneCents < -50) { src.fineTuneCents += 100; ++src.rootKey; }
+          src.rootKey = std::clamp(src.rootKey, 0, 127);
+          src.looped = brr.looped && brr.pcm.size() > 16;
+          src.loopStart = 0;
+          src.loopEnd = static_cast<std::uint32_t>(brr.pcm.size());
+          if (src.looped) {
+            std::uint32_t loopByte = 0;
+            if (art.sourceBrrLoop > 0 && art.sourceBrrLoop < art.sourceBrrBytes) {
+              loopByte = art.sourceBrrLoop;
+            } else if (art.sourceBrrLoop >= art.sourceBrrOffset &&
+                       art.sourceBrrLoop < art.sourceBrrOffset + art.sourceBrrBytes) {
+              loopByte = art.sourceBrrLoop - art.sourceBrrOffset;
+            }
+            const std::size_t loopSample = static_cast<std::size_t>(loopByte / 9u) * 16u;
+            src.loopStart = static_cast<std::uint32_t>(
+                std::min(loopSample, brr.pcm.size() > 16 ? brr.pcm.size() - 16 : std::size_t{0}));
+          }
+          const int playKey = std::clamp(src.rootKey + 7, 48, 72);
+          verifyRealSourceAtTransposedKey(("SMW row " + std::to_string(i)).c_str(), src, playKey);
+          break;
+        }
+      }
+    }
+  } else {
+    std::cout << "  SKIP: SMW/02 Title.spc not present\n";
+  }
+
+  // FF7PSF 101 The Prelude.minipsf (if present)
+  const std::filesystem::path ff7Path = repoRoot / "FF7PSF" / "101 The Prelude.minipsf";
+  if (std::filesystem::exists(ff7Path)) {
+    const auto chain = akseq::psf::loadChain(ff7Path);
+    if (chain.ok()) {
+      const auto prog = akseq::psf::flatten(chain.value);
+      if (prog.ok()) {
+        const auto bank = akseq::play::AkaoBank::find(prog.value.image);
+        if (bank.has_value() && !bank->articulations.empty()) {
+          for (std::size_t row : {std::size_t{21}, std::size_t{46}, std::size_t{0}}) {
+            if (row >= bank->articulations.size()) continue;
+            akseq::sf2::Sf2PcmSample decoded;
+            if (!akseq::sf2::decodeBankArticulationPcm(*bank, row, &decoded) || decoded.pcm.size() < 64) {
+              continue;
+            }
+            SampleToFmSource src;
+            src.pcm = decoded.pcm;
+            src.sampleRate = decoded.sampleRate > 0 ? static_cast<unsigned>(decoded.sampleRate) : 44100u;
+            src.rootKey = std::clamp(decoded.unityKey, 0, 127);
+            src.fineTuneCents = decoded.fineTuneCents;
+            src.looped = decoded.loopRepeat;
+            src.loopStart = decoded.loopStart;
+            src.loopEnd = decoded.loopEnd;
+            const int playKey = std::clamp(src.rootKey + 5, 48, 72);
+            verifyRealSourceAtTransposedKey(("FF7 row " + std::to_string(row)).c_str(), src, playKey);
+          }
+        }
+      }
+    }
+  } else {
+    std::cout << "  SKIP: FF7PSF/101 The Prelude.minipsf not present\n";
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -945,6 +1349,7 @@ int main() {
   testAttackSustainAndTimeMorph();
   testWarmTimbreNotGrating();
   testDetunedAndOctaveShiftedSampleInTune();
+  testInSongMultiRegionAndTransposedTuning();
   if (failures != 0) {
     std::cerr << failures << " check(s) failed\n";
     return 1;

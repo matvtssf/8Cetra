@@ -474,7 +474,7 @@ PreparedSource prepareSource(const SampleToFmSource& source, const SampleToFmOpt
     double conf = 0.0;
     const double nominalHz = midiToHz(static_cast<double>(prep.fitKey));
     const double measuredHz = estimateFundamentalHz(prep.fitTarget, kAnalysisRate, nominalHz, &conf);
-    if (measuredHz > 30.0 && conf >= 0.55) {
+    if (measuredHz >= 45.0 && measuredHz <= 4500.0 && conf >= 0.45) {
       const double measuredPitch = 69.0 + 12.0 * std::log2(measuredHz / 440.0);
       int offsetCents = std::clamp(
           static_cast<int>(std::lround((measuredPitch - static_cast<double>(prep.fitKey)) * 100.0)),
@@ -2023,7 +2023,7 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
     bake.holdSeconds = std::max(0.05, result.analysis.analysedSeconds);
     bake.tailSeconds = 0.0;
     bake.suggestLoop = false;
-    const base::Result<FmBakeResult> baked = bakeFmPatchToSample(candidate.patch, bake);
+    base::Result<FmBakeResult> baked = bakeFmPatchToSample(candidate.patch, bake);
     if (!baked.ok()) {
       result.diagnostics.push_back("algorithm " + std::to_string(algorithm) +
                                    ": renderer refused preview: " + baked.error.detail);
@@ -2033,6 +2033,27 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
     std::vector<float> rendered;
     rendered.reserve(baked.value.pcm.size());
     for (std::int16_t s : baked.value.pcm) rendered.push_back(static_cast<float>(s) / 32768.0f);
+    // Guard against carrier MUL != 1 or detune shifts leaving the rendered patch off target pitch.
+    {
+      double fmConf = 0.0;
+      const double fmHz = estimateFundamentalHz(rendered, 44100.0, tf.f0, &fmConf);
+      if (fmConf >= 0.55 && fmHz > 30.0 && tf.f0 > 30.0) {
+        const long errCents = std::lround(1200.0 * std::log2(tf.f0 / fmHz));
+        if (std::abs(errCents) >= 8 && std::abs(errCents) <= 2400) {
+          config::FmPatch retuned = candidate.patch;
+          retuned.pitchOffsetCents =
+              std::clamp(retuned.pitchOffsetCents + static_cast<int>(errCents), -3600, 3600);
+          const base::Result<FmBakeResult> rebaked = bakeFmPatchToSample(retuned, bake);
+          if (rebaked.ok()) {
+            candidate.patch = retuned;
+            baked = rebaked;
+            rendered.clear();
+            rendered.reserve(baked.value.pcm.size());
+            for (std::int16_t s : baked.value.pcm) rendered.push_back(static_cast<float>(s) / 32768.0f);
+          }
+        }
+      }
+    }
     const Score score = scoreSignals(tf, rendered, options);
     candidate.score = score.total;
     candidate.harmonicScore = score.harmonic;

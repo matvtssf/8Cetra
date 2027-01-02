@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -64,6 +65,18 @@ struct TempoConverter {
 };
 
 double midiToHz(double pitch) noexcept { return 440.0 * std::pow(2.0, (pitch - 69.0) / 12.0); }
+
+std::optional<int> ordinalOfSampleId(const std::string& id) {
+  const std::size_t colon = id.rfind(':');
+  if (colon == std::string::npos || colon + 1 >= id.size()) return std::nullopt;
+  int value = 0;
+  for (std::size_t i = colon + 1; i < id.size(); ++i) {
+    if (id[i] < '0' || id[i] > '9') return std::nullopt;
+    value = value * 10 + (id[i] - '0');
+    if (value > 100000) return std::nullopt;
+  }
+  return value;
+}
 
 void ymPitch(double pitch, std::uint16_t& fnum, std::uint8_t& block) noexcept {
   const double hz = midiToHz(pitch);
@@ -321,10 +334,84 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
       out.trackIndex = trackIndex;
       out.startTick = note.startTick;
       out.endTick = std::max(note.startTick + 1, note.startTick + note.durationTicks);
-      out.pitch = note.pitch;
-      out.velocity = std::clamp(note.velocity, 0.0, 1.0);
+      int row = -1;
+      double effectivePitch = note.pitch;
+      double regionVolume = 1.0;
+      const hub::HubInstrument* matchedInstrument = nullptr;
+      const hub::HubRegion* matchedRegion = nullptr;
+      if (!note.instrumentId.empty()) {
+        const int key = static_cast<int>(std::lround(note.pitch));
+        for (const hub::HubInstrument& instrument : plan.instruments) {
+          if (instrument.id != note.instrumentId) continue;
+          matchedInstrument = &instrument;
+          for (const hub::HubRegion& region : instrument.regions) {
+            if (key < region.lowKey || key > region.highKey) continue;
+            matchedRegion = &region;
+            if (const std::optional<int> ordinal = ordinalOfSampleId(region.sample);
+                ordinal.has_value() && *ordinal >= 0 &&
+                static_cast<std::size_t>(*ordinal) < bank.articulations.size()) {
+              row = *ordinal;
+            }
+            break;
+          }
+          break;
+        }
+        if (row < 0 && matchedInstrument != nullptr && !matchedInstrument->regions.empty()) {
+          const auto& regions = matchedInstrument->regions;
+          const hub::HubRegion& nearest = key < regions.front().lowKey ? regions.front() : regions.back();
+          matchedRegion = &nearest;
+          if (const std::optional<int> ordinal = ordinalOfSampleId(nearest.sample);
+              ordinal.has_value() && *ordinal >= 0 &&
+              static_cast<std::size_t>(*ordinal) < bank.articulations.size()) {
+            row = *ordinal;
+          }
+        }
+        if (row < 0 &&
+            (note.instrumentId.rfind("psx:art:", 0) == 0 ||
+             note.instrumentId.rfind("snes:row:", 0) == 0)) {
+          if (const std::optional<int> ordinal = ordinalOfSampleId(note.instrumentId);
+              ordinal.has_value() && *ordinal >= 0 &&
+              static_cast<std::size_t>(*ordinal) < bank.articulations.size()) {
+            row = *ordinal;
+          }
+        }
+      }
+      if (row < 0 && note.program >= 0) {
+        row = static_cast<int>(bank.articulationForProgram(note.program));
+      }
+      const bool keyMappedDrum =
+          (note.percussion ||
+           (matchedInstrument != nullptr && matchedInstrument->kind == hub::HubInstrument::Kind::Drum)) &&
+          ((matchedInstrument != nullptr &&
+            (matchedInstrument->gmBank >= 0 || matchedInstrument->regions.size() > 1)) ||
+           (matchedRegion != nullptr &&
+            (matchedRegion->lowKey > 0 || matchedRegion->highKey < 127 ||
+             matchedRegion->pitchRatio != 1.0)));
+      if (matchedRegion != nullptr) {
+        regionVolume = std::clamp(matchedRegion->volume, 0.0, 2.0);
+      }
+      if (keyMappedDrum && row >= 0) {
+        int sampleRoot = -1;
+        if (matchedRegion != nullptr) {
+          for (const hub::HubSample& sample : plan.samples) {
+            if (sample.id == matchedRegion->sample) {
+              sampleRoot = sample.rootKey;
+              break;
+            }
+          }
+        }
+        if (sampleRoot < 0 && static_cast<std::size_t>(row) < bank.articulations.size()) {
+          sampleRoot = bank.articulations[static_cast<std::size_t>(row)].unityKey;
+        }
+        if (sampleRoot >= 0) effectivePitch = static_cast<double>(sampleRoot);
+      }
+      if (matchedRegion != nullptr && matchedRegion->pitchRatio != 1.0) {
+        effectivePitch += 12.0 * std::log2(std::clamp(matchedRegion->pitchRatio, 1.0 / 64.0, 64.0));
+      }
+      out.pitch = effectivePitch;
+      out.velocity = std::clamp(note.velocity * regionVolume, 0.0, 1.0);
       out.program = note.program;
-      out.row = note.program >= 0 ? static_cast<int>(bank.articulationForProgram(note.program)) : -1;
+      out.row = row;
       bool hasPatch = out.row >= 0 && static_cast<std::size_t>(out.row) < bank.genesisPatches.size();
       config::GenesisPatch patch;
       if (hasPatch) {

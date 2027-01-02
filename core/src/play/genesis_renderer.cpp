@@ -12,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -63,6 +64,18 @@ constexpr double kPmCents[8] = {0.0, 3.4, 6.7, 10.0, 14.0, 20.0, 40.0, 80.0};
 constexpr int kAmShift[4] = {8, 3, 1, 0};
 
 double midiToHz(double pitch) noexcept { return 440.0 * std::pow(2.0, (pitch - 69.0) / 12.0); }
+
+std::optional<int> ordinalOfSampleId(const std::string& id) {
+  const std::size_t colon = id.rfind(':');
+  if (colon == std::string::npos || colon + 1 >= id.size()) return std::nullopt;
+  int value = 0;
+  for (std::size_t i = colon + 1; i < id.size(); ++i) {
+    if (id[i] < '0' || id[i] > '9') return std::nullopt;
+    value = value * 10 + (id[i] - '0');
+    if (value > 100000) return std::nullopt;
+  }
+  return value;
+}
 
 double lfoWaveform(int shape, double phase) noexcept {
   if (shape == 9) {
@@ -190,6 +203,7 @@ struct SlotNote {
   bool hasFm = false;
   std::uint8_t psgNoise = 0;
   double pitch = 60.0;
+  double slideOriginPitch = 60.0;
   double velocity = 1.0;
   bool percussion = false;
   bool slurred = false;  // retune the sounding voice instead of attacking a new one
@@ -544,8 +558,8 @@ struct GenesisRenderer::Impl {
   void resetSlides(SlotRuntime& rt, const SlotNote& note) {
     rt.slideCursor = 0;
     rt.slideActive = false;
-    rt.slideStartPitch = note.pitch;
-    rt.slideBasePitch = note.pitch;
+    rt.slideStartPitch = note.slideOriginPitch;
+    rt.slideBasePitch = note.slideOriginPitch;
     rt.slideFactor = 1.0;
     if (note.trackIndex < 0 ||
         static_cast<std::size_t>(note.trackIndex) >= schedule.tracks.size()) {
@@ -603,7 +617,7 @@ struct GenesisRenderer::Impl {
       pitch = rt.slideStartPitch +
               (rt.currentSlide.endPitch - rt.slideStartPitch) * frac;
     }
-    rt.slideFactor = std::pow(2.0, (pitch - rt.note.pitch) / 12.0);
+    rt.slideFactor = std::pow(2.0, (pitch - rt.note.slideOriginPitch) / 12.0);
   }
 
   void releaseRuntime(SlotRuntime& rt) noexcept {
@@ -753,6 +767,7 @@ struct GenesisRenderer::Impl {
     rt.note.endFrame = note.endFrame;
     rt.note.endTick = note.endTick;
     rt.note.pitch = note.pitch;
+    rt.note.slideOriginPitch = note.slideOriginPitch;
     resetSlides(rt, note);
     if (isFmKind(note.kind)) {
       setFmFrequency(rt.fm, note.pitch + static_cast<double>(rt.fm.patch.pitchOffsetCents) / 100.0);
@@ -1316,7 +1331,80 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
       impl_->plannedNotes++;
       const int sourceTrack = trackById.count(note.track) != 0 ? trackById[note.track]
                                                               : static_cast<int>(trackLoop);
-      const int row = note.program >= 0 ? static_cast<int>(impl_->bank.articulationForProgram(note.program)) : -1;
+      int row = -1;
+      double effectivePitch = note.pitch;
+      double regionVolume = 1.0;
+      const hub::HubInstrument* matchedInstrument = nullptr;
+      const hub::HubRegion* matchedRegion = nullptr;
+      if (!note.instrumentId.empty()) {
+        const int key = static_cast<int>(std::lround(note.pitch));
+        for (const hub::HubInstrument& instrument : schedule.instruments) {
+          if (instrument.id != note.instrumentId) continue;
+          matchedInstrument = &instrument;
+          for (const hub::HubRegion& region : instrument.regions) {
+            if (key < region.lowKey || key > region.highKey) continue;
+            matchedRegion = &region;
+            if (const std::optional<int> ordinal = ordinalOfSampleId(region.sample);
+                ordinal.has_value() && *ordinal >= 0 &&
+                static_cast<std::size_t>(*ordinal) < impl_->bank.articulations.size()) {
+              row = *ordinal;
+            }
+            break;
+          }
+          break;
+        }
+        if (row < 0 && matchedInstrument != nullptr && !matchedInstrument->regions.empty()) {
+          const auto& regions = matchedInstrument->regions;
+          const hub::HubRegion& nearest = key < regions.front().lowKey ? regions.front() : regions.back();
+          matchedRegion = &nearest;
+          if (const std::optional<int> ordinal = ordinalOfSampleId(nearest.sample);
+              ordinal.has_value() && *ordinal >= 0 &&
+              static_cast<std::size_t>(*ordinal) < impl_->bank.articulations.size()) {
+            row = *ordinal;
+          }
+        }
+        if (row < 0 &&
+            (note.instrumentId.rfind("psx:art:", 0) == 0 ||
+             note.instrumentId.rfind("snes:row:", 0) == 0)) {
+          if (const std::optional<int> ordinal = ordinalOfSampleId(note.instrumentId);
+              ordinal.has_value() && *ordinal >= 0 &&
+              static_cast<std::size_t>(*ordinal) < impl_->bank.articulations.size()) {
+            row = *ordinal;
+          }
+        }
+      }
+      if (row < 0 && note.program >= 0) {
+        row = static_cast<int>(impl_->bank.articulationForProgram(note.program));
+      }
+      const bool keyMappedDrum =
+          (note.percussion ||
+           (matchedInstrument != nullptr && matchedInstrument->kind == hub::HubInstrument::Kind::Drum)) &&
+          ((matchedInstrument != nullptr &&
+            (matchedInstrument->gmBank >= 0 || matchedInstrument->regions.size() > 1)) ||
+           (matchedRegion != nullptr &&
+            (matchedRegion->lowKey > 0 || matchedRegion->highKey < 127 ||
+             matchedRegion->pitchRatio != 1.0)));
+      if (matchedRegion != nullptr) {
+        regionVolume = std::clamp(matchedRegion->volume, 0.0, 2.0);
+      }
+      if (keyMappedDrum && row >= 0) {
+        int sampleRoot = -1;
+        if (matchedRegion != nullptr) {
+          for (const hub::HubSample& sample : schedule.samples) {
+            if (sample.id == matchedRegion->sample) {
+              sampleRoot = sample.rootKey;
+              break;
+            }
+          }
+        }
+        if (sampleRoot < 0 && static_cast<std::size_t>(row) < impl_->bank.articulations.size()) {
+          sampleRoot = impl_->bank.articulations[static_cast<std::size_t>(row)].unityKey;
+        }
+        if (sampleRoot >= 0) effectivePitch = static_cast<double>(sampleRoot);
+      }
+      if (matchedRegion != nullptr && matchedRegion->pitchRatio != 1.0) {
+        effectivePitch += 12.0 * std::log2(std::clamp(matchedRegion->pitchRatio, 1.0 / 64.0, 64.0));
+      }
       config::GenesisPatch patch;
       bool hasPatch = row >= 0 && static_cast<std::size_t>(row) < impl_->bank.genesisPatches.size();
       if (hasPatch) {
@@ -1330,8 +1418,9 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
       slotNote.trackIndex = sourceTrack;
       slotNote.program = note.program;
       slotNote.row = row;
-      slotNote.pitch = note.pitch;
-      slotNote.velocity = std::clamp(note.velocity, 0.0, 1.0);
+      slotNote.pitch = effectivePitch;
+      slotNote.slideOriginPitch = note.pitch;
+      slotNote.velocity = std::clamp(note.velocity * regionVolume, 0.0, 1.0);
       slotNote.percussion = note.percussion || track.percussion;
       slotNote.slurred = note.slurred;
       slotNote.serial = serial++;
