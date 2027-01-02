@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
+#include <set>
 #include <string>
 
 namespace akseq::codec::akao {
@@ -81,6 +83,12 @@ struct Geometry {
 
 Result<Geometry> geometry(const Sequence& seq) {
   Geometry g;
+  if (seq.length > 0x1000Full) {
+    return fail<Geometry>(Code::CorruptHeader,
+                          "the FF7 sequence block needs " + std::to_string(seq.length) +
+                              " bytes, which exceeds VERSION_1_0's 16-bit size limit (65551 bytes)",
+                          0x06);
+  }
   const std::uint32_t length = 0x10u + static_cast<std::uint32_t>(seq.size);
   if (length != seq.length) {
     return fail<Geometry>(Code::CorruptHeader,
@@ -1565,23 +1573,203 @@ void layoutPipeline(Sequence& seq, bool withOctaveState) {
   }
 }
 
+void compactImageLessSequenceForV1Budget(Sequence& seq, int level) {
+  auto isDedupOp = [](std::uint8_t op) noexcept {
+    return op == 0xA3 || op == 0xA8 || op == 0xAA || op == 0xD8;
+  };
+  auto isLevelOp = [](std::uint8_t op) noexcept {
+    return op == 0xA3 || op == 0xA8 || op == 0xAA;
+  };
+  auto isAdsrOp = [](std::uint8_t op) noexcept {
+    return (op >= 0xAD && op <= 0xB2) || op == 0xB7 || op == 0xBB || op == 0xBF;
+  };
+  const auto table = deltaTimeTable();
+
+  for (Track& track : seq.tracks) {
+    const std::size_t n = track.events.size();
+    if (n == 0) continue;
+
+    std::vector<bool> protectedIdx(n, false);
+    if (track.loopPoint != 0 && track.loopPoint < n) protectedIdx[track.loopPoint] = true;
+    if (track.loopEnd != 0 && track.loopEnd < n) protectedIdx[track.loopEnd] = true;
+    for (std::size_t i = 0; i < n; ++i) {
+      const Event& ev = track.events[i];
+      if (ev.category == Category::Loop || ev.category == Category::Jump ||
+          ev.category == Category::Tempo || ev.category == Category::Meter ||
+          ev.category == Category::End) {
+        protectedIdx[i] = true;
+        if ((ev.category == Category::Loop || ev.category == Category::Jump) &&
+            ev.target < n) {
+          protectedIdx[ev.target] = true;
+        }
+      }
+    }
+
+    std::set<std::int32_t> noteTicks;
+    std::set<std::int32_t> progTicks;
+    std::vector<std::pair<std::int32_t, std::int32_t>> noteSpans;
+    for (std::size_t i = 0; i < n; ++i) {
+      const Event& ev = track.events[i];
+      if (ev.category == Category::Note) {
+        noteTicks.insert(ev.tick);
+        std::int32_t span = std::max(ev.deltaTime, ev.duration);
+        for (std::size_t j = i + 1; j < n; ++j) {
+          const Event& nxt = track.events[j];
+          if (nxt.category == Category::Note || nxt.category == Category::Rest ||
+              nxt.category == Category::End) {
+            break;
+          }
+          if (nxt.category == Category::Tie) {
+            span += std::max(nxt.deltaTime, nxt.duration);
+          }
+        }
+        if (span > 0) noteSpans.emplace_back(ev.tick, ev.tick + span);
+      } else if (ev.opcode == 0xA1) {
+        progTicks.insert(ev.tick);
+      }
+    }
+    auto isMidNote = [&](std::int32_t tick) -> bool {
+      if (noteTicks.count(tick) != 0) return false;
+      for (const auto& [st, en] : noteSpans) {
+        if (tick > st && tick < en) return true;
+        if (st > tick) break;
+      }
+      return false;
+    };
+
+    std::vector<bool> keep(n, true);
+    // Drop same-tick duplicate dedup controls (keep last value at that tick).
+    for (std::size_t i = 0; i < n; ++i) {
+      const Event& ev = track.events[i];
+      if (protectedIdx[i] || !isDedupOp(ev.opcode) || ev.operandBytes == 0) continue;
+      for (std::size_t j = i + 1; j < n; ++j) {
+        const Event& nxt = track.events[j];
+        if (nxt.tick != ev.tick) break;
+        if (nxt.opcode == ev.opcode && nxt.operandBytes > 0) {
+          keep[i] = false;
+          break;
+        }
+      }
+    }
+
+    int lastVal[256];
+    std::int32_t lastTick[256];
+    std::fill(std::begin(lastVal), std::end(lastVal), -1);
+    std::fill(std::begin(lastTick), std::end(lastTick), -100000);
+
+    std::vector<Event> rebuilt;
+    std::vector<std::uint32_t> oldToNew(n, 0);
+    rebuilt.reserve(n);
+
+    for (std::size_t i = 0; i < n; ++i) {
+      oldToNew[i] = static_cast<std::uint32_t>(rebuilt.size());
+      if (!keep[i]) continue;
+      Event ev = track.events[i];
+      if (protectedIdx[i]) {
+        std::fill(std::begin(lastVal), std::end(lastVal), -1);
+        std::fill(std::begin(lastTick), std::end(lastTick), -100000);
+        rebuilt.push_back(std::move(ev));
+        continue;
+      }
+      if (ev.operandBytes > 0 && isDedupOp(ev.opcode)) {
+        const std::uint8_t op = ev.opcode;
+        const int val = static_cast<int>(ev.raw[0]);
+        const bool midNote = isMidNote(ev.tick);
+        if (lastVal[op] == val) continue;
+        if (level >= 3 && isLevelOp(op) && midNote) continue;
+        if (level >= 2 && op == 0xD8 && val != 0 && midNote) continue;
+        if (level >= 1 && isLevelOp(op) && midNote && lastVal[op] >= 0) {
+          const int minStep = (level >= 2) ? 8 : 4;
+          const int minGap = (level >= 2) ? 12 : 6;
+          if (std::abs(val - lastVal[op]) < minStep || (ev.tick - lastTick[op]) < minGap) {
+            continue;
+          }
+        }
+        lastVal[op] = val;
+        lastTick[op] = ev.tick;
+      } else if (level >= 3 && isAdsrOp(ev.opcode) && progTicks.count(ev.tick) != 0) {
+        continue;
+      } else if (level >= 4 && ev.category == Category::Note) {
+        // Collapse immediately following unprotected Tie chunks into one Note <= totalSpan
+        // (preserving note-off rest gaps, never rounding UP past totalSpan).
+        std::int32_t totalSpan = spanOfOwnTime(ev);
+        std::size_t consumeEnd = i + 1;
+        while (consumeEnd < n && !protectedIdx[consumeEnd] &&
+               track.events[consumeEnd].category == Category::Tie) {
+          totalSpan += spanOfOwnTime(track.events[consumeEnd]);
+          ++consumeEnd;
+        }
+        if (consumeEnd > i + 1 && totalSpan > 0) {
+          int bestIdx = -1;
+          std::int32_t bestSpan = 0;
+          for (std::size_t k = 0; k < table.size(); ++k) {
+            const std::int32_t d = static_cast<std::int32_t>(table[k]);
+            if (d <= totalSpan && d > bestSpan) {
+              bestSpan = d;
+              bestIdx = static_cast<int>(k);
+            }
+          }
+          if (bestIdx >= 0) {
+            ev.opcode = static_cast<std::uint8_t>((ev.opcode - (ev.opcode % 11)) + bestIdx);
+            ev.deltaTime = bestSpan;
+            ev.duration = bestSpan;
+            for (std::size_t c = i + 1; c < consumeEnd; ++c) {
+              oldToNew[c] = static_cast<std::uint32_t>(rebuilt.size());
+            }
+            i = consumeEnd - 1;
+          }
+        }
+      }
+      rebuilt.push_back(std::move(ev));
+    }
+
+    if (rebuilt.size() != n) {
+      const auto remap = [&oldToNew, sz = rebuilt.size()](std::uint32_t idx) -> std::uint32_t {
+        if (idx < oldToNew.size()) return oldToNew[idx];
+        return static_cast<std::uint32_t>(sz > 0 ? sz - 1 : 0);
+      };
+      if (track.loopPoint != 0) track.loopPoint = remap(track.loopPoint);
+      if (track.loopEnd != 0) track.loopEnd = remap(track.loopEnd);
+      for (Event& ev : rebuilt) {
+        if (ev.category == Category::Loop || ev.category == Category::Jump) {
+          ev.target = remap(ev.target);
+        }
+      }
+      track.events = std::move(rebuilt);
+    }
+  }
+}
+
 void layoutImageLessSequence(Sequence& seq) {
-  // THE V1_0 SIZE FIELD IS 16 BITS, and the correct-octave layout of a converted FF8/FF9 song can be
-  // larger than it: FF8 "407 The Legendary Beast" lays out to 67,413 bytes with its 0xA5 state and just
-  // under the ceiling without it. The pipeline is therefore measured, not guessed: run it once with the
-  // octave state, and if the byte size no longer fits the header, re-run it without the state and SAY
-  // SO in the diagnostics. The alternative - keeping the octave state and letting `size` wrap - wrote a
-  // file whose header claimed 1,861 bytes while the sequence was 67,413.
+  // THE V1_0 SIZE FIELD IS 16 BITS, and the correct-octave layout of a converted song can be
+  // larger than it (0x1000F = 65,551 bytes total: 0x10 header + 0xFFFF size). First try the
+  // untouched layout; if it overflows, apply progressive compaction while preserving octaves.
+  // Only drop octaves as a last resort if even level-4 compaction still overflows.
   const Sequence beforeOctaves = seq;
   layoutPipeline(seq, true);
-  if (seq.length > 0x1000Full) {
+  if (seq.length <= 0x1000Full) return;
+
+  const std::uint32_t initialLength = seq.length;
+  for (int level = 0; level <= 4; ++level) {
     seq = beforeOctaves;
-    layoutPipeline(seq, false);
-    seq.diagnostics.push_back(
-        "octave state not emitted for the FF7 target: the correct-octave layout is larger than "
-        "VERSION_1_0's 16-bit size field (65,535 bytes), so this file's notes play in the wrong octave; "
-        "the FF9 target carries octaves in its own encoder and is the lossless choice for this song");
+    compactImageLessSequenceForV1Budget(seq, level);
+    layoutPipeline(seq, true);
+    if (seq.length <= 0x1000Full) {
+      seq.diagnostics.push_back(
+          "FF7 sequence size fit: compacted level " + std::to_string(level) + " (" +
+          std::to_string(initialLength) + " -> " + std::to_string(seq.length) +
+          " bytes, octaves preserved)");
+      return;
+    }
   }
+
+  seq = beforeOctaves;
+  compactImageLessSequenceForV1Budget(seq, 4);
+  layoutPipeline(seq, false);
+  seq.diagnostics.push_back(
+      "octave state not emitted for the FF7 target: the correct-octave layout is larger than "
+      "VERSION_1_0's 16-bit size field (65,535 bytes), so this file's notes play in the wrong octave; "
+      "the FF9 target carries octaves in its own encoder and is the lossless choice for this song");
 }
 
 

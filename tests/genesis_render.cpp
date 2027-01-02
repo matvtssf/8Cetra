@@ -3985,7 +3985,7 @@ void testSor2PitchBendsAndNoteOffsToPsx() {
     }
   }
 
-  // 3. Full-length SoR2 VGM & ROM V3 (FF8/FF9) sequence block size check (must fit <= 65,539 B).
+  // 3. Full-length SoR2 VGM & ROM FF7/FF8/FF9 sequence block size check (must fit u16 limit).
   const auto checkFullSongV3Fit = [&](const std::string& label,
                                       const akseq::driver::ImportedSong& song) {
     akseq::hub::DocumentProjectionOptions pOpt;
@@ -3993,6 +3993,30 @@ void testSor2PitchBendsAndNoteOffsToPsx() {
     const auto proj = akseq::hub::projectDocument(song.sequence, &song.bank, pOpt);
     check(proj.projected, label + " full-song projects to HubScore");
     if (!proj.projected) return;
+    {
+      akseq::hub::PsxRealizeOptions rOpt;
+      rOpt.sourceDriverId = "genesis";
+      rOpt.targetDriverId = "ff7";
+      rOpt.splitPolyphonicTracks = false;
+      const auto realized = akseq::hub::realizePsxSequence(proj.score, rOpt);
+      check(realized.ok, label + " full-song -> ff7 realize succeeds");
+      akseq::codec::akao::Sequence laid = realized.sequence;
+      akseq::codec::akao::layoutImageLessSequence(laid);
+      const auto enc = akseq::codec::akao::encode(laid);
+      std::cout << "  FF7 size " << label << " -> ff7: "
+                << (enc.ok() ? std::to_string(enc.value.size()) : ("FAIL: " + enc.error.detail))
+                << " B";
+      for (const auto& d : laid.diagnostics) {
+        if (d.find("size fit") != std::string::npos ||
+            d.find("octave state not emitted") != std::string::npos) {
+          std::cout << " [" << d << "]";
+        }
+      }
+      std::cout << "\n";
+      check(enc.ok() && enc.value.size() <= 65551u,
+            label + " full-song -> ff7 fits u16 V1 sequence limit (<= 65551 B): " +
+                (enc.ok() ? std::to_string(enc.value.size()) : enc.error.detail));
+    }
     for (const std::string& target : {"ff8", "ff9"}) {
       akseq::hub::PsxRealizeOptions rOpt;
       rOpt.sourceDriverId = "genesis";
