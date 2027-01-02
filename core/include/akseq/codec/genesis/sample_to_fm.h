@@ -1,0 +1,225 @@
+#pragma once
+
+// Native C++ sample -> YM2612 conversion.
+//
+// Two related jobs live here:
+//   * DAC copy: resample/quantise a source sample for a Genesis-family sample
+//     destination (YM2612 channel-6 DAC, Sega CD RF5C164, or 32X PWM).
+//   * FM rebuild: analyse a pitched sample and fit a four-operator YM2612
+//     patch for each selected algorithm.  Search uses a compact C++ YM2612
+//     model; the candidates returned to the UI are re-rendered through the
+//     real GenesisRenderer so the preview is the same engine the editor uses.
+//
+// This module is UI-free and thread-safe (no globals).  All per-run state is
+// local so the modal can fit on a worker thread without blocking its preview.
+
+#include "akseq/config/fm_patch.h"
+#include "akseq/play/akao_bank.h"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace akseq::codec::genesis {
+
+enum class SampleToFmMode : std::uint8_t {
+  DacCopy = 0,
+  FmRebuild = 1,
+};
+
+enum class SampleToFmTarget : std::uint8_t {
+  MegaDrive = 0,
+  MegaDriveSegaCd = 1,
+  MegaDrive32X = 2,
+  MegaDriveSegaCd32X = 3,
+};
+
+enum class SampleToFmDestination : std::uint8_t {
+  Ym2612Dac = 0,
+  SegaCdRf5c164 = 1,
+  Pwm32x = 2,
+};
+
+struct SampleToFmTargetCapabilities {
+  bool segaCdPcm = false;
+  bool pwm32x = false;
+  int fmChannels = 6;
+  int ymDacChannels = 1;   // channel 6, shared with the sixth FM channel
+  int psgToneChannels = 3;
+  int psgNoiseChannels = 1;
+  int rf5c164Channels = 0;
+  int pwmChannels = 0;
+  std::uint32_t rf5c164RamBytes = 0;
+};
+
+[[nodiscard]] SampleToFmTargetCapabilities sampleToFmTargetCapabilities(
+    SampleToFmTarget target) noexcept;
+[[nodiscard]] bool sampleToFmDestinationAvailable(SampleToFmTarget target,
+                                                  SampleToFmDestination destination) noexcept;
+[[nodiscard]] unsigned sampleToFmDestinationBaseRate(SampleToFmDestination destination) noexcept;
+[[nodiscard]] const char* sampleToFmTargetName(SampleToFmTarget target) noexcept;
+[[nodiscard]] const char* sampleToFmDestinationName(SampleToFmDestination destination) noexcept;
+
+// Number of bank rows the Samples-to-FM workbench can turn into a source:
+// non-FM rows with sourcePcm, plus image-backed PS1-family rows with decodable
+// SPU data.  The shell uses this to decide whether a change to a Mega Drive
+// target should offer the modal automatically.
+[[nodiscard]] std::size_t sampleToFmSourceCount(const play::AkaoBank& bank) noexcept;
+
+// Mono source PCM.  `rootKey` is the MIDI key at which the frames play at
+// `sampleRate`; -1 means unknown (the UI normally fills it from the bank row).
+struct SampleToFmSource {
+  std::vector<std::int16_t> pcm;
+  unsigned sampleRate = 0;
+  int rootKey = -1;
+  int fineTuneCents = 0;
+  bool looped = false;
+  std::uint32_t loopStart = 0;
+  std::uint32_t loopEnd = 0;  // 0 = pcm.size()
+};
+
+struct SampleToFmOptions {
+  SampleToFmMode mode = SampleToFmMode::FmRebuild;
+  SampleToFmTarget target = SampleToFmTarget::MegaDrive;
+  SampleToFmDestination destination = SampleToFmDestination::Ym2612Dac;
+
+  int fitKey = -1;  // -1 = source root key
+  double maxAnalysisSeconds = 0.85;
+  int algorithmMask = 0xFF;  // bit N = algorithm N
+  int screenCandidates = 24;  // random/heuristic seeds per algorithm
+  int refineRounds = 2;
+  int refineBudget = 28;  // mutations per surviving seed per round
+  bool fitFeedback = true;
+  bool fitDetune = false;
+  bool fitEnvelope = true;
+
+  // Relative importance of the objective terms.  Zero is allowed; all four
+  // zero falls back to the defaults.
+  double harmonicWeight = 1.0;
+  double waveformWeight = 0.55;
+  double envelopeWeight = 0.65;
+  double attackWeight = 0.50;
+
+  // DAC-copy controls.  Jitter is deterministic from `dacSeed`, including
+  // both an LSB dither and a small sub-sample timing wobble.
+  bool dacQuantize = true;
+  bool dacJitter = false;
+  double dacJitterAmount = 0.35;  // 0..1
+  std::uint32_t dacSeed = 0x2612u;
+  bool dacNormalize = true;
+  bool dacLoop = false;
+  std::uint32_t dacLoopStart = 0;  // source frames; 0 = use source loop
+  std::uint32_t dacLoopEnd = 0;    // source frames; 0 = use source loop/end
+};
+
+struct SampleToFmAnalysis {
+  bool valid = false;
+  std::string error;
+  int rootKey = 60;
+  int sourceRootKey = 60;
+  double fundamentalHz = 440.0;
+  double sourceSeconds = 0.0;
+  double analysedSeconds = 0.0;
+  double peak = 0.0;
+  double rms = 0.0;
+  double noiseRatio = 0.0;
+  double pitchConfidence = 0.0;
+  int frames = 0;
+  double attackMs = 0.0;
+  std::vector<float> envelope;   // 24 normalised RMS points, 0..1
+  std::vector<float> harmonics;  // 16 normalised harmonic magnitudes, 0..1
+  std::string summary;
+  std::string recommendation;
+};
+
+struct SampleToFmDacResult {
+  bool ok = false;
+  std::string error;
+  SampleToFmDestination destination = SampleToFmDestination::Ym2612Dac;
+  std::vector<std::int16_t> pcm;
+  unsigned sampleRate = 44100;
+  int rootKey = 60;
+  bool looped = false;
+  std::uint32_t loopStart = 0;
+  std::uint32_t loopEnd = 0;
+  double peak = 0.0;
+  double rms = 0.0;
+  std::size_t encodedBytes = 0;
+  std::string summary;
+};
+
+struct SampleToFmCandidate {
+  std::uint8_t algorithm = 0;
+  double score = 0.0;
+  double harmonicScore = 0.0;
+  double waveformScore = 0.0;
+  double envelopeScore = 0.0;
+  double attackScore = 0.0;
+  double residual = 1.0;
+  config::FmPatch patch{};
+  std::vector<std::int16_t> renderedPcm;  // real GenesisRenderer preview
+  unsigned previewRate = 44100;
+  int previewKey = 60;
+  std::string label;
+};
+
+struct SampleToFmResult {
+  bool ok = false;
+  std::string error;
+  SampleToFmSource source{};
+  SampleToFmOptions options{};
+  SampleToFmAnalysis analysis{};
+  SampleToFmDacResult dac{};
+  std::vector<SampleToFmCandidate> candidates;
+  int bestCandidate = -1;
+  double elapsedSeconds = 0.0;
+  std::uint64_t evaluations = 0;
+  std::vector<std::string> diagnostics;
+};
+
+using SampleToFmProgress =
+    std::function<void(int done, int total, const std::string& stage)>;
+
+// Analyse source pitch/envelope/spectrum only.  Cheap enough to run on every
+// source selection; never renders or searches.
+[[nodiscard]] SampleToFmAnalysis analyzeSampleToFm(
+    const SampleToFmSource& source, const SampleToFmOptions& options = {});
+
+// Direct sample conversion for the selected destination chip.  Ignores
+// options.mode and algorithm fields.
+[[nodiscard]] SampleToFmDacResult convertSampleToYmDac(
+    const SampleToFmSource& source, const SampleToFmOptions& options = {});
+
+// Run the complete requested job (DAC copy and, for FmRebuild, the
+// eight-algorithm search).  `progress` and `cancel` are optional and may be
+// called from the worker thread.
+[[nodiscard]] SampleToFmResult convertSampleToFm(
+    const SampleToFmSource& source, const SampleToFmOptions& options = {},
+    const SampleToFmProgress& progress = {}, std::atomic<bool>* cancel = nullptr);
+
+// Re-render one already-fitted patch at a different key for the modal's
+// audition strip.  Uses the real GenesisRenderer, not the search model.
+[[nodiscard]] SampleToFmDacResult renderFmCandidatePreview(
+    const config::FmPatch& patch, int key, double seconds = 0.65,
+    unsigned sampleRate = 44100);
+
+// Evaluate and render one hand-edited patch against the same source target.
+// Returns a one-candidate SampleToFmResult (with analysis and DAC copy) so the
+// modal can update its score and preview live after an operator edit.
+[[nodiscard]] SampleToFmResult evaluateSampleToFmPatch(
+    const SampleToFmSource& source, const SampleToFmOptions& options,
+    const config::FmPatch& patch, int key);
+
+// Apply a conversion result to one existing bank row in memory (the caller
+// owns the bank; the modal's commit path decides when this is called).
+// FM rebuild replaces the row's voice with the chosen patch; DAC copy replaces
+// its sourcePcm with the converted destination bytes.  Other rows are left
+// untouched.  Returns false with a reason if the row/result is invalid.
+[[nodiscard]] bool applySampleToFmResultToBank(
+    play::AkaoBank& bank, std::size_t row, const SampleToFmResult& result,
+    int candidateIndex, std::string* error = nullptr);
+
+}  // namespace akseq::codec::genesis

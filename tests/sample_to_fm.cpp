@@ -1,0 +1,470 @@
+#include "akseq/codec/genesis/sample_to_fm.h"
+#include "akseq/codec/genesis/genesis_export.h"
+#include "akseq/codec/genesis/genesis_import.h"
+#include "akseq/codec/genesis/vgm.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+
+void check(bool condition, const std::string& message) {
+  if (condition) return;
+  std::cerr << "FAIL: " << message << "\n";
+  ++failures;
+}
+
+constexpr double kPi = 3.14159265358979323846;
+
+std::vector<std::int16_t> makeTone(double seconds, double hz, double sampleRate, int rootKey) {
+  const std::size_t frames = static_cast<std::size_t>(std::llround(seconds * sampleRate));
+  std::vector<std::int16_t> pcm(frames);
+  for (std::size_t i = 0; i < frames; ++i) {
+    const double t = static_cast<double>(i) / sampleRate;
+    const double attack = std::min(1.0, t / 0.012);
+    const double decay = 0.35 + 0.65 * std::exp(-t * 4.0);
+    double v = 0.62 * std::sin(2.0 * kPi * hz * t) +
+               0.20 * std::sin(2.0 * kPi * hz * 2.0 * t + 0.3) +
+               0.12 * std::sin(2.0 * kPi * hz * 3.0 * t + 0.7);
+    if (rootKey == 60) {
+      // A 60-key target at 44.1 kHz is C4 = 261.6256 Hz; the caller passes hz.
+      (void)rootKey;
+    }
+    pcm[i] = static_cast<std::int16_t>(std::clamp(std::lround(v * attack * decay * 28000.0), -32768L, 32767L));
+  }
+  return pcm;
+}
+
+akseq::play::AkaoBank makeOneRowBank() {
+  akseq::play::AkaoBank bank;
+  akseq::play::AkaoArticulation art;
+  art.unityKey = 60;
+  art.storedRateHz = 44100;
+  bank.articulations.push_back(art);
+  bank.sourcePcm.push_back({});
+  bank.genesisPatches.push_back({});
+  bank.articulationNames.push_back("Test Sample");
+  bank.articulationSources.push_back("unit-test");
+  bank.programMap.push_back(0);
+  return bank;
+}
+
+void testCapabilities() {
+  using T = akseq::codec::genesis::SampleToFmTarget;
+  using D = akseq::codec::genesis::SampleToFmDestination;
+  using akseq::codec::genesis::sampleToFmTargetCapabilities;
+  using akseq::codec::genesis::sampleToFmDestinationAvailable;
+  using akseq::codec::genesis::sampleToFmDestinationBaseRate;
+  const auto md = sampleToFmTargetCapabilities(T::MegaDrive);
+  check(md.fmChannels == 6 && md.psgToneChannels == 3 && md.psgNoiseChannels == 1,
+        "Mega Drive profile has 6 FM and 4 PSG channels");
+  check(!md.segaCdPcm && !md.pwm32x && md.rf5c164Channels == 0 && md.pwmChannels == 0,
+        "Mega Drive profile does not expose Sega CD or 32X PCM");
+  const auto cd = sampleToFmTargetCapabilities(T::MegaDriveSegaCd);
+  check(cd.segaCdPcm && !cd.pwm32x && cd.rf5c164Channels == 8 && cd.rf5c164RamBytes == 65536,
+        "Mega Drive + Sega CD profile exposes eight RF5C164 channels and 64 KiB RAM");
+  const auto x32 = sampleToFmTargetCapabilities(T::MegaDrive32X);
+  check(x32.pwm32x && !x32.segaCdPcm && x32.pwmChannels == 2,
+        "Mega Drive + 32X profile exposes two PWM channels");
+  const auto both = sampleToFmTargetCapabilities(T::MegaDriveSegaCd32X);
+  check(both.segaCdPcm && both.pwm32x && both.rf5c164Channels == 8 && both.pwmChannels == 2,
+        "combined profile exposes both sample subsystems");
+  check(sampleToFmDestinationAvailable(T::MegaDrive, D::Ym2612Dac), "YM DAC is always available");
+  check(!sampleToFmDestinationAvailable(T::MegaDrive, D::SegaCdRf5c164) &&
+            !sampleToFmDestinationAvailable(T::MegaDrive, D::Pwm32x),
+        "Sega CD and 32X destinations are unavailable on plain Mega Drive");
+  check(sampleToFmDestinationAvailable(T::MegaDriveSegaCd, D::SegaCdRf5c164) &&
+            !sampleToFmDestinationAvailable(T::MegaDriveSegaCd, D::Pwm32x),
+        "Sega CD profile enables only the RF5C164 destination");
+  check(sampleToFmDestinationAvailable(T::MegaDrive32X, D::Pwm32x) &&
+            !sampleToFmDestinationAvailable(T::MegaDrive32X, D::SegaCdRf5c164),
+        "32X profile enables only the PWM destination");
+  check(sampleToFmDestinationBaseRate(D::Ym2612Dac) == 44100u &&
+            sampleToFmDestinationBaseRate(D::SegaCdRf5c164) == 32552u &&
+            sampleToFmDestinationBaseRate(D::Pwm32x) == 22020u,
+        "each sample destination uses its own base rate");
+  akseq::play::AkaoBank empty;
+  check(akseq::codec::genesis::sampleToFmSourceCount(empty) == 0,
+        "an empty bank exposes no sample-to-FM sources");
+  akseq::play::AkaoBank imageBank;
+  imageBank.spuDest = 0x1000;
+  imageBank.samples.assign(32, 0);
+  akseq::play::AkaoArticulation imageArt;
+  imageArt.spuStart = 0x1000;
+  imageBank.articulations.push_back(imageArt);
+  check(akseq::codec::genesis::sampleToFmSourceCount(imageBank) == 1,
+        "an image-backed PS1 sample row is visible to the sample-to-FM source count");
+  imageBank.genesisPatches.resize(1);
+  imageBank.genesisPatches[0].kind = akseq::config::GenesisVoiceKind::Fm;
+  imageBank.genesisPatches[0].hasFm = true;
+  check(akseq::codec::genesis::sampleToFmSourceCount(imageBank) == 0,
+        "an FM row is not counted as a sample-to-FM source");
+}
+
+void testAnalysisAndDac() {
+  using namespace akseq::codec::genesis;
+  const double hz = 261.6255653;  // C4 / MIDI 60
+  SampleToFmSource source;
+  source.sampleRate = 44100;
+  source.rootKey = 60;
+  source.pcm = makeTone(0.45, hz, 44100.0, 60);
+  source.looped = true;
+  source.loopStart = 2000;
+  source.loopEnd = 12000;
+
+  SampleToFmOptions options;
+  const SampleToFmAnalysis analysis = analyzeSampleToFm(source, options);
+  check(analysis.valid, "analysis accepts a pitched sample");
+  check(analysis.rootKey == 60 && analysis.sourceRootKey == 60, "analysis keeps the declared root key");
+  check(analysis.noiseRatio < 0.35, "analysis classifies a three-partial tone as mostly harmonic");
+  check(analysis.envelope.size() == 24 && analysis.harmonics.size() == 16,
+        "analysis returns the documented envelope and harmonic vectors");
+  check(analysis.harmonics[0] > analysis.harmonics[1] && analysis.harmonics[1] > analysis.harmonics[2] &&
+            analysis.harmonics[2] > analysis.harmonics[5],
+        "analysis harmonic ordering follows the synthetic spectrum");
+  check(analysis.attackMs > 1.0 && analysis.attackMs < 80.0, "analysis measures a short attack");
+  check(!analysis.summary.empty() && !analysis.recommendation.empty(),
+        "analysis produces human-readable summary and recommendation");
+
+  SampleToFmSource autoSource = source;
+  autoSource.rootKey = -1;
+  const SampleToFmAnalysis autoAnalysis = analyzeSampleToFm(autoSource, options);
+  check(autoAnalysis.valid && std::abs(autoAnalysis.rootKey - 60) <= 1,
+        "analysis estimates pitch when the source root key is unknown");
+
+  options.destination = SampleToFmDestination::Ym2612Dac;
+  options.dacNormalize = true;
+  options.dacQuantize = true;
+  options.dacSeed = 1234;
+  options.dacLoop = true;
+  const SampleToFmDacResult clean = convertSampleToYmDac(source, options);
+  check(clean.ok && clean.sampleRate == 44100u && !clean.pcm.empty(),
+        "DAC copy succeeds for the YM2612 destination");
+  check(clean.looped && clean.loopStart > 0 && clean.loopEnd > clean.loopStart,
+        "DAC copy preserves and rescales a source loop");
+  check(clean.peak <= 0.93 && clean.peak > 0.5, "DAC copy normalises without clipping");
+  bool quantised = true;
+  for (std::int16_t s : clean.pcm) {
+    if ((s % 256) != 0) {
+      quantised = false;
+      break;
+    }
+  }
+  check(quantised, "YM2612 DAC copy is quantised to the 8-bit DAC grid");
+
+  SampleToFmOptions jittered = options;
+  jittered.dacJitter = true;
+  jittered.dacJitterAmount = 0.6;
+  const SampleToFmDacResult jitterA = convertSampleToYmDac(source, jittered);
+  const SampleToFmDacResult jitterB = convertSampleToYmDac(source, jittered);
+  check(jitterA.ok && jitterA.pcm == jitterB.pcm, "jittered DAC copy is deterministic from its seed");
+  check(jitterA.pcm != clean.pcm, "jitter changes the DAC copy");
+
+  SampleToFmOptions sega = options;
+  sega.destination = SampleToFmDestination::SegaCdRf5c164;
+  const SampleToFmDacResult blocked = convertSampleToYmDac(source, sega);
+  check(!blocked.ok && !blocked.error.empty(), "Sega CD destination refuses a plain Mega Drive profile");
+  sega.target = SampleToFmTarget::MegaDriveSegaCd;
+  const SampleToFmDacResult rf = convertSampleToYmDac(source, sega);
+  check(rf.ok && rf.sampleRate == 32552u && !rf.pcm.empty() && rf.encodedBytes == rf.pcm.size() + 1,
+        "Sega CD destination converts at the RF5C164 rate and reports bank bytes");
+
+  SampleToFmOptions x32 = options;
+  x32.destination = SampleToFmDestination::Pwm32x;
+  x32.target = SampleToFmTarget::MegaDrive32X;
+  const SampleToFmDacResult pwm = convertSampleToYmDac(source, x32);
+  check(pwm.ok && pwm.sampleRate == 22020u && pwm.encodedBytes == pwm.pcm.size() * 4,
+        "32X PWM destination converts at 22020 Hz and reports stereo-stream bytes");
+
+  SampleToFmOptions dacModeOptions = options;
+  dacModeOptions.mode = SampleToFmMode::DacCopy;
+  SampleToFmResult modeResult = convertSampleToFm(source, dacModeOptions);
+  check(modeResult.ok, "DAC-copy mode completes through the main entry point");
+  check(modeResult.candidates.empty() && modeResult.dac.ok, "DAC-copy mode does not run the FM search");
+}
+
+void testFmFitAndApply() {
+  using namespace akseq::codec::genesis;
+  SampleToFmSource source;
+  source.sampleRate = 44100;
+  source.rootKey = 69;
+  source.pcm = makeTone(0.32, 440.0, 44100.0, 69);
+  SampleToFmOptions options;
+  options.mode = SampleToFmMode::FmRebuild;
+  options.screenCandidates = 8;
+  options.refineRounds = 1;
+  options.refineBudget = 10;
+  options.maxAnalysisSeconds = 0.30;
+  options.dacSeed = 99;
+  options.destination = SampleToFmDestination::Ym2612Dac;
+
+  const auto start = std::chrono::steady_clock::now();
+  const SampleToFmResult result = convertSampleToFm(source, options);
+  const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  check(result.ok, "FM rebuild completes: " + result.error);
+  if (!result.ok) return;
+  check(result.candidates.size() == 8, "FM rebuild returns one candidate for every selected algorithm");
+  check(result.analysis.noiseRatio < 0.35, "FM rebuild shares the harmonic analysis");
+  check(result.bestCandidate == 0, "candidates are ordered by their real-renderer score");
+  bool sorted = true;
+  for (std::size_t i = 1; i < result.candidates.size(); ++i) {
+    if (result.candidates[i].score > result.candidates[i - 1].score + 1.0e-9) sorted = false;
+  }
+  check(sorted, "FM candidates are sorted descending");
+  for (std::size_t i = 0; i < result.candidates.size(); ++i) {
+    const auto& c = result.candidates[i];
+    check(c.score > 0.15 && c.score <= 1.0, "candidate " + std::to_string(i) + " has a usable score");
+    check(c.harmonicScore >= 0.0 && c.harmonicScore <= 1.0 &&
+              c.waveformScore >= 0.0 && c.waveformScore <= 1.0 &&
+              c.envelopeScore >= 0.0 && c.envelopeScore <= 1.0 &&
+              c.attackScore >= 0.0 && c.attackScore <= 1.0,
+          "candidate metric components stay in range");
+    check(!c.renderedPcm.empty() && c.previewRate == 44100u && c.previewKey == 69,
+          "candidate carries a real GenesisRenderer preview");
+    check(c.patch.algorithm <= 7, "candidate stores a valid fitted patch");
+  }
+  check(result.candidates.front().score >= 0.45,
+        "FM rebuild finds a recognisable fit for the synthetic harmonic tone");
+  check(result.evaluations > 0 && result.elapsedSeconds > 0.0, "FM rebuild reports search work and timing");
+  check(elapsed < 8.0, "compact C++ FM search stays fast on a short sample");
+  std::cout << "  FM fit: best=" << result.candidates.front().score
+            << " alg=" << static_cast<int>(result.candidates.front().algorithm)
+            << " evals=" << result.evaluations << " elapsed=" << elapsed << "s\n";
+
+  const SampleToFmResult again = convertSampleToFm(source, options);
+  check(again.ok && again.candidates.size() == result.candidates.size(), "second FM run completes");
+  if (again.ok && !again.candidates.empty()) {
+    check(std::abs(again.candidates.front().score - result.candidates.front().score) < 1.0e-9 &&
+              again.candidates.front().patch == result.candidates.front().patch,
+          "FM search is deterministic in scores and patch bytes");
+  }
+
+  SampleToFmOptions masked = options;
+  masked.algorithmMask = 0x03;
+  const SampleToFmResult limited = convertSampleToFm(source, masked);
+  check(limited.ok && limited.candidates.size() == 2, "algorithm mask limits the returned candidates");
+  for (const auto& c : limited.candidates) {
+    check(c.algorithm == 0 || c.algorithm == 1, "algorithm mask is honoured");
+  }
+
+  SampleToFmOptions cancelledOptions = options;
+  std::atomic<bool> cancel{true};
+  const SampleToFmResult cancelled = convertSampleToFm(source, cancelledOptions, {}, &cancel);
+  check(!cancelled.ok && cancelled.error == "cancelled", "FM rebuild honours cancellation");
+
+  akseq::play::AkaoBank bank = makeOneRowBank();
+  bank.sourcePcm[0].pcm = source.pcm;
+  bank.sourcePcm[0].sampleRate = source.sampleRate;
+  check(sampleToFmSourceCount(bank) == 1, "source count sees a sample-domain bank row before FM conversion");
+  std::string error;
+  check(applySampleToFmResultToBank(bank, 0, result, result.bestCandidate, &error),
+        "FM result applies to a bank row: " + error);
+  check(bank.genesisPatches.size() == 1 && bank.genesisPatches[0].kind == akseq::config::GenesisVoiceKind::Fm &&
+            bank.genesisPatches[0].hasFm &&
+            bank.genesisPatches[0].fm == result.candidates.front().patch,
+        "applying FM result writes the chosen patch and voice kind");
+  check(sampleToFmSourceCount(bank) == 0, "source count drops a row once it is an FM instrument");
+
+  akseq::play::AkaoBank dacBank = makeOneRowBank();
+  SampleToFmOptions dacOptions = options;
+  dacOptions.mode = SampleToFmMode::DacCopy;
+  const SampleToFmResult dacResult = convertSampleToFm(source, dacOptions);
+  check(applySampleToFmResultToBank(dacBank, 0, dacResult, -1, &error),
+        "DAC result applies to a bank row: " + error);
+  check(dacBank.genesisPatches[0].kind == akseq::config::GenesisVoiceKind::Dac &&
+            !dacBank.genesisPatches[0].hasFm &&
+            dacBank.sourcePcm[0].pcm == dacResult.dac.pcm &&
+            dacBank.sourcePcm[0].sampleRate == 44100,
+        "applying DAC result replaces the row PCM and marks a YM2612 DAC voice");
+  check(sampleToFmSourceCount(dacBank) == 1, "source count keeps a converted DAC row available for reconversion");
+
+  const SampleToFmDacResult preview = renderFmCandidatePreview(result.candidates.front().patch, 69, 0.2);
+  check(preview.ok && !preview.pcm.empty() && preview.sampleRate == 44100u,
+        "standalone FM candidate preview renders through GenesisRenderer");
+  auto editedPatch = result.candidates.front().patch;
+  editedPatch.feedback = static_cast<std::uint8_t>((editedPatch.feedback + 3u) & 7u);
+  const SampleToFmResult edited =
+      evaluateSampleToFmPatch(source, options, editedPatch, 69);
+  check(edited.ok && edited.candidates.size() == 1 &&
+            edited.candidates.front().patch.feedback == editedPatch.feedback &&
+            !edited.candidates.front().renderedPcm.empty(),
+        "hand-edited FM patch is re-rendered and rescored through the real renderer");
+  check(!applySampleToFmResultToBank(bank, 0, result, -5, &error), "invalid candidate index is rejected");
+  check(!applySampleToFmResultToBank(bank, 9, result, 0, &error), "out-of-range bank row is rejected");
+}
+
+void testConvertedSampleVgm() {
+  using namespace akseq::codec::genesis;
+  SampleToFmSource source;
+  source.sampleRate = 44100;
+  source.rootKey = 69;
+  source.pcm = makeTone(0.12, 440.0, 44100.0, 69);
+
+  SampleToFmOptions options;
+  options.mode = SampleToFmMode::DacCopy;
+  options.destination = SampleToFmDestination::Pwm32x;
+  options.target = SampleToFmTarget::MegaDrive32X;
+  const SampleToFmResult pwmResult = convertSampleToFm(source, options);
+  check(pwmResult.ok && pwmResult.dac.ok, "PWM conversion succeeds for the VGM check");
+  if (pwmResult.ok) {
+    akseq::play::AkaoBank bank = makeOneRowBank();
+    std::string error;
+    check(applySampleToFmResultToBank(bank, 0, pwmResult, -1, &error),
+          "PWM conversion applies to a single bank row: " + error);
+    akseq::play::HubSchedule plan;
+    plan.sourceDriver = "genesis";
+    plan.ticksPerQuarter = 48;
+    plan.lengthTicks = 24;
+    plan.tempoMap.push_back({.tick = 0, .bpm = 120.0});
+    akseq::play::ScheduleTrack track;
+    track.id = 1;
+    akseq::play::ScheduleNote note;
+    note.track = 1;
+    note.startTick = 0;
+    note.durationTicks = 24;
+    note.pitch = 69.0;
+    note.program = 0;
+    note.velocity = 1.0;
+    track.notes.push_back(note);
+    plan.tracks.push_back(track);
+    const auto exported = exportGenesisVgm(plan, bank);
+    check(exported.ok(), "single-row converted PWM sample exports to VGM: " + exported.error.detail);
+    if (exported.ok()) {
+      check(exported.value.pwmNotes >= 1 && exported.value.skippedNotes == 0,
+            "VGM export writes the converted PWM note rather than skipping it");
+      std::string parseError;
+      const auto parsed = parseVgm(exported.value.bytes, &parseError);
+      check(parsed.has_value(), "converted PWM VGM parses: " + parseError);
+      if (parsed.has_value()) {
+        check(parsed->header.hasYm2612() && parsed->header.hasSn76489() && parsed->header.hasPwm(),
+              "converted PWM VGM declares YM2612, SN76489 and 32X PWM");
+      }
+    }
+  }
+
+  SampleToFmOptions sega = options;
+  sega.destination = SampleToFmDestination::SegaCdRf5c164;
+  sega.target = SampleToFmTarget::MegaDriveSegaCd;
+  const SampleToFmResult rfResult = convertSampleToFm(source, sega);
+  check(rfResult.ok && rfResult.dac.ok, "Sega CD PCM conversion succeeds for the VGM check");
+  if (rfResult.ok) {
+    akseq::play::AkaoBank bank = makeOneRowBank();
+    std::string error;
+    check(applySampleToFmResultToBank(bank, 0, rfResult, -1, &error),
+          "Sega CD conversion applies to a bank row: " + error);
+    akseq::play::HubSchedule plan;
+    plan.sourceDriver = "segacd";
+    plan.ticksPerQuarter = 48;
+    plan.lengthTicks = 24;
+    plan.tempoMap.push_back({.tick = 0, .bpm = 120.0});
+    akseq::play::ScheduleTrack track;
+    track.id = 1;
+    akseq::play::ScheduleNote note;
+    note.track = 1;
+    note.startTick = 0;
+    note.durationTicks = 24;
+    note.pitch = 69.0;
+    note.program = 0;
+    note.velocity = 1.0;
+    track.notes.push_back(note);
+    plan.tracks.push_back(track);
+    const auto exported = exportGenesisVgm(plan, bank);
+    check(exported.ok(), "converted Sega CD PCM sample exports to VGM: " + exported.error.detail);
+    if (exported.ok()) {
+      std::string parseError;
+      const auto parsed = parseVgm(exported.value.bytes, &parseError);
+      check(parsed.has_value() && parsed->header.rf5c164Clock == 12500000,
+            "converted Sega CD VGM declares the RF5C164 clock");
+      check(exported.value.rf5c164Notes >= 1 && exported.value.skippedNotes == 0,
+            "VGM export writes the converted Sega CD PCM note");
+    }
+  }
+}
+
+void testRealVgmSampleIfPresent() {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::path(AKSEQ_SONIC_DIR) / "s1" / "02 Green Hill Zone.vgz";
+  if (!fs::exists(path)) return;
+  std::ifstream in(path, std::ios::binary);
+  const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                        std::istreambuf_iterator<char>());
+  if (bytes.empty()) return;
+  akseq::codec::genesis::GenesisImportOptions importOptions;
+  importOptions.maxSeconds = 1.0;
+  const auto imported = akseq::codec::genesis::importGenesisVgm(bytes, importOptions);
+  check(imported.ok(), "Green Hill VGM imports for the real-sample conversion check");
+  if (!imported.ok()) return;
+  using namespace akseq::codec::genesis;
+  const auto& bank = imported.value.bank;
+  int bestRow = -1;
+  double bestMetric = 1.0e9;
+  SampleToFmAnalysis bestAnalysis;
+  for (std::size_t i = 0; i < bank.sourcePcm.size() && i < bank.articulations.size(); ++i) {
+    const auto& sp = bank.sourcePcm[i];
+    if (sp.pcm.size() < 1000 || sp.pcm.size() > 22000) continue;
+    SampleToFmSource src;
+    src.pcm = sp.pcm;
+    src.sampleRate = sp.sampleRate > 0 ? sp.sampleRate : bank.articulations[i].storedRateHz;
+    src.rootKey = sp.rootKey >= 0 ? sp.rootKey : bank.articulations[i].unityKey;
+    if (src.sampleRate == 0) continue;
+    SampleToFmOptions probe;
+    probe.maxAnalysisSeconds = 0.5;
+    const SampleToFmAnalysis a = analyzeSampleToFm(src, probe);
+    if (!a.valid) continue;
+    const double seconds = static_cast<double>(sp.pcm.size()) / src.sampleRate;
+    const double metric = a.noiseRatio + std::abs(seconds - 0.3) * 0.35;
+    if (metric < bestMetric) {
+      bestMetric = metric;
+      bestRow = static_cast<int>(i);
+      bestAnalysis = a;
+    }
+  }
+  if (bestRow < 0) return;
+  const auto& sp = bank.sourcePcm[static_cast<std::size_t>(bestRow)];
+  SampleToFmSource src;
+  src.pcm = sp.pcm;
+  src.sampleRate = sp.sampleRate > 0 ? sp.sampleRate : bank.articulations[bestRow].storedRateHz;
+  src.rootKey = sp.rootKey >= 0 ? sp.rootKey : bank.articulations[bestRow].unityKey;
+  SampleToFmOptions options;
+  options.maxAnalysisSeconds = 0.5;
+  options.screenCandidates = 10;
+  options.refineRounds = 1;
+  options.refineBudget = 14;
+  const SampleToFmResult result = convertSampleToFm(src, options);
+  check(result.ok && result.candidates.size() == 8 && !result.candidates.front().renderedPcm.empty(),
+        "a real Green Hill VGM sample fits all algorithms with renderer previews");
+  if (result.ok && !result.candidates.empty()) {
+    check(result.candidates.front().score > 0.25,
+          "the real-sample FM fit finds a usable candidate");
+    std::cout << "  real sample row=" << bestRow << " noise=" << bestAnalysis.noiseRatio
+              << " best=" << result.candidates.front().score
+              << " alg=" << static_cast<int>(result.candidates.front().algorithm)
+              << " evals=" << result.evaluations
+              << " elapsed=" << result.elapsedSeconds << "s\n";
+  }
+}
+
+}  // namespace
+
+int main() {
+  testCapabilities();
+  testAnalysisAndDac();
+  testFmFitAndApply();
+  testConvertedSampleVgm();
+  testRealVgmSampleIfPresent();
+  if (failures != 0) {
+    std::cerr << failures << " check(s) failed\n";
+    return 1;
+  }
+  std::cout << "sample_to_fm: all checks passed\n";
+  return 0;
+}

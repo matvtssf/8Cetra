@@ -2949,6 +2949,13 @@ target_compile_definitions(genesis_render PRIVATE "AKSEQ_SONIC_DIR=\"${CMAKE_SOU
 add_test(NAME genesis_render COMMAND genesis_render)
 set_tests_properties(genesis_render PROPERTIES TIMEOUT 120)
 
+add_executable(sample_to_fm sample_to_fm.cpp)
+target_link_libraries(sample_to_fm PRIVATE akseq_core)
+target_compile_options(sample_to_fm PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive- /utf-8,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(sample_to_fm PRIVATE "AKSEQ_SONIC_DIR=\"${CMAKE_SOURCE_DIR}/Sonic123Gen\"")
+add_test(NAME sample_to_fm COMMAND sample_to_fm)
+set_tests_properties(sample_to_fm PROPERTIES TIMEOUT 120)
+
 add_executable(sor_driver sor_driver.cpp)
 target_link_libraries(sor_driver PRIVATE akseq_core)
 target_compile_options(sor_driver PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive- /utf-8,-Wall -Wextra -Wpedantic>)

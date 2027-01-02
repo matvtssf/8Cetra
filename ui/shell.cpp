@@ -17517,6 +17517,31 @@ void MainWindow::onDriverChange(const QString& driverId) {
   if (hasSong()) {
     maybeOfferTargetLibraryMapping("driver change");
   }
+  // CONVERTING A SAMPLE-BASED SESSION TO A MEGA DRIVE-FAMILY TARGET OPENS THE
+  // SAMPLE-TO-FM WORKBENCH.  It is the conversion step: the modal turns the
+  // loaded bank's PCM rows into YM2612 FM instruments or chip-specific PCM.
+  // Do not offer it for a Genesis-family source (switching between MD, Sega CD
+  // and 32X is a chip change, not a sample-to-FM conversion), while a check run
+  // is active, or when the bank has no convertible sample rows.
+  const bool genesisFamilyTarget =
+      currentDriverId_ == "genesis" || currentDriverId_ == "segacd" || currentDriverId_ == "genesis32x";
+  const bool genesisFamilySource =
+      driverId_ == "genesis" || driverId_ == "segacd" || driverId_ == "genesis32x";
+  const bool sampleToFmAutoTrigger =
+      !suppressModals_ || qEnvironmentVariableIsSet("AKSEQ_SMP2FM_UI_ACCEPT");
+  if (hasSong() && sampleToFmAutoTrigger && genesisFamilyTarget && !genesisFamilySource) {
+    const akseq::play::AkaoBank* sourceBank =
+        (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_.get()
+                                                                      : playback_.bank();
+    if (sourceBank != nullptr &&
+        akseq::codec::genesis::sampleToFmSourceCount(*sourceBank) > 0) {
+      QTimer::singleShot(0, this, [this]() {
+        if ((!suppressModals_ || qEnvironmentVariableIsSet("AKSEQ_SMP2FM_UI_ACCEPT")) && hasSong()) {
+          openSampleToFmDialog();
+        }
+      });
+    }
+  }
   // A RUNNING PREVIEW FOLLOWS A MANUAL DRIVER CHANGE, IN PLACE. The user: "when I'm previewing an FF7 song and
   // then change the music system driver manually, I expect the sound system output to change and the reverb to
   // turn into echo ... the settings FF5 uses ... the settings FF4 uses". Rebuilding the sandbox here is what
@@ -38125,11 +38150,134 @@ void MainWindow::openFmToSampleDialog() {
 }
 
 void MainWindow::openSampleToFmDialog() {
-  const akseq::play::AkaoBank* bankPtr =
-      (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_.get()
-                                                                    : playback_.bank();
+  std::shared_ptr<const akseq::play::AkaoBank> baseBankSnapshot;
+  if (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) {
+    baseBankSnapshot = loadedSourceBank_;
+  } else if (playback_.sharedBank() != nullptr && !playback_.sharedBank()->empty()) {
+    baseBankSnapshot = playback_.sharedBank();
+  }
+  const akseq::play::AkaoBank* bankPtr = baseBankSnapshot.get();
   akseq::ui::SampleToFmDialog dialog(theme_, bankPtr, this);
-  dialog.exec();
+  if (currentDriverId_ == "segacd") {
+    dialog.setInitialTarget(akseq::codec::genesis::SampleToFmTarget::MegaDriveSegaCd);
+  } else if (currentDriverId_ == "genesis32x") {
+    dialog.setInitialTarget(akseq::codec::genesis::SampleToFmTarget::MegaDrive32X);
+  } else {
+    dialog.setInitialTarget(akseq::codec::genesis::SampleToFmTarget::MegaDrive);
+  }
+  // Share the session's audio slot so previews go through the same device as
+  // playback, without opening a second output stream while a song is loaded.
+  dialog.setPreviewPcmCallback(
+      [this](const std::vector<std::int16_t>& pcm, unsigned sampleRate, int key) {
+        if (pcm.empty() || sampleRate == 0) return;
+        auto oneBank = std::make_shared<akseq::play::AkaoBank>();
+        akseq::play::AkaoArticulation art;
+        art.unityKey = std::clamp(key, 0, 127);
+        art.storedRateHz = sampleRate;
+        art.sourceDirSlot = 0xFFFF;
+        art.adsrFields = {0, 15, 15, 0x7F, 8, 0, 0, 0};
+        art.adsr = akseq::play::adsrFromFields(art.adsrFields.data());
+        akseq::play::AkaoBank::SourcePcm spcm;
+        spcm.pcm = pcm;
+        spcm.sampleRate = sampleRate;
+        spcm.rootKey = art.unityKey;
+        spcm.looped = false;
+        spcm.loopStart = 0;
+        spcm.loopEnd = static_cast<std::uint32_t>(pcm.size());
+        oneBank->articulations.push_back(art);
+        oneBank->sourcePcm.push_back(std::move(spcm));
+        oneBank->programMap.push_back(0);
+        playback_.playAuditionSampleFromBank(oneBank, {}, 0, art.unityKey, 100,
+                                             art.adsrFields, -1, 127, 64);
+      },
+      [this]() { playback_.stopAudition(); });
+  if (dialog.exec() != QDialog::Accepted || !dialog.hasConversion()) return;
+
+  const auto& conversion = dialog.result();
+  const int selectedCandidate = dialog.selectedCandidateIndex();
+  const int bankRow = dialog.selectedBankRow();
+  if (baseBankSnapshot == nullptr || bankRow < 0 ||
+      static_cast<std::size_t>(bankRow) >= baseBankSnapshot->articulationCount()) {
+    statusBar()->showMessage(uiText("smp2fm.status.noBank"), 8000);
+    return;
+  }
+  auto updatedBank = std::make_shared<akseq::play::AkaoBank>(*baseBankSnapshot);
+  std::string applyError;
+  if (!akseq::codec::genesis::applySampleToFmResultToBank(
+          *updatedBank, static_cast<std::size_t>(bankRow), conversion, selectedCandidate,
+          &applyError)) {
+    statusBar()->showMessage(
+        uiText("smp2fm.status.failed", {{"detail", applyError}}), 9000);
+    return;
+  }
+  const bool genesisFamilyTarget =
+      currentDriverId_ == "genesis" || currentDriverId_ == "segacd" || currentDriverId_ == "genesis32x";
+  if (genesisFamilyTarget) {
+    std::string loadError;
+    if (!playback_.load(seq_, flattened_, loadedPlaybackSeconds_, loadedFadeSeconds_,
+                        &loadError, updatedBank, "Sample-to-FM converted bank")) {
+      statusBar()->showMessage(
+          uiText("smp2fm.status.failed", {{"detail", loadError}}), 9000);
+      return;
+    }
+    clearAudioAlert();
+  }
+
+  // The accepted conversion replaces the session's source bank.  The model is
+  // the editable instrument layer on top; carry the chosen patch into every
+  // instrument that resolves to this bank row, so the Instruments tab and the
+  // next export describe the same FM voice the player now uses.
+  if (importedInstrumentModel_ != nullptr) {
+    auto updatedModel =
+        std::make_shared<akseq::config::InstrumentModel>(*importedInstrumentModel_);
+    bool changed = false;
+    for (auto& instrument : updatedModel->instruments) {
+      bool matches =
+          std::find(instrument.samples.begin(), instrument.samples.end(), bankRow) !=
+          instrument.samples.end();
+      if (!matches && instrument.program >= 0 &&
+          static_cast<std::size_t>(instrument.program) < baseBankSnapshot->programMap.size() &&
+          baseBankSnapshot->programMap[static_cast<std::size_t>(instrument.program)] == bankRow) {
+        matches = true;
+      }
+      if (!matches && instrument.program == bankRow) matches = true;
+      if (!matches) continue;
+      if (conversion.options.mode == akseq::codec::genesis::SampleToFmMode::FmRebuild &&
+          selectedCandidate >= 0 &&
+          static_cast<std::size_t>(selectedCandidate) < conversion.candidates.size()) {
+        instrument.hasFm = true;
+        instrument.fmPatch =
+            conversion.candidates[static_cast<std::size_t>(selectedCandidate)].patch;
+      } else {
+        instrument.hasFm = false;
+        instrument.fmPatch = {};
+      }
+      changed = true;
+    }
+    if (changed) importedInstrumentModel_ = std::move(updatedModel);
+  }
+
+  loadedSourceBank_ = updatedBank;
+  sessionHubAttempted_ = false;
+  sessionHubScore_ = {};
+  if (genesisFamilyTarget) {
+    customFmBakedBank_.reset();
+    customFmBakePlan_.reset();
+    customFmEnvelopes_.clear();
+    applyMixer();
+    applyMuteSolo();
+    if (instruments_ != nullptr) applyInstrumentPaneModel();
+    refreshFromModel();
+    refreshSongPanel();
+    refreshEditActions();
+    statusBar()->showMessage(uiText("smp2fm.status.applied"), 7000);
+  } else {
+    if (instruments_ != nullptr) applyInstrumentPaneModel();
+    refreshFromModel();
+    refreshSongPanel();
+    refreshEditActions();
+    statusBar()->showMessage(uiText("smp2fm.status.saved"), 8000);
+  }
 }
 
 std::size_t MainWindow::applyProgramTransposeToSequence(

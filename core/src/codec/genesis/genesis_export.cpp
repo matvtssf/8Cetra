@@ -592,6 +592,14 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
       if (note.voice >= 0 && note.voice < 2) rows[note.voice] = note.row;
       pwmStartSample = std::min(pwmStartSample, note.startSample);
     }
+    // A converted / imported single-row PWM instrument is mono-compatible:
+    // feed the same source into both halves of the stereo PWM stream.  The VGM
+    // format carries one generated stereo stream, not two independent sample
+    // fetch channels, so this is the faithful export of a one-shot row.
+    if (pwmNoteCount > 0 && (rows[0] >= 0 || rows[1] >= 0)) {
+      if (rows[0] < 0) rows[0] = rows[1];
+      if (rows[1] < 0) rows[1] = rows[0];
+    }
     if (pwmNoteCount > 0 && rows[0] >= 0 && rows[1] >= 0 &&
         static_cast<std::size_t>(rows[0]) < bank.sourcePcm.size() &&
         static_cast<std::size_t>(rows[1]) < bank.sourcePcm.size()) {

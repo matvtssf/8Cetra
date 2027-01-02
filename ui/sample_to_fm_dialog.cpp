@@ -1,143 +1,1685 @@
 #include "sample_to_fm_dialog.h"
 
+#include "playback.h"
+
 #include "akseq/loc/loc.h"
+#include "akseq/codec/genesis/fm_bake.h"
+#include "akseq/sf2/sf2_export.h"
 #include "dialog_chrome.h"
 
 #include <QAbstractItemView>
+#include <QCheckBox>
+#include <QCloseEvent>
+#include <QComboBox>
+#include <QCoreApplication>
+#include <QEventLoop>
+#include <QFile>
+#include <QFontMetrics>
 #include <QFrame>
-#include <QHeaderView>
+#include <QGridLayout>
+#include <QGroupBox>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QLabel>
+#include <QLineEdit>
+#include <QIntValidator>
 #include <QMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
+#include <QProgressBar>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QSlider>
+#include <QSpinBox>
+#include <QSplitter>
+#include <QStackedWidget>
+#include <QStandardItemModel>
+#include <QStringList>
 #include <QTableWidget>
-#include <QTableWidgetItem>
+#include <QTabWidget>
+#include <QThread>
+#include <QTimer>
+#include <QTextStream>
 #include <QVBoxLayout>
 
-namespace akseq::ui {
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <string>
+#include <utility>
 
+namespace akseq::ui {
 namespace {
+
+constexpr double kPi = 3.14159265358979323846;
 
 [[nodiscard]] QString locText(const char* key) {
   return QString::fromStdString(akseq::loc::tr(key));
 }
 
+[[nodiscard]] QString locText(const char* key,
+                              std::initializer_list<akseq::loc::Substitution> values) {
+  return QString::fromStdString(akseq::loc::tr(key, values));
+}
+
+QString formatShortTime(double seconds) {
+  if (seconds < 1.0) return QStringLiteral("%1 ms").arg(static_cast<int>(std::lround(seconds * 1000.0)));
+  return QStringLiteral("%1 s").arg(seconds, 0, 'f', 2);
+}
+
+std::vector<float> displayEnvelope(const std::vector<std::int16_t>& pcm, int points) {
+  std::vector<float> env(static_cast<std::size_t>(std::max(1, points)), 0.0f);
+  if (pcm.empty()) return env;
+  double peak = 0.0;
+  for (int e = 0; e < points; ++e) {
+    const std::size_t begin = (pcm.size() * static_cast<std::size_t>(e)) / static_cast<std::size_t>(points);
+    const std::size_t end = std::max(begin + 1, (pcm.size() * static_cast<std::size_t>(e + 1)) /
+                                                  static_cast<std::size_t>(points));
+    double sum = 0.0;
+    std::size_t count = 0;
+    for (std::size_t i = begin; i < std::min(end, pcm.size()); ++i) {
+      const double v = static_cast<double>(pcm[i]) / 32768.0;
+      sum += v * v;
+      ++count;
+    }
+    const double rms = count > 0 ? std::sqrt(sum / static_cast<double>(count)) : 0.0;
+    env[static_cast<std::size_t>(e)] = static_cast<float>(rms);
+    peak = std::max(peak, rms);
+  }
+  if (peak > 1.0e-9) {
+    for (float& v : env) v = static_cast<float>(static_cast<double>(v) / peak);
+  }
+  return env;
+}
+
+std::vector<float> displayHarmonics(const std::vector<std::int16_t>& pcm, double sampleRate,
+                                    double f0, int count = 16) {
+  std::vector<float> out(static_cast<std::size_t>(std::max(1, count)), 0.0f);
+  if (pcm.size() < 128 || sampleRate <= 0.0 || !(f0 > 0.0)) return out;
+  const std::size_t start = pcm.size() >= 2048 ? std::min(pcm.size() - 2048, pcm.size() / 5) : 0;
+  const std::size_t length = std::min<std::size_t>(2048, pcm.size() - start);
+  if (length < 64) return out;
+  std::vector<double> window(length);
+  double windowSum = 0.0;
+  for (std::size_t i = 0; i < length; ++i) {
+    window[i] = 0.5 - 0.5 * std::cos(2.0 * kPi * static_cast<double>(i) /
+                                     static_cast<double>(length - 1));
+    windowSum += window[i];
+  }
+  double peak = 0.0;
+  std::vector<double> amps(static_cast<std::size_t>(count), 0.0);
+  for (int k = 1; k <= count; ++k) {
+    const double hz = f0 * static_cast<double>(k);
+    if (hz >= sampleRate * 0.5) break;
+    const double omega = 2.0 * kPi * std::fmod(hz, sampleRate) / sampleRate;
+    const double rotCos = std::cos(omega);
+    const double rotSin = std::sin(omega);
+    double c = 1.0;
+    double s = 0.0;
+    double re = 0.0;
+    double im = 0.0;
+    for (std::size_t i = 0; i < length; ++i) {
+      const double x = static_cast<double>(pcm[start + i]) / 32768.0 * window[i];
+      re += x * c;
+      im -= x * s;
+      const double nextC = c * rotCos - s * rotSin;
+      const double nextS = s * rotCos + c * rotSin;
+      c = nextC;
+      s = nextS;
+    }
+    const double amp = windowSum > 0.0 ? 2.0 * std::hypot(re, im) / windowSum : 0.0;
+    amps[static_cast<std::size_t>(k - 1)] = amp;
+    peak = std::max(peak, amp);
+  }
+  for (int k = 0; k < count; ++k) {
+    out[static_cast<std::size_t>(k)] =
+        peak > 1.0e-12 ? static_cast<float>(amps[static_cast<std::size_t>(k)] / peak) : 0.0f;
+  }
+  return out;
+}
+
+double midiToHz(double key) { return 440.0 * std::pow(2.0, (key - 69.0) / 12.0); }
+
+int peakMilliForUi(const std::vector<std::int16_t>& pcm) {
+  int peak = 0;
+  for (std::int16_t sample : pcm) peak = std::max(peak, std::abs(static_cast<int>(sample)));
+  return peak * 1000 / 32768;
+}
+
+QSpinBox* makeSpin(int lo, int hi, int value, const QString& objectName, QWidget* parent) {
+  auto* spin = new QSpinBox(parent);
+  spin->setRange(lo, hi);
+  spin->setValue(std::clamp(value, lo, hi));
+  spin->setKeyboardTracking(false);
+  spin->setAlignment(Qt::AlignCenter);
+  spin->setObjectName(objectName);
+  return spin;
+}
+
+QLabel* makeCaption(const QString& text, QWidget* parent) {
+  auto* label = new QLabel(text, parent);
+  label->setObjectName(QStringLiteral("formLabel"));
+  return label;
+}
+
+QLabel* makeHint(const QString& text, QWidget* parent) {
+  auto* label = new QLabel(text, parent);
+  label->setObjectName(QStringLiteral("formHint"));
+  label->setWordWrap(true);
+  return label;
+}
+
 }  // namespace
+
+// ---------------------------------------------------------------------------
+// Chart
+// ---------------------------------------------------------------------------
+
+class SampleToFmChart final : public QWidget {
+ public:
+  enum class Mode { Waveform, Envelope, Harmonics };
+
+  SampleToFmChart(const Theme& theme, Mode mode, QWidget* parent = nullptr)
+      : QWidget(parent), theme_(theme), mode_(mode) {
+    setObjectName(mode == Mode::Waveform ? QStringLiteral("sampleToFmWaveChart")
+                                          : mode == Mode::Envelope ? QStringLiteral("sampleToFmEnvelopeChart")
+                                                                   : QStringLiteral("sampleToFmHarmonicChart"));
+    setMinimumHeight(118);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+  }
+
+  void setWaveforms(const std::vector<std::int16_t>& source, unsigned sourceRate,
+                    const std::vector<std::int16_t>& result, unsigned resultRate) {
+    sourceWave_ = source;
+    resultWave_ = result;
+    sourceRate_ = sourceRate;
+    resultRate_ = resultRate;
+    update();
+  }
+
+  void setEnvelopes(const std::vector<float>& source, const std::vector<float>& result) {
+    sourceEnv_ = source;
+    resultEnv_ = result;
+    update();
+  }
+
+  void setHarmonics(const std::vector<float>& source, const std::vector<float>& result) {
+    sourceHarm_ = source;
+    resultHarm_ = result;
+    update();
+  }
+
+ protected:
+  void paintEvent(QPaintEvent*) override {
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    const QRect full = rect().adjusted(0, 0, -1, -1);
+    painter.fillRect(full, theme_.panelAltBg);
+    painter.setPen(theme_.border);
+    painter.drawRect(full);
+    QFont small = font();
+    small.setPointSizeF(std::max(7.0, small.pointSizeF() - 1.0));
+    painter.setFont(small);
+    const QRect plot = rect().adjusted(10, 22, -10, -9);
+    if (plot.width() < 20 || plot.height() < 16) return;
+    const auto drawLegend = [&](const QString& sourceName, const QString& resultName) {
+      int x = 10;
+      const QFontMetrics fm(small);
+      painter.setPen(theme_.textFaint);
+      painter.drawText(x, 15, sourceName);
+      x += fm.horizontalAdvance(sourceName) + 8;
+      painter.setPen(theme_.accent);
+      painter.drawText(x, 15, resultName);
+    };
+    const auto drawGrid = [&]() {
+      painter.save();
+      QPen grid(theme_.gridLine);
+      grid.setWidthF(1.0);
+      painter.setPen(grid);
+      for (int i = 1; i < 4; ++i) {
+        const int y = plot.top() + (plot.height() * i) / 4;
+        painter.drawLine(plot.left(), y, plot.right(), y);
+      }
+      painter.setPen(theme_.border);
+      painter.drawLine(plot.left(), plot.center().y(), plot.right(), plot.center().y());
+      painter.restore();
+    };
+    if (mode_ == Mode::Waveform) {
+      drawLegend(locText("smp2fm.chart.source"), locText("smp2fm.chart.result"));
+      drawGrid();
+      const auto drawWave = [&](const std::vector<std::int16_t>& samples, const QColor& color) {
+        if (samples.empty()) return;
+        QColor c = color;
+        c.setAlpha(205);
+        QPen pen(c, 1.1);
+        painter.setPen(pen);
+        const int w = plot.width();
+        const int mid = plot.center().y();
+        const double half = static_cast<double>(plot.height()) * 0.46;
+        for (int x = 0; x < w; ++x) {
+          const std::size_t begin = (samples.size() * static_cast<std::size_t>(x)) / static_cast<std::size_t>(w);
+          const std::size_t end = std::max(begin + 1, (samples.size() * static_cast<std::size_t>(x + 1)) /
+                                                        static_cast<std::size_t>(w));
+          std::int16_t lo = 32767;
+          std::int16_t hi = -32768;
+          for (std::size_t i = begin; i < std::min(end, samples.size()); ++i) {
+            lo = std::min(lo, samples[i]);
+            hi = std::max(hi, samples[i]);
+          }
+          if (begin >= samples.size()) break;
+          const double yHi = mid - static_cast<double>(hi) / 32768.0 * half;
+          const double yLo = mid - static_cast<double>(lo) / 32768.0 * half;
+          painter.drawLine(QPointF(plot.left() + x, yHi), QPointF(plot.left() + x, yLo));
+        }
+      };
+      drawWave(sourceWave_, theme_.textFaint);
+      drawWave(resultWave_, theme_.accent);
+      return;
+    }
+    if (mode_ == Mode::Envelope) {
+      drawLegend(locText("smp2fm.chart.source"), locText("smp2fm.chart.result"));
+      drawGrid();
+      const auto drawEnv = [&](const std::vector<float>& env, const QColor& color, double width) {
+        if (env.size() < 2) return;
+        QColor c = color;
+        c.setAlpha(220);
+        painter.setPen(QPen(c, width));
+        QPainterPath path;
+        for (std::size_t i = 0; i < env.size(); ++i) {
+          const double x = static_cast<double>(plot.left()) +
+                           static_cast<double>(i) / static_cast<double>(env.size() - 1) *
+                               static_cast<double>(plot.width());
+          const double y = static_cast<double>(plot.bottom()) -
+                           std::clamp(static_cast<double>(env[i]), 0.0, 1.0) *
+                               static_cast<double>(plot.height());
+          if (i == 0) path.moveTo(x, y);
+          else path.lineTo(x, y);
+        }
+        painter.drawPath(path);
+      };
+      drawEnv(sourceEnv_, theme_.textFaint, 1.4);
+      drawEnv(resultEnv_, theme_.accent, 1.6);
+      return;
+    }
+    drawLegend(locText("smp2fm.chart.source"), locText("smp2fm.chart.result"));
+    const int count = std::max({1, static_cast<int>(sourceHarm_.size()), static_cast<int>(resultHarm_.size())});
+    const double slot = static_cast<double>(plot.width()) / static_cast<double>(count);
+    const double barWidth = std::max(1.5, slot * 0.32);
+    const auto drawHarmonicSet = [&](const std::vector<float>& h, const QColor& color, double offset) {
+      QColor c = color;
+      c.setAlpha(215);
+      painter.setPen(Qt::NoPen);
+      painter.setBrush(c);
+      for (int i = 0; i < count && i < static_cast<int>(h.size()); ++i) {
+        const double x = static_cast<double>(plot.left()) + slot * static_cast<double>(i) +
+                         slot * offset;
+        const double height = std::clamp(static_cast<double>(h[static_cast<std::size_t>(i)]), 0.0, 1.0) *
+                              static_cast<double>(plot.height());
+        painter.drawRect(QRectF(x, static_cast<double>(plot.bottom()) - height, barWidth, height));
+      }
+    };
+    drawHarmonicSet(sourceHarm_, theme_.textFaint, 0.10);
+    drawHarmonicSet(resultHarm_, theme_.accent, 0.54);
+    painter.setPen(theme_.textFaint);
+    for (int i = 0; i < count; i += 4) {
+      const double x = static_cast<double>(plot.left()) + slot * static_cast<double>(i);
+      painter.drawText(QPointF(x, plot.bottom() + 8), QString::number(i + 1));
+    }
+  }
+
+ private:
+  Theme theme_;
+  Mode mode_ = Mode::Waveform;
+  std::vector<std::int16_t> sourceWave_;
+  std::vector<std::int16_t> resultWave_;
+  unsigned sourceRate_ = 44100;
+  unsigned resultRate_ = 44100;
+  std::vector<float> sourceEnv_;
+  std::vector<float> resultEnv_;
+  std::vector<float> sourceHarm_;
+  std::vector<float> resultHarm_;
+};
+
+// ---------------------------------------------------------------------------
+// Dialog
+// ---------------------------------------------------------------------------
 
 SampleToFmDialog::SampleToFmDialog(const Theme& theme,
                                    const akseq::play::AkaoBank* sourceBank,
                                    QWidget* parent)
-    : QDialog(parent), theme_(theme) {
+    : QDialog(parent), theme_(theme), sourceBank_(sourceBank) {
   setWindowTitle(locText("smp2fm.title"));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
-  setMinimumSize(620, 440);
-  resize(660, 480);
+  setMinimumSize(1080, 720);
+  resize(1240, 820);
   setStyleSheet(theme_.dialogStyleSheet());
-
-  auto* root = new QVBoxLayout(this);
-  root->setContentsMargins(16, 14, 16, 14);
-  root->setSpacing(10);
-
-  // Header
-  auto* header = new QHBoxLayout();
-  auto* title = new QLabel(locText("smp2fm.title"), this);
-  title->setObjectName(QStringLiteral("dialogTitle"));
-  header->addWidget(title);
-  header->addStretch(1);
-  header->addWidget(makeModalCloseButton(this));
-  root->addLayout(header);
-
-  // Status banner
-  auto* banner = new QFrame(this);
-  banner->setFrameShape(QFrame::StyledPanel);
-  auto* bannerLayout = new QVBoxLayout(banner);
-  bannerLayout->setContentsMargins(12, 10, 12, 10);
-  bannerLayout->setSpacing(4);
-
-  auto* bannerTitle = new QLabel(locText("smp2fm.banner"), banner);
-  bannerTitle->setObjectName(QStringLiteral("panelHeader"));
-  bannerLayout->addWidget(bannerTitle);
-
-  auto* desc = new QLabel(locText("smp2fm.description"), banner);
-  desc->setWordWrap(true);
-  bannerLayout->addWidget(desc);
-  root->addWidget(banner);
-
-  // Planned pipeline checklist
-  auto* plannedHeader = new QLabel(locText("smp2fm.planned.title"), this);
-  plannedHeader->setObjectName(QStringLiteral("panelHeader"));
-  root->addWidget(plannedHeader);
-
-  auto* plannedBody = new QLabel(locText("smp2fm.planned.items"), this);
-  plannedBody->setWordWrap(true);
-  root->addWidget(plannedBody);
-
-  // Read-only table of sampled instruments in current bank
-  auto* table = new QTableWidget(this);
-  table->setColumnCount(4);
-  table->setHorizontalHeaderLabels({
-      locText("smp2fm.col.index"),
-      locText("smp2fm.col.name"),
-      locText("smp2fm.col.frames"),
-      locText("smp2fm.col.rate"),
-  });
-  table->setSelectionBehavior(QAbstractItemView::SelectRows);
-  table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-  table->verticalHeader()->setVisible(false);
-  table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-  table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
-  table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-  table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-
-  int rowCount = 0;
-  if (sourceBank != nullptr) {
-    const std::size_t n = sourceBank->articulations.size();
-    for (std::size_t i = 0; i < n; ++i) {
-      const bool isFm = i < sourceBank->genesisPatches.size() &&
-                        sourceBank->genesisPatches[i].kind == akseq::config::GenesisVoiceKind::Fm &&
-                        sourceBank->genesisPatches[i].hasFm;
-      if (isFm) continue;
-      const std::size_t frames = i < sourceBank->sourcePcm.size() ? sourceBank->sourcePcm[i].pcm.size() : 0u;
-      const unsigned rate = (i < sourceBank->sourcePcm.size() && sourceBank->sourcePcm[i].sampleRate > 0u)
-                                ? sourceBank->sourcePcm[i].sampleRate
-                                : sourceBank->articulations[i].storedRateHz;
-      const QString name = (i < sourceBank->articulationNames.size() && !sourceBank->articulationNames[i].empty())
-                               ? QString::fromStdString(sourceBank->articulationNames[i])
-                               : QStringLiteral("Sample %1").arg(i + 1u);
-      table->insertRow(rowCount);
-      auto* idxItem = new QTableWidgetItem(QString::number(i + 1u));
-      idxItem->setTextAlignment(Qt::AlignCenter);
-      table->setItem(rowCount, 0, idxItem);
-      table->setItem(rowCount, 1, new QTableWidgetItem(name));
-      table->setItem(rowCount, 2, new QTableWidgetItem(frames > 0u ? QString::number(frames) : QStringLiteral("--")));
-      table->setItem(rowCount, 3, new QTableWidgetItem(rate > 0u ? QStringLiteral("%1 Hz").arg(rate) : QStringLiteral("--")));
-      ++rowCount;
+  buildUi();
+  populateSourceTable();
+  if (!sources_.empty()) {
+    selectSourceRow(0);
+  } else {
+    updateTargetUi();
+    updateModeUi();
+    updateApplyState();
+  }
+  // Inert capture aid: lets a headless check photograph the DAC/Sega CD/X32
+  // pages of the same dialog without a live click client.
+  const QString uiState = qEnvironmentVariable("AKSEQ_SMP2FM_UI_STATE");
+  if (uiState == QLatin1String("dac-segacd") || uiState == QLatin1String("dac-32x")) {
+    targetCombo_->setCurrentIndex(uiState == QLatin1String("dac-segacd") ? 1 : 2);
+    modeCombo_->setCurrentIndex(0);
+    if (destinationCombo_->currentData().toString() !=
+        QString::number(uiState == QLatin1String("dac-segacd") ? 1 : 2)) {
+      destinationCombo_->setCurrentIndex(uiState == QLatin1String("dac-segacd") ? 1 : 2);
     }
   }
-  root->addWidget(table, 1);
-
-  if (rowCount == 0) {
-    auto* emptyNote = new QLabel(locText("smp2fm.empty"), this);
-    emptyNote->setWordWrap(true);
-    root->addWidget(emptyNote);
+  // Inert unless a diagnostic run asks for a report.  This exercises the
+  // shipping dialog path (worker, editor load, preview callbacks) without
+  // changing anything a normal user can reach.
+  const QString uiReportPath = qEnvironmentVariable("AKSEQ_SMP2FM_UI_REPORT");
+  const bool uiAutoAccept = qEnvironmentVariableIsSet("AKSEQ_SMP2FM_UI_ACCEPT");
+  if (!uiReportPath.isEmpty() || uiAutoAccept) {
+    auto calls = std::make_shared<std::array<int, 3>>(std::array<int, 3>{0, 0, 0});
+    previewPcmCallback_ = [calls](const std::vector<std::int16_t>& pcm, unsigned rate, int key) {
+      (void)rate;
+      (void)key;
+      calls->at(0) += 1;
+      calls->at(1) = static_cast<int>(pcm.size());
+      calls->at(2) = peakMilliForUi(pcm);
+    };
+    stopPreviewCallback_ = []() {};
+    QTimer::singleShot(150, this, [this, uiReportPath, calls, uiAutoAccept]() {
+      const bool dacMode = modeCombo_->currentIndex() == 0;
+      const bool fitted = dacMode ? false : fitNowForCheck();
+      previewSource();
+      previewResult();
+      if (!uiReportPath.isEmpty()) {
+        QFile file(uiReportPath);
+        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        QTextStream out(&file);
+        out << "fitted=" << (fitted ? 1 : 0) << "\n";
+        out << summary() << "\n";
+        out << "mode=" << modeCombo_->currentIndex() << " target=" << targetCombo_->currentIndex()
+            << " destination=" << destinationCombo_->currentData().toInt() << "\n";
+        out << "previewCalls=" << calls->at(0) << " lastFrames=" << calls->at(1)
+            << " lastPeakMilli=" << calls->at(2) << "\n";
+        if (qEnvironmentVariableIsSet("AKSEQ_SMP2FM_UI_EDIT") &&
+            selectedCandidate_ >= 0 && selectedCandidate_ < static_cast<int>(candidates_.size())) {
+          const double beforeScore = candidates_[static_cast<std::size_t>(selectedCandidate_)].score;
+          const int beforeMul = opSpins_[0][0]->text().toInt();
+          opSpins_[0][0]->setText(QString::number(beforeMul == 1 ? 2 : 1));
+          evaluateEditedPatchNow();
+          const double afterScore = candidates_[static_cast<std::size_t>(selectedCandidate_)].score;
+          out << "edit=" << beforeMul << "->" << opSpins_[0][0]->text().toInt()
+              << " score=" << beforeScore << "->" << afterScore << "\n";
+        }
+        if (dacMode) {
+          out << "dacOk=" << (dacPreview_.ok ? 1 : 0) << " dacFrames=" << dacPreview_.pcm.size()
+              << " dacRate=" << dacPreview_.sampleRate << " dacBytes=" << dacPreview_.encodedBytes << "\n";
+        }
+        if (selectedCandidate_ >= 0 && selectedCandidate_ < static_cast<int>(candidates_.size())) {
+          out << "op0=";
+          for (int col = 0; col < 10; ++col) {
+            out << (col == 0 ? "" : ",") << opSpins_[0][static_cast<std::size_t>(col)]->text().toInt();
+          }
+          out << "\n";
+          out << "feedback=" << feedbackSpin_->value() << " algorithm=" << algorithmSpin_->value() << "\n";
+        }
+        }
+      }
+      if (uiAutoAccept) {
+        applyAndAccept();
+      }
+    });
   }
+}
 
-  // Footer
+SampleToFmDialog::~SampleToFmDialog() {
+  cancelAndJoinWorker();
+  if (previewPlayback_ != nullptr) previewPlayback_->stopAudition();
+}
+
+void SampleToFmDialog::setPreviewPcmCallback(PreviewPcmFn fn, StopPreviewFn stop) {
+  previewPcmCallback_ = std::move(fn);
+  stopPreviewCallback_ = std::move(stop);
+}
+
+void SampleToFmDialog::setInitialTarget(akseq::codec::genesis::SampleToFmTarget target) {
+  if (targetCombo_ != nullptr) targetCombo_->setCurrentIndex(static_cast<int>(target));
+}
+
+void SampleToFmDialog::buildUi() {
+  auto* root = new QVBoxLayout(this);
+  root->setContentsMargins(14, 12, 14, 12);
+  root->setSpacing(8);
+
+  // Header
+  auto* headerRow = new QHBoxLayout();
+  headerRow->setSpacing(10);
+  auto* titleColumn = new QVBoxLayout();
+  titleColumn->setSpacing(1);
+  titleLabel_ = new QLabel(locText("smp2fm.title"), this);
+  titleLabel_->setObjectName(QStringLiteral("dialogTitle"));
+  titleColumn->addWidget(titleLabel_);
+  auto* subtitle = makeHint(locText("smp2fm.subtitle"), this);
+  subtitle->setWordWrap(false);
+  titleColumn->addWidget(subtitle);
+  headerRow->addLayout(titleColumn);
+  headerRow->addStretch(1);
+  auto* headerClose = makeModalCloseButton(this);
+  headerRow->addWidget(headerClose);
+  root->addLayout(headerRow);
+
+  // Target row
+  auto* targetRow = new QHBoxLayout();
+  targetRow->setSpacing(8);
+  targetRow->addWidget(makeCaption(locText("smp2fm.target"), this));
+  targetCombo_ = new QComboBox(this);
+  targetCombo_->setObjectName(QStringLiteral("sampleToFmTarget"));
+  for (int i = 0; i < 4; ++i) {
+    const auto target = static_cast<akseq::codec::genesis::SampleToFmTarget>(i);
+    targetCombo_->addItem(QString::fromUtf8(akseq::codec::genesis::sampleToFmTargetName(target)), i);
+  }
+  targetRow->addWidget(targetCombo_);
+  capabilityLabel_ = makeHint(QString(), this);
+  capabilityLabel_->setWordWrap(false);
+  targetRow->addWidget(capabilityLabel_, 1);
+  root->addLayout(targetRow);
+
+  // Main splitter
+  auto* splitter = new QSplitter(Qt::Horizontal, this);
+  splitter->setObjectName(QStringLiteral("sampleToFmSplitter"));
+  splitter->setChildrenCollapsible(false);
+
+  auto* leftCard = new QFrame(splitter);
+  leftCard->setObjectName(QStringLiteral("sampleToFmSourceCard"));
+  leftCard->setMinimumWidth(280);
+  leftCard->setMaximumWidth(350);
+  auto* leftLayout = new QVBoxLayout(leftCard);
+  leftLayout->setContentsMargins(10, 10, 10, 10);
+  leftLayout->setSpacing(6);
+  leftLayout->addWidget(makeCaption(locText("smp2fm.source.title"), leftCard));
+  sourceTable_ = new QTableWidget(leftCard);
+  sourceTable_->setObjectName(QStringLiteral("sampleToFmSourceTable"));
+  sourceTable_->setColumnCount(3);
+  sourceTable_->setHorizontalHeaderLabels({QStringLiteral("#"), locText("smp2fm.source.col.name"),
+                                           locText("smp2fm.source.col.info")});
+  sourceTable_->verticalHeader()->setVisible(false);
+  sourceTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+  sourceTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+  sourceTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+  sourceTable_->setShowGrid(false);
+  sourceTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+  sourceTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+  sourceTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+  leftLayout->addWidget(sourceTable_, 1);
+  auto* leftHint = makeHint(locText("smp2fm.source.hint"), leftCard);
+  leftLayout->addWidget(leftHint);
+  splitter->addWidget(leftCard);
+
+  auto* rightCard = new QFrame(splitter);
+  rightCard->setObjectName(QStringLiteral("sampleToFmWorkCard"));
+  auto* rightLayout = new QVBoxLayout(rightCard);
+  rightLayout->setContentsMargins(12, 10, 12, 10);
+  rightLayout->setSpacing(7);
+
+  auto* sourceHead = new QHBoxLayout();
+  sourceHead->setSpacing(8);
+  sourceTitleLabel_ = new QLabel(locText("smp2fm.source.empty"), rightCard);
+  sourceTitleLabel_->setObjectName(QStringLiteral("panelHeader"));
+  sourceMetaLabel_ = makeHint(QString(), rightCard);
+  sourceMetaLabel_->setWordWrap(false);
+  sourceHead->addWidget(sourceTitleLabel_);
+  sourceHead->addWidget(sourceMetaLabel_);
+  sourceHead->addStretch(1);
+  rightLayout->addLayout(sourceHead);
+
+  analysisLabel_ = makeHint(locText("smp2fm.analysis.waiting"), rightCard);
+  analysisLabel_->setObjectName(QStringLiteral("sampleToFmAnalysis"));
+  analysisLabel_->setWordWrap(true);
+  rightLayout->addWidget(analysisLabel_);
+  recommendationLabel_ = makeHint(QString(), rightCard);
+  recommendationLabel_->setObjectName(QStringLiteral("sampleToFmRecommendation"));
+  recommendationLabel_->setWordWrap(true);
+  rightLayout->addWidget(recommendationLabel_);
+
+  auto* modeRow = new QHBoxLayout();
+  modeRow->setSpacing(8);
+  modeRow->addWidget(makeCaption(locText("smp2fm.method"), rightCard));
+  modeCombo_ = new QComboBox(rightCard);
+  modeCombo_->setObjectName(QStringLiteral("sampleToFmMode"));
+  modeCombo_->addItem(locText("smp2fm.mode.dac"), 0);
+  modeCombo_->addItem(locText("smp2fm.mode.fm"), 1);
+  modeCombo_->setCurrentIndex(1);
+  modeRow->addWidget(modeCombo_);
+  destinationLabel_ = makeCaption(locText("smp2fm.output"), rightCard);
+  modeRow->addSpacing(8);
+  modeRow->addWidget(destinationLabel_);
+  destinationCombo_ = new QComboBox(rightCard);
+  destinationCombo_->setObjectName(QStringLiteral("sampleToFmDestination"));
+  modeRow->addWidget(destinationCombo_);
+  modeRow->addStretch(1);
+  fitButton_ = new QPushButton(locText("smp2fm.fit"), rightCard);
+  fitButton_->setObjectName(QStringLiteral("sampleToFmFitButton"));
+  fitButton_->setToolTip(locText("smp2fm.fit.hint"));
+  modeRow->addWidget(fitButton_);
+  rightLayout->addLayout(modeRow);
+
+  // Options stack: page 0 = DAC copy, page 1 = FM rebuild.
+  modeOptionsStack_ = new QStackedWidget(rightCard);
+  modeOptionsStack_->setObjectName(QStringLiteral("sampleToFmOptions"));
+  auto* dacPage = new QFrame(modeOptionsStack_);
+  auto* dacLayout = new QHBoxLayout(dacPage);
+  dacLayout->setContentsMargins(10, 7, 10, 7);
+  dacLayout->setSpacing(10);
+  normalizeCheck_ = new QCheckBox(locText("smp2fm.normalize"), dacPage);
+  normalizeCheck_->setObjectName(QStringLiteral("sampleToFmNormalize"));
+  normalizeCheck_->setChecked(true);
+  quantizeCheck_ = new QCheckBox(locText("smp2fm.quantize"), dacPage);
+  quantizeCheck_->setObjectName(QStringLiteral("sampleToFmQuantize"));
+  quantizeCheck_->setChecked(true);
+  jitterCheck_ = new QCheckBox(locText("smp2fm.jitter"), dacPage);
+  jitterCheck_->setObjectName(QStringLiteral("sampleToFmJitter"));
+  jitterAmountSpin_ = makeSpin(0, 100, 35, QStringLiteral("sampleToFmJitterAmount"), dacPage);
+  jitterAmountSpin_->setSuffix(QStringLiteral("%"));
+  loopCheck_ = new QCheckBox(locText("smp2fm.loop"), dacPage);
+  loopCheck_->setObjectName(QStringLiteral("sampleToFmLoop"));
+  dacLayout->addWidget(normalizeCheck_);
+  dacLayout->addWidget(quantizeCheck_);
+  dacLayout->addWidget(jitterCheck_);
+  dacLayout->addWidget(jitterAmountSpin_);
+  dacLayout->addWidget(loopCheck_);
+  auto* dacNote = makeHint(locText("smp2fm.dac.note"), dacPage);
+  dacLayout->addWidget(dacNote, 1);
+  modeOptionsStack_->addWidget(dacPage);
+
+  auto* fmPage = new QFrame(modeOptionsStack_);
+  auto* fmLayout = new QVBoxLayout(fmPage);
+  fmLayout->setContentsMargins(10, 7, 10, 7);
+  fmLayout->setSpacing(6);
+  auto* fmTop = new QHBoxLayout();
+  fmTop->setSpacing(8);
+  fmTop->addWidget(makeCaption(locText("smp2fm.rootkey"), fmPage));
+  rootKeySpin_ = makeSpin(0, 127, 60, QStringLiteral("sampleToFmRootKey"), fmPage);
+  rootKeySpin_->setToolTip(locText("smp2fm.rootkey.hint"));
+  fmTop->addWidget(rootKeySpin_);
+  fmTop->addSpacing(12);
+  fmTop->addWidget(makeCaption(locText("smp2fm.quality"), fmPage));
+  qualityCombo_ = new QComboBox(fmPage);
+  qualityCombo_->setObjectName(QStringLiteral("sampleToFmQuality"));
+  qualityCombo_->addItem(locText("smp2fm.quality.fast"));
+  qualityCombo_->addItem(locText("smp2fm.quality.balanced"));
+  qualityCombo_->addItem(locText("smp2fm.quality.thorough"));
+  qualityCombo_->setCurrentIndex(1);
+  fmTop->addWidget(qualityCombo_);
+  fmTop->addSpacing(12);
+  fmTop->addWidget(makeCaption(locText("smp2fm.objective"), fmPage));
+  const std::array<const char*, 3> weightKeys{
+      "smp2fm.weight.harmonic", "smp2fm.weight.envelope", "smp2fm.weight.attack"};
+  const std::array<int, 3> weightDefaults{50, 32, 25};
+  for (int i = 0; i < 3; ++i) {
+    auto* label = makeCaption(locText(weightKeys[static_cast<std::size_t>(i)]), fmPage);
+    weightSliders_[static_cast<std::size_t>(i)] = new QSlider(Qt::Horizontal, fmPage);
+    weightSliders_[static_cast<std::size_t>(i)]->setRange(0, 100);
+    weightSliders_[static_cast<std::size_t>(i)]->setValue(weightDefaults[static_cast<std::size_t>(i)]);
+    weightSliders_[static_cast<std::size_t>(i)]->setMinimumWidth(64);
+    weightSliders_[static_cast<std::size_t>(i)]->setMaximumWidth(110);
+    weightValueLabels_[static_cast<std::size_t>(i)] =
+        makeHint(QString::number(weightDefaults[static_cast<std::size_t>(i)]), fmPage);
+    weightValueLabels_[static_cast<std::size_t>(i)]->setMinimumWidth(22);
+    weightValueLabels_[static_cast<std::size_t>(i)]->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    fmTop->addWidget(label);
+    fmTop->addWidget(weightSliders_[static_cast<std::size_t>(i)]);
+    fmTop->addWidget(weightValueLabels_[static_cast<std::size_t>(i)]);
+  }
+  fmTop->addStretch(1);
+  fmLayout->addLayout(fmTop);
+  auto* algorithmRow = new QHBoxLayout();
+  algorithmRow->setSpacing(6);
+  algorithmRow->addWidget(makeCaption(locText("smp2fm.algorithms"), fmPage));
+  for (int i = 0; i < 8; ++i) {
+    auto* check = new QCheckBox(QString::number(i), fmPage);
+    check->setObjectName(QStringLiteral("sampleToFmAlg%1").arg(i));
+    check->setChecked(true);
+    algorithmChecks_[static_cast<std::size_t>(i)] = check;
+    algorithmRow->addWidget(check);
+  }
+  algorithmRow->addWidget(makeHint(locText("smp2fm.algorithms.hint"), fmPage), 1);
+  fmLayout->addLayout(algorithmRow);
+  modeOptionsStack_->addWidget(fmPage);
+  rightLayout->addWidget(modeOptionsStack_);
+
+  chartTabs_ = new QTabWidget(rightCard);
+  chartTabs_->setObjectName(QStringLiteral("sampleToFmCharts"));
+  waveformChart_ = new SampleToFmChart(theme_, SampleToFmChart::Mode::Waveform, chartTabs_);
+  envelopeChart_ = new SampleToFmChart(theme_, SampleToFmChart::Mode::Envelope, chartTabs_);
+  harmonicChart_ = new SampleToFmChart(theme_, SampleToFmChart::Mode::Harmonics, chartTabs_);
+  chartTabs_->addTab(waveformChart_, locText("smp2fm.chart.wave"));
+  chartTabs_->addTab(envelopeChart_, locText("smp2fm.chart.envelope"));
+  chartTabs_->addTab(harmonicChart_, locText("smp2fm.chart.harmonics"));
+  chartTabs_->setMinimumHeight(136);
+  chartTabs_->setMaximumHeight(158);
+  rightLayout->addWidget(chartTabs_, 1);
+
+  // Lower row: candidates on the left, operator editor on the right.
+  auto* lowerRow = new QHBoxLayout();
+  lowerRow->setSpacing(8);
+  auto* candidateColumn = new QWidget(rightCard);
+  candidateColumn_ = candidateColumn;
+  candidateColumn->setObjectName(QStringLiteral("sampleToFmCandidateColumn"));
+  auto* candidateLayout = new QVBoxLayout(candidateColumn);
+  candidateLayout->setContentsMargins(0, 0, 0, 0);
+  candidateLayout->setSpacing(4);
+  candidateLayout->addWidget(makeCaption(locText("smp2fm.candidates.title"), candidateColumn));
+  candidateTable_ = new QTableWidget(0, 3, candidateColumn);
+  candidateTable_->setObjectName(QStringLiteral("sampleToFmCandidates"));
+  candidateTable_->setHorizontalHeaderLabels(
+      {locText("smp2fm.candidate.algorithm"), locText("smp2fm.candidate.match"),
+       locText("smp2fm.candidate.profile")});
+  candidateTable_->verticalHeader()->setVisible(false);
+  candidateTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+  candidateTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+  candidateTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+  candidateTable_->setShowGrid(false);
+  candidateTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+  candidateTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+  candidateTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+  candidateTable_->setMinimumWidth(270);
+  candidateTable_->setMaximumWidth(360);
+  candidateTable_->setMinimumHeight(120);
+  candidateLayout->addWidget(candidateTable_, 1);
+  candidatesEmptyLabel_ = makeHint(locText("smp2fm.candidates.empty"), candidateColumn);
+  candidatesEmptyLabel_->setObjectName(QStringLiteral("sampleToFmCandidatesEmpty"));
+  candidateLayout->addWidget(candidatesEmptyLabel_);
+  lowerRow->addWidget(candidateColumn, 0);
+
+  auto* editorBox = new QGroupBox(locText("smp2fm.editor.title"), rightCard);
+  editorBox_ = editorBox;
+  editorBox->setObjectName(QStringLiteral("sampleToFmEditorBox"));
+  auto* editorLayout = new QVBoxLayout(editorBox);
+  editorLayout->setContentsMargins(8, 8, 8, 6);
+  editorLayout->setSpacing(5);
+  operatorTable_ = new QTableWidget(4, 12, editorBox);
+  operatorTable_->setObjectName(QStringLiteral("sampleToFmOperatorTable"));
+  operatorTable_->setHorizontalHeaderLabels(
+      {locText("smp2fm.editor.op"), QStringLiteral("MUL"), QStringLiteral("DT"), QStringLiteral("TL"),
+       QStringLiteral("RS"), QStringLiteral("AR"), QStringLiteral("DR"), QStringLiteral("SR"),
+       QStringLiteral("RR"), QStringLiteral("SL"), QStringLiteral("SSG"), QStringLiteral("AM")});
+  operatorTable_->verticalHeader()->setVisible(false);
+  operatorTable_->setSelectionMode(QAbstractItemView::NoSelection);
+  operatorTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+  operatorTable_->setShowGrid(false);
+  operatorTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+  operatorTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+  operatorTable_->horizontalHeader()->setMinimumSectionSize(28);
+  operatorTable_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  operatorTable_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  operatorTable_->verticalHeader()->setDefaultSectionSize(25);
+  operatorTable_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+  operatorTable_->horizontalHeader()->setFixedHeight(26);
+  operatorTable_->setMinimumHeight(132);
+  const std::array<int, 10> spinMin{0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  const std::array<int, 10> spinMax{15, 7, 127, 3, 31, 31, 31, 15, 15, 15};
+  const std::array<const char*, 10> spinNames{
+      "Mul", "Dt", "Tl", "Rs", "Ar", "Dr", "Sr", "Rr", "Sl", "Ssg"};
+  for (int row = 0; row < 4; ++row) {
+    auto* nameItem = new QTableWidgetItem(QStringLiteral("OP%1").arg(row + 1));
+    nameItem->setTextAlignment(Qt::AlignCenter);
+    operatorTable_->setItem(row, 0, nameItem);
+    for (int col = 0; col < 10; ++col) {
+      auto* edit = new QLineEdit(operatorTable_);
+      edit->setValidator(new QIntValidator(spinMin[static_cast<std::size_t>(col)],
+                                           spinMax[static_cast<std::size_t>(col)], edit));
+      edit->setText(QStringLiteral("0"));
+      edit->setAlignment(Qt::AlignCenter);
+      edit->setMaxLength(3);
+      edit->setMinimumWidth(32);
+      edit->setMaximumWidth(64);
+      edit->setObjectName(QStringLiteral("sampleToFmOp%1%2")
+                              .arg(row + 1)
+                              .arg(QLatin1String(spinNames[static_cast<std::size_t>(col)])));
+      edit->setToolTip(QStringLiteral("%1 - type a value and press Enter")
+                           .arg(QString::fromLatin1(spinNames[static_cast<std::size_t>(col)])));
+      opSpins_[static_cast<std::size_t>(row)][static_cast<std::size_t>(col)] = edit;
+      operatorTable_->setCellWidget(row, col + 1, edit);
+      connect(edit, &QLineEdit::editingFinished, this, [this]() { onEditorChanged(); });
+    }
+    auto* am = new QCheckBox(operatorTable_);
+    am->setObjectName(QStringLiteral("sampleToFmOp%1Am").arg(row + 1));
+    opAmChecks_[static_cast<std::size_t>(row)] = am;
+    operatorTable_->setCellWidget(row, 11, am);
+    connect(am, &QCheckBox::toggled, this, [this](bool) { onEditorChanged(); });
+  }
+  editorLayout->addWidget(operatorTable_);
+
+  auto* channelRow = new QHBoxLayout();
+  channelRow->setSpacing(6);
+  channelRow->addWidget(makeCaption(locText("smp2fm.editor.algorithm"), editorBox));
+  algorithmSpin_ = makeSpin(0, 7, 0, QStringLiteral("sampleToFmAlgorithm"), editorBox);
+  channelRow->addWidget(algorithmSpin_);
+  channelRow->addSpacing(6);
+  channelRow->addWidget(makeCaption(locText("smp2fm.editor.feedback"), editorBox));
+  feedbackSpin_ = makeSpin(0, 7, 0, QStringLiteral("sampleToFmFeedback"), editorBox);
+  channelRow->addWidget(feedbackSpin_);
+  channelRow->addSpacing(6);
+  lfoEnableCheck_ = new QCheckBox(locText("smp2fm.editor.lfo"), editorBox);
+  lfoEnableCheck_->setObjectName(QStringLiteral("sampleToFmLfoEnable"));
+  channelRow->addWidget(lfoEnableCheck_);
+  channelRow->addWidget(makeCaption(locText("smp2fm.editor.lfo.rate"), editorBox));
+  lfoRateSpin_ = makeSpin(0, 7, 0, QStringLiteral("sampleToFmLfoRate"), editorBox);
+  channelRow->addWidget(lfoRateSpin_);
+  channelRow->addWidget(makeCaption(QStringLiteral("AMS"), editorBox));
+  amsSpin_ = makeSpin(0, 3, 0, QStringLiteral("sampleToFmAms"), editorBox);
+  channelRow->addWidget(amsSpin_);
+  channelRow->addWidget(makeCaption(QStringLiteral("PMS"), editorBox));
+  pmsSpin_ = makeSpin(0, 7, 0, QStringLiteral("sampleToFmPms"), editorBox);
+  channelRow->addWidget(pmsSpin_);
+  channelRow->addStretch(1);
+  editorLayout->addLayout(channelRow);
+  editorHintLabel_ = makeHint(locText("smp2fm.editor.hint"), editorBox);
+  editorHintLabel_->setObjectName(QStringLiteral("sampleToFmEditorHint"));
+  editorLayout->addWidget(editorHintLabel_);
+  lowerRow->addWidget(editorBox, 1);
+  rightLayout->addLayout(lowerRow, 1);
+
+  auto* progressRow = new QHBoxLayout();
+  progressRow->setSpacing(8);
+  progressBar_ = new QProgressBar(rightCard);
+  progressBar_->setObjectName(QStringLiteral("sampleToFmProgress"));
+  progressBar_->setRange(0, 1000);
+  progressBar_->setTextVisible(false);
+  progressBar_->setFixedHeight(8);
+  progressBar_->setVisible(false);
+  progressLabel_ = makeHint(QString(), rightCard);
+  progressLabel_->setObjectName(QStringLiteral("sampleToFmProgressLabel"));
+  progressLabel_->setVisible(false);
+  progressRow->addWidget(progressBar_, 1);
+  progressRow->addWidget(progressLabel_);
+  rightLayout->addLayout(progressRow);
+
   auto* footer = new QHBoxLayout();
+  footer->setSpacing(8);
+  previewSourceButton_ = new QPushButton(locText("smp2fm.preview.source"), rightCard);
+  previewSourceButton_->setObjectName(QStringLiteral("sampleToFmPreviewSource"));
+  previewResultButton_ = new QPushButton(locText("smp2fm.preview.fm"), rightCard);
+  previewResultButton_->setObjectName(QStringLiteral("sampleToFmPreviewResult"));
+  stopPreviewButton_ = new QPushButton(locText("smp2fm.preview.stop"), rightCard);
+  stopPreviewButton_->setObjectName(QStringLiteral("sampleToFmStopPreview"));
+  footer->addWidget(previewSourceButton_);
+  footer->addWidget(previewResultButton_);
+  footer->addWidget(stopPreviewButton_);
   footer->addStretch(1);
-  auto* convertBtn = new QPushButton(locText("smp2fm.convertDisabled"), this);
-  convertBtn->setEnabled(false);
-  footer->addWidget(convertBtn);
-  auto* closeBtn = new QPushButton(locText("smp2fm.close"), this);
-  closeBtn->setDefault(true);
-  connect(closeBtn, &QPushButton::clicked, this, &QDialog::accept);
-  footer->addWidget(closeBtn);
-  root->addLayout(footer);
+  applyButton_ = new QPushButton(locText("smp2fm.apply.fm"), rightCard);
+  applyButton_->setObjectName(QStringLiteral("sampleToFmApply"));
+  applyButton_->setEnabled(false);
+  footer->addWidget(applyButton_);
+  closeButton_ = new QPushButton(locText("smp2fm.close"), rightCard);
+  closeButton_->setObjectName(QStringLiteral("sampleToFmClose"));
+  closeButton_->setAutoDefault(false);
+  footer->addWidget(closeButton_);
+  rightLayout->addLayout(footer);
+
+  splitter->addWidget(rightCard);
+  splitter->setStretchFactor(0, 0);
+  splitter->setStretchFactor(1, 1);
+  splitter->setSizes({300, 900});
+  root->addWidget(splitter, 1);
+
+  workerPollTimer_ = new QTimer(this);
+  workerPollTimer_->setInterval(60);
+  connect(workerPollTimer_, &QTimer::timeout, this, &SampleToFmDialog::pollWorker);
+  workerPollTimer_->start();
+  editDebounce_ = new QTimer(this);
+  editDebounce_->setSingleShot(true);
+  editDebounce_->setInterval(140);
+  connect(editDebounce_, &QTimer::timeout, this, &SampleToFmDialog::evaluateEditedPatchNow);
+  keyDebounce_ = new QTimer(this);
+  keyDebounce_->setSingleShot(true);
+  keyDebounce_->setInterval(260);
+  connect(keyDebounce_, &QTimer::timeout, this, [this]() {
+    if (modeCombo_->currentIndex() == 1 && !sourceData_.pcm.empty()) startFit();
+  });
+
+  connect(targetCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
+          [this](int) { updateTargetUi(); if (modeCombo_->currentIndex() == 0) refreshDacPreview(); });
+  connect(modeCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
+          [this](int) { updateModeUi(); });
+  connect(destinationCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
+          [this](int) { if (modeCombo_->currentIndex() == 0) refreshDacPreview(); });
+  connect(sourceTable_, &QTableWidget::currentCellChanged, this,
+          [this](int currentRow, int, int, int) {
+            if (!syncingSources_ && currentRow >= 0 && currentRow != selectedSource_) {
+              selectSourceRow(currentRow);
+            }
+          });
+  connect(fitButton_, &QPushButton::clicked, this, &SampleToFmDialog::startFit);
+  connect(previewSourceButton_, &QPushButton::clicked, this, &SampleToFmDialog::previewSource);
+  connect(previewResultButton_, &QPushButton::clicked, this, &SampleToFmDialog::previewResult);
+  connect(stopPreviewButton_, &QPushButton::clicked, this, &SampleToFmDialog::stopPreview);
+  connect(applyButton_, &QPushButton::clicked, this, &SampleToFmDialog::applyAndAccept);
+  connect(closeButton_, &QPushButton::clicked, this, &QDialog::reject);
+  connect(candidateTable_, &QTableWidget::currentCellChanged, this,
+          [this](int currentRow, int, int, int) {
+            if (currentRow >= 0 && currentRow != selectedCandidate_ && currentRow < static_cast<int>(candidates_.size())) {
+              selectCandidate(currentRow);
+            }
+          });
+
+  for (QCheckBox* check : algorithmChecks_) {
+    connect(check, &QCheckBox::toggled, this, [this](bool) {
+      if (!syncingControls_) {
+        updateApplyState();
+        if (modeCombo_->currentIndex() == 1 && !sourceData_.pcm.empty()) keyDebounce_->start();
+      }
+    });
+  }
+  for (int i = 0; i < 3; ++i) {
+    connect(weightSliders_[static_cast<std::size_t>(i)], &QSlider::valueChanged, this, [this, i](int v) {
+      weightValueLabels_[static_cast<std::size_t>(i)]->setText(QString::number(v));
+    });
+    connect(weightSliders_[static_cast<std::size_t>(i)], &QSlider::sliderReleased, this, [this]() {
+      if (modeCombo_->currentIndex() == 1 && !sourceData_.pcm.empty()) keyDebounce_->start();
+    });
+  }
+  connect(qualityCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+    if (modeCombo_->currentIndex() == 1 && !sourceData_.pcm.empty()) startFit();
+  });
+  connect(rootKeySpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) {
+    if (syncingControls_ || modeCombo_ == nullptr || modeCombo_->currentIndex() != 1 ||
+        sourceData_.pcm.empty()) {
+      return;
+    }
+    refreshAnalysis();
+    keyDebounce_->start();
+  });
+  connect(normalizeCheck_, &QCheckBox::toggled, this, [this](bool) {
+    if (!syncingControls_ && modeCombo_->currentIndex() == 0) refreshDacPreview();
+  });
+  connect(quantizeCheck_, &QCheckBox::toggled, this, [this](bool) {
+    if (!syncingControls_ && modeCombo_->currentIndex() == 0) refreshDacPreview();
+  });
+  connect(jitterCheck_, &QCheckBox::toggled, this, [this](bool) {
+    if (!syncingControls_ && modeCombo_->currentIndex() == 0) refreshDacPreview();
+  });
+  connect(jitterAmountSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) {
+    if (!syncingControls_ && modeCombo_->currentIndex() == 0) refreshDacPreview();
+  });
+  connect(loopCheck_, &QCheckBox::toggled, this, [this](bool) {
+    if (!syncingControls_ && modeCombo_->currentIndex() == 0) refreshDacPreview();
+  });
+  connect(algorithmSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { onEditorChanged(); });
+  connect(feedbackSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { onEditorChanged(); });
+  connect(lfoEnableCheck_, &QCheckBox::toggled, this, [this](bool) { onEditorChanged(); });
+  connect(lfoRateSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { onEditorChanged(); });
+  connect(amsSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { onEditorChanged(); });
+  connect(pmsSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { onEditorChanged(); });
+
+  updateDestinationOptions();
+  updateTargetUi();
+  syncingControls_ = true;
+  modeOptionsStack_->setCurrentIndex(1);
+  syncingControls_ = false;
+  updateModeUi();
+}
+
+void SampleToFmDialog::populateSourceTable() {
+  sources_.clear();
+  decodedPcm_.clear();
+  if (sourceBank_ != nullptr) {
+    const std::size_t rows = sourceBank_->articulations.size();
+    for (std::size_t i = 0; i < rows; ++i) {
+      if (i < sourceBank_->genesisPatches.size()) {
+        const auto& voice = sourceBank_->genesisPatches[i];
+        if (voice.kind == akseq::config::GenesisVoiceKind::Fm && voice.hasFm) continue;
+      }
+      SourceRow row;
+      row.bankRow = i;
+      const bool hasPcm = i < sourceBank_->sourcePcm.size() && !sourceBank_->sourcePcm[i].pcm.empty();
+      std::vector<std::int16_t> decodedPcm;
+      std::string decodedName;
+      if (hasPcm) {
+        const auto& sp = sourceBank_->sourcePcm[i];
+        row.frames = sp.pcm.size();
+        row.sampleRate = sp.sampleRate > 0 ? sp.sampleRate : sourceBank_->articulations[i].storedRateHz;
+        row.rootKey = sp.rootKey >= 0 ? sp.rootKey : sourceBank_->articulations[i].unityKey;
+        row.fineTuneCents = sp.tuneCents;
+        row.looped = sp.looped;
+        row.loopStart = sp.loopStart;
+        row.loopEnd = sp.loopEnd;
+      } else if (sourceBank_->sourceDriverId.empty() ||
+                 akseq::codec::genesis::isPsxDriverId(sourceBank_->sourceDriverId)) {
+        // Sample-domain banks from PS1 and other image-backed families keep
+        // their PCM in the firmware encoding rather than SourcePcm.  Decode
+        // through the same helper the SF2 exporter uses, so a sample-based
+        // driver can be converted without first opening an IT/SF2 target.
+        akseq::sf2::Sf2PcmSample decoded;
+        if (!akseq::sf2::decodeBankArticulationPcm(*sourceBank_, i, &decoded) || decoded.pcm.empty()) {
+          continue;
+        }
+        row.frames = decoded.pcm.size();
+        row.sampleRate = decoded.sampleRate > 0 ? static_cast<unsigned>(decoded.sampleRate)
+                                                : sourceBank_->articulations[i].storedRateHz;
+        row.rootKey = decoded.unityKey;
+        row.fineTuneCents = decoded.fineTuneCents;
+        row.looped = decoded.loopRepeat;
+        row.loopStart = decoded.loopStart;
+        row.loopEnd = decoded.loopEnd;
+        row.decodedFromBank = true;
+        decodedName = decoded.name;
+        decodedPcm = std::move(decoded.pcm);
+      } else {
+        continue;
+      }
+      row.name = (i < sourceBank_->articulationNames.size() && !sourceBank_->articulationNames[i].empty())
+                     ? sourceBank_->articulationNames[i]
+                     : (!decodedName.empty() ? decodedName : "Sample " + std::to_string(i + 1));
+      if (row.sampleRate == 0 || row.frames == 0) continue;
+      row.rootKey = std::clamp(row.rootKey, 0, 127);
+      row.usable = true;
+      sources_.push_back(std::move(row));
+      decodedPcm_.push_back(std::move(decodedPcm));
+    }
+  }
+  sourceTable_->blockSignals(true);
+  sourceTable_->setRowCount(static_cast<int>(sources_.size()));
+  for (int i = 0; i < static_cast<int>(sources_.size()); ++i) {
+    const SourceRow& src = sources_[static_cast<std::size_t>(i)];
+    auto* number = new QTableWidgetItem(QString::number(src.bankRow + 1));
+    number->setTextAlignment(Qt::AlignCenter);
+    sourceTable_->setItem(i, 0, number);
+    sourceTable_->setItem(i, 1, new QTableWidgetItem(QString::fromStdString(src.name)));
+    const double seconds = src.sampleRate > 0 ? static_cast<double>(src.frames) / src.sampleRate : 0.0;
+    sourceTable_->setItem(i, 2, new QTableWidgetItem(QStringLiteral("%1 / %2 s")
+                                                         .arg(static_cast<qulonglong>(src.frames))
+                                                         .arg(seconds, 0, 'f', 1)));
+    sourceTable_->setRowHeight(i, 27);
+  }
+  sourceTable_->blockSignals(false);
+  if (sources_.empty()) {
+    sourceTitleLabel_->setText(locText("smp2fm.source.empty"));
+    sourceMetaLabel_->clear();
+    analysisLabel_->setText(locText("smp2fm.analysis.waiting"));
+    recommendationLabel_->setText(locText("smp2fm.source.hint"));
+  }
+}
+
+akseq::codec::genesis::SampleToFmSource SampleToFmDialog::sourceAt(int listIndex) const {
+  akseq::codec::genesis::SampleToFmSource out;
+  if (sourceBank_ == nullptr || listIndex < 0 || listIndex >= static_cast<int>(sources_.size())) return out;
+  const SourceRow& row = sources_[static_cast<std::size_t>(listIndex)];
+  if (row.bankRow >= sourceBank_->articulations.size()) {
+    return out;
+  }
+  const std::vector<std::int16_t>* decoded =
+      listIndex < static_cast<int>(decodedPcm_.size()) ? &decodedPcm_[static_cast<std::size_t>(listIndex)]
+                                                      : nullptr;
+  if (decoded != nullptr && !decoded->empty()) {
+    out.pcm = *decoded;
+  } else if (row.bankRow < sourceBank_->sourcePcm.size()) {
+    out.pcm = sourceBank_->sourcePcm[row.bankRow].pcm;
+  }
+  out.sampleRate = row.sampleRate;
+  out.rootKey = row.rootKey;
+  out.fineTuneCents = row.fineTuneCents;
+  out.looped = row.looped;
+  out.loopStart = row.loopStart;
+  out.loopEnd = row.loopEnd;
+  return out;
+}
+
+akseq::codec::genesis::SampleToFmSource SampleToFmDialog::currentSource() const {
+  return sourceAt(selectedSource_);
+}
+
+void SampleToFmDialog::selectSourceRow(int listIndex) {
+  if (listIndex < 0 || listIndex >= static_cast<int>(sources_.size())) return;
+  cancelAndJoinWorker();
+  stopPreview();
+  selectedSource_ = listIndex;
+  const SourceRow& row = sources_[static_cast<std::size_t>(listIndex)];
+  selectedBankRow_ = static_cast<int>(row.bankRow);
+  sourceData_ = sourceAt(listIndex);
+  syncingSources_ = true;
+  sourceTable_->setCurrentCell(listIndex, 1);
+  syncingSources_ = false;
+  syncingControls_ = true;
+  rootKeySpin_->setValue(row.rootKey);
+  loopCheck_->setChecked(!sourceData_.looped ? false : true);
+  syncingControls_ = false;
+  candidates_.clear();
+  selectedCandidate_ = -1;
+  result_ = {};
+  editedResult_ = {};
+  dacPreview_ = {};
+  rebuildCandidateTable();
+  updateSourceHeader();
+  refreshAnalysis();
+  if (modeCombo_->currentIndex() == 0) {
+    refreshDacPreview();
+  } else {
+    updateCharts();
+    updateApplyState();
+    startFit();
+  }
+}
+
+void SampleToFmDialog::updateSourceHeader() {
+  if (sourceData_.pcm.empty()) {
+    sourceTitleLabel_->setText(locText("smp2fm.source.empty"));
+    sourceMetaLabel_->clear();
+    return;
+  }
+  const SourceRow& row = sources_[static_cast<std::size_t>(selectedSource_)];
+  sourceTitleLabel_->setText(QString::fromStdString(row.name));
+  const double seconds = sourceData_.sampleRate > 0
+                             ? static_cast<double>(sourceData_.pcm.size()) / sourceData_.sampleRate
+                             : 0.0;
+  sourceMetaLabel_->setText(locText("smp2fm.source.meta",
+                                    {{"frames", std::to_string(sourceData_.pcm.size())},
+                                     {"rate", std::to_string(sourceData_.sampleRate)},
+                                     {"key", std::to_string(rootKeySpin_->value())},
+                                     {"seconds", formatShortTime(seconds).toStdString()}}));
+}
+
+void SampleToFmDialog::refreshAnalysis() {
+  if (sourceData_.pcm.empty()) return;
+  akseq::codec::genesis::SampleToFmOptions opts;
+  if (rootKeySpin_ != nullptr) opts.fitKey = rootKeySpin_->value();
+  analysis_ = akseq::codec::genesis::analyzeSampleToFm(sourceData_, opts);
+  if (!analysis_.valid) {
+    analysisLabel_->setText(locText("smp2fm.analysis.error", {{"error", analysis_.error}}));
+    recommendationLabel_->clear();
+    return;
+  }
+  analysis_.rootKey = rootKeySpin_ != nullptr ? rootKeySpin_->value() : analysis_.rootKey;
+  analysis_.fundamentalHz = midiToHz(static_cast<double>(analysis_.rootKey));
+  analysisLabel_->setText(locText("smp2fm.analysis.info",
+                                  {{"seconds", formatShortTime(analysis_.analysedSeconds).toStdString()},
+                                   {"hz", QString::number(analysis_.fundamentalHz, 'f', 1).toStdString()},
+                                   {"key", std::to_string(analysis_.rootKey)},
+                                   {"harmonic", QString::number((1.0 - analysis_.noiseRatio) * 100.0, 'f', 0).toStdString()},
+                                   {"attack", QString::number(analysis_.attackMs, 'f', 0).toStdString()}}));
+  recommendationLabel_->setText(QString::fromStdString(analysis_.recommendation));
+  updateSourceHeader();
+  updateCharts();
+}
+
+void SampleToFmDialog::updateTargetUi() {
+  if (targetCombo_ == nullptr) return;
+  const auto target = static_cast<akseq::codec::genesis::SampleToFmTarget>(targetCombo_->currentData().toInt());
+  const auto caps = akseq::codec::genesis::sampleToFmTargetCapabilities(target);
+  QString text = QStringLiteral("6 FM / 1 DAC (shared with FM6)  |  3 tone + 1 noise PSG");
+  if (caps.segaCdPcm) text += QStringLiteral("  |  8 RF5C164 / 64 KiB");
+  if (caps.pwm32x) text += QStringLiteral("  |  %1 PWM").arg(caps.pwmChannels);
+  capabilityLabel_->setText(text);
+  updateDestinationOptions();
+  updateSourceHeader();
+}
+
+void SampleToFmDialog::updateDestinationOptions() {
+  if (destinationCombo_ == nullptr || targetCombo_ == nullptr) return;
+  const auto target = static_cast<akseq::codec::genesis::SampleToFmTarget>(targetCombo_->currentData().toInt());
+  const int previous = destinationCombo_->currentData().isValid() ? destinationCombo_->currentData().toInt() : 0;
+  destinationCombo_->blockSignals(true);
+  destinationCombo_->clear();
+  auto* model = qobject_cast<QStandardItemModel*>(destinationCombo_->model());
+  for (int i = 0; i < 3; ++i) {
+    const auto dest = static_cast<akseq::codec::genesis::SampleToFmDestination>(i);
+    const bool available = akseq::codec::genesis::sampleToFmDestinationAvailable(target, dest);
+    destinationCombo_->addItem(locText(i == 0 ? "smp2fm.dest.ymdac" : i == 1 ? "smp2fm.dest.rf5" : "smp2fm.dest.pwm"),
+                               i);
+    if (!available && model != nullptr && model->item(i) != nullptr) {
+      model->item(i)->setEnabled(false);
+      model->item(i)->setToolTip(locText("smp2fm.dest.unavailable"));
+    } else if (model != nullptr && model->item(i) != nullptr) {
+      model->item(i)->setToolTip(locText("smp2fm.dest.available"));
+    }
+  }
+  int select = previous;
+  if (select < 0 || select > 2 ||
+      !akseq::codec::genesis::sampleToFmDestinationAvailable(
+          target, static_cast<akseq::codec::genesis::SampleToFmDestination>(select))) {
+    select = 0;
+    for (int i = 0; i < 3; ++i) {
+      if (akseq::codec::genesis::sampleToFmDestinationAvailable(
+              target, static_cast<akseq::codec::genesis::SampleToFmDestination>(i))) {
+        select = i;
+        break;
+      }
+    }
+  }
+  destinationCombo_->setCurrentIndex(select);
+  destinationCombo_->blockSignals(false);
+}
+
+void SampleToFmDialog::updateModeUi() {
+  if (modeCombo_ == nullptr) return;
+  const bool fm = modeCombo_->currentIndex() == 1;
+  modeOptionsStack_->setCurrentIndex(fm ? 1 : 0);
+  destinationLabel_->setVisible(!fm);
+  destinationCombo_->setVisible(!fm);
+  fitButton_->setVisible(fm);
+  if (candidateColumn_ != nullptr) candidateColumn_->setVisible(fm);
+  if (editorBox_ != nullptr) editorBox_->setVisible(fm);
+  chartTabs_->setMaximumHeight(fm ? 158 : QWIDGETSIZE_MAX);
+  chartTabs_->setMinimumHeight(fm ? 136 : 220);
+  if (fm) {
+    if (candidates_.empty() && !sourceData_.pcm.empty() && !workerRunning_) {
+      startFit();
+    }
+  } else {
+    cancelAndJoinWorker();
+    refreshDacPreview();
+  }
+  updateApplyState();
+}
+
+void SampleToFmDialog::updateApplyState() {
+  if (applyButton_ == nullptr) return;
+  const bool fm = modeCombo_->currentIndex() == 1;
+  if (!sourceData_.pcm.empty()) {
+    const bool ready = fm ? (selectedCandidate_ >= 0 && selectedCandidate_ < static_cast<int>(candidates_.size()) &&
+                             !candidates_.empty() && selectedAlgorithmMask() != 0)
+                          : (dacPreview_.ok && !dacPreview_.pcm.empty());
+    applyButton_->setEnabled(ready && !workerRunning_);
+    previewSourceButton_->setEnabled(true);
+    previewResultButton_->setEnabled(ready && !workerRunning_);
+    fitButton_->setEnabled(fm && !workerRunning_ && selectedAlgorithmMask() != 0);
+    fitButton_->setText(candidates_.empty() ? locText("smp2fm.fit") : locText("smp2fm.refit"));
+  } else {
+    applyButton_->setEnabled(false);
+    previewSourceButton_->setEnabled(false);
+    previewResultButton_->setEnabled(false);
+    fitButton_->setEnabled(false);
+  }
+  previewResultButton_->setText(fm ? locText("smp2fm.preview.fm") : locText("smp2fm.preview.dac"));
+  applyButton_->setText(fm ? locText("smp2fm.apply.fm") : locText("smp2fm.apply.dac"));
+  const bool editing = fm && selectedCandidate_ >= 0 && !workerRunning_;
+  operatorTable_->setEnabled(editing);
+  algorithmSpin_->setEnabled(editing);
+  feedbackSpin_->setEnabled(editing);
+  lfoEnableCheck_->setEnabled(editing);
+  lfoRateSpin_->setEnabled(editing);
+  amsSpin_->setEnabled(editing);
+  pmsSpin_->setEnabled(editing);
+  if (!editing) editorHintLabel_->setText(locText("smp2fm.editor.hint.disabled"));
+}
+
+void SampleToFmDialog::updateCharts() {
+  if (waveformChart_ == nullptr) return;
+  const bool fm = modeCombo_->currentIndex() == 1;
+  std::vector<std::int16_t> resultPcm;
+  unsigned resultRate = 44100;
+  int resultKey = rootKeySpin_->value();
+  if (fm) {
+    if (selectedCandidate_ >= 0 && selectedCandidate_ < static_cast<int>(candidates_.size())) {
+      resultPcm = candidates_[static_cast<std::size_t>(selectedCandidate_)].renderedPcm;
+      resultRate = candidates_[static_cast<std::size_t>(selectedCandidate_)].previewRate;
+      resultKey = candidates_[static_cast<std::size_t>(selectedCandidate_)].previewKey;
+    }
+  } else {
+    resultPcm = dacPreview_.pcm;
+    resultRate = dacPreview_.sampleRate;
+    resultKey = dacPreview_.rootKey;
+  }
+  waveformChart_->setWaveforms(sourceData_.pcm, sourceData_.sampleRate, resultPcm, resultRate);
+  envelopeChart_->setEnvelopes(analysis_.envelope, displayEnvelope(resultPcm, 24));
+  harmonicChart_->setHarmonics(analysis_.harmonics,
+                               displayHarmonics(resultPcm, resultRate, midiToHz(static_cast<double>(resultKey)), 16));
+}
+
+akseq::codec::genesis::SampleToFmOptions SampleToFmDialog::collectOptions() const {
+  using namespace akseq::codec::genesis;
+  SampleToFmOptions opts;
+  opts.mode = modeCombo_->currentIndex() == 0 ? SampleToFmMode::DacCopy : SampleToFmMode::FmRebuild;
+  opts.target = static_cast<SampleToFmTarget>(targetCombo_->currentData().toInt());
+  if (destinationCombo_->currentData().isValid()) {
+    opts.destination = static_cast<SampleToFmDestination>(destinationCombo_->currentData().toInt());
+  }
+  opts.fitKey = rootKeySpin_->value();
+  opts.algorithmMask = selectedAlgorithmMask();
+  const int q = std::clamp(qualityCombo_->currentIndex(), 0, 2);
+  opts.screenCandidates = q == 0 ? 8 : q == 1 ? 16 : 36;
+  opts.refineRounds = q == 0 ? 1 : q == 1 ? 1 : 2;
+  opts.refineBudget = q == 0 ? 12 : q == 1 ? 20 : 32;
+  opts.maxAnalysisSeconds = 0.85;
+  opts.harmonicWeight = static_cast<double>(weightSliders_[0]->value()) / 50.0;
+  opts.envelopeWeight = static_cast<double>(weightSliders_[1]->value()) / 50.0;
+  opts.attackWeight = static_cast<double>(weightSliders_[2]->value()) / 50.0;
+  opts.dacNormalize = normalizeCheck_->isChecked();
+  opts.dacQuantize = quantizeCheck_->isChecked();
+  opts.dacJitter = jitterCheck_->isChecked();
+  opts.dacJitterAmount = static_cast<double>(jitterAmountSpin_->value()) / 100.0;
+  opts.dacLoop = loopCheck_->isChecked();
+  opts.dacLoopStart = 0;
+  opts.dacLoopEnd = 0;
+  opts.dacSeed = 0x2612u;
+  return opts;
+}
+
+int SampleToFmDialog::selectedAlgorithmMask() const {
+  int mask = 0;
+  for (int i = 0; i < 8; ++i) {
+    if (algorithmChecks_[static_cast<std::size_t>(i)]->isChecked()) mask |= (1 << i);
+  }
+  return mask;
+}
+
+void SampleToFmDialog::refreshDacPreview() {
+  if (modeCombo_->currentIndex() != 0) return;
+  if (sourceData_.pcm.empty()) {
+    dacPreview_ = {};
+    result_ = {};
+    updateCharts();
+    updateApplyState();
+    return;
+  }
+  const auto opts = collectOptions();
+  dacPreview_ = akseq::codec::genesis::convertSampleToYmDac(sourceData_, opts);
+  quantizeCheck_->setVisible(dacPreview_.destination == akseq::codec::genesis::SampleToFmDestination::Ym2612Dac);
+  result_ = {};
+  result_.source = sourceData_;
+  result_.options = opts;
+  result_.analysis = analysis_;
+  result_.dac = dacPreview_;
+  result_.ok = dacPreview_.ok;
+  result_.error = dacPreview_.error;
+  if (!dacPreview_.ok) {
+    recommendationLabel_->setText(locText("smp2fm.dac.error", {{"error", dacPreview_.error}}));
+  } else {
+    recommendationLabel_->setText(
+        locText("smp2fm.dac.summary",
+                {{"destination", akseq::codec::genesis::sampleToFmDestinationName(dacPreview_.destination)},
+                 {"summary", dacPreview_.summary}}));
+  }
+  updateCharts();
+  updateApplyState();
+}
+
+void SampleToFmDialog::rebuildCandidateTable() {
+  if (candidateTable_ == nullptr) return;
+  candidateTable_->blockSignals(true);
+  candidateTable_->setRowCount(static_cast<int>(candidates_.size()));
+  for (int i = 0; i < static_cast<int>(candidates_.size()); ++i) {
+    const auto& c = candidates_[static_cast<std::size_t>(i)];
+    const auto percent = [](double value) {
+      return QStringLiteral("%1%").arg(static_cast<int>(std::lround(std::clamp(value, 0.0, 1.0) * 100.0)));
+    };
+    const QStringList cells{
+        QString::number(c.algorithm), percent(c.score),
+        QStringLiteral("%1 / %2 / %3 / %4")
+            .arg(static_cast<int>(std::lround(std::clamp(c.harmonicScore, 0.0, 1.0) * 100.0)))
+            .arg(static_cast<int>(std::lround(std::clamp(c.envelopeScore, 0.0, 1.0) * 100.0)))
+            .arg(static_cast<int>(std::lround(std::clamp(c.attackScore, 0.0, 1.0) * 100.0)))
+            .arg(static_cast<int>(std::lround(std::clamp(c.waveformScore, 0.0, 1.0) * 100.0)))};
+    for (int col = 0; col < cells.size(); ++col) {
+      auto* item = new QTableWidgetItem(cells[col]);
+      item->setTextAlignment(Qt::AlignCenter);
+      candidateTable_->setItem(i, col, item);
+    }
+    candidateTable_->setRowHeight(i, 25);
+  }
+  if (selectedCandidate_ >= 0 && selectedCandidate_ < static_cast<int>(candidates_.size())) {
+    candidateTable_->setCurrentCell(selectedCandidate_, 0);
+  }
+  candidateTable_->blockSignals(false);
+  candidatesEmptyLabel_->setVisible(candidates_.empty());
+  candidateTable_->setVisible(!candidates_.empty() || workerRunning_);
+}
+
+void SampleToFmDialog::selectCandidate(int index) {
+  if (index < 0 || index >= static_cast<int>(candidates_.size())) return;
+  selectedCandidate_ = index;
+  candidateTable_->blockSignals(true);
+  candidateTable_->setCurrentCell(index, 0);
+  candidateTable_->blockSignals(false);
+  loadPatchToControls();
+  updateCharts();
+  updateApplyState();
+  if (editorHintLabel_ != nullptr) {
+    editorHintLabel_->setText(QString::fromStdString(candidates_[static_cast<std::size_t>(index)].label));
+  }
+}
+
+void SampleToFmDialog::loadPatchToControls() {
+  if (selectedCandidate_ < 0 || selectedCandidate_ >= static_cast<int>(candidates_.size())) return;
+  const auto& patch = candidates_[static_cast<std::size_t>(selectedCandidate_)].patch;
+  syncingControls_ = true;
+  algorithmSpin_->setValue(patch.algorithm & 7u);
+  feedbackSpin_->setValue(patch.feedback & 7u);
+  lfoEnableCheck_->setChecked(patch.lfoEnabled);
+  lfoRateSpin_->setValue(patch.lfoRate & 7u);
+  amsSpin_->setValue(patch.ams & 3u);
+  pmsSpin_->setValue(patch.pms & 7u);
+  for (int row = 0; row < 4; ++row) {
+    const auto& op = patch.operators[static_cast<std::size_t>(row)];
+    const std::array<int, 10> values{op.mul, op.detune, op.totalLevel, op.rateScaling, op.attackRate,
+                                     op.decayRate, op.sustainRate, op.releaseRate, op.sustainLevel, op.ssgEg};
+    for (int col = 0; col < 10; ++col) {
+      opSpins_[static_cast<std::size_t>(row)][static_cast<std::size_t>(col)]->setText(
+          QString::number(values[static_cast<std::size_t>(col)]));
+    }
+    opAmChecks_[static_cast<std::size_t>(row)]->setChecked(op.amplitudeModulation);
+  }
+  syncingControls_ = false;
+}
+
+akseq::config::FmPatch SampleToFmDialog::readPatchFromControls() const {
+  akseq::config::FmPatch patch;
+  patch.algorithm = static_cast<std::uint8_t>(algorithmSpin_->value() & 7);
+  patch.feedback = static_cast<std::uint8_t>(feedbackSpin_->value() & 7);
+  patch.lfoEnabled = lfoEnableCheck_->isChecked();
+  patch.lfoRate = static_cast<std::uint8_t>(lfoRateSpin_->value() & 7);
+  patch.ams = static_cast<std::uint8_t>(amsSpin_->value() & 3);
+  patch.pms = static_cast<std::uint8_t>(pmsSpin_->value() & 7);
+  for (int row = 0; row < 4; ++row) {
+    auto& op = patch.operators[static_cast<std::size_t>(row)];
+    const auto value = [this, row](int col) {
+      return std::clamp(opSpins_[static_cast<std::size_t>(row)][static_cast<std::size_t>(col)]->text().toInt(),
+                        0, 127);
+    };
+    op.mul = static_cast<std::uint8_t>(std::min(value(0), 15));
+    op.detune = static_cast<std::uint8_t>(std::min(value(1), 7));
+    op.totalLevel = static_cast<std::uint8_t>(value(2));
+    op.rateScaling = static_cast<std::uint8_t>(std::min(value(3), 3));
+    op.attackRate = static_cast<std::uint8_t>(std::min(value(4), 31));
+    op.decayRate = static_cast<std::uint8_t>(std::min(value(5), 31));
+    op.sustainRate = static_cast<std::uint8_t>(std::min(value(6), 31));
+    op.releaseRate = static_cast<std::uint8_t>(std::min(value(7), 15));
+    op.sustainLevel = static_cast<std::uint8_t>(std::min(value(8), 15));
+    op.ssgEg = static_cast<std::uint8_t>(std::min(value(9), 15));
+    op.amplitudeModulation = opAmChecks_[static_cast<std::size_t>(row)]->isChecked();
+  }
+  return patch;
+}
+
+void SampleToFmDialog::onEditorChanged() {
+  if (syncingControls_ || selectedCandidate_ < 0 || selectedCandidate_ >= static_cast<int>(candidates_.size())) {
+    return;
+  }
+  editorHintLabel_->setText(locText("smp2fm.editor.scoring"));
+  editDebounce_->start();
+}
+
+void SampleToFmDialog::evaluateEditedPatchNow() {
+  if (selectedCandidate_ < 0 || selectedCandidate_ >= static_cast<int>(candidates_.size()) ||
+      sourceData_.pcm.empty() || workerRunning_) {
+    return;
+  }
+  const auto opts = collectOptions();
+  const akseq::config::FmPatch patch = readPatchFromControls();
+  const auto evaluated =
+      akseq::codec::genesis::evaluateSampleToFmPatch(sourceData_, opts, patch, rootKeySpin_->value());
+  if (!evaluated.ok || evaluated.candidates.empty()) {
+    editorHintLabel_->setText(locText("smp2fm.editor.error", {{"error", evaluated.error}}));
+    return;
+  }
+  auto updated = evaluated.candidates.front();
+  updated.label = QStringLiteral("Edited algorithm %1 - %2% match")
+                      .arg(updated.algorithm)
+                      .arg(static_cast<int>(std::lround(updated.score * 100.0)))
+                      .toStdString();
+  candidates_[static_cast<std::size_t>(selectedCandidate_)] = updated;
+  result_.ok = true;
+  result_.source = sourceData_;
+  result_.options = opts;
+  result_.analysis = evaluated.analysis;
+  result_.candidates = candidates_;
+  result_.bestCandidate = selectedCandidate_;
+  candidateTable_->blockSignals(true);
+  const int row = selectedCandidate_;
+  if (auto* item = candidateTable_->item(row, 0)) item->setText(QString::number(updated.algorithm));
+  if (auto* item = candidateTable_->item(row, 1)) {
+    item->setText(QStringLiteral("%1%").arg(static_cast<int>(std::lround(updated.score * 100.0))));
+  }
+  if (auto* item = candidateTable_->item(row, 2)) {
+    item->setText(QStringLiteral("%1 / %2 / %3 / %4")
+                      .arg(static_cast<int>(std::lround(updated.harmonicScore * 100.0)))
+                      .arg(static_cast<int>(std::lround(updated.envelopeScore * 100.0)))
+                      .arg(static_cast<int>(std::lround(updated.attackScore * 100.0)))
+                      .arg(static_cast<int>(std::lround(updated.waveformScore * 100.0))));
+  }
+  candidateTable_->blockSignals(false);
+  editorHintLabel_->setText(QString::fromStdString(updated.label) + QStringLiteral("  |  ") +
+                            locText("smp2fm.editor.edited"));
+  updateCharts();
+  updateApplyState();
+}
+
+void SampleToFmDialog::startFit() {
+  if (sourceData_.pcm.empty() || modeCombo_->currentIndex() != 1) return;
+  if (selectedAlgorithmMask() == 0) return;
+  cancelAndJoinWorker();
+  stopPreview();
+  const auto opts = collectOptions();
+  const auto source = sourceData_;
+  candidates_.clear();
+  selectedCandidate_ = -1;
+  result_ = {};
+  rebuildCandidateTable();
+  updateCharts();
+  updateApplyState();
+  workerRunning_ = true;
+  workerCancel_.store(false, std::memory_order_relaxed);
+  workerDone_.store(false, std::memory_order_relaxed);
+  workerDoneCount_.store(0, std::memory_order_relaxed);
+  workerTotalCount_.store(1, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(stageMutex_);
+    workerStage_.clear();
+  }
+  progressBar_->setValue(0);
+  progressBar_->setVisible(true);
+  progressLabel_->setText(locText("smp2fm.fit.running"));
+  progressLabel_->setVisible(true);
+  fitButton_->setEnabled(false);
+  applyButton_->setEnabled(false);
+  previewResultButton_->setEnabled(false);
+  editorHintLabel_->setText(locText("smp2fm.fit.running"));
+  worker_ = std::thread([this, source, opts]() {
+    auto callback = [this](int done, int total, const std::string& stage) {
+      workerDoneCount_.store(done, std::memory_order_relaxed);
+      workerTotalCount_.store(std::max(1, total), std::memory_order_relaxed);
+      std::lock_guard<std::mutex> lock(stageMutex_);
+      workerStage_ = stage;
+    };
+    auto converted = akseq::codec::genesis::convertSampleToFm(source, opts, callback, &workerCancel_);
+    {
+      std::lock_guard<std::mutex> lock(workerMutex_);
+      pendingResult_ = std::move(converted);
+    }
+    workerDone_.store(true, std::memory_order_release);
+  });
+}
+
+void SampleToFmDialog::cancelAndJoinWorker() {
+  if (worker_.joinable()) {
+    workerCancel_.store(true, std::memory_order_relaxed);
+    worker_.join();
+  }
+  workerRunning_ = false;
+  workerDone_.store(false, std::memory_order_relaxed);
+  if (progressBar_ != nullptr) {
+    progressBar_->setVisible(false);
+    progressLabel_->setVisible(false);
+  }
+  if (fitButton_ != nullptr) fitButton_->setEnabled(!sourceData_.pcm.empty());
+}
+
+void SampleToFmDialog::pollWorker() {
+  if (!workerRunning_) return;
+  const int total = std::max(1, workerTotalCount_.load(std::memory_order_relaxed));
+  const int done = std::clamp(workerDoneCount_.load(std::memory_order_relaxed), 0, total);
+  progressBar_->setValue(std::clamp(static_cast<int>(1000LL * done / total), 0, 1000));
+  {
+    std::lock_guard<std::mutex> lock(stageMutex_);
+    if (!workerStage_.empty()) progressLabel_->setText(QString::fromStdString(workerStage_));
+  }
+  if (!workerDone_.load(std::memory_order_acquire)) return;
+  if (worker_.joinable()) worker_.join();
+  workerRunning_ = false;
+  workerDone_.store(false, std::memory_order_relaxed);
+  akseq::codec::genesis::SampleToFmResult converted;
+  {
+    std::lock_guard<std::mutex> lock(workerMutex_);
+    converted = std::move(pendingResult_);
+  }
+  progressBar_->setVisible(false);
+  progressLabel_->setVisible(false);
+  if (workerCancel_.load(std::memory_order_relaxed)) {
+    workerCancel_.store(false, std::memory_order_relaxed);
+    updateApplyState();
+    return;
+  }
+  if (!converted.ok) {
+    recommendationLabel_->setText(locText("smp2fm.fit.error", {{"error", converted.error}}));
+    editorHintLabel_->setText(locText("smp2fm.editor.hint.disabled"));
+    updateCharts();
+    updateApplyState();
+    return;
+  }
+  result_ = converted;
+  dacPreview_ = converted.dac;
+  analysis_ = converted.analysis;
+  candidates_ = converted.candidates;
+  selectedCandidate_ = converted.bestCandidate;
+  rebuildCandidateTable();
+  if (selectedCandidate_ >= 0) {
+    selectCandidate(selectedCandidate_);
+  } else {
+    updateCharts();
+    updateApplyState();
+  }
+  const QString doneText = locText("smp2fm.fit.done",
+                                   {{"seconds", QString::number(converted.elapsedSeconds, 'f', 2).toStdString()},
+                                    {"evals", std::to_string(converted.evaluations)}});
+  editorHintLabel_->setText(doneText);
+  updateApplyState();
+}
+
+void SampleToFmDialog::previewSource() {
+  if (sourceData_.pcm.empty()) return;
+  lastPreviewWasSource_ = true;
+  const int key = sourceData_.rootKey >= 0 ? sourceData_.rootKey : rootKeySpin_->value();
+  previewPcm(sourceData_.pcm, sourceData_.sampleRate, key);
+}
+
+void SampleToFmDialog::previewResult() {
+  if (modeCombo_->currentIndex() == 0) {
+    if (!dacPreview_.ok || dacPreview_.pcm.empty()) return;
+    lastPreviewWasSource_ = false;
+    previewPcm(dacPreview_.pcm, dacPreview_.sampleRate, dacPreview_.rootKey);
+    return;
+  }
+  if (selectedCandidate_ < 0 || selectedCandidate_ >= static_cast<int>(candidates_.size())) return;
+  const auto& candidate = candidates_[static_cast<std::size_t>(selectedCandidate_)];
+  if (candidate.renderedPcm.empty()) return;
+  lastPreviewWasSource_ = false;
+  previewPcm(candidate.renderedPcm, candidate.previewRate, candidate.previewKey);
+}
+
+void SampleToFmDialog::stopPreview() {
+  if (stopPreviewCallback_) stopPreviewCallback_();
+  else if (previewPlayback_ != nullptr) previewPlayback_->stopAudition();
+}
+
+void SampleToFmDialog::previewPcm(const std::vector<std::int16_t>& pcm, unsigned sampleRate, int key) {
+  if (pcm.empty() || sampleRate == 0) return;
+  if (previewPcmCallback_) {
+    previewPcmCallback_(pcm, sampleRate, std::clamp(key, 0, 127));
+    return;
+  }
+  if (previewPlayback_ == nullptr) previewPlayback_ = std::make_unique<Playback>();
+  auto bank = std::make_shared<akseq::play::AkaoBank>();
+  akseq::play::AkaoArticulation art;
+  art.unityKey = std::clamp(key, 0, 127);
+  art.storedRateHz = sampleRate;
+  art.sourceDirSlot = 0xFFFF;
+  art.adsrFields = {0, 15, 15, 0x7F, 8, 0, 0, 0};
+  art.adsr = akseq::play::adsrFromFields(art.adsrFields.data());
+  akseq::play::AkaoBank::SourcePcm spcm;
+  spcm.pcm = pcm;
+  spcm.sampleRate = sampleRate;
+  spcm.rootKey = art.unityKey;
+  spcm.looped = false;
+  spcm.loopStart = 0;
+  spcm.loopEnd = static_cast<std::uint32_t>(pcm.size());
+  bank->articulations.push_back(art);
+  bank->sourcePcm.push_back(std::move(spcm));
+  bank->programMap.push_back(0);
+  previewPlayback_->playAuditionSampleFromBank(bank, {}, 0, art.unityKey, 100, art.adsrFields, -1, 127, 64);
+}
+
+void SampleToFmDialog::applyAndAccept() {
+  if (workerRunning_ || sourceData_.pcm.empty()) return;
+  if (modeCombo_->currentIndex() == 0) {
+    if (!dacPreview_.ok) refreshDacPreview();
+    if (!result_.ok || !result_.dac.ok) return;
+  } else {
+    if (selectedCandidate_ < 0 || selectedCandidate_ >= static_cast<int>(candidates_.size()) ||
+        candidates_.empty()) {
+      return;
+    }
+    const auto opts = collectOptions();
+    result_.ok = true;
+    result_.source = sourceData_;
+    result_.options = opts;
+    result_.analysis = analysis_;
+    result_.candidates = candidates_;
+    result_.bestCandidate = selectedCandidate_;
+    if (!dacPreview_.ok) dacPreview_ = akseq::codec::genesis::convertSampleToYmDac(sourceData_, opts);
+    result_.dac = dacPreview_;
+  }
+  stopPreview();
+  applied_ = true;
+  accept();
+}
+
+QString SampleToFmDialog::summary() const {
+  const bool fm = modeCombo_->currentIndex() == 1;
+  QString s = QStringLiteral("source=%1 mode=%2 candidates=%3")
+                  .arg(selectedBankRow_ + 1)
+                  .arg(fm ? QStringLiteral("fm") : QStringLiteral("dac"))
+                  .arg(candidates_.size());
+  if (fm && selectedCandidate_ >= 0 && selectedCandidate_ < static_cast<int>(candidates_.size())) {
+    const auto& c = candidates_[static_cast<std::size_t>(selectedCandidate_)];
+    s += QStringLiteral(" alg=%1 score=%2").arg(c.algorithm).arg(c.score, 0, 'f', 3);
+  } else if (!fm) {
+    s += QStringLiteral(" dacFrames=%1 rate=%2").arg(dacPreview_.pcm.size()).arg(dacPreview_.sampleRate);
+  }
+  return s;
+}
+
+bool SampleToFmDialog::fitNowForCheck() {
+  if (sourceData_.pcm.empty()) return false;
+  if (modeCombo_->currentIndex() == 0) modeCombo_->setCurrentIndex(1);
+  if (!workerRunning_ && candidates_.empty()) startFit();
+  while (workerRunning_) {
+    pollWorker();
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    QThread::msleep(5);
+  }
+  pollWorker();
+  return !candidates_.empty();
+}
+
+bool SampleToFmDialog::previewResultForCheck() {
+  const bool fm = modeCombo_->currentIndex() == 1;
+  if (fm) {
+    if (selectedCandidate_ < 0 || selectedCandidate_ >= static_cast<int>(candidates_.size())) return false;
+    previewResult();
+    return !candidates_[static_cast<std::size_t>(selectedCandidate_)].renderedPcm.empty();
+  }
+  previewResult();
+  return dacPreview_.ok && !dacPreview_.pcm.empty();
 }
 
 void SampleToFmDialog::mousePressEvent(QMouseEvent* event) {
-  if (event->button() == Qt::LeftButton && event->position().y() < 42.0) {
+  if (event->button() == Qt::LeftButton && event->position().y() < 46.0) {
     dragging_ = true;
     dragOffset_ = event->globalPosition().toPoint() - frameGeometry().topLeft();
     event->accept();
@@ -158,6 +1700,12 @@ void SampleToFmDialog::mouseMoveEvent(QMouseEvent* event) {
 void SampleToFmDialog::mouseReleaseEvent(QMouseEvent* event) {
   dragging_ = false;
   QDialog::mouseReleaseEvent(event);
+}
+
+void SampleToFmDialog::closeEvent(QCloseEvent* event) {
+  stopPreview();
+  cancelAndJoinWorker();
+  QDialog::closeEvent(event);
 }
 
 }  // namespace akseq::ui

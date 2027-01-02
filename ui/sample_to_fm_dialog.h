@@ -1,32 +1,227 @@
 #pragma once
 
+#include "akseq/codec/genesis/sample_to_fm.h"
 #include "akseq/play/akao_bank.h"
 #include "theme.h"
 
 #include <QDialog>
 #include <QPoint>
 
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+class QCheckBox;
+class QComboBox;
+class QDoubleSpinBox;
+class QGroupBox;
+class QLabel;
+class QLineEdit;
 class QMouseEvent;
+class QProgressBar;
+class QPushButton;
+class QSlider;
+class QSpinBox;
+class QStackedWidget;
+class QTableWidget;
+class QTabWidget;
+class QTimer;
 
 namespace akseq::ui {
 
-// Placeholder modal for future Sample -> YM2612 FM conversion.
-// Displays planned analysis stages and a read-only preview of the session's sampled instruments.
+class Playback;
+class SampleToFmChart;
+
+// Native Samples -> YM2612 workbench.
+//
+// Every source row comes from the loaded bank.  DAC Copy converts that PCM for
+// the chosen chip destination; FM Rebuild fits all selected YM2612 algorithms
+// in a worker thread, scores the survivors through GenesisRenderer and lets
+// every operator field be edited with live re-evaluation.  Source and result
+// previews use the modal's own playback slot (or an injected callback).
 class SampleToFmDialog : public QDialog {
   Q_OBJECT
 
  public:
-  SampleToFmDialog(const Theme& theme,
-                   const akseq::play::AkaoBank* sourceBank,
+  using PreviewPcmFn =
+      std::function<void(const std::vector<std::int16_t>& pcm, unsigned sampleRate, int key)>;
+  using StopPreviewFn = std::function<void()>;
+
+  SampleToFmDialog(const Theme& theme, const akseq::play::AkaoBank* sourceBank,
                    QWidget* parent = nullptr);
+  ~SampleToFmDialog() override;
+
+  void setPreviewPcmCallback(PreviewPcmFn fn, StopPreviewFn stop = {});
+  // The shell sets the hardware profile that matches the session's running
+  // Genesis-family target before exec().  All four profiles stay selectable.
+  void setInitialTarget(akseq::codec::genesis::SampleToFmTarget target);
+
+  [[nodiscard]] bool hasConversion() const noexcept { return applied_ && result_.ok; }
+  [[nodiscard]] const akseq::codec::genesis::SampleToFmResult& result() const noexcept {
+    return result_;
+  }
+  [[nodiscard]] int selectedBankRow() const noexcept { return selectedBankRow_; }
+  [[nodiscard]] int selectedCandidateIndex() const noexcept { return selectedCandidate_; }
+  [[nodiscard]] bool busy() const noexcept { return workerRunning_; }
+
+  // Headless verification helpers.  They read the controls' own state rather
+  // than a parallel model, so a check sees what the user would.
+  [[nodiscard]] QString summary() const;
+  [[nodiscard]] bool fitNowForCheck();
+  [[nodiscard]] bool previewResultForCheck();
 
  protected:
   void mousePressEvent(QMouseEvent* event) override;
   void mouseMoveEvent(QMouseEvent* event) override;
   void mouseReleaseEvent(QMouseEvent* event) override;
+  void closeEvent(QCloseEvent* event) override;
 
  private:
+  struct SourceRow {
+    std::size_t bankRow = 0;
+    std::string name;
+    std::size_t frames = 0;
+    unsigned sampleRate = 0;
+    int rootKey = 60;
+    int fineTuneCents = 0;
+    bool looped = false;
+    std::uint32_t loopStart = 0;
+    std::uint32_t loopEnd = 0;
+    bool decodedFromBank = false;
+    bool usable = false;
+  };
+
+  void buildUi();
+  void populateSourceTable();
+  void selectSourceRow(int listIndex);
+  [[nodiscard]] akseq::codec::genesis::SampleToFmSource sourceAt(int listIndex) const;
+  [[nodiscard]] akseq::codec::genesis::SampleToFmSource currentSource() const;
+  void refreshAnalysis();
+  void updateTargetUi();
+  void updateModeUi();
+  void updateDestinationOptions();
+  void updateApplyState();
+  void updateCharts();
+  void updateSourceHeader();
+  void refreshDacPreview();
+  void rebuildCandidateTable();
+  void selectCandidate(int index);
+  void loadPatchToControls();
+  [[nodiscard]] akseq::config::FmPatch readPatchFromControls() const;
+  void schedulePatchEvaluation();
+  void evaluateEditedPatchNow();
+  void onEditorChanged();
+
+  void startFit();
+  void cancelAndJoinWorker();
+  void pollWorker();
+  [[nodiscard]] akseq::codec::genesis::SampleToFmOptions collectOptions() const;
+  [[nodiscard]] int selectedAlgorithmMask() const;
+
+  void previewSource();
+  void previewResult();
+  void stopPreview();
+  void previewPcm(const std::vector<std::int16_t>& pcm, unsigned sampleRate, int key);
+  void applyAndAccept();
+
   Theme theme_;
+  const akseq::play::AkaoBank* sourceBank_ = nullptr;
+  std::vector<SourceRow> sources_;
+  std::vector<std::vector<std::int16_t>> decodedPcm_;
+  int selectedSource_ = -1;
+  int selectedBankRow_ = -1;
+  akseq::codec::genesis::SampleToFmSource sourceData_{};
+  akseq::codec::genesis::SampleToFmAnalysis analysis_{};
+  akseq::codec::genesis::SampleToFmOptions options_{};
+  akseq::codec::genesis::SampleToFmResult result_{};
+  akseq::codec::genesis::SampleToFmResult editedResult_{};
+  akseq::codec::genesis::SampleToFmDacResult dacPreview_{};
+  std::vector<akseq::codec::genesis::SampleToFmCandidate> candidates_;
+  int selectedCandidate_ = -1;
+  std::vector<std::int16_t> sourceChartPcm_;
+  unsigned sourceChartRate_ = 44100;
+  bool applied_ = false;
+  bool syncingControls_ = false;
+  bool syncingSources_ = false;
+
+  // Worker state.  The fitter never touches a widget and the UI thread never
+  // reads the pending result until workerDone_ is published under the mutex.
+  std::thread worker_;
+  std::mutex workerMutex_;
+  bool workerRunning_ = false;
+  std::atomic<bool> workerCancel_{false};
+  std::atomic<bool> workerDone_{false};
+  std::atomic<int> workerDoneCount_{0};
+  std::atomic<int> workerTotalCount_{1};
+  std::mutex stageMutex_;
+  std::string workerStage_;
+  akseq::codec::genesis::SampleToFmResult pendingResult_{};
+
+  // Preview fallback.  Created lazily only when no callback was injected.
+  std::unique_ptr<Playback> previewPlayback_;
+  PreviewPcmFn previewPcmCallback_;
+  StopPreviewFn stopPreviewCallback_;
+  bool lastPreviewWasSource_ = false;
+
+  // Widgets
+  QLabel* titleLabel_ = nullptr;
+  QLabel* sourceTitleLabel_ = nullptr;
+  QLabel* sourceMetaLabel_ = nullptr;
+  QLabel* analysisLabel_ = nullptr;
+  QLabel* recommendationLabel_ = nullptr;
+  QLabel* capabilityLabel_ = nullptr;
+  QLabel* destinationLabel_ = nullptr;
+  QLabel* progressLabel_ = nullptr;
+  QLabel* candidatesEmptyLabel_ = nullptr;
+  QLabel* editorHintLabel_ = nullptr;
+  QTableWidget* sourceTable_ = nullptr;
+  QTableWidget* candidateTable_ = nullptr;
+  QTableWidget* operatorTable_ = nullptr;
+  QWidget* candidateColumn_ = nullptr;
+  QGroupBox* editorBox_ = nullptr;
+  QComboBox* targetCombo_ = nullptr;
+  QComboBox* modeCombo_ = nullptr;
+  QComboBox* destinationCombo_ = nullptr;
+  QComboBox* qualityCombo_ = nullptr;
+  QStackedWidget* modeOptionsStack_ = nullptr;
+  QTabWidget* chartTabs_ = nullptr;
+  SampleToFmChart* waveformChart_ = nullptr;
+  SampleToFmChart* envelopeChart_ = nullptr;
+  SampleToFmChart* harmonicChart_ = nullptr;
+  QSpinBox* rootKeySpin_ = nullptr;
+  QSpinBox* jitterAmountSpin_ = nullptr;
+  QSpinBox* feedbackSpin_ = nullptr;
+  QSpinBox* algorithmSpin_ = nullptr;
+  QSpinBox* lfoRateSpin_ = nullptr;
+  QSpinBox* amsSpin_ = nullptr;
+  QSpinBox* pmsSpin_ = nullptr;
+  QCheckBox* normalizeCheck_ = nullptr;
+  QCheckBox* quantizeCheck_ = nullptr;
+  QCheckBox* jitterCheck_ = nullptr;
+  QCheckBox* loopCheck_ = nullptr;
+  QCheckBox* lfoEnableCheck_ = nullptr;
+  std::array<QCheckBox*, 8> algorithmChecks_{};
+  std::array<QSlider*, 3> weightSliders_{};
+  std::array<QLabel*, 3> weightValueLabels_{};
+  std::array<std::array<QLineEdit*, 10>, 4> opSpins_{};
+  std::array<QCheckBox*, 4> opAmChecks_{};
+  QPushButton* fitButton_ = nullptr;
+  QPushButton* previewSourceButton_ = nullptr;
+  QPushButton* previewResultButton_ = nullptr;
+  QPushButton* stopPreviewButton_ = nullptr;
+  QPushButton* applyButton_ = nullptr;
+  QPushButton* closeButton_ = nullptr;
+  QProgressBar* progressBar_ = nullptr;
+  QTimer* workerPollTimer_ = nullptr;
+  QTimer* editDebounce_ = nullptr;
+  QTimer* keyDebounce_ = nullptr;
+
   bool dragging_ = false;
   QPoint dragOffset_;
 };
