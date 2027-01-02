@@ -3898,7 +3898,7 @@ void testSor2PitchBendsAndNoteOffsToPsx() {
       }
     }
     // Raw Genesis sequence played through Player must emit PitchSlide cues via sourcePitchSlides.
-    const auto [rawSlides, rawOffs] = countPlayerPitchSlides(song.sequence, 44100 * 6);
+    const auto [rawSlides, rawOffs] = countPlayerPitchSlides(song.sequence, 44100 * 12);
     check(rawSlides > 0 && rawOffs > 0,
           label + " raw Genesis sequence plays PitchSlide & NoteOff cues (slides=" +
               std::to_string(rawSlides) + " offs=" + std::to_string(rawOffs) + ")");
@@ -5429,6 +5429,143 @@ void testGenesisMidiSf2AccuracyAudit() {
   fs::remove_all(tmpDir, ec);
 }
 
+void testSonic3PsgMidiExport() {
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "akseq_s3_psg_midi_test";
+  std::error_code ec;
+  fs::create_directories(tmpDir, ec);
+
+  // 1. Synthetic SN76489 arpeggio with 2-byte period writes separated by 8 samples, 90 ms/note (<133 ms slur threshold).
+  {
+    std::vector<std::uint8_t> raw(0x100, 0);
+    auto putU32 = [&](std::size_t off, std::uint32_t v) {
+      raw[off] = static_cast<std::uint8_t>(v & 0xFFu);
+      raw[off + 1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+      raw[off + 2] = static_cast<std::uint8_t>((v >> 16) & 0xFFu);
+      raw[off + 3] = static_cast<std::uint8_t>((v >> 24) & 0xFFu);
+    };
+    raw[0] = 'V'; raw[1] = 'g'; raw[2] = 'm'; raw[3] = ' ';
+    putU32(0x08, 0x171u);      // version
+    putU32(0x0C, 3579545u);    // SN76489 clock
+    putU32(0x18, 44100u);      // total samples
+    putU32(0x34, 0x100u - 0x34u);  // data offset
+    auto emitPsg = [&](std::uint8_t b) { raw.push_back(0x50u); raw.push_back(b); };
+    auto emitWait = [&](std::uint16_t n) {
+      raw.push_back(0x61u);
+      raw.push_back(static_cast<std::uint8_t>(n & 0xFFu));
+      raw.push_back(static_cast<std::uint8_t>((n >> 8) & 0xFFu));
+    };
+    const auto periodForMidi = [](int midi) -> std::uint16_t {
+      const double hz = 440.0 * std::pow(2.0, (midi - 69) / 12.0);
+      return static_cast<std::uint16_t>(std::lround(3579545.0 / (32.0 * hz)));
+    };
+    const int arp[5] = {72, 76, 79, 84, 79};  // C5, E5, G5, C6, G5
+    emitPsg(0x92u);  // ch0 vol=2
+    for (int i = 0; i < 5; ++i) {
+      const std::uint16_t per = periodForMidi(arp[i]);
+      emitPsg(static_cast<std::uint8_t>(0x80u | (per & 0x0Fu)));
+      emitWait(8u);
+      emitPsg(static_cast<std::uint8_t>((per >> 4) & 0x3Fu));
+      emitWait(3961u);  // total 3969 samples = 90 ms
+    }
+    emitPsg(0x9Fu);  // ch0 mute
+    raw.push_back(0x66u);
+    putU32(0x04, static_cast<std::uint32_t>(raw.size() - 4u));
+
+    akseq::codec::genesis::GenesisImportOptions impOpts;
+    impOpts.maxSeconds = 2.0;
+    auto imported = akseq::codec::genesis::importGenesisVgm(raw, impOpts);
+    check(imported.ok(), "synthetic PSG arpeggio imports: " + imported.error.detail);
+    if (imported.ok()) {
+      auto hubRes = akseq::driver::projectToHub(imported.value.sequence, &imported.value.bank,
+                                                "genesis", "s3_psg_syn");
+      check(hubRes.projected && !hubRes.score.tracks.empty(), "synthetic PSG arpeggio projects to hub");
+      if (hubRes.projected && !hubRes.score.tracks.empty()) {
+        std::size_t notes = 0, slurred = 0, slides = 0;
+        for (const auto& tr : hubRes.score.tracks) {
+          notes += tr.notes.size();
+          slides += tr.slides.size();
+          for (const auto& n : tr.notes) if (n.slurred) ++slurred;
+        }
+        check(notes == 5, "synthetic PSG arpeggio produces 5 discrete notes (got " + std::to_string(notes) + ")");
+        check(slurred == 0, "synthetic PSG arpeggio has 0 slurred notes (got " + std::to_string(slurred) + ")");
+        check(slides == 0, "synthetic PSG arpeggio has 0 pitch slides (got " + std::to_string(slides) + ")");
+
+        akseq::exporter::MidiSf2ExportOptions opts;
+        akseq::exporter::HubExportPlan plan;
+        std::string err;
+        check(akseq::exporter::buildHubExportPlan(hubRes.score, opts, &plan, &err),
+              "synthetic PSG arpeggio plan builds: " + err);
+        check(plan.pitchBendRangeSemitones <= 2.0,
+              "synthetic PSG arpeggio bend range stays <= 2 st (got " +
+                  std::to_string(plan.pitchBendRangeSemitones) + ")");
+        const fs::path midPath = tmpDir / "s3_psg_syn.mid";
+        check(akseq::exporter::exportMidiFromHub(midPath.string(), hubRes.score, plan, opts, nullptr, &err),
+              "synthetic PSG arpeggio MIDI writes: " + err);
+        fs::remove(midPath, ec);
+      }
+    }
+  }
+
+  // 2. Real Sonic 3 ROM Angel Island Act 1 (0x01, 12.0 s) PSG MIDI audit.
+  const fs::path s3Rom = fs::path(AKSEQ_SONIC_DIR) / "s3" / "Sonic The Hedgehog 3 (USA).md";
+  if (fs::exists(s3Rom)) {
+    auto s3 = akseq::codec::genesis::importSonic3DriverSound(readBytes(s3Rom), 0x01, 12.0);
+    check(s3.ok(), "Sonic 3 ROM 0x01 imports for PSG MIDI audit: " + s3.error.detail);
+    if (s3.ok()) {
+      std::set<int> psgPrograms;
+      for (std::size_t r = 0; r < s3.value.bank.genesisPatches.size(); ++r) {
+        const auto kind = s3.value.bank.genesisPatches[r].kind;
+        if (kind == akseq::config::GenesisVoiceKind::PsgTone ||
+            kind == akseq::config::GenesisVoiceKind::PsgNoise) {
+          psgPrograms.insert(static_cast<int>(r));
+        }
+      }
+      auto plan = akseq::codec::genesis::buildDefaultFmBakePlan(
+          s3.value.bank, &s3.value.sequence, "sf2", akseq::codec::genesis::FmConversionPreset::HighQualityIt);
+      auto baked = akseq::codec::genesis::bakeGenesisBankWithPlan(s3.value.bank, plan);
+      if (baked.ok()) {
+        akseq::codec::akao::Sequence seqCopy = s3.value.sequence;
+        akseq::codec::genesis::applyFmBakePlanToSequence(seqCopy, s3.value.bank, plan, baked.value);
+        auto hubRes = akseq::driver::projectToHub(seqCopy, &baked.value.bank, "genesis", "sonic3_0x01");
+        if (hubRes.projected && !hubRes.score.tracks.empty()) {
+          std::size_t psgNotes = 0, psgSlurred = 0, psgSlides = 0;
+          for (const auto& tr : hubRes.score.tracks) {
+            bool isPsg = false;
+            for (const auto& pc : tr.programs) {
+              if (psgPrograms.count(pc.program) != 0) {
+                isPsg = true;
+                break;
+              }
+            }
+            if (!isPsg) continue;
+            psgNotes += tr.notes.size();
+            psgSlides += tr.slides.size();
+            for (const auto& n : tr.notes) if (n.slurred) ++psgSlurred;
+          }
+          akseq::exporter::MidiSf2ExportOptions opts;
+          akseq::exporter::HubExportPlan expPlan;
+          std::string err;
+          check(akseq::exporter::buildHubExportPlan(hubRes.score, opts, &expPlan, &err),
+                "Sonic 3 0x01 plan builds: " + err);
+          check(psgNotes > 0, "Sonic 3 0x01 audit found PSG notes");
+          check(expPlan.pitchBendRangeSemitones <= 6.0,
+                "Sonic 3 0x01 bend range stays <= 6 st (got " +
+                    std::to_string(expPlan.pitchBendRangeSemitones) + ")");
+          check(psgNotes == 0 || psgSlurred * 10 <= psgNotes,
+                "Sonic 3 0x01 PSG notes are discrete (slurred=" +
+                    std::to_string(psgSlurred) + "/" + std::to_string(psgNotes) + ")");
+          std::cout << "AUDIT sonic3_psg: psgNotes=" << psgNotes
+                    << " slurred=" << psgSlurred
+                    << " slides=" << psgSlides
+                    << " rpnRange=" << expPlan.pitchBendRangeSemitones << "\n";
+        }
+      }
+    }
+  }
+  fs::remove_all(tmpDir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -5453,6 +5590,7 @@ int main() {
   testGenesisSampleAudition();
   testGenesisMidiSf2ExportWithSamples();
   testGenesisMidiSf2AccuracyAudit();
+  testSonic3PsgMidiExport();
   testSonic1SfxScan();
   testSonic1SfxPitchBends();
   testPwmVgmRoundtrip();

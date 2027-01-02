@@ -1177,19 +1177,20 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
     }
   };
 
-  for (const VgmWrite& write : file.writes) {
+  std::vector<bool> consumedWrite(file.writes.size(), false);
+  for (std::size_t wi = 0; wi < file.writes.size(); ++wi) {
+    if (consumedWrite[wi]) continue;
+    const VgmWrite& write = file.writes[wi];
     if (write.kind != VgmWriteKind::Sn76489) continue;
-    applyLfosThrough(write.sample);
+    std::uint64_t writeSample = write.sample;
+    applyLfosThrough(writeSample);
     const std::uint8_t value = static_cast<std::uint8_t>(write.value & 0xFFu);
     const bool latched = (value & 0x80u) != 0;
     if (latched) latch = static_cast<std::uint8_t>((value >> 4) & 7u);
     // SN76489 latch: bits 6-5 select one of four channels; bit 4 is 0 for
     // tone/noise frequency (or noise control) and 1 for volume; bits 3-0 are
     // the low data nibble.  A byte with bit 7 clear continues that latched
-    // register: bits 5-0 are the high six frequency bits.  The previous
-    // decoder treated latch 0..3 as tones/noise and 4..7 as volumes, which is
-    // not the SN76489 register map (volume writes became period writes and
-    // noise control became volume).
+    // register: bits 5-0 are the high six frequency bits.
     const int channelIndex = (latch >> 1) & 3;
     const bool isVolume = (latch & 1u) != 0;
     if (channelIndex < 3) {
@@ -1199,29 +1200,54 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
         if (latched) {
           channel.period =
               static_cast<std::uint16_t>((channel.period & 0x3F0u) | (value & 0x0Fu));
+          // Coalesce matching high-6-bit data byte so half-written 10-bit periods never spike pitch.
+          for (std::size_t ni = wi + 1; ni < file.writes.size(); ++ni) {
+            const VgmWrite& nw = file.writes[ni];
+            if (nw.sample > write.sample + 64u) break;
+            if (nw.kind != VgmWriteKind::Sn76489) continue;
+            const std::uint8_t nv = static_cast<std::uint8_t>(nw.value & 0xFFu);
+            if ((nv & 0x80u) == 0) {
+              channel.period =
+                  static_cast<std::uint16_t>((channel.period & 0x00Fu) |
+                                             ((static_cast<unsigned>(nv) & 0x3Fu) << 4));
+              writeSample = nw.sample;
+              consumedWrite[ni] = true;
+            }
+            break;
+          }
         } else {
           channel.period =
               static_cast<std::uint16_t>((channel.period & 0x00Fu) |
                                          ((static_cast<unsigned>(value) & 0x3Fu) << 4));
         }
         if (channel.volume < 15 && !channel.active && channel.period != 0) {
-          startNote(channelIndex, write.sample);
+          startNote(channelIndex, writeSample);
         } else if (channel.period != oldPeriod && channel.volume < 15 && channel.active) {
-          recordPitch(channel, write.sample, pitchOf(channel, channelIndex));
+          const double newPitch = pitchOf(channel, channelIndex);
+          const double prevPitch =
+              channel.pitchChanges.empty() ? channel.pitch : channel.pitchChanges.back().second;
+          if (!options.captureFastPitchChanges && !options.pitchChangesAsSlides &&
+              std::isfinite(newPitch) && std::isfinite(prevPitch) &&
+              writeSample > channel.startSample + 48u &&
+              std::abs(newPitch - prevPitch) >= 0.85) {
+            startNote(channelIndex, writeSample);
+          } else {
+            recordPitch(channel, writeSample, newPitch);
+          }
         }
         if (channelIndex == 2 && channels[3].volume < 15 && channels[3].active &&
             (channels[3].noise & 3u) == 3u) {
-          recordPitch(channels[3], write.sample, pitchOf(channels[3], 3));
+          recordPitch(channels[3], writeSample, pitchOf(channels[3], 3));
         }
       } else {
         const std::uint8_t oldVolume = channel.volume;
         channel.volume = static_cast<std::uint8_t>(value & 0x0Fu);
-        applyVolume(channelIndex, write.sample);
-        if (oldVolume >= 15 && channel.volume < 15) startNote(channelIndex, write.sample);
-        else if (oldVolume < 15 && channel.volume >= 15) closeNote(channelIndex, write.sample);
+        applyVolume(channelIndex, writeSample);
+        if (oldVolume >= 15 && channel.volume < 15) startNote(channelIndex, writeSample);
+        else if (oldVolume < 15 && channel.volume >= 15) closeNote(channelIndex, writeSample);
         else if (oldVolume < 15 && channel.volume < 15 && channel.volume + 2 <= oldVolume &&
                  channel.period != 0) {
-          startNote(channelIndex, write.sample);
+          startNote(channelIndex, writeSample);
         }
       }
     } else {
@@ -1232,16 +1258,16 @@ void capturePsg(const VgmFile& file, const GenesisImportOptions& options, Builde
           const bool modeChanged = ((channel.noise ^ noise) & 4u) != 0;
           channel.noise = noise;
           if (channel.volume < 15 && channel.active) {
-            if (modeChanged) startNote(3, write.sample);
-            else recordPitch(channel, write.sample, pitchOf(channel, 3));
+            if (modeChanged) startNote(3, writeSample);
+            else recordPitch(channel, writeSample, pitchOf(channel, 3));
           }
         }
       } else {
         const std::uint8_t oldVolume = channel.volume;
         channel.volume = static_cast<std::uint8_t>(value & 0x0Fu);
-        applyVolume(3, write.sample);
-        if (oldVolume >= 15 && channel.volume < 15) startNote(3, write.sample);
-        else if (oldVolume < 15 && channel.volume >= 15) closeNote(3, write.sample);
+        applyVolume(3, writeSample);
+        if (oldVolume >= 15 && channel.volume < 15) startNote(3, writeSample);
+        else if (oldVolume < 15 && channel.volume >= 15) closeNote(3, writeSample);
       }
     }
   }
