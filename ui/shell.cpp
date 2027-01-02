@@ -17441,6 +17441,87 @@ std::string MainWindow::changeDriverAfterLoadForCheck(const QString& driverId) {
 void MainWindow::onDriverChange(const QString& driverId) {
   const std::string picked = driverId.toStdString();
   if (picked.empty() || picked == currentDriverId_) return;
+  const akseq::config::MusicSystemDriver* known = akseq::config::driverById(picked);
+  if (known == nullptr || known->status != akseq::config::DriverStatus::Current) return;
+
+  // Snapshot the full pre-change session state so cancelling a mapping, adaptation, FM-to-Sample,
+  // or Samples-to-FM modal reverts the output driver, bank, playback, and Song Info cleanly.
+  struct DriverChangeRollback {
+    std::string currentDriverId;
+    std::string psfOutputDriverId;
+    bool sourceConvertActive = false;
+    std::shared_ptr<const akseq::play::AkaoBank> convertedSourceBank;
+    std::string convertedTargetDriverId;
+    std::string convertedBankSummary;
+    int convertedBankDrumRows = 0;
+    bool targetBankMapApplied = false;
+    std::filesystem::path targetBankImagePath;
+    std::string targetBankImageKind;
+    bool targetBankImageIsSuppliedBase = false;
+    std::shared_ptr<const akseq::play::AkaoBank> targetBankPlaybackOverride;
+    std::map<int, int> mappedTargetArticulations;
+    bool targetAdaptationApplied = false;
+    akseq::codec::akao::Sequence seq;
+    akseq::hub::HubScore sessionHubScore;
+    bool sessionHubAttempted = false;
+    bool sessionHubDivergent = false;
+    std::uint64_t sessionHubSignature = 0;
+    std::shared_ptr<const akseq::play::AkaoBank> loadedSourceBank;
+    std::shared_ptr<const akseq::play::AkaoBank> originalSampleSourceBank;
+    std::shared_ptr<const akseq::play::AkaoBank> sampleToFmConvertedBank;
+    QString originalSampleSourceSongPath;
+    std::string originalSampleSourceDriverId;
+    std::shared_ptr<const akseq::play::AkaoBank> customFmBakedBank;
+    std::optional<akseq::codec::genesis::GenesisBankBakePlan> customFmBakePlan;
+    std::map<std::size_t, akseq::config::TrackerEnvelope> customFmEnvelopes;
+    std::shared_ptr<const akseq::config::InstrumentModel> importedInstrumentModel;
+    std::shared_ptr<const akseq::play::AkaoBank> playbackBank;
+    bool playbackBankOverridden = false;
+    std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64Native;
+    std::shared_ptr<const akseq::play::GcNativeMaterial> gcNative;
+    int n64ReverbSystem = 0;
+    int n64ReverbPreset = 0;
+    int n64NotePoolSize = 0;
+  };
+  DriverChangeRollback rollback;
+  rollback.currentDriverId = currentDriverId_;
+  rollback.psfOutputDriverId = psfOutputDriverId_;
+  rollback.sourceConvertActive = sourceConvertActive_;
+  rollback.convertedSourceBank = convertedSourceBank_;
+  rollback.convertedTargetDriverId = convertedTargetDriverId_;
+  rollback.convertedBankSummary = convertedBankSummary_;
+  rollback.convertedBankDrumRows = convertedBankDrumRows_;
+  rollback.targetBankMapApplied = targetBankMapApplied_;
+  rollback.targetBankImagePath = targetBankImagePath_;
+  rollback.targetBankImageKind = targetBankImageKind_;
+  rollback.targetBankImageIsSuppliedBase = targetBankImageIsSuppliedBase_;
+  rollback.targetBankPlaybackOverride = targetBankPlaybackOverride_;
+  rollback.mappedTargetArticulations = mappedTargetArticulations_;
+  rollback.targetAdaptationApplied = targetAdaptationApplied_;
+  if (hasSong()) {
+    rollback.seq = seq_;
+    rollback.sessionHubScore = sessionHubScore_;
+    rollback.sessionHubAttempted = sessionHubAttempted_;
+    rollback.sessionHubDivergent = sessionHubDivergent_;
+    rollback.sessionHubSignature = sessionHubSignature_;
+    rollback.loadedSourceBank = loadedSourceBank_;
+    rollback.originalSampleSourceBank = originalSampleSourceBank_;
+    rollback.sampleToFmConvertedBank = sampleToFmConvertedBank_;
+    rollback.originalSampleSourceSongPath = originalSampleSourceSongPath_;
+    rollback.originalSampleSourceDriverId = originalSampleSourceDriverId_;
+    rollback.customFmBakedBank = customFmBakedBank_;
+    rollback.customFmBakePlan = customFmBakePlan_;
+    rollback.customFmEnvelopes = customFmEnvelopes_;
+    rollback.importedInstrumentModel = importedInstrumentModel_;
+    rollback.playbackBank = playback_.sharedBank();
+    rollback.playbackBankOverridden = playback_.bankWasOverridden();
+    rollback.n64Native = playback_.n64NativeBank();
+    rollback.gcNative = playback_.gcNativeMaterial();
+    rollback.n64ReverbSystem = playback_.n64ReverbSystem();
+    rollback.n64ReverbPreset = playback_.n64ReverbPreset();
+    rollback.n64NotePoolSize = playback_.n64NotePoolSize();
+  }
+
   targetBankAutoAttempted_ = false;
   // THE CONVERTED BANK BELONGS TO THE TARGET IT WAS BAKED FOR. Cleared here; a Convert accepted from the
   // mapping offer at the end of this function re-establishes it for the new target.
@@ -17457,8 +17538,6 @@ void MainWindow::onDriverChange(const QString& driverId) {
     targetBankPlaybackOverride_.reset();
     mappedTargetArticulations_.clear();
   }
-  const akseq::config::MusicSystemDriver* known = akseq::config::driverById(picked);
-  if (known == nullptr || known->status != akseq::config::DriverStatus::Current) return;
   // EVERY ENTRY THE DIALOG CAN OFFER IS PLAYABLE (`driver_change_dialog.h` offers only `Current` rows), so
   // this is a music system this build can run. What it is NOT is a rewrite of the song already loaded:
   // converting a song from one driver's data to another's is migration, which is still a to-do — the same
@@ -17598,7 +17677,78 @@ void MainWindow::onDriverChange(const QString& driverId) {
   // modal's "Convert Original" keeps that rule; its mapping answer is the one that substitutes the target's
   // own palette, which is exactly the choice the user now wants offered for every pair.
   if (hasSong()) {
-    maybeOfferTargetLibraryMapping("driver change");
+    if (!maybeOfferTargetLibraryMapping("driver change")) {
+      // User cancelled the mapping, adaptation, FM-to-Samples, or Samples-to-FM modal:
+      // revert the output driver, bank, sequence, playback, and Song Info back to original.
+      currentDriverId_ = rollback.currentDriverId;
+      psfOutputDriverId_ = rollback.psfOutputDriverId;
+      sourceConvertActive_ = rollback.sourceConvertActive;
+      convertedSourceBank_ = rollback.convertedSourceBank;
+      convertedTargetDriverId_ = rollback.convertedTargetDriverId;
+      convertedBankSummary_ = rollback.convertedBankSummary;
+      convertedBankDrumRows_ = rollback.convertedBankDrumRows;
+      targetBankMapApplied_ = rollback.targetBankMapApplied;
+      targetBankImagePath_ = rollback.targetBankImagePath;
+      targetBankImageKind_ = rollback.targetBankImageKind;
+      targetBankImageIsSuppliedBase_ = rollback.targetBankImageIsSuppliedBase;
+      targetBankPlaybackOverride_ = rollback.targetBankPlaybackOverride;
+      mappedTargetArticulations_ = rollback.mappedTargetArticulations;
+      targetAdaptationApplied_ = rollback.targetAdaptationApplied;
+      seq_ = std::move(rollback.seq);
+      if (restoredUnarranged) undo_.reset(seq_);
+      sessionHubScore_ = std::move(rollback.sessionHubScore);
+      sessionHubAttempted_ = rollback.sessionHubAttempted;
+      sessionHubDivergent_ = rollback.sessionHubDivergent;
+      sessionHubSignature_ = rollback.sessionHubSignature;
+      loadedSourceBank_ = rollback.loadedSourceBank;
+      originalSampleSourceBank_ = rollback.originalSampleSourceBank;
+      sampleToFmConvertedBank_ = rollback.sampleToFmConvertedBank;
+      originalSampleSourceSongPath_ = rollback.originalSampleSourceSongPath;
+      originalSampleSourceDriverId_ = rollback.originalSampleSourceDriverId;
+      customFmBakedBank_ = rollback.customFmBakedBank;
+      customFmBakePlan_ = rollback.customFmBakePlan;
+      customFmEnvelopes_ = rollback.customFmEnvelopes;
+      importedInstrumentModel_ = rollback.importedInstrumentModel;
+
+      if (const akseq::config::MusicSystemDriver* prevDriver =
+              akseq::config::driverById(currentDriverId_)) {
+        playback_.setChannelAllocation(prevDriver->allocation);
+        playback_.setReservedVoiceCursor(prevDriver->akaoVersion == akseq::config::AkaoVersion::V3_2);
+        playback_.setHardwareVoices(playbackHardwareVoiceCeiling(driverId_, prevDriver));
+        playback_.setPlaybackTarget(currentDriverId_, driverId_);
+        if (sessionHubAttempted_ && (sessionHubDivergent_ || rollback.gcNative != nullptr) &&
+            !sessionHubScore_.tracks.empty() && !targetBankMapApplied_) {
+          playback_.setHubOverrideForNextLoad(sessionHubScore_);
+        }
+        std::shared_ptr<const akseq::play::AkaoBank> restoreBank =
+            rollback.playbackBankOverridden ? rollback.playbackBank : loadedSourceBank_;
+        if (restoreBank == nullptr) restoreBank = rollback.playbackBank;
+        std::string ignored;
+        if (playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, restoreBank, std::string(), false,
+                           false, rollback.n64ReverbSystem, rollback.n64ReverbPreset,
+                           rollback.n64Native, rollback.gcNative, rollback.n64NotePoolSize)) {
+          clearAudioAlert();
+        }
+      }
+      if (instruments_ != nullptr) applyInstrumentPaneModel();
+      applyMixer();
+      applyMuteSolo();
+      refreshFromModel();
+      refreshSongPanel();
+      pushOutputTargetToDisplays();
+      rebuildInstrumentModelFromTargetManifest();
+      if (instruments_ != nullptr) instruments_->setOutputDriverId(currentDriverId_);
+      const akseq::config::MusicSystemDriver* restored =
+          akseq::config::driverById(currentDriverId_);
+      statusBar()->showMessage(
+          QStringLiteral("%1: %2").arg(
+              uiText("driver.current"),
+              QString::fromStdString(restored != nullptr
+                                         ? std::string(akseq::loc::tr(restored->title))
+                                         : std::string(akseq::loc::tr("driver.unknown")))),
+          4000);
+      return;
+    }
   }
   // A RUNNING PREVIEW FOLLOWS A MANUAL DRIVER CHANGE, IN PLACE. The user: "when I'm previewing an FF7 song and
   // then change the music system driver manually, I expect the sound system output to change and the reverb to
@@ -37973,6 +38123,7 @@ bool MainWindow::applyAdaptedHubToSession(akseq::hub::HubScore adaptedHub,
 }
 
 void MainWindow::maybeOfferTargetAdaptation(const char* reason) {
+  adaptationModalCancelled_ = false;
   if (!hasSong()) return;
   if (adaptationOfferedInCurrentChange_) return;
   const auto activeBankForAdaptation = [this]() -> std::shared_ptr<const akseq::play::AkaoBank> {
@@ -38048,6 +38199,7 @@ void MainWindow::maybeOfferTargetAdaptation(const char* reason) {
     lastAdaptationModalDecision_ =
         "accepted (" + reasonStr + "): " + driverId_ + " -> " + target;
   } else {
+    adaptationModalCancelled_ = true;
     lastAdaptationModalDecision_ =
         "cancelled (" + reasonStr + "): " + driverId_ + " -> " + target;
   }
@@ -38093,6 +38245,10 @@ void MainWindow::openAdaptationDialog() {
 }
 
 void MainWindow::openFmToSampleDialog() {
+  (void)runFmToSampleDialog();
+}
+
+bool MainWindow::runFmToSampleDialog() {
   auto hasConvertibleGenesis = [](const akseq::play::AkaoBank& b) {
     if (akseq::codec::genesis::hasUnbakedGenesisFm(b)) return true;
     for (const auto& v : b.genesisPatches) {
@@ -38112,7 +38268,7 @@ void MainWindow::openFmToSampleDialog() {
   }
   if (!hasSong() || fmSource == nullptr) {
     statusBar()->showMessage(uiText("fm2smp.status.noFm"), 5000);
-    return;
+    return false;
   }
 
   const std::string target =
@@ -38268,7 +38424,7 @@ void MainWindow::openFmToSampleDialog() {
       });
   dialog.setStopPreviewSongCallback([this]() { stopModalSongPreview(); });
 
-  if (dialog.exec() != QDialog::Accepted) return;
+  if (dialog.exec() != QDialog::Accepted) return false;
 
   const auto& res = dialog.result();
   customFmBakePlan_ = dialog.plan();
@@ -38340,6 +38496,7 @@ void MainWindow::openFmToSampleDialog() {
               {"brr", std::to_string(res.totalBrrBytes)},
               {"spu", std::to_string(res.totalSpuBytes)}}),
       6000);
+  return true;
 }
 
 bool MainWindow::hasConvertedGenesisInstruments() const {
@@ -38399,6 +38556,10 @@ bool MainWindow::warnIfUnconvertedGenesisTarget(bool allowReopenDialog) {
 }
 
 void MainWindow::openSampleToFmDialog() {
+  (void)runSampleToFmDialog(/*fromDriverChange=*/false);
+}
+
+bool MainWindow::runSampleToFmDialog(bool fromDriverChange) {
   const bool havePristineOriginal =
       originalSampleSourceBank_ != nullptr && !originalSampleSourceBank_->empty() &&
       sampleToFmConvertedBank_ == loadedSourceBank_ &&
@@ -38575,8 +38736,8 @@ void MainWindow::openSampleToFmDialog() {
       },
       [this]() { playback_.stopAudition(); });
   if (dialog.exec() != QDialog::Accepted) {
-    warnIfUnconvertedGenesisTarget(/*allowReopenDialog=*/true);
-    return;
+    if (!fromDriverChange) warnIfUnconvertedGenesisTarget(/*allowReopenDialog=*/true);
+    return false;
   }
   const bool batch = dialog.hasBatchConversion();
   const std::vector<akseq::play::AkaoBank::GenesisTrackRoute> trackRoutes =
@@ -38586,12 +38747,12 @@ void MainWindow::openSampleToFmDialog() {
                   [](const akseq::play::AkaoBank::GenesisTrackRoute& route) { return route.active; });
   const bool hasConversion = batch || dialog.hasConversion();
   if (!hasConversion && trackRoutes.empty() && !hasActiveTrackRoute) {
-    warnIfUnconvertedGenesisTarget(/*allowReopenDialog=*/true);
-    return;
+    if (!fromDriverChange) warnIfUnconvertedGenesisTarget(/*allowReopenDialog=*/true);
+    return false;
   }
   if (baseBankSnapshot == nullptr) {
     statusBar()->showMessage(uiText("smp2fm.status.noBank"), 8000);
-    return;
+    return false;
   }
   auto updatedBank = std::make_shared<akseq::play::AkaoBank>(*baseBankSnapshot);
   std::string applyError;
@@ -38623,19 +38784,19 @@ void MainWindow::openSampleToFmDialog() {
             *updatedBank, dialog.batchConversion(), &applyError)) {
       statusBar()->showMessage(
           uiText("smp2fm.status.failed", {{"detail", applyError}}), 9000);
-      return;
+      return false;
     }
   } else if (dialog.hasConversion()) {
     if (bankRow < 0 || static_cast<std::size_t>(bankRow) >= baseBankSnapshot->articulationCount()) {
       statusBar()->showMessage(uiText("smp2fm.status.noBank"), 8000);
-      return;
+      return false;
     }
     if (!akseq::codec::genesis::applySampleToFmResultToBank(
             *updatedBank, static_cast<std::size_t>(bankRow), conversion, selectedCandidate,
             &applyError)) {
       statusBar()->showMessage(
           uiText("smp2fm.status.failed", {{"detail", applyError}}), 9000);
-      return;
+      return false;
     }
   }
   if (!trackRoutes.empty()) {
@@ -38668,7 +38829,7 @@ void MainWindow::openSampleToFmDialog() {
                         &loadError, updatedBank, "Sample-to-FM converted bank")) {
       statusBar()->showMessage(
           uiText("smp2fm.status.failed", {{"detail", loadError}}), 9000);
-      return;
+      return false;
     }
     clearAudioAlert();
   }
@@ -38762,6 +38923,7 @@ void MainWindow::openSampleToFmDialog() {
                         : uiText("smp2fm.status.routed"),
         8000);
   }
+  return true;
 }
 
 std::size_t MainWindow::applyProgramTransposeToSequence(
@@ -38805,6 +38967,7 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
                                                bool convertOriginalAnswer) {
   targetBankAutoAttempted_ = true;
   targetBankModalOffered_ = false;
+  targetBankModalCancelled_ = false;
   targetBankMapApplied_ = false;
   targetBankImagePath_.clear();
   targetBankImageKind_.clear();
@@ -38932,6 +39095,7 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
     }
   } else {
     if (dialog->exec() != QDialog::Accepted) {
+      targetBankModalCancelled_ = true;
       targetBankMappingSummary_ =
           "cancelled: the mapping modal was closed, so no target-bank mapping is in force";
       return false;
@@ -39187,9 +39351,18 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
 // same question for an ff7 target (FF8/FF9 and the SNES/NES imports map into the FF7 catalogue by their own
 // code). It must not suppress the generic offer on a DRIVER CHANGE: changing an FF4 song's target to ff7 is
 // a new translation question, and its import modal answered for the import, not for this target.
-void MainWindow::maybeOfferTargetLibraryMapping(const char* reason, bool legacyImportAlreadyMapped) {
-  if (!hasSong()) return;
+bool MainWindow::maybeOfferTargetLibraryMapping(const char* reason, bool legacyImportAlreadyMapped) {
+  if (!hasSong()) return true;
   adaptationOfferedInCurrentChange_ = false;
+  targetBankModalCancelled_ = false;
+  adaptationModalCancelled_ = false;
+  const bool isDriverChange =
+      reason != nullptr && std::string_view(reason) == "driver change";
+  if (cancelNextDriverModalForCheck_ && isDriverChange) {
+    cancelNextDriverModalForCheck_ = false;
+    lastMappingModalDecision_ = "cancelled (headless check)";
+    return false;
+  }
   do {
     if (suppressModals_) {
       lastMappingModalDecision_ =
@@ -39212,7 +39385,11 @@ void MainWindow::maybeOfferTargetLibraryMapping(const char* reason, bool legacyI
       if (!suppressModals_ && loadedSourceBank_ != nullptr &&
           akseq::codec::genesis::hasUnbakedGenesisFm(*loadedSourceBank_) &&
           (customFmBakedBank_ == nullptr || customFmBakedBank_->empty())) {
-        openFmToSampleDialog();
+        if (!runFmToSampleDialog()) {
+          lastMappingModalDecision_ =
+              "cancelled: " + source + " -> it FM-to-Samples modal was cancelled";
+          return false;
+        }
         lastMappingModalDecision_ =
             "shown: " + source + " -> it opened FM-to-Samples conversion modal (PASS)";
       } else {
@@ -39239,6 +39416,11 @@ void MainWindow::maybeOfferTargetLibraryMapping(const char* reason, bool legacyI
       break;
     }
     const bool applied = mapLoadedSongIntoOutputTarget(reason);
+    if (targetBankModalCancelled_) {
+      lastMappingModalDecision_ =
+          "cancelled: " + source + " -> " + target + " mapping modal was cancelled";
+      return false;
+    }
     if (targetBankModalOffered_) {
       lastMappingModalDecision_ =
           applied ? ("shown: " + source + " -> " + target + " mapped onto the target library (PASS)")
@@ -39251,8 +39433,35 @@ void MainWindow::maybeOfferTargetLibraryMapping(const char* reason, bool legacyI
 
   if (!adaptationOfferedInCurrentChange_) {
     maybeOfferTargetAdaptation(reason);
+    if (adaptationModalCancelled_) return false;
   }
-  maybeAutoOpenSampleToFmDialog();
+  if (isDriverChange) {
+    const bool genesisFamilyTarget =
+        currentDriverId_ == "genesis" || currentDriverId_ == "segacd" ||
+        currentDriverId_ == "genesis32x" || currentDriverId_ == "segacd32x";
+    const bool genesisFamilySource =
+        driverId_ == "genesis" || driverId_ == "segacd" || driverId_ == "genesis32x" ||
+        driverId_ == "segacd32x";
+    const bool sampleToFmAutoTrigger =
+        !suppressModals_ || qEnvironmentVariableIsSet("AKSEQ_SMP2FM_UI_ACCEPT");
+    if (sampleToFmAutoTrigger && genesisFamilyTarget && !genesisFamilySource) {
+      const akseq::play::AkaoBank* sourceBank =
+          (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_.get()
+                                                                        : playback_.bank();
+      const std::span<const std::uint8_t> sourceImage =
+          !sourceSpcBytes_.empty() ? std::span<const std::uint8_t>(sourceSpcBytes_)
+                                   : std::span<const std::uint8_t>(flattened_);
+      if (sourceBank != nullptr &&
+          akseq::codec::genesis::sampleToFmSourceCount(*sourceBank, sourceImage) > 0) {
+        if (!runSampleToFmDialog(/*fromDriverChange=*/true)) {
+          return false;
+        }
+      }
+    }
+  } else {
+    maybeAutoOpenSampleToFmDialog();
+  }
+  return true;
 }
 
 // CONVERTING A SAMPLE-BASED SESSION TO A MEGA DRIVE-FAMILY TARGET OPENS THE SAMPLE-TO-FM

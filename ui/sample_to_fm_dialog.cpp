@@ -1309,16 +1309,17 @@ void SampleToFmDialog::buildUi() {
   operatorTable_->setSelectionMode(QAbstractItemView::NoSelection);
   operatorTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
   operatorTable_->setShowGrid(false);
+  operatorTable_->setTextElideMode(Qt::ElideNone);
   operatorTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
   operatorTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
-  operatorTable_->setColumnWidth(0, 52);
+  operatorTable_->setColumnWidth(0, 66);
   operatorTable_->horizontalHeader()->setSectionResizeMode(11, QHeaderView::Fixed);
   operatorTable_->setColumnWidth(11, 30);
   operatorTable_->horizontalHeader()->setMinimumSectionSize(36);
   operatorTable_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
   // 4 operators fit with zero scrolling; keep ScrollBarAsNeeded so future >4-op chips scroll cleanly.
   operatorTable_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-  constexpr int kOpRowHeight = 42;
+  constexpr int kOpRowHeight = 36;
   constexpr int kOpHeaderHeight = 24;
   operatorTable_->verticalHeader()->setDefaultSectionSize(kOpRowHeight);
   operatorTable_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
@@ -1328,9 +1329,12 @@ void SampleToFmDialog::buildUi() {
   const std::array<const char*, 10> spinNames{
       "Mul", "Dt", "Tl", "Rs", "Ar", "Dr", "Sr", "Rr", "Sl", "Ssg"};
   for (int row = 0; row < 4; ++row) {
-    auto* nameItem = new QTableWidgetItem(QStringLiteral("OP%1").arg(row + 1));
-    nameItem->setTextAlignment(Qt::AlignCenter);
-    operatorTable_->setItem(row, 0, nameItem);
+    auto* roleLabel = new QLabel(QStringLiteral("OP%1").arg(row + 1), operatorTable_);
+    roleLabel->setObjectName(QStringLiteral("sampleToFmOp%1Role").arg(row + 1));
+    roleLabel->setAlignment(Qt::AlignCenter);
+    roleLabel->setContentsMargins(4, 0, 4, 0);
+    opRoleLabels_[static_cast<std::size_t>(row)] = roleLabel;
+    operatorTable_->setCellWidget(row, 0, roleLabel);
     for (int col = 0; col < 10; ++col) {
       auto* cell = new QWidget(operatorTable_);
       auto* cellLayout = new QHBoxLayout(cell);
@@ -1339,7 +1343,8 @@ void SampleToFmDialog::buildUi() {
       cellLayout->setAlignment(Qt::AlignCenter);
       auto* knob = new Knob(
           theme_, spinMax[static_cast<std::size_t>(col)],
-          [this](int) { onEditorChanged(); }, cell, 34);
+          [this](int) { onEditorChanged(); }, cell, 28);
+      knob->setCenteredValue(true);
       knob->setObjectName(QStringLiteral("sampleToFmOp%1%2")
                               .arg(row + 1)
                               .arg(QLatin1String(spinNames[static_cast<std::size_t>(col)])));
@@ -2714,20 +2719,23 @@ void SampleToFmDialog::updateOperatorRolesAndDiagram(int algorithm, int feedback
   const QString modTag = locText("smp2fm.op.modulator");
   const QString carTip = locText("smp2fm.op.carrier.tip");
   const QString modTip = locText("smp2fm.op.modulator.tip");
-  QColor carTint = theme_.accent;
-  carTint.setAlpha(34);
   for (int row = 0; row < 4; ++row) {
-    QTableWidgetItem* item = operatorTable_->item(row, 0);
-    if (item == nullptr) continue;
+    QLabel* label = opRoleLabels_[static_cast<std::size_t>(row)];
+    if (label == nullptr) continue;
     const bool carrier = (carrierMask & (1u << row)) != 0u;
-    item->setText(QStringLiteral("OP%1\n%2").arg(row + 1).arg(carrier ? carTag : modTag));
-    QFont f = item->font();
-    f.setBold(carrier);
-    f.setPixelSize(10);
-    item->setFont(f);
-    item->setForeground(carrier ? QBrush(theme_.accent) : QBrush(theme_.textDim));
-    item->setBackground(carrier ? QBrush(carTint) : QBrush());
-    item->setToolTip(carrier ? carTip : modTip);
+    label->setText(QStringLiteral("OP%1 %2").arg(row + 1).arg(carrier ? carTag : modTag));
+    label->setStyleSheet(
+        carrier ? QStringLiteral("QLabel { color: %1; background: rgba(%2,%3,%4,38); "
+                                 "border-radius: 4px; font-weight: 700; font-size: 10px; "
+                                 "padding: 2px 4px; margin: 4px 2px; }")
+                      .arg(theme_.accent.name())
+                      .arg(theme_.accent.red())
+                      .arg(theme_.accent.green())
+                      .arg(theme_.accent.blue())
+                : QStringLiteral("QLabel { color: %1; background: transparent; "
+                                 "font-weight: 500; font-size: 10px; padding: 2px 4px; margin: 4px 2px; }")
+                      .arg(theme_.textDim.name()));
+    label->setToolTip(carrier ? carTip : modTip);
   }
 }
 
@@ -3653,7 +3661,18 @@ void SampleToFmDialog::mouseReleaseEvent(QMouseEvent* event) {
   QDialog::mouseReleaseEvent(event);
 }
 
+void SampleToFmDialog::done(int r) {
+  if (editDebounce_ != nullptr) editDebounce_->stop();
+  if (songPreviewRefreshTimer_ != nullptr) songPreviewRefreshTimer_->stop();
+  stopSongPreview();
+  stopPreview();
+  cancelAndJoinWorker();
+  QDialog::done(r);
+}
+
 void SampleToFmDialog::closeEvent(QCloseEvent* event) {
+  if (editDebounce_ != nullptr) editDebounce_->stop();
+  if (songPreviewRefreshTimer_ != nullptr) songPreviewRefreshTimer_->stop();
   stopSongPreview();
   stopPreview();
   cancelAndJoinWorker();

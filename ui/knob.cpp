@@ -72,6 +72,12 @@ void Knob::setValueFormatter(Formatter formatter) {
   update();
 }
 
+void Knob::setCenteredValue(bool centered) {
+  if (centeredValue_ == centered) return;
+  centeredValue_ = centered;
+  update();
+}
+
 void Knob::paintEvent(QPaintEvent* event) {
   Q_UNUSED(event);
   QPainter p(this);
@@ -80,20 +86,21 @@ void Knob::paintEvent(QPaintEvent* event) {
   const QRectF outer = QRectF(rect()).adjusted(1.0, 1.0, -1.0, -1.0);
   const double span = static_cast<double>(std::max(1, max_ - min_));
   const double fraction = static_cast<double>(value_ - min_) / span;
-  paintKnobFace(p, outer, theme_, fraction, theme_.accentHover, 3);
+  const qreal penWidth = width() <= 30 ? 2.4 : 3.0;
+  paintKnobFace(p, outer, theme_, fraction, theme_.accentHover, penWidth);
 
   // THE VALUE, INSIDE THE KNOB. Eight numbers that a reader has to compare; a knob without its value on
   // it is a knob you have to drag to find out about.
-  const QRectF body = outer.adjusted(5.0, 5.0, -5.0, -5.0);
+  const qreal inset = width() <= 30 ? 3.5 : 5.0;
+  const QRectF body = outer.adjusted(inset, inset, -inset, -inset);
   const QPointF centre = body.center();
   p.setPen(theme_.textPrimary);
   // THE VALUE'S SIZE FOLLOWS THE CONTROL'S: a 34px knob keeps the envelope pane's -3pt readout, a 40px
-  // strip knob has room for -1pt, which is the difference between a number that can be read and a smudge.
-  // The bigger knob centres its number; the small knob keeps its long-standing below-centre position so
-  // the envelope pane's look does not move.
+  // strip knob has room for -2pt centred inside the arc. Compact knobs that opt into `centeredValue_`
+  // match the Instrument Editor's centred-inside-the-ring layout at a smaller diameter.
   const QString displayed = formatter_ ? formatter_(value_) : QString::number(value_);
-  if (width() >= 38) {
-    p.setFont(theme_.uiFont(-2, true));
+  if (centeredValue_ || width() >= 38) {
+    p.setFont(theme_.uiFont(width() >= 38 ? -2 : -3, true));
     p.drawText(body, Qt::AlignCenter, displayed);
   } else {
     p.setFont(theme_.uiFont(-3, true));

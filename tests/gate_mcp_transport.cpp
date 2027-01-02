@@ -572,6 +572,13 @@ int main(int argc, char** argv) {
 
     (void)akseq::mcp::handleRpcForTest(
         R"({"jsonrpc":"2.0","id":107,"method":"tools/call","params":{"name":"akseq_set_output_driver","arguments":{"driver":"ff7"}}})");
+
+    // Driver-change cancel rollback check: cancelling a modal during onDriverChange must revert back to ff7.
+    window.setCancelNextDriverModalForCheck(true);
+    const std::string afterCancel = window.changeDriverAfterLoadForCheck(QStringLiteral("genesis"));
+    check(afterCancel == "ff7",
+          "cancelling a driver-change modal reverts output driver back to original (ff7)",
+          "got '" + afterCancel + "'");
   }
 
   seam->setTraceEnabled(false);

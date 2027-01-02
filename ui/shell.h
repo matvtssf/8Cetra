@@ -2291,11 +2291,13 @@ class MainWindow : public QMainWindow {
   void openNewSongDialog();
   void openAdaptationDialog();
   void openFmToSampleDialog();
+  bool runFmToSampleDialog();
   void wireFmToSampleDialogCallbacks(
       akseq::ui::FmToSampleDialog& dialog,
       const std::shared_ptr<const akseq::play::AkaoBank>& sourceBank,
       const std::string& targetDriverId);
   void openSampleToFmDialog();
+  bool runSampleToFmDialog(bool fromDriverChange);
   [[nodiscard]] bool hasConvertedGenesisInstruments() const;
   bool warnIfUnconvertedGenesisTarget(bool allowReopenDialog);
   void openPreferencesDialog();
@@ -2976,7 +2978,16 @@ class MainWindow : public QMainWindow {
   // Impulse Tracker output (the user's stated exception). `legacyImportAlreadyMapped` is true on a load
   // whose source's own modal already mapped into an ff7 target, so the user is not asked twice; a driver
   // change passes false because changing the target is a new translation question.
-  void maybeOfferTargetLibraryMapping(const char* reason, bool legacyImportAlreadyMapped = false);
+  bool maybeOfferTargetLibraryMapping(const char* reason, bool legacyImportAlreadyMapped = false);
+  // Set by mapLoadedSongIntoOutputTarget / maybeOfferTargetAdaptation when the user explicitly
+  // cancels the modal so `onDriverChange` can stop further conversion prompts and revert cleanly.
+  bool targetBankModalCancelled_ = false;
+  bool adaptationModalCancelled_ = false;
+  // Headless test seam: simulate user cancelling the conversion modal during a driver change.
+  bool cancelNextDriverModalForCheck_ = false;
+ public:
+  void setCancelNextDriverModalForCheck(bool cancel) noexcept { cancelNextDriverModalForCheck_ = cancel; }
+ private:
   // ---- THE "CONVERT ORIGINAL" PATH (the user's 2026-10-19 rule, widened 2026-11-13) -----------------
   //
   // "When opening an FF7 song in FF4's driver ... EXPECTED: the song should open up in the sequencer, and

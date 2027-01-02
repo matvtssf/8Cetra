@@ -146,6 +146,7 @@ class SampleToFmDialog : public QDialog {
   void mouseMoveEvent(QMouseEvent* event) override;
   void mouseReleaseEvent(QMouseEvent* event) override;
   void closeEvent(QCloseEvent* event) override;
+  void done(int r) override;
 
  private:
   enum class RowStatus : std::uint8_t { Pending = 0, Analyzed = 1, Converted = 2, Failed = 3 };
@@ -378,6 +379,7 @@ class SampleToFmDialog : public QDialog {
   std::array<QCheckBox*, 8> algorithmChecks_{};
   std::array<QSlider*, 3> weightSliders_{};
   std::array<QLabel*, 3> weightValueLabels_{};
+  std::array<QLabel*, 4> opRoleLabels_{};
   std::array<std::array<Knob*, 10>, 4> opKnobs_{};
   std::array<QCheckBox*, 4> opAmChecks_{};
   QPushButton* fitButton_ = nullptr;

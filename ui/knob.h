@@ -69,6 +69,8 @@ class Knob : public QWidget {
   // know a knob can look different from what it stores.
   using Formatter = std::function<QString(int)>;
   void setValueFormatter(Formatter formatter);
+  // Centre the readout inside the arc even on compact knobs (< 38px) to match the Instrument Editor style.
+  void setCenteredValue(bool centered);
 
   // THE BODY IS GONE, so there is no longer a per-instance fill to turn on or off. `setBodyVisible` used to
   // let the instrument tab's rows hide the knob's dark disc ("no background colours for the knobs please");
@@ -94,6 +96,7 @@ class Knob : public QWidget {
   int min_ = 0;
   int max_ = 1;
   int value_ = 0;
+  bool centeredValue_ = false;
   Changed changed_;
   Formatter formatter_;
   bool dragging_ = false;
