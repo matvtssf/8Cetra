@@ -495,11 +495,24 @@ MappedSequence mapEffects(const Sequence& source, AkaoVersion targetVersion,
         continue;
       }
 
-      // ---- 0xD0/0xD1 full-length-note mode: no-ops in V3.x (docs/77 Section 2), dropped and named.
+      // ---- 0xD0/0xD1 full-length-note mode (LegatoOn/LegatoOff):
+      // FF8 (VERSION_3_1): real switch is FE 1A / FE 1B (`track+0x30` bit 0x40, docs/64 §6.2).
+      // FF9 (VERSION_3_2): literal no-ops because V3_2 already plays full written span without a -2 cut.
       if (op == 0xD0 || op == 0xD1) {
+        if (targetVersion == AkaoVersion::V3_1) {
+          Event event = baseEventCopy(sourceEvent);
+          event.opcode = 0xFE;
+          setRaw(event, 1, op == 0xD0 ? static_cast<std::uint8_t>(0x1A)
+                                      : static_cast<std::uint8_t>(0x1B));
+          event.category = Category::Control;
+          event.mnemonic = op == 0xD0 ? "LegatoOn" : "LegatoOff";
+          syncOperand(event);
+          keep(std::move(event), si);
+          out.report.relocated++;
+          continue;
+        }
         drops("0xD0/0xD1 full-length-note mode",
-              "both are literal no-ops in the V3.x drivers (docs/77 Section 2), so there is nothing to "
-              "write")++;
+              "VERSION_3_2 already plays full written note durations without a -2 cut (no-op in V3_2)")++;
         continue;
       }
 

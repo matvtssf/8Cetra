@@ -3253,3 +3253,5 @@ smp2fm.close = Close
 modal.previewSong = Preview Song
 modal.stopPreview = Stop Preview
 modal.previewSong.desc = Preview the current song with these settings applied
+fm2smp.akaoLegato = AKAO Legato Mode
+fm2smp.akaoLegatoTip = Automatically enable AKAO Legato mode (0xD0 on FF7, FE 1A on FF8) so notes play their full duration without the 2-tick AKAO gate cut.

@@ -348,6 +348,17 @@ void fillTrackGaps(Track& track) {
         } else {
           soundingUntil = std::max(soundingUntil, origEnd);
         }
+      } else if (firstSpan > kMaxRestChunk) {
+        setEventSpan(owner, kMaxRestChunk);
+        cursor = owner.tick + kMaxRestChunk;
+        fillTiesTo(cursor, event.tick);
+        cursor = event.tick;
+        if (!filled.empty()) lastOwnIdx = filled.size() - 1;
+        if (event.category == Category::Note) {
+          soundingUntil = event.tick;
+        } else {
+          soundingUntil = std::max(soundingUntil, origEnd);
+        }
       }
     }
     if (event.tick > cursor) {
@@ -422,11 +433,21 @@ void fillTrackGaps(Track& track) {
 // ---------------------------------------------------------------------------------------------------
 void applyAbsoluteNoteOctaves(std::vector<Track>& tracks) {
   for (Track& track : tracks) {
+    std::set<std::uint32_t> branchTargets;
+    for (const Event& ev : track.events) {
+      if (isBranch(ev) && ev.target != 0) branchTargets.insert(ev.target);
+    }
     std::vector<Event> rewritten;
     rewritten.reserve(track.events.size() + 16);
     int octave = 0;  // the V3 driver's per-track state at the start of a stream (the importer assumes 0)
     for (const Event& event : track.events) {
       const std::uint8_t op = event.opcode;
+      const bool isTarget = (event.offset != 0 && branchTargets.count(event.offset) != 0);
+      if (isTarget || op == 0xC8 || isBranch(event)) {
+        // Force an explicit 0xA5 before the first note inside a loop/branch target so loop 2+
+        // never inherits the octave left active at the loop's end.
+        octave = -1;
+      }
       if (op == 0xA5 && event.operandBytes >= 1) {
         octave = event.raw[0] & 0x0F;
         rewritten.push_back(event);
@@ -697,7 +718,7 @@ std::size_t stripRedundantControls(std::vector<Track>& tracks, int aggressivenes
     return op == 0xA3 || op == 0xA8 || op == 0xAA || op == 0xD8;
   };
   auto isLevelOp = [](std::uint8_t op) noexcept {
-    return op == 0xA3 || op == 0xA8 || op == 0xAA;
+    return op == 0xA3 || op == 0xA8;
   };
   auto isAdsrOp = [](std::uint8_t op) noexcept {
     return (op >= 0xAD && op <= 0xB2) || op == 0xB7 || op == 0xBB || op == 0xBF;
@@ -1129,6 +1150,9 @@ Result<V3SequenceBlock> encodeV3Sequence(const Sequence& sequence, const play::A
             break;
           case 0x17:  // pan-offset set
             out[at + 2] = event.raw[1];
+            break;
+          case 0x1A:  // FF8 LegatoOn (cut suppression on)
+          case 0x1B:  // FF8 LegatoOff (cut suppression off)
             break;
           default:
             return fail<V3SequenceBlock>(

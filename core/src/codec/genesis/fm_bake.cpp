@@ -1129,6 +1129,10 @@ bool isPsxDriverId(std::string_view targetDriverId) noexcept {
          targetDriverId == "ps2" || targetDriverId == "ffx" || targetDriverId == "smd";
 }
 
+bool isAkaoLegatoDriverId(std::string_view targetDriverId) noexcept {
+  return targetDriverId == "ff7" || targetDriverId == "ff8" || targetDriverId == "ff9";
+}
+
 std::uint32_t estimateBytesForTarget(const FmBakeResult& baked,
                                      std::string_view targetDriverId) noexcept {
   if (isSnesDriverId(targetDriverId)) return baked.brrBytes;
@@ -2479,6 +2483,7 @@ GenesisBankBakePlan buildDefaultFmBakePlan(const play::AkaoBank& bank,
                                            FmBakeProgressCallback progress) {
   GenesisBankBakePlan plan;
   plan.targetDriverId = std::string(targetDriverId);
+  plan.enableAkaoLegatoMode = isAkaoLegatoDriverId(targetDriverId);
   if (targetDriverId == "ct") {
     plan.ramBudgetBytes = 29696u;  // ~29 KiB (safely inside CT's 32,767 B $4700..$C8FF free ARAM)
   } else if (targetDriverId == "ff4" || targetDriverId == "ff5" ||
@@ -3798,6 +3803,34 @@ int applyFmBakePlanToSequence(codec::akao::Sequence& seq,
                               const GenesisBankBakePlan& plan,
                               const GenesisBankBakeResult& baked) {
   int edits = applyPsgNoiseGeneratorToSequence(seq, sourceBank, plan);
+
+  if (plan.enableAkaoLegatoMode) {
+    for (auto& track : seq.tracks) {
+      bool hasNote = false;
+      bool hasLegato = false;
+      for (const auto& ev : track.events) {
+        if (ev.category == codec::akao::Category::Note) hasNote = true;
+        if (ev.opcode == 0xD0) hasLegato = true;
+      }
+      if (!hasNote || hasLegato) continue;
+      std::size_t insertAt = 0;
+      while (insertAt < track.events.size() &&
+             track.events[insertAt].tick == 0 &&
+             (track.events[insertAt].category == codec::akao::Category::Tempo ||
+              track.events[insertAt].category == codec::akao::Category::Meter)) {
+        ++insertAt;
+      }
+      codec::akao::Event legato;
+      legato.tick = 0;
+      legato.category = codec::akao::Category::Control;
+      legato.opcode = 0xD0;
+      legato.operandBytes = 0;
+      legato.operand = 0;
+      legato.mnemonic = "LegatoOn";
+      track.events.insert(track.events.begin() + static_cast<std::ptrdiff_t>(insertAt), legato);
+      ++edits;
+    }
+  }
 
   auto programForRow = [&](std::size_t row) -> std::uint8_t {
     for (std::size_t p = 0; p < baked.bank.programMap.size() && p < 256u; ++p) {

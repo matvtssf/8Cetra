@@ -187,6 +187,7 @@ struct FmAutoLoopResult {
                                                    std::string_view targetDriverId) noexcept;
 [[nodiscard]] bool isSnesDriverId(std::string_view targetDriverId) noexcept;
 [[nodiscard]] bool isPsxDriverId(std::string_view targetDriverId) noexcept;
+[[nodiscard]] bool isAkaoLegatoDriverId(std::string_view targetDriverId) noexcept;
 
 enum class GenesisInstrumentSourceKind : std::uint8_t {
   Fm = 0,
@@ -270,6 +271,8 @@ struct FmInstrumentBakePlan {
 struct GenesisBankBakePlan {
   std::string targetDriverId = "snes";
   std::uint32_t ramBudgetBytes = 49152;  // 0 = unlimited
+  // Automatically enable AKAO Legato mode (0xD0 on FF7, FE 1A on FF8) for AKAO PS1 targets.
+  bool enableAkaoLegatoMode = false;
   std::vector<FmInstrumentBakePlan> items;
   std::vector<SequenceChordGroup> chordGroups;
 };

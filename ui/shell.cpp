@@ -12703,8 +12703,18 @@ bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QSt
   // HUB-FIRST EXPORT (docs/189 C/D): when the session's hub carrier DISAGREES with the document, the FF7 host route is
   // handed the HUB'S OWN realization - the central format is what gets baked. The detail names it.
   std::shared_ptr<const akseq::codec::akao::Sequence> exportModelCopy;
-  if (psfOutputDriverId_ == "ff7" && sessionHubDisagreesWithDocument()) {
-    akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(sessionHubScore_);
+  if (psfOutputDriverId_ == "ff7" &&
+      (sessionHubDisagreesWithDocument() || !seq_.sourcePitchSlides.empty())) {
+    akseq::hub::PsxRealizeOptions realizeOpts;
+    realizeOpts.sourceDriverId = driverId_;
+    realizeOpts.targetDriverId = "ff7";
+    realizeOpts.bakeMultiSampleForTarget = true;
+    const bool genesisSrc = (driverId_ == "genesis" || driverId_ == "genesis32x" ||
+                             driverId_ == "segacd");
+    realizeOpts.enableLegatoMode =
+        customFmBakePlan_.has_value() ? customFmBakePlan_->enableAkaoLegatoMode : genesisSrc;
+    akseq::hub::PsxRealizeResult realized =
+        akseq::hub::realizePsxSequence(sessionHubScore_, realizeOpts);
     if (realized.ok) {
       exportModelCopy =
           std::make_shared<const akseq::codec::akao::Sequence>(std::move(realized.sequence));
@@ -13434,6 +13444,12 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
     realizeOpts.targetDriverId = driver->id();
     realizeOpts.bakeMultiSampleForTarget = true;
     realizeOpts.splitPolyphonicTracks = hasPolyChords(exportHubSource);
+    const bool genesisSrc = (driverId_ == "genesis" || driverId_ == "genesis32x" ||
+                             driverId_ == "segacd");
+    realizeOpts.enableLegatoMode =
+        customFmBakePlan_.has_value()
+            ? customFmBakePlan_->enableAkaoLegatoMode
+            : (genesisSrc && akseq::codec::genesis::isAkaoLegatoDriverId(driver->id()));
     akseq::hub::PsxRealizeResult realized =
         akseq::hub::realizePsxSequence(exportHubSource, realizeOpts);
     if (realized.ok) {

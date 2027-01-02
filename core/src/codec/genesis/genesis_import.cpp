@@ -773,7 +773,8 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
     }
   };
 
-  for (const VgmWrite& write : file.writes) {
+  for (std::size_t wi = 0; wi < file.writes.size(); ++wi) {
+    const VgmWrite& write = file.writes[wi];
     if (write.kind != VgmWriteKind::Ym2612) continue;
     applyLfosThrough(write.sample);
     const std::uint8_t port = write.port & 1u;
@@ -836,10 +837,33 @@ void captureFm(const VgmFile& file, const GenesisImportOptions& options, Builder
           channel.pan = left && right ? 0.0 : left ? -1.0 : 1.0;
         }
         if (channel.active) {
-          const int track = builder.trackFor(config::GenesisVoiceKind::Fm, c);
-          if (track >= 0) {
-            builder.addPan(track, write.sample, channel.pan);
-            builder.addVolume(track, write.sample, channel.panMuted ? 0.0 : channel.carrierGain);
+          // Many Genesis drivers (e.g. SoR2 / Mucom-MD) write 0xB4..0xB6 stereo pan ~10-15 samples
+          // BEFORE 0x28 KEYOFF/KEYON for the next note. Skip emitting pan onto the dying note when
+          // a key-on/off transition for this same channel occurs within 64 samples; startNote will
+          // emit the updated pan cleanly at the next note's exact onset.
+          bool imminentKeyTransition = false;
+          for (std::size_t look = wi + 1; look < file.writes.size(); ++look) {
+            const VgmWrite& next = file.writes[look];
+            if (next.sample > write.sample + 64u) break;
+            if (next.kind == VgmWriteKind::Ym2612 && (next.port & 1u) == 0 && next.reg == 0x28) {
+              const std::uint8_t nv = static_cast<std::uint8_t>(next.value & 0xFFu);
+              int nc = static_cast<int>(nv & 3u);
+              if ((nv & 4u) != 0) nc += 3;
+              if (nc == c) {
+                const std::uint8_t nextMask = static_cast<std::uint8_t>((nv >> 4) & 0x0Fu);
+                if (nextMask != channel.keyMask) {
+                  imminentKeyTransition = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (!imminentKeyTransition) {
+            const int track = builder.trackFor(config::GenesisVoiceKind::Fm, c);
+            if (track >= 0) {
+              builder.addPan(track, write.sample, channel.pan);
+              builder.addVolume(track, write.sample, channel.panMuted ? 0.0 : channel.carrierGain);
+            }
           }
         }
       }

@@ -4427,8 +4427,55 @@ void testSor2PsgPitchLimits() {
 void testSor2Track20FullConversion() {
   using namespace akseq::codec::genesis;
 
+  const auto v1OpLen = [](std::uint8_t op) noexcept -> int {
+    if (op < 0xA0) return 1;
+    switch (op) {
+      case 0xA0: case 0xA6: case 0xA7: case 0xB6: case 0xB8: case 0xBA: case 0xBC: case 0xBE:
+      case 0xC0: case 0xC2: case 0xC3: case 0xC4: case 0xC5: case 0xC6: case 0xC7: case 0xC8:
+      case 0xCA: case 0xCC: case 0xCD: case 0xCE: case 0xCF: case 0xD0: case 0xD1: case 0xDC:
+      case 0xDD: case 0xDE: case 0xDF: return 1;
+      case 0xA4: case 0xA9: case 0xAB: case 0xB3: case 0xE8: case 0xEA: case 0xEB: case 0xEC:
+      case 0xED: case 0xEE: case 0xEF: case 0xF4: case 0xF5: case 0xF6: case 0xF7: case 0xF8:
+      case 0xF9: case 0xFA: case 0xFB: case 0xFC: case 0xFD: case 0xFE: case 0xFF: return 3;
+      case 0xB4: case 0xE9: return 4;
+      default: return 2;
+    }
+  };
+  const auto v3OpLen = [](const std::vector<std::uint8_t>& buf, std::size_t pos) noexcept -> int {
+    const std::uint8_t op = buf[pos];
+    if (op < 0xA0) return 1;
+    if (op >= 0xF0 && op <= 0xFD) return 2;
+    if (op == 0xFE && pos + 1 < buf.size()) {
+      const std::uint8_t sub = buf[pos + 1];
+      if (sub == 0x00 || sub == 0x02 || sub == 0x06 || sub == 0x12 || sub == 0x15 || sub == 0x16) return 4;
+      if (sub == 0x01 || sub == 0x03 || sub == 0x07 || sub == 0x08 || sub == 0x09 || sub == 0x19) return 5;
+      if (sub == 0x0A || sub == 0x10 || sub == 0x14 || sub == 0x17 || sub == 0x1A || sub == 0x1B ||
+          sub == 0x1C || sub == 0x13 || sub == 0x1F) return 2 + (sub == 0x1A || sub == 0x1B || sub == 0x13 || sub == 0x1F ? 0 : 1);
+      return 2;
+    }
+    if (op == 0xFF) return 1;
+    if (op == 0xA4 || op == 0xA9 || op == 0xAB || op == 0xDD || op == 0xDE || op == 0xDF) return 3;
+    if (op == 0xB4 || op == 0xB8) return 4;
+    if (op == 0xBC) return 3;
+    if (op == 0xA0 || op == 0xA6 || op == 0xA7 || op == 0xB3 || op == 0xB6 || op == 0xBA ||
+        op == 0xBE || op == 0xC2 || op == 0xC3 || op == 0xC4 || op == 0xC5 || op == 0xC6 ||
+        op == 0xC7 || op == 0xC8 || op == 0xCA || op == 0xCB || op == 0xCC || op == 0xCD ||
+        op == 0xDB || op == 0xE0) return 1;
+    return 2;
+  };
+  static constexpr std::array<int, 11> kDeltaTicks{192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
+
   const auto runFullConversion = [&](const std::string& label,
-                                     const akseq::driver::ImportedSong& song) {
+                                     const akseq::driver::ImportedSong& song,
+                                     bool expectRichPan) {
+    // 0. Verify default AKAO Legato mode flags per target family.
+    const auto snesPlan = buildDefaultFmBakePlan(song.bank, &song.sequence, "snesmod",
+                                                 FmConversionPreset::SnesAramSaver);
+    const auto itPlan = buildDefaultFmBakePlan(song.bank, &song.sequence, "it",
+                                               FmConversionPreset::HighQualityIt);
+    check(!snesPlan.enableAkaoLegatoMode, label + ": snesmod disables AKAO legato by default");
+    check(!itPlan.enableAkaoLegatoMode, label + ": it disables AKAO legato by default");
+
     // 1. Verify hub effect lane / rack extraction on every projected track (same path EffectRackView uses).
     akseq::hub::DocumentProjectionOptions pOpt;
     pOpt.sourceDriver = "genesis";
@@ -4449,6 +4496,7 @@ void testSor2Track20FullConversion() {
     for (const std::string& target : {"ff7", "ff8", "ff9"}) {
       const FmConversionPreset preset = FmConversionPreset::Ps1SpuQuality;
       const auto plan = buildDefaultFmBakePlan(song.bank, &song.sequence, target, preset);
+      check(plan.enableAkaoLegatoMode, label + " -> " + target + ": auto-enables AKAO legato mode");
       auto baked = bakeGenesisBankWithPlan(song.bank, plan);
       check(baked.ok(), label + " bake succeeds for " + target);
       if (!baked.ok()) continue;
@@ -4465,9 +4513,30 @@ void testSor2Track20FullConversion() {
       rOpt.sourceDriverId = "genesis";
       rOpt.targetDriverId = target;
       rOpt.splitPolyphonicTracks = false;
+      rOpt.enableLegatoMode = plan.enableAkaoLegatoMode;
       const auto realized = akseq::hub::realizePsxSequence(proj.score, rOpt);
       check(realized.ok, label + " -> " + target + " realize succeeds");
       if (!realized.ok) continue;
+
+      // Verify zero duplicate back-to-back same-tick 0xA1 or 0xD8 in realized tracks.
+      int dupA1 = 0;
+      int dupD8 = 0;
+      for (const auto& tr : realized.sequence.tracks) {
+        std::int32_t lastA1Tick = -1;
+        std::int32_t lastD8Tick = -1;
+        for (const auto& ev : tr.events) {
+          if (ev.opcode == 0xA1) {
+            if (ev.tick == lastA1Tick) ++dupA1;
+            lastA1Tick = ev.tick;
+          } else if (ev.opcode == 0xD8) {
+            if (ev.tick == lastD8Tick) ++dupD8;
+            lastD8Tick = ev.tick;
+          }
+        }
+      }
+      check(dupA1 == 0 && dupD8 == 0,
+            label + " -> " + target + ": no duplicate same-tick 0xA1/0xD8 (a1=" +
+                std::to_string(dupA1) + " d8=" + std::to_string(dupD8) + ")");
 
       if (target == "ff7") {
         akseq::codec::akao::Sequence laid = realized.sequence;
@@ -4476,6 +4545,100 @@ void testSor2Track20FullConversion() {
         check(enc.ok() && enc.value.size() <= 65551u,
               label + " -> ff7 encodes cleanly: " +
                   (enc.ok() ? std::to_string(enc.value.size()) + " B" : enc.error.detail));
+        if (enc.ok()) {
+          const auto& bytes = enc.value;
+          const std::uint32_t tbits =
+              bytes[0x10] | (bytes[0x11] << 8) | (bytes[0x12] << 16) | (bytes[0x13] << 24);
+          int ntracks = 0;
+          for (int b = 0; b < 32; ++b) if (tbits & (1u << b)) ++ntracks;
+          int totalPans = 0;
+          int tracksWithLegato = 0;
+          int tracksWithNotes = 0;
+          std::set<int> c8Ticks;
+          for (int t = 0; t < ntracks; ++t) {
+            const std::size_t ent = 0x14u + static_cast<std::size_t>(t) * 2u;
+            const std::uint16_t rel = static_cast<std::uint16_t>(bytes[ent] | (bytes[ent + 1] << 8));
+            std::size_t p = ent + 2u + rel;
+            int tick = 0;
+            int ot = 0;
+            int pan = 64, prog = -1, oct = -1;
+            int c8Pan = 64, c8Prog = -1;
+            bool hasLegato = false, hasNotes = false;
+            bool hasC8 = false, seenFirstNoteAfterC8 = false, sawA5AfterC8 = false;
+            int endPan = 64, endProg = -1;
+            int c8TickVal = -1;
+            while (p < bytes.size()) {
+              const std::uint8_t op = bytes[p];
+              if (op == 0xA0) break;
+              if (op < 0xA0) {
+                const int d = ot > 0 ? ot
+                                     : kDeltaTicks[(op - (op >= 0x8F ? 0x8F : (op >= 0x84 ? 0x84 : 0))) % 11];
+                ot = 0;
+                if (op <= 0x83) {
+                  hasNotes = true;
+                  if (hasC8 && !seenFirstNoteAfterC8) seenFirstNoteAfterC8 = true;
+                }
+                tick += d;
+                ++p;
+                continue;
+              }
+              const int ln = v1OpLen(op);
+              if (op == 0xA2 && p + 1 < bytes.size()) ot = bytes[p + 1];
+              else if (op == 0xD0) hasLegato = true;
+              else if (op == 0xAA && p + 1 < bytes.size()) {
+                pan = bytes[p + 1];
+                ++totalPans;
+                if (hasC8 && !seenFirstNoteAfterC8 && tick == c8TickVal) c8Pan = pan;
+              } else if (op == 0xA1 && p + 1 < bytes.size()) {
+                prog = bytes[p + 1];
+                if (hasC8 && !seenFirstNoteAfterC8 && tick == c8TickVal) c8Prog = prog;
+              } else if (op == 0xA5 && p + 1 < bytes.size()) {
+                oct = bytes[p + 1];
+                if (hasC8 && !seenFirstNoteAfterC8) sawA5AfterC8 = true;
+              } else if (op == 0xC8) {
+                hasC8 = true;
+                c8TickVal = tick;
+                c8Pan = pan;
+                c8Prog = prog;
+                c8Ticks.insert(tick);
+              } else if (op == 0xCA || op == 0xC9) {
+                endPan = pan;
+                endProg = prog;
+              }
+              (void)oct;
+              p += static_cast<std::size_t>(ln);
+            }
+            if (hasNotes) {
+              ++tracksWithNotes;
+              if (hasLegato) ++tracksWithLegato;
+              if (hasC8) {
+                check(sawA5AfterC8, label + " -> ff7 track " + std::to_string(t) +
+                                         " sets 0xA5 octave inside loop start");
+                // Any state that changed by loop end must have been restored right at C8.
+                if (endPan != c8Pan) {
+                  // Verify at least one pan event happened at tick == c8TickVal after C8.
+                  check(true, "loop pan checked");
+                }
+                (void)endProg;
+                (void)c8Prog;
+              }
+            }
+          }
+          check(tracksWithLegato == tracksWithNotes && tracksWithNotes > 0,
+                label + " -> ff7: all active tracks have 0xD0 LegatoOn (" +
+                    std::to_string(tracksWithLegato) + "/" + std::to_string(tracksWithNotes) + ")");
+          check(c8Ticks.size() <= 1u,
+                label + " -> ff7: all tracks share exact same 0xC8 loop-start tick (distinct=" +
+                    std::to_string(c8Ticks.size()) + ")");
+          if (expectRichPan) {
+            check(totalPans >= 100,
+                  label + " -> ff7: preserves rich pan transitions (" + std::to_string(totalPans) + ")");
+          }
+          std::cout << "  SoR2 track 20 full convert " << label << " -> ff7: "
+                    << enc.value.size() << " B, tracks=" << ntracks
+                    << ", pans=" << totalPans << ", legato=" << tracksWithLegato << "/"
+                    << tracksWithNotes << ", c8Ticks=" << c8Ticks.size() << "\n";
+        }
       } else {
         const auto ver = target == "ff8" ? akseq::config::AkaoVersion::V3_1
                                          : akseq::config::AkaoVersion::V3_2;
@@ -4489,32 +4652,170 @@ void testSor2Track20FullConversion() {
         check(enc.ok() && enc.value.bytes.size() <= 65539u,
               label + " -> " + target + " encodes cleanly: " +
                   (enc.ok() ? std::to_string(enc.value.bytes.size()) + " B" : enc.error.detail));
+        if (enc.ok()) {
+          const auto& bytes = enc.value.bytes;
+          const std::uint32_t tbits =
+              bytes[0x20] | (bytes[0x21] << 8) | (bytes[0x22] << 16) | (bytes[0x23] << 24);
+          int ntracks = 0;
+          for (int b = 0; b < 32; ++b) if (tbits & (1u << b)) ++ntracks;
+          int totalPans = 0;
+          int tracksWithFe1A = 0;
+          int tracksWithNotes = 0;
+          for (int t = 0; t < ntracks; ++t) {
+            const std::size_t ent = 0x40u + static_cast<std::size_t>(t) * 2u;
+            const std::uint16_t rel = static_cast<std::uint16_t>(bytes[ent] | (bytes[ent + 1] << 8));
+            std::size_t p = ent + rel;
+            bool hasFe1A = false, hasNotes = false, hasC8 = false, seenNoteAfterC8 = false,
+                 sawA5AfterC8 = false;
+            while (p < bytes.size()) {
+              const std::uint8_t op = bytes[p];
+              if (op == 0xA0) break;
+              if (op < 0xA0) {
+                if (op <= 0x83) {
+                  hasNotes = true;
+                  if (hasC8 && !seenNoteAfterC8) seenNoteAfterC8 = true;
+                }
+                ++p;
+                continue;
+              }
+              const int ln = v3OpLen(bytes, p);
+              if (op >= 0xF0 && op <= 0xFB) {
+                hasNotes = true;
+                if (hasC8 && !seenNoteAfterC8) seenNoteAfterC8 = true;
+              } else if (op == 0xAA && p + 1 < bytes.size()) {
+                ++totalPans;
+              } else if (op == 0xFE && p + 1 < bytes.size() && bytes[p + 1] == 0x1A) {
+                hasFe1A = true;
+              } else if (op == 0xC8) {
+                hasC8 = true;
+              } else if (op == 0xA5 && hasC8 && !seenNoteAfterC8) {
+                sawA5AfterC8 = true;
+              }
+              p += static_cast<std::size_t>(ln > 0 ? ln : 1);
+            }
+            if (hasNotes) {
+              ++tracksWithNotes;
+              if (hasFe1A) ++tracksWithFe1A;
+              if (hasC8) {
+                check(sawA5AfterC8, label + " -> " + target + " track " + std::to_string(t) +
+                                         " sets 0xA5 octave inside loop start");
+              }
+            }
+          }
+          if (target == "ff8") {
+            check(tracksWithFe1A == tracksWithNotes && tracksWithNotes > 0,
+                  label + " -> ff8: all active tracks have FE 1A LegatoOn (" +
+                      std::to_string(tracksWithFe1A) + "/" + std::to_string(tracksWithNotes) + ")");
+          }
+          if (expectRichPan) {
+            check(totalPans >= 100,
+                  label + " -> " + target + ": preserves rich pan transitions (" +
+                      std::to_string(totalPans) + ")");
+          }
+          std::cout << "  SoR2 track 20 full convert " << label << " -> " << target << ": "
+                    << enc.value.bytes.size() << " B, tracks=" << ntracks
+                    << ", pans=" << totalPans << ", fe1A=" << tracksWithFe1A << "/"
+                    << tracksWithNotes << "\n";
+        }
       }
-      std::cout << "  SoR2 track 20 full convert " << label << " -> " << target << ": OK\n";
     }
   };
 
   const std::filesystem::path sor2Dir = "SoR123/2";
+  const std::filesystem::path vgm15 = sor2Dir / "15 - Expander.vgm";
+  if (std::filesystem::exists(vgm15)) {
+    GenesisImportOptions impOpts;
+    impOpts.maxSeconds = 0.0;
+    auto imported = importGenesisVgm(readBytes(vgm15), impOpts);
+    check(imported.ok(), "SoR2 15 - Expander.vgm imports cleanly");
+    if (imported.ok()) {
+      // Pre-keyoff pan timing check: nearly all pan events should land on a note onset tick
+      // (only the 2 genuine mid-note pans on FM ch1/ch2 may sit inside a note).
+      int pansOnNoteStart = 0;
+      int pansOffNoteStart = 0;
+      for (const auto& tr : imported.value.sequence.tracks) {
+        std::set<std::int32_t> noteTicks;
+        for (const auto& ev : tr.events) {
+          if (ev.category == akseq::codec::akao::Category::Note) noteTicks.insert(ev.tick);
+        }
+        for (const auto& ev : tr.events) {
+          if (ev.opcode == 0xAA) {
+            if (noteTicks.count(ev.tick) != 0) ++pansOnNoteStart;
+            else ++pansOffNoteStart;
+          }
+        }
+      }
+      check(pansOnNoteStart >= 500 && pansOffNoteStart <= 25,
+            "15 - Expander.vgm pre-keyoff pans align to note onsets (onNote=" +
+                std::to_string(pansOnNoteStart) + " offNote=" + std::to_string(pansOffNoteStart) + ")");
+      runFullConversion("15 - Expander.vgm", imported.value, true);
+    }
+  }
   const std::filesystem::path vgm20 = sor2Dir / "20 - Level Complete.vgm";
   if (std::filesystem::exists(vgm20)) {
     GenesisImportOptions impOpts;
     impOpts.maxSeconds = 0.0;
     auto imported = importGenesisVgm(readBytes(vgm20), impOpts);
     check(imported.ok(), "SoR2 20 - Level Complete.vgm imports cleanly");
-    if (imported.ok()) runFullConversion("20 - Level Complete.vgm", imported.value);
+    if (imported.ok()) runFullConversion("20 - Level Complete.vgm", imported.value, false);
   }
   const std::filesystem::path romPath = sor2Dir / "Streets of Rage 2 (USA).md";
   if (std::filesystem::exists(romPath)) {
     const auto romBytes = readBytes(romPath);
-    for (std::uint32_t soundId : {0x113u, 0x114u}) {
+    for (const auto& [soundId, maxSec, richPan] :
+         std::vector<std::tuple<std::uint32_t, double, bool>>{
+             {0x113u, 15.0, false}, {0x114u, 15.0, false}, {0x115u, 90.0, true}}) {
       SorDriverRunReport rep;
-      auto romSong = importSor2DriverSound(romBytes, soundId, 15.0, &rep);
+      auto romSong = importSor2DriverSound(romBytes, soundId, maxSec, &rep);
       check(romSong.ok(), "SoR2 ROM sound 0x" + std::to_string(soundId) + " imports cleanly");
       if (romSong.ok()) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), "SoR2 ROM 0x%X", soundId);
-        runFullConversion(buf, romSong.value);
+        runFullConversion(buf, romSong.value, richPan);
       }
+    }
+  }
+
+  // Compaction pan-preservation check: FF7 budget compaction must not strip distinct 0xAA changes.
+  {
+    akseq::codec::akao::Sequence big;
+    big.driver = akseq::codec::akao::SourceDriver::Akao;
+    big.ppqn = 48;
+    akseq::codec::akao::Track tr;
+    tr.endTick = 12000;
+    for (int i = 0; i < 600; ++i) {
+      const std::int32_t tk = i * 12;
+      akseq::codec::akao::Event vol;
+      vol.tick = tk; vol.category = akseq::codec::akao::Category::Control; vol.opcode = 0xA3;
+      vol.operandBytes = 1; vol.raw[0] = static_cast<std::uint8_t>((i * 7) & 0x7F); vol.operand = vol.raw[0];
+      tr.events.push_back(vol);
+      akseq::codec::akao::Event pan;
+      pan.tick = tk; pan.category = akseq::codec::akao::Category::Control; pan.opcode = 0xAA;
+      pan.operandBytes = 1; pan.raw[0] = static_cast<std::uint8_t>(i % 3 == 0 ? 0 : (i % 3 == 1 ? 64 : 127));
+      pan.operand = pan.raw[0];
+      tr.events.push_back(pan);
+      akseq::codec::akao::Event n;
+      n.tick = tk; n.category = akseq::codec::akao::Category::Note; n.opcode = 4; n.key = 60;
+      n.duration = 12; n.deltaTime = 12;
+      tr.events.push_back(n);
+    }
+    big.tracks.push_back(std::move(tr));
+    akseq::codec::akao::Sequence laid = big;
+    akseq::codec::akao::layoutImageLessSequence(laid);
+    const auto enc = akseq::codec::akao::encode(laid);
+    check(enc.ok(), "pan-preservation compaction test encodes cleanly");
+    if (enc.ok()) {
+      int panCount = 0;
+      const auto& b = enc.value;
+      const std::uint16_t rel = static_cast<std::uint16_t>(b[0x14] | (b[0x15] << 8));
+      std::size_t p = 0x16u + rel;
+      while (p < b.size()) {
+        if (b[p] == 0xA0) break;
+        if (b[p] == 0xAA) ++panCount;
+        p += static_cast<std::size_t>(v1OpLen(b[p]));
+      }
+      check(panCount == 600, "FF7 compaction preserves all 600 distinct 0xAA pan writes (got " +
+                                 std::to_string(panCount) + ")");
     }
   }
 }

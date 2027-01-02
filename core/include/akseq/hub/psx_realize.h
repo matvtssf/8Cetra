@@ -48,6 +48,9 @@ struct PsxRealizeOptions {
   // monophonic lanes than this, the busiest lanes are kept and the rest are COUNTED in the report, never truncated
   // silently by the writer.
   std::size_t maxTracks = static_cast<std::size_t>(codec::akao::kMaxTracks);
+  // Emit 0xD0 LegatoOn at track start so notes play their full duration without the -2 tick cut
+  // (mapped to FE 1A on FF8; dropped on FF9 where full span is already native).
+  bool enableLegatoMode = false;
 };
 
 struct PsxRealizeResult {

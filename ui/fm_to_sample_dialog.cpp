@@ -854,6 +854,17 @@ void FmToSampleDialog::buildUi() {
   autoFitBtn->setEnabled(plan_.ramBudgetBytes > 0u);
   toolbar->addWidget(autoFitBtn);
 
+  akaoLegatoCheck_ = new QCheckBox(locText("fm2smp.akaoLegato"), this);
+  akaoLegatoCheck_->setToolTip(locText("fm2smp.akaoLegatoTip"));
+  akaoLegatoCheck_->setObjectName(QStringLiteral("fmAkaoLegatoCheck"));
+  akaoLegatoCheck_->setChecked(plan_.enableAkaoLegatoMode);
+  akaoLegatoCheck_->setVisible(isAkaoLegatoDriverId(plan_.targetDriverId));
+  connect(akaoLegatoCheck_, &QCheckBox::toggled, this, [this](bool checked) {
+    plan_.enableAkaoLegatoMode = checked;
+    scheduleSongPreviewRefresh();
+  });
+  toolbar->addWidget(akaoLegatoCheck_);
+
 #if AKSEQ_FM_PRESET_TRAINER
   trainPresetCheck_ = new QCheckBox(locText("fm2smp.trainPreset"), this);
   trainPresetCheck_->setToolTip(locText("fm2smp.trainPresetTip"));
@@ -2388,6 +2399,11 @@ void FmToSampleDialog::applyPresetToAll() {
         chordAutoSummaryLabel_->setText(QString::fromStdString(g.summary));
       }
     }
+  }
+  if (akaoLegatoCheck_ != nullptr) {
+    QSignalBlocker b(akaoLegatoCheck_);
+    akaoLegatoCheck_->setChecked(plan_.enableAkaoLegatoMode);
+    akaoLegatoCheck_->setVisible(isAkaoLegatoDriverId(plan_.targetDriverId));
   }
   rebakeAll();
   sliderMaxSamples_ = 0;

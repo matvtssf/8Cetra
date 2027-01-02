@@ -374,6 +374,8 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     // this flag to keep the note's full written length (no two-tick cut), so the only thing the hub was missing
     // was the connection itself - and without it an export has to guess whether two notes are one voice.
     bool slurActive = false;
+    bool legatoActive = false;
+    bool legatoOnSeen = false;
     // THE DRUM KIT IN FORCE (0xEC/0xED) and the melodic program to restore at 0xED. The model carries the kits
     // (Sequence::drumKits, decoded at import); the hub had no representation, so a drum track projected as
     // notes with NO instrument - and every hub-driven engine and every MIDI/SF2 export played a piano there.
@@ -574,6 +576,13 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
           // THE SLUR SPAN (HubNote::slurred): these two bytes are the driver's own legato switch, not a level.
           if (event.opcode == 0xCC) slurActive = true;
           else if (event.opcode == 0xCD) slurActive = false;
+          // AKAO full-length-note mode (0xD0 LegatoOn / 0xD1 LegatoOff).
+          if (event.opcode == 0xD0) {
+            legatoActive = true;
+            legatoOnSeen = true;
+          } else if (event.opcode == 0xD1) {
+            legatoActive = false;
+          }
           // DRUM KIT ON (0xEC) / OFF (0xED): the operand is a sequence-relative offset to a kit table in the
           // overlay, decoded into `sequence.drumKits` at import. The hub states the kit as a PROGRAM CHANGE whose
           // instrument id names the kit, so the program timeline answers "which instrument is sounding" for every
@@ -1229,6 +1238,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     std::stable_sort(track.slides.begin(), track.slides.end(),
                      [](const HubPitchSlide& a, const HubPitchSlide& b) { return a.tick < b.tick; });
     if (sawDrumNote) track.voiceKind = "percussion";
+    track.legatoMode = legatoActive || legatoOnSeen;
     score.tracks.push_back(std::move(track));
   }
   if (profile.snes) {

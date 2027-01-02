@@ -63,23 +63,21 @@ int eventSortPriority(const Event& event) noexcept {
     case Category::Meter:
       return 1;
     case Category::Control:
-      if (event.opcode == 0xA1 || event.opcode == 0xF2) return 2;
-      if (event.opcode == 0xEA || event.opcode == 0xC2 || event.opcode == 0xC3 ||
-          (event.opcode >= 0xAD && event.opcode <= 0xB2) ||
-          event.opcode == 0xB7 || event.opcode == 0xBB || event.opcode == 0xBF) {
-        return 3;
-      }
-      return 4;
+      if (event.opcode == 0xD0 || event.opcode == 0xD1) return 2;
+      if (event.opcode == 0xA1 || event.opcode == 0xF2) return 4;
+      if (event.opcode == 0xCC) return 6;
+      if (event.opcode == 0xA2) return 7;
+      return 5;
     case Category::Loop:
-      return event.opcode == 0xC8 ? 5 : 8;
+      return event.opcode == 0xC8 ? 3 : 10;
     case Category::Note:
-      return 6;
-    case Category::Tie:
-      return 7;
-    case Category::End:
-      return 9;
-    default:
       return 8;
+    case Category::Tie:
+      return 9;
+    case Category::End:
+      return 11;
+    default:
+      return 10;
   }
 }
 
@@ -392,24 +390,54 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
     bool hasArticulation = false;
     std::size_t articulationDropped = 0;
     std::vector<std::pair<std::int32_t, std::uint8_t>> programEvents;
-    for (const HubProgramChange& change : hubTrack.programs) {
-      std::uint8_t articulation = 0;
-      if (!articulationOf(change.instrumentId, &articulation)) {
-        if (change.program >= 0 && change.program <= 255) {
-          articulation = static_cast<std::uint8_t>(change.program);
+    {
+      std::vector<std::pair<std::int32_t, std::uint8_t>> rawPrograms;
+      rawPrograms.reserve(hubTrack.programs.size());
+      for (const HubProgramChange& change : hubTrack.programs) {
+        std::uint8_t articulation = 0;
+        if (!articulationOf(change.instrumentId, &articulation)) {
+          if (change.program >= 0 && change.program <= 255) {
+            articulation = static_cast<std::uint8_t>(change.program);
+          } else {
+            ++articulationDropped;
+            continue;
+          }
+        }
+        rawPrograms.emplace_back(std::max<std::int32_t>(0, change.tick), articulation);
+      }
+      std::stable_sort(rawPrograms.begin(), rawPrograms.end(),
+                       [](const auto& a, const auto& b) { return a.first < b.first; });
+      // Coalesce same-tick program changes (keeping the last) and drop consecutive duplicates.
+      std::vector<std::pair<std::int32_t, std::uint8_t>> coalescedPrograms;
+      coalescedPrograms.reserve(rawPrograms.size());
+      for (const auto& entry : rawPrograms) {
+        if (!coalescedPrograms.empty() && coalescedPrograms.back().first == entry.first) {
+          coalescedPrograms.back().second = entry.second;
         } else {
-          ++articulationDropped;
-          continue;
+          coalescedPrograms.push_back(entry);
         }
       }
-      track.events.push_back(makeControl(change.tick, 0xA1, "ProgramChange", articulation));
-      programEvents.emplace_back(std::max<std::int32_t>(0, change.tick), articulation);
-      ++result.programChanges;
-      lastArticulation = articulation;
-      hasArticulation = true;
+      int prevArt = -1;
+      for (const auto& [tick, articulation] : coalescedPrograms) {
+        programEvents.emplace_back(tick, articulation);
+        lastArticulation = articulation;
+        hasArticulation = true;
+        if (static_cast<int>(articulation) == prevArt) continue;
+        prevArt = static_cast<int>(articulation);
+        track.events.push_back(makeControl(tick, 0xA1, "ProgramChange", articulation));
+        ++result.programChanges;
+      }
     }
-    std::stable_sort(programEvents.begin(), programEvents.end(),
-                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    if ((options.enableLegatoMode || hubTrack.legatoMode) && !hubTrack.notes.empty()) {
+      Event legato;
+      legato.category = Category::Control;
+      legato.opcode = 0xD0;
+      legato.mnemonic = "LegatoOn";
+      legato.tick = 0;
+      legato.operandBytes = 0;
+      legato.operand = 0;
+      track.events.push_back(legato);
+    }
     if (articulationDropped > 0) {
       result.report.push_back("psx realize: " + std::to_string(articulationDropped) +
                               " program change(s) dropped on track " + std::to_string(hubTrack.id) +
@@ -649,10 +677,27 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
     sortedNoteTicks.erase(std::unique(sortedNoteTicks.begin(), sortedNoteTicks.end()),
                           sortedNoteTicks.end());
 
+    const auto emitTuningAt = [&](std::int32_t tuneTick, int tuningRaw, int& lastTuningRaw) {
+      const std::uint8_t byte = static_cast<std::uint8_t>(static_cast<std::int8_t>(tuningRaw));
+      for (std::size_t back = track.events.size(); back-- > 0;) {
+        Event& prev = track.events[back];
+        if (prev.tick != tuneTick) {
+          if (prev.opcode == 0xD8) break;
+          continue;
+        }
+        if (prev.opcode == 0xD8) {
+          prev.raw[0] = byte;
+          prev.operand = byte;
+          lastTuningRaw = tuningRaw;
+          return;
+        }
+      }
+      track.events.push_back(makeControl(tuneTick, 0xD8, "Tuning", byte));
+      lastTuningRaw = tuningRaw;
+    };
     const auto emitTuningResetAt = [&](std::int32_t resetTick, int& lastTuningRaw) {
       if (lastTuningRaw != 0) {
-        track.events.push_back(makeControl(resetTick, 0xD8, "Tuning", 0));
-        lastTuningRaw = 0;
+        emitTuningAt(resetTick, 0, lastTuningRaw);
       }
     };
 
@@ -735,10 +780,7 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
             const int tuningRaw = std::clamp<int>(
                 static_cast<int>(std::lround(residual / 0.09375)), -64, 63);
             if (tuningRaw != lastTuningRaw) {
-              track.events.push_back(makeControl(
-                  runEndTick, 0xD8, "Tuning",
-                  static_cast<std::uint8_t>(static_cast<std::int8_t>(tuningRaw))));
-              lastTuningRaw = tuningRaw;
+              emitTuningAt(runEndTick, tuningRaw, lastTuningRaw);
             }
           }
           lastEmittedSlideTick = runEndTick;
@@ -753,10 +795,7 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
         const int tuningRaw = std::clamp<int>(
             static_cast<int>(std::lround(targetDelta / 0.09375)), -64, 63);
         if (tuningRaw != lastTuningRaw) {
-          track.events.push_back(makeControl(
-              slideTick, 0xD8, "Tuning",
-              static_cast<std::uint8_t>(static_cast<std::int8_t>(tuningRaw))));
-          lastTuningRaw = tuningRaw;
+          emitTuningAt(slideTick, tuningRaw, lastTuningRaw);
         }
         lastEmittedSlideTick = slideTick;
         ++si;
@@ -785,10 +824,7 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
         const int tuningRaw = std::clamp<int>(
             static_cast<int>(std::lround(residual / 0.09375)), -64, 63);
         if (tuningRaw != lastTuningRaw) {
-          track.events.push_back(makeControl(
-              slideTick, 0xD8, "Tuning",
-              static_cast<std::uint8_t>(static_cast<std::int8_t>(tuningRaw))));
-          lastTuningRaw = tuningRaw;
+          emitTuningAt(slideTick, tuningRaw, lastTuningRaw);
         }
       }
       lastEmittedSlideTick = slideTick;
@@ -880,120 +916,281 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
         }
       }
     }
-    for (const HubNote& hubNote : hubTrack.notes) {
-      static constexpr std::array<std::int32_t, 11> kDeltaTicks = {192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
-      static constexpr std::array<std::size_t, 11> kDescOrder = {0, 1, 2, 7, 3, 8, 4, 9, 5, 10, 6};
-      const std::int32_t wanted = std::max<std::int32_t>(1, hubNote.durationTicks);
-      const bool exactDurationTarget = (options.targetDriverId == "it" ||
-                                        options.targetDriverId == "ff8" ||
-                                        options.targetDriverId == "ff9");
-      const std::int32_t noteStartTick = std::max<std::int32_t>(0, hubNote.startTick);
-      const int noteKey = static_cast<int>(std::lround(hubNote.pitch));
-      if (static_cast<double>(noteKey) != hubNote.pitch) ++fractionalPitches;
-      const std::int32_t noteVel =
-          hubNote.velocity > 0.0
-              ? static_cast<std::int32_t>(std::clamp(std::lround(hubNote.velocity * 127.0), 1L, 127L))
-              : 0;
+    {
+      std::vector<HubNote> sortedNotes = hubTrack.notes;
+      std::stable_sort(sortedNotes.begin(), sortedNotes.end(),
+                       [](const HubNote& a, const HubNote& b) { return a.startTick < b.startTick; });
+      const std::int32_t loopStartTick = score.timing.loop.startTick;
+      const std::int32_t loopEndTick = score.timing.loop.endTick;
+      bool inSlur = false;
+      std::int32_t lastNoteEndTick = 0;
+      for (const HubNote& hubNote : sortedNotes) {
+        static constexpr std::array<std::int32_t, 11> kDeltaTicks = {192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
+        static constexpr std::array<std::size_t, 11> kDescOrder = {0, 1, 2, 7, 3, 8, 4, 9, 5, 10, 6};
+        std::int32_t wanted = std::max<std::int32_t>(1, hubNote.durationTicks);
+        const bool exactDurationTarget = (options.targetDriverId == "it" ||
+                                          options.targetDriverId == "ff8" ||
+                                          options.targetDriverId == "ff9");
+        const std::int32_t noteStartTick = std::max<std::int32_t>(0, hubNote.startTick);
+        // Never allow a note started before LoopStart to tie across the loop boundary.
+        if (loopRealized && loopEndTick > loopStartTick && noteStartTick < loopStartTick &&
+            noteStartTick + wanted > loopStartTick) {
+          wanted = loopStartTick - noteStartTick;
+        }
+        const int noteKey = static_cast<int>(std::lround(hubNote.pitch));
+        if (static_cast<double>(noteKey) != hubNote.pitch) ++fractionalPitches;
+        const std::int32_t noteVel =
+            hubNote.velocity > 0.0
+                ? static_cast<std::int32_t>(std::clamp(std::lround(hubNote.velocity * 127.0), 1L, 127L))
+                : 0;
 
-      if (exactDurationTarget) {
-        std::size_t durationIndex = 0;
-        std::int32_t bestDistance = std::numeric_limits<std::int32_t>::max();
-        for (std::size_t i = 0; i < kDeltaTicks.size(); ++i) {
-          const std::int32_t distance = std::abs(kDeltaTicks[i] - wanted);
-          if (distance < bestDistance) {
-            bestDistance = distance;
-            durationIndex = i;
+        if (hubNote.slurred) {
+          if (!inSlur || options.targetDriverId == "ff8") {
+            Event slurOn;
+            slurOn.category = Category::Control;
+            slurOn.opcode = 0xCC;
+            slurOn.mnemonic = "SlurOn";
+            slurOn.tick = noteStartTick;
+            slurOn.operandBytes = 0;
+            track.events.push_back(slurOn);
           }
+          inSlur = true;
+        } else if (inSlur) {
+          Event slurOff;
+          slurOff.category = Category::Control;
+          slurOff.opcode = 0xCD;
+          slurOff.mnemonic = "SlurOff";
+          slurOff.tick = noteStartTick;
+          slurOff.operandBytes = 0;
+          track.events.push_back(slurOff);
+          inSlur = false;
         }
-        Event event;
-        event.category = Category::Note;
-        event.opcode = static_cast<std::uint8_t>(durationIndex);
-        event.mnemonic = "Note";
-        event.tick = noteStartTick;
-        event.key = noteKey;
-        if (noteVel > 0) event.velocity = noteVel;
-        event.duration = wanted;
-        event.deltaTime = wanted;
-        track.events.push_back(event);
-        ++result.notes;
-        continue;
-      }
+        lastNoteEndTick = std::max(lastNoteEndTick, noteStartTick + wanted);
 
-      // FF7 delta-table decomposition: preserve exact note lengths (including >192-tick chords)
-      // as Note + Tie chunks and never round UP past `wanted` into the next note/rest gap.
-      std::vector<std::pair<std::size_t, std::int32_t>> chunks;
-      std::int32_t exactIdx = -1;
-      for (std::size_t i = 0; i < kDeltaTicks.size(); ++i) {
-        if (kDeltaTicks[i] == wanted) {
-          exactIdx = static_cast<std::int32_t>(i);
-          break;
-        }
-      }
-      if (exactIdx >= 0) {
-        chunks.emplace_back(static_cast<std::size_t>(exactIdx), wanted);
-      } else if (wanted >= 3) {
-        std::int32_t remaining = wanted;
-        while (remaining >= 3) {
-          std::size_t picked = 6;  // fallback: 3 ticks
-          bool found = false;
-          // Prefer a chunk that does not leave an unrepresentable 1- or 2-tick tail.
-          for (const std::size_t idx : kDescOrder) {
-            const std::int32_t d = kDeltaTicks[idx];
-            if (d <= remaining) {
-              const std::int32_t left = remaining - d;
-              if (left == 0 || left >= 3) {
-                picked = idx;
-                found = true;
-                break;
-              }
+        if (exactDurationTarget) {
+          std::size_t durationIndex = 0;
+          std::int32_t bestDistance = std::numeric_limits<std::int32_t>::max();
+          for (std::size_t i = 0; i < kDeltaTicks.size(); ++i) {
+            const std::int32_t distance = std::abs(kDeltaTicks[i] - wanted);
+            if (distance < bestDistance) {
+              bestDistance = distance;
+              durationIndex = i;
             }
           }
-          if (!found) {
-            for (const std::size_t idx : kDescOrder) {
-              if (kDeltaTicks[idx] <= remaining) {
-                picked = idx;
-                break;
-              }
-            }
-          }
-          chunks.emplace_back(picked, kDeltaTicks[picked]);
-          remaining -= kDeltaTicks[picked];
-        }
-      } else {
-        // 1- or 2-tick note: keep smallest table entry (3) only if it does not eat past the next note.
-        chunks.emplace_back(6u, 3);
-      }
-
-      std::int32_t emittedSum = 0;
-      std::int32_t curTick = noteStartTick;
-      for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
-        const std::size_t idx = chunks[ci].first;
-        const std::int32_t chunkTicks = chunks[ci].second;
-        Event event;
-        if (ci == 0) {
+          Event event;
           event.category = Category::Note;
-          event.opcode = static_cast<std::uint8_t>(idx);
+          event.opcode = static_cast<std::uint8_t>(durationIndex);
           event.mnemonic = "Note";
-          event.tick = curTick;
+          event.tick = noteStartTick;
           event.key = noteKey;
           if (noteVel > 0) event.velocity = noteVel;
-        } else {
-          event.category = Category::Tie;
-          event.opcode = static_cast<std::uint8_t>(0x84u + idx);
-          event.mnemonic = "Tie";
-          event.tick = curTick;
-          event.key = -1;
+          event.duration = wanted;
+          event.deltaTime = wanted;
+          track.events.push_back(event);
+          ++result.notes;
+          continue;
         }
-        event.duration = chunkTicks;
-        event.deltaTime = chunkTicks;
-        track.events.push_back(event);
-        curTick += chunkTicks;
-        emittedSum += chunkTicks;
+
+        // Exact 1- or 2-tick FF7 note via 0xA2 NextNoteLength so pre-loop notes never drift.
+        if (wanted == 1 || wanted == 2) {
+          track.events.push_back(
+              makeControl(noteStartTick, 0xA2, "NextNoteLength", static_cast<std::uint8_t>(wanted)));
+          Event event;
+          event.category = Category::Note;
+          event.opcode = 6u;
+          event.mnemonic = "Note";
+          event.tick = noteStartTick;
+          event.key = noteKey;
+          if (noteVel > 0) event.velocity = noteVel;
+          event.duration = wanted;
+          event.deltaTime = wanted;
+          track.events.push_back(event);
+          ++result.notes;
+          continue;
+        }
+
+        // FF7 delta-table decomposition: preserve exact note lengths (including >192-tick chords)
+        // as Note + Tie chunks and never round UP past `wanted` into the next note/rest gap.
+        std::vector<std::pair<std::size_t, std::int32_t>> chunks;
+        std::int32_t remaining = wanted;
+        std::int32_t exactIdx = -1;
+        for (std::size_t i = 0; i < kDeltaTicks.size(); ++i) {
+          if (kDeltaTicks[i] == wanted) {
+            exactIdx = static_cast<std::int32_t>(i);
+            break;
+          }
+        }
+        if (exactIdx >= 0) {
+          chunks.emplace_back(static_cast<std::size_t>(exactIdx), wanted);
+          remaining = 0;
+        } else {
+          while (remaining >= 3) {
+            std::size_t picked = 6;  // fallback: 3 ticks
+            bool found = false;
+            // Prefer a chunk that does not leave an unrepresentable 1- or 2-tick tail.
+            for (const std::size_t idx : kDescOrder) {
+              const std::int32_t d = kDeltaTicks[idx];
+              if (d <= remaining) {
+                const std::int32_t left = remaining - d;
+                if (left == 0 || left >= 3) {
+                  picked = idx;
+                  found = true;
+                  break;
+                }
+              }
+            }
+            if (!found) {
+              for (const std::size_t idx : kDescOrder) {
+                if (kDeltaTicks[idx] <= remaining) {
+                  picked = idx;
+                  break;
+                }
+              }
+            }
+            chunks.emplace_back(picked, kDeltaTicks[picked]);
+            remaining -= kDeltaTicks[picked];
+          }
+        }
+
+        std::int32_t emittedSum = 0;
+        std::int32_t curTick = noteStartTick;
+        for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
+          const std::size_t idx = chunks[ci].first;
+          const std::int32_t chunkTicks = chunks[ci].second;
+          Event event;
+          if (ci == 0) {
+            event.category = Category::Note;
+            event.opcode = static_cast<std::uint8_t>(idx);
+            event.mnemonic = "Note";
+            event.tick = curTick;
+            event.key = noteKey;
+            if (noteVel > 0) event.velocity = noteVel;
+          } else {
+            event.category = Category::Tie;
+            event.opcode = static_cast<std::uint8_t>(0x84u + idx);
+            event.mnemonic = "Tie";
+            event.tick = curTick;
+            event.key = -1;
+          }
+          event.duration = chunkTicks;
+          event.deltaTime = chunkTicks;
+          track.events.push_back(event);
+          curTick += chunkTicks;
+          emittedSum += chunkTicks;
+        }
+        if (remaining == 1 || remaining == 2) {
+          track.events.push_back(
+              makeControl(curTick, 0xA2, "NextNoteLength", static_cast<std::uint8_t>(remaining)));
+          Event tail;
+          tail.category = Category::Tie;
+          tail.opcode = static_cast<std::uint8_t>(0x84u + 6u);
+          tail.mnemonic = "Tie";
+          tail.tick = curTick;
+          tail.key = -1;
+          tail.duration = remaining;
+          tail.deltaTime = remaining;
+          track.events.push_back(tail);
+          emittedSum += remaining;
+        }
+        if (emittedSum != wanted) ++quantizedDurations;
+        ++result.notes;
       }
-      if (emittedSum != wanted) ++quantizedDurations;
-      ++result.notes;
+      if (inSlur) {
+        Event slurOff;
+        slurOff.category = Category::Control;
+        slurOff.opcode = 0xCD;
+        slurOff.mnemonic = "SlurOff";
+        slurOff.tick = lastNoteEndTick;
+        slurOff.operandBytes = 0;
+        track.events.push_back(slurOff);
+      }
     }
     std::stable_sort(track.events.begin(), track.events.end(), eventLess);
+    // Restore in-force track state right after 0xC8 LoopStart when loop-end state differs,
+    // so Loop 2+ starts with identical program, volume, expression, pan, reverb, and tuning.
+    if (loopRealized && score.timing.loop.endTick > score.timing.loop.startTick) {
+      const std::int32_t ls = score.timing.loop.startTick;
+      const std::int32_t le = score.timing.loop.endTick;
+      struct TrackedState {
+        bool hasStart = false;
+        bool hasEnd = false;
+        bool atStart = false;
+        std::uint8_t startOp = 0;
+        std::uint8_t startVal = 0;
+        std::uint8_t endOp = 0;
+        std::uint8_t endVal = 0;
+        std::uint8_t defaultOp = 0;
+        std::uint8_t defaultVal = 0;
+        bool useDefault = false;
+        const char* mnemonic = "";
+        bool zeroOperand = false;
+      };
+      std::array<TrackedState, 6> states{};
+      states[0].mnemonic = "ProgramChange";
+      states[1].mnemonic = "Volume";
+      states[2].mnemonic = "Expression";
+      states[3].mnemonic = "Pan";
+      states[3].defaultOp = 0xAA;
+      states[3].defaultVal = 64;
+      states[3].useDefault = true;
+      states[4].mnemonic = "Reverb";
+      states[4].zeroOperand = true;
+      states[5].mnemonic = "Tuning";
+      states[5].defaultOp = 0xD8;
+      states[5].defaultVal = 0;
+      states[5].useDefault = true;
+      for (const Event& ev : track.events) {
+        if (ev.tick > le) break;
+        int slot = -1;
+        switch (ev.opcode) {
+          case 0xA1: slot = 0; break;
+          case 0xA3: slot = 1; break;
+          case 0xA8: slot = 2; break;
+          case 0xAA: slot = 3; break;
+          case 0xC2:
+          case 0xC3: slot = 4; break;
+          case 0xD8: slot = 5; break;
+          default: break;
+        }
+        if (slot < 0) continue;
+        TrackedState& st = states[static_cast<std::size_t>(slot)];
+        const std::uint8_t val = st.zeroOperand ? 0u : ev.raw[0];
+        if (ev.tick <= ls) {
+          st.hasStart = true;
+          st.startOp = ev.opcode;
+          st.startVal = val;
+          if (ev.tick == ls) st.atStart = true;
+        }
+        st.hasEnd = true;
+        st.endOp = ev.opcode;
+        st.endVal = val;
+      }
+      bool addedRestore = false;
+      for (std::size_t s = 0; s < states.size(); ++s) {
+        const TrackedState& st = states[s];
+        if (st.atStart || !st.hasEnd) continue;
+        if (!st.hasStart && !st.useDefault) continue;
+        const std::uint8_t wantOp = st.hasStart ? st.startOp : st.defaultOp;
+        const std::uint8_t wantVal = st.hasStart ? st.startVal : st.defaultVal;
+        if (st.endOp == wantOp && st.endVal == wantVal) continue;
+        if (st.zeroOperand) {
+          Event rev;
+          rev.category = Category::Control;
+          rev.opcode = wantOp;
+          rev.mnemonic = wantOp == 0xC2 ? "ReverbOn" : "ReverbOff";
+          rev.tick = ls;
+          rev.operandBytes = 0;
+          rev.operand = 0;
+          track.events.push_back(rev);
+        } else {
+          track.events.push_back(makeControl(ls, wantOp, st.mnemonic, wantVal));
+        }
+        addedRestore = true;
+      }
+      if (addedRestore) {
+        std::stable_sort(track.events.begin(), track.events.end(), eventLess);
+      }
+    }
     track.endTick = static_cast<std::int32_t>(hubTrack.endTick);
     track.reachedEnd = true;
     Event end;

@@ -200,6 +200,8 @@ struct HubTrack {
   std::vector<HubFilterPoint> filters;
   // THE NOTE-ALLOCATION PRIORITY lane (HubPriorityPoint above).
   std::vector<HubPriorityPoint> priorities;
+  // AKAO full-length-note (legato) mode (0xD0 on FF7, FE 1A on FF8): suppresses the -2 tick gate cut.
+  bool legatoMode = false;
   std::int32_t endTick = 0;
 };
 

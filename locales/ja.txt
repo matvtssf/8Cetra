@@ -3013,3 +3013,5 @@ smp2fm.close = 閉じる
 modal.previewSong = 曲をプレビュー
 modal.stopPreview = プレビュー停止
 modal.previewSong.desc = 現在の設定を反映した曲をプレビュー再生します
+fm2smp.akaoLegato = AKAO レガートモード
+fm2smp.akaoLegatoTip = AKAO の 2 ティック短縮カットを防ぎ、音符を正確な長さで鳴らすためレガートモード（FF7 は 0xD0、FF8 は FE 1A）を自動で有効にします。

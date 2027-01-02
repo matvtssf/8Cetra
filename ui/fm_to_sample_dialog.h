@@ -151,6 +151,7 @@ class FmToSampleDialog : public QDialog {
   FmRamMeterWidget* ramMeter_ = nullptr;
   QLabel* ramReadoutLabel_ = nullptr;
   QComboBox* presetCombo_ = nullptr;
+  QCheckBox* akaoLegatoCheck_ = nullptr;
   QComboBox* globalOversampleCombo_ = nullptr;
 #if AKSEQ_FM_PRESET_TRAINER
   QCheckBox* trainPresetCheck_ = nullptr;

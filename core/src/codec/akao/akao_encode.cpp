@@ -611,6 +611,7 @@ void regridTrackToWritableTicks(Track& track, RegridReport* report) {
           index < soundingStartByIndex.size() ? soundingStartByIndex[index] : 0;
       if (index < soundingUntilByIndex.size() && soundingUntilByIndex[index] > track.events[index].tick) {
         for (std::size_t i = index; i < runEnd; ++i) {
+          if (track.events[i].category == Category::Loop) continue;
           if (track.events[i].tick - voiceStart >= 3) continue;
           const std::int32_t at = voiceStart + 3;
           ++report->moved;
@@ -847,6 +848,38 @@ bool insertTimingFiller(Track& track, std::vector<std::uint32_t>& newIndex,
           if (attacksDropped != nullptr) ++(*attacksDropped);
           newIndex[i] = laid.empty() ? 0u : static_cast<std::uint32_t>(laid.size() - 1);
           continue;
+        }
+      } else if (event.category == Category::Loop && haveOwner && sinceOwner >= 1 &&
+                 sinceOwner <= 2 && laid[lastOwnTime].tick < target) {
+        // Keep LoopStart/LoopEnd (e.g. 0xC8) at its exact tick without pushing it past the
+        // loop point: override the preceding note/tie/rest's length to `sinceOwner` via 0xA2.
+        const std::size_t ownerIdx = lastOwnTime;
+        if (ownerIdx > 0 && laid[ownerIdx - 1].opcode == 0xA2) {
+          laid[ownerIdx - 1].raw[0] = static_cast<std::uint8_t>(sinceOwner);
+          laid[ownerIdx - 1].operand = sinceOwner;
+        } else {
+          Event length;
+          length.opcode = 0xA2;
+          length.category = Category::Control;
+          length.mnemonic = "NextNoteLength";
+          length.tick = laid[ownerIdx].tick;
+          length.operand = sinceOwner;
+          length.operandBytes = 1;
+          length.raw[0] = static_cast<std::uint8_t>(sinceOwner);
+          laid.insert(laid.begin() + static_cast<std::ptrdiff_t>(ownerIdx), length);
+          ++lastOwnTime;
+          for (std::size_t k = 0; k < i; ++k) {
+            if (newIndex[k] >= ownerIdx) ++newIndex[k];
+          }
+        }
+        Event& owner = laid[lastOwnTime];
+        owner.deltaTime = sinceOwner;
+        owner.duration = sinceOwner;
+        cursor = target;
+        if (owner.category != Category::Rest) {
+          soundingUntil = std::min(soundingUntil, cursor);
+        } else {
+          soundingUntil = 0;
         }
       } else {
         // (2) A CONTROL AT, OR ONE OR TWO TICKS AFTER, ITS NOTE'S OWN START - AND WHY THIS IS NOT A
@@ -1319,10 +1352,23 @@ bool insertOctaveStateFromKeys(Sequence& seq) {
     std::vector<Event> rebuilt;
     rebuilt.reserve(track.events.size() + 8);
     std::vector<std::uint32_t> oldToNew(track.events.size(), 0);
+    std::set<std::uint32_t> jumpTargets;
+    for (const Event& ev : track.events) {
+      if ((ev.category == Category::Jump || ev.category == Category::Loop) && ev.target != 0) {
+        jumpTargets.insert(ev.target);
+      }
+    }
     int octaveState = -1;
     for (std::size_t i = 0; i < track.events.size(); ++i) {
       Event& event = track.events[i];
       oldToNew[i] = static_cast<std::uint32_t>(rebuilt.size());
+      if ((event.category == Category::Loop && event.opcode == 0xC8) ||
+          (event.offset != 0 && jumpTargets.count(event.offset) != 0) ||
+          jumpTargets.count(static_cast<std::uint32_t>(i)) != 0) {
+        // Force an explicit 0xA5 before the first note inside a loop/jump target so loop 2+
+        // never inherits the octave left active at the loop's end.
+        octaveState = -1;
+      }
       if (event.opcode == 0xA5 && event.operandBytes >= 1) {
         octaveState = event.raw[0] & 0x0F;
         rebuilt.push_back(event);
@@ -1578,7 +1624,7 @@ void compactImageLessSequenceForV1Budget(Sequence& seq, int level) {
     return op == 0xA3 || op == 0xA8 || op == 0xAA || op == 0xD8;
   };
   auto isLevelOp = [](std::uint8_t op) noexcept {
-    return op == 0xA3 || op == 0xA8 || op == 0xAA;
+    return op == 0xA3 || op == 0xA8;
   };
   auto isAdsrOp = [](std::uint8_t op) noexcept {
     return (op >= 0xAD && op <= 0xB2) || op == 0xB7 || op == 0xBB || op == 0xBF;
