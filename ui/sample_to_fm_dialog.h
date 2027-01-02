@@ -72,6 +72,15 @@ class SampleToFmDialog : public QDialog {
     akseq::config::FmPatch fmPatch{};
     akseq::config::GenesisPatch psgPatch{};
   };
+  // One of the loaded song's tracks, for the per-track chip routing table.  The shell
+  // resolves the track's primary bank row; the dialog converts that row's sample to a
+  // PSG patch only when the user (or the automatic overflow rule) pushes the track.
+  struct SongTrackInfo {
+    int trackIndex = 0;
+    std::string name;
+    int primaryBankRow = -1;
+    bool percussion = false;
+  };
   using PreviewFn = std::function<void(const PreviewRequest&)>;
   using StopPreviewFn = std::function<void()>;
   using PreviewSongFn =
@@ -106,6 +115,10 @@ class SampleToFmDialog : public QDialog {
     return batchResults_;
   }
   [[nodiscard]] int batchSkippedCount() const noexcept { return batchSkipped_; }
+  // Optional per-track routing, indexed by session track index.  The empty/short vector
+  // from `genesisTrackRoutes()` means every track is automatic.
+  void setSongTracks(std::vector<SongTrackInfo> tracks, bool suggestOverflowRouting = true);
+  [[nodiscard]] std::vector<akseq::play::AkaoBank::GenesisTrackRoute> genesisTrackRoutes() const;
 
   // Headless verification helpers.  They read the controls' own state rather
   // than a parallel model, so a check sees what the user would.
@@ -164,6 +177,11 @@ class SampleToFmDialog : public QDialog {
     akseq::codec::genesis::SampleToFmBatchEntry entry{};
   };
 
+  struct TrackRouteRow {
+    SongTrackInfo info{};
+    QComboBox* combo = nullptr;
+  };
+
   void buildUi();
   void populateSourceTable();
   void updateSourceRowVisuals(int row);
@@ -211,11 +229,17 @@ class SampleToFmDialog : public QDialog {
   void previewInstrument(const PreviewRequest& request);
   void recordPreview(const PreviewRequest& request);
   void applyAndAccept();
+  void populateTrackTable();
+  [[nodiscard]] int listIndexForBankRow(int bankRow) const;
+  [[nodiscard]] akseq::config::GenesisPatch psgPatchForTrack(const TrackRouteRow& row,
+                                                             bool noise) const;
 
   Theme theme_;
   const akseq::play::AkaoBank* sourceBank_ = nullptr;
   std::set<int> usedBankRows_;
   std::vector<SourceRow> sources_;
+  std::vector<TrackRouteRow> trackRoutes_;
+  bool suggestOverflowRouting_ = true;
   std::vector<std::vector<std::int16_t>> decodedPcm_;
   std::vector<std::uint8_t> sourceImage_;
   int selectedSource_ = -1;
@@ -300,6 +324,9 @@ class SampleToFmDialog : public QDialog {
   QTableWidget* sourceTable_ = nullptr;
   QTableWidget* candidateTable_ = nullptr;
   QTableWidget* operatorTable_ = nullptr;
+  QTableWidget* trackTable_ = nullptr;
+  QLabel* trackTitleLabel_ = nullptr;
+  QLabel* trackHintLabel_ = nullptr;
   QWidget* candidateColumn_ = nullptr;
   QGroupBox* editorBox_ = nullptr;
   QComboBox* targetCombo_ = nullptr;

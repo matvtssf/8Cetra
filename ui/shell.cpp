@@ -25943,6 +25943,57 @@ std::vector<std::string> MainWindow::individualFileSelfTest() {
   return out;
 }
 
+namespace {
+
+// Track names and the primary bank row each loaded track plays, for the Sample-to-FM
+// workbench's per-track chip routing table.  The row follows the same program-change
+// association the song's own player resolves.
+std::vector<akseq::ui::SampleToFmDialog::SongTrackInfo> sampleToFmTrackInfo(
+    const akseq::codec::akao::Sequence& played, const akseq::play::AkaoBank* bank,
+    std::uint16_t sequenceId, const akseq::hub::HubScore* hub) {
+  std::vector<akseq::ui::SampleToFmDialog::SongTrackInfo> out;
+  std::size_t count = played.tracks.size();
+  if (hub != nullptr) count = std::max(count, hub->tracks.size());
+  for (std::size_t t = 0; t < count; ++t) {
+    akseq::ui::SampleToFmDialog::SongTrackInfo info;
+    info.trackIndex = static_cast<int>(t);
+    if (hub != nullptr && t < hub->tracks.size()) {
+      info.name = hub->tracks[t].name;
+      info.percussion = hub->tracks[t].voiceKind == "percussion";
+    }
+    if (t < played.tracks.size()) {
+      const akseq::codec::akao::Track& track = played.tracks[t];
+      if (!info.percussion) {
+        info.percussion = track.voiceKind == akseq::codec::akao::VoiceKind::Percussion;
+      }
+      int program = 0;
+      std::map<int, int> rowCounts;
+      for (const akseq::codec::akao::Event& event : track.events) {
+        if (event.category == akseq::codec::akao::Category::Control && event.opcode == 0xA1 &&
+            event.operandBytes >= 1) {
+          program = static_cast<int>(event.raw[0]);
+        } else if (event.category == akseq::codec::akao::Category::Note && bank != nullptr) {
+          const int row = static_cast<int>(bank->articulationForProgram(program, sequenceId));
+          ++rowCounts[row];
+        }
+      }
+      int bestRow = -1;
+      int bestCount = 0;
+      for (const auto& [row, n] : rowCounts) {
+        if (n > bestCount) {
+          bestCount = n;
+          bestRow = row;
+        }
+      }
+      info.primaryBankRow = bestRow;
+    }
+    out.push_back(std::move(info));
+  }
+  return out;
+}
+
+}  // namespace
+
 QWidget* MainWindow::dialogForCheck(const QString& which) {
   // Photographing a dialog needs it CONSTRUCTED and SHOWN, not exec()d - a modal loop blocks the timer
   // that takes the picture. So each branch builds the real dialog with representative values and hands
@@ -26166,6 +26217,20 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
                                                                       : playback_.bank();
     auto* dialog = new akseq::ui::SampleToFmDialog(theme_, bankPtr, this);
     dialog->setUsedBankRows(usedSampleIdsForSong());
+    const akseq::codec::akao::Sequence* played = &seq_;
+    if (seq_.driver != akseq::codec::akao::SourceDriver::Akao) {
+      if (const akseq::codec::akao::Sequence* bridge = playback_.playbackSequence();
+          bridge != nullptr) {
+        played = bridge;
+      }
+    }
+    const bool genesisSource =
+        driverId_ == "genesis" || driverId_ == "segacd" ||
+        driverId_ == "genesis32x" || driverId_ == "segacd32x";
+    dialog->setSongTracks(
+        sampleToFmTrackInfo(*played, bankPtr, seq_.id,
+                            sessionHubScore_.tracks.empty() ? nullptr : &sessionHubScore_),
+        !genesisSource);
     dialog->setPreviewSongCallback(
         [](akseq::codec::genesis::SampleToFmTarget,
            const std::vector<akseq::codec::genesis::SampleToFmBatchEntry>&) {},
@@ -38302,6 +38367,22 @@ void MainWindow::openSampleToFmDialog() {
     dialog.setInitialTarget(akseq::codec::genesis::SampleToFmTarget::MegaDrive);
   }
   dialog.setUsedBankRows(usedSampleIdsForSong());
+  {
+    const akseq::codec::akao::Sequence* played = &seq_;
+    if (seq_.driver != akseq::codec::akao::SourceDriver::Akao) {
+      if (const akseq::codec::akao::Sequence* bridge = playback_.playbackSequence();
+          bridge != nullptr) {
+        played = bridge;
+      }
+    }
+    const bool genesisSource =
+        driverId_ == "genesis" || driverId_ == "segacd" ||
+        driverId_ == "genesis32x" || driverId_ == "segacd32x";
+    dialog.setSongTracks(
+        sampleToFmTrackInfo(*played, baseBankSnapshot.get(), seq_.id,
+                            sessionHubScore_.tracks.empty() ? nullptr : &sessionHubScore_),
+        !genesisSource);
+  }
   dialog.setPreviewSongCallback(
       [this, baseBankSnapshot](
           akseq::codec::genesis::SampleToFmTarget target,
@@ -38396,7 +38477,13 @@ void MainWindow::openSampleToFmDialog() {
       [this]() { playback_.stopAudition(); });
   if (dialog.exec() != QDialog::Accepted) return;
   const bool batch = dialog.hasBatchConversion();
-  if (!batch && !dialog.hasConversion()) return;
+  const std::vector<akseq::play::AkaoBank::GenesisTrackRoute> trackRoutes =
+      dialog.genesisTrackRoutes();
+  const bool hasActiveTrackRoute =
+      std::any_of(trackRoutes.begin(), trackRoutes.end(),
+                  [](const akseq::play::AkaoBank::GenesisTrackRoute& route) { return route.active; });
+  const bool hasConversion = batch || dialog.hasConversion();
+  if (!hasConversion && trackRoutes.empty() && !hasActiveTrackRoute) return;
   if (baseBankSnapshot == nullptr) {
     statusBar()->showMessage(uiText("smp2fm.status.noBank"), 8000);
     return;
@@ -38410,15 +38497,21 @@ void MainWindow::openSampleToFmDialog() {
     if (qEnvironmentVariableIsSet("AKSEQ_SMP2FM_BATCH_TRACE")) {
       std::size_t fmRows = 0;
       std::size_t dacRows = 0;
+      std::size_t dacLooped = 0;
       for (const auto& entry : dialog.batchConversion()) {
         if (entry.mode == akseq::codec::genesis::SampleToFmMode::FmRebuild) {
           ++fmRows;
         } else {
           ++dacRows;
+          if (entry.mode == akseq::codec::genesis::SampleToFmMode::DacCopy && entry.dac.looped) {
+            ++dacLooped;
+          }
         }
       }
-      std::fprintf(stderr, "smp2fm batch: converted=%zu fm=%zu dac=%zu skipped=%d\n",
-                   dialog.batchConversion().size(), fmRows, dacRows, dialog.batchSkippedCount());
+      std::fprintf(stderr,
+                   "smp2fm batch: converted=%zu fm=%zu dac=%zu dacLooped=%zu skipped=%d\n",
+                   dialog.batchConversion().size(), fmRows, dacRows, dacLooped,
+                   dialog.batchSkippedCount());
       std::fflush(stderr);
     }
     if (!akseq::codec::genesis::applySampleToFmBatchToBank(
@@ -38427,7 +38520,7 @@ void MainWindow::openSampleToFmDialog() {
           uiText("smp2fm.status.failed", {{"detail", applyError}}), 9000);
       return;
     }
-  } else {
+  } else if (dialog.hasConversion()) {
     if (bankRow < 0 || static_cast<std::size_t>(bankRow) >= baseBankSnapshot->articulationCount()) {
       statusBar()->showMessage(uiText("smp2fm.status.noBank"), 8000);
       return;
@@ -38439,6 +38532,27 @@ void MainWindow::openSampleToFmDialog() {
           uiText("smp2fm.status.failed", {{"detail", applyError}}), 9000);
       return;
     }
+  }
+  if (!trackRoutes.empty()) {
+    updatedBank->genesisTrackRoutes = trackRoutes;
+  }
+  if (qEnvironmentVariableIsSet("AKSEQ_SMP2FM_BATCH_TRACE")) {
+    std::size_t active = 0;
+    std::size_t psg = 0;
+    std::size_t fm = 0;
+    for (const auto& route : updatedBank->genesisTrackRoutes) {
+      if (!route.active) continue;
+      ++active;
+      if (route.kind == akseq::config::GenesisVoiceKind::PsgTone ||
+          route.kind == akseq::config::GenesisVoiceKind::PsgNoise) {
+        ++psg;
+      } else if (route.kind == akseq::config::GenesisVoiceKind::Fm) {
+        ++fm;
+      }
+    }
+    std::fprintf(stderr, "smp2fm routes: tracks=%zu active=%zu fm=%zu psg=%zu\n",
+                 updatedBank->genesisTrackRoutes.size(), active, fm, psg);
+    std::fflush(stderr);
   }
   const bool genesisFamilyTarget =
       currentDriverId_ == "genesis" || currentDriverId_ == "segacd" ||
@@ -38458,7 +38572,7 @@ void MainWindow::openSampleToFmDialog() {
   // the editable instrument layer on top; carry the chosen patch into every
   // instrument that resolves to this bank row, so the Instruments tab and the
   // next export describe the same FM voice the player now uses.
-  if (importedInstrumentModel_ != nullptr) {
+  if (importedInstrumentModel_ != nullptr && hasConversion) {
     auto updatedModel =
         std::make_shared<akseq::config::InstrumentModel>(*importedInstrumentModel_);
     bool changed = false;
@@ -38521,7 +38635,8 @@ void MainWindow::openSampleToFmDialog() {
         batch ? uiText("smp2fm.status.appliedBatch",
                        {{"count", std::to_string(dialog.batchConversion().size())},
                         {"skipped", std::to_string(dialog.batchSkippedCount())}})
-              : uiText("smp2fm.status.applied"),
+        : hasConversion ? uiText("smp2fm.status.applied")
+                        : uiText("smp2fm.status.routed"),
         7000);
   } else {
     if (instruments_ != nullptr) applyInstrumentPaneModel();
@@ -38532,7 +38647,8 @@ void MainWindow::openSampleToFmDialog() {
         batch ? uiText("smp2fm.status.appliedBatch",
                        {{"count", std::to_string(dialog.batchConversion().size())},
                         {"skipped", std::to_string(dialog.batchSkippedCount())}})
-              : uiText("smp2fm.status.saved"),
+        : hasConversion ? uiText("smp2fm.status.saved")
+                        : uiText("smp2fm.status.routed"),
         8000);
   }
 }

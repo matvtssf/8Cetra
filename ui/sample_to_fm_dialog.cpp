@@ -511,6 +511,126 @@ void SampleToFmDialog::setUsedBankRows(std::vector<int> bankRows) {
   }
 }
 
+void SampleToFmDialog::setSongTracks(std::vector<SongTrackInfo> tracks,
+                                     bool suggestOverflowRouting) {
+  trackRoutes_.clear();
+  trackRoutes_.reserve(tracks.size());
+  for (SongTrackInfo& info : tracks) {
+    TrackRouteRow row;
+    row.info = std::move(info);
+    trackRoutes_.push_back(row);
+  }
+  suggestOverflowRouting_ = suggestOverflowRouting;
+  populateTrackTable();
+}
+
+int SampleToFmDialog::listIndexForBankRow(int bankRow) const {
+  if (bankRow < 0) return -1;
+  for (int i = 0; i < static_cast<int>(sources_.size()); ++i) {
+    if (sources_[static_cast<std::size_t>(i)].bankRow == static_cast<std::size_t>(bankRow)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+akseq::config::GenesisPatch SampleToFmDialog::psgPatchForTrack(const TrackRouteRow& row,
+                                                               bool noise) const {
+  using namespace akseq::codec::genesis;
+  config::GenesisPatch patch;
+  patch.kind = noise ? config::GenesisVoiceKind::PsgNoise : config::GenesisVoiceKind::PsgTone;
+  patch.hasFm = false;
+  patch.psgGain = 0.7;
+  patch.psgEnvActive = false;
+  patch.sourceChannel = noise ? 3 : -1;
+  const int listIndex = listIndexForBankRow(row.info.primaryBankRow);
+  if (listIndex < 0) return patch;
+  const SampleToFmSource source = sourceAt(listIndex);
+  if (source.pcm.empty()) return patch;
+  SampleToFmOptions opts = collectOptions();
+  opts.mode = noise ? SampleToFmMode::PsgNoise : SampleToFmMode::PsgTone;
+  opts.fitKey = source.rootKey >= 0 ? source.rootKey : opts.fitKey;
+  const SampleToFmPsgResult converted = convertSampleToPsg(source, opts);
+  if (!converted.ok) return patch;
+  patch = converted.patch;
+  patch.kind = noise ? config::GenesisVoiceKind::PsgNoise : config::GenesisVoiceKind::PsgTone;
+  patch.hasFm = false;
+  if (!noise) patch.sourceChannel = -1;
+  return patch;
+}
+
+void SampleToFmDialog::populateTrackTable() {
+  if (trackTable_ == nullptr) return;
+  const bool hasTracks = !trackRoutes_.empty();
+  if (trackTitleLabel_ != nullptr) trackTitleLabel_->setVisible(hasTracks);
+  trackTable_->setVisible(hasTracks);
+  if (trackHintLabel_ != nullptr) trackHintLabel_->setVisible(hasTracks);
+  trackTable_->setRowCount(static_cast<int>(trackRoutes_.size()));
+  int melodicFmSeen = 0;
+  for (int i = 0; i < static_cast<int>(trackRoutes_.size()); ++i) {
+    TrackRouteRow& row = trackRoutes_[static_cast<std::size_t>(i)];
+    auto* number = new QTableWidgetItem(QString::number(row.info.trackIndex + 1));
+    number->setTextAlignment(Qt::AlignCenter);
+    trackTable_->setItem(i, 0, number);
+    const std::string fallbackName = "Track " + std::to_string(row.info.trackIndex + 1);
+    trackTable_->setItem(i, 1, new QTableWidgetItem(
+                                    QString::fromStdString(row.info.name.empty() ? fallbackName
+                                                                                 : row.info.name)));
+    auto* combo = new QComboBox(trackTable_);
+    combo->setObjectName(QStringLiteral("sampleToFmTrackRoute%1").arg(row.info.trackIndex));
+    combo->setMinimumWidth(132);
+    combo->addItem(locText("smp2fm.track.auto"), 0);
+    combo->addItem(locText("smp2fm.track.fm"), 1);
+    combo->addItem(locText("smp2fm.track.psg_tone"), 2);
+    combo->addItem(locText("smp2fm.track.psg_noise"), 3);
+    int defaultChoice = 0;
+    if (suggestOverflowRouting_ && !row.info.percussion) {
+      const int listIndex = listIndexForBankRow(row.info.primaryBankRow);
+      const bool melodicSource =
+          listIndex < 0 ||
+          sources_[static_cast<std::size_t>(listIndex)].mode ==
+              akseq::codec::genesis::SampleToFmMode::FmRebuild;
+      if (melodicSource) {
+        ++melodicFmSeen;
+        if (melodicFmSeen > 6 && melodicFmSeen <= 9) defaultChoice = 2;
+      }
+    }
+    const int index = combo->findData(defaultChoice);
+    combo->setCurrentIndex(index >= 0 ? index : 0);
+    row.combo = combo;
+    trackTable_->setCellWidget(i, 2, combo);
+  }
+}
+
+std::vector<akseq::play::AkaoBank::GenesisTrackRoute>
+SampleToFmDialog::genesisTrackRoutes() const {
+  std::size_t count = 0;
+  for (const TrackRouteRow& row : trackRoutes_) {
+    if (row.info.trackIndex >= 0) {
+      count = std::max(count, static_cast<std::size_t>(row.info.trackIndex) + 1u);
+    }
+  }
+  std::vector<akseq::play::AkaoBank::GenesisTrackRoute> routes(count);
+  for (const TrackRouteRow& row : trackRoutes_) {
+    if (row.combo == nullptr || row.info.trackIndex < 0) continue;
+    const int choice = row.combo->currentData().toInt();
+    if (choice <= 0) continue;
+    auto& route = routes[static_cast<std::size_t>(row.info.trackIndex)];
+    route.active = true;
+    if (choice == 1) {
+      route.kind = akseq::config::GenesisVoiceKind::Fm;
+      continue;
+    }
+    const bool noise = choice == 3;
+    route.kind = noise ? akseq::config::GenesisVoiceKind::PsgNoise
+                       : akseq::config::GenesisVoiceKind::PsgTone;
+    route.psgPatch = psgPatchForTrack(row, noise);
+    route.psgPatch.kind = route.kind;
+    route.psgPatch.hasFm = false;
+  }
+  return routes;
+}
+
 void SampleToFmDialog::stopSongPreview() {
   if (songPreviewRefreshTimer_ != nullptr) songPreviewRefreshTimer_->stop();
   if (!songPreviewPlaying_) return;
@@ -667,6 +787,30 @@ void SampleToFmDialog::buildUi() {
   leftLayout->addWidget(sourceTable_, 1);
   auto* leftHint = makeHint(locText("smp2fm.source.hint"), leftCard);
   leftLayout->addWidget(leftHint);
+  trackTitleLabel_ = makeCaption(locText("smp2fm.track.title"), leftCard);
+  leftLayout->addWidget(trackTitleLabel_);
+  trackTable_ = new QTableWidget(0, 3, leftCard);
+  trackTable_->setObjectName(QStringLiteral("sampleToFmTrackTable"));
+  trackTable_->setHorizontalHeaderLabels({QStringLiteral("#"), locText("smp2fm.track.col.track"),
+                                          locText("smp2fm.track.col.chip")});
+  trackTable_->verticalHeader()->setVisible(false);
+  trackTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+  trackTable_->setSelectionMode(QAbstractItemView::NoSelection);
+  trackTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+  trackTable_->setShowGrid(false);
+  trackTable_->verticalHeader()->setDefaultSectionSize(26);
+  trackTable_->horizontalHeader()->setMinimumSectionSize(28);
+  trackTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+  trackTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+  trackTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Fixed);
+  trackTable_->setColumnWidth(2, 142);
+  trackTable_->setMinimumHeight(240);
+  trackTable_->setMaximumHeight(260);
+  leftLayout->addWidget(trackTable_);
+  trackHintLabel_ = makeHint(locText("smp2fm.track.hint"), leftCard);
+  trackHintLabel_->setObjectName(QStringLiteral("sampleToFmTrackHint"));
+  trackHintLabel_->setWordWrap(true);
+  leftLayout->addWidget(trackHintLabel_);
   splitter->addWidget(leftCard);
 
   auto* rightCard = new QFrame(splitter);
@@ -2556,6 +2700,9 @@ void SampleToFmDialog::startAutoConvert() {
         opts.mode = akseq::codec::genesis::SampleToFmMode::DacCopy;
         opts.destination = job.destination;
         opts.fitKey = job.source.rootKey >= 0 ? job.source.rootKey : baseOptions.fitKey;
+        // Each DAC job follows ITS OWN source's loop flag, not the checkbox of whichever
+        // row happened to be selected when Auto Convert All started.
+        opts.dacLoop = job.source.looped;
         entry.mode = akseq::codec::genesis::SampleToFmMode::DacCopy;
         entry.dac = akseq::codec::genesis::convertSampleToYmDac(job.source, opts);
         if (!entry.dac.ok || entry.dac.pcm.empty()) {
@@ -3102,11 +3249,25 @@ QString SampleToFmDialog::summary() const {
   for (const SourceRow& row : sources_) {
     if (row.dac) ++dacRows;
   }
-  s += QStringLiteral(" totalSources=%1 visibleSources=%2 search=\"%3\" dacRows=%4")
+  int trackFm = 0;
+  int trackPsg = 0;
+  int trackAuto = 0;
+  for (const TrackRouteRow& row : trackRoutes_) {
+    const int choice = row.combo != nullptr ? row.combo->currentData().toInt() : 0;
+    if (choice == 1) ++trackFm;
+    else if (choice == 2 || choice == 3) ++trackPsg;
+    else ++trackAuto;
+  }
+  s += QStringLiteral(" totalSources=%1 visibleSources=%2 search=\"%3\" dacRows=%4"
+                      " tracks=%5 trackAuto=%6 trackFm=%7 trackPsg=%8")
            .arg(sources_.size())
            .arg(visibleSourceCount())
            .arg(sourceSearch_ != nullptr ? sourceSearch_->text() : QString())
-           .arg(dacRows);
+           .arg(dacRows)
+           .arg(trackRoutes_.size())
+           .arg(trackAuto)
+           .arg(trackFm)
+           .arg(trackPsg);
   return s;
 }
 

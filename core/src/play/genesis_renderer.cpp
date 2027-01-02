@@ -3,6 +3,7 @@
 #include "akseq/chip/ym2612_eg.h"
 #include "akseq/config/fm_patch.h"
 #include "akseq/play/hub_schedule.h"
+#include "akseq/play/lfo_forms.h"
 #include "akseq/play/psx_envelope_law.h"
 
 #include <algorithm>
@@ -268,6 +269,26 @@ bool isSampleKind(config::GenesisVoiceKind kind) noexcept {
          kind == config::GenesisVoiceKind::Stream;
 }
 
+bool instrumentEnvelopeHasShape(const hub::HubAdsrLane& lane) noexcept {
+  return lane.decaySeconds > 0.001 || lane.sustainLevel < 0.99 ||
+         lane.sustainDecaySeconds > 0.001 || lane.attackSeconds > 0.005 ||
+         lane.releaseSeconds > 0.02;
+}
+
+config::GenesisPatch defaultPsgTonePatch() noexcept {
+  config::GenesisPatch patch;
+  patch.kind = config::GenesisVoiceKind::PsgTone;
+  patch.hasFm = false;
+  patch.psgGain = 0.7;
+  patch.psgEnvActive = false;
+  patch.sourceChannel = -1;
+  return patch;
+}
+
+bool isGenesisSourceDriver(const std::string& id) noexcept {
+  return id == "genesis" || id == "segacd" || id == "genesis32x" || id == "segacd32x";
+}
+
 }  // namespace
 
 struct GenesisRenderer::Impl {
@@ -282,6 +303,7 @@ struct GenesisRenderer::Impl {
   std::vector<int> exposedSlots;
   std::vector<TempoSegment> tempo;
   std::uint64_t frame = 0;
+  double currentTick = 0.0;
   std::uint64_t serial = 1;
   std::uint64_t mutedMask = 0;
   std::int32_t lengthTicks = 0;
@@ -409,6 +431,7 @@ struct GenesisRenderer::Impl {
     runtime = {};
     cursor = {};
     frame = 0;
+    currentTick = 0.0;
     ymPhase = 0.0;
     ymEgDiv = 0;
     egCounter = 0;
@@ -448,12 +471,38 @@ struct GenesisRenderer::Impl {
 
   double effectivePan(int trackIndex) const noexcept {
     if (trackIndex < 0) return 0.0;
+    double pan = 0.0;
     if (trackIndex < 64 && trackPanOverride[static_cast<std::size_t>(trackIndex)] >= 0) {
-      return std::clamp((static_cast<double>(trackPanOverride[static_cast<std::size_t>(trackIndex)]) - 64.0) / 64.0,
-                        -1.0, 1.0);
+      pan = std::clamp((static_cast<double>(trackPanOverride[static_cast<std::size_t>(trackIndex)]) - 64.0) / 64.0,
+                       -1.0, 1.0);
+    } else if (static_cast<std::size_t>(trackIndex) < trackPan.size()) {
+      pan = trackPan[static_cast<std::size_t>(trackIndex)];
     }
-    if (static_cast<std::size_t>(trackIndex) < trackPan.size()) return trackPan[static_cast<std::size_t>(trackIndex)];
-    return 0.0;
+    if (static_cast<std::size_t>(trackIndex) >= schedule.tracks.size()) return pan;
+    const ScheduleTrack& track = schedule.tracks[static_cast<std::size_t>(trackIndex)];
+    const hub::HubPanLfo* active = nullptr;
+    for (const hub::HubPanLfo& point : track.panLfos) {
+      if (point.tick > static_cast<std::int32_t>(currentTick)) break;
+      active = &point;
+    }
+    if (active != nullptr && active->rateHz > 0.0 && active->depth > 0.0) {
+      const std::uint64_t startFrame = frameAtTick(active->tick);
+      const double seconds =
+          frame >= startFrame ? static_cast<double>(frame - startFrame) /
+                                    static_cast<double>(std::max(1u, config.sampleRate))
+                              : 0.0;
+      double wave = 0.0;
+      const LfoForm* form = lfoForm(static_cast<unsigned>(active->shape));
+      if (form != nullptr && form->count > 3 && form->count - 3 > form->loopStart) {
+        const double loopLength = static_cast<double>(form->count - 3 - form->loopStart);
+        const double phase = std::min(seconds * active->rateHz * loopLength, 4.0e9);
+        wave = static_cast<double>(form->value(static_cast<std::uint32_t>(phase))) / 32768.0;
+      } else {
+        wave = std::sin(2.0 * kPi * active->rateHz * seconds);
+      }
+      pan += active->depth * wave;
+    }
+    return std::clamp(pan, -1.0, 1.0);
   }
 
   double effectiveGain(int trackIndex, double velocity) const noexcept {
@@ -476,8 +525,31 @@ struct GenesisRenderer::Impl {
     SlotRuntime& rt = runtime[static_cast<std::size_t>(slot)];
     rt.channelGain = effectiveGain(rt.note.trackIndex, rt.note.velocity);
     const double pan = effectivePan(rt.note.trackIndex);
-    rt.leftPan = std::clamp(1.0 - pan, 0.0, 1.0);
-    rt.rightPan = std::clamp(1.0 + pan, 0.0, 1.0);
+    if (rt.note.kind == config::GenesisVoiceKind::PsgTone ||
+        rt.note.kind == config::GenesisVoiceKind::PsgNoise) {
+      // The SN76489 has no pan register.  Both sides carry the voice at centre.
+      rt.leftPan = 1.0;
+      rt.rightPan = 1.0;
+    } else if (isFmKind(rt.note.kind) || rt.note.kind == config::GenesisVoiceKind::Dac) {
+      // YM2612 channel panning is a hard L/R enable pair, not a continuous balance.  Only a
+      // pan (or panbrello excursion) that reaches 90% commits the voice to one side; a
+      // slightly panned instrument stays centre, which is what the hardware can express
+      // without the odd one-sided sound the old threshold produced.
+      if (pan <= -0.9) {
+        rt.leftPan = 1.0;
+        rt.rightPan = 0.0;
+      } else if (pan >= 0.9) {
+        rt.leftPan = 0.0;
+        rt.rightPan = 1.0;
+      } else {
+        rt.leftPan = 1.0;
+        rt.rightPan = 1.0;
+      }
+    } else {
+      // RF5C164 (Sega CD) and 32X PWM carry continuous stereo balance.
+      rt.leftPan = std::clamp(1.0 - pan, 0.0, 1.0);
+      rt.rightPan = std::clamp(1.0 + pan, 0.0, 1.0);
+    }
   }
 
   config::FmPatch resolveFm(int row, int trackIndex) const {
@@ -1203,6 +1275,7 @@ struct GenesisRenderer::Impl {
 
     for (std::size_t frameOffset = 0; frameOffset < frames; ++frameOffset) {
       const double tickNow = tickAtFrameF(static_cast<double>(frame));
+      currentTick = tickNow;
       syncControls(tickNow);
       for (int slot = 0; slot < kInternalSlots; ++slot) {
         SlotRuntime& rt = runtime[static_cast<std::size_t>(slot)];
@@ -1436,6 +1509,11 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
   // A slurred note must continue the SAME hardware voice its track was using. Remember the slot each
   // hub track last landed on; a non-slurred note is allocated normally below.
   std::map<int, int> lastSlotByTrack;
+  // Which tracks actually take the YM2612 melodic pool, in track order.  The
+  // automatic overflow rule counts FM TRACKS (not raw track numbers), so a
+  // drum/square track before them does not consume an FM ordinal.
+  std::map<int, int> fmTrackOrdinal;
+  int fmTrackCount = 0;
   const int ticksPerQuarter = std::max(1, schedule.ticksPerQuarter);
   (void)ticksPerQuarter;
   for (std::size_t trackLoop = 0; trackLoop < schedule.tracks.size(); ++trackLoop) {
@@ -1560,6 +1638,85 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
         slotNote.fm = defaultFmPatch();
         slotNote.hasFm = true;
       }
+      // An explicit per-track route wins over the row's own patch kind.  A forced PSG
+      // track carries its own converted patch, so sharing a bank row with an FM track
+      // never forces the other track onto the same chip.
+      bool routed = false;
+      if (sourceTrack >= 0 &&
+          static_cast<std::size_t>(sourceTrack) < impl_->bank.genesisTrackRoutes.size()) {
+        const AkaoBank::GenesisTrackRoute& route =
+            impl_->bank.genesisTrackRoutes[static_cast<std::size_t>(sourceTrack)];
+        if (route.active) {
+          routed = true;
+          if (route.kind == config::GenesisVoiceKind::Fm ||
+              route.kind == config::GenesisVoiceKind::BakedFm) {
+            slotNote.kind = config::GenesisVoiceKind::Fm;
+            slotNote.hasFm = true;
+            if (!hasPatch || !patch.hasFm) slotNote.fm = defaultFmPatch();
+          } else if (route.kind == config::GenesisVoiceKind::PsgTone ||
+                     route.kind == config::GenesisVoiceKind::PsgNoise) {
+            slotNote.kind = route.kind;
+            slotNote.hasFm = false;
+            const config::GenesisPatch& gp = route.psgPatch;
+            slotNote.psgNoise = gp.psgNoiseControl;
+            slotNote.psgPitchOffsetCents = gp.psgPitchOffsetCents;
+            slotNote.psgNoiseHz = gp.psgNoiseHz;
+            slotNote.psgGain = gp.psgGain;
+            slotNote.psgEnvActive = gp.psgEnvActive;
+            slotNote.psgAttackSec = gp.psgAttackSec;
+            slotNote.psgDecaySec = gp.psgDecaySec;
+            slotNote.psgSustainLevel = gp.psgSustainLevel;
+            slotNote.psgSustainDecaySec = gp.psgSustainDecaySec;
+            slotNote.psgReleaseSec = gp.psgReleaseSec;
+            patch.sourceChannel = gp.sourceChannel;
+          }
+        }
+      }
+      if (!routed && !isGenesisSourceDriver(schedule.sourceDriver) && !track.percussion &&
+          slotNote.kind == config::GenesisVoiceKind::Fm) {
+        // Automatic 8->6 overflow handling: the six YM2612 melodic slots belong to the
+        // first six tracks that actually present an FM note.  Overflow melodic tracks use
+        // the SN76489's three tone channels instead of stealing and truncating notes.
+        // The user can still choose FM or PSG explicitly per track in the workbench.
+        auto ordinal = fmTrackOrdinal.find(sourceTrack);
+        if (ordinal == fmTrackOrdinal.end()) {
+          ordinal = fmTrackOrdinal.emplace(sourceTrack, fmTrackCount++).first;
+        }
+        if (ordinal->second >= 6 && ordinal->second <= 8) {
+          const config::GenesisPatch fallback = defaultPsgTonePatch();
+          slotNote.kind = config::GenesisVoiceKind::PsgTone;
+          slotNote.hasFm = false;
+          slotNote.psgNoise = fallback.psgNoiseControl;
+          slotNote.psgPitchOffsetCents = fallback.psgPitchOffsetCents;
+          slotNote.psgNoiseHz = fallback.psgNoiseHz;
+          slotNote.psgGain = fallback.psgGain;
+          slotNote.psgEnvActive = fallback.psgEnvActive;
+          patch.sourceChannel = fallback.sourceChannel;
+        }
+      }
+      if (slotNote.kind == config::GenesisVoiceKind::PsgTone ||
+          slotNote.kind == config::GenesisVoiceKind::PsgNoise) {
+        // THE INSTRUMENT'S VOLUME ENVELOPE SHAPES THE PSG TOO.  The converted patch's own
+        // envelope is only a fallback fitted from the sample; a track whose source
+        // instrument states an ADSR lane should have the PSG follow that envelope, which is
+        // what the user hears from the instrument on the source hardware.
+        const hub::HubAdsrLane* lane = nullptr;
+        for (const hub::HubAdsrLane& candidate : track.envelopes) {
+          if (candidate.tick > note.startTick) break;
+          lane = &candidate;
+        }
+        if (lane != nullptr && instrumentEnvelopeHasShape(*lane)) {
+          slotNote.psgEnvActive = true;
+          slotNote.psgAttackSec = static_cast<float>(std::clamp(lane->attackSeconds, 0.0, 0.5));
+          slotNote.psgDecaySec = static_cast<float>(std::clamp(lane->decaySeconds, 0.005, 1.5));
+          slotNote.psgSustainLevel =
+              static_cast<float>(std::clamp(lane->sustainLevel, 0.02, 1.0));
+          slotNote.psgSustainDecaySec =
+              static_cast<float>(std::clamp(lane->sustainDecaySeconds, 0.0, 4.0));
+          slotNote.psgReleaseSec =
+              static_cast<float>(std::clamp(lane->releaseSeconds, 0.008, 2.0));
+        }
+      }
       // Decide the internal pool and a preferred slot.
       int poolFirst = kFmFirst;
       int poolCount = kFmCount;
@@ -1590,6 +1747,15 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
               (gp.psgNoiseControl & 3u) == 3u && gp.psgNoiseHz > 0.0) {
             hasTone3Noise = true;
             break;
+          }
+        }
+        if (!hasTone3Noise) {
+          for (const AkaoBank::GenesisTrackRoute& route : impl_->bank.genesisTrackRoutes) {
+            if (!route.active || route.psgPatch.kind != config::GenesisVoiceKind::PsgNoise) continue;
+            if ((route.psgPatch.psgNoiseControl & 3u) == 3u && route.psgPatch.psgNoiseHz > 0.0) {
+              hasTone3Noise = true;
+              break;
+            }
           }
         }
         if (slotNote.kind == config::GenesisVoiceKind::PsgNoise) {

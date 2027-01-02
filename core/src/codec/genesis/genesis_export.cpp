@@ -1,5 +1,7 @@
 #include "akseq/codec/genesis/genesis_export.h"
 
+#include "akseq/play/lfo_forms.h"
+
 #include "akseq/config/fm_patch.h"
 #include "akseq/play/psx_envelope_law.h"
 
@@ -133,6 +135,24 @@ int psgAttenuation(double gain) noexcept {
   return std::clamp(static_cast<int>(std::lround(db / 2.0)), 0, 15);
 }
 
+bool instrumentEnvelopeHasShape(const hub::HubAdsrLane& lane) noexcept {
+  return lane.decaySeconds > 0.001 || lane.sustainLevel < 0.99 ||
+         lane.sustainDecaySeconds > 0.001 || lane.attackSeconds > 0.005 ||
+         lane.releaseSeconds > 0.02;
+}
+
+bool isGenesisSourceDriver(const std::string& id) noexcept {
+  return id == "genesis" || id == "segacd" || id == "genesis32x" || id == "segacd32x";
+}
+
+// YM2612 channel pan is a hard L/R enable pair.  Keep a slightly panned instrument
+// centred; commit to one side only when the pan or panbrello excursion reaches 90%.
+std::uint8_t fmStereoBitsForPan(double pan) noexcept {
+  if (pan <= -0.9) return 0x80u;  // left only
+  if (pan >= 0.9) return 0x40u;   // right only
+  return 0xC0u;                   // both channels (centre)
+}
+
 struct OutNote {
   std::size_t trackIndex = 0;
   std::int32_t startTick = 0;
@@ -244,7 +264,7 @@ class VgmBody {
 };
 
 void emitPatch(VgmBody& body, std::uint64_t sample, int channel, const config::FmPatch& patch,
-               double velocityGain) {
+               std::uint8_t stereo) {
   static constexpr std::array<unsigned, 4> kSlotToLogical{{0, 2, 1, 3}};
   const std::uint8_t port = static_cast<std::uint8_t>(channel / 3);
   const std::uint8_t local = static_cast<std::uint8_t>(channel % 3);
@@ -270,7 +290,6 @@ void emitPatch(VgmBody& body, std::uint64_t sample, int channel, const config::F
   }
   body.addYm(sample, 0, port, static_cast<std::uint8_t>(0xB0 + local),
              static_cast<std::uint8_t>(((patch.feedback & 7u) << 3) | (patch.algorithm & 7u)));
-  const std::uint8_t stereo = velocityGain >= 0.75 ? 0xC0u : velocityGain >= 0.35 ? 0x80u : 0x40u;
   body.addYm(sample, 0, port, static_cast<std::uint8_t>(0xB4 + local),
              static_cast<std::uint8_t>(stereo | ((patch.ams & 3u) << 4) | (patch.pms & 7u)));
   std::uint16_t fnum = 0;
@@ -282,8 +301,8 @@ void emitPatch(VgmBody& body, std::uint64_t sample, int channel, const config::F
 }
 
 void emitPatchAndNote(VgmBody& body, std::uint64_t sample, int channel, const config::FmPatch& patch,
-                      double pitch, double velocityGain, bool noteOn) {
-  emitPatch(body, sample, channel, patch, velocityGain);
+                      double pitch, std::uint8_t stereo, bool noteOn) {
+  emitPatch(body, sample, channel, patch, stereo);
   const std::uint8_t port = static_cast<std::uint8_t>(channel / 3);
   const std::uint8_t local = static_cast<std::uint8_t>(channel % 3);
   std::uint16_t fnum = 0;
@@ -337,8 +356,38 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
                      [](const hub::HubControlPoint& a, const hub::HubControlPoint& b) { return a.tick < b.tick; });
   }
 
+  // Pan at a VGM sample position, including the track's pan-LFO (panbrello).  The base
+  // pan is the value in force at the note onset; the LFO starts at its lane point.
+  const auto panAtSample = [&](std::size_t trackIndex, std::uint64_t sample, double basePan) {
+    double pan = basePan;
+    if (trackIndex >= plan.tracks.size()) return std::clamp(pan, -1.0, 1.0);
+    const hub::HubPanLfo* active = nullptr;
+    for (const hub::HubPanLfo& point : plan.tracks[trackIndex].panLfos) {
+      if (tempo.sampleAt(point.tick) > sample) break;
+      active = &point;
+    }
+    if (active != nullptr && active->rateHz > 0.0 && active->depth > 0.0) {
+      const std::uint64_t start = tempo.sampleAt(active->tick);
+      const double seconds =
+          sample >= start ? static_cast<double>(sample - start) / 44100.0 : 0.0;
+      double wave = 0.0;
+      const play::LfoForm* form = play::lfoForm(static_cast<unsigned>(active->shape));
+      if (form != nullptr && form->count > 3 && form->count - 3 > form->loopStart) {
+        const double loopLength = static_cast<double>(form->count - 3 - form->loopStart);
+        const double phase = std::min(seconds * active->rateHz * loopLength, 4.0e9);
+        wave = static_cast<double>(form->value(static_cast<std::uint32_t>(phase))) / 32768.0;
+      } else {
+        wave = std::sin(2.0 * 3.14159265358979323846 * active->rateHz * seconds);
+      }
+      pan += active->depth * wave;
+    }
+    return std::clamp(pan, -1.0, 1.0);
+  };
+
   std::vector<OutNote> notes;
   std::vector<std::string> skippedKinds;
+  std::map<int, int> fmTrackOrdinal;
+  int fmTrackCount = 0;
   for (std::size_t trackIndex = 0; trackIndex < plan.tracks.size(); ++trackIndex) {
     const play::ScheduleTrack& track = plan.tracks[trackIndex];
     for (const play::ScheduleNote& note : track.notes) {
@@ -463,6 +512,77 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
             out.kind = config::GenesisVoiceKind::Fm;
             break;
           }
+        }
+      }
+      // Explicit per-track routing (the workbench's "push this track to PSG") wins
+      // over the row's own converted patch kind.  Auto mode leaves the row in charge,
+      // except that a converted non-Genesis song routes its overflow melodic tracks
+      // onto the three PSG tone channels instead of truncating notes in the 6-voice
+      // YM2612 melodic pool.
+      bool routed = false;
+      if (trackIndex < bank.genesisTrackRoutes.size()) {
+        const play::AkaoBank::GenesisTrackRoute& route = bank.genesisTrackRoutes[trackIndex];
+        if (route.active) {
+          routed = true;
+          if (route.kind == config::GenesisVoiceKind::Fm ||
+              route.kind == config::GenesisVoiceKind::BakedFm) {
+            out.kind = config::GenesisVoiceKind::Fm;
+            if (!out.hasFm) {
+              out.fm = defaultFmPatch();
+              out.hasFm = true;
+            }
+          } else if (route.kind == config::GenesisVoiceKind::PsgTone ||
+                     route.kind == config::GenesisVoiceKind::PsgNoise) {
+            const config::GenesisPatch& gp = route.psgPatch;
+            out.kind = route.kind;
+            out.hasFm = false;
+            out.noiseControl = gp.psgNoiseControl;
+            out.psgPitchOffsetCents = gp.psgPitchOffsetCents;
+            out.psgNoiseHz = gp.psgNoiseHz;
+            out.psgGain = gp.psgGain;
+            out.psgEnvActive = gp.psgEnvActive;
+            out.psgAttackSec = gp.psgAttackSec;
+            out.psgDecaySec = gp.psgDecaySec;
+            out.psgSustainLevel = gp.psgSustainLevel;
+            out.psgSustainDecaySec = gp.psgSustainDecaySec;
+            out.psgReleaseSec = gp.psgReleaseSec;
+          }
+        }
+      }
+      if (!routed && !isGenesisSourceDriver(plan.sourceDriver) && !out.percussion &&
+          out.kind == config::GenesisVoiceKind::Fm) {
+        auto ordinal = fmTrackOrdinal.find(static_cast<int>(trackIndex));
+        if (ordinal == fmTrackOrdinal.end()) {
+          ordinal = fmTrackOrdinal.emplace(static_cast<int>(trackIndex), fmTrackCount++).first;
+        }
+        if (ordinal->second >= 6 && ordinal->second <= 8) {
+          out.kind = config::GenesisVoiceKind::PsgTone;
+          out.hasFm = false;
+          out.noiseControl = 0;
+          out.psgPitchOffsetCents = 0;
+          out.psgNoiseHz = 0.0;
+          out.psgGain = 0.7;
+          out.psgEnvActive = false;
+        }
+      }
+      if (out.kind == config::GenesisVoiceKind::PsgTone ||
+          out.kind == config::GenesisVoiceKind::PsgNoise) {
+        const play::ScheduleTrack& sourceTrack = plan.tracks[trackIndex];
+        const hub::HubAdsrLane* lane = nullptr;
+        for (const hub::HubAdsrLane& candidate : sourceTrack.envelopes) {
+          if (candidate.tick > note.startTick) break;
+          lane = &candidate;
+        }
+        if (lane != nullptr && instrumentEnvelopeHasShape(*lane)) {
+          out.psgEnvActive = true;
+          out.psgAttackSec = static_cast<float>(std::clamp(lane->attackSeconds, 0.0, 0.5));
+          out.psgDecaySec = static_cast<float>(std::clamp(lane->decaySeconds, 0.005, 1.5));
+          out.psgSustainLevel =
+              static_cast<float>(std::clamp(lane->sustainLevel, 0.02, 1.0));
+          out.psgSustainDecaySec =
+              static_cast<float>(std::clamp(lane->sustainDecaySeconds, 0.0, 4.0));
+          out.psgReleaseSec =
+              static_cast<float>(std::clamp(lane->releaseSeconds, 0.008, 2.0));
         }
       }
       if (out.kind != config::GenesisVoiceKind::Fm &&
@@ -1008,7 +1128,26 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
         }
       }
       if (effective > 0.0001) {
-        emitPatchAndNote(body, note.startSample, note.voice, patch, note.pitch, effective, true);
+        const double panStart = panAtSample(note.trackIndex, note.startSample, gain.pan);
+        const std::uint8_t stereoStart = fmStereoBitsForPan(panStart);
+        emitPatchAndNote(body, note.startSample, note.voice, patch, note.pitch, stereoStart, true);
+        if (note.trackIndex < plan.tracks.size() &&
+            !plan.tracks[note.trackIndex].panLfos.empty()) {
+          const std::uint8_t port = static_cast<std::uint8_t>(note.voice / 3);
+          const std::uint8_t local = static_cast<std::uint8_t>(note.voice % 3);
+          const std::uint8_t lfoBits = static_cast<std::uint8_t>(
+              ((note.fm.ams & 3u) << 4) | (note.fm.pms & 7u));
+          std::uint8_t lastStereo = stereoStart;
+          for (std::uint64_t at = note.startSample + 735; at < note.endSample; at += 735) {
+            const std::uint8_t bits =
+                fmStereoBitsForPan(panAtSample(note.trackIndex, at, gain.pan));
+            if (bits != lastStereo) {
+              body.addYm(at, 1, port, static_cast<std::uint8_t>(0xB4 + local),
+                         static_cast<std::uint8_t>(bits | lfoBits));
+              lastStereo = bits;
+            }
+          }
+        }
         if (!patch.morphFrames.empty()) {
           static constexpr std::array<unsigned, 4> kSlotToLogical{{0, 2, 1, 3}};
           static constexpr std::array<unsigned, 8> kCarrierMasks{{0x8, 0x8, 0x8, 0x8, 0xA, 0xE, 0xE, 0xF}};
@@ -1109,7 +1248,29 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
         const int period = std::clamp(static_cast<int>(std::lround(kPsgClock / (32.0 * hz))), 1, 1023);
         emitPsgTone(body, note.startSample, note.voice, static_cast<std::uint16_t>(period));
       }
-      if (note.psgEnvActive && note.voice >= 0 && note.voice < 4) {
+      bool psgEnvOn = note.psgEnvActive;
+      float psgAtk = note.psgAttackSec;
+      float psgDec = note.psgDecaySec;
+      float psgSus = note.psgSustainLevel;
+      float psgSusDec = note.psgSustainDecaySec;
+      float psgRel = note.psgReleaseSec;
+      if (note.trackIndex < plan.tracks.size()) {
+        const hub::HubAdsrLane* lane = nullptr;
+        for (const hub::HubAdsrLane& candidate : plan.tracks[note.trackIndex].envelopes) {
+          if (candidate.tick > note.startTick) break;
+          lane = &candidate;
+        }
+        if (lane != nullptr && instrumentEnvelopeHasShape(*lane)) {
+          psgEnvOn = true;
+          psgAtk = static_cast<float>(std::clamp(lane->attackSeconds, 0.0, 0.5));
+          psgDec = static_cast<float>(std::clamp(lane->decaySeconds, 0.005, 1.5));
+          psgSus = static_cast<float>(std::clamp(lane->sustainLevel, 0.02, 1.0));
+          psgSusDec =
+              static_cast<float>(std::clamp(lane->sustainDecaySeconds, 0.0, 4.0));
+          psgRel = static_cast<float>(std::clamp(lane->releaseSeconds, 0.008, 2.0));
+        }
+      }
+      if (psgEnvOn && note.voice >= 0 && note.voice < 4) {
         constexpr std::uint64_t kTickSamples = 735;  // 60 Hz envelope stepping at 44.1 kHz
         const double dtSec = static_cast<double>(kTickSamples) / 44100.0;
         const auto& starts = psgStartTimes[static_cast<std::size_t>(note.voice)];
@@ -1117,31 +1278,31 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
         const std::uint64_t nextLimit =
             nextIt != starts.end() ? *nextIt : std::numeric_limits<std::uint64_t>::max();
         const std::uint64_t relSamples = static_cast<std::uint64_t>(
-            std::min<double>(44100.0 * 2.0, std::ceil(std::max(0.01, static_cast<double>(note.psgReleaseSec)) * 44100.0)));
+            std::min<double>(44100.0 * 2.0, std::ceil(std::max(0.01, static_cast<double>(psgRel)) * 44100.0)));
         const std::uint64_t endLimit = std::min(nextLimit, note.endSample + relSamples);
-        const double susLvl = std::clamp(static_cast<double>(note.psgSustainLevel), 0.0, 1.0);
+        const double susLvl = std::clamp(static_cast<double>(psgSus), 0.0, 1.0);
         int stage = 0;
         double envGain = 1.0;
         double atkInc = 1.0;
-        if (note.psgAttackSec > 0.002f) {
+        if (psgAtk > 0.002f) {
           stage = 0;
           envGain = 0.0;
-          atkInc = dtSec / std::max(0.002, static_cast<double>(note.psgAttackSec));
-        } else if (susLvl < 0.99 && note.psgDecaySec > 0.002f) {
+          atkInc = dtSec / std::max(0.002, static_cast<double>(psgAtk));
+        } else if (susLvl < 0.99 && psgDec > 0.002f) {
           stage = 1;
           envGain = 1.0;
         } else {
           stage = 2;
           envGain = susLvl < 0.99 ? susLvl : 1.0;
         }
-        const double decMul = note.psgDecaySec > 0.0005f
-                                  ? std::exp(-6.907755 * dtSec / static_cast<double>(note.psgDecaySec))
+        const double decMul = psgDec > 0.0005f
+                                  ? std::exp(-6.907755 * dtSec / static_cast<double>(psgDec))
                                   : 0.0;
-        const double susMul = note.psgSustainDecaySec > 0.001f
-                                  ? std::exp(-6.907755 * dtSec / static_cast<double>(note.psgSustainDecaySec))
+        const double susMul = psgSusDec > 0.001f
+                                  ? std::exp(-6.907755 * dtSec / static_cast<double>(psgSusDec))
                                   : 1.0;
         const double relMul = std::exp(-6.907755 * dtSec /
-                                       std::max(0.005, static_cast<double>(note.psgReleaseSec)));
+                                       std::max(0.005, static_cast<double>(psgRel)));
         int lastAtten = -1;
         for (std::uint64_t t = note.startSample; t < endLimit; t += kTickSamples) {
           if (t >= note.endSample) stage = 3;

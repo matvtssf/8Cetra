@@ -51,7 +51,8 @@ namespace {
 // Version-1 and version-2 project files continue to load cleanly with embedSamples defaulted to true.
 // v4: YM2612 FM patches and Genesis family bank material (docs/250).
 // v5: absolute, fractional source-driver pitch bends (SoR's pitch-register trajectory).
-constexpr std::uint32_t kProjectVersion = 5;
+// v6: per-track Genesis chip routing (the Sample-to-FM workbench's PSG/FM routing).
+constexpr std::uint32_t kProjectVersion = 6;
 constexpr std::size_t kMaxChunkCount = 32;
 constexpr std::size_t kMaxStringBytes = 1u << 24;
 constexpr std::uint64_t kMaxChunkBytes = 1ull << 31;
@@ -740,6 +741,25 @@ void writeBank(Writer& out, const play::AkaoBank& bank, std::uint32_t version) {
       out.i32(pcm.rootKey);
       out.i32(pcm.tuneCents);
     }
+    if (version >= 6) {
+      out.u32(static_cast<std::uint32_t>(bank.genesisTrackRoutes.size()));
+      for (const play::AkaoBank::GenesisTrackRoute& route : bank.genesisTrackRoutes) {
+        out.b(route.active);
+        out.u8(static_cast<std::uint8_t>(route.kind));
+        out.u8(route.psgPatch.psgNoiseControl);
+        out.u8(route.psgPatch.psgEnvelope);
+        out.i32(route.psgPatch.sourceChannel);
+        out.i32(route.psgPatch.psgPitchOffsetCents);
+        out.f64(route.psgPatch.psgNoiseHz);
+        out.f64(route.psgPatch.psgGain);
+        out.b(route.psgPatch.psgEnvActive);
+        out.f64(route.psgPatch.psgAttackSec);
+        out.f64(route.psgPatch.psgDecaySec);
+        out.f64(route.psgPatch.psgSustainLevel);
+        out.f64(route.psgPatch.psgSustainDecaySec);
+        out.f64(route.psgPatch.psgReleaseSec);
+      }
+    }
   }
 }
 
@@ -937,6 +957,36 @@ bool readBank(Reader& in, play::AkaoBank& bank, std::uint32_t version) {
       pcm.rootKey = in.i32();
       pcm.tuneCents = in.i32();
       if (!in.ok) return false;
+    }
+    if (version >= 6) {
+      const std::uint32_t routeCount = in.u32();
+      if (!in.ok || routeCount > 1000000) {
+        in.ok = false;
+        in.error = "Malformed project: implausible Genesis track route count";
+        return false;
+      }
+      bank.genesisTrackRoutes.resize(routeCount);
+      for (play::AkaoBank::GenesisTrackRoute& route : bank.genesisTrackRoutes) {
+        route.active = in.b();
+        const std::uint8_t kind = in.u8();
+        route.kind = kind <= static_cast<std::uint8_t>(config::GenesisVoiceKind::Dac)
+                         ? static_cast<config::GenesisVoiceKind>(kind)
+                         : config::GenesisVoiceKind::Fm;
+        route.psgPatch.kind = route.kind;
+        route.psgPatch.psgNoiseControl = in.u8();
+        route.psgPatch.psgEnvelope = in.u8();
+        route.psgPatch.sourceChannel = in.i32();
+        route.psgPatch.psgPitchOffsetCents = in.i32();
+        route.psgPatch.psgNoiseHz = in.f64();
+        route.psgPatch.psgGain = in.f64();
+        route.psgPatch.psgEnvActive = in.b();
+        route.psgPatch.psgAttackSec = static_cast<float>(in.f64());
+        route.psgPatch.psgDecaySec = static_cast<float>(in.f64());
+        route.psgPatch.psgSustainLevel = static_cast<float>(in.f64());
+        route.psgPatch.psgSustainDecaySec = static_cast<float>(in.f64());
+        route.psgPatch.psgReleaseSec = static_cast<float>(in.f64());
+        if (!in.ok) return false;
+      }
     }
   }
   return in.ok;

@@ -2956,6 +2956,15 @@ target_compile_definitions(sample_to_fm PRIVATE "AKSEQ_SONIC_DIR=\"${CMAKE_SOURC
 add_test(NAME sample_to_fm COMMAND sample_to_fm)
 set_tests_properties(sample_to_fm PROPERTIES TIMEOUT 120)
 
+# Samples-to-FM / Genesis routing regressions: one-shot DAC loop policy, 8-track
+# FM+PSG allocation without dropped notes, explicit track routing, PSG instrument
+# envelope, and the 90% YM2612 hard-pan threshold.
+add_executable(genesis_routing genesis_routing.cpp)
+target_link_libraries(genesis_routing PRIVATE akseq_core)
+target_compile_options(genesis_routing PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive- /utf-8,-Wall -Wextra -Wpedantic>)
+add_test(NAME genesis_routing COMMAND genesis_routing)
+set_tests_properties(genesis_routing PROPERTIES TIMEOUT 120)
+
 add_executable(bank_instrument_model bank_instrument_model.cpp)
 target_link_libraries(bank_instrument_model PRIVATE akseq_core)
 target_compile_options(bank_instrument_model PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive- /utf-8,-Wall -Wextra -Wpedantic>)

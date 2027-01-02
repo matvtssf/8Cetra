@@ -363,6 +363,18 @@ struct AkaoBank {
   // CDA or streamed audio), carries the FM patch when there is one, and names the source
   // channel for the VU strip.  Empty for every bank that is not Genesis-family.
   std::vector<config::GenesisPatch> genesisPatches;
+  // PER-TRACK GENESIS VOICE ROUTING, parallel to the session's hub/schedule tracks.
+  // Empty, or an entry with `active == false`, leaves the row's own `genesisPatches` kind
+  // in charge.  An active entry lets the user push a whole track onto a different chip
+  // (most importantly onto the PSG when a sample-based song has more than the six YM2612
+  // melodic tracks).  A forced PSG entry carries the patch converted from that track's
+  // own source row, so it does not change the patch other tracks sharing the row use.
+  struct GenesisTrackRoute {
+    bool active = false;
+    config::GenesisVoiceKind kind = config::GenesisVoiceKind::Fm;
+    config::GenesisPatch psgPatch{};
+  };
+  std::vector<GenesisTrackRoute> genesisTrackRoutes;
 
   // WHICH ARTICULATION A `ProgramChange` SELECTS, when the FF7 rule (`program % articulationCount()`)
   // is not the right one. Empty for every bank read out of a PSF image: the FF7 driver's own table IS

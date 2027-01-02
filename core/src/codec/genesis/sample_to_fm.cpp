@@ -567,16 +567,21 @@ EnvelopeFeatures measureEnvelope(const std::vector<float>& target, double sample
   }
   if (peak <= 1.0e-6) return f;
   // The envelope starts at the sample onset, so the useful "attack" is the
-  // time to reach 90% of the first peak (a sample is normally already past
-  // the silent pre-attack that an FM key-on has to create).
+  // time to reach 90% of the first peak.  Measure it on a fine onset grid:
+  // a 64-point envelope over the whole analysed sample can only resolve the
+  // attack to ~13 ms, which is coarser than many FM attacks and made short
+  // plucks fit with the wrong rate.
+  const std::vector<float> fineEnv = envelopeOf(target, 256);
+  float finePeak = 0.0f;
+  for (float v : fineEnv) finePeak = std::max(finePeak, v);
   int reached = 0;
-  while (reached < static_cast<int>(env.size()) &&
-         env[static_cast<std::size_t>(reached)] < 0.9f * peak) {
+  while (reached < static_cast<int>(fineEnv.size()) &&
+         fineEnv[static_cast<std::size_t>(reached)] < 0.9f * finePeak) {
     ++reached;
   }
   f.attackSeconds = std::clamp(static_cast<double>(reached + 1) * seconds /
-                                   static_cast<double>(env.size()),
-                               0.001, 0.25);
+                                   static_cast<double>(std::max<std::size_t>(1, fineEnv.size())),
+                               0.0005, 0.50);
   const int tailStart = static_cast<int>(env.size()) * 3 / 4;
   double tail = 0.0;
   int tailCount = 0;
@@ -610,7 +615,9 @@ EnvelopeFeatures measureEnvelope(const std::vector<float>& target, double sample
 int nearestAttackRate(double seconds, int keyCode) {
   int bestRate = 31;
   double bestError = std::numeric_limits<double>::max();
-  for (int r = 16; r <= 31; ++r) {
+  // The whole YM2612 attack-rate range: slow sample attacks need rates below
+  // 16, and restricting the search there forced every slow swell to start fast.
+  for (int r = 0; r <= 31; ++r) {
     const double t = chip::ym2612::attackSeconds(r, keyCode, 0);
     // Rate 31 is immediate in the renderer; treat it as a tiny attack.
     const double adjusted = (r == 31) ? 0.0005 : t;
@@ -1158,8 +1165,18 @@ Score scoreSignals(const TargetFeatures& target, const std::vector<float>& candi
   const std::vector<float> envA = envelopeOf(a, kEnvelopePoints);
   const std::vector<float> envB = envelopeOf(b, kEnvelopePoints);
   score.envelope = envelopeSimilarity(envA, envB, kEnvelopePoints);
-  const int attackPoints = std::max(3, kEnvelopePoints / 5);
-  score.attack = envelopeSimilarity(envA, envB, attackPoints);
+  // Attack accuracy is scored on a fine onset envelope (about 1.5 ms per point
+  // on a 0.36 s evaluation): the old four-point envelope over the whole clip
+  // could not distinguish a 5 ms pluck from a 40 ms swell.
+  const std::vector<float> envFineA = envelopeOf(a, 96);
+  const std::vector<float> envFineB = envelopeOf(b, 96);
+  const double attackWindowSeconds =
+      std::clamp(target.envelopeFeatures.attackSeconds * 2.5, 0.03, 0.25);
+  const int attackPoints = std::clamp(
+      static_cast<int>(std::ceil(attackWindowSeconds * kAnalysisRate /
+                                 static_cast<double>(std::max<std::size_t>(1, n)) * 96.0)),
+      4, 96);
+  score.attack = envelopeSimilarity(envFineA, envFineB, attackPoints);
   const std::size_t bodyStart = n >= 2048 ? std::min(n - 2048, n / 5) : 0;
   const std::size_t bodyLen = std::min<std::size_t>(2048, n - bodyStart);
   constexpr int kScoreHarmonics = 24;
@@ -1746,11 +1763,15 @@ SampleToFmDacResult convertSampleToYmDac(const SampleToFmSource& source, const S
   }
   r.peak = signalPeak(converted);
   r.rms = signalRms(converted);
-  const bool wantLoop = options.dacLoop;
-  const std::uint32_t srcStart = options.dacLoop && options.dacLoopStart != 0
+  // A DAC row is one-shot unless its SOURCE sample actually carries a loop.  The batch
+  // path used to borrow the selected row's Loop checkbox for every job, which made a
+  // non-looping drum follow whatever row happened to be selected before "Auto Convert
+  // All".  Requiring source.looped here keeps that policy at the conversion boundary too.
+  const bool wantLoop = options.dacLoop && source.looped;
+  const std::uint32_t srcStart = wantLoop && options.dacLoopStart != 0
                                      ? options.dacLoopStart
                                      : source.loopStart;
-  const std::uint32_t srcEnd = options.dacLoop && options.dacLoopEnd != 0
+  const std::uint32_t srcEnd = wantLoop && options.dacLoopEnd != 0
                                    ? options.dacLoopEnd
                                    : (source.loopEnd != 0 ? source.loopEnd : static_cast<std::uint32_t>(source.pcm.size()));
   if (wantLoop) {
@@ -2185,6 +2206,22 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
           bestPatch = trial;
         }
       }
+      // Feedback is part of the cadence, not only the steady-state timbre: it
+      // sharpens the attack and shortens the audible decay on algorithms where
+      // operator 1 feeds back.  Sweep all eight values against the time-domain
+      // score after the envelope templates have been chosen.
+      if (options.fitFeedback) {
+        for (int fb = 0; fb < 8; ++fb) {
+          if (fb == bestPatch.feedback) continue;
+          config::FmPatch trial = bestPatch;
+          trial.feedback = static_cast<std::uint8_t>(fb);
+          const Score s = evaluator.evaluate(trial);
+          if (s.total > bestScore.total + 1.0e-6) {
+            bestScore = s;
+            bestPatch = trial;
+          }
+        }
+      }
       // Coordinate polish on modulator TL/DR/SL and carrier AR/DR/SL.
       for (int op = 0; op < 4; ++op) {
         const bool carrier = (carriers & (1u << op)) != 0u;
@@ -2202,7 +2239,7 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
               bestPatch = trial;
             }
           }
-          for (int dr : {0, 6, 12, 18, 24}) {
+          for (int dr : {0, 2, 4, 8, 12, 16, 20, 24, 28, 31}) {
             config::FmPatch trial = bestPatch;
             trial.operators[static_cast<std::size_t>(op)].decayRate = static_cast<std::uint8_t>(dr);
             const Score s = evaluator.evaluate(trial);
@@ -2211,7 +2248,7 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
               bestPatch = trial;
             }
           }
-          for (int sl : {0, 2, 4, 7, 10}) {
+          for (int sl : {0, 2, 4, 7, 10, 12, 15}) {
             config::FmPatch trial = bestPatch;
             trial.operators[static_cast<std::size_t>(op)].sustainLevel = static_cast<std::uint8_t>(sl);
             const Score s = evaluator.evaluate(trial);
@@ -2220,8 +2257,40 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
               bestPatch = trial;
             }
           }
+          // Modulator ADSR: let attack, sustain decay and release try to match
+          // the sample's attack/decay cadence too, not just its total level.
+          for (int ar : {0, 4, 8, 12, 16, 20, 24, 28, 31}) {
+            config::FmPatch trial = bestPatch;
+            trial.operators[static_cast<std::size_t>(op)].attackRate =
+                static_cast<std::uint8_t>(ar);
+            const Score s = evaluator.evaluate(trial);
+            if (s.total > bestScore.total + 1.0e-6) {
+              bestScore = s;
+              bestPatch = trial;
+            }
+          }
+          for (int sr : {0, 2, 4, 8, 12, 18, 24, 31}) {
+            config::FmPatch trial = bestPatch;
+            trial.operators[static_cast<std::size_t>(op)].sustainRate =
+                static_cast<std::uint8_t>(sr);
+            const Score s = evaluator.evaluate(trial);
+            if (s.total > bestScore.total + 1.0e-6) {
+              bestScore = s;
+              bestPatch = trial;
+            }
+          }
+          for (int rr : {2, 4, 6, 8, 10, 12, 14, 15}) {
+            config::FmPatch trial = bestPatch;
+            trial.operators[static_cast<std::size_t>(op)].releaseRate =
+                static_cast<std::uint8_t>(rr);
+            const Score s = evaluator.evaluate(trial);
+            if (s.total > bestScore.total + 1.0e-6) {
+              bestScore = s;
+              bestPatch = trial;
+            }
+          }
         } else if (options.fitEnvelope) {
-          for (int ar : {14, 18, 22, 26, 29, 31}) {
+          for (int ar : {0, 4, 8, 12, 16, 20, 24, 28, 31}) {
             config::FmPatch trial = bestPatch;
             trial.operators[static_cast<std::size_t>(op)].attackRate = static_cast<std::uint8_t>(ar);
             const Score s = evaluator.evaluate(trial);
@@ -2263,6 +2332,16 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
               bestPatch = trial;
             }
           }
+          for (int rr : {2, 4, 6, 8, 10, 12, 14, 15}) {
+            config::FmPatch trial = bestPatch;
+            trial.operators[static_cast<std::size_t>(op)].releaseRate =
+                static_cast<std::uint8_t>(rr);
+            const Score s = evaluator.evaluate(trial);
+            if (s.total > bestScore.total + 1.0e-6) {
+              bestScore = s;
+              bestPatch = trial;
+            }
+          }
         }
         if (options.fitDetune) {
           if (!carrier) {
@@ -2286,6 +2365,18 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
                 bestPatch = trial;
               }
             }
+          }
+        }
+      }
+      if (options.fitFeedback) {
+        for (int fb = 0; fb < 8; ++fb) {
+          if (fb == bestPatch.feedback) continue;
+          config::FmPatch trial = bestPatch;
+          trial.feedback = static_cast<std::uint8_t>(fb);
+          const Score s = evaluator.evaluate(trial);
+          if (s.total > bestScore.total + 1.0e-6) {
+            bestScore = s;
+            bestPatch = trial;
           }
         }
       }
