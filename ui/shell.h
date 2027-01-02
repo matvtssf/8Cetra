@@ -1836,6 +1836,14 @@ class MainWindow : public QMainWindow {
   // output driver changes, and a stub that set the id alone would measure nothing. Returns the driver id that
   // ended up in force, or empty when the id is not a `Current` driver this build can run.
   [[nodiscard]] std::string setOutputDriverForCheck(const QString& driverId);
+  // THE SAMPLE-TO-FM WORKBENCH FOR A SONG WHOSE OUTPUT TARGET IS MEGA DRIVE-FAMILY.
+  // Called at the end of maybeOfferTargetLibraryMapping (driver change and visible loads) and
+  // directly by load paths that ran before the window was shown (command-line loads): the
+  // workbench is scheduled on the event loop, so a pre-show load opens it after `window.show()`.
+  // It is a no-op when the target is not a Genesis-family driver, when the source already is one,
+  // when the bank has no convertible sample rows, or during a check run that suppresses modals
+  // (unless AKSEQ_SMP2FM_UI_ACCEPT names the headless accept pass).
+  void maybeAutoOpenSampleToFmDialog();
   // THE CHANGE BUTTON'S PATH, WITH A SONG ALREADY OPEN - the order a user takes and the one
   // `setOutputDriverForCheck` cannot reach (it runs before the load, whose own `applyOutputTarget` then wins).
   // This calls `onDriverChange` and nothing else, so a check measures the real refresh: the session model
@@ -3043,6 +3051,9 @@ class MainWindow : public QMainWindow {
   bool hasLastAdaptationOptions_ = false;
   bool targetAdaptationApplied_ = false;
   bool adaptationOfferedInCurrentChange_ = false;
+  // One scheduled Sample-to-FM auto-open at a time: a load that reaches BOTH the pre-show helper
+  // and the visible mapping offer must not open two workbenches.
+  bool sampleToFmAutoOpenScheduled_ = false;
   std::string lastAdaptationModalDecision_;
   std::vector<std::string> adaptationReport_;
   static std::size_t applyProgramTransposeToSequence(akseq::codec::akao::Sequence& seq,

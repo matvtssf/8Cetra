@@ -56,7 +56,7 @@ class SampleToFmDialog : public QDialog {
   // one-row Genesis-family bank so audition uses the same GenesisRenderer voice path as the
   // song once accepted.
   struct PreviewRequest {
-    enum class Kind : std::uint8_t { Pcm = 0, FmPatch = 1 };
+    enum class Kind : std::uint8_t { Pcm = 0, FmPatch = 1, PsgPatch = 2 };
     Kind kind = Kind::Pcm;
     const std::vector<std::int16_t>* pcm = nullptr;
     unsigned sampleRate = 44100;
@@ -70,6 +70,7 @@ class SampleToFmDialog : public QDialog {
     bool hasAdsr = false;
     double holdSeconds = 1.6;
     akseq::config::FmPatch fmPatch{};
+    akseq::config::GenesisPatch psgPatch{};
   };
   using PreviewFn = std::function<void(const PreviewRequest&)>;
   using StopPreviewFn = std::function<void()>;
@@ -139,7 +140,9 @@ class SampleToFmDialog : public QDialog {
     bool hasAdsr = false;
     bool decodedFromBank = false;
     bool usedInSong = false;
-    // Per-row conversion routing: FM rebuild or DAC copy to YM DAC / Sega CD / 32X PWM.
+    bool isDrum = false;
+    bool manualRoute = false;
+    // Per-row conversion routing: FM rebuild, PSG Tone, PSG Noise (2-ch), or DAC/PCM copy.
     bool dac = false;
     akseq::codec::genesis::SampleToFmMode mode = akseq::codec::genesis::SampleToFmMode::FmRebuild;
     akseq::codec::genesis::SampleToFmDestination destination =
@@ -179,6 +182,10 @@ class SampleToFmDialog : public QDialog {
   void updateCharts();
   void updateSourceHeader();
   void refreshDacPreview();
+  void refreshPsgPreview();
+  [[nodiscard]] akseq::codec::genesis::SampleToFmMode currentMode() const;
+  void setCurrentMode(akseq::codec::genesis::SampleToFmMode mode);
+  [[nodiscard]] QString routeLabelFor(const SourceRow& row) const;
   void rebuildCandidateTable();
   void selectCandidate(int index);
   void loadPatchToControls();
@@ -219,6 +226,7 @@ class SampleToFmDialog : public QDialog {
   akseq::codec::genesis::SampleToFmResult result_{};
   akseq::codec::genesis::SampleToFmResult editedResult_{};
   akseq::codec::genesis::SampleToFmDacResult dacPreview_{};
+  akseq::codec::genesis::SampleToFmPsgResult psgPreview_{};
   std::vector<akseq::codec::genesis::SampleToFmCandidate> candidates_;
   int selectedCandidate_ = -1;
   std::vector<std::int16_t> sourceChartPcm_;
@@ -298,6 +306,8 @@ class SampleToFmDialog : public QDialog {
   QComboBox* modeCombo_ = nullptr;
   QComboBox* destinationCombo_ = nullptr;
   QComboBox* qualityCombo_ = nullptr;
+  QComboBox* psgNoiseTypeCombo_ = nullptr;
+  QLabel* psgInfoLabel_ = nullptr;
   QStackedWidget* modeOptionsStack_ = nullptr;
   QTabWidget* chartTabs_ = nullptr;
   SampleToFmChart* waveformChart_ = nullptr;

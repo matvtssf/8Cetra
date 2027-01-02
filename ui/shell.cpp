@@ -17596,36 +17596,6 @@ void MainWindow::onDriverChange(const QString& driverId) {
   if (hasSong()) {
     maybeOfferTargetLibraryMapping("driver change");
   }
-  // CONVERTING A SAMPLE-BASED SESSION TO A MEGA DRIVE-FAMILY TARGET OPENS THE
-  // SAMPLE-TO-FM WORKBENCH.  It is the conversion step: the modal turns the
-  // loaded bank's PCM rows into YM2612 FM instruments or chip-specific PCM.
-  // Do not offer it for a Genesis-family source (switching between MD, Sega CD
-  // and 32X is a chip change, not a sample-to-FM conversion), while a check run
-  // is active, or when the bank has no convertible sample rows.
-  const bool genesisFamilyTarget =
-      currentDriverId_ == "genesis" || currentDriverId_ == "segacd" ||
-      currentDriverId_ == "genesis32x" || currentDriverId_ == "segacd32x";
-  const bool genesisFamilySource =
-      driverId_ == "genesis" || driverId_ == "segacd" || driverId_ == "genesis32x" ||
-      driverId_ == "segacd32x";
-  const bool sampleToFmAutoTrigger =
-      !suppressModals_ || qEnvironmentVariableIsSet("AKSEQ_SMP2FM_UI_ACCEPT");
-  if (hasSong() && sampleToFmAutoTrigger && genesisFamilyTarget && !genesisFamilySource) {
-    const akseq::play::AkaoBank* sourceBank =
-        (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_.get()
-                                                                      : playback_.bank();
-    const std::span<const std::uint8_t> sourceImage =
-        !sourceSpcBytes_.empty() ? std::span<const std::uint8_t>(sourceSpcBytes_)
-                                 : std::span<const std::uint8_t>(flattened_);
-    if (sourceBank != nullptr &&
-        akseq::codec::genesis::sampleToFmSourceCount(*sourceBank, sourceImage) > 0) {
-      QTimer::singleShot(0, this, [this]() {
-        if ((!suppressModals_ || qEnvironmentVariableIsSet("AKSEQ_SMP2FM_UI_ACCEPT")) && hasSong()) {
-          openSampleToFmDialog();
-        }
-      });
-    }
-  }
   // A RUNNING PREVIEW FOLLOWS A MANUAL DRIVER CHANGE, IN PLACE. The user: "when I'm previewing an FF7 song and
   // then change the music system driver manually, I expect the sound system output to change and the reverb to
   // turn into echo ... the settings FF5 uses ... the settings FF4 uses". Rebuilding the sandbox here is what
@@ -30172,6 +30142,8 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   // skips a same-system load and the Impulse Tracker exception and records its decision for the reports.
   if (isVisible()) {
     maybeOfferTargetLibraryMapping("n64 load", /*legacyImportAlreadyMapped=*/false);
+  } else {
+    maybeAutoOpenSampleToFmDialog();
   }
   // THE PANE IS KEPT CURRENT, BUT THE LOAD NO LONGER JUMPS TO IT (user report 2026-11-11: "when an n64
   // rom or song is loaded, it loads the full song list there AND the open preview"). The rail switch was
@@ -30699,6 +30671,8 @@ bool MainWindow::openIsoSongImpl(akseq::collection::SongKind kind, int sourceInd
   // returns before `openSong`'s tail ever runs; before this round it offered nothing).
   if (isVisible()) {
     maybeOfferTargetLibraryMapping("iso load", /*legacyImportAlreadyMapped=*/false);
+  } else {
+    maybeAutoOpenSampleToFmDialog();
   }
   if (kind == akseq::collection::SongKind::Music && !isoDiscPath_.empty()) {
     recordRecentSong({"iso", sourceIndex, akseq::ui::pathUtf8(isoDiscPath_), currentSongLabel()});
@@ -31011,8 +30985,12 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // mapping ask happens once, here, after that open has put its target in force and loaded playback. It is
   // deferred while the window is not on screen (a command-line load), exactly like the PSF tail.
   const auto finish = [this](bool ok) {
-    if (ok && isVisible()) {
-      maybeOfferTargetLibraryMapping("spc load", /*legacyImportAlreadyMapped=*/true);
+    if (ok) {
+      if (isVisible()) {
+        maybeOfferTargetLibraryMapping("spc load", /*legacyImportAlreadyMapped=*/true);
+      } else {
+        maybeAutoOpenSampleToFmDialog();
+      }
     }
     return ok;
   };
@@ -33542,6 +33520,8 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
   // rule). The NES mapper's own modal answers only an ff7 target; every other target is the generic one.
   if (isVisible()) {
     maybeOfferTargetLibraryMapping("nes load", /*legacyImportAlreadyMapped=*/true);
+  } else {
+    maybeAutoOpenSampleToFmDialog();
   }
   if (!romPath_.empty()) {
     recordRecentSong({"nes", songIndex, akseq::ui::pathUtf8(romPath_), currentSongLabel()});
@@ -35158,6 +35138,8 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
   refreshFromModel();
   if (isVisible()) {
     maybeOfferTargetLibraryMapping("snes rom load", /*legacyImportAlreadyMapped=*/true);
+  } else {
+    maybeAutoOpenSampleToFmDialog();
   }
   // THE RECENT-SONG RECORD IS THE WRAPPER'S (`openSnesSong`): this tail is reached only by the FF4/FF6/CT
   // paths, and the six synthesised-image families return earlier. See the comment on the wrapper.
@@ -38376,10 +38358,13 @@ void MainWindow::openSampleToFmDialog() {
           return;
         }
         akseq::codec::genesis::SampleToFmAuditionRequest audition;
-        audition.kind =
-            request.kind == akseq::ui::SampleToFmDialog::PreviewRequest::Kind::FmPatch
-                ? akseq::codec::genesis::SampleToFmAuditionRequest::Kind::FmPatch
-                : akseq::codec::genesis::SampleToFmAuditionRequest::Kind::Pcm;
+        if (request.kind == akseq::ui::SampleToFmDialog::PreviewRequest::Kind::FmPatch) {
+          audition.kind = akseq::codec::genesis::SampleToFmAuditionRequest::Kind::FmPatch;
+        } else if (request.kind == akseq::ui::SampleToFmDialog::PreviewRequest::Kind::PsgPatch) {
+          audition.kind = akseq::codec::genesis::SampleToFmAuditionRequest::Kind::PsgPatch;
+        } else {
+          audition.kind = akseq::codec::genesis::SampleToFmAuditionRequest::Kind::Pcm;
+        }
         if (request.pcm != nullptr) audition.pcm = *request.pcm;
         audition.sampleRate = request.sampleRate;
         audition.key = request.key;
@@ -38391,6 +38376,7 @@ void MainWindow::openSampleToFmDialog() {
         audition.adsrFields = request.adsrFields;
         audition.hasAdsr = request.hasAdsr;
         audition.fmPatch = request.fmPatch;
+        audition.psgPatch = request.psgPatch;
         auto oneBank = std::make_shared<akseq::play::AkaoBank>(
             akseq::codec::genesis::makeSampleToFmAuditionBank(audition));
         playback_.playAuditionGenesisTimed(oneBank, request.key, request.holdSeconds, 0.55);
@@ -39039,6 +39025,42 @@ void MainWindow::maybeOfferTargetLibraryMapping(const char* reason, bool legacyI
   if (!adaptationOfferedInCurrentChange_) {
     maybeOfferTargetAdaptation(reason);
   }
+  maybeAutoOpenSampleToFmDialog();
+}
+
+// CONVERTING A SAMPLE-BASED SESSION TO A MEGA DRIVE-FAMILY TARGET OPENS THE SAMPLE-TO-FM
+// WORKBENCH — on a driver change, when opening a song while a Sega Genesis-family output
+// driver is already selected, and for a load that ran before the window was shown (the
+// command-line route), where `maybeOfferTargetLibraryMapping` is deliberately not called.
+// The open is scheduled on the event loop so a pre-show load still appears after `window.show()`.
+void MainWindow::maybeAutoOpenSampleToFmDialog() {
+  if (sampleToFmAutoOpenScheduled_) return;
+  const bool genesisFamilyTarget =
+      currentDriverId_ == "genesis" || currentDriverId_ == "segacd" ||
+      currentDriverId_ == "genesis32x" || currentDriverId_ == "segacd32x";
+  const bool genesisFamilySource =
+      driverId_ == "genesis" || driverId_ == "segacd" || driverId_ == "genesis32x" ||
+      driverId_ == "segacd32x";
+  const bool sampleToFmAutoTrigger =
+      !suppressModals_ || qEnvironmentVariableIsSet("AKSEQ_SMP2FM_UI_ACCEPT");
+  if (!hasSong() || !sampleToFmAutoTrigger || !genesisFamilyTarget || genesisFamilySource) return;
+  const akseq::play::AkaoBank* sourceBank =
+      (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_.get()
+                                                                    : playback_.bank();
+  const std::span<const std::uint8_t> sourceImage =
+      !sourceSpcBytes_.empty() ? std::span<const std::uint8_t>(sourceSpcBytes_)
+                               : std::span<const std::uint8_t>(flattened_);
+  if (sourceBank == nullptr ||
+      akseq::codec::genesis::sampleToFmSourceCount(*sourceBank, sourceImage) == 0) {
+    return;
+  }
+  sampleToFmAutoOpenScheduled_ = true;
+  QTimer::singleShot(0, this, [this]() {
+    sampleToFmAutoOpenScheduled_ = false;
+    if ((!suppressModals_ || qEnvironmentVariableIsSet("AKSEQ_SMP2FM_UI_ACCEPT")) && hasSong()) {
+      openSampleToFmDialog();
+    }
+  });
 }
 
 // =====================================================================================================
@@ -41224,6 +41246,8 @@ bool MainWindow::adoptImportedSong(
   if (isVisible()) {
     const QByteArray loadReason = loadTag + QByteArrayLiteral(" load");
     maybeOfferTargetLibraryMapping(loadReason.constData(), /*legacyImportAlreadyMapped=*/false);
+  } else {
+    maybeAutoOpenSampleToFmDialog();
   }
   return true;
 }
@@ -42964,6 +42988,8 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     // `legacyImportAlreadyMapped` is true here: a source whose own per-driver modal already asked for an ff7
     // target (FF8/FF9/SNES/NES) must not be asked again for the same load.
     maybeOfferTargetLibraryMapping("load", /*legacyImportAlreadyMapped=*/true);
+  } else {
+    maybeAutoOpenSampleToFmDialog();
   }
   refreshFromModel();
   recordRecentSong({"file", -1, akseq::ui::songPathString(path), currentSongLabel()});
