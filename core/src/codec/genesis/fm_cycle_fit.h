@@ -29,9 +29,9 @@ struct CycleFitConfig {
   double harmonicWeight = 1.0;
   double waveformWeight = 0.55;
   double dbFloor = -55.0;
-  double outOfBandFreeDb = -20.0;
-  double outOfBandWeight = 0.50;
-  double nullWeight = 0.35;
+  double outOfBandFreeDb = -36.0;
+  double outOfBandWeight = 1.15;
+  double nullWeight = 0.55;
   double nullFloorDb = -60.0;
   std::uint32_t seed = 0x2612u;
 };

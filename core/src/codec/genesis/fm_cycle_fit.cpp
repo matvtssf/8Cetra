@@ -163,11 +163,24 @@ void normaliseCarrierTls(Timbre& t) noexcept {
   for (int op = 0; op < 4; ++op) {
     if (isCarrier(alg, op)) cmin = std::min(cmin, t[static_cast<std::size_t>(4 + op)]);
   }
-  if (cmin <= 0) return;
+  double peakSum = 0.0;
+  for (int op = 0; op < 4; ++op) {
+    if (isCarrier(alg, op)) {
+      const int relTl = std::max(0, t[static_cast<std::size_t>(4 + op)] - cmin);
+      peakSum += std::pow(10.0, -0.75 * static_cast<double>(relTl) / 20.0);
+    }
+  }
+  int headroomTl = 0;
+  if (peakSum > 1.02) {
+    headroomTl = std::clamp(
+        static_cast<int>(std::ceil(20.0 * std::log10(peakSum) / 0.75)), 0, 20);
+  }
+  const int shift = cmin - headroomTl;
+  if (shift == 0) return;
   for (int op = 0; op < 4; ++op) {
     if (isCarrier(alg, op)) {
       t[static_cast<std::size_t>(4 + op)] =
-          std::clamp(t[static_cast<std::size_t>(4 + op)] - cmin, 0, 127);
+          std::clamp(t[static_cast<std::size_t>(4 + op)] - shift, 0, 127);
     }
   }
 }
@@ -249,6 +262,12 @@ class FastCycleScorer {
       maxAmp = std::max(maxAmp, a);
     }
     const double rms = std::max(std::sqrt(sum2), kEps);
+    double highSum2 = 0.0;
+    for (int k = 7; k < hc_; ++k) {
+      const double a = amp[static_cast<std::size_t>(k)];
+      highSum2 += a * a;
+    }
+    targetHighRatio_ = sum2 > kEps ? highSum2 / sum2 : 0.0;
     magWeight_.assign(static_cast<std::size_t>(hc_), 0.0);
     double wSum = 0.0;
     for (int k = 0; k < hc_; ++k) {
@@ -257,8 +276,9 @@ class FastCycleScorer {
       const bool active = targetDb_[static_cast<std::size_t>(k)] > cfg_.dbFloor &&
                           !(k == hc_ - 1 && targetPoints_ % 2 == 0);
       if (active) {
-        magWeight_[static_cast<std::size_t>(k)] = 1.0;
-        wSum += 1.0;
+        const double w = 1.0 / (1.0 + 0.08 * static_cast<double>(k));
+        magWeight_[static_cast<std::size_t>(k)] = w;
+        wSum += w;
       }
     }
     weightTotal_ = std::max(wSum, kEps);
@@ -385,24 +405,20 @@ class FastCycleScorer {
     evalOp(3, in4, scratchOut4_.data());
 
     if (scratchFft_.size() != lenSz) scratchFft_.resize(lenSz);
+    int clippedSamples = 0;
     for (int i = 0; i < length; ++i) {
       int res = scratchOut4_[static_cast<std::size_t>(i)] >> 5;
-      if (s1) {
-        res += out1[i] >> 5;
-        res = std::clamp(res, -257, 256);
-      }
-      if (s2) {
-        res += out2[i] >> 5;
-        res = std::clamp(res, -257, 256);
-      }
-      if (s3) {
-        res += out3[i] >> 5;
-        res = std::clamp(res, -257, 256);
-      }
+      if (s1) res += out1[i] >> 5;
+      if (s2) res += out2[i] >> 5;
+      if (s3) res += out3[i] >> 5;
+      if (res < -257 || res > 256) ++clippedSamples;
+      res = std::clamp(res, -257, 256);
       // YM2612 9-bit DAC discontinuity.
       res = res < 0 ? res - 3 : res + 4;
       scratchFft_[static_cast<std::size_t>(i)] = {static_cast<double>(res), 0.0};
     }
+    const double clipPen =
+        400.0 * (static_cast<double>(clippedSamples) / static_cast<double>(std::max(1, length)));
 
     fftInPlace(scratchFft_, win.bitrev, win.tw, 1.0 / static_cast<double>(length));
 
@@ -419,6 +435,8 @@ class FastCycleScorer {
     const double rms = std::max(std::sqrt(sum2), kEps);
     double mag2 = 0.0;
     double nullAcc = 0.0;
+    double excessHighAcc = 0.0;
+    double excessHighWeightSum = 0.0;
     for (int k = 0; k < hc_; ++k) {
       const double db = 20.0 * std::log10(std::max(scratchAmp_[static_cast<std::size_t>(k)], kEps) / rms);
       const double d = targetDb_[static_cast<std::size_t>(k)] - db;
@@ -428,12 +446,37 @@ class FastCycleScorer {
         const double excess = std::max(0.0, db - tRef);
         nullAcc += excess * excess;
       }
+      if (k >= 3) {
+        const double tRef = std::max(targetDb_[static_cast<std::size_t>(k)], -55.0);
+        const double excess = std::max(0.0, db - tRef);
+        const double ramp = (k >= 7) ? 2.5 : (1.0 + 0.375 * static_cast<double>(k - 3));
+        excessHighAcc += ramp * excess * excess;
+        excessHighWeightSum += ramp;
+      }
     }
     const double magDb = std::sqrt(mag2 / weightTotal_);
     const double nullPen =
         (cfg_.nullWeight > 0.0 && hc_ > 0)
             ? cfg_.nullWeight * std::sqrt(nullAcc / static_cast<double>(hc_))
             : 0.0;
+    const double excessHighPen =
+        excessHighWeightSum > 0.0
+            ? 0.75 * std::sqrt(excessHighAcc / std::max(1.0, excessHighWeightSum))
+            : 0.0;
+    double harshReg = 0.0;
+    if (targetHighRatio_ < 0.08) {
+      if (fbv >= 6 && t[4] < 32) {
+        harshReg += 0.35 * static_cast<double>(fbv - 5) * static_cast<double>(32 - t[4]) / 16.0;
+      }
+      for (int op = 0; op < 4; ++op) {
+        if (isCarrier(alg, op)) continue;
+        const int mul = t[static_cast<std::size_t>(op)];
+        const int tl = t[static_cast<std::size_t>(4 + op)];
+        if (mul >= 9 && tl < 44) {
+          harshReg += 0.06 * static_cast<double>(mul - 8) * static_cast<double>(44 - tl) / 16.0;
+        }
+      }
+    }
 
     // Out-of-band energy (includes sub-harmonic energy when MUL=0 doubling is active).
     double totalE = 0.0;
@@ -488,7 +531,8 @@ class FastCycleScorer {
     res.magnitudeDb = magDb;
     res.correlation = bestCorr;
     res.outOfBandDb = oobDb;
-    res.total = hw * magDb + oobPen + nullPen + phaseScale * (1.0 - bestCorr);
+    res.total = hw * magDb + oobPen + nullPen + excessHighPen + clipPen + harshReg +
+                phaseScale * (1.0 - bestCorr);
     return res;
   }
 
@@ -536,6 +580,7 @@ class FastCycleScorer {
   std::vector<double> targetDb_;
   std::vector<double> magWeight_;
   double weightTotal_ = 1.0;
+  double targetHighRatio_ = 0.0;
   std::vector<double> targetCentred_;
   int foldKmax_ = 0;
   int foldCols_ = 0;
@@ -838,7 +883,6 @@ config::FmMorphKeyframe fitMorphSlice(
 
   CycleFitConfig cfg;
   cfg.points = 128;
-  cfg.nullWeight = 0.25;
   FastCycleScorer scorer(targetCycle, cfg);
 
   Timbre cur{};
@@ -882,11 +926,12 @@ config::FmMorphKeyframe fitMorphSlice(
       }
       cur[static_cast<std::size_t>(4 + op)] = bestVal;
     }
-    // Feedback sweep
+    // Feedback sweep (capped so morph slices do not jump into chaotic FB 6..7 buzz).
     {
       const int orig = cur[kFbIndex];
+      const int maxFb = std::max<int>(5, prevFeedback);
       int bestVal = orig;
-      for (int v = 0; v <= 7; ++v) {
+      for (int v = 0; v <= maxFb; ++v) {
         if (v == orig) continue;
         cur[kFbIndex] = v;
         const double s = regScore(cur);

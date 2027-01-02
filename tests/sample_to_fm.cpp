@@ -5,6 +5,7 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/driver/registry.h"
 #include "akseq/hub/hub_score.h"
+#include "akseq/play/genesis_renderer.h"
 
 #include <algorithm>
 #include <chrono>
@@ -637,6 +638,135 @@ void testAttackSustainAndTimeMorph() {
   }
 }
 
+void testWarmTimbreNotGrating() {
+  using namespace akseq::codec::genesis;
+
+  SampleToFmSource warm;
+  warm.sampleRate = 44100;
+  warm.rootKey = 60;
+  warm.looped = true;
+  warm.loopStart = 4410;
+  warm.loopEnd = 17640;
+  const double f0 = 440.0 * std::pow(2.0, (60.0 - 69.0) / 12.0);
+  warm.pcm.resize(17640);
+  for (std::size_t i = 0; i < warm.pcm.size(); ++i) {
+    const double t = static_cast<double>(i) / 44100.0;
+    const double y = 0.65 * std::sin(2.0 * kPi * f0 * t) +
+                     0.22 * std::sin(2.0 * kPi * 2.0 * f0 * t + 0.15) +
+                     0.10 * std::sin(2.0 * kPi * 3.0 * f0 * t + 0.30) +
+                     0.04 * std::sin(2.0 * kPi * 4.0 * f0 * t + 0.45);
+    warm.pcm[i] = static_cast<std::int16_t>(std::clamp(std::lround(y * 26000.0), -32767L, 32767L));
+  }
+
+  SampleToFmOptions opts;
+  opts.mode = SampleToFmMode::FmRebuild;
+  opts.algorithmMask = 0xFF;
+  opts.screenCandidates = 16;
+  opts.refineRounds = 2;
+  opts.refineBudget = 24;
+  opts.fitAttackSustain = true;
+  opts.fitDetune = true;
+  opts.maxAnalysisSeconds = 0.55;
+  const SampleToFmResult res = convertSampleToFm(warm, opts);
+  check(res.ok && !res.candidates.empty(), "warm timbre FM fit succeeds");
+  if (!res.ok || res.candidates.empty()) return;
+
+  const auto& best = res.candidates.front();
+  std::cout << "  warm timbre fit: best=" << best.score << " harm=" << best.harmonicScore
+            << " alg=" << static_cast<int>(best.algorithm)
+            << " fb=" << static_cast<int>(best.patch.feedback)
+            << " evals=" << res.evaluations << " elapsed=" << res.elapsedSeconds << "s\n";
+  check(best.score > 0.80, "warm timbre fit overall score > 0.80");
+  check(best.harmonicScore > 0.85, "warm timbre fit harmonic score > 0.85");
+
+  // Render through GenesisRenderer at unity gain and check upper-harmonic energy & clipping.
+  akseq::play::AkaoBank bank = makeOneRowBank();
+  bank.genesisPatches[0].kind = akseq::config::GenesisVoiceKind::Fm;
+  bank.genesisPatches[0].hasFm = true;
+  bank.genesisPatches[0].fm = best.patch;
+
+  akseq::play::HubSchedule plan;
+  plan.ticksPerQuarter = 48;
+  plan.lengthTicks = 96;
+  akseq::hub::HubTempoPoint tempo;
+  tempo.tick = 0;
+  tempo.bpm = 120.0;
+  plan.tempoMap.push_back(tempo);
+  akseq::play::ScheduleTrack track;
+  track.id = 1;
+  akseq::play::ScheduleNote note;
+  note.track = 1;
+  note.startTick = 0;
+  note.durationTicks = 96;
+  note.program = 0;
+  note.pitch = 60.0;
+  note.velocity = 1.0;
+  track.notes.push_back(note);
+  plan.tracks.push_back(track);
+
+  akseq::play::GenesisRendererConfig cfg;
+  cfg.sampleRate = 44100;
+  cfg.oversample = 2;
+  cfg.targetDriver = "genesis";
+  akseq::play::GenesisRenderer renderer(cfg, bank);
+  std::string err;
+  check(renderer.configureFromPlan(plan, &err), "warm timbre configures GenesisRenderer: " + err);
+  std::vector<float> left(22050, 0.0f);
+  std::vector<float> right(22050, 0.0f);
+  renderer.render(left.data(), right.data(), left.size());
+
+  float maxAbs = 0.0f;
+  for (float s : left) maxAbs = std::max(maxAbs, std::abs(s));
+  check(maxAbs < 0.99f, "warm timbre renders without clipping (peak=" + std::to_string(maxAbs) + ")");
+
+  // Measure harmonics 1..4 vs 9..24 in steady body (frames 8820..17640).
+  const std::size_t start = 8820;
+  const std::size_t len = 4096;
+  auto harmonicAmp = [&](int h) {
+    double re = 0.0, im = 0.0;
+    for (std::size_t i = 0; i < len; ++i) {
+      const double w = 0.5 - 0.5 * std::cos(2.0 * kPi * static_cast<double>(i) / static_cast<double>(len - 1));
+      const double ang = -2.0 * kPi * static_cast<double>(h) * f0 * static_cast<double>(i) / 44100.0;
+      const double s = static_cast<double>(left[start + i]) * w;
+      re += s * std::cos(ang);
+      im += s * std::sin(ang);
+    }
+    return std::hypot(re, im);
+  };
+  double lowE = 0.0, highE = 0.0;
+  for (int h = 1; h <= 4; ++h) {
+    const double a = harmonicAmp(h);
+    lowE += a * a;
+  }
+  for (int h = 9; h <= 24; ++h) {
+    const double a = harmonicAmp(h);
+    highE += a * a;
+  }
+  const double ratioDb = 10.0 * std::log10(std::max(highE, 1.0e-18) / std::max(lowE, 1.0e-18));
+  std::cout << "  warm timbre harmonics 9..24 vs 1..4: " << ratioDb << " dB (peak=" << maxAbs << ")\n";
+  check(ratioDb <= -16.0, "warm timbre upper harmonics <= -16 dB (got " + std::to_string(ratioDb) + " dB)");
+
+  // Also check multi-carrier algorithm 7 carrier headroom has zero clipping.
+  SampleToFmOptions alg7Opts = opts;
+  alg7Opts.algorithmMask = (1 << 7);
+  const SampleToFmResult alg7Res = convertSampleToFm(warm, alg7Opts);
+  if (alg7Res.ok && !alg7Res.candidates.empty()) {
+    akseq::play::AkaoBank b7 = makeOneRowBank();
+    b7.genesisPatches[0].kind = akseq::config::GenesisVoiceKind::Fm;
+    b7.genesisPatches[0].hasFm = true;
+    b7.genesisPatches[0].fm = alg7Res.candidates.front().patch;
+    akseq::play::GenesisRenderer r7(cfg, b7);
+    if (r7.configureFromPlan(plan, &err)) {
+      std::fill(left.begin(), left.end(), 0.0f);
+      std::fill(right.begin(), right.end(), 0.0f);
+      r7.render(left.data(), right.data(), left.size());
+      float p7 = 0.0f;
+      for (float s : left) p7 = std::max(p7, std::abs(s));
+      check(p7 < 0.99f, "alg 7 multi-carrier renders without clipping (peak=" + std::to_string(p7) + ")");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -647,6 +777,7 @@ int main() {
   testRealVgmSampleIfPresent();
   testGenesisOutputDriverVgm();
   testAttackSustainAndTimeMorph();
+  testWarmTimbreNotGrating();
   if (failures != 0) {
     std::cerr << failures << " check(s) failed\n";
     return 1;

@@ -1005,35 +1005,52 @@ Score scoreSignals(const TargetFeatures& target, const std::vector<float>& candi
   score.attack = envelopeSimilarity(envA, envB, attackPoints);
   const std::size_t bodyStart = n >= 2048 ? std::min(n - 2048, n / 5) : 0;
   const std::size_t bodyLen = std::min<std::size_t>(2048, n - bodyStart);
+  constexpr int kScoreHarmonics = 24;
   std::vector<double> ha;
   std::vector<double> hb;
   std::vector<double> ta;
   std::vector<double> tb;
-  evaluateHarmonicBins(a, bodyStart, bodyLen, target.f0, kAnalysisRate, kFitHarmonics, ta);
-  evaluateHarmonicBins(b, bodyStart, bodyLen, target.f0, kAnalysisRate, kFitHarmonics, tb);
+  evaluateHarmonicBins(a, bodyStart, bodyLen, target.f0, kAnalysisRate, kScoreHarmonics, ta);
+  evaluateHarmonicBins(b, bodyStart, bodyLen, target.f0, kAnalysisRate, kScoreHarmonics, tb);
   double pa = 0.0;
   double pb = 0.0;
   for (double v : ta) pa = std::max(pa, v);
   for (double v : tb) pb = std::max(pb, v);
   for (double v : ta) ha.push_back(pa > 1.0e-12 ? v / pa : 0.0);
   for (double v : tb) hb.push_back(pb > 1.0e-12 ? v / pb : 0.0);
-  // Combine linear cosine similarity with log-dB harmonic match (BPS_Engine-style)
-  // so quiet partials and harmonic nulls matter, while keeping score in [0, 1].
+  // Combine linear cosine similarity with perceptually weighted log-dB harmonic match
+  // and penalize excess upper-harmonic brightness so fits are not shrill or buzzy.
   const double cosineH = cosineSimilarity(ha, hb);
   double dbErr = 0.0;
-  int dbCount = 0;
+  double dbWeightSum = 0.0;
+  double totalEa = 0.0, highEa = 0.0;
+  double totalEb = 0.0, highEb = 0.0;
   for (std::size_t i = 0; i < std::min(ha.size(), hb.size()); ++i) {
+    const double ea = ha[i] * ha[i];
+    const double eb = hb[i] * hb[i];
+    totalEa += ea;
+    totalEb += eb;
+    if (i >= 7) {
+      highEa += ea;
+      highEb += eb;
+    }
     const double da = 20.0 * std::log10(std::max(ha[i], 0.00178));  // -55 dB floor
     const double db = 20.0 * std::log10(std::max(hb[i], 0.00178));
     if (da > -54.0 || db > -40.0) {
-      dbErr += std::abs(da - db);
-      ++dbCount;
+      const double w = 1.0 / (1.0 + 0.07 * static_cast<double>(i));
+      const double excessScale = (i >= 6 && db > da) ? 2.2 : 1.0;
+      dbErr += w * excessScale * std::abs(da - db);
+      dbWeightSum += w;
     }
   }
   const double logHarmonic =
-      dbCount > 0 ? std::clamp(1.0 - (dbErr / static_cast<double>(dbCount)) / 24.0, 0.0, 1.0)
-                  : cosineH;
-  score.harmonic = std::clamp(0.55 * cosineH + 0.45 * logHarmonic, 0.0, 1.0);
+      dbWeightSum > 0.0 ? std::clamp(1.0 - (dbErr / dbWeightSum) / 24.0, 0.0, 1.0) : cosineH;
+  const double highRatioA = totalEa > 1.0e-12 ? highEa / totalEa : 0.0;
+  const double highRatioB = totalEb > 1.0e-12 ? highEb / totalEb : 0.0;
+  const double brightnessExcessPenalty =
+      highRatioB > highRatioA + 0.03 ? std::min(0.25, (highRatioB - highRatioA - 0.03) * 0.85) : 0.0;
+  score.harmonic =
+      std::clamp(0.55 * cosineH + 0.45 * logHarmonic - brightnessExcessPenalty, 0.0, 1.0);
 
   // Waveform matching: a short body window with phase search.  Coarse lags
   // keep this cheap enough for thousands of screening evaluations.
@@ -1681,8 +1698,9 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
           auto& o = bestPatch.operators[static_cast<std::size_t>(op)];
           if (o.totalLevel >= 110) continue;
           const int tlSus = o.totalLevel;
-          const int boostSteps = std::clamp(static_cast<int>(std::lround((attackBrightnessRatio - 1.0) * 18.0)), 4, 28);
-          const int tlAtk = std::max(0, tlSus - boostSteps);
+          const int boostSteps =
+              std::clamp(static_cast<int>(std::lround((attackBrightnessRatio - 1.0) * 10.0)), 2, 14);
+          const int tlAtk = std::max(std::min(tlSus, 14), tlSus - boostSteps);
           const int sl = std::clamp((tlSus - tlAtk + 2) / 4, 1, 12);
           o.totalLevel = static_cast<std::uint8_t>(tlAtk);
           o.attackRate = 31;
@@ -1707,10 +1725,13 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
       for (int op = 0; op < 4; ++op) {
         const bool carrier = (carriers & (1u << op)) != 0u;
         if (!carrier) {
+          const int origTl = static_cast<int>(bestPatch.operators[static_cast<std::size_t>(op)].totalLevel);
+          const int minTrialTl = std::min(origTl, 12);
           for (int delta : {-12, -6, 6, 12}) {
             config::FmPatch trial = bestPatch;
             auto& o = trial.operators[static_cast<std::size_t>(op)];
-            o.totalLevel = static_cast<std::uint8_t>(std::clamp(static_cast<int>(o.totalLevel) + delta, 0, 127));
+            o.totalLevel = static_cast<std::uint8_t>(
+                std::clamp(static_cast<int>(o.totalLevel) + delta, minTrialTl, 127));
             const Score s = evaluator.evaluate(trial);
             if (s.total > bestScore.total + 1.0e-6) {
               bestScore = s;
@@ -1747,13 +1768,26 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
           }
         }
         if (options.fitDetune) {
-          for (int dt = 0; dt < 8; ++dt) {
-            config::FmPatch trial = bestPatch;
-            trial.operators[static_cast<std::size_t>(op)].detune = static_cast<std::uint8_t>(dt);
-            const Score s = evaluator.evaluate(trial);
-            if (s.total > bestScore.total + 2.0e-4) {
-              bestScore = s;
-              bestPatch = trial;
+          if (!carrier) {
+            for (int dt : {0, 1, 2, 4, 5, 6}) {
+              config::FmPatch trial = bestPatch;
+              trial.operators[static_cast<std::size_t>(op)].detune = static_cast<std::uint8_t>(dt);
+              const Score s = evaluator.evaluate(trial);
+              const double margin = (dt == 0) ? 1.0e-6 : 0.004;
+              if (s.total > bestScore.total + margin) {
+                bestScore = s;
+                bestPatch = trial;
+              }
+            }
+          } else {
+            for (int dt = 0; dt < 8; ++dt) {
+              config::FmPatch trial = bestPatch;
+              trial.operators[static_cast<std::size_t>(op)].detune = static_cast<std::uint8_t>(dt);
+              const Score s = evaluator.evaluate(trial);
+              if (s.total > bestScore.total + 2.0e-4) {
+                bestScore = s;
+                bestPatch = trial;
+              }
             }
           }
         }
