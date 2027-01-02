@@ -524,7 +524,7 @@ struct GenesisRenderer::Impl {
         rt.fm.vibratoDelaySteps = static_cast<int>(std::min<double>(delayNative, 1000000000.0));
       }
     }
-    setFmFrequency(rt.fm, rt.note.pitch);
+    setFmFrequency(rt.fm, rt.note.pitch + static_cast<double>(rt.fm.patch.pitchOffsetCents) / 100.0);
     const int kc = chip::ym2612::keycode(rt.fm.fnum, rt.fm.block);
     for (std::size_t i = 0; i < 4; ++i) {
       const config::FmOperator& patchOp = rt.fm.patch.operators[i];
@@ -755,7 +755,7 @@ struct GenesisRenderer::Impl {
     rt.note.pitch = note.pitch;
     resetSlides(rt, note);
     if (isFmKind(note.kind)) {
-      setFmFrequency(rt.fm, note.pitch);
+      setFmFrequency(rt.fm, note.pitch + static_cast<double>(rt.fm.patch.pitchOffsetCents) / 100.0);
     } else {
       rt.psg.frequency = midiToHz(note.pitch);
     }
@@ -1319,7 +1319,10 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
       const int row = note.program >= 0 ? static_cast<int>(impl_->bank.articulationForProgram(note.program)) : -1;
       config::GenesisPatch patch;
       bool hasPatch = row >= 0 && static_cast<std::size_t>(row) < impl_->bank.genesisPatches.size();
-      if (hasPatch) patch = impl_->bank.genesisPatches[static_cast<std::size_t>(row)];
+      if (hasPatch) {
+        patch = impl_->bank.genesisPatches[static_cast<std::size_t>(row)];
+        if (patch.kind == config::GenesisVoiceKind::Fm && !patch.hasFm) hasPatch = false;
+      }
 
       SlotNote slotNote;
       slotNote.startTick = note.startTick;

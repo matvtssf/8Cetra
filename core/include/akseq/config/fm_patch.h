@@ -56,6 +56,10 @@ struct FmPatch {
   std::uint8_t lfoRate = 0;               // 0..7, register $22 low bits
   std::uint8_t ams = 0;                   // 0..3, register $B4+ bits 5..4
   std::uint8_t pms = 0;                   // 0..7, register $B4+ bits 2..0
+  // Signed pitch offset in cents relative to the played MIDI note (used by
+  // Sample-to-FM when a source sample's actual waveform pitch differs from its
+  // header rootKey/fineTuneCents).  0 for ordinary Genesis patches.
+  int pitchOffsetCents = 0;
   // Optional time-based FM morphing keyframes emitted mid-note by both
   // GenesisRenderer and exportGenesisVgm.  Empty for static patches.
   std::vector<FmMorphKeyframe> morphFrames{};

@@ -767,6 +767,172 @@ void testWarmTimbreNotGrating() {
   }
 }
 
+void testDetunedAndOctaveShiftedSampleInTune() {
+  using namespace akseq::codec::genesis;
+
+  // Header says rootKey=60 (C4 = 261.63 Hz), but actual waveform is +1235 cents (~533.9 Hz).
+  constexpr double kTargetCents = 1235.0;
+  const double expectedHz = 440.0 * std::pow(2.0, ((60.0 + kTargetCents / 100.0) - 69.0) / 12.0);
+  SampleToFmSource shifted;
+  shifted.sampleRate = 44100;
+  shifted.rootKey = 60;
+  shifted.looped = true;
+  shifted.loopStart = 4410;
+  shifted.loopEnd = 17640;
+  shifted.pcm.resize(17640);
+  for (std::size_t i = 0; i < shifted.pcm.size(); ++i) {
+    const double t = static_cast<double>(i) / 44100.0;
+    const double y = 0.72 * std::sin(2.0 * kPi * expectedHz * t) +
+                     0.20 * std::sin(2.0 * kPi * 2.0 * expectedHz * t);
+    shifted.pcm[i] = static_cast<std::int16_t>(std::clamp(std::lround(y * 24000.0), -32767L, 32767L));
+  }
+
+  SampleToFmOptions opts;
+  opts.mode = SampleToFmMode::FmRebuild;
+  opts.algorithmMask = 0xFF;
+  opts.screenCandidates = 12;
+  opts.refineRounds = 1;
+  opts.refineBudget = 16;
+  opts.fitAttackSustain = true;
+  opts.fitDetune = true;
+  opts.maxAnalysisSeconds = 0.50;
+  const SampleToFmResult res = convertSampleToFm(shifted, opts);
+  check(res.ok && !res.candidates.empty(), "octave+cent shifted FM fit succeeds");
+  if (!res.ok || res.candidates.empty()) return;
+
+  const auto& best = res.candidates.front();
+  std::cout << "  detuned+octave fit: best=" << best.score
+            << " alg=" << static_cast<int>(best.algorithm)
+            << " offsetCents=" << best.patch.pitchOffsetCents
+            << " analysisHz=" << res.analysis.fundamentalHz << "\n";
+  check(best.score > 0.85, "detuned+octave fit achieves score > 0.85 (got " + std::to_string(best.score) + ")");
+  check(std::abs(best.patch.pitchOffsetCents - kTargetCents) <= 15.0,
+        "detuned+octave patch pitchOffsetCents within 15c of +1235c (got " +
+            std::to_string(best.patch.pitchOffsetCents) + "c)");
+
+  // Render BOTH source sample and fitted FM patch at key 60 through GenesisRenderer and compare Hz.
+  auto measurePeakHz = [](const std::vector<float>& buf, double sr) -> double {
+    const std::size_t start = buf.size() >= 8192 ? 4096 : 0;
+    const std::size_t len = std::min<std::size_t>(4096, buf.size() - start);
+    const std::size_t minLag = static_cast<std::size_t>(sr / 2000.0);
+    const std::size_t maxLag = std::min<std::size_t>(len / 2, static_cast<std::size_t>(sr / 80.0));
+    std::vector<double> cmndf(maxLag + 1, 1.0);
+    double rsum = 0.0;
+    for (std::size_t tau = 1; tau <= maxLag; ++tau) {
+      const std::size_t n = std::min<std::size_t>(len - tau, 1024);
+      double diff = 0.0;
+      for (std::size_t i = 0; i < n; ++i) {
+        const double d = static_cast<double>(buf[start + i]) - static_cast<double>(buf[start + i + tau]);
+        diff += d * d;
+      }
+      rsum += diff;
+      cmndf[tau] = rsum > 1.0e-15 ? (diff * static_cast<double>(tau)) / rsum : 1.0;
+    }
+    std::size_t bestTau = minLag;
+    for (std::size_t tau = minLag; tau <= maxLag; ++tau) {
+      if (cmndf[tau] < 0.15) {
+        while (tau + 1 <= maxLag && cmndf[tau + 1] < cmndf[tau]) ++tau;
+        bestTau = tau;
+        break;
+      }
+    }
+    double refined = static_cast<double>(bestTau);
+    if (bestTau > minLag && bestTau < maxLag) {
+      const double y0 = cmndf[bestTau - 1], y1 = cmndf[bestTau], y2 = cmndf[bestTau + 1];
+      const double denom = y0 - 2.0 * y1 + y2;
+      if (std::abs(denom) > 1.0e-12) refined += std::clamp(0.5 * (y0 - y2) / denom, -0.5, 0.5);
+    }
+    return sr / refined;
+  };
+
+  akseq::play::HubSchedule plan;
+  plan.ticksPerQuarter = 48;
+  plan.lengthTicks = 96;
+  akseq::hub::HubTempoPoint tempo;
+  tempo.tick = 0;
+  tempo.bpm = 120.0;
+  plan.tempoMap.push_back(tempo);
+  akseq::play::ScheduleTrack track;
+  track.id = 1;
+  akseq::play::ScheduleNote note;
+  note.track = 1;
+  note.startTick = 0;
+  note.durationTicks = 96;
+  note.program = 0;
+  note.pitch = 60.0;
+  note.velocity = 1.0;
+  track.notes.push_back(note);
+  plan.tracks.push_back(track);
+
+  SampleToFmAuditionRequest srcReq;
+  srcReq.kind = SampleToFmAuditionRequest::Kind::Pcm;
+  srcReq.pcm = shifted.pcm;
+  srcReq.sampleRate = shifted.sampleRate;
+  srcReq.key = 60;
+  srcReq.rootKey = 60;
+  srcReq.looped = shifted.looped;
+  srcReq.loopStart = shifted.loopStart;
+  srcReq.loopEnd = shifted.loopEnd;
+  akseq::play::AkaoBank srcBank = makeSampleToFmAuditionBank(srcReq);
+
+  SampleToFmAuditionRequest fmReq;
+  fmReq.kind = SampleToFmAuditionRequest::Kind::FmPatch;
+  fmReq.key = 60;
+  fmReq.fmPatch = best.patch;
+  akseq::play::AkaoBank fmBank = makeSampleToFmAuditionBank(fmReq);
+
+  akseq::play::GenesisRendererConfig cfg;
+  cfg.sampleRate = 44100;
+  cfg.oversample = 2;
+  cfg.targetDriver = "genesis";
+  std::string err;
+  std::vector<float> srcL(22050, 0.0f), srcR(22050, 0.0f);
+  std::vector<float> fmL(22050, 0.0f), fmR(22050, 0.0f);
+  {
+    akseq::play::GenesisRenderer r(cfg, srcBank);
+    check(r.configureFromPlan(plan, &err), "source audition configures GenesisRenderer: " + err);
+    r.render(srcL.data(), srcR.data(), srcL.size());
+  }
+  {
+    akseq::play::GenesisRenderer r(cfg, fmBank);
+    check(r.configureFromPlan(plan, &err), "FM audition configures GenesisRenderer: " + err);
+    r.render(fmL.data(), fmR.data(), fmL.size());
+  }
+  const double srcHz = measurePeakHz(srcL, 44100.0);
+  const double fmHz = measurePeakHz(fmL, 44100.0);
+  const double centsDiff = 1200.0 * std::log2(std::max(1.0, fmHz) / std::max(1.0, srcHz));
+  std::cout << "  rendered pitch: src=" << srcHz << " Hz, fm=" << fmHz << " Hz, diff=" << centsDiff << " cents\n";
+  check(std::abs(centsDiff) <= 20.0,
+        "rendered FM pitch matches source within 20c (diff=" + std::to_string(centsDiff) + "c)");
+
+  // Verify exportGenesisVgm writes the shifted YM2612 FNUM/BLOCK matching +1235 cents.
+  const auto exported = exportGenesisVgm(plan, fmBank);
+  check(exported.ok(), "shifted FM patch exports to VGM: " + exported.error.detail);
+  if (exported.ok()) {
+    std::string parseError;
+    const auto parsed = parseVgm(exported.value.bytes, &parseError);
+    int a0 = -1, a4 = -1;
+    if (parsed.has_value()) {
+      for (const auto& w : parsed->writes) {
+        if (w.kind == VgmWriteKind::Ym2612 && w.port == 0 && w.reg == 0xA0) a0 = w.value;
+        if (w.kind == VgmWriteKind::Ym2612 && w.port == 0 && w.reg == 0xA4) a4 = w.value;
+      }
+    }
+    check(a0 >= 0 && a4 >= 0, "VGM contains YM2612 FNUM/BLOCK writes for shifted FM note");
+    if (a0 >= 0 && a4 >= 0) {
+      const int fnum = a0 | ((a4 & 0x07) << 8);
+      const int block = (a4 >> 3) & 0x07;
+      constexpr double kYmNativeRate = 7670453.0 / 144.0;
+      const double vgmHz = static_cast<double>(fnum) * std::ldexp(1.0, block - 1) * kYmNativeRate / 1048576.0;
+      const double vgmCents = 1200.0 * std::log2(std::max(1.0, vgmHz) / std::max(1.0, srcHz));
+      std::cout << "  VGM pitch: block=" << block << " fnum=" << fnum
+                << " hz=" << vgmHz << " diff=" << vgmCents << " cents\n";
+      check(std::abs(vgmCents) <= 20.0,
+            "VGM YM2612 FNUM/BLOCK matches shifted pitch within 20c (diff=" + std::to_string(vgmCents) + "c)");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -778,6 +944,7 @@ int main() {
   testGenesisOutputDriverVgm();
   testAttackSustainAndTimeMorph();
   testWarmTimbreNotGrating();
+  testDetunedAndOctaveShiftedSampleInTune();
   if (failures != 0) {
     std::cerr << failures << " check(s) failed\n";
     return 1;

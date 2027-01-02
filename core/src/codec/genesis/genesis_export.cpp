@@ -264,7 +264,7 @@ void emitPatchAndNote(VgmBody& body, std::uint64_t sample, int channel, const co
   const std::uint8_t local = static_cast<std::uint8_t>(channel % 3);
   std::uint16_t fnum = 0;
   std::uint8_t block = 0;
-  ymPitch(pitch, fnum, block);
+  ymPitch(pitch + static_cast<double>(patch.pitchOffsetCents) / 100.0, fnum, block);
   body.addYm(sample, 1, port, static_cast<std::uint8_t>(0xA0 + local),
              static_cast<std::uint8_t>(fnum & 0xFFu));
   body.addYm(sample, 1, port, static_cast<std::uint8_t>(0xA4 + local),
@@ -327,7 +327,10 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
       out.row = note.program >= 0 ? static_cast<int>(bank.articulationForProgram(note.program)) : -1;
       bool hasPatch = out.row >= 0 && static_cast<std::size_t>(out.row) < bank.genesisPatches.size();
       config::GenesisPatch patch;
-      if (hasPatch) patch = bank.genesisPatches[static_cast<std::size_t>(out.row)];
+      if (hasPatch) {
+        patch = bank.genesisPatches[static_cast<std::size_t>(out.row)];
+        if (patch.kind == config::GenesisVoiceKind::Fm && !patch.hasFm) hasPatch = false;
+      }
       if (hasPatch) {
         out.kind = patch.kind;
         out.fm = patch.fm;

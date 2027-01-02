@@ -294,10 +294,113 @@ int midiKeyForHz(double hz) noexcept {
   return std::clamp(static_cast<int>(std::lround(69.0 + 12.0 * std::log2(hz / 440.0))), 0, 127);
 }
 
+// YIN cumulative-mean-normalized-difference fundamental estimator covering
+// 45 Hz..4500 Hz.  Used to align fitted FM pitch with a sample's actual
+// waveform pitch when its header rootKey/fineTuneCents is octave- or cent-shifted.
+double estimateFundamentalHz(const std::vector<float>& samples, double sampleRate,
+                             double nominalHz, double* confidenceOut) {
+  (void)nominalHz;
+  if (confidenceOut != nullptr) *confidenceOut = 0.0;
+  if (samples.size() < 64 || sampleRate <= 0.0) return 0.0;
+
+  std::size_t start = samples.size() >= 1024 ? samples.size() / 4 : 0;
+  std::size_t window = std::min<std::size_t>(samples.size() - start, 2048);
+  if (window < 64) {
+    start = 0;
+    window = std::min<std::size_t>(samples.size(), 2048);
+  }
+  const std::size_t minLag =
+      std::max<std::size_t>(4, static_cast<std::size_t>(std::floor(sampleRate / 4500.0)));
+  const std::size_t maxLag =
+      std::min<std::size_t>(window / 2, static_cast<std::size_t>(std::ceil(sampleRate / 45.0)));
+  if (maxLag <= minLag + 2) return 0.0;
+
+  std::vector<double> x(window, 0.0);
+  double mean = 0.0;
+  for (std::size_t i = 0; i < window; ++i) mean += static_cast<double>(samples[start + i]);
+  mean /= static_cast<double>(window);
+  double energy = 0.0;
+  for (std::size_t i = 0; i < window; ++i) {
+    const double v = static_cast<double>(samples[start + i]) - mean;
+    x[i] = v;
+    energy += v * v;
+  }
+  if (energy <= 1.0e-12) return 0.0;
+
+  std::vector<double> cmndf(maxLag + 1, 1.0);
+  double runningSum = 0.0;
+  for (std::size_t tau = 1; tau <= maxLag; ++tau) {
+    const std::size_t n = std::min<std::size_t>(window - tau, 1024);
+    double diff = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      const double d = x[i] - x[i + tau];
+      diff += d * d;
+    }
+    runningSum += diff;
+    cmndf[tau] = runningSum > 1.0e-15 ? (diff * static_cast<double>(tau)) / runningSum : 1.0;
+  }
+
+  constexpr double kYinThreshold = 0.15;
+  std::size_t bestTau = 0;
+  for (std::size_t tau = minLag; tau <= maxLag; ++tau) {
+    if (cmndf[tau] < kYinThreshold) {
+      while (tau + 1 <= maxLag && cmndf[tau + 1] < cmndf[tau]) ++tau;
+      bestTau = tau;
+      break;
+    }
+  }
+  if (bestTau == 0) {
+    double bestVal = 1.0e9;
+    for (std::size_t tau = minLag; tau <= maxLag; ++tau) {
+      if (cmndf[tau] < bestVal) {
+        bestVal = cmndf[tau];
+        bestTau = tau;
+      }
+    }
+  }
+  if (bestTau == 0) return 0.0;
+
+  auto refineTau = [&](std::size_t tau) -> double {
+    if (tau > minLag && tau < maxLag) {
+      const double y0 = cmndf[tau - 1];
+      const double y1 = cmndf[tau];
+      const double y2 = cmndf[tau + 1];
+      const double denom = y0 - 2.0 * y1 + y2;
+      if (std::abs(denom) > 1.0e-12) {
+        const double offset = std::clamp(0.5 * (y0 - y2) / denom, -0.5, 0.5);
+        return static_cast<double>(tau) + offset;
+      }
+    }
+    return static_cast<double>(tau);
+  };
+
+  // Sub-octave guard: avoid locking onto the 2nd harmonic on bright timbres.
+  const std::size_t doubleTau = bestTau * 2;
+  if (doubleTau + 1 <= maxLag && cmndf[doubleTau] < 0.20) {
+    const double fSub = sampleRate / (2.0 * refineTau(bestTau));
+    std::vector<double> amps;
+    evaluateHarmonicBins(samples, start, window, fSub, sampleRate, 4, amps);
+    double maxAmp = 0.0;
+    for (double a : amps) maxAmp = std::max(maxAmp, a);
+    if (maxAmp > 1.0e-9 && amps.size() >= 1 && amps[0] >= 0.25 * maxAmp) {
+      bestTau = doubleTau;
+    }
+  }
+
+  const double refined = refineTau(bestTau);
+  if (!(refined > 0.0)) return 0.0;
+  if (confidenceOut != nullptr) {
+    *confidenceOut = std::clamp(1.0 - cmndf[bestTau], 0.0, 1.0);
+  }
+  return sampleRate / refined;
+}
+
 struct PreparedSource {
   SampleToFmSource source{};
   int sourceRootKey = 60;
   int fitKey = 60;
+  double effectiveF0 = 261.6255653;
+  int detectedPitchOffsetCents = 0;
   std::vector<float> fitTarget;  // 44.1 kHz, trimmed, pitch-matched, peak 0.92
   std::vector<float> rawPitchTarget;
 };
@@ -363,6 +466,25 @@ PreparedSource prepareSource(const SampleToFmSource& source, const SampleToFmOpt
   trimSilence(prep.fitTarget);
   removeDc(prep.fitTarget);
   if (prep.fitTarget.size() > cap) prep.fitTarget.resize(cap);
+
+  // Measure the actual waveform fundamental before envelope shaping so octave-
+  // or cent-shifted game samples fit at their true sounding pitch and carry the
+  // exact offset in FmPatch::pitchOffsetCents.
+  {
+    double conf = 0.0;
+    const double nominalHz = midiToHz(static_cast<double>(prep.fitKey));
+    const double measuredHz = estimateFundamentalHz(prep.fitTarget, kAnalysisRate, nominalHz, &conf);
+    if (measuredHz > 30.0 && conf >= 0.55) {
+      const double measuredPitch = 69.0 + 12.0 * std::log2(measuredHz / 440.0);
+      int offsetCents = std::clamp(
+          static_cast<int>(std::lround((measuredPitch - static_cast<double>(prep.fitKey)) * 100.0)),
+          -3600, 3600);
+      if (std::abs(offsetCents) <= 3) offsetCents = 0;
+      prep.detectedPitchOffsetCents = offsetCents;
+    }
+    prep.effectiveF0 = midiToHz(static_cast<double>(prep.fitKey) +
+                                static_cast<double>(prep.detectedPitchOffsetCents) / 100.0);
+  }
 
   // Apply the articulation's ADSR when present and non-neutral so the fitter
   // matches the audible decayed voice rather than a flat raw sustain loop.
@@ -684,15 +806,18 @@ struct TargetFeatures {
   double f0 = 440.0;
 };
 
-TargetFeatures targetFeaturesOf(const std::vector<float>& target, int fitKey) {
+TargetFeatures targetFeaturesOf(const std::vector<float>& target, int fitKey,
+                                int pitchOffsetCents = 0) {
   TargetFeatures f;
   f.signal = target;
   f.envelope = envelopeOf(target, 32);
   f.harmonics.resize(kFitHarmonics, 0.0f);
-  f.f0 = midiToHz(static_cast<double>(fitKey));
+  const double effectivePitch =
+      static_cast<double>(fitKey) + static_cast<double>(pitchOffsetCents) / 100.0;
+  f.f0 = midiToHz(effectivePitch);
   std::uint16_t fnum = 0;
   std::uint8_t block = 0;
-  f.keyCode = keyToFnumBlock(static_cast<double>(fitKey), fnum, block);
+  f.keyCode = keyToFnumBlock(effectivePitch, fnum, block);
   f.envelopeFeatures = measureEnvelope(target, kAnalysisRate);
   const std::size_t begin = target.size() >= 2048 ? std::min(target.size() - 2048, target.size() / 5) : 0;
   std::vector<double> amps;
@@ -730,7 +855,9 @@ class FastYmSynth {
     prevSample_ = curSample_ = 0;
     std::uint16_t fnum = 0;
     std::uint8_t block = 0;
-    keyCode_ = keyToFnumBlock(static_cast<double>(key), fnum, block);
+    keyCode_ = keyToFnumBlock(
+        static_cast<double>(key) + static_cast<double>(patch_.pitchOffsetCents) / 100.0,
+        fnum, block);
     for (std::size_t i = 0; i < 4; ++i) {
       const config::FmOperator& op = patch_.operators[i];
       int dt = kYmDetune[op.detune & 3u][keyCode_];
@@ -1335,7 +1462,7 @@ SampleToFmAnalysis analyzeSampleToFm(const SampleToFmSource& source, const Sampl
   }
   a.sourceRootKey = prep.sourceRootKey;
   a.rootKey = prep.fitKey;
-  a.fundamentalHz = midiToHz(static_cast<double>(a.rootKey));
+  a.fundamentalHz = prep.effectiveF0;
   a.sourceSeconds = static_cast<double>(source.pcm.size()) / static_cast<double>(source.sampleRate);
   a.analysedSeconds = static_cast<double>(prep.fitTarget.size()) / kAnalysisRate;
   a.frames = static_cast<int>(prep.fitTarget.size());
@@ -1557,7 +1684,8 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
     result.error = "sample is too short for FM fitting";
     return result;
   }
-  TargetFeatures tf = targetFeaturesOf(prep.fitTarget, prep.fitKey);
+  TargetFeatures tf =
+      targetFeaturesOf(prep.fitTarget, prep.fitKey, prep.detectedPitchOffsetCents);
   Evaluator evaluator;
   evaluator.target = tf;
   evaluator.options = options;
@@ -1669,7 +1797,9 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
       return result;
     }
     const int algorithm = cf.algorithm & 7;
-    config::FmPatch bestPatch = cf.patch;
+    config::FmPatch baseCf = cf.patch;
+    baseCf.pitchOffsetCents = prep.detectedPitchOffsetCents;
+    config::FmPatch bestPatch = baseCf;
     applyEnvelopeFit(bestPatch, tf.envelopeFeatures, tf.keyCode, 1, options.fitEnvelope);
 
     if (options.fitAttackSustain) {
@@ -1713,7 +1843,7 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
       Score bestScore = evaluator.evaluate(bestPatch);
       // Try alternative envelope templates (bright pluck, fast mod decay, matched carrier+mod).
       for (int tmpl : {0, 2, 3, 4}) {
-        config::FmPatch trial = cf.patch;
+        config::FmPatch trial = baseCf;
         applyEnvelopeFit(trial, tf.envelopeFeatures, tf.keyCode, tmpl, options.fitEnvelope);
         const Score s = evaluator.evaluate(trial);
         if (s.total > bestScore.total + 1.0e-6) {
@@ -1977,7 +2107,8 @@ SampleToFmResult evaluateSampleToFmPatch(const SampleToFmSource& source,
     result.error = "sample is too short for FM evaluation";
     return result;
   }
-  const TargetFeatures tf = targetFeaturesOf(prep.fitTarget, prep.fitKey);
+  const TargetFeatures tf =
+      targetFeaturesOf(prep.fitTarget, prep.fitKey, patch.pitchOffsetCents);
   config::FmPatch evaluated = patch;
   evaluated.algorithm &= 7u;
   SampleToFmCandidate candidate;
