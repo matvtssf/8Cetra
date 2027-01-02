@@ -8,6 +8,7 @@
 #include "akseq/sf2/sf2_export.h"
 #include "dialog_chrome.h"
 #include "transport_button.h"
+#include "value_spin.h"
 
 #include <QAbstractItemView>
 #include <QCheckBox>
@@ -33,7 +34,6 @@
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSlider>
-#include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardItemModel>
@@ -146,12 +146,12 @@ std::vector<float> displayHarmonics(const std::vector<std::int16_t>& pcm, double
 
 double midiToHz(double key) { return 440.0 * std::pow(2.0, (key - 69.0) / 12.0); }
 
-QSpinBox* makeSpin(int lo, int hi, int value, const QString& objectName, QWidget* parent) {
-  auto* spin = new QSpinBox(parent);
-  spin->setRange(lo, hi);
-  spin->setValue(std::clamp(value, lo, hi));
-  spin->setKeyboardTracking(false);
-  spin->setAlignment(Qt::AlignCenter);
+ValueSpin* makeValueSpin(const Theme& theme, int lo, int hi, int value, int width,
+                         const QString& objectName, QWidget* parent) {
+  auto* spin = new ValueSpin(theme, parent);
+  spin->configure(lo, hi, std::clamp(value, lo, hi), std::numeric_limits<int>::min());
+  spin->setFixedWidth(width);
+  spin->setFixedHeight(26);
   spin->setObjectName(objectName);
   return spin;
 }
@@ -704,6 +704,11 @@ void SampleToFmDialog::buildUi() {
   destinationCombo_->setObjectName(QStringLiteral("sampleToFmDestination"));
   modeRow->addWidget(destinationCombo_);
   modeRow->addStretch(1);
+  seedLabel_ = makeCaption(locText("smp2fm.seed"), rightCard);
+  seedSpin_ = makeValueSpin(theme_, 1, 999999, 1, 82, QStringLiteral("sampleToFmSeed"), rightCard);
+  seedSpin_->setToolTip(locText("smp2fm.seed.hint"));
+  modeRow->addWidget(seedLabel_);
+  modeRow->addWidget(seedSpin_);
   fitButton_ = new QPushButton(locText("smp2fm.fit"), rightCard);
   fitButton_->setObjectName(QStringLiteral("sampleToFmFitButton"));
   fitButton_->setToolTip(locText("smp2fm.fit.hint"));
@@ -725,14 +730,16 @@ void SampleToFmDialog::buildUi() {
   quantizeCheck_->setChecked(true);
   jitterCheck_ = new QCheckBox(locText("smp2fm.jitter"), dacPage);
   jitterCheck_->setObjectName(QStringLiteral("sampleToFmJitter"));
-  jitterAmountSpin_ = makeSpin(0, 100, 35, QStringLiteral("sampleToFmJitterAmount"), dacPage);
-  jitterAmountSpin_->setSuffix(QStringLiteral("%"));
+  jitterAmountSpin_ =
+      makeValueSpin(theme_, 0, 100, 35, 62, QStringLiteral("sampleToFmJitterAmount"), dacPage);
+  auto* jitterUnit = makeHint(QStringLiteral("%"), dacPage);
   loopCheck_ = new QCheckBox(locText("smp2fm.loop"), dacPage);
   loopCheck_->setObjectName(QStringLiteral("sampleToFmLoop"));
   dacLayout->addWidget(normalizeCheck_);
   dacLayout->addWidget(quantizeCheck_);
   dacLayout->addWidget(jitterCheck_);
   dacLayout->addWidget(jitterAmountSpin_);
+  dacLayout->addWidget(jitterUnit);
   dacLayout->addWidget(loopCheck_);
   auto* dacNote = makeHint(locText("smp2fm.dac.note"), dacPage);
   dacLayout->addWidget(dacNote, 1);
@@ -745,7 +752,7 @@ void SampleToFmDialog::buildUi() {
   auto* fmTop = new QHBoxLayout();
   fmTop->setSpacing(8);
   fmTop->addWidget(makeCaption(locText("smp2fm.rootkey"), fmPage));
-  rootKeySpin_ = makeSpin(0, 127, 60, QStringLiteral("sampleToFmRootKey"), fmPage);
+  rootKeySpin_ = makeValueSpin(theme_, 0, 127, 60, 62, QStringLiteral("sampleToFmRootKey"), fmPage);
   rootKeySpin_->setToolTip(locText("smp2fm.rootkey.hint"));
   fmTop->addWidget(rootKeySpin_);
   fmTop->addSpacing(12);
@@ -800,13 +807,15 @@ void SampleToFmDialog::buildUi() {
   fitTimeMorphCheck_->setObjectName(QStringLiteral("sampleToFmFitMorph"));
   fitTimeMorphCheck_->setChecked(false);
   fitTimeMorphCheck_->setToolTip(locText("smp2fm.fit.morph.hint"));
-  morphStepSpin_ = makeSpin(15, 200, 40, QStringLiteral("sampleToFmMorphStep"), fmPage);
-  morphStepSpin_->setSuffix(QStringLiteral(" ms"));
+  morphStepSpin_ =
+      makeValueSpin(theme_, 15, 200, 40, 62, QStringLiteral("sampleToFmMorphStep"), fmPage);
+  auto* morphStepUnit = makeHint(QStringLiteral("ms"), fmPage);
   morphStepSpin_->setEnabled(false);
   algorithmRow->addWidget(fitDetuneCheck_);
   algorithmRow->addWidget(fitAttackSustainCheck_);
   algorithmRow->addWidget(fitTimeMorphCheck_);
   algorithmRow->addWidget(morphStepSpin_);
+  algorithmRow->addWidget(morphStepUnit);
   algorithmRow->addStretch(1);
   fmLayout->addLayout(algorithmRow);
   connect(fitTimeMorphCheck_, &QCheckBox::toggled, this,
@@ -879,10 +888,12 @@ void SampleToFmDialog::buildUi() {
   operatorTable_->horizontalHeader()->setMinimumSectionSize(28);
   operatorTable_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
   operatorTable_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-  operatorTable_->verticalHeader()->setDefaultSectionSize(28);
+  operatorTable_->verticalHeader()->setDefaultSectionSize(30);
   operatorTable_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
   operatorTable_->horizontalHeader()->setFixedHeight(26);
-  operatorTable_->setMinimumHeight(144);
+  operatorTable_->setMinimumHeight(150);
+  operatorTable_->setStyleSheet(QStringLiteral(
+      "QTableWidget#sampleToFmOperatorTable QLineEdit { padding: 1px 2px; min-height: 0px; margin: 0px; }"));
   const std::array<int, 10> spinMin{0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
   const std::array<int, 10> spinMax{15, 7, 127, 3, 31, 31, 31, 15, 15, 15};
   const std::array<const char*, 10> spinNames{
@@ -892,52 +903,64 @@ void SampleToFmDialog::buildUi() {
     nameItem->setTextAlignment(Qt::AlignCenter);
     operatorTable_->setItem(row, 0, nameItem);
     for (int col = 0; col < 10; ++col) {
-      auto* edit = new QLineEdit(operatorTable_);
+      auto* cell = new QWidget(operatorTable_);
+      auto* cellLayout = new QHBoxLayout(cell);
+      cellLayout->setContentsMargins(2, 0, 2, 0);
+      cellLayout->setSpacing(0);
+      auto* edit = new QLineEdit(cell);
       edit->setValidator(new QIntValidator(spinMin[static_cast<std::size_t>(col)],
                                            spinMax[static_cast<std::size_t>(col)], edit));
       edit->setText(QStringLiteral("0"));
       edit->setAlignment(Qt::AlignCenter);
       edit->setMaxLength(3);
-      edit->setMinimumWidth(32);
-      edit->setMaximumWidth(64);
+      edit->setFixedHeight(24);
+      edit->setMinimumWidth(0);
+      edit->setMaximumWidth(QWIDGETSIZE_MAX);
       edit->setObjectName(QStringLiteral("sampleToFmOp%1%2")
                               .arg(row + 1)
                               .arg(QLatin1String(spinNames[static_cast<std::size_t>(col)])));
       edit->setToolTip(QStringLiteral("%1 - type a value and press Enter")
                            .arg(QString::fromLatin1(spinNames[static_cast<std::size_t>(col)])));
       opSpins_[static_cast<std::size_t>(row)][static_cast<std::size_t>(col)] = edit;
-      operatorTable_->setCellWidget(row, col + 1, edit);
+      cellLayout->addWidget(edit, 1, Qt::AlignVCenter);
+      operatorTable_->setCellWidget(row, col + 1, cell);
       connect(edit, &QLineEdit::editingFinished, this, [this]() { onEditorChanged(); });
     }
-    auto* am = new QCheckBox(operatorTable_);
+    auto* amCell = new QWidget(operatorTable_);
+    auto* amLayout = new QHBoxLayout(amCell);
+    amLayout->setContentsMargins(0, 0, 0, 0);
+    amLayout->setSpacing(0);
+    amLayout->setAlignment(Qt::AlignCenter);
+    auto* am = new QCheckBox(amCell);
     am->setObjectName(QStringLiteral("sampleToFmOp%1Am").arg(row + 1));
     opAmChecks_[static_cast<std::size_t>(row)] = am;
-    operatorTable_->setCellWidget(row, 11, am);
+    amLayout->addWidget(am);
+    operatorTable_->setCellWidget(row, 11, amCell);
     connect(am, &QCheckBox::toggled, this, [this](bool) { onEditorChanged(); });
   }
   editorLayout->addWidget(operatorTable_);
 
   auto* channelRow = new QHBoxLayout();
-  channelRow->setSpacing(6);
+  channelRow->setSpacing(4);
   channelRow->addWidget(makeCaption(locText("smp2fm.editor.algorithm"), editorBox));
-  algorithmSpin_ = makeSpin(0, 7, 0, QStringLiteral("sampleToFmAlgorithm"), editorBox);
+  algorithmSpin_ = makeValueSpin(theme_, 0, 7, 0, 46, QStringLiteral("sampleToFmAlgorithm"), editorBox);
   channelRow->addWidget(algorithmSpin_);
-  channelRow->addSpacing(6);
+  channelRow->addSpacing(2);
   channelRow->addWidget(makeCaption(locText("smp2fm.editor.feedback"), editorBox));
-  feedbackSpin_ = makeSpin(0, 7, 0, QStringLiteral("sampleToFmFeedback"), editorBox);
+  feedbackSpin_ = makeValueSpin(theme_, 0, 7, 0, 46, QStringLiteral("sampleToFmFeedback"), editorBox);
   channelRow->addWidget(feedbackSpin_);
-  channelRow->addSpacing(6);
+  channelRow->addSpacing(2);
   lfoEnableCheck_ = new QCheckBox(locText("smp2fm.editor.lfo"), editorBox);
   lfoEnableCheck_->setObjectName(QStringLiteral("sampleToFmLfoEnable"));
   channelRow->addWidget(lfoEnableCheck_);
   channelRow->addWidget(makeCaption(locText("smp2fm.editor.lfo.rate"), editorBox));
-  lfoRateSpin_ = makeSpin(0, 7, 0, QStringLiteral("sampleToFmLfoRate"), editorBox);
+  lfoRateSpin_ = makeValueSpin(theme_, 0, 7, 0, 46, QStringLiteral("sampleToFmLfoRate"), editorBox);
   channelRow->addWidget(lfoRateSpin_);
   channelRow->addWidget(makeCaption(QStringLiteral("AMS"), editorBox));
-  amsSpin_ = makeSpin(0, 3, 0, QStringLiteral("sampleToFmAms"), editorBox);
+  amsSpin_ = makeValueSpin(theme_, 0, 3, 0, 46, QStringLiteral("sampleToFmAms"), editorBox);
   channelRow->addWidget(amsSpin_);
   channelRow->addWidget(makeCaption(QStringLiteral("PMS"), editorBox));
-  pmsSpin_ = makeSpin(0, 7, 0, QStringLiteral("sampleToFmPms"), editorBox);
+  pmsSpin_ = makeValueSpin(theme_, 0, 7, 0, 46, QStringLiteral("sampleToFmPms"), editorBox);
   channelRow->addWidget(pmsSpin_);
   channelRow->addStretch(1);
   editorLayout->addLayout(channelRow);
@@ -1178,7 +1201,13 @@ void SampleToFmDialog::buildUi() {
   connect(qualityCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
     if (modeCombo_->currentIndex() == 1 && !sourceData_.pcm.empty()) startFit();
   });
-  connect(rootKeySpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) {
+  seedSpin_->setChanged([this](int) {
+    if (!syncingControls_ && modeCombo_ != nullptr && modeCombo_->currentIndex() == 1 &&
+        !sourceData_.pcm.empty()) {
+      startFit();
+    }
+  });
+  rootKeySpin_->setChanged([this](int) {
     if (syncingControls_ || modeCombo_ == nullptr || modeCombo_->currentIndex() != 1 ||
         sourceData_.pcm.empty()) {
       return;
@@ -1195,18 +1224,18 @@ void SampleToFmDialog::buildUi() {
   connect(jitterCheck_, &QCheckBox::toggled, this, [this](bool) {
     if (!syncingControls_ && modeCombo_->currentIndex() == 0) refreshDacPreview();
   });
-  connect(jitterAmountSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) {
+  jitterAmountSpin_->setChanged([this](int) {
     if (!syncingControls_ && modeCombo_->currentIndex() == 0) refreshDacPreview();
   });
   connect(loopCheck_, &QCheckBox::toggled, this, [this](bool) {
     if (!syncingControls_ && modeCombo_->currentIndex() == 0) refreshDacPreview();
   });
-  connect(algorithmSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { onEditorChanged(); });
-  connect(feedbackSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { onEditorChanged(); });
+  algorithmSpin_->setChanged([this](int) { onEditorChanged(); });
+  feedbackSpin_->setChanged([this](int) { onEditorChanged(); });
   connect(lfoEnableCheck_, &QCheckBox::toggled, this, [this](bool) { onEditorChanged(); });
-  connect(lfoRateSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { onEditorChanged(); });
-  connect(amsSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { onEditorChanged(); });
-  connect(pmsSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { onEditorChanged(); });
+  lfoRateSpin_->setChanged([this](int) { onEditorChanged(); });
+  amsSpin_->setChanged([this](int) { onEditorChanged(); });
+  pmsSpin_->setChanged([this](int) { onEditorChanged(); });
 
   updateDestinationOptions();
   updateTargetUi();
@@ -1260,7 +1289,9 @@ void SampleToFmDialog::populateSourceTable() {
         row.frames = sp.pcm.size();
         row.sampleRate = sp.sampleRate > 0 ? sp.sampleRate : sourceBank_->articulations[i].storedRateHz;
         row.rootKey = sp.rootKey >= 0 ? sp.rootKey : sourceBank_->articulations[i].unityKey;
-        row.fineTuneCents = sp.tuneCents;
+        row.fineTuneCents =
+            sp.rootKey >= 0 ? sp.tuneCents
+                            : (sourceBank_->articulations[i].fineTuneCents + sp.tuneCents);
         row.looped = sp.looped;
         row.loopStart = sp.loopStart;
         row.loopEnd = sp.loopEnd;
@@ -1292,8 +1323,13 @@ void SampleToFmDialog::populateSourceTable() {
             row.loopStart = 0;
             row.loopEnd = static_cast<std::uint32_t>(brr.pcm.size());
             if (row.looped) {
-              const std::uint32_t loopByte =
-                  art.sourceBrrLoop >= art.sourceBrrOffset ? art.sourceBrrLoop - art.sourceBrrOffset : 0;
+              std::uint32_t loopByte = 0;
+              if (art.sourceBrrLoop > 0 && art.sourceBrrLoop < art.sourceBrrBytes) {
+                loopByte = art.sourceBrrLoop;
+              } else if (art.sourceBrrLoop >= art.sourceBrrOffset &&
+                         art.sourceBrrLoop < art.sourceBrrOffset + art.sourceBrrBytes) {
+                loopByte = art.sourceBrrLoop - art.sourceBrrOffset;
+              }
               const std::size_t loopSample = static_cast<std::size_t>(loopByte / 9u) * 16u;
               row.loopStart = static_cast<std::uint32_t>(
                   std::min(loopSample, brr.pcm.size() > 16 ? brr.pcm.size() - 16 : static_cast<std::size_t>(0)));
@@ -1759,6 +1795,8 @@ void SampleToFmDialog::updateModeUi() {
   modeOptionsStack_->setCurrentIndex(fm ? 1 : 0);
   destinationLabel_->setVisible(!fm);
   destinationCombo_->setVisible(!fm);
+  if (seedLabel_ != nullptr) seedLabel_->setVisible(fm);
+  if (seedSpin_ != nullptr) seedSpin_->setVisible(fm);
   fitButton_->setVisible(fm);
   if (candidateColumn_ != nullptr) candidateColumn_->setVisible(fm);
   if (editorBox_ != nullptr) editorBox_->setVisible(fm);
@@ -1868,7 +1906,11 @@ akseq::codec::genesis::SampleToFmOptions SampleToFmDialog::collectOptions() cons
   opts.dacLoop = loopCheck_->isChecked();
   opts.dacLoopStart = 0;
   opts.dacLoopEnd = 0;
-  opts.dacSeed = 0x2612u;
+  const int seedNum = seedSpin_ != nullptr ? seedSpin_->value() : 1;
+  opts.dacSeed = (seedNum <= 1)
+                     ? 0x2612u
+                     : std::max<std::uint32_t>(
+                           1u, 0x2612u ^ (static_cast<std::uint32_t>(seedNum) * 0x9E3779B9u));
   opts.fitDetune = fitDetuneCheck_ != nullptr ? fitDetuneCheck_->isChecked() : true;
   opts.fitAttackSustain =
       fitAttackSustainCheck_ != nullptr ? fitAttackSustainCheck_->isChecked() : true;
@@ -1977,6 +2019,18 @@ void SampleToFmDialog::selectCandidate(int index) {
   updateApplyState();
   if (editorHintLabel_ != nullptr) {
     editorHintLabel_->setText(QString::fromStdString(candidates_[static_cast<std::size_t>(index)].label));
+  }
+  if (selectedSource_ >= 0 && selectedSource_ < static_cast<int>(sources_.size())) {
+    SourceRow& src = sources_[static_cast<std::size_t>(selectedSource_)];
+    if (src.hasConvertedResult) {
+      const auto& chosen = candidates_[static_cast<std::size_t>(index)];
+      src.convertedCandidateIndex = index;
+      src.convertedEntry.mode = akseq::codec::genesis::SampleToFmMode::FmRebuild;
+      src.convertedEntry.fmPatch = chosen.patch;
+      src.matchScore = chosen.score;
+      updateSourceRowVisuals(selectedSource_);
+      scheduleSongPreviewRefresh();
+    }
   }
 }
 
@@ -2158,6 +2212,7 @@ void SampleToFmDialog::setBatchControlsEnabled(bool enabled) {
   if (targetCombo_ != nullptr) targetCombo_->setEnabled(enabled);
   if (modeCombo_ != nullptr) modeCombo_->setEnabled(enabled);
   if (modeOptionsStack_ != nullptr) modeOptionsStack_->setEnabled(enabled);
+  if (seedSpin_ != nullptr) seedSpin_->setEnabled(enabled);
   if (candidateTable_ != nullptr) candidateTable_->setEnabled(enabled);
   if (editorBox_ != nullptr) editorBox_->setEnabled(enabled);
   updateApplyState();

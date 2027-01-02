@@ -38344,7 +38344,8 @@ void MainWindow::openSampleToFmDialog() {
         }
         akseq::play::SessionPlanRequest planRequest;
         planRequest.document = &seq_;
-        planRequest.hubCarrier = nullptr;
+        planRequest.hubCarrier =
+            playback_.sdspEnginePlanFromCarrierForCheck() ? &sessionHubScore_ : nullptr;
         planRequest.bank = previewBank.get();
         planRequest.velocities = noteVelocities();
         planRequest.sourceDriverId = driverId_;

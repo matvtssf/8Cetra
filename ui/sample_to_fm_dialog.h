@@ -28,7 +28,6 @@ class QMouseEvent;
 class QProgressBar;
 class QPushButton;
 class QSlider;
-class QSpinBox;
 class QStackedWidget;
 class QTableWidget;
 class QTabWidget;
@@ -39,6 +38,7 @@ namespace akseq::ui {
 class Playback;
 class SampleToFmChart;
 class TransportButton;
+class ValueSpin;
 
 // Native Samples -> YM2612 workbench.
 //
@@ -303,13 +303,15 @@ class SampleToFmDialog : public QDialog {
   SampleToFmChart* waveformChart_ = nullptr;
   SampleToFmChart* envelopeChart_ = nullptr;
   SampleToFmChart* harmonicChart_ = nullptr;
-  QSpinBox* rootKeySpin_ = nullptr;
-  QSpinBox* jitterAmountSpin_ = nullptr;
-  QSpinBox* feedbackSpin_ = nullptr;
-  QSpinBox* algorithmSpin_ = nullptr;
-  QSpinBox* lfoRateSpin_ = nullptr;
-  QSpinBox* amsSpin_ = nullptr;
-  QSpinBox* pmsSpin_ = nullptr;
+  QLabel* seedLabel_ = nullptr;
+  ValueSpin* seedSpin_ = nullptr;
+  ValueSpin* rootKeySpin_ = nullptr;
+  ValueSpin* jitterAmountSpin_ = nullptr;
+  ValueSpin* feedbackSpin_ = nullptr;
+  ValueSpin* algorithmSpin_ = nullptr;
+  ValueSpin* lfoRateSpin_ = nullptr;
+  ValueSpin* amsSpin_ = nullptr;
+  ValueSpin* pmsSpin_ = nullptr;
   QCheckBox* normalizeCheck_ = nullptr;
   QCheckBox* quantizeCheck_ = nullptr;
   QCheckBox* jitterCheck_ = nullptr;
@@ -317,7 +319,7 @@ class SampleToFmDialog : public QDialog {
   QCheckBox* fitDetuneCheck_ = nullptr;
   QCheckBox* fitAttackSustainCheck_ = nullptr;
   QCheckBox* fitTimeMorphCheck_ = nullptr;
-  QSpinBox* morphStepSpin_ = nullptr;
+  ValueSpin* morphStepSpin_ = nullptr;
   QCheckBox* lfoEnableCheck_ = nullptr;
   std::array<QCheckBox*, 8> algorithmChecks_{};
   std::array<QSlider*, 3> weightSliders_{};

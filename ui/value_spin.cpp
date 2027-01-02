@@ -74,7 +74,7 @@ void ValueSpin::paintEvent(QPaintEvent* event) {
                    rect().height() / 2 - 1);
   const auto button = [&](const QRect& buttonRect, bool hovered, bool isUp) {
     p.setPen(QPen(theme_.borderStrong, 1));
-    p.setBrush(hovered ? theme_.controlBgHover : theme_.controlBg);
+    p.setBrush((isEnabled() && hovered) ? theme_.controlBgHover : theme_.controlBg);
     p.drawRoundedRect(QRectF(buttonRect).adjusted(0.5, 0.5, -1.5, -1.5), 4, 4);
     const QPointF centre = QRectF(buttonRect).center();
     QPolygonF arrow;
@@ -86,7 +86,7 @@ void ValueSpin::paintEvent(QPaintEvent* event) {
             << QPointF(centre.x(), centre.y() + 2.5);
     }
     p.setPen(Qt::NoPen);
-    p.setBrush(theme_.textPrimary);
+    p.setBrush(isEnabled() ? theme_.textPrimary : theme_.textFaint);
     p.drawPolygon(arrow);
   };
   button(up, hoverUp_, true);
