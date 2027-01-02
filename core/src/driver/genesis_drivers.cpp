@@ -1,8 +1,11 @@
 #include "akseq/driver/genesis_drivers.h"
 
+#include "akseq/codec/genesis/genesis_export.h"
 #include "akseq/codec/genesis/genesis_import.h"
 #include "akseq/codec/genesis/cda_import.h"
 #include "akseq/driver/driver.h"
+#include "akseq/driver/import_hub.h"
+#include "akseq/play/hub_schedule.h"
 
 #include <array>
 #include <cstdint>
@@ -69,9 +72,11 @@ class GenesisInputDriver final : public InputDriver {
   }
 };
 
-// The three Genesis-family catalogue targets (genesis, segacd, genesis32x) are
-// playback-only in this build: VGM/native export is disabled until a real driver
-// output decision is made.
+// The three Genesis-family catalogue targets (genesis, segacd, genesis32x) share
+// one host-side VGM compiler: no 68k/Z80 driver is embedded because VGM is a
+// timed register-write log.  The chip profile the user selects in the Samples
+// to FM / Song Info surfaces decides which rows the bank carries (FM, PSG,
+// YM2612 DAC, RF5C164, 32X PWM); the writer declares only the chips actually used.
 class GenesisOutputDriver final : public OutputDriver {
  public:
   explicit GenesisOutputDriver(std::string_view id) : id_(id) {}
@@ -84,16 +89,71 @@ class GenesisOutputDriver final : public OutputDriver {
     return config::ChannelAllocation::OneToOne;
   }
   [[nodiscard]] bool wantsDriverBase() const noexcept override { return false; }
-  [[nodiscard]] bool isReadOnly() const noexcept override { return true; }
-  [[nodiscard]] bool canEncode(const OutputRequest&) const noexcept override { return false; }
+  [[nodiscard]] bool isReadOnly() const noexcept override { return false; }
+  [[nodiscard]] bool canEncode(const OutputRequest& request) const noexcept override {
+    return request.sequence != nullptr && request.bank != nullptr && !request.bank->empty();
+  }
 
-  [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest&) const override {
+  [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest& request) const override {
     OutputResult result;
+    if (!canEncode(request)) {
+      result.report.diagnostics.emplace_back(
+          std::string(id_) + " VGM export: a song sequence and a non-empty bank are required");
+      return {.value = std::move(result),
+              .error = {.code = base::Code::UnsupportedValue,
+                        .detail = "VGM export needs a song sequence and a non-empty instrument bank"}};
+    }
+    // A session hub is the preferred schedule because it already carries the
+    // landed timing, expression lanes and loop range.  For a writer called
+    // directly without a session (tests, plugin callers) project the model
+    // through the same carrier the load path uses rather than inventing a
+    // second event walk.
+    akseq::hub::HubScore projected;
+    const akseq::hub::HubScore* score = request.hub;
+    if (score == nullptr || score->tracks.empty()) {
+      const std::string sourceDriver =
+          request.sourceDriverId.empty() ? std::string(id_) : request.sourceDriverId;
+      akseq::driver::HubCarrierResult carrier =
+          projectToHub(*request.sequence, request.bank, sourceDriver, "", request.velocities);
+      if (!carrier.projected || carrier.score.tracks.empty()) {
+        std::string reason = "VGM export: the session could not be projected to a hub schedule";
+        if (!carrier.report.empty()) reason += " (" + carrier.report.front() + ")";
+        result.report.diagnostics.emplace_back(reason);
+        return {.value = std::move(result),
+                .error = {.code = base::Code::UnsupportedValue, .detail = reason}};
+      }
+      projected = std::move(carrier.score);
+      score = &projected;
+    }
+    akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(*score);
+    if (plan.tracks.empty()) {
+      const std::string reason = "VGM export: the song has no tracks to schedule";
+      result.report.diagnostics.emplace_back(reason);
+      return {.value = std::move(result),
+              .error = {.code = base::Code::UnsupportedValue, .detail = reason}};
+    }
+    auto exported = akseq::codec::genesis::exportGenesisVgm(
+        plan, *request.bank, request.instrumentModel);
+    if (!exported.ok()) {
+      const std::string reason = "VGM export: " + exported.error.detail;
+      result.report.diagnostics.emplace_back(reason);
+      return {.value = std::move(result),
+              .error = {.code = exported.error.code, .detail = reason}};
+    }
+    result.form = OutputForm::VgmFile;
+    result.bytes = std::move(exported.value.bytes);
+    result.report.identity = exported.value.fmNotes + exported.value.psgNotes +
+                             exported.value.rf5c164Notes + exported.value.pwmNotes +
+                             exported.value.dacNotes;
+    result.report.diagnostics = exported.value.diagnostics;
     result.report.diagnostics.emplace_back(
-        std::string(id_) + " output: Genesis-family targets are playback-only in this build (VGM/native export disabled)");
-    return {.value = std::move(result),
-            .error = {.code = base::Code::UnsupportedValue,
-                      .detail = "Sega Genesis / Sega CD / 32X native export is disabled (playback-only)"}};
+        "VGM 1.71: " + std::to_string(result.bytes.size()) + " bytes, " +
+        std::to_string(exported.value.fmNotes) + " FM, " +
+        std::to_string(exported.value.psgNotes) + " PSG, " +
+        std::to_string(exported.value.dacNotes) + " DAC, " +
+        std::to_string(exported.value.rf5c164Notes) + " RF5C164, " +
+        std::to_string(exported.value.pwmNotes) + " PWM note(s)");
+    return {.value = std::move(result), .error = {}};
   }
 
  private:

@@ -277,6 +277,10 @@ base::Result<PsfWriteResult> writePsf(const PsfWriteRequest& request) {
       return fail(Code::UnsupportedValue,
                   "writePsf: a SequenceFile output is written verbatim by the cartridge export path, not as a PSF");
 
+    case OutputForm::VgmFile:
+      return fail(Code::UnsupportedValue,
+                  "writePsf: a VgmFile output is written by the VGM export path, not as a PSF");
+
     case OutputForm::Psf2Container: {
       // The ffx writer's bytes already ARE the complete .minipsf2 (docs/122 §122.2.8): a PSF2
       // header + reserved-area filesystem + tags. Same pass-through contract as SpcSnapshot,

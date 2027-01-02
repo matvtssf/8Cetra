@@ -12548,6 +12548,8 @@ void MainWindow::onExportDialog() {
 void MainWindow::onExportPsf() {
   const QString exportLabel =
       akseq::config::isSnesWriterDriverId(psfOutputDriverId_) ? QStringLiteral("SPC export")
+      : (psfOutputDriverId_ == "genesis" || psfOutputDriverId_ == "segacd" ||
+         psfOutputDriverId_ == "genesis32x") ? uiText("io.vgm.export")
       : psfOutputDriverId_ == "it" ? QStringLiteral("IT export")
       : psfOutputDriverId_ == "n64" ? QStringLiteral("N64 export")
       : psfOutputDriverId_ == "ffx" ? QStringLiteral("PSF2 export")
@@ -12616,8 +12618,12 @@ bool MainWindow::exportPsfInteractive(QString* error) {
     // THE N64 MML WRITER (docs/165-170): a COMPLETE sequence file (`.m64` for SM64, `.aseq` for OoT/MM),
     // not a PSF — the suggestion carries the cartridge family's extension and the Save picker offers both.
     const bool n64Target = pluginDriver != nullptr && pluginDriver->id() == "n64";
+    const bool vgmTarget = pluginDriver != nullptr &&
+                           (pluginDriver->id() == "genesis" || pluginDriver->id() == "genesis32x" ||
+                            pluginDriver->id() == "segacd");
     const QString suggested =
-        itTarget ? pluginStem + QStringLiteral("_edited.it")
+        vgmTarget ? pluginStem + QStringLiteral("_export.vgm")
+        : itTarget ? pluginStem + QStringLiteral("_edited.it")
         : n64Target ? pluginStem + QStringLiteral("_edited.m64")
         : snesTarget ? pluginStem + QStringLiteral("_edited.spc")
                      : psf2Target ? pluginStem + QStringLiteral("_edited.minipsf2")
@@ -12639,7 +12645,17 @@ bool MainWindow::exportPsfInteractive(QString* error) {
     // THE MODULE PICKER (docs/138): a `.it` export is a complete module file, so it gets its own filter and
     // default extension. `choosePsfSavePath` would offer *.psf/*.minipsf and misname the artefact.
     QString pluginPath;
-    if (itTarget) {
+    if (vgmTarget) {
+      QString chosen = QFileDialog::getSaveFileName(
+          this, uiText("io.title.exportPsf"),
+          QFileInfo(songPath_).absolutePath() + QLatin1Char('/') + suggested,
+          QStringLiteral("%1 (*.vgm)").arg(uiText("export.tab.vgm")));
+      if (chosen.isEmpty()) return false;
+      if (!chosen.endsWith(QStringLiteral(".vgm"), Qt::CaseInsensitive)) {
+        chosen += QStringLiteral(".vgm");
+      }
+      pluginPath = chosen;
+    } else if (itTarget) {
       QString chosen = QFileDialog::getSaveFileName(
           this, uiText("io.title.exportPsf"),
           QFileInfo(songPath_).absolutePath() + QLatin1Char('/') + suggested,
@@ -13531,6 +13547,63 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
       *error = QStringLiteral("%1 is a playback-only driver (native export is disabled)").arg(driverId);
     }
     return false;
+  }
+
+  // THE GENESIS FAMILY WRITES A COMPLETE VGM 1.71 REGISTER LOG.  It needs no
+  // driver-base document and no PSF host image: the hub schedule and the active
+  // bank (including FM patches / RF5C164 / 32X PWM rows created by the Samples
+  // to FM workbench) are the whole source.  Dispatching here keeps the generic
+  // PSF path from asking for a driver base that these writers never use.
+  if (driver->id() == "genesis" || driver->id() == "segacd" || driver->id() == "genesis32x") {
+    if (!hasSong()) {
+      if (error != nullptr) *error = QStringLiteral("no song is loaded");
+      return false;
+    }
+    const std::shared_ptr<const akseq::play::AkaoBank> activeBank =
+        (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty())
+            ? loadedSourceBank_
+            : playback_.sharedBank();
+    if (activeBank == nullptr || activeBank->empty()) {
+      if (error != nullptr) *error = QStringLiteral("VGM export needs the song's instrument bank");
+      return false;
+    }
+    psfExportDetail_.clear();
+    const std::shared_ptr<const akseq::codec::akao::Sequence> exportModel =
+        exportSequenceForOutputTarget(std::string(driver->id()));
+    akseq::driver::OutputRequest request;
+    request.sequence = exportModel.get();
+    request.bank = activeBank.get();
+    request.hub = sessionHubScore_.tracks.empty() ? nullptr : &sessionHubScore_;
+    request.sourceDriverId = driverId_;
+    request.instrumentModel = importedInstrumentModel_.get();
+    request.velocities = noteVelocities();
+    request.title = currentSongLabel();
+    const auto encoded = driver->encode(request);
+    if (!encoded.ok()) {
+      for (const std::string& line : encoded.value.report.diagnostics) {
+        psfExportDetail_.push_back(line);
+      }
+      if (error != nullptr) *error = QString::fromStdString(encoded.error.detail);
+      return false;
+    }
+    QFile out(outPath);
+    if (!out.open(QIODevice::WriteOnly)) {
+      if (error != nullptr) *error = QStringLiteral("cannot write %1").arg(outPath);
+      return false;
+    }
+    const qint64 written = out.write(reinterpret_cast<const char*>(encoded.value.bytes.data()),
+                                     static_cast<qint64>(encoded.value.bytes.size()));
+    out.close();
+    if (written != static_cast<qint64>(encoded.value.bytes.size())) {
+      if (error != nullptr) *error = QStringLiteral("short write to %1").arg(outPath);
+      return false;
+    }
+    psfExportDetail_.push_back("driver=" + std::string(driver->id()) + " form=vgm written=" +
+                               std::to_string(encoded.value.bytes.size()) + " bytes");
+    for (const std::string& line : encoded.value.report.diagnostics) {
+      psfExportDetail_.push_back(line);
+    }
+    return true;
   }
 
   // A MODULE IS A COMPLETE FILE, NOT A PSF (docs/138 §4.9): the bytes ARE the file, so they are written

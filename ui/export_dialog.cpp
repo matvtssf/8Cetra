@@ -88,6 +88,15 @@ bool driverWritesModule(const QString& driverId) {
   return driver != nullptr && driver->id() == "it";
 }
 
+// THE GENESIS-FAMILY WRITER produces a complete VGM 1.71 register log, not a PSF.  Its label follows the same
+// registered-driver identity as SPC/IT so a tab cannot name a container the bytes are not in.
+bool driverWritesVgm(const QString& driverId) {
+  if (driverId.isEmpty()) return false;
+  const akseq::driver::OutputDriver* driver = akseq::driver::outputDriverById(driverId.toStdString());
+  return driver != nullptr &&
+         (driver->id() == "genesis" || driver->id() == "segacd" || driver->id() == "genesis32x");
+}
+
 // THE OTHER TWO NON-PSF NATIVE FORMATS, named by the writer that actually produces them: FFX emits a
 // complete PSF2 container, and the N64 writer emits a cartridge sequence file (.m64/.aseq), not a PSF.
 bool driverWritesPsf2(const QString& driverId) {
@@ -725,9 +734,10 @@ void ExportDialog::syncTabRows() {
   const bool wav = active == ExportFormat::Wav;
   const bool spc = selectedDriverIsSnes();
   const bool module = driverWritesModule(outputDriverId_);
+  const bool vgm = driverWritesVgm(outputDriverId_);
   const bool psf2 = driverWritesPsf2(outputDriverId_);
   const bool n64 = driverWritesN64Sequence(outputDriverId_);
-  const bool psf1 = native && !spc && !module && !psf2 && !n64;
+  const bool psf1 = native && !spc && !module && !vgm && !psf2 && !n64;
   const bool unlocked = isDriverUnlocked();
 
   form_->setRowVisible(title_, psf1 || (native && spc));
@@ -782,6 +792,7 @@ void ExportDialog::syncFormatLabels() {
   const bool spc = selectedDriverIsSnes();
   // AND THE IT WRITER SAYS "IT MODULE": a complete module file is not a PSF either (docs/138).
   const bool module = driverWritesModule(outputDriverId());
+  const bool vgm = driverWritesVgm(outputDriverId());
   const bool psf2 = driverWritesPsf2(outputDriverId());
   const bool n64Sequence = driverWritesN64Sequence(outputDriverId());
   // The native tab is looked up by format data, not by index: a read-only driver has no native tab
@@ -790,6 +801,7 @@ void ExportDialog::syncFormatLabels() {
     for (int i = 0; i < tabs_->count(); ++i) {
       if (tabs_->tabBar()->tabData(i).toInt() != static_cast<int>(ExportFormat::Psf)) continue;
       tabs_->setTabText(i, text(module ? "export.tab.it"
+                                      : vgm ? "export.tab.vgm"
                                       : spc ? "export.tab.spc"
                                             : psf2 ? "export.tab.psf2"
                                                    : n64Sequence ? "export.tab.n64"
@@ -807,6 +819,7 @@ void ExportDialog::syncFormatLabels() {
       note_->setText(text("export.note.wav"));
     } else {
       note_->setText(text(module ? "export.note.it"
+                                 : vgm ? "export.note.vgm"
                                  : spc ? "export.note.spc"
                                        : psf2 ? "export.note.psf2"
                                               : n64Sequence ? "export.note.n64" : "export.note"));
@@ -906,6 +919,7 @@ QString ExportDialog::summary() const {
   if (format() == ExportFormat::Psf && selectedDriverIsSnes()) which = "spc";
   if (format() == ExportFormat::Psf && driverWritesPsf2(outputDriverId())) which = "psf2";
   if (format() == ExportFormat::Psf && driverWritesN64Sequence(outputDriverId())) which = "n64";
+  if (format() == ExportFormat::Psf && driverWritesVgm(outputDriverId())) which = "vgm";
   return QStringLiteral("export %1  \"%2\"  artist \"%3\"  length %4s  fade %5s  sf2=%6")
       .arg(QString::fromLatin1(which))
       .arg(title())

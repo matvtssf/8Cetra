@@ -199,6 +199,9 @@ void testDriver(const akseq::ui::Theme& theme, const char* driverId, bool expect
 
   const bool hasNative = selectTab(c, akseq::ui::ExportFormat::Psf);
   check(hasNative == expectNativeTab, id + (expectNativeTab ? " has native tab" : " omits native tab"));
+  if (expectNativeTab && (id == "genesis" || id == "segacd" || id == "genesis32x")) {
+    check(dlg.formatTabText() == QStringLiteral("VGM"), id + " native tab must be labelled VGM");
+  }
   if (expectNativeTab && hasNative) {
     verifyRows(id + "/native", c, nativeExpected);
     check(dlg.size() == initialSize, id + "/native keeps fixed size");
@@ -264,9 +267,9 @@ int main(int argc, char** argv) {
   testDriver(theme, "n64", true, systemOnly, shotDir);
   testDriver(theme, "gc", false, systemOnly, shotDir, QString(),
              QStringLiteral("export_gc_mid.png"));
-  testDriver(theme, "genesis", false, systemOnly, shotDir);
-  testDriver(theme, "segacd", false, systemOnly, shotDir);
-  testDriver(theme, "genesis32x", false, systemOnly, shotDir);
+  testDriver(theme, "genesis", true, systemOnly, shotDir);
+  testDriver(theme, "segacd", true, systemOnly, shotDir);
+  testDriver(theme, "genesis32x", true, systemOnly, shotDir);
   testDriver(theme, "ff1", false, systemOnly, shotDir);
 
   if (gFailures == 0) {

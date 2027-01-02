@@ -285,6 +285,9 @@ enum class OutputForm : std::uint8_t {
   // only with the target game's own sound bank/set, which the writer does not emit. The report says so;
   // the export dialog must describe the bank/set requirement rather than offer a "self-contained" file.
   SequenceFile = 6,
+  // A COMPLETE VGM 1.71 file (YM2612 + SN76489, optionally RF5C164 / 32X PWM). The bytes ARE the whole file and
+  // the shell writes them verbatim; it is a self-contained playback log, not a PSF or a tracker module.
+  VgmFile = 7,
 };
 
 struct OutputRequest {

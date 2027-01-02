@@ -2,6 +2,9 @@
 #include "akseq/codec/genesis/genesis_export.h"
 #include "akseq/codec/genesis/genesis_import.h"
 #include "akseq/codec/genesis/vgm.h"
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/driver/registry.h"
+#include "akseq/hub/hub_score.h"
 
 #include <algorithm>
 #include <chrono>
@@ -453,6 +456,71 @@ void testRealVgmSampleIfPresent() {
   }
 }
 
+void testGenesisOutputDriverVgm() {
+  using namespace akseq::driver;
+  using namespace akseq::codec::genesis;
+  const OutputDriver* driver = outputDriverById("genesis");
+  check(driver != nullptr && !driver->isReadOnly(), "the Genesis output driver is a writable VGM writer");
+  if (driver == nullptr) return;
+  akseq::play::AkaoBank bank = makeOneRowBank();
+  bank.genesisPatches[0].kind = akseq::config::GenesisVoiceKind::Fm;
+  bank.genesisPatches[0].hasFm = true;
+  auto& patch = bank.genesisPatches[0].fm;
+  patch.algorithm = 4;
+  patch.feedback = 4;
+  for (auto& op : patch.operators) {
+    op.mul = 1;
+    op.totalLevel = 0;
+    op.attackRate = 31;
+    op.decayRate = 0;
+    op.sustainRate = 0;
+    op.releaseRate = 12;
+    op.sustainLevel = 0;
+  }
+  akseq::hub::HubScore hub;
+  hub.timing.ticksPerQuarter = 48;
+  hub.timing.lengthTicks = 24;
+  akseq::hub::HubTempoPoint tempo;
+  tempo.tick = 0;
+  tempo.bpm = 120.0;
+  hub.timing.tempoMap.push_back(tempo);
+  akseq::hub::HubTrack track;
+  track.id = 1;
+  akseq::hub::HubProgramChange program;
+  program.tick = 0;
+  program.program = 0;
+  track.programs.push_back(program);
+  akseq::hub::HubNote note;
+  note.startTick = 0;
+  note.durationTicks = 24;
+  note.pitch = 69.0;
+  note.velocity = 1.0;
+  track.notes.push_back(note);
+  hub.tracks.push_back(track);
+  akseq::codec::akao::Sequence dummySequence;
+  OutputRequest request;
+  request.sequence = &dummySequence;
+  request.bank = &bank;
+  request.hub = &hub;
+  request.sourceDriverId = "genesis";
+  request.title = "VGM driver test";
+  const auto encoded = driver->encode(request);
+  check(encoded.ok(), "GenesisOutputDriver::encode writes VGM: " + encoded.error.detail);
+  if (!encoded.ok()) return;
+  check(encoded.value.form == OutputForm::VgmFile, "the Genesis writer returns OutputForm::VgmFile");
+  check(encoded.value.bytes.size() > 0x100 && encoded.value.bytes[0] == 'V' &&
+            encoded.value.bytes[1] == 'g' && encoded.value.bytes[2] == 'm',
+        "the driver output is a complete VGM stream");
+  std::string parseError;
+  const auto parsed = parseVgm(encoded.value.bytes, &parseError);
+  check(parsed.has_value(), "the driver-written VGM parses: " + parseError);
+  if (parsed.has_value()) {
+    check(parsed->header.hasYm2612() && parsed->header.hasSn76489(),
+          "the driver-written VGM declares YM2612 and SN76489");
+  }
+  check(!encoded.value.report.diagnostics.empty(), "the driver reports its VGM note counts");
+}
+
 }  // namespace
 
 int main() {
@@ -461,6 +529,7 @@ int main() {
   testFmFitAndApply();
   testConvertedSampleVgm();
   testRealVgmSampleIfPresent();
+  testGenesisOutputDriverVgm();
   if (failures != 0) {
     std::cerr << failures << " check(s) failed\n";
     return 1;

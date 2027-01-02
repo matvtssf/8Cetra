@@ -78,6 +78,17 @@ stereo PWM stream instead of being skipped for lacking a paired left/right
 row.  The converter test writes a PWM VGM and parses it back, checks the
 YM2612/SN76489/PWM declaration and checks the Sega CD RF5C164 VGM clock.
 
+The Genesis-family output drivers (`genesis`, `segacd`, `genesis32x`) are now
+writable writers.  Their `OutputDriver::encode` builds a hub schedule (from
+`OutputRequest::hub`, or by projecting the model through the normal hub carrier
+for direct callers) and calls `exportGenesisVgm`.  The result is a complete
+`OutputForm::VgmFile`; the Export dialog shows a **VGM** native tab with the
+system row only, and the save picker uses `.vgm`.  `exportPsfWithOutputDriver`
+has an early VGM branch so it never asks for the PSF/SPC driver-base picker that
+the VGM writer does not need.  A headless export of Green Hill's imported
+Genesis session produced an 8.67 MB VGM 1.71 file with YM2612 clock 7,670,454,
+SN76489 clock 3,579,545 and valid sample/loop fields.
+
 Still open for the VGM compiler (not hidden by this landing):
 
 * mid-note pitch/volume/pan/feedback/operator automation for arbitrary patches;
@@ -160,6 +171,8 @@ The most recent captures are in `scratch/smp2fm-shots/`.
   deterministic reruns, algorithm masking, cancellation, manual patch
   re-evaluation and bank-row application;
 * single-row PWM and RF5C164 VGM writes with header/data-block declarations.
+* `driver_repository`, `driver_capabilities` and `gate_export_dialog` updated
+  for the three writable VGM drivers and their VGM export tab/rows;
 
 The modal's UI diagnostic report (driver-thread fit, candidate selection,
 operator field readback, both preview callbacks, DAC Sega CD / 32X rates) was
@@ -172,15 +185,15 @@ decoded the snapshot's BRR rows, fitted all eight algorithms and accepted
 (88.2% best match in the capture run).  `loc_catalog`,
 `sample_to_fm`, and both
 `--ui-strings --locale en|ja` reports pass (497/497 strings resolved).
+The headless `--export-psf` path on Green Hill's `.vgz` session wrote and
+header-validated the VGM described above.
 
 Open follow-ups:
 
 1. time-varying attack macros and hybrid FM+DAC layers (see the design notes
    in the conversation; not yet in this engine);
 2. macro-instrument abstraction for future chip targets;
-3. VGM export in the UI: the writer exists and is tested, but the three
-   Genesis output drivers are still registered playback-only, so the Export
-   dialog does not yet offer `.vgm`; enabling that path and verifying it on a
-   converted bank is the next export increment;
-4. full PWM mixer/looper and mid-note VGM automation;
-5. undo for a committed sample-to-FM bank replacement.
+3. full PWM mixer/looper and mid-note VGM automation;
+4. undo for a committed sample-to-FM bank replacement;
+5. auto-trigger and source decoding for native-only N64/GameCube sample sets
+   (SPC BRR and PS1 image/`SourcePcm` banks are covered).
