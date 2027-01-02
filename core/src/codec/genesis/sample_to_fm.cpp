@@ -1758,6 +1758,40 @@ bool applySampleToFmResultToBank(play::AkaoBank& bank, std::size_t row,
   return true;
 }
 
+bool applySampleToFmBatchToBank(play::AkaoBank& bank,
+                                std::span<const SampleToFmBatchEntry> entries,
+                                std::string* error) {
+  if (entries.empty()) {
+    if (error != nullptr) *error = "the batch contains no converted rows";
+    return false;
+  }
+  play::AkaoBank updated = bank;
+  for (const SampleToFmBatchEntry& entry : entries) {
+    SampleToFmResult result;
+    result.ok = true;
+    result.options.mode = entry.mode;
+    int candidate = -1;
+    if (entry.mode == SampleToFmMode::FmRebuild) {
+      SampleToFmCandidate chosen;
+      chosen.patch = entry.fmPatch;
+      result.candidates.push_back(chosen);
+      result.bestCandidate = 0;
+      candidate = 0;
+    } else {
+      result.dac = entry.dac;
+    }
+    std::string rowError;
+    if (!applySampleToFmResultToBank(updated, entry.bankRow, result, candidate, &rowError)) {
+      if (error != nullptr) {
+        *error = "bank row " + std::to_string(entry.bankRow + 1) + ": " + rowError;
+      }
+      return false;
+    }
+  }
+  bank = std::move(updated);
+  return true;
+}
+
 play::AkaoBank makeSampleToFmAuditionBank(const SampleToFmAuditionRequest& request) {
   play::AkaoBank bank;
   play::AkaoArticulation art;

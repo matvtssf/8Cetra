@@ -38339,24 +38339,51 @@ void MainWindow::openSampleToFmDialog() {
         }
       },
       [this]() { playback_.stopAudition(); });
-  if (dialog.exec() != QDialog::Accepted || !dialog.hasConversion()) return;
-
-  const auto& conversion = dialog.result();
-  const int selectedCandidate = dialog.selectedCandidateIndex();
-  const int bankRow = dialog.selectedBankRow();
-  if (baseBankSnapshot == nullptr || bankRow < 0 ||
-      static_cast<std::size_t>(bankRow) >= baseBankSnapshot->articulationCount()) {
+  if (dialog.exec() != QDialog::Accepted) return;
+  const bool batch = dialog.hasBatchConversion();
+  if (!batch && !dialog.hasConversion()) return;
+  if (baseBankSnapshot == nullptr) {
     statusBar()->showMessage(uiText("smp2fm.status.noBank"), 8000);
     return;
   }
   auto updatedBank = std::make_shared<akseq::play::AkaoBank>(*baseBankSnapshot);
   std::string applyError;
-  if (!akseq::codec::genesis::applySampleToFmResultToBank(
-          *updatedBank, static_cast<std::size_t>(bankRow), conversion, selectedCandidate,
-          &applyError)) {
-    statusBar()->showMessage(
-        uiText("smp2fm.status.failed", {{"detail", applyError}}), 9000);
-    return;
+  const auto& conversion = dialog.result();
+  const int selectedCandidate = dialog.selectedCandidateIndex();
+  const int bankRow = dialog.selectedBankRow();
+  if (batch) {
+    if (qEnvironmentVariableIsSet("AKSEQ_SMP2FM_BATCH_TRACE")) {
+      std::size_t fmRows = 0;
+      std::size_t dacRows = 0;
+      for (const auto& entry : dialog.batchConversion()) {
+        if (entry.mode == akseq::codec::genesis::SampleToFmMode::FmRebuild) {
+          ++fmRows;
+        } else {
+          ++dacRows;
+        }
+      }
+      std::fprintf(stderr, "smp2fm batch: converted=%zu fm=%zu dac=%zu skipped=%d\n",
+                   dialog.batchConversion().size(), fmRows, dacRows, dialog.batchSkippedCount());
+      std::fflush(stderr);
+    }
+    if (!akseq::codec::genesis::applySampleToFmBatchToBank(
+            *updatedBank, dialog.batchConversion(), &applyError)) {
+      statusBar()->showMessage(
+          uiText("smp2fm.status.failed", {{"detail", applyError}}), 9000);
+      return;
+    }
+  } else {
+    if (bankRow < 0 || static_cast<std::size_t>(bankRow) >= baseBankSnapshot->articulationCount()) {
+      statusBar()->showMessage(uiText("smp2fm.status.noBank"), 8000);
+      return;
+    }
+    if (!akseq::codec::genesis::applySampleToFmResultToBank(
+            *updatedBank, static_cast<std::size_t>(bankRow), conversion, selectedCandidate,
+            &applyError)) {
+      statusBar()->showMessage(
+          uiText("smp2fm.status.failed", {{"detail", applyError}}), 9000);
+      return;
+    }
   }
   const bool genesisFamilyTarget =
       currentDriverId_ == "genesis" || currentDriverId_ == "segacd" || currentDriverId_ == "genesis32x";
@@ -38379,28 +38406,44 @@ void MainWindow::openSampleToFmDialog() {
     auto updatedModel =
         std::make_shared<akseq::config::InstrumentModel>(*importedInstrumentModel_);
     bool changed = false;
-    for (auto& instrument : updatedModel->instruments) {
-      bool matches =
-          std::find(instrument.samples.begin(), instrument.samples.end(), bankRow) !=
-          instrument.samples.end();
-      if (!matches && instrument.program >= 0 &&
-          static_cast<std::size_t>(instrument.program) < baseBankSnapshot->programMap.size() &&
-          baseBankSnapshot->programMap[static_cast<std::size_t>(instrument.program)] == bankRow) {
-        matches = true;
+    const auto patchModelRow = [&](int modelBankRow, bool fm,
+                                   const akseq::config::FmPatch& patch) {
+      for (auto& instrument : updatedModel->instruments) {
+        bool matches =
+            std::find(instrument.samples.begin(), instrument.samples.end(), modelBankRow) !=
+            instrument.samples.end();
+        if (!matches && instrument.program >= 0 &&
+            static_cast<std::size_t>(instrument.program) < baseBankSnapshot->programMap.size() &&
+            baseBankSnapshot->programMap[static_cast<std::size_t>(instrument.program)] ==
+                modelBankRow) {
+          matches = true;
+        }
+        if (!matches && instrument.program == modelBankRow) matches = true;
+        if (!matches) continue;
+        if (fm) {
+          instrument.hasFm = true;
+          instrument.fmPatch = patch;
+        } else {
+          instrument.hasFm = false;
+          instrument.fmPatch = {};
+        }
+        changed = true;
       }
-      if (!matches && instrument.program == bankRow) matches = true;
-      if (!matches) continue;
-      if (conversion.options.mode == akseq::codec::genesis::SampleToFmMode::FmRebuild &&
-          selectedCandidate >= 0 &&
-          static_cast<std::size_t>(selectedCandidate) < conversion.candidates.size()) {
-        instrument.hasFm = true;
-        instrument.fmPatch =
-            conversion.candidates[static_cast<std::size_t>(selectedCandidate)].patch;
-      } else {
-        instrument.hasFm = false;
-        instrument.fmPatch = {};
+    };
+    if (batch) {
+      for (const auto& entry : dialog.batchConversion()) {
+        patchModelRow(static_cast<int>(entry.bankRow),
+                      entry.mode == akseq::codec::genesis::SampleToFmMode::FmRebuild,
+                      entry.fmPatch);
       }
-      changed = true;
+    } else {
+      const bool fm = conversion.options.mode == akseq::codec::genesis::SampleToFmMode::FmRebuild &&
+                      selectedCandidate >= 0 &&
+                      static_cast<std::size_t>(selectedCandidate) < conversion.candidates.size();
+      const akseq::config::FmPatch patch =
+          fm ? conversion.candidates[static_cast<std::size_t>(selectedCandidate)].patch
+             : akseq::config::FmPatch{};
+      patchModelRow(bankRow, fm, patch);
     }
     if (changed) importedInstrumentModel_ = std::move(updatedModel);
   }
@@ -38418,13 +38461,23 @@ void MainWindow::openSampleToFmDialog() {
     refreshFromModel();
     refreshSongPanel();
     refreshEditActions();
-    statusBar()->showMessage(uiText("smp2fm.status.applied"), 7000);
+    statusBar()->showMessage(
+        batch ? uiText("smp2fm.status.appliedBatch",
+                       {{"count", std::to_string(dialog.batchConversion().size())},
+                        {"skipped", std::to_string(dialog.batchSkippedCount())}})
+              : uiText("smp2fm.status.applied"),
+        7000);
   } else {
     if (instruments_ != nullptr) applyInstrumentPaneModel();
     refreshFromModel();
     refreshSongPanel();
     refreshEditActions();
-    statusBar()->showMessage(uiText("smp2fm.status.saved"), 8000);
+    statusBar()->showMessage(
+        batch ? uiText("smp2fm.status.appliedBatch",
+                       {{"count", std::to_string(dialog.batchConversion().size())},
+                        {"skipped", std::to_string(dialog.batchSkippedCount())}})
+              : uiText("smp2fm.status.saved"),
+        8000);
   }
 }
 

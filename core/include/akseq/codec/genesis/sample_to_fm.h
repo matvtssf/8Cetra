@@ -243,4 +243,19 @@ using SampleToFmProgress =
     play::AkaoBank& bank, std::size_t row, const SampleToFmResult& result,
     int candidateIndex, std::string* error = nullptr);
 
+// One already-converted row for the bulk workbench operation.  FM entries carry the chosen
+// four-operator patch; DAC entries carry the converted PCM/rate/root/loop/destination.
+struct SampleToFmBatchEntry {
+  std::size_t bankRow = 0;
+  SampleToFmMode mode = SampleToFmMode::FmRebuild;
+  config::FmPatch fmPatch{};
+  SampleToFmDacResult dac{};
+};
+
+// Apply a batch atomically: all rows are validated and applied to a copy before the caller's
+// bank is replaced, so a bad row cannot leave half the library converted.
+[[nodiscard]] bool applySampleToFmBatchToBank(
+    play::AkaoBank& bank, std::span<const SampleToFmBatchEntry> entries,
+    std::string* error = nullptr);
+
 }  // namespace akseq::codec::genesis

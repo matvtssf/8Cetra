@@ -104,6 +104,10 @@ Still open for the VGM compiler (not hidden by this landing):
 `ui/sample_to_fm_dialog.cpp` replaces the placeholder:
 
 * source list with names, bank row numbers, lengths and rates;
+  a search field above the list filters by sample name, padded bank number or
+  plain row number, and each row has a **DAC** checkbox that makes that sample
+  a DAC sample instead of an FM rebuild (the conversion-mode combo and the
+  checkbox follow the selected row in both directions);
 * analysis strip with key, harmonic share, attack and a recommendation;
 * mode switch: DAC Copy or FM Rebuild; destination picker for DAC Copy;
 * DAC controls: normalise, 8-bit DAC, deterministic jitter and amount, keep
@@ -123,6 +127,12 @@ Still open for the VGM compiler (not hidden by this landing):
   carries the exact four-operator patch currently shown in the editor.  A
   pending operator edit is flushed synchronously before Preview or Apply, so
   the sound and the committed row are the patch the user sees;
+* **Auto Convert All** snapshots every decodable PCM source row and converts
+  them in a background worker: rows checked **DAC** use DAC Copy, all others
+  use FM Rebuild (with the same target/quality/weights/editor options).  The
+  progress bar carries its status text inside itself (stage, current row and
+  percentage), so updates no longer move a label beside it; the action can be
+  cancelled from the same button;
 * Create FM Instrument / Create DAC Sample returns the selected result and
   the original bank row; the shell commit path replaces that bank row in the
   session, reloads playback, and carries the chosen FM patch into matching
@@ -145,6 +155,12 @@ source bank, updates matching `InstrumentModel` rows, reloads playback with the
 converted bank, resets the hub cache, and refreshes the song/instrument panes.
 For a non-Genesis output target the converted bank is stored and the status
 makes clear that a Mega Drive-family target is needed to hear it.
+
+The batch path returns `SampleToFmBatchEntry` rows (mode, patch or converted
+DAC data) and the shell applies them through `applySampleToFmBatchToBank`,
+which validates/applies on a copy and swaps only on success.  Playback and the
+session model are then refreshed once, exactly like a single result, so the
+auto-converted bank cannot be half-committed.
 
 The visible session model and the mapping target are separate.
 `instrumentModel_` (and the Instruments tab) describes the loaded game's
@@ -197,6 +213,8 @@ The most recent captures are in `scratch/smp2fm-shots/`.
   implicit initial program and a ProgramChange after the last note;
 * exact audition-bank contents for selected PCM and FM requests, plus a
   `GenesisRenderer` render proving both previews are non-silent.
+* atomic mixed FM + DAC `applySampleToFmBatchToBank` application, including a
+  refused out-of-range batch leaving the caller's bank unchanged;
 
 The modal's UI diagnostic report (driver-thread fit, candidate selection,
 operator field readback, both preview callbacks, DAC Sega CD / 32X rates) was
@@ -219,6 +237,14 @@ The headless `--export-psf` path on Green Hill's `.vgz` session wrote and
 header-validated the VGM described above.  After auto-accepting the FM
 conversion on FF7's Prelude, the same export path wrote a 306,257-byte VGM 1.71
 with 2,821 FM notes from the converted session bank.
+
+The search/DAC/batch UI was exercised on FF7's Prelude with the search text
+`Sample 2` and DAC checks on bank rows 8 and 21: the source list showed 11 of
+99 rows, and Auto Convert All reported `converted=96 fm=94 dac=2 skipped=3`.
+The progress capture while that batch was running showed
+`Auto 8/99: Sample 8 - Refining operator ratios and envelopes 7%` inside the
+bar, with no separate progress label; the workbench screenshot is
+`scratch/smp2fm-shots/samples-to-fm.png`.
 
 Open follow-ups:
 

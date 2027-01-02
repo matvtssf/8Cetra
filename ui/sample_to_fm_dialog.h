@@ -86,11 +86,20 @@ class SampleToFmDialog : public QDialog {
   [[nodiscard]] int selectedBankRow() const noexcept { return selectedBankRow_; }
   [[nodiscard]] int selectedCandidateIndex() const noexcept { return selectedCandidate_; }
   [[nodiscard]] bool busy() const noexcept { return workerRunning_; }
+  [[nodiscard]] bool hasBatchConversion() const noexcept { return batchApplied_; }
+  [[nodiscard]] const std::vector<akseq::codec::genesis::SampleToFmBatchEntry>& batchConversion()
+      const noexcept {
+    return batchResults_;
+  }
+  [[nodiscard]] int batchSkippedCount() const noexcept { return batchSkipped_; }
 
   // Headless verification helpers.  They read the controls' own state rather
   // than a parallel model, so a check sees what the user would.
   [[nodiscard]] QString summary() const;
   [[nodiscard]] QString previewSummary() const;
+  [[nodiscard]] int visibleSourceCount() const;
+  void setSourceSearchText(const QString& text);
+  void setSampleDacForCheck(int bankRow, bool dac);
   [[nodiscard]] bool fitNowForCheck();
   [[nodiscard]] bool previewResultForCheck();
 
@@ -112,11 +121,15 @@ class SampleToFmDialog : public QDialog {
     std::uint32_t loopStart = 0;
     std::uint32_t loopEnd = 0;
     bool decodedFromBank = false;
+    // TRUE = Auto Convert All (and the method editor) treat this row as a DAC sample instead of
+    // rebuilding it as FM.
+    bool dac = false;
     bool usable = false;
   };
 
   void buildUi();
   void populateSourceTable();
+  void applySourceFilter();
   void selectSourceRow(int listIndex);
   [[nodiscard]] akseq::codec::genesis::SampleToFmSource sourceAt(int listIndex) const;
   [[nodiscard]] akseq::codec::genesis::SampleToFmSource currentSource() const;
@@ -137,6 +150,8 @@ class SampleToFmDialog : public QDialog {
   void onEditorChanged();
 
   void startFit();
+  void startAutoConvert();
+  void setBatchControlsEnabled(bool enabled);
   void cancelAndJoinWorker();
   void pollWorker();
   [[nodiscard]] akseq::codec::genesis::SampleToFmOptions collectOptions() const;
@@ -169,6 +184,10 @@ class SampleToFmDialog : public QDialog {
   bool applied_ = false;
   bool syncingControls_ = false;
   bool syncingSources_ = false;
+  bool batchApplied_ = false;
+  bool batchWorker_ = false;
+  int batchSkipped_ = 0;
+  std::vector<akseq::codec::genesis::SampleToFmBatchEntry> batchResults_;
 
   // Worker state.  The fitter never touches a widget and the UI thread never
   // reads the pending result until workerDone_ is published under the mutex.
@@ -182,6 +201,8 @@ class SampleToFmDialog : public QDialog {
   std::mutex stageMutex_;
   std::string workerStage_;
   akseq::codec::genesis::SampleToFmResult pendingResult_{};
+  std::vector<akseq::codec::genesis::SampleToFmBatchEntry> pendingBatch_;
+  int pendingBatchSkipped_ = 0;
 
   // Preview fallback.  Created lazily only when no callback was injected.
   std::unique_ptr<Playback> previewPlayback_;
@@ -218,9 +239,9 @@ class SampleToFmDialog : public QDialog {
   QLabel* recommendationLabel_ = nullptr;
   QLabel* capabilityLabel_ = nullptr;
   QLabel* destinationLabel_ = nullptr;
-  QLabel* progressLabel_ = nullptr;
   QLabel* candidatesEmptyLabel_ = nullptr;
   QLabel* editorHintLabel_ = nullptr;
+  QLineEdit* sourceSearch_ = nullptr;
   QTableWidget* sourceTable_ = nullptr;
   QTableWidget* candidateTable_ = nullptr;
   QTableWidget* operatorTable_ = nullptr;
@@ -253,6 +274,7 @@ class SampleToFmDialog : public QDialog {
   std::array<std::array<QLineEdit*, 10>, 4> opSpins_{};
   std::array<QCheckBox*, 4> opAmChecks_{};
   QPushButton* fitButton_ = nullptr;
+  QPushButton* autoConvertButton_ = nullptr;
   QPushButton* previewSourceButton_ = nullptr;
   QPushButton* previewResultButton_ = nullptr;
   QPushButton* stopPreviewButton_ = nullptr;

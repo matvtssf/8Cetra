@@ -233,6 +233,47 @@ void testAuditionBankRenders() {
         "the exact FM patch audition bank is audible through GenesisRenderer");
 }
 
+void testBatchApply() {
+  akseq::play::AkaoBank bank = sparseBank();
+  akseq::codec::genesis::SampleToFmBatchEntry fm;
+  fm.bankRow = 0;
+  fm.mode = akseq::codec::genesis::SampleToFmMode::FmRebuild;
+  fm.fmPatch.algorithm = 5;
+  fm.fmPatch.feedback = 2;
+  akseq::codec::genesis::SampleToFmBatchEntry dac;
+  dac.bankRow = 1;
+  dac.mode = akseq::codec::genesis::SampleToFmMode::DacCopy;
+  dac.dac.ok = true;
+  dac.dac.destination = akseq::codec::genesis::SampleToFmDestination::Ym2612Dac;
+  dac.dac.pcm = {100, -200, 300};
+  dac.dac.sampleRate = 44100;
+  dac.dac.rootKey = 64;
+  const std::vector<akseq::codec::genesis::SampleToFmBatchEntry> entries{fm, dac};
+  std::string error;
+  check(akseq::codec::genesis::applySampleToFmBatchToBank(bank, entries, &error),
+        "mixed FM + DAC batch applies to the bank");
+  check(bank.genesisPatches.size() >= 2 &&
+            bank.genesisPatches[0].kind == akseq::config::GenesisVoiceKind::Fm &&
+            bank.genesisPatches[0].hasFm && bank.genesisPatches[0].fm.algorithm == 5,
+        "batch FM row carries the selected patch");
+  check(bank.genesisPatches.size() >= 2 &&
+            bank.genesisPatches[1].kind == akseq::config::GenesisVoiceKind::Dac &&
+            !bank.genesisPatches[1].hasFm && bank.sourcePcm.size() >= 2 &&
+            bank.sourcePcm[1].pcm == dac.dac.pcm,
+        "batch DAC row carries its exact converted PCM and voice kind");
+
+  akseq::play::AkaoBank unchanged = bank;
+  akseq::codec::genesis::SampleToFmBatchEntry invalid = fm;
+  invalid.fmPatch.algorithm = 1;
+  invalid.bankRow = 99;
+  const std::vector<akseq::codec::genesis::SampleToFmBatchEntry> bad{fm, invalid};
+  check(!akseq::codec::genesis::applySampleToFmBatchToBank(unchanged, bad, &error),
+        "a batch with an out-of-range row is refused");
+  check(unchanged.genesisPatches[0].fm.algorithm == 5 &&
+            unchanged.sourcePcm[1].pcm == dac.dac.pcm,
+        "a refused batch leaves the caller's bank untouched");
+}
+
 }  // namespace
 
 int main() {
@@ -240,6 +281,7 @@ int main() {
   testUsedSampleRows();
   testAuditionBankIdentity();
   testAuditionBankRenders();
+  testBatchApply();
   if (failures == 0) {
     std::cout << "bank_instrument_model: all checks passed\n";
     return 0;
