@@ -274,6 +274,93 @@ void testBatchApply() {
         "a refused batch leaves the caller's bank untouched");
 }
 
+void testAuditionTuningAndSampleAdsr() {
+  // 1. makeSampleToFmAuditionBank keeps rootKey separate from played key, plus fineTuneCents & ADSR.
+  akseq::codec::genesis::SampleToFmAuditionRequest req;
+  req.kind = akseq::codec::genesis::SampleToFmAuditionRequest::Kind::Pcm;
+  req.sampleRate = 32000;
+  req.key = 72;        // played note
+  req.rootKey = 60;    // unity root key
+  req.fineTuneCents = 25;
+  req.looped = true;
+  req.loopStart = 0;
+  req.loopEnd = 1000;
+  req.hasAdsr = true;
+  // Fast attack (0), audible decay (dr=10), low sustain level (sl=2), hold sustain (sr=0x7F), release (8).
+  req.adsrFields = {0, 10, 2, 0x7F, 8, 0, 0, 0};
+  for (int i = 0; i < 1000; ++i) {
+    req.pcm.push_back(static_cast<std::int16_t>(
+        std::lround(std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / 32000.0) * 24000.0)));
+  }
+  const akseq::play::AkaoBank bank = akseq::codec::genesis::makeSampleToFmAuditionBank(req);
+  check(bank.articulations[0].unityKey == 60 && bank.articulations[0].fineTuneCents == 25 &&
+            bank.articulations[0].adsrFields == req.adsrFields,
+        "audition bank preserves separate rootKey, fineTuneCents and ADSR");
+  check(bank.sourcePcm[0].rootKey == 60 && bank.sourcePcm[0].tuneCents == 25,
+        "audition bank SourcePcm preserves rootKey and tuneCents");
+
+  // 2. GenesisRenderer transposes PCM by note.pitch - rootKey + tuneCents/100 and decays looped PCM with ADSR.
+  const auto renderBuf = [](const akseq::play::AkaoBank& b, int noteKey, int frames) {
+    akseq::codec::akao::Sequence sequence;
+    akseq::codec::akao::Track track;
+    track.events.push_back(controlEvent(0xA1, 0));
+    track.events.push_back(noteEvent(noteKey, 96));
+    akseq::codec::akao::Event end;
+    end.opcode = 0xFF;
+    end.category = akseq::codec::akao::Category::End;
+    end.tick = 96;
+    track.events.push_back(end);
+    track.endTick = 96;
+    sequence.tracks.push_back(std::move(track));
+
+    akseq::hub::DocumentProjectionOptions projectionOptions;
+    projectionOptions.sourceDriver = "genesis";
+    const auto projected = akseq::hub::projectDocument(sequence, &b, projectionOptions);
+    const auto plan = akseq::play::scheduleFromHub(projected.score);
+    akseq::play::GenesisRendererConfig cfg;
+    cfg.sampleRate = 44100;
+    cfg.oversample = 2;
+    cfg.targetDriver = "genesis";
+    akseq::play::GenesisRenderer renderer(cfg, b);
+    std::string error;
+    renderer.configureFromPlan(plan, &error);
+    std::vector<float> left(static_cast<std::size_t>(frames), 0.0f);
+    std::vector<float> right(static_cast<std::size_t>(frames), 0.0f);
+    renderer.render(left.data(), right.data(), left.size());
+    return left;
+  };
+
+  const auto rmsRange = [](const std::vector<float>& v, std::size_t start, std::size_t end) {
+    double sum = 0.0;
+    for (std::size_t i = start; i < end && i < v.size(); ++i) sum += static_cast<double>(v[i]) * v[i];
+    return std::sqrt(sum / static_cast<double>(std::max<std::size_t>(1, std::min(end, v.size()) - start)));
+  };
+
+  const std::vector<float> decaying = renderBuf(bank, 60, 22050);
+  const double earlyRms = rmsRange(decaying, 200, 1200);
+  const double lateRms = rmsRange(decaying, 16000, 20000);
+  check(earlyRms > 0.05 && lateRms < earlyRms * 0.45,
+        "GenesisRenderer decays looped PCM when articulation carries a decaying ADSR");
+
+  // 3. Positive fineTuneCents transposes upward compared to tuneCents == 0.
+  auto zeroTuneReq = req;
+  zeroTuneReq.fineTuneCents = 0;
+  zeroTuneReq.hasAdsr = false;
+  auto sharpReq = zeroTuneReq;
+  sharpReq.fineTuneCents = 700;  // +7 semitones
+  const auto countZeroCross = [](const std::vector<float>& v, std::size_t start, std::size_t len) {
+    int zc = 0;
+    for (std::size_t i = start + 1; i < start + len && i < v.size(); ++i) {
+      if (v[i - 1] <= 0.0f && v[i] > 0.0f) ++zc;
+    }
+    return zc;
+  };
+  const int zcBase = countZeroCross(renderBuf(akseq::codec::genesis::makeSampleToFmAuditionBank(zeroTuneReq), 60, 8820), 1000, 6000);
+  const int zcSharp = countZeroCross(renderBuf(akseq::codec::genesis::makeSampleToFmAuditionBank(sharpReq), 60, 8820), 1000, 6000);
+  check(zcSharp > static_cast<int>(zcBase * 1.4),
+        "GenesisRenderer applies SourcePcm::tuneCents to sample pitch step");
+}
+
 }  // namespace
 
 int main() {
@@ -282,6 +369,7 @@ int main() {
   testAuditionBankIdentity();
   testAuditionBankRenders();
   testBatchApply();
+  testAuditionTuningAndSampleAdsr();
   if (failures == 0) {
     std::cout << "bank_instrument_model: all checks passed\n";
     return 0;

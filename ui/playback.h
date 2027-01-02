@@ -706,6 +706,10 @@ void triggerMetronomeClick(int sound);
                                   const std::vector<std::uint8_t>& image, int sampleId, int key,
                                   int velocity, const std::array<std::uint8_t, 8>& adsr,
                                   int reverbType = -1, int volume = 127, int pan = 64);
+  // Finite timed audition rendered synchronously through GenesisRenderer: plays the complete
+  // attack + hold + key-off release cleanly without infinite hold-extension or 0.35s stutter.
+  void playAuditionGenesisTimed(const std::shared_ptr<const akseq::play::AkaoBank>& bank, int key,
+                                double holdSeconds, double tailSeconds = 0.55);
   // Called from the UI timer while a key is held: if the pre-rendered audition is about to run out,
   // render an extension of the same note on a worker so the note sustains until key-up.
   void maintainAuditionHold();

@@ -1216,6 +1216,121 @@ void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::pla
   if (output_ == nullptr || !output_->isRunning()) startAudio();
 }
 
+void Playback::playAuditionGenesisTimed(const std::shared_ptr<const akseq::play::AkaoBank>& bank,
+                                        int key, double holdSeconds, double tailSeconds) {
+  if (bank == nullptr || bank->articulationCount() == 0) return;
+  if (output_ == nullptr) startAudio();
+  key = std::clamp(key, 0, 127);
+  holdSeconds = std::clamp(holdSeconds, 0.05, 6.0);
+  tailSeconds = std::clamp(tailSeconds, 0.05, 3.0);
+
+  const int rate = static_cast<int>(std::max<unsigned>(8000u, audioRate_));
+  const int holdTicks = std::max(1, static_cast<int>(std::lround(holdSeconds * akseq::codec::akao::kPpqn * 2.0)));
+  const int totalTicks = holdTicks + std::max(1, static_cast<int>(std::lround(tailSeconds * akseq::codec::akao::kPpqn * 2.0)));
+  const std::size_t totalFrames = std::max<std::size_t>(
+      1, static_cast<std::size_t>(std::llround((holdSeconds + tailSeconds) * static_cast<double>(rate))));
+
+  akseq::codec::akao::Sequence one;
+  one.ppqn = akseq::codec::akao::kPpqn;
+  akseq::codec::akao::Track track;
+  track.offset = 0;
+
+  akseq::codec::akao::Event programEvent;
+  programEvent.offset = 0;
+  programEvent.opcode = 0xA1;
+  programEvent.operandBytes = 1;
+  programEvent.raw[0] = 0;
+  programEvent.category = akseq::codec::akao::Category::Control;
+  programEvent.mnemonic = "ProgramChange";
+  programEvent.tick = 0;
+  programEvent.operand = 0;
+  track.events.push_back(programEvent);
+
+  akseq::codec::akao::Event note;
+  note.offset = 1;
+  note.opcode = 0x80;
+  note.category = akseq::codec::akao::Category::Note;
+  note.mnemonic = "Note";
+  note.tick = 0;
+  note.key = key;
+  note.duration = holdTicks;
+  track.events.push_back(note);
+
+  akseq::codec::akao::Event end;
+  end.offset = 2;
+  end.opcode = 0xFF;
+  end.category = akseq::codec::akao::Category::End;
+  end.mnemonic = "End";
+  end.tick = totalTicks;
+  track.events.push_back(end);
+  track.endTick = totalTicks;
+  track.reachedEnd = true;
+  one.tracks.push_back(std::move(track));
+
+  akseq::hub::DocumentProjectionOptions projectionOptions;
+  projectionOptions.sourceDriver = "genesis";
+  const auto projected = akseq::hub::projectDocument(one, bank.get(), projectionOptions);
+  if (!projected.projected) return;
+  const auto plan = akseq::play::scheduleFromHub(projected.score);
+  akseq::play::GenesisRendererConfig config;
+  config.sampleRate = static_cast<unsigned>(rate);
+  config.oversample = 2;
+  config.targetDriver = "genesis";
+  akseq::play::GenesisRenderer renderer(config, *bank);
+  std::string error;
+  if (!renderer.configureFromPlan(plan, &error)) return;
+
+  std::vector<std::int16_t> pcm(totalFrames * 2, 0);
+  std::vector<float> left(1024, 0.0f);
+  std::vector<float> right(1024, 0.0f);
+  std::size_t done = 0;
+  int peak = 0;
+  while (done < totalFrames) {
+    const std::size_t n = std::min<std::size_t>(left.size(), totalFrames - done);
+    renderer.render(left.data(), right.data(), n);
+    for (std::size_t i = 0; i < n; ++i) {
+      const auto l = static_cast<std::int16_t>(std::clamp<long long>(
+          std::llround(static_cast<double>(left[i]) * 32767.0), -32768, 32767));
+      const auto r = static_cast<std::int16_t>(std::clamp<long long>(
+          std::llround(static_cast<double>(right[i]) * 32767.0), -32768, 32767));
+      pcm[(done + i) * 2] = l;
+      pcm[(done + i) * 2 + 1] = r;
+      peak = std::max(peak, std::max(std::abs(static_cast<int>(l)), std::abs(static_cast<int>(r))));
+    }
+    done += n;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(auditionMutex_);
+    if (auditionKeyOffJob_ != nullptr) {
+      auditionKeyOffJob_->cancelled.store(true, std::memory_order_relaxed);
+      auditionKeyOffJob_.reset();
+    }
+    if (auditionExtendJob_ != nullptr) {
+      auditionExtendJob_->cancelled.store(true, std::memory_order_relaxed);
+      auditionExtendJob_.reset();
+    }
+    auditionKeyOffRewind_ = 0;
+    auditionReleaseStarted_ = true;  // finite one-shot: never spawn infinite hold extension
+    auditionPcm_ = std::move(pcm);
+    auditionPos_ = 0;
+    ++auditionCount_;
+    lastAuditionProgram_ = 0;
+    lastAuditionKey_ = key;
+    lastAuditionAdsr_ = bank->articulations[0].adsrFields;
+    hasAuditionAdsr_ = true;
+    auditionPeak_ = peak;
+    auditionRingOutPcm_.clear();
+    auditionReverb_ = -1;
+    hasAuditionSource_ = false;
+    auditionRenderer_.reset();
+    auditionSampleRate_ = rate;
+    auditionActive_.store(true, std::memory_order_relaxed);
+  }
+
+  if (output_ == nullptr || !output_->isRunning()) startAudio();
+}
+
 void Playback::debugAdvanceAudition(int frames) {
   if (!akseq::base::debugEnvSet("AKSEQ_AUDITION_FLAG_CHECK")) return;
   const std::size_t count = static_cast<std::size_t>(frames > 0 ? frames : 0);

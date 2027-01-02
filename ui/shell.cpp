@@ -38317,14 +38317,17 @@ void MainWindow::openSampleToFmDialog() {
         if (request.pcm != nullptr) audition.pcm = *request.pcm;
         audition.sampleRate = request.sampleRate;
         audition.key = request.key;
+        audition.rootKey = request.rootKey;
+        audition.fineTuneCents = request.fineTuneCents;
         audition.looped = request.looped;
         audition.loopStart = request.loopStart;
         audition.loopEnd = request.loopEnd;
+        audition.adsrFields = request.adsrFields;
+        audition.hasAdsr = request.hasAdsr;
         audition.fmPatch = request.fmPatch;
         auto oneBank = std::make_shared<akseq::play::AkaoBank>(
             akseq::codec::genesis::makeSampleToFmAuditionBank(audition));
-        playback_.playAuditionSampleFromBank(oneBank, {}, 0, request.key, 100,
-                                             oneBank->articulations[0].adsrFields, -1, 127, 64);
+        playback_.playAuditionGenesisTimed(oneBank, request.key, request.holdSeconds, 0.55);
         if (qEnvironmentVariableIsSet("AKSEQ_SMP2FM_PREVIEW_TRACE")) {
           // Diagnostic only: the rendered slot's peak and the exact voice bank
           // the request produced, so a preview cannot silently resolve to silence.

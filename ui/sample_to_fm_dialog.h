@@ -59,9 +59,14 @@ class SampleToFmDialog : public QDialog {
     const std::vector<std::int16_t>* pcm = nullptr;
     unsigned sampleRate = 44100;
     int key = 60;
+    int rootKey = -1;
+    int fineTuneCents = 0;
     bool looped = false;
     std::uint32_t loopStart = 0;
     std::uint32_t loopEnd = 0;
+    std::array<std::uint8_t, 8> adsrFields{0, 15, 15, 0x7F, 8, 0, 0, 0};
+    bool hasAdsr = false;
+    double holdSeconds = 1.6;
     akseq::config::FmPatch fmPatch{};
   };
   using PreviewFn = std::function<void(const PreviewRequest&)>;
@@ -120,6 +125,8 @@ class SampleToFmDialog : public QDialog {
     bool looped = false;
     std::uint32_t loopStart = 0;
     std::uint32_t loopEnd = 0;
+    std::array<std::uint8_t, 8> adsrFields{0, 15, 15, 0x7F, 8, 0, 0, 0};
+    bool hasAdsr = false;
     bool decodedFromBank = false;
     // TRUE = Auto Convert All (and the method editor) treat this row as a DAC sample instead of
     // rebuilding it as FM.

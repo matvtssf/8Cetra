@@ -16,6 +16,7 @@
 #include "akseq/config/fm_patch.h"
 #include "akseq/play/akao_bank.h"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -82,6 +83,8 @@ struct SampleToFmSource {
   bool looped = false;
   std::uint32_t loopStart = 0;
   std::uint32_t loopEnd = 0;  // 0 = pcm.size()
+  std::array<std::uint8_t, 8> adsrFields{0, 15, 15, 0x7F, 8, 0, 0, 0};
+  bool hasAdsr = false;
 };
 
 struct SampleToFmOptions {
@@ -193,9 +196,13 @@ struct SampleToFmAuditionRequest {
   std::vector<std::int16_t> pcm;
   unsigned sampleRate = 44100;
   int key = 60;
+  int rootKey = -1;  // -1 = unity at played key
+  int fineTuneCents = 0;
   bool looped = false;
   std::uint32_t loopStart = 0;
   std::uint32_t loopEnd = 0;
+  std::array<std::uint8_t, 8> adsrFields{0, 15, 15, 0x7F, 8, 0, 0, 0};
+  bool hasAdsr = false;
   config::FmPatch fmPatch{};
 };
 

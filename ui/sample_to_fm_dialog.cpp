@@ -4,6 +4,7 @@
 
 #include "akseq/loc/loc.h"
 #include "akseq/codec/genesis/fm_bake.h"
+#include "akseq/play/loop_alignment.h"
 #include "akseq/sf2/sf2_export.h"
 #include "dialog_chrome.h"
 
@@ -1079,10 +1080,21 @@ void SampleToFmDialog::populateSourceTable() {
           const auto brr = akseq::play::decodeBrr(std::span<const std::uint8_t>(
               sourceImage_.data() + art.sourceBrrOffset, art.sourceBrrBytes));
           if (!brr.pcm.empty()) {
+            const akseq::play::RateTuningShift rateShift = akseq::play::rateTuningShift(
+                art.storedRateHz > 0 ? static_cast<double>(art.storedRateHz) : 44100.0);
             row.frames = brr.pcm.size();
             row.sampleRate = 32000;
-            row.rootKey = art.unityKey;
-            row.fineTuneCents = art.fineTuneCents;
+            row.rootKey = art.unityKey + rateShift.semitones;
+            row.fineTuneCents =
+                art.fineTuneCents - rateShift.cents - art.loopPitchCorrectionCents;
+            while (row.fineTuneCents > 50) {
+              row.fineTuneCents -= 100;
+              --row.rootKey;
+            }
+            while (row.fineTuneCents < -50) {
+              row.fineTuneCents += 100;
+              ++row.rootKey;
+            }
             row.looped = brr.looped && brr.pcm.size() > 16;
             row.loopStart = 0;
             row.loopEnd = static_cast<std::uint32_t>(brr.pcm.size());
@@ -1121,6 +1133,20 @@ void SampleToFmDialog::populateSourceTable() {
           }
         }
         if (!decodedOk) continue;
+      }
+      {
+        const auto& art = sourceBank_->articulations[i];
+        bool anyAdsr = false;
+        for (std::uint8_t b : art.adsrFields) {
+          if (b != 0) {
+            anyAdsr = true;
+            break;
+          }
+        }
+        if (anyAdsr) {
+          row.adsrFields = art.adsrFields;
+          row.hasAdsr = true;
+        }
       }
       row.name = (i < sourceBank_->articulationNames.size() && !sourceBank_->articulationNames[i].empty())
                      ? sourceBank_->articulationNames[i]
@@ -1236,6 +1262,8 @@ akseq::codec::genesis::SampleToFmSource SampleToFmDialog::sourceAt(int listIndex
   out.looped = row.looped;
   out.loopStart = row.loopStart;
   out.loopEnd = row.loopEnd;
+  out.adsrFields = row.adsrFields;
+  out.hasAdsr = row.hasAdsr;
   return out;
 }
 
@@ -1937,30 +1965,50 @@ void SampleToFmDialog::pollWorker() {
 void SampleToFmDialog::previewSource() {
   if (sourceData_.pcm.empty()) return;
   lastPreviewWasSource_ = true;
-  const int key = sourceData_.rootKey >= 0 ? sourceData_.rootKey : rootKeySpin_->value();
+  const int fitKey = rootKeySpin_ != nullptr ? rootKeySpin_->value()
+                                             : (sourceData_.rootKey >= 0 ? sourceData_.rootKey : 60);
+  const int rootKey = sourceData_.rootKey >= 0 ? sourceData_.rootKey : fitKey;
+  const double srcSec = sourceData_.sampleRate > 0
+                            ? static_cast<double>(sourceData_.pcm.size()) / sourceData_.sampleRate
+                            : 1.0;
   PreviewRequest request;
   request.kind = PreviewRequest::Kind::Pcm;
   request.pcm = &sourceData_.pcm;
   request.sampleRate = sourceData_.sampleRate;
-  request.key = key;
+  request.key = fitKey;
+  request.rootKey = rootKey;
+  request.fineTuneCents = sourceData_.fineTuneCents;
   request.looped = sourceData_.looped;
   request.loopStart = sourceData_.loopStart;
   request.loopEnd = sourceData_.loopEnd;
+  request.adsrFields = sourceData_.adsrFields;
+  request.hasAdsr = sourceData_.hasAdsr;
+  request.holdSeconds = sourceData_.looped ? 1.6 : std::clamp(srcSec, 0.25, 3.0);
   previewInstrument(request);
 }
 
 void SampleToFmDialog::previewResult() {
+  const int fitKey = rootKeySpin_ != nullptr ? rootKeySpin_->value()
+                                             : (sourceData_.rootKey >= 0 ? sourceData_.rootKey : 60);
   if (modeCombo_->currentIndex() == 0) {
     if (!dacPreview_.ok || dacPreview_.pcm.empty()) return;
     lastPreviewWasSource_ = false;
+    const double dacSec = dacPreview_.sampleRate > 0
+                              ? static_cast<double>(dacPreview_.pcm.size()) / dacPreview_.sampleRate
+                              : 1.0;
     PreviewRequest request;
     request.kind = PreviewRequest::Kind::Pcm;
     request.pcm = &dacPreview_.pcm;
     request.sampleRate = dacPreview_.sampleRate;
-    request.key = dacPreview_.rootKey;
+    request.key = fitKey;
+    request.rootKey = dacPreview_.rootKey;
+    request.fineTuneCents = sourceData_.fineTuneCents;
     request.looped = dacPreview_.looped;
     request.loopStart = dacPreview_.loopStart;
     request.loopEnd = dacPreview_.loopEnd;
+    request.adsrFields = sourceData_.adsrFields;
+    request.hasAdsr = sourceData_.hasAdsr;
+    request.holdSeconds = dacPreview_.looped ? 1.6 : std::clamp(dacSec, 0.25, 3.0);
     previewInstrument(request);
     return;
   }
@@ -1976,7 +2024,8 @@ void SampleToFmDialog::previewResult() {
   PreviewRequest request;
   request.kind = PreviewRequest::Kind::FmPatch;
   request.sampleRate = static_cast<unsigned>(candidate.previewRate);
-  request.key = candidate.previewKey;
+  request.key = fitKey;
+  request.holdSeconds = 1.6;
   request.fmPatch = readPatchFromControls();
   previewInstrument(request);
 }
@@ -2046,14 +2095,17 @@ void SampleToFmDialog::previewInstrument(const PreviewRequest& request) {
   if (normalized.pcm != nullptr) audition.pcm = *normalized.pcm;
   audition.sampleRate = normalized.sampleRate;
   audition.key = normalized.key;
+  audition.rootKey = normalized.rootKey;
+  audition.fineTuneCents = normalized.fineTuneCents;
   audition.looped = normalized.looped;
   audition.loopStart = normalized.loopStart;
   audition.loopEnd = normalized.loopEnd;
+  audition.adsrFields = normalized.adsrFields;
+  audition.hasAdsr = normalized.hasAdsr;
   audition.fmPatch = normalized.fmPatch;
   auto bank = std::make_shared<akseq::play::AkaoBank>(
       akseq::codec::genesis::makeSampleToFmAuditionBank(audition));
-  previewPlayback_->playAuditionSampleFromBank(bank, {}, 0, normalized.key, 100,
-                                               bank->articulations[0].adsrFields, -1, 127, 64);
+  previewPlayback_->playAuditionGenesisTimed(bank, normalized.key, normalized.holdSeconds, 0.55);
 }
 
 void SampleToFmDialog::applyAndAccept() {

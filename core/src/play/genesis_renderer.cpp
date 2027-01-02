@@ -3,6 +3,7 @@
 #include "akseq/chip/ym2612_eg.h"
 #include "akseq/config/fm_patch.h"
 #include "akseq/play/hub_schedule.h"
+#include "akseq/play/psx_envelope_law.h"
 
 #include <algorithm>
 #include <array>
@@ -160,6 +161,16 @@ struct SampleRuntime {
   std::uint32_t loopEnd = 0;
   double smoothedGain = 0.0;
   bool releasing = false;
+  // Optional articulation ADSR for sample rows converted/auditioned from PS1/SNES banks.
+  // Inactive (unity 1.0) when the articulation is absent, all-zero, or neutral full-sustain.
+  bool envActive = false;
+  int envStage = 0;  // 0 attack, 1 decay, 2 sustain, 3 release
+  double envGain = 1.0;
+  double envAttackInc = 1.0;
+  double envDecayMul = 1.0;
+  double envSustainLevel = 1.0;
+  double envSustainMul = 1.0;
+  double envReleaseMul = 1.0;
 };
 
 struct SlotNote {
@@ -602,6 +613,7 @@ struct GenesisRenderer::Impl {
       rt.psg.releasing = true;
     } else {
       rt.sample.releasing = true;
+      rt.sample.envStage = 3;
     }
   }
 
@@ -663,12 +675,54 @@ struct GenesisRenderer::Impl {
       const double root = static_cast<double>(pcm.rootKey >= 0 ? pcm.rootKey : 60);
       const double sourceRate = pcm.sampleRate != 0 ? static_cast<double>(pcm.sampleRate) : 44100.0;
       rt.sample.step = sourceRate / static_cast<double>(config.sampleRate) *
-                       std::pow(2.0, (note.pitch - root) / 12.0);
+                       std::pow(2.0, (note.pitch - root + static_cast<double>(pcm.tuneCents) / 100.0) / 12.0);
       rt.sample.looped = pcm.looped;
       rt.sample.loopStart = pcm.loopStart;
       rt.sample.loopEnd = pcm.loopEnd == 0 ? static_cast<std::uint32_t>(pcm.pcm.size()) : pcm.loopEnd;
       if (rt.sample.loopEnd > pcm.pcm.size()) rt.sample.loopEnd = static_cast<std::uint32_t>(pcm.pcm.size());
       if (rt.sample.loopStart >= rt.sample.loopEnd) rt.sample.looped = false;
+      // Optional ADSR for converted/auditioned sample rows; leave neutral/empty rows bit-identical.
+      if (note.row >= 0 && static_cast<std::size_t>(note.row) < bank.articulations.size()) {
+        const AkaoArticulation& art = bank.articulations[static_cast<std::size_t>(note.row)];
+        bool anyAdsr = false;
+        for (std::uint8_t b : art.adsrFields) {
+          if (b != 0) {
+            anyAdsr = true;
+            break;
+          }
+        }
+        if (anyAdsr) {
+          const double sr = static_cast<double>(std::max(1u, config.sampleRate));
+          const PsxEnvelopeTimes env = measurePsxEnvelope(art.adsr, sr);
+          const bool hasShape =
+              !env.attackHolds &&
+              (env.attackSeconds > 0.002 || env.sustainLevel < 0.99 ||
+               env.sustainDecaySeconds > 0.001);
+          if (hasShape) {
+            rt.sample.envActive = true;
+            rt.sample.envSustainLevel = std::clamp(env.sustainLevel, 0.0, 1.0);
+            if (env.attackSeconds > 0.002) {
+              rt.sample.envStage = 0;
+              rt.sample.envGain = 0.0;
+              rt.sample.envAttackInc = 1.0 / std::max(1.0, env.attackSeconds * sr);
+            } else if (rt.sample.envSustainLevel < 0.99 && env.decaySeconds > 0.002) {
+              rt.sample.envStage = 1;
+              rt.sample.envGain = 1.0;
+              rt.sample.envAttackInc = 1.0;
+            } else {
+              rt.sample.envStage = 2;
+              rt.sample.envGain = rt.sample.envSustainLevel < 0.99 ? rt.sample.envSustainLevel : 1.0;
+              rt.sample.envAttackInc = 1.0;
+            }
+            rt.sample.envDecayMul =
+                env.decaySeconds > 0.0005 ? std::exp(-6.907755 / (env.decaySeconds * sr)) : 0.0;
+            rt.sample.envSustainMul =
+                env.sustainDecaySeconds > 0.001 ? std::exp(-6.907755 / (env.sustainDecaySeconds * sr)) : 1.0;
+            const double relSec = env.releaseHolds ? 0.05 : std::max(0.005, env.releaseSeconds);
+            rt.sample.envReleaseMul = std::exp(-6.907755 / (relSec * sr));
+          }
+        }
+      }
     }
     updateSlotGains(slot);
     ++counters.notesStarted;
@@ -1094,13 +1148,50 @@ struct GenesisRenderer::Impl {
           continue;
         }
         const double wave = sampleVoice(rt);
-        const double target = rt.sample.releasing ? 0.0 : 1.0;
-        rt.sample.smoothedGain += (target - rt.sample.smoothedGain) * smoothOneMs;
-        if (rt.sample.releasing && rt.sample.smoothedGain < 1.0e-4) {
-          rt.active = false;
-          ++counters.notesEnded;
+        double envGain = 1.0;
+        if (rt.sample.envActive) {
+          switch (rt.sample.envStage) {
+            case 0:
+              rt.sample.envGain += rt.sample.envAttackInc;
+              if (rt.sample.envGain >= 1.0) {
+                rt.sample.envGain = 1.0;
+                rt.sample.envStage = rt.sample.envSustainLevel < 0.99 ? 1 : 2;
+              }
+              break;
+            case 1:
+              rt.sample.envGain =
+                  rt.sample.envSustainLevel +
+                  (rt.sample.envGain - rt.sample.envSustainLevel) * rt.sample.envDecayMul;
+              if (rt.sample.envGain <= rt.sample.envSustainLevel + 1.0e-4) {
+                rt.sample.envGain = rt.sample.envSustainLevel;
+                rt.sample.envStage = 2;
+              }
+              break;
+            case 2:
+              rt.sample.envGain *= rt.sample.envSustainMul;
+              break;
+            default:
+              rt.sample.envGain *= rt.sample.envReleaseMul;
+              if (rt.sample.envGain < 1.0e-4) {
+                rt.sample.envGain = 0.0;
+                rt.active = false;
+                ++counters.notesEnded;
+              }
+              break;
+          }
+          envGain = rt.sample.envGain;
+          // While envActive is handling the release tail, keep smoothedGain open.
+          const double target = (rt.sample.releasing && rt.sample.envGain <= 1.0e-4) ? 0.0 : 1.0;
+          rt.sample.smoothedGain += (target - rt.sample.smoothedGain) * smoothOneMs;
+        } else {
+          const double target = rt.sample.releasing ? 0.0 : 1.0;
+          rt.sample.smoothedGain += (target - rt.sample.smoothedGain) * smoothOneMs;
+          if (rt.sample.releasing && rt.sample.smoothedGain < 1.0e-4) {
+            rt.active = false;
+            ++counters.notesEnded;
+          }
         }
-        const double value = wave * kMasterScale * rt.sample.smoothedGain * rt.channelGain;
+        const double value = wave * kMasterScale * envGain * rt.sample.smoothedGain * rt.channelGain;
         sumLeft += value * rt.leftPan;
         sumRight += value * rt.rightPan;
       }
