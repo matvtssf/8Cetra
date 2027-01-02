@@ -36,6 +36,7 @@
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
 #include "akseq/sf2/sf2_import.h"  // Sf2ImportResult: the sound library the import modal/action returns
+#include "theme.h"
 
 #include <QCheckBox>  // the mapper's "noise" checkbox column
 #include <QDialog>
@@ -66,6 +67,8 @@ struct Shift;
 }  // namespace akseq::edit
 
 namespace akseq::ui {
+
+class TransportButton;
 
 class LoadingProgressReporter;
 struct Theme;
@@ -808,13 +811,14 @@ class InstrumentMappingDialog : public QDialog {
   // The palette's darkest surface - `windowBg` - kept for the same reason and used to PROVE the modal
   // contains none of it: that colour inside this dialog is the "darker panel" defect.
   QString windowSurface_;
+  Theme theme_;
   std::unique_ptr<ImportPreviewEngine> preview_;
   // The shell's audio owner, or null. Not owned: it outlives this modal, which is a stack object.
   Playback* playback_ = nullptr;
   // The button currently showing STOP. Typed as QToolButton because the painted class is local to the
   // .cpp; that file casts it back where the type is complete.
   QToolButton* playingButton_ = nullptr;
-  QPushButton* previewSongBtn_ = nullptr;
+  TransportButton* previewSongBtn_ = nullptr;
   QTimer* previewRefreshTimer_ = nullptr;
   PreviewSongFn previewSongCallback_;
   StopPreviewFn stopPreviewSongCallback_;

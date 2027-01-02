@@ -18,6 +18,7 @@
 #include "playback.h"  // the audition columns call playAuditionFromBank on the shell's own player
 
 #include "theme.h"
+#include "transport_button.h"
 
 #include "akseq/base/error.h"
 #include "akseq/chip/spu_reverb.h"  // the reverb presets this modal's reverb row offers
@@ -447,57 +448,38 @@ class StepArrowButton : public QToolButton {
   Theme theme_;
 };
 
-// A SQUARE AUDITION BUTTON, one per column per row. Deliberately the plainest thing that reads as a
-// control: the same square side in every row, a glyph rather than a painted speaker, and the theme's own
-// accent when it is the one playing. `StepArrowButton` above is its sibling in the transpose column, and the
-// two are the same size so a row's controls line up.
-class SquarePlayButton : public QToolButton {
+// A SQUARE AUDITION BUTTON, one per column per row, reusing the Song List modal's TransportButton
+// Play/Stop glyph and palette so every modal shares one preview button control.
+class SquarePlayButton : public TransportButton {
  public:
   SquarePlayButton(const Theme& theme, const QString& tip, QWidget* parent = nullptr)
-      : QToolButton(parent), theme_(theme) {
+      : TransportButton(TransportIcon::Play, theme, parent) {
     setObjectName(QStringLiteral("mapPlayButton"));
     setFocusPolicy(Qt::NoFocus);
     setCursor(Qt::PointingHandCursor);
-    // PERFECTLY SQUARE, and the same side as the transport's buttons are wide - so a row's control and the
-    // transport's read as the same kind of object, which is what "same style as the transport" asks for.
     setFixedSize(kSide, kSide);
     setToolTip(tip);
+    applyTheme(theme);
     setPlaying(false);
+  }
+
+  void applyTheme(const Theme& theme) {
     setTheme(theme);
+    setBaseColor(theme.transportPlay, theme.transportPlayHover);
+    setActiveColor(theme.transportStop, theme.transportStopHover);
   }
 
-  void setTheme(const Theme& theme) {
-    theme_ = theme;
-    // THE MODAL'S OWN COLOUR, AND NO OUTLINE. A face a shade lighter than the surface reads as a raised
-    // chip, and a rim around it draws a box in a dialog that is a list of rows - the user asked for neither.
-    // The glyph IS the control; hover and the accent are the only two states that change anything, which is
-    // the same relationship the transport's buttons have with their own bar.
-    setStyleSheet(QStringLiteral("QToolButton#mapPlayButton { background: %1; color: %2;"
-                                 " border: none; padding: 0px; font-size: %6px; }"
-                                 "QToolButton#mapPlayButton:hover { background: %3; color: %5; }"
-                                 "QToolButton#mapPlayButton[playing=\"true\"] { background: %4;"
-                                 " color: %5; }")
-                      .arg(theme_.panelBg.name(), theme_.textPrimary.name(),
-                           theme_.controlBgHover.name(), theme_.accent.name(),
-                           theme_.textOnAccent.name())
-                      .arg(kGlyphPointSize));
-  }
-
-  // PLAY or STOP. One function owns both the glyph and the property the stylesheet keys off, so the button
-  // cannot show PLAY while the engine is playing.
+  // PLAY or STOP. One function owns both the icon, visual state, and dynamic property.
   void setPlaying(bool playing) {
-    setText(playing ? QStringLiteral("\u25a0") : QStringLiteral("\u25b6"));
+    setIconType(playing ? TransportIcon::Stop : TransportIcon::Play);
+    setVisualState(playing ? VisualState::Active : VisualState::Normal);
     setProperty("playing", playing ? "true" : "false");
     style()->unpolish(this);
     style()->polish(this);
   }
 
  private:
-  static constexpr int kSide = metrics::kRowHeight + 8;  // square, and the transport's own button width
-  // THE TRANSPORT'S GLYPH SIZE, which is what was asked for twice. 18px inside a 30px square is the same
-  // proportion the transport's own buttons use, so the two read as the same control.
-  static constexpr int kGlyphPointSize = 18;
-  Theme theme_;
+  static constexpr int kSide = metrics::kRowHeight + 8;
 };
 
 // A short bridge over the catalog, so a dialog title reads like the title it is. Named `locText` rather than
@@ -1383,7 +1365,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     const std::vector<std::string>& targetRowNames,
     bool offerConvertOriginal,
     int previewBaseKey)
-    : QDialog(parent), banks_(previewBanks), preferredPrograms_(preferredPrograms),
+    : QDialog(parent), theme_(theme), banks_(previewBanks), preferredPrograms_(preferredPrograms),
       noiseFlagRows_(noiseFlagRows), preferredTranspose_(preferredTranspose),
       previewBaseKey_(std::max(0, std::min(127, previewBaseKey))), inputPrograms_(inputPrograms),
       reverbChoice_(reverbChoice), targetBankOutput_(targetBankOutput),
@@ -2091,10 +2073,11 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     }
   });
 
-  previewSongBtn_ = new QPushButton(QString::fromStdString(akseq::loc::tr("modal.previewSong")), this);
-  previewSongBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("modal.previewSong.desc")));
+  previewSongBtn_ = makeModalPlayButton(
+      theme_, QString::fromStdString(akseq::loc::tr("modal.previewSong")),
+      QString::fromStdString(akseq::loc::tr("modal.previewSong.desc")), this);
   previewSongBtn_->setVisible(previewSongCallback_ != nullptr);
-  connect(previewSongBtn_, &QPushButton::clicked, this, &InstrumentMappingDialog::toggleSongPreview);
+  connect(previewSongBtn_, &QToolButton::clicked, this, &InstrumentMappingDialog::toggleSongPreview);
   btnRow->addWidget(previewSongBtn_);
 
   btnRow->addStretch(1);
@@ -2390,7 +2373,10 @@ void InstrumentMappingDialog::stopSongPreview() {
   songPreviewPlaying_ = false;
   if (stopPreviewSongCallback_) stopPreviewSongCallback_();
   if (previewSongBtn_ != nullptr) {
-    previewSongBtn_->setText(QString::fromStdString(akseq::loc::tr("modal.previewSong")));
+    setModalSongPreviewButtonState(
+        previewSongBtn_, theme_, false,
+        QString::fromStdString(akseq::loc::tr("modal.previewSong")),
+        QString::fromStdString(akseq::loc::tr("modal.stopPreview")));
   }
 }
 
@@ -2409,7 +2395,10 @@ void InstrumentMappingDialog::toggleSongPreview() {
   collectResult();
   songPreviewPlaying_ = true;
   if (previewSongBtn_ != nullptr) {
-    previewSongBtn_->setText(QString::fromStdString(akseq::loc::tr("modal.stopPreview")));
+    setModalSongPreviewButtonState(
+        previewSongBtn_, theme_, true,
+        QString::fromStdString(akseq::loc::tr("modal.previewSong")),
+        QString::fromStdString(akseq::loc::tr("modal.stopPreview")));
   }
   previewSongCallback_(result_);
 }

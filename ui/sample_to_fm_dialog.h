@@ -37,6 +37,7 @@ namespace akseq::ui {
 
 class Playback;
 class SampleToFmChart;
+class TransportButton;
 
 // Native Samples -> YM2612 workbench.
 //
@@ -288,9 +289,9 @@ class SampleToFmDialog : public QDialog {
   std::array<QCheckBox*, 4> opAmChecks_{};
   QPushButton* fitButton_ = nullptr;
   QPushButton* autoConvertButton_ = nullptr;
-  QPushButton* previewSourceButton_ = nullptr;
-  QPushButton* previewResultButton_ = nullptr;
-  QPushButton* stopPreviewButton_ = nullptr;
+  TransportButton* previewSourceButton_ = nullptr;
+  TransportButton* previewResultButton_ = nullptr;
+  TransportButton* stopPreviewButton_ = nullptr;
   QPushButton* applyButton_ = nullptr;
   QPushButton* closeButton_ = nullptr;
   QProgressBar* progressBar_ = nullptr;

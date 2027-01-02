@@ -4,6 +4,7 @@
 #include "akseq/loc/loc.h"
 #include "dialog_chrome.h"
 #include "loading_progress.h"
+#include "transport_button.h"
 
 #include <QAbstractItemView>
 #include <QCheckBox>
@@ -779,7 +780,8 @@ void FmToSampleDialog::stopSongPreview() {
   songPreviewPlaying_ = false;
   if (stopPreviewSong_) stopPreviewSong_();
   if (previewSongBtn_ != nullptr) {
-    previewSongBtn_->setText(locText("modal.previewSong"));
+    setModalSongPreviewButtonState(previewSongBtn_, theme_, false, locText("modal.previewSong"),
+                                   locText("modal.stopPreview"));
   }
 }
 
@@ -797,7 +799,8 @@ void FmToSampleDialog::toggleSongPreview() {
   if (stopAudition_) stopAudition_();
   songPreviewPlaying_ = true;
   if (previewSongBtn_ != nullptr) {
-    previewSongBtn_->setText(locText("modal.stopPreview"));
+    setModalSongPreviewButtonState(previewSongBtn_, theme_, true, locText("modal.previewSong"),
+                                   locText("modal.stopPreview"));
   }
   previewSong_(plan_);
 }
@@ -1020,10 +1023,12 @@ void FmToSampleDialog::buildUi() {
   statsLabel_->setWordWrap(true);
   statsRow->addWidget(statsLabel_, 1);
 
-  playOrigBtn_ = new QPushButton(locText("fm2smp.playOrig"), rightFrame);
-  playConvBtn_ = new QPushButton(locText("fm2smp.playConv"), rightFrame);
-  stopBtn_ = new QPushButton(locText("fm2smp.stop"), rightFrame);
-  connect(playOrigBtn_, &QPushButton::clicked, this, [this]() {
+  playOrigBtn_ = makeModalPlayButton(theme_, locText("fm2smp.playOrig"), locText("fm2smp.playOrig"),
+                                     rightFrame);
+  playConvBtn_ = makeModalPlayButton(theme_, locText("fm2smp.playConv"), locText("fm2smp.playConv"),
+                                     rightFrame);
+  stopBtn_ = makeModalStopButton(theme_, locText("fm2smp.stop"), rightFrame, 30);
+  connect(playOrigBtn_, &QToolButton::clicked, this, [this]() {
     if (selectedIndex_ < 0 || selectedIndex_ >= static_cast<int>(plan_.items.size())) return;
 #if AKSEQ_FM_PRESET_TRAINER
     recordTrainAction(selectedIndex_, QStringLiteral("play_orig"), QStringLiteral("clicked"));
@@ -1036,7 +1041,7 @@ void FmToSampleDialog::buildUi() {
                         item.options.chordIntervals);
     }
   });
-  connect(playConvBtn_, &QPushButton::clicked, this, [this]() {
+  connect(playConvBtn_, &QToolButton::clicked, this, [this]() {
     if (selectedIndex_ < 0 || selectedIndex_ >= static_cast<int>(cachedBakes_.size())) return;
 #if AKSEQ_FM_PRESET_TRAINER
     recordTrainAction(selectedIndex_, QStringLiteral("play_conv"), QStringLiteral("clicked"));
@@ -1054,7 +1059,7 @@ void FmToSampleDialog::buildUi() {
       auditionConverted_(cachedBakes_[static_cast<std::size_t>(selectedIndex_)], key);
     }
   });
-  connect(stopBtn_, &QPushButton::clicked, this, [this]() {
+  connect(stopBtn_, &QToolButton::clicked, this, [this]() {
     if (stopAudition_) stopAudition_();
   });
   statsRow->addWidget(playOrigBtn_);
@@ -1595,10 +1600,10 @@ void FmToSampleDialog::buildUi() {
     if (songPreviewPlaying_ && previewSong_) previewSong_(plan_);
   });
 
-  previewSongBtn_ = new QPushButton(locText("modal.previewSong"), this);
-  previewSongBtn_->setToolTip(locText("modal.previewSong.desc"));
+  previewSongBtn_ = makeModalPlayButton(theme_, locText("modal.previewSong"),
+                                        locText("modal.previewSong.desc"), this);
   previewSongBtn_->setVisible(sequence_ != nullptr && previewSong_ != nullptr);
-  connect(previewSongBtn_, &QPushButton::clicked, this, &FmToSampleDialog::toggleSongPreview);
+  connect(previewSongBtn_, &QToolButton::clicked, this, &FmToSampleDialog::toggleSongPreview);
   footer->addWidget(previewSongBtn_);
 
   auto* cancelBtn = new QPushButton(locText("dialog.cancel"), this);

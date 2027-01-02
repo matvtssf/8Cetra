@@ -39,6 +39,7 @@ struct Sequence;
 namespace akseq::ui {
 
 class FmLoopLockButton;
+class TransportButton;
 class FmRamMeterWidget;
 class FmWaveformPreviewWidget;
 
@@ -169,9 +170,9 @@ class FmToSampleDialog : public QDialog {
   QLabel* instAnalysisLabel_ = nullptr;
   FmWaveformPreviewWidget* waveform_ = nullptr;
   QLabel* statsLabel_ = nullptr;
-  QPushButton* playOrigBtn_ = nullptr;
-  QPushButton* playConvBtn_ = nullptr;
-  QPushButton* stopBtn_ = nullptr;
+  TransportButton* playOrigBtn_ = nullptr;
+  TransportButton* playConvBtn_ = nullptr;
+  TransportButton* stopBtn_ = nullptr;
 
   // FM Controls
   QStackedWidget* controlsStack_ = nullptr;
@@ -237,7 +238,7 @@ class FmToSampleDialog : public QDialog {
   // Footer
   QLabel* footerSummaryLabel_ = nullptr;
   QProgressBar* bakeProgressBar_ = nullptr;
-  QPushButton* previewSongBtn_ = nullptr;
+  TransportButton* previewSongBtn_ = nullptr;
   QPushButton* applyBtn_ = nullptr;
 
   bool dragging_ = false;

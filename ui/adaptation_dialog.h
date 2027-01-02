@@ -27,6 +27,7 @@ class QTimer;
 namespace akseq::ui {
 
 class RamBudgetMeterWidget;
+class TransportButton;
 
 class AdaptationDialog : public QDialog {
   Q_OBJECT
@@ -121,7 +122,7 @@ class AdaptationDialog : public QDialog {
   // Driver Capabilities & Report
   QPlainTextEdit* reportView_ = nullptr;
   QPushButton* autoFitButton_ = nullptr;
-  QPushButton* previewSongBtn_ = nullptr;
+  TransportButton* previewSongBtn_ = nullptr;
   QPushButton* applyButton_ = nullptr;
 
   bool syncLock_ = false;

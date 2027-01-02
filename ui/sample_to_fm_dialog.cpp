@@ -7,6 +7,7 @@
 #include "akseq/play/loop_alignment.h"
 #include "akseq/sf2/sf2_export.h"
 #include "dialog_chrome.h"
+#include "transport_button.h"
 
 #include <QAbstractItemView>
 #include <QCheckBox>
@@ -881,11 +882,14 @@ void SampleToFmDialog::buildUi() {
 
   auto* footer = new QHBoxLayout();
   footer->setSpacing(8);
-  previewSourceButton_ = new QPushButton(locText("smp2fm.preview.source"), rightCard);
+  previewSourceButton_ = makeModalPlayButton(theme_, locText("smp2fm.preview.source"),
+                                             locText("smp2fm.preview.source"), rightCard);
   previewSourceButton_->setObjectName(QStringLiteral("sampleToFmPreviewSource"));
-  previewResultButton_ = new QPushButton(locText("smp2fm.preview.fm"), rightCard);
+  previewResultButton_ = makeModalPlayButton(theme_, locText("smp2fm.preview.fm"),
+                                             locText("smp2fm.preview.fm"), rightCard);
   previewResultButton_->setObjectName(QStringLiteral("sampleToFmPreviewResult"));
-  stopPreviewButton_ = new QPushButton(locText("smp2fm.preview.stop"), rightCard);
+  stopPreviewButton_ =
+      makeModalStopButton(theme_, locText("smp2fm.preview.stop"), rightCard, 30);
   stopPreviewButton_->setObjectName(QStringLiteral("sampleToFmStopPreview"));
   autoConvertButton_ = new QPushButton(locText("smp2fm.auto"), rightCard);
   autoConvertButton_->setObjectName(QStringLiteral("sampleToFmAutoConvert"));
@@ -1551,7 +1555,9 @@ void SampleToFmDialog::updateApplyState() {
     previewResultButton_->setEnabled(false);
     fitButton_->setEnabled(false);
   }
-  previewResultButton_->setText(fm ? locText("smp2fm.preview.fm") : locText("smp2fm.preview.dac"));
+  const QString previewLabel = fm ? locText("smp2fm.preview.fm") : locText("smp2fm.preview.dac");
+  previewResultButton_->setLabel(previewLabel);
+  previewResultButton_->setToolTip(previewLabel);
   applyButton_->setText(fm ? locText("smp2fm.apply.fm") : locText("smp2fm.apply.dac"));
   if (autoConvertButton_ != nullptr) {
     const bool cancelling = workerRunning_ && batchWorker_;

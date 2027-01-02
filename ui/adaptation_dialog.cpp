@@ -4,6 +4,7 @@
 #include "akseq/loc/loc.h"
 #include "dialog_chrome.h"
 #include "driver_picker.h"
+#include "transport_button.h"
 
 #include <QAbstractItemView>
 #include <QCheckBox>
@@ -421,8 +422,8 @@ void AdaptationDialog::buildUi() {
     }
   });
 
-  previewSongBtn_ = new QPushButton(locText("modal.previewSong"), this);
-  previewSongBtn_->setToolTip(locText("modal.previewSong.desc"));
+  previewSongBtn_ = makeModalPlayButton(theme_, locText("modal.previewSong"),
+                                        locText("modal.previewSong.desc"), this);
   previewSongBtn_->setVisible(previewSongCallback_ != nullptr);
   auto* cancelButton = new QPushButton(locText("adaptation.cancel"), this);
   applyButton_ = new QPushButton(locText("adaptation.apply"), this);
@@ -457,7 +458,7 @@ void AdaptationDialog::buildUi() {
   connect(maxPreLoopSpin_, qOverload<int>(&QSpinBox::valueChanged), this, onPolicyChanged);
 
   connect(autoFitButton_, &QPushButton::clicked, this, &AdaptationDialog::applyRecommendedPreset);
-  connect(previewSongBtn_, &QPushButton::clicked, this, &AdaptationDialog::toggleSongPreview);
+  connect(previewSongBtn_, &QToolButton::clicked, this, &AdaptationDialog::toggleSongPreview);
   connect(cancelButton, &QPushButton::clicked, this, [this]() {
     stopSongPreview();
     reject();
@@ -548,9 +549,15 @@ void AdaptationDialog::populateSampleTable() {
     sampleTable_->setItem(
         row, 6, makeItem(formatBytesK(smp.estimatedTargetBytes), Qt::AlignRight | Qt::AlignVCenter));
 
-    auto* playBtn = new QPushButton(locText("adaptation.samples.auditionBtn"), sampleTable_);
+    auto* playCell = new QWidget(sampleTable_);
+    playCell->setStyleSheet(QStringLiteral("background: transparent;"));
+    auto* playLayout = new QHBoxLayout(playCell);
+    playLayout->setContentsMargins(0, 0, 0, 0);
+    playLayout->setAlignment(Qt::AlignCenter);
+    auto* playBtn =
+        makeModalPlayButton(theme_, QString(), locText("adaptation.samples.auditionBtn"), playCell, 24);
     playBtn->setEnabled(sourceBank_ != nullptr && smp.sourceBytes > 0);
-    connect(playBtn, &QPushButton::clicked, this, [this, idx = smp.articulationIndex]() {
+    connect(playBtn, &QToolButton::clicked, this, [this, idx = smp.articulationIndex]() {
       if (auditionCallback_) {
         stopSongPreview();
         readOptionsFromControls();
@@ -559,7 +566,8 @@ void AdaptationDialog::populateSampleTable() {
         auditionCallback_(idx, auditionOpts);
       }
     });
-    sampleTable_->setCellWidget(row, 7, playBtn);
+    playLayout->addWidget(playBtn);
+    sampleTable_->setCellWidget(row, 7, playCell);
     sampleTable_->setRowHeight(row, 28);
   }
 }
@@ -735,7 +743,8 @@ void AdaptationDialog::stopSongPreview() {
   songPreviewPlaying_ = false;
   if (stopPreviewSongCallback_) stopPreviewSongCallback_();
   if (previewSongBtn_ != nullptr) {
-    previewSongBtn_->setText(locText("modal.previewSong"));
+    setModalSongPreviewButtonState(previewSongBtn_, theme_, false, locText("modal.previewSong"),
+                                   locText("modal.stopPreview"));
   }
 }
 
@@ -753,7 +762,8 @@ void AdaptationDialog::toggleSongPreview() {
   readOptionsFromControls();
   songPreviewPlaying_ = true;
   if (previewSongBtn_ != nullptr) {
-    previewSongBtn_->setText(locText("modal.stopPreview"));
+    setModalSongPreviewButtonState(previewSongBtn_, theme_, true, locText("modal.previewSong"),
+                                   locText("modal.stopPreview"));
   }
   previewSongCallback_(options_);
 }
