@@ -1337,6 +1337,326 @@ void testInSongMultiRegionAndTransposedTuning() {
   }
 }
 
+void testCarrierAdsrAndLoudnessMatch() {
+  using namespace akseq::codec::genesis;
+  auto makeScaledTone = [](double amp, double decayRate) {
+    SampleToFmSource src;
+    src.sampleRate = 44100;
+    src.rootKey = 60;
+    const std::size_t frames = 22050;
+    src.pcm.resize(frames);
+    for (std::size_t i = 0; i < frames; ++i) {
+      const double t = static_cast<double>(i) / 44100.0;
+      const double env = std::min(1.0, t / 0.008) * (0.25 + 0.75 * std::exp(-t * decayRate));
+      const double w = 0.65 * std::sin(2.0 * kPi * 261.6256 * t) +
+                       0.22 * std::sin(2.0 * kPi * 523.2511 * t) +
+                       0.10 * std::sin(2.0 * kPi * 784.8767 * t);
+      src.pcm[i] = static_cast<std::int16_t>(std::lround(w * env * amp * 32767.0));
+    }
+    return src;
+  };
+  auto measureRenderedRms = [](const akseq::play::AkaoBank& bank, int key) {
+    akseq::play::HubSchedule sched;
+    sched.ticksPerQuarter = 48;
+    sched.tempoMap.push_back({0, 120.0});
+    akseq::play::ScheduleTrack tr;
+    akseq::play::ScheduleNote n;
+    n.startTick = 0;
+    n.durationTicks = 48;
+    n.pitch = static_cast<double>(key);
+    n.velocity = 1.0;
+    n.program = 0;
+    tr.notes.push_back(n);
+    sched.tracks.push_back(tr);
+    sched.lengthTicks = 60;
+    akseq::play::GenesisRendererConfig cfg;
+    cfg.sampleRate = 44100;
+    cfg.oversample = 2;
+    cfg.targetDriver = "genesis";
+    akseq::play::GenesisRenderer r(cfg, bank);
+    std::string cfgErr;
+    if (!r.configureFromPlan(sched, &cfgErr)) return 0.0;
+    std::vector<float> l(22050, 0.0f), rt(22050, 0.0f);
+    r.render(l.data(), rt.data(), l.size());
+    double sumSq = 0.0;
+    for (float s : l) sumSq += static_cast<double>(s) * static_cast<double>(s);
+    return std::sqrt(sumSq / static_cast<double>(l.size()));
+  };
+
+  const SampleToFmSource quiet = makeScaledTone(0.22, 6.0);
+  const SampleToFmSource loud = makeScaledTone(0.90, 6.0);
+  SampleToFmOptions opts;
+  opts.mode = SampleToFmMode::FmRebuild;
+  opts.algorithmMask = 0x10;  // alg 4
+  opts.screenCandidates = 6;
+  opts.refineBudget = 12;
+  opts.refineRounds = 1;
+  opts.fitEnvelope = true;
+  const SampleToFmResult qRes = convertSampleToFm(quiet, opts);
+  const SampleToFmResult lRes = convertSampleToFm(loud, opts);
+  check(qRes.ok && lRes.ok && qRes.bestCandidate >= 0 && lRes.bestCandidate >= 0,
+        "carrier ADSR/loudness fit succeeds for quiet and loud samples");
+  const auto& qPatch = qRes.candidates[static_cast<std::size_t>(qRes.bestCandidate)].patch;
+  const auto& lPatch = lRes.candidates[static_cast<std::size_t>(lRes.bestCandidate)].patch;
+  // Compare rendered FM loudness against rendered PCM loudness of the quiet sample.
+  akseq::play::AkaoBank srcQuietBank = makeOneRowBank();
+  srcQuietBank.sourcePcm[0].pcm = quiet.pcm;
+  srcQuietBank.sourcePcm[0].sampleRate = 44100;
+  srcQuietBank.sourcePcm[0].rootKey = 60;
+  srcQuietBank.genesisPatches[0].kind = akseq::config::GenesisVoiceKind::Dac;
+  akseq::play::AkaoBank fmQuietBank = makeOneRowBank();
+  std::string err;
+  check(applySampleToFmResultToBank(fmQuietBank, 0, qRes, qRes.bestCandidate, &err),
+        "apply quiet FM result");
+  const double srcQuietRms = measureRenderedRms(srcQuietBank, 60);
+  const double fmQuietRms = measureRenderedRms(fmQuietBank, 60);
+  const double diffDb =
+      (srcQuietRms > 1e-6 && fmQuietRms > 1e-6) ? std::abs(20.0 * std::log10(fmQuietRms / srcQuietRms)) : 99.0;
+  // In algorithm 4, carriers are operators 1 (S2) and 3 (S4). Compare the active (loudest) carrier.
+  const int qActiveOp = qPatch.operators[1].totalLevel <= qPatch.operators[3].totalLevel ? 1 : 3;
+  const int lActiveOp = lPatch.operators[1].totalLevel <= lPatch.operators[3].totalLevel ? 1 : 3;
+  const auto& qActive = qPatch.operators[static_cast<std::size_t>(qActiveOp)];
+  const auto& lActive = lPatch.operators[static_cast<std::size_t>(lActiveOp)];
+  std::cout << "  carrier loudness: srcQuietRms=" << srcQuietRms << " fmQuietRms=" << fmQuietRms
+            << " diffDb=" << diffDb
+            << " qCarTL=" << static_cast<int>(qActive.totalLevel)
+            << " lCarTL=" << static_cast<int>(lActive.totalLevel) << "\n";
+  check(diffDb <= 4.0, "quiet FM output loudness matches source sample within 4 dB");
+  check(qActive.totalLevel > lActive.totalLevel,
+        "quiet source yields higher carrier TL attenuation than loud source");
+  check(qActive.decayRate > 0 || qActive.sustainLevel > 0,
+        "decaying source produces non-flat carrier ADSR envelope");
+}
+
+void testDrumSquareNoiseClassificationAndPsg() {
+  using namespace akseq::codec::genesis;
+  // 1. Pure 50% square wave -> PsgTone
+  SampleToFmSource sq;
+  sq.sampleRate = 44100;
+  sq.rootKey = 69;
+  sq.pcm.resize(22050);
+  for (std::size_t i = 0; i < sq.pcm.size(); ++i) {
+    const double ph = std::fmod(static_cast<double>(i) * 440.0 / 44100.0, 1.0);
+    sq.pcm[i] = ph < 0.5 ? 20000 : -20000;
+  }
+  SampleToFmOptions sqOpts;
+  sqOpts.target = SampleToFmTarget::MegaDrive;
+  const SampleToFmAnalysis sqA = analyzeSampleToFm(sq, sqOpts);
+  std::cout << "  square: score=" << sqA.squareScore << " isSq=" << sqA.isSquareWave
+            << " rec=" << static_cast<int>(sqA.recommendedMode) << "\n";
+  check(sqA.valid && sqA.isSquareWave && sqA.recommendedMode == SampleToFmMode::PsgTone,
+        "pure 50% square wave is auto-classified as PSG Tone");
+
+  // Pure sine & triangle must NOT be misclassified as square
+  SampleToFmSource sine;
+  sine.sampleRate = 44100;
+  sine.rootKey = 69;
+  sine.pcm.resize(22050);
+  SampleToFmSource tri = sine;
+  for (std::size_t i = 0; i < sine.pcm.size(); ++i) {
+    const double ph = std::fmod(static_cast<double>(i) * 440.0 / 44100.0, 1.0);
+    sine.pcm[i] = static_cast<std::int16_t>(std::lround(std::sin(2.0 * kPi * ph) * 20000.0));
+    tri.pcm[i] = static_cast<std::int16_t>(std::lround((ph < 0.5 ? (4.0 * ph - 1.0) : (3.0 - 4.0 * ph)) * 20000.0));
+  }
+  check(!analyzeSampleToFm(sine, sqOpts).isSquareWave, "pure sine is not misclassified as square wave");
+  check(!analyzeSampleToFm(tri, sqOpts).isSquareWave, "triangle wave is not misclassified as square wave");
+
+  sqOpts.mode = SampleToFmMode::PsgTone;
+  const SampleToFmResult sqConv = convertSampleToFm(sq, sqOpts);
+  check(sqConv.ok && sqConv.psg.ok && sqConv.psg.patch.kind == akseq::config::GenesisVoiceKind::PsgTone,
+        "convertSampleToFm dispatches PsgTone cleanly");
+
+  // 2. Drum auto-classification & target-aware PCM destination
+  SampleToFmSource drum;
+  drum.sampleRate = 44100;
+  drum.rootKey = 60;
+  drum.isDrum = true;
+  drum.pcm.resize(4410);
+  std::uint32_t rng = 0x12345678u;
+  for (std::size_t i = 0; i < drum.pcm.size(); ++i) {
+    rng = rng * 1664525u + 1013904223u;
+    const double n = static_cast<double>(static_cast<std::int32_t>(rng >> 16) - 32768) / 32768.0;
+    const double env = std::exp(-static_cast<double>(i) / 900.0);
+    drum.pcm[i] = static_cast<std::int16_t>(std::lround(n * env * 26000.0));
+  }
+  for (auto target : {SampleToFmTarget::MegaDrive, SampleToFmTarget::MegaDriveSegaCd,
+                      SampleToFmTarget::MegaDrive32X, SampleToFmTarget::MegaDriveSegaCd32X}) {
+    SampleToFmOptions dOpts;
+    dOpts.target = target;
+    const SampleToFmAnalysis dA = analyzeSampleToFm(drum, dOpts);
+    check(dA.isDrumLike && dA.recommendedMode == SampleToFmMode::DacCopy,
+          "drum sample auto-routes to DAC/PCM");
+    const auto expectedDest =
+        sampleToFmDestinationAvailable(target, SampleToFmDestination::SegaCdRf5c164)
+            ? SampleToFmDestination::SegaCdRf5c164
+            : (sampleToFmDestinationAvailable(target, SampleToFmDestination::Pwm32x)
+                   ? SampleToFmDestination::Pwm32x
+                   : SampleToFmDestination::Ym2612Dac);
+    check(dA.recommendedDestination == expectedDest, "drum destination matches best available target chip");
+  }
+
+  // 3. White noise burst -> 2-channel PSG Noise (Noise + silent Tone 3) & Tone 3 reservation
+  SampleToFmSource noise;
+  noise.sampleRate = 44100;
+  noise.rootKey = -1;
+  noise.pcm.resize(26460);  // 0.6 s so it's noise-dominant (not short drum)
+  for (std::size_t i = 0; i < noise.pcm.size(); ++i) {
+    rng = rng * 1664525u + 1013904223u;
+    const double n = static_cast<double>(static_cast<std::int32_t>(rng >> 16) - 32768) / 32768.0;
+    const double env = std::exp(-static_cast<double>(i) / 10000.0);
+    noise.pcm[i] = static_cast<std::int16_t>(std::lround(n * env * 22000.0));
+  }
+  SampleToFmOptions nOpts;
+  nOpts.mode = SampleToFmMode::PsgNoise;
+  const SampleToFmResult nConv = convertSampleToFm(noise, nOpts);
+  check(nConv.ok && nConv.psg.ok && nConv.psg.patch.kind == akseq::config::GenesisVoiceKind::PsgNoise,
+        "PSG Noise conversion succeeds");
+  check((nConv.psg.patch.psgNoiseControl & 3u) == 3u && nConv.psg.patch.psgNoiseHz > 0.0 &&
+            nConv.psg.tone3Period > 0,
+        "PSG Noise uses NF=3 clocked by Tone 3 divider");
+  check(!nConv.psg.renderedPcm.empty(), "PSG Noise renders non-empty GenesisRenderer preview");
+  std::cout << "  noise: " << nConv.psg.summary << " score=" << nConv.psg.score << "\n";
+
+  // Build 2-row bank: row 0 = PSG Tone, row 1 = 2-ch PSG Noise; play simultaneously and export VGM!
+  akseq::play::AkaoBank bank;
+  for (int r = 0; r < 2; ++r) {
+    akseq::play::AkaoArticulation art;
+    art.unityKey = r == 0 ? 69 : 60;
+    art.storedRateHz = 44100;
+    bank.articulations.push_back(art);
+    bank.sourcePcm.push_back({});
+    bank.genesisPatches.push_back({});
+    bank.articulationNames.push_back(r == 0 ? "Square" : "Noise");
+    bank.articulationSources.push_back("unit-test");
+    bank.programMap.push_back(r);
+  }
+  std::string err;
+  check(applySampleToFmResultToBank(bank, 0, sqConv, -1, &err), "apply PSG Tone row");
+  check(applySampleToFmResultToBank(bank, 1, nConv, -1, &err), "apply PSG Noise row");
+
+  akseq::play::HubSchedule sched;
+  sched.ticksPerQuarter = 48;
+  sched.tempoMap.push_back({0, 120.0});
+  for (int t = 0; t < 2; ++t) {
+    akseq::play::ScheduleTrack tr;
+    akseq::play::ScheduleNote n;
+    n.startTick = 0;
+    n.durationTicks = 48;
+    n.pitch = t == 0 ? 69.0 : 60.0;
+    n.velocity = 1.0;
+    n.program = t;
+    tr.notes.push_back(n);
+    sched.tracks.push_back(tr);
+  }
+  sched.lengthTicks = 72;
+  const auto vgmRes = exportGenesisVgm(sched, bank);
+  check(vgmRes.ok(), "VGM export succeeds for PSG Tone + 2-ch PSG Noise");
+  const auto parsed = parseVgm(vgmRes.value.bytes);
+  check(parsed.has_value(), "VGM parses cleanly for PSG Tone + 2-ch PSG Noise");
+  bool sawNoiseCtrl = false;
+  bool sawTone3Freq = false;
+  bool sawTone3Mute = false;
+  bool sawTone3Unmute = false;
+  int noiseVolWrites = 0;
+  for (const auto& w : parsed->writes) {
+    if (w.kind != VgmWriteKind::Sn76489) continue;
+    if ((w.value & 0xF0u) == 0xE0u && (w.value & 3u) == 3u) sawNoiseCtrl = true;
+    if ((w.value & 0xF0u) == 0xC0u) sawTone3Freq = true;
+    if (w.value == 0xDFu) sawTone3Mute = true;
+    if ((w.value & 0xF0u) == 0xD0u && w.value != 0xDFu) sawTone3Unmute = true;
+    if ((w.value & 0xF0u) == 0xF0u) ++noiseVolWrites;
+  }
+  check(sawNoiseCtrl, "VGM writes NF=3 noise control byte (0xE3/0xE7)");
+  check(sawTone3Freq, "VGM writes Tone 3 divider frequency latch (0xC0..0xCF)");
+  check(sawTone3Mute && !sawTone3Unmute, "VGM mutes Tone 3 (0xDF) and keeps melodic PSG Tone off channel 2");
+  check(noiseVolWrites >= 2, "VGM emits PSG noise volume envelope updates");
+}
+
+void testMultiPitchYmDac() {
+  using namespace akseq::codec::genesis;
+  akseq::play::AkaoBank bank = makeOneRowBank();
+  bank.articulationNames[0] = "Yoshi Bongo";
+  bank.articulations[0].unityKey = 60;
+  bank.articulations[0].storedRateHz = 16000;
+  bank.sourcePcm[0].sampleRate = 16000;
+  bank.sourcePcm[0].rootKey = 60;
+  bank.sourcePcm[0].pcm.resize(2400);  // 0.15 s at 16 kHz
+  for (std::size_t i = 0; i < bank.sourcePcm[0].pcm.size(); ++i) {
+    const double t = static_cast<double>(i) / 16000.0;
+    bank.sourcePcm[0].pcm[i] = static_cast<std::int16_t>(
+        std::lround(std::sin(2.0 * kPi * 220.0 * t) * std::exp(-t * 18.0) * 26000.0));
+  }
+  bank.genesisPatches[0].kind = akseq::config::GenesisVoiceKind::Dac;
+
+  // 4 distinct pitches spaced cleanly, plus an overlapping pair at the end.
+  akseq::play::HubSchedule sched;
+  sched.ticksPerQuarter = 48;
+  sched.tempoMap.push_back({0, 120.0});
+  akseq::play::ScheduleTrack tr;
+  const std::array<std::pair<int, double>, 4> hits{{{0, 48.0}, {48, 55.0}, {96, 60.0}, {144, 67.0}}};
+  for (const auto& [tick, pitch] : hits) {
+    akseq::play::ScheduleNote n;
+    n.startTick = tick;
+    n.durationTicks = 12;
+    n.pitch = pitch;
+    n.velocity = 1.0;
+    n.program = 0;
+    tr.notes.push_back(n);
+  }
+  sched.tracks.push_back(tr);
+  sched.lengthTicks = 200;
+
+  const auto exported = exportGenesisVgm(sched, bank);
+  check(exported.ok(), "multi-pitch YM2612 DAC VGM export succeeds");
+  std::cout << "  multi-pitch DAC: dacNotes=" << exported.value.dacNotes
+            << " dacPitchedSamples=" << exported.value.dacPitchedSamples << "\n";
+  check(exported.value.dacPitchedSamples == 4,
+        "VGM export records 4 distinct pitched YM2612 DAC clips for 4 pitches");
+
+  // Reconstruct 0x2B intervals and confirm low-pitch hit (MIDI 48) lasts MUCH longer
+  // than high-pitch hit (MIDI 67) — a broken fixed-rate exporter fails this check!
+  const auto parsed = parseVgm(exported.value.bytes);
+  check(parsed.has_value(), "multi-pitch DAC VGM parses cleanly");
+  std::vector<std::uint64_t> dacDurations;
+  bool on = false;
+  std::uint64_t start = 0;
+  for (const auto& w : parsed->writes) {
+    if (w.kind == VgmWriteKind::Ym2612 && w.port == 0 && w.reg == 0x2B) {
+      if ((w.value & 0x80u) != 0 && !on) {
+        on = true;
+        start = w.sample;
+      } else if ((w.value & 0x80u) == 0 && on) {
+        on = false;
+        dacDurations.push_back(w.sample - start);
+      }
+    }
+  }
+  check(dacDurations.size() == 4, "all 4 non-overlapping pitched DAC hits produce separate 0x2B intervals");
+  if (dacDurations.size() == 4) {
+    const double ratio = static_cast<double>(dacDurations[0]) /
+                         std::max(1.0, static_cast<double>(dacDurations[3]));
+    std::cout << "  DAC duration MIDI 48=" << dacDurations[0] << " vs MIDI 67=" << dacDurations[3]
+              << " ratio=" << ratio << "\n";
+    check(ratio > 2.2, "high-pitched DAC hit (MIDI 67) plays >2.2x faster/shorter than low-pitched (MIDI 48)");
+  }
+
+  // Real SMW 102 Overworld.spc check (if present on disk)
+  const std::filesystem::path smwPath = std::filesystem::path("SMW") / "102 Overworld.spc";
+  if (std::filesystem::exists(smwPath)) {
+    std::ifstream in(smwPath, std::ios::binary);
+    const std::vector<std::uint8_t> spc((std::istreambuf_iterator<char>(in)), {});
+    const auto songRes = akseq::codec::snes::decodeNinSpcSpc(spc);
+    if (songRes.ok()) {
+      std::string detail;
+      const auto spcBank = akseq::play::buildNinSpcBankForImport(spc, songRes.value, &detail);
+      if (spcBank != nullptr) {
+        std::cout << "  SMW 102 Overworld loaded: " << spcBank->articulations.size()
+                  << " articulations, " << songRes.value.sequence.tracks.size() << " tracks\n";
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1350,6 +1670,9 @@ int main() {
   testWarmTimbreNotGrating();
   testDetunedAndOctaveShiftedSampleInTune();
   testInSongMultiRegionAndTransposedTuning();
+  testCarrierAdsrAndLoudnessMatch();
+  testDrumSquareNoiseClassificationAndPsg();
+  testMultiPitchYmDac();
   if (failures != 0) {
     std::cerr << failures << " check(s) failed\n";
     return 1;

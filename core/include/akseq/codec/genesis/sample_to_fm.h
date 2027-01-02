@@ -30,6 +30,8 @@ namespace akseq::codec::genesis {
 enum class SampleToFmMode : std::uint8_t {
   DacCopy = 0,
   FmRebuild = 1,
+  PsgTone = 2,
+  PsgNoise = 3,
 };
 
 enum class SampleToFmTarget : std::uint8_t {
@@ -85,6 +87,7 @@ struct SampleToFmSource {
   std::uint32_t loopEnd = 0;  // 0 = pcm.size()
   std::array<std::uint8_t, 8> adsrFields{0, 15, 15, 0x7F, 8, 0, 0, 0};
   bool hasAdsr = false;
+  bool isDrum = false;
 };
 
 struct SampleToFmOptions {
@@ -124,6 +127,9 @@ struct SampleToFmOptions {
   bool dacLoop = false;
   std::uint32_t dacLoopStart = 0;  // source frames; 0 = use source loop
   std::uint32_t dacLoopEnd = 0;    // source frames; 0 = use source loop/end
+
+  // PSG noise type override: 0 = auto, 1 = white (Tone 3), 2 = periodic (Tone 3).
+  int psgNoiseTypeOverride = 0;
 };
 
 struct SampleToFmAnalysis {
@@ -142,8 +148,28 @@ struct SampleToFmAnalysis {
   double attackMs = 0.0;
   std::vector<float> envelope;   // 24 normalised RMS points, 0..1
   std::vector<float> harmonics;  // 16 normalised harmonic magnitudes, 0..1
+  double squareScore = 0.0;
+  bool isSquareWave = false;
+  bool isNoiseLike = false;
+  bool isDrumLike = false;
+  double noiseCentroidHz = 0.0;
+  SampleToFmMode recommendedMode = SampleToFmMode::FmRebuild;
+  SampleToFmDestination recommendedDestination = SampleToFmDestination::Ym2612Dac;
   std::string summary;
   std::string recommendation;
+};
+
+struct SampleToFmPsgResult {
+  bool ok = false;
+  std::string error;
+  config::GenesisPatch patch{};  // kind = PsgTone or PsgNoise, NF=3 + psgNoiseHz + envelope
+  std::vector<std::int16_t> renderedPcm;
+  unsigned previewRate = 44100;
+  int previewKey = 60;
+  double score = 0.0;
+  double tone3Hz = 0.0;
+  std::uint16_t tone3Period = 0;
+  std::string summary;
 };
 
 struct SampleToFmDacResult {
@@ -184,6 +210,7 @@ struct SampleToFmResult {
   SampleToFmOptions options{};
   SampleToFmAnalysis analysis{};
   SampleToFmDacResult dac{};
+  SampleToFmPsgResult psg{};
   std::vector<SampleToFmCandidate> candidates;
   int bestCandidate = -1;
   double elapsedSeconds = 0.0;
@@ -196,7 +223,7 @@ struct SampleToFmResult {
 // below builds a one-row Genesis family bank for that request so audition goes through the same
 // GenesisRenderer voice path as the committed session bank.
 struct SampleToFmAuditionRequest {
-  enum class Kind : std::uint8_t { Pcm = 0, FmPatch = 1 };
+  enum class Kind : std::uint8_t { Pcm = 0, FmPatch = 1, PsgPatch = 2 };
   Kind kind = Kind::Pcm;
   std::vector<std::int16_t> pcm;
   unsigned sampleRate = 44100;
@@ -209,6 +236,7 @@ struct SampleToFmAuditionRequest {
   std::array<std::uint8_t, 8> adsrFields{0, 15, 15, 0x7F, 8, 0, 0, 0};
   bool hasAdsr = false;
   config::FmPatch fmPatch{};
+  config::GenesisPatch psgPatch{};
 };
 
 [[nodiscard]] play::AkaoBank makeSampleToFmAuditionBank(const SampleToFmAuditionRequest& request);
@@ -224,6 +252,10 @@ using SampleToFmProgress =
 // Direct sample conversion for the selected destination chip.  Ignores
 // options.mode and algorithm fields.
 [[nodiscard]] SampleToFmDacResult convertSampleToYmDac(
+    const SampleToFmSource& source, const SampleToFmOptions& options = {});
+
+// Direct SN76489 PSG conversion (pure square tone or 2-channel Tone-3-clocked noise).
+[[nodiscard]] SampleToFmPsgResult convertSampleToPsg(
     const SampleToFmSource& source, const SampleToFmOptions& options = {});
 
 // Run the complete requested job (DAC copy and, for FmRebuild, the
@@ -262,6 +294,7 @@ struct SampleToFmBatchEntry {
   SampleToFmMode mode = SampleToFmMode::FmRebuild;
   config::FmPatch fmPatch{};
   SampleToFmDacResult dac{};
+  config::GenesisPatch psgPatch{};
 };
 
 // Apply a batch atomically: all rows are validated and applied to a copy before the caller's

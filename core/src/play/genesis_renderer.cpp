@@ -159,6 +159,17 @@ struct PsgRuntime {
   std::uint16_t lfsr = 0x8000;
   bool noise = false;
   bool periodicNoise = false;
+  bool noiseUseTone3 = false;
+  double tone3ShiftHz = 0.0;  // >0 when NF=3 noise is explicitly clocked by silent Tone 3
+  double gain = 1.0;
+  bool envActive = false;
+  int envStage = 0;  // 0 attack, 1 decay, 2 sustain, 3 release
+  double envGain = 1.0;
+  double envAttackInc = 1.0;
+  double envDecayMul = 1.0;
+  double envSustainLevel = 1.0;
+  double envSustainMul = 1.0;
+  double envReleaseMul = 1.0;
   double smoothedGain = 0.0;
   bool releasing = false;
   double vibratoPhase = 0.0;
@@ -202,6 +213,16 @@ struct SlotNote {
   config::FmPatch fm{};
   bool hasFm = false;
   std::uint8_t psgNoise = 0;
+  int psgPitchOffsetCents = 0;
+  double psgNoiseHz = 0.0;
+  double psgGain = 1.0;
+  bool psgEnvActive = false;
+  float psgAttackSec = 0.0f;
+  float psgDecaySec = 0.0f;
+  float psgSustainLevel = 1.0f;
+  float psgSustainDecaySec = 0.0f;
+  float psgReleaseSec = 0.05f;
+  int rootKey = 60;
   double pitch = 60.0;
   double slideOriginPitch = 60.0;
   double velocity = 1.0;
@@ -632,6 +653,7 @@ struct GenesisRenderer::Impl {
     } else if (rt.note.kind == config::GenesisVoiceKind::PsgTone ||
                rt.note.kind == config::GenesisVoiceKind::PsgNoise) {
       rt.psg.releasing = true;
+      rt.psg.envStage = 3;
     } else {
       rt.sample.releasing = true;
       rt.sample.envStage = 3;
@@ -653,11 +675,64 @@ struct GenesisRenderer::Impl {
       rt.kindFm = true;
     } else if (note.kind == config::GenesisVoiceKind::PsgTone ||
                note.kind == config::GenesisVoiceKind::PsgNoise) {
-      rt.psg.frequency = midiToHz(note.pitch);
+      const double effectivePsgPitch =
+          note.kind == config::GenesisVoiceKind::PsgTone
+              ? (note.pitch + static_cast<double>(note.psgPitchOffsetCents) / 100.0)
+              : note.pitch;
+      rt.psg.frequency = midiToHz(effectivePsgPitch);
       rt.psg.phase = 0.0;
       rt.psg.noise = note.kind == config::GenesisVoiceKind::PsgNoise;
-      rt.psg.periodicNoise = (note.psgNoise & 4u) != 0;  // SN76489 bit 2 = white noise
-      rt.psg.periodicNoise = !rt.psg.periodicNoise;
+      rt.psg.periodicNoise = (note.psgNoise & 4u) == 0u;  // SN76489 bit 2 = white noise
+      rt.psg.noiseUseTone3 = rt.psg.noise && ((note.psgNoise & 3u) == 3u);
+      rt.psg.tone3ShiftHz = 0.0;
+      if (rt.psg.noiseUseTone3 && note.psgNoiseHz > 0.0) {
+        const double pitchedHz =
+            note.percussion
+                ? note.psgNoiseHz
+                : note.psgNoiseHz *
+                      std::pow(2.0, (note.pitch - static_cast<double>(note.rootKey)) / 12.0);
+        constexpr double kPsgClock = 3579545.0;
+        const int period = std::clamp(
+            static_cast<int>(std::lround(kPsgClock / (32.0 * std::clamp(pitchedHz, 109.3, 111860.0)))),
+            1, 1023);
+        rt.psg.tone3ShiftHz = kPsgClock / (16.0 * static_cast<double>(period));
+        // Silence PSG Tone channel 3 (slot index 2) while it clocks the noise shift register.
+        SlotRuntime& tone3 = runtime[static_cast<std::size_t>(kPsgFirst + 2)];
+        if (tone3.active && tone3.note.kind == config::GenesisVoiceKind::PsgTone) {
+          tone3.active = false;
+        }
+      }
+      rt.psg.gain = std::clamp(note.psgGain, 0.0, 2.0);
+      rt.psg.envActive = note.psgEnvActive;
+      rt.psg.envStage = 0;
+      rt.psg.envGain = 1.0;
+      if (note.psgEnvActive) {
+        const double sr = static_cast<double>(std::max(1u, config.sampleRate));
+        rt.psg.envSustainLevel = std::clamp(static_cast<double>(note.psgSustainLevel), 0.0, 1.0);
+        if (note.psgAttackSec > 0.002f) {
+          rt.psg.envStage = 0;
+          rt.psg.envGain = 0.0;
+          rt.psg.envAttackInc = 1.0 / std::max(1.0, static_cast<double>(note.psgAttackSec) * sr);
+        } else if (rt.psg.envSustainLevel < 0.99 && note.psgDecaySec > 0.002f) {
+          rt.psg.envStage = 1;
+          rt.psg.envGain = 1.0;
+          rt.psg.envAttackInc = 1.0;
+        } else {
+          rt.psg.envStage = 2;
+          rt.psg.envGain = rt.psg.envSustainLevel < 0.99 ? rt.psg.envSustainLevel : 1.0;
+          rt.psg.envAttackInc = 1.0;
+        }
+        rt.psg.envDecayMul =
+            note.psgDecaySec > 0.0005f
+                ? std::exp(-6.907755 / (static_cast<double>(note.psgDecaySec) * sr))
+                : 0.0;
+        rt.psg.envSustainMul =
+            note.psgSustainDecaySec > 0.001f
+                ? std::exp(-6.907755 / (static_cast<double>(note.psgSustainDecaySec) * sr))
+                : 1.0;
+        const double relSec = std::max(0.005, static_cast<double>(note.psgReleaseSec));
+        rt.psg.envReleaseMul = std::exp(-6.907755 / (relSec * sr));
+      }
       rt.psg.noiseClock = 0.0;
       rt.psg.lfsr = 0x8000;
       rt.psg.smoothedGain = 0.0;
@@ -1048,10 +1123,12 @@ struct GenesisRenderer::Impl {
     }
     // Every noise mode (NF 0..2 and NF=3 following tone 3) is stored at one eighth of its true shift
     // clock, so the AKAO 7-bit key stays in a normal MIDI range; this phase scale restores the real rate.
-    // NF3's maximum (tone-3 period 0) clamps the key to 127 and still renders above 100 kHz.
+    // Sample-to-FM 2-channel PSG Noise supplies an explicit Tone 3 clock via `tone3ShiftHz`.
     const double noiseScale = 8.0;
-    const double shiftHz = frequency * noiseScale;
-    psg.phase += dt * noiseScale;
+    const double shiftHz =
+        psg.tone3ShiftHz > 0.0 ? (psg.tone3ShiftHz * rt.slideFactor) : (frequency * noiseScale);
+    psg.phase += psg.tone3ShiftHz > 0.0 ? (shiftHz / static_cast<double>(config.sampleRate))
+                                        : (dt * noiseScale);
     if (psg.phase >= 1.0) {
       psg.phase -= std::floor(psg.phase);
       // The shift register is 16 bits. A periodic-noise write rotates it (one pulse every 16 shifts, so
@@ -1200,13 +1277,49 @@ struct GenesisRenderer::Impl {
         if (rt.note.kind == config::GenesisVoiceKind::PsgTone ||
             rt.note.kind == config::GenesisVoiceKind::PsgNoise) {
           const double wave = psgSample(rt);
-          const double target = rt.psg.releasing ? 0.0 : 1.0;
-          rt.psg.smoothedGain += (target - rt.psg.smoothedGain) * smoothOneMs;
-          if (rt.psg.releasing && rt.psg.smoothedGain < 1.0e-4) {
-            rt.active = false;
-            ++counters.notesEnded;
+          double envGain = 1.0;
+          if (rt.psg.envActive) {
+            switch (rt.psg.envStage) {
+              case 0:
+                rt.psg.envGain += rt.psg.envAttackInc;
+                if (rt.psg.envGain >= 1.0) {
+                  rt.psg.envGain = 1.0;
+                  rt.psg.envStage = rt.psg.envSustainLevel < 0.99 ? 1 : 2;
+                }
+                break;
+              case 1:
+                rt.psg.envGain =
+                    rt.psg.envSustainLevel +
+                    (rt.psg.envGain - rt.psg.envSustainLevel) * rt.psg.envDecayMul;
+                if (rt.psg.envGain <= rt.psg.envSustainLevel + 1.0e-4) {
+                  rt.psg.envGain = rt.psg.envSustainLevel;
+                  rt.psg.envStage = 2;
+                }
+                break;
+              case 2:
+                rt.psg.envGain *= rt.psg.envSustainMul;
+                break;
+              default:
+                rt.psg.envGain *= rt.psg.envReleaseMul;
+                if (rt.psg.envGain < 1.0e-4) {
+                  rt.psg.envGain = 0.0;
+                  rt.active = false;
+                  ++counters.notesEnded;
+                }
+                break;
+            }
+            envGain = rt.psg.envGain;
+            const double target = (rt.psg.releasing && rt.psg.envGain <= 1.0e-4) ? 0.0 : 1.0;
+            rt.psg.smoothedGain += (target - rt.psg.smoothedGain) * smoothOneMs;
+          } else {
+            const double target = rt.psg.releasing ? 0.0 : 1.0;
+            rt.psg.smoothedGain += (target - rt.psg.smoothedGain) * smoothOneMs;
+            if (rt.psg.releasing && rt.psg.smoothedGain < 1.0e-4) {
+              rt.active = false;
+              ++counters.notesEnded;
+            }
           }
-          const double value = wave * psgScale * rt.psg.smoothedGain * rt.channelGain;
+          const double value = wave * psgScale * envGain * rt.psg.gain * rt.psg.smoothedGain * rt.channelGain;
           sumLeft += value * rt.leftPan;
           sumRight += value * rt.rightPan;
           continue;
@@ -1429,6 +1542,15 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
         slotNote.fm = patch.fm;
         slotNote.hasFm = patch.hasFm;
         slotNote.psgNoise = patch.psgNoiseControl;
+        slotNote.psgPitchOffsetCents = patch.psgPitchOffsetCents;
+        slotNote.psgNoiseHz = patch.psgNoiseHz;
+        slotNote.psgGain = patch.psgGain;
+        slotNote.psgEnvActive = patch.psgEnvActive;
+        slotNote.psgAttackSec = patch.psgAttackSec;
+        slotNote.psgDecaySec = patch.psgDecaySec;
+        slotNote.psgSustainLevel = patch.psgSustainLevel;
+        slotNote.psgSustainDecaySec = patch.psgSustainDecaySec;
+        slotNote.psgReleaseSec = patch.psgReleaseSec;
       } else {
         // A non-Genesis hub score can still be auditioned/exported through
         // this target.  The first six tracks play a default YM voice, the
@@ -1459,11 +1581,28 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
         }
       } else if (slotNote.kind == config::GenesisVoiceKind::PsgTone ||
                  slotNote.kind == config::GenesisVoiceKind::PsgNoise) {
-        poolFirst = kPsgFirst;
-        poolCount = kPsgCount;
-        preferred = hasPatch && patch.sourceChannel >= 0 ? patch.sourceChannel : (sourceTrack - 6);
-        if (slotNote.kind == config::GenesisVoiceKind::PsgNoise) preferred = 3;
-        else preferred = std::clamp(preferred, 0, 2);
+        if (row >= 0 && static_cast<std::size_t>(row) < impl_->bank.articulations.size()) {
+          slotNote.rootKey = impl_->bank.articulations[static_cast<std::size_t>(row)].unityKey;
+        }
+        bool hasTone3Noise = false;
+        for (const config::GenesisPatch& gp : impl_->bank.genesisPatches) {
+          if (gp.kind == config::GenesisVoiceKind::PsgNoise &&
+              (gp.psgNoiseControl & 3u) == 3u && gp.psgNoiseHz > 0.0) {
+            hasTone3Noise = true;
+            break;
+          }
+        }
+        if (slotNote.kind == config::GenesisVoiceKind::PsgNoise) {
+          poolFirst = kPsgFirst + 3;
+          poolCount = 1;
+          preferred = 0;
+        } else {
+          poolFirst = kPsgFirst;
+          // Reserve PSG Tone channel 3 (index 2) whenever 2-channel Tone-3-clocked noise is in the bank.
+          poolCount = hasTone3Noise ? 2 : 3;
+          preferred = hasPatch && patch.sourceChannel >= 0 ? patch.sourceChannel : (sourceTrack - 6);
+          preferred = std::clamp(preferred, 0, poolCount - 1);
+        }
       } else if (slotNote.kind == config::GenesisVoiceKind::Rf5c164) {
         poolFirst = kRf5First;
         poolCount = kRf5Count;

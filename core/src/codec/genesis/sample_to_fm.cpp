@@ -2,6 +2,7 @@
 
 #include "akseq/chip/ym2612_eg.h"
 #include "akseq/codec/genesis/fm_bake.h"
+#include "akseq/play/genesis_renderer.h"
 #include "akseq/play/psx_envelope_law.h"
 #include "fm_cycle_fit.h"
 
@@ -23,6 +24,7 @@ namespace {
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kAnalysisRate = 44100.0;
 constexpr double kYmNativeRate = 7670454.0 / 144.0;
+constexpr double kPsgClock = 3579545.0;
 constexpr int kEnvelopePoints = 24;
 constexpr int kFitHarmonics = 16;
 constexpr int kNoiseHarmonics = 56;
@@ -401,6 +403,10 @@ struct PreparedSource {
   int fitKey = 60;
   double effectiveF0 = 261.6255653;
   int detectedPitchOffsetCents = 0;
+  double sourceUnnormPeak = 0.0;
+  double sourceUnnormRms = 0.0;
+  double sourceReleaseSeconds = 0.12;
+  bool hasExplicitRelease = false;
   std::vector<float> fitTarget;  // 44.1 kHz, trimmed, pitch-matched, peak 0.92
   std::vector<float> rawPitchTarget;
 };
@@ -490,6 +496,9 @@ PreparedSource prepareSource(const SampleToFmSource& source, const SampleToFmOpt
   // matches the audible decayed voice rather than a flat raw sustain loop.
   if (source.hasAdsr && !prep.fitTarget.empty()) {
     const play::PsxEnvelopeTimes env = play::measurePsxEnvelope(source.adsrFields, kAnalysisRate);
+    prep.sourceReleaseSeconds =
+        env.releaseHolds ? 0.08 : std::clamp(env.releaseSeconds, 0.008, 2.0);
+    prep.hasExplicitRelease = true;
     const bool hasShape =
         !env.attackHolds &&
         (env.attackSeconds > 0.002 || env.sustainLevel < 0.99 || env.sustainDecaySeconds > 0.001);
@@ -528,6 +537,8 @@ PreparedSource prepareSource(const SampleToFmSource& source, const SampleToFmOpt
     }
   }
 
+  prep.sourceUnnormPeak = signalPeak(prep.fitTarget);
+  prep.sourceUnnormRms = signalRms(prep.fitTarget);
   normalizeInPlace(prep.fitTarget, 0.92);
   return prep;
 }
@@ -537,6 +548,8 @@ struct EnvelopeFeatures {
   double decaySeconds = 0.08;
   double sustainRatio = 0.7;
   double tailDecayDb = 0.0;
+  double releaseSeconds = 0.12;
+  bool hasExplicitRelease = false;
 };
 
 EnvelopeFeatures measureEnvelope(const std::vector<float>& target, double sampleRate) {
@@ -627,8 +640,25 @@ int nearestDecayRate(double seconds, int sustainLevel, int keyCode) {
   return bestRate;
 }
 
+int nearestReleaseRate(double seconds, int keyCode) {
+  int bestRr = 10;
+  double bestError = std::numeric_limits<double>::max();
+  for (int rr = 2; rr <= 15; ++rr) {
+    const double t = chip::ym2612::decaySeconds(rr * 2 + 1, 15, keyCode, 0);
+    const double err = std::abs(std::log(std::max(t, 0.002)) -
+                                std::log(std::max(seconds, 0.002)));
+    if (err < bestError) {
+      bestError = err;
+      bestRr = rr;
+    }
+  }
+  return bestRr;
+}
+
 void applyEnvelopeFit(config::FmPatch& patch, const EnvelopeFeatures& f, int keyCode,
                       int templateIndex, bool fitEnvelope) {
+  const std::uint8_t releaseRate =
+      static_cast<std::uint8_t>(f.hasExplicitRelease ? nearestReleaseRate(f.releaseSeconds, keyCode) : 10);
   const auto fitted = [&](config::FmOperator& op) {
     op.attackRate = fitEnvelope ? static_cast<std::uint8_t>(nearestAttackRate(f.attackSeconds, keyCode)) : 31;
     const double attenuationDb = -20.0 * std::log10(std::max(f.sustainRatio, 0.0005));
@@ -639,7 +669,7 @@ void applyEnvelopeFit(config::FmPatch& patch, const EnvelopeFeatures& f, int key
                        : 0;
     const bool continues = f.tailDecayDb > 1.5;
     op.sustainRate = (fitEnvelope && continues) ? op.decayRate : 0;
-    op.releaseRate = 12;
+    op.releaseRate = releaseRate;
   };
   const std::uint8_t carriers = kAlgorithmCarrierMask[patch.algorithm & 7u];
   for (unsigned i = 0; i < 4; ++i) {
@@ -650,7 +680,7 @@ void applyEnvelopeFit(config::FmPatch& patch, const EnvelopeFeatures& f, int key
       op.decayRate = 0;
       op.sustainLevel = 0;
       op.sustainRate = 0;
-      op.releaseRate = 12;
+      op.releaseRate = releaseRate;
     } else if (carrier || templateIndex == 1) {
       fitted(op);
     } else if (templateIndex == 2) {
@@ -1515,13 +1545,115 @@ SampleToFmAnalysis analyzeSampleToFm(const SampleToFmSource& source, const Sampl
     confidence = 1.0;
   }
   a.pitchConfidence = confidence;
+
+  // Spectral centroid over a Hann-windowed body slice (used for noise-rate matching).
+  {
+    const std::size_t nSpec = std::min<std::size_t>(512, prep.fitTarget.size());
+    const std::size_t specStart = prep.fitTarget.size() > nSpec
+                                      ? std::min(prep.fitTarget.size() - nSpec, prep.fitTarget.size() / 8)
+                                      : 0;
+    double weightedHz = 0.0;
+    double magSum = 0.0;
+    const int bins = static_cast<int>(nSpec / 2);
+    for (int k = 1; k < bins; ++k) {
+      double re = 0.0;
+      double im = 0.0;
+      const double freq = static_cast<double>(k) * kAnalysisRate / static_cast<double>(nSpec);
+      if (freq > 20000.0) break;
+      for (std::size_t i = 0; i < nSpec; ++i) {
+        const double w = 0.5 - 0.5 * std::cos(2.0 * kPi * static_cast<double>(i) /
+                                              static_cast<double>(std::max<std::size_t>(1, nSpec - 1)));
+        const double ang = -2.0 * kPi * static_cast<double>(k * i) / static_cast<double>(nSpec);
+        const double x = static_cast<double>(prep.fitTarget[specStart + i]) * w;
+        re += x * std::cos(ang);
+        im += x * std::sin(ang);
+      }
+      const double mag = std::hypot(re, im);
+      weightedHz += freq * mag;
+      magSum += mag;
+    }
+    a.noiseCentroidHz = magSum > 1.0e-9 ? std::clamp(weightedHz / magSum, 110.0, 22050.0) : 2000.0;
+  }
+
+  // 100% square wave detector: compare odd/even harmonic distribution + crest flatness.
+  {
+    static constexpr std::array<double, kFitHarmonics> kIdealSquare{
+        1.0, 0.0, 1.0 / 3.0, 0.0, 1.0 / 5.0, 0.0, 1.0 / 7.0, 0.0,
+        1.0 / 9.0, 0.0, 1.0 / 11.0, 0.0, 1.0 / 13.0, 0.0, 1.0 / 15.0, 0.0};
+    double dot = 0.0;
+    double na = 0.0;
+    double nb = 0.0;
+    for (int i = 0; i < kFitHarmonics; ++i) {
+      const double hv = static_cast<double>(a.harmonics[static_cast<std::size_t>(i)]);
+      const double sv = kIdealSquare[static_cast<std::size_t>(i)];
+      dot += hv * sv;
+      na += hv * hv;
+      nb += sv * sv;
+    }
+    const double sqCos = (na > 1.0e-12 && nb > 1.0e-12) ? (dot / std::sqrt(na * nb)) : 0.0;
+    const double h0 = std::max(1.0e-6, static_cast<double>(a.harmonics[0]));
+    const double h2 = static_cast<double>(a.harmonics[1]);
+    const double h3 = static_cast<double>(a.harmonics[2]);
+    const double h4 = static_cast<double>(a.harmonics[3]);
+    const double h5 = static_cast<double>(a.harmonics[4]);
+    const double h6 = static_cast<double>(a.harmonics[5]);
+    const double h8 = static_cast<double>(a.harmonics[7]);
+    const double evenRatio = std::sqrt(h2 * h2 + h4 * h4 + h6 * h6 + h8 * h8) / h0;
+    const double h3Ratio = h3 / h0;
+    const double h5Ratio = h5 / h0;
+    double rmsToPeak = 0.0;
+    if (bodyLen >= 32) {
+      double bSum = 0.0;
+      double bPeak = 0.0;
+      for (std::size_t i = 0; i < bodyLen; ++i) {
+        const double v = static_cast<double>(prep.fitTarget[bodyStart + i]);
+        bSum += v * v;
+        bPeak = std::max(bPeak, std::abs(v));
+      }
+      if (bPeak > 1.0e-6) rmsToPeak = std::sqrt(bSum / static_cast<double>(bodyLen)) / bPeak;
+    }
+    const double evenPenalty = std::clamp(1.0 - evenRatio / 0.35, 0.0, 1.0);
+    const double crestScore = std::clamp((rmsToPeak - 0.65) / 0.25, 0.0, 1.0);
+    a.squareScore = std::clamp(sqCos * 0.65 + evenPenalty * 0.20 + crestScore * 0.15, 0.0, 1.0);
+    a.isSquareWave = !source.isDrum && a.pitchConfidence >= 0.65 && a.noiseRatio <= 0.22 &&
+                     a.squareScore >= 0.80 && evenRatio <= 0.18 &&
+                     h3Ratio >= 0.20 && h3Ratio <= 0.55 && h5Ratio >= 0.08 && rmsToPeak >= 0.75;
+  }
+
+  // Drum & pure-noise classification + best available destination for the target.
+  a.isDrumLike = source.isDrum ||
+                 (!source.looped && a.sourceSeconds <= 0.45 && a.attackMs <= 20.0 &&
+                  (a.pitchConfidence < 0.35 || a.noiseRatio >= 0.45));
+  a.isNoiseLike = !a.isSquareWave && a.noiseRatio >= 0.60 && a.pitchConfidence < 0.30;
+  if (sampleToFmDestinationAvailable(options.target, SampleToFmDestination::SegaCdRf5c164)) {
+    a.recommendedDestination = SampleToFmDestination::SegaCdRf5c164;
+  } else if (sampleToFmDestinationAvailable(options.target, SampleToFmDestination::Pwm32x)) {
+    a.recommendedDestination = SampleToFmDestination::Pwm32x;
+  } else {
+    a.recommendedDestination = SampleToFmDestination::Ym2612Dac;
+  }
+  if (a.isSquareWave) {
+    a.recommendedMode = SampleToFmMode::PsgTone;
+  } else if (a.isDrumLike) {
+    a.recommendedMode = SampleToFmMode::DacCopy;
+  } else if (a.isNoiseLike) {
+    a.recommendedMode = SampleToFmMode::PsgNoise;
+  } else {
+    a.recommendedMode = SampleToFmMode::FmRebuild;
+  }
+
   a.valid = true;
   char buf[256];
   std::snprintf(buf, sizeof buf, "%.2f s, %.1f Hz (MIDI %d), %.0f%% harmonic",
                 a.analysedSeconds, a.fundamentalHz, a.rootKey, (1.0 - a.noiseRatio) * 100.0);
   a.summary = buf;
-  if (a.noiseRatio > 0.62) {
-    a.recommendation = "Noise-rich or inharmonic: try DAC Copy or a short FM + DAC layer.";
+  if (a.recommendedMode == SampleToFmMode::PsgTone) {
+    a.recommendation = "Detected 100% square wave: recommended SN76489 PSG Tone channel.";
+  } else if (a.recommendedMode == SampleToFmMode::DacCopy) {
+    a.recommendation = std::string("Drum/percussion detected: recommended ") +
+                       sampleToFmDestinationName(a.recommendedDestination) + ".";
+  } else if (a.recommendedMode == SampleToFmMode::PsgNoise) {
+    a.recommendation = "Noise-dominant sample: recommended 2-channel PSG Noise (Noise + silent Tone 3 clock).";
   } else if (a.analysedSeconds < 0.08) {
     a.recommendation = "Short hit: FM Rebuild is fast; DAC Copy may keep more of the attack.";
   } else {
@@ -1656,6 +1788,198 @@ SampleToFmDacResult convertSampleToYmDac(const SampleToFmSource& source, const S
   return r;
 }
 
+SampleToFmPsgResult convertSampleToPsg(const SampleToFmSource& source, const SampleToFmOptions& options) {
+  SampleToFmPsgResult out;
+  if (source.pcm.empty() || source.sampleRate == 0) {
+    out.error = "source sample has no PCM data";
+    return out;
+  }
+  const SampleToFmAnalysis analysis = analyzeSampleToFm(source, options);
+  if (!analysis.valid) {
+    out.error = analysis.error.empty() ? "sample analysis failed" : analysis.error;
+    return out;
+  }
+  PreparedSource prep = prepareSource(source, options);
+  if (prep.fitTarget.size() < 64) {
+    out.error = "sample is too short for PSG conversion";
+    return out;
+  }
+  const EnvelopeFeatures env = measureEnvelope(prep.fitTarget, kAnalysisRate);
+
+  config::GenesisPatch patch;
+  patch.hasFm = false;
+  patch.psgEnvActive = true;
+  patch.psgAttackSec = static_cast<float>(std::clamp(env.attackSeconds, 0.0, 0.5));
+  patch.psgDecaySec = static_cast<float>(std::clamp(env.decaySeconds, 0.005, 1.5));
+  patch.psgSustainLevel = static_cast<float>(std::clamp(env.sustainRatio, 0.02, 1.0));
+  patch.psgSustainDecaySec = env.tailDecayDb > 1.5
+                                 ? static_cast<float>(std::clamp(env.decaySeconds * 2.0, 0.05, 4.0))
+                                 : 0.0f;
+  patch.psgReleaseSec = static_cast<float>(
+      prep.hasExplicitRelease ? std::clamp(prep.sourceReleaseSeconds, 0.008, 2.0) : 0.06);
+  // GenesisRenderer renders PCM at kMasterScale=0.5 and PSG at 0.5 * (2304/8192).
+  constexpr double kPsgNominalScale = 0.5 * (2304.0 / 8192.0);
+  patch.psgGain = std::clamp((prep.sourceUnnormRms * 0.5) / std::max(1.0e-5, kPsgNominalScale), 0.15, 1.0);
+
+  const bool isNoise = options.mode == SampleToFmMode::PsgNoise;
+  if (!isNoise) {
+    patch.kind = config::GenesisVoiceKind::PsgTone;
+    patch.sourceChannel = -1;
+    patch.psgNoiseControl = 0;
+    patch.psgPitchOffsetCents = prep.detectedPitchOffsetCents;
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "PSG Square Tone (offset %+d ct, gain %.2f)",
+                  patch.psgPitchOffsetCents, patch.psgGain);
+    out.summary = buf;
+  } else {
+    patch.kind = config::GenesisVoiceKind::PsgNoise;
+    patch.sourceChannel = 3;
+    bool periodic = false;
+    if (options.psgNoiseTypeOverride == 1) periodic = false;
+    else if (options.psgNoiseTypeOverride == 2) periodic = true;
+    else periodic = analysis.pitchConfidence >= 0.35 && analysis.noiseCentroidHz < 2200.0;
+    patch.psgNoiseControl = periodic ? 0x03u : 0x07u;  // NF=3: clocked by silent Tone 3!
+
+    std::uint16_t bestPeriod = 16;
+    if (periodic) {
+      const double targetTone3Hz = std::clamp(prep.effectiveF0 * 8.0, 110.0, 55000.0);
+      bestPeriod = static_cast<std::uint16_t>(
+          std::clamp<long>(std::lround(kPsgClock / (32.0 * targetTone3Hz)), 1L, 1023L));
+    } else {
+      // Sweep SN76489 10-bit Tone 3 periods and match the target's 8-band log-energy profile + centroid.
+      const auto bandProfile = [](const std::vector<float>& sig) {
+        constexpr std::size_t kN = 512;
+        const std::size_t n = std::min(kN, sig.size());
+        std::array<double, 8> bands{};
+        double weighted = 0.0;
+        double sumMag = 0.0;
+        for (std::size_t k = 1; k < n / 2; ++k) {
+          const double hz = static_cast<double>(k) * kAnalysisRate / static_cast<double>(n);
+          if (hz > 20000.0) break;
+          double re = 0.0, im = 0.0;
+          for (std::size_t i = 0; i < n; ++i) {
+            const double w = 0.5 - 0.5 * std::cos(2.0 * kPi * static_cast<double>(i) /
+                                                  static_cast<double>(std::max<std::size_t>(1, n - 1)));
+            const double ang = -2.0 * kPi * static_cast<double>(k * i) / static_cast<double>(n);
+            const double x = static_cast<double>(sig[i]) * w;
+            re += x * std::cos(ang);
+            im += x * std::sin(ang);
+          }
+          const double mag = std::hypot(re, im);
+          const int b = std::clamp(static_cast<int>(std::log2(std::max(110.0, hz) / 110.0)), 0, 7);
+          bands[static_cast<std::size_t>(b)] += mag * mag;
+          weighted += hz * mag;
+          sumMag += mag;
+        }
+        double norm = 0.0;
+        for (double v : bands) norm += v;
+        if (norm > 1.0e-12) {
+          for (double& v : bands) v = std::sqrt(v / norm);
+        }
+        const double centroid = sumMag > 1.0e-9 ? weighted / sumMag : 2000.0;
+        return std::pair{bands, centroid};
+      };
+      const auto [targetBands, targetCentroid] = bandProfile(prep.fitTarget);
+      static constexpr std::array<double, 20> kCandidateHz{
+          140.0, 200.0, 280.0, 400.0, 560.0, 800.0, 1100.0, 1500.0, 2100.0, 2900.0,
+          3800.0, 5000.0, 6500.0, 8200.0, 10500.0, 13000.0, 16000.0, 19500.0, 24000.0, 30000.0};
+      double bestErr = std::numeric_limits<double>::max();
+      for (double hz : kCandidateHz) {
+        const std::uint16_t period = static_cast<std::uint16_t>(
+            std::clamp<long>(std::lround(kPsgClock / (32.0 * hz)), 1L, 1023L));
+        const double shiftHz = kPsgClock / (16.0 * static_cast<double>(period));
+        std::vector<float> testSig(512, 0.0f);
+        std::uint16_t lfsr = 0x8000u;
+        double phase = 0.0;
+        const double dt = shiftHz / kAnalysisRate;
+        for (std::size_t i = 0; i < testSig.size(); ++i) {
+          phase += dt;
+          if (phase >= 1.0) {
+            phase -= std::floor(phase);
+            const unsigned fb = (lfsr & 1u) ^ ((lfsr >> 3) & 1u);
+            lfsr = static_cast<std::uint16_t>((lfsr >> 1) | (fb << 15));
+          }
+          testSig[i] = (lfsr & 1u) != 0 ? 1.0f : -1.0f;
+        }
+        const auto [candBands, candCentroid] = bandProfile(testSig);
+        double bandErr = 0.0;
+        for (int b = 0; b < 8; ++b) {
+          const double d = targetBands[static_cast<std::size_t>(b)] - candBands[static_cast<std::size_t>(b)];
+          bandErr += d * d;
+        }
+        const double centErr = std::abs(std::log2(std::max(110.0, candCentroid) /
+                                                  std::max(110.0, targetCentroid)));
+        const double err = bandErr + 0.35 * centErr;
+        if (err < bestErr) {
+          bestErr = err;
+          bestPeriod = period;
+        }
+      }
+    }
+    patch.psgNoiseHz = kPsgClock / (32.0 * static_cast<double>(bestPeriod));
+    out.tone3Period = bestPeriod;
+    out.tone3Hz = patch.psgNoiseHz;
+    char buf[192];
+    std::snprintf(buf, sizeof buf, "PSG %s Noise + silent Tone 3 (period %u, %.0f Hz)",
+                  periodic ? "Periodic" : "White",
+                  static_cast<unsigned>(bestPeriod), patch.psgNoiseHz);
+    out.summary = buf;
+  }
+
+  // Render preview through the real GenesisRenderer so audition & chart match playback.
+  SampleToFmAuditionRequest req;
+  req.kind = SampleToFmAuditionRequest::Kind::PsgPatch;
+  req.key = prep.fitKey;
+  req.sampleRate = 44100;
+  req.psgPatch = patch;
+  const play::AkaoBank auditionBank = makeSampleToFmAuditionBank(req);
+  play::HubSchedule sched;
+  sched.ticksPerQuarter = 48;
+  hub::HubTempoPoint tp;
+  tp.tick = 0;
+  tp.bpm = 120.0;
+  sched.tempoMap.push_back(tp);
+  play::ScheduleTrack tr;
+  play::ScheduleNote note;
+  note.startTick = 0;
+  note.durationTicks = static_cast<std::int32_t>(std::max<long>(12L, std::lround(analysis.analysedSeconds * 96.0)));
+  note.pitch = static_cast<double>(prep.fitKey);
+  note.velocity = 1.0;
+  note.program = 0;
+  tr.notes.push_back(note);
+  sched.tracks.push_back(tr);
+  sched.lengthTicks = note.durationTicks + 24;
+
+  play::GenesisRendererConfig cfg;
+  cfg.sampleRate = 44100;
+  cfg.oversample = 2;
+  cfg.targetDriver = "genesis";
+  play::GenesisRenderer renderer(cfg, auditionBank);
+  std::string cfgError;
+  if (renderer.configureFromPlan(sched, &cfgError)) {
+    const std::size_t totalFrames = std::min<std::size_t>(
+        static_cast<std::size_t>(44100.0 * std::max(0.15, analysis.analysedSeconds + 0.12)),
+        static_cast<std::size_t>(44100 * 3));
+    std::vector<float> left(totalFrames, 0.0f);
+    std::vector<float> right(totalFrames, 0.0f);
+    renderer.render(left.data(), right.data(), totalFrames);
+    out.renderedPcm.resize(totalFrames);
+    for (std::size_t i = 0; i < totalFrames; ++i) {
+      out.renderedPcm[i] = static_cast<std::int16_t>(
+          std::clamp<long>(std::lround(static_cast<double>(left[i]) * 32767.0), -32768L, 32767L));
+    }
+    const TargetFeatures tf =
+        targetFeaturesOf(prep.fitTarget, prep.fitKey, patch.psgPitchOffsetCents);
+    out.score = scoreSignals(tf, left, options).total;
+  }
+
+  out.patch = std::move(patch);
+  out.previewRate = 44100;
+  out.previewKey = prep.fitKey;
+  out.ok = true;
+  return out;
+}
+
 SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleToFmOptions& options,
                                    const SampleToFmProgress& progress,
                                    std::atomic<bool>* cancel) {
@@ -1679,6 +2003,14 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
     result.elapsedSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - clockStart).count();
     return result;
   }
+  if (options.mode == SampleToFmMode::PsgTone || options.mode == SampleToFmMode::PsgNoise) {
+    result.psg = convertSampleToPsg(source, options);
+    result.ok = result.psg.ok;
+    if (!result.ok) result.error = result.psg.error;
+    result.elapsedSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - clockStart).count();
+    if (progress) progress(1, 1, "Done");
+    return result;
+  }
   PreparedSource prep = prepareSource(source, options);
   if (prep.fitTarget.size() < 64) {
     result.error = "sample is too short for FM fitting";
@@ -1686,6 +2018,8 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
   }
   TargetFeatures tf =
       targetFeaturesOf(prep.fitTarget, prep.fitKey, prep.detectedPitchOffsetCents);
+  tf.envelopeFeatures.releaseSeconds = prep.sourceReleaseSeconds;
+  tf.envelopeFeatures.hasExplicitRelease = prep.hasExplicitRelease;
   Evaluator evaluator;
   evaluator.target = tf;
   evaluator.options = options;
@@ -1887,9 +2221,42 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
             }
           }
         } else if (options.fitEnvelope) {
-          for (int ar : {18, 22, 26, 29, 31}) {
+          for (int ar : {14, 18, 22, 26, 29, 31}) {
             config::FmPatch trial = bestPatch;
             trial.operators[static_cast<std::size_t>(op)].attackRate = static_cast<std::uint8_t>(ar);
+            const Score s = evaluator.evaluate(trial);
+            if (s.total > bestScore.total + 1.0e-6) {
+              bestScore = s;
+              bestPatch = trial;
+            }
+          }
+          for (int delta : {-2, -1, 1, 2}) {
+            config::FmPatch trial = bestPatch;
+            auto& o = trial.operators[static_cast<std::size_t>(op)];
+            o.sustainLevel = static_cast<std::uint8_t>(
+                std::clamp(static_cast<int>(o.sustainLevel) + delta, 0, 15));
+            const Score s = evaluator.evaluate(trial);
+            if (s.total > bestScore.total + 1.0e-6) {
+              bestScore = s;
+              bestPatch = trial;
+            }
+          }
+          for (int delta : {-5, -2, 2, 5}) {
+            config::FmPatch trial = bestPatch;
+            auto& o = trial.operators[static_cast<std::size_t>(op)];
+            o.decayRate = static_cast<std::uint8_t>(
+                std::clamp(static_cast<int>(o.decayRate) + delta, 0, 31));
+            const Score s = evaluator.evaluate(trial);
+            if (s.total > bestScore.total + 1.0e-6) {
+              bestScore = s;
+              bestPatch = trial;
+            }
+          }
+          for (int delta : {-5, -2, 2, 5}) {
+            config::FmPatch trial = bestPatch;
+            auto& o = trial.operators[static_cast<std::size_t>(op)];
+            o.sustainRate = static_cast<std::uint8_t>(
+                std::clamp(static_cast<int>(o.sustainRate) + delta, 0, 31));
             const Score s = evaluator.evaluate(trial);
             if (s.total > bestScore.total + 1.0e-6) {
               bestScore = s;
@@ -2054,6 +2421,55 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
         }
       }
     }
+    // Calibrate carrier totalLevel to match the source sample's real un-normalized loudness
+    // so quiet samples are not blasted at YM2612 TL=0 when rendered by GenesisRenderer / VGM.
+    if (prep.sourceUnnormRms > 1.0e-5) {
+      FmBakeOptions unnormBake = bake;
+      unnormBake.normalizePeak = false;
+      unnormBake.flattenCarrierEnvelope = false;
+      unnormBake.matchAdsr = false;
+      const base::Result<FmBakeResult> rawBaked = bakeFmPatchToSample(candidate.patch, unnormBake);
+      if (rawBaked.ok() && !rawBaked.value.pcm.empty()) {
+        double sumSq = 0.0;
+        for (std::int16_t s : rawBaked.value.pcm) {
+          const double v = static_cast<double>(s) / 32768.0;
+          sumSq += v * v;
+        }
+        const double fmRms = std::sqrt(sumSq / static_cast<double>(rawBaked.value.pcm.size()));
+        // GenesisRenderer renders PCM at kMasterScale = 0.5 while FM uses fmScale = 0.5 / 8192.
+        const double targetRms = prep.sourceUnnormRms * 0.5;
+        if (fmRms > 1.0e-5 && targetRms > 1.0e-5) {
+          const double gainDb = 20.0 * std::log10(fmRms / targetRms);
+          const std::uint8_t carrierMask = kAlgorithmCarrierMask[candidate.patch.algorithm & 7u];
+          int minCarrierTl = 127;
+          for (int op = 0; op < 4; ++op) {
+            if ((carrierMask & (1u << op)) == 0) continue;
+            const int tl = static_cast<int>(candidate.patch.operators[static_cast<std::size_t>(op)].totalLevel);
+            minCarrierTl = std::min(minCarrierTl, tl);
+          }
+          if (minCarrierTl < 127) {
+            const int rawDeltaTl = static_cast<int>(std::lround(gainDb / 0.75));
+            const int minDelta = -minCarrierTl;
+            const int maxDelta = std::max(0, std::min(48, 60 - minCarrierTl));
+            const int deltaTl = std::clamp(rawDeltaTl, minDelta, maxDelta);
+            if (deltaTl != 0) {
+              for (int op = 0; op < 4; ++op) {
+                if ((carrierMask & (1u << op)) == 0) continue;
+                auto& o = candidate.patch.operators[static_cast<std::size_t>(op)];
+                o.totalLevel = static_cast<std::uint8_t>(std::clamp(static_cast<int>(o.totalLevel) + deltaTl, 0, 127));
+              }
+              for (auto& kf : candidate.patch.morphFrames) {
+                for (int op = 0; op < 4; ++op) {
+                  if ((carrierMask & (1u << op)) == 0) continue;
+                  kf.tl[static_cast<std::size_t>(op)] = static_cast<std::uint8_t>(
+                      std::clamp(static_cast<int>(kf.tl[static_cast<std::size_t>(op)]) + deltaTl, 0, 127));
+                }
+              }
+            }
+          }
+        }
+      }
+    }
     const Score score = scoreSignals(tf, rendered, options);
     candidate.score = score.total;
     candidate.harmonicScore = score.harmonic;
@@ -2202,6 +2618,25 @@ bool applySampleToFmResultToBank(play::AkaoBank& bank, std::size_t row,
     }
     return true;
   }
+  if (result.options.mode == SampleToFmMode::PsgTone ||
+      result.options.mode == SampleToFmMode::PsgNoise) {
+    if (!result.psg.ok) return fail("conversion has no PSG data");
+    if (row >= bank.genesisPatches.size()) bank.genesisPatches.resize(bank.articulations.size());
+    config::GenesisPatch& voice = bank.genesisPatches[row];
+    voice = result.psg.patch;
+    voice.hasFm = false;
+    voice.fm = config::FmPatch{};
+    if (row < bank.articulationSources.size()) {
+      const std::string marker =
+          voice.kind == config::GenesisVoiceKind::PsgNoise ? "8Cetra PSG Noise (2-ch)"
+                                                           : "8Cetra PSG Tone";
+      if (bank.articulationSources[row].find(marker) == std::string::npos) {
+        if (!bank.articulationSources[row].empty()) bank.articulationSources[row] += " | ";
+        bank.articulationSources[row] += marker;
+      }
+    }
+    return true;
+  }
   if (!result.dac.ok) return fail("conversion has no DAC data");
   if (row >= bank.genesisPatches.size()) bank.genesisPatches.resize(bank.articulations.size());
   if (row >= bank.sourcePcm.size()) bank.sourcePcm.resize(bank.articulations.size());
@@ -2263,6 +2698,10 @@ bool applySampleToFmBatchToBank(play::AkaoBank& bank,
       result.candidates.push_back(chosen);
       result.bestCandidate = 0;
       candidate = 0;
+    } else if (entry.mode == SampleToFmMode::PsgTone ||
+               entry.mode == SampleToFmMode::PsgNoise) {
+      result.psg.ok = true;
+      result.psg.patch = entry.psgPatch;
     } else {
       result.dac = entry.dac;
     }
@@ -2297,6 +2736,11 @@ play::AkaoBank makeSampleToFmAuditionBank(const SampleToFmAuditionRequest& reque
     voice.kind = config::GenesisVoiceKind::Fm;
     voice.hasFm = true;
     voice.fm = request.fmPatch;
+  } else if (request.kind == SampleToFmAuditionRequest::Kind::PsgPatch) {
+    voice = request.psgPatch;
+    voice.hasFm = false;
+    voice.fm = config::FmPatch{};
+    voice.sourceChannel = voice.kind == config::GenesisVoiceKind::PsgNoise ? 3 : 0;
   } else {
     // A DAC row goes through GenesisRenderer with the exact PCM frames, preserving the
     // request's rate, root key, fine tune, ADSR and loop instead of relying on the PSX SPU path.

@@ -94,6 +94,17 @@ struct GenesisPatch {
   // defaults and are 0 when the row has none.
   std::uint8_t psgNoiseControl = 0;
   std::uint8_t psgEnvelope = 0;
+  // Optional PSG parameters used by Sample-to-FM / Genesis conversion (defaults
+  // keep imported VGM/SMPS patches bit-identical).
+  int psgPitchOffsetCents = 0;       // signed pitch offset (cents), like FmPatch::pitchOffsetCents
+  double psgNoiseHz = 0.0;           // Tone 3 clock frequency (Hz) for NF=3 noise (0 = legacy note-derived)
+  double psgGain = 1.0;              // loudness match multiplier (default 1.0)
+  bool psgEnvActive = false;         // software ADSR envelope for PSG Tone & Noise
+  float psgAttackSec = 0.0f;
+  float psgDecaySec = 0.0f;
+  float psgSustainLevel = 1.0f;
+  float psgSustainDecaySec = 0.0f;
+  float psgReleaseSec = 0.05f;
   // Which source channel this row was taken from (0..5 FM+PSG, 0..3 PWM,
   // 0..7 RF5C164) when the importer knows it; -1 otherwise.
   int sourceChannel = -1;

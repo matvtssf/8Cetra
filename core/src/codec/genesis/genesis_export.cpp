@@ -147,6 +147,17 @@ struct OutNote {
   config::FmPatch fm{};
   bool hasFm = false;
   std::uint8_t noiseControl = 0;
+  int psgPitchOffsetCents = 0;
+  double psgNoiseHz = 0.0;
+  double psgGain = 1.0;
+  bool psgEnvActive = false;
+  float psgAttackSec = 0.0f;
+  float psgDecaySec = 0.0f;
+  float psgSustainLevel = 1.0f;
+  float psgSustainDecaySec = 0.0f;
+  float psgReleaseSec = 0.05f;
+  bool percussion = false;
+  int rootKey = 60;
   int voice = -1;
   std::size_t serial = 0;
 };
@@ -286,16 +297,18 @@ void emitPatchAndNote(VgmBody& body, std::uint64_t sample, int channel, const co
   body.addYm(sample, 2, 0, 0x28, noteOn ? static_cast<std::uint8_t>(0xF0u | keyBase) : keyBase);
 }
 
-void emitPsgTone(VgmBody& body, std::uint64_t sample, int channel, std::uint16_t period) {
+void emitPsgTone(VgmBody& body, std::uint64_t sample, int channel, std::uint16_t period,
+                 int order = 0) {
   period = std::clamp<std::uint16_t>(period, 1, 1023);
   const std::uint8_t base = static_cast<std::uint8_t>(0x80u | ((channel & 3) << 5));
-  body.addPsg(sample, 0, static_cast<std::uint8_t>(base | (period & 0x0Fu)));
-  body.addPsg(sample, 0, static_cast<std::uint8_t>((period >> 4) & 0x3Fu));
+  body.addPsg(sample, order, static_cast<std::uint8_t>(base | (period & 0x0Fu)));
+  body.addPsg(sample, order, static_cast<std::uint8_t>((period >> 4) & 0x3Fu));
 }
 
-void emitPsgVolume(VgmBody& body, std::uint64_t sample, int channel, int attenuation) {
+void emitPsgVolume(VgmBody& body, std::uint64_t sample, int channel, int attenuation,
+                   int order = 0) {
   const std::uint8_t base = static_cast<std::uint8_t>(0x80u | ((channel & 3) << 5) | 0x10u);
-  body.addPsg(sample, 0, static_cast<std::uint8_t>(base | (attenuation & 15)));
+  body.addPsg(sample, order, static_cast<std::uint8_t>(base | (attenuation & 15)));
 }
 
 }  // namespace
@@ -410,8 +423,12 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
       }
       out.pitch = effectivePitch;
       out.velocity = std::clamp(note.velocity * regionVolume, 0.0, 1.0);
+      out.percussion = note.percussion || track.percussion;
       out.program = note.program;
       out.row = row;
+      if (row >= 0 && static_cast<std::size_t>(row) < bank.articulations.size()) {
+        out.rootKey = bank.articulations[static_cast<std::size_t>(row)].unityKey;
+      }
       bool hasPatch = out.row >= 0 && static_cast<std::size_t>(out.row) < bank.genesisPatches.size();
       config::GenesisPatch patch;
       if (hasPatch) {
@@ -423,6 +440,15 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
         out.fm = patch.fm;
         out.hasFm = patch.hasFm;
         out.noiseControl = patch.psgNoiseControl;
+        out.psgPitchOffsetCents = patch.psgPitchOffsetCents;
+        out.psgNoiseHz = patch.psgNoiseHz;
+        out.psgGain = patch.psgGain;
+        out.psgEnvActive = patch.psgEnvActive;
+        out.psgAttackSec = patch.psgAttackSec;
+        out.psgDecaySec = patch.psgDecaySec;
+        out.psgSustainLevel = patch.psgSustainLevel;
+        out.psgSustainDecaySec = patch.psgSustainDecaySec;
+        out.psgReleaseSec = patch.psgReleaseSec;
       } else {
         out.kind = trackIndex >= 6 && trackIndex < 10 ? config::GenesisVoiceKind::PsgTone
                                                       : config::GenesisVoiceKind::Fm;
@@ -468,7 +494,7 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
     return a.serial < b.serial;
   });
 
-  // Pre-compute YM2612 DAC active intervals so FM allocation avoids channel 5
+  // Pre-compute pitched YM2612 DAC active intervals so FM allocation avoids channel 5
   // (FM6) while the shared DAC is sounding whenever channels 0..4 are free.
   std::vector<std::pair<std::uint64_t, std::uint64_t>> dacIntervals;
   for (const OutNote& note : notes) {
@@ -477,13 +503,32 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
     const auto& pcm = bank.sourcePcm[static_cast<std::size_t>(note.row)];
     if (pcm.pcm.empty()) continue;
     const double rate = pcm.sampleRate > 0 ? static_cast<double>(pcm.sampleRate) : 44100.0;
+    const double root = static_cast<double>(pcm.rootKey >= 0 ? pcm.rootKey : 60);
+    const double pitchRatio =
+        std::pow(2.0, (note.pitch - root + static_cast<double>(pcm.tuneCents) / 100.0) / 12.0);
+    const double effectiveRate = std::max(1000.0, rate * pitchRatio);
     const std::uint64_t clipSamples =
-        static_cast<std::uint64_t>(std::max(1.0, std::ceil(static_cast<double>(pcm.pcm.size()) * 44100.0 / rate)));
+        static_cast<std::uint64_t>(std::max(1.0, std::ceil(static_cast<double>(pcm.pcm.size()) * 44100.0 / effectiveRate)));
     const std::uint64_t end = pcm.looped ? note.endSample : std::max(note.endSample, note.startSample + clipSamples);
     dacIntervals.emplace_back(note.startSample, end);
   }
   const auto overlapsDac = [&](std::uint64_t start, std::uint64_t end) noexcept {
     for (const auto& iv : dacIntervals) {
+      if (start < iv.second && iv.first < end) return true;
+    }
+    return false;
+  };
+
+  // Pre-compute intervals where SN76489 Noise uses rate=3 (clocked silently by Tone 3),
+  // so melodic PSG Tone notes avoid channel 2 and never clobber the noise clock.
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> psgTone3NoiseIntervals;
+  for (const OutNote& note : notes) {
+    if (note.kind == config::GenesisVoiceKind::PsgNoise && (note.noiseControl & 3u) == 3u) {
+      psgTone3NoiseIntervals.emplace_back(note.startSample, note.endSample);
+    }
+  }
+  const auto overlapsTone3Noise = [&](std::uint64_t start, std::uint64_t end) noexcept {
+    for (const auto& iv : psgTone3NoiseIntervals) {
       if (start < iv.second && iv.first < end) return true;
     }
     return false;
@@ -530,29 +575,36 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
       fmEnd[static_cast<std::size_t>(chosen)] = static_cast<std::int64_t>(note.endSample);
     } else if (note.kind == config::GenesisVoiceKind::PsgTone ||
                note.kind == config::GenesisVoiceKind::PsgNoise) {
-      int preferred = note.kind == config::GenesisVoiceKind::PsgNoise
-                          ? 3
-                          : static_cast<int>(note.trackIndex) - 6;
-      if (note.row >= 0 && static_cast<std::size_t>(note.row) < bank.genesisPatches.size()) {
-        preferred = bank.genesisPatches[static_cast<std::size_t>(note.row)].sourceChannel;
-      }
-      preferred = std::clamp(preferred, 0, 3);
-      const int maxChannel = note.kind == config::GenesisVoiceKind::PsgNoise ? 4 : 3;
       int chosen = -1;
-      for (int offset = 0; offset < maxChannel; ++offset) {
-        const int candidate = (preferred + offset) % (maxChannel == 4 ? 4 : 3);
-        if (psgEnd[static_cast<std::size_t>(candidate)] <= static_cast<std::int64_t>(note.startSample)) {
-          chosen = candidate;
-          break;
+      if (note.kind == config::GenesisVoiceKind::PsgNoise) {
+        chosen = 3;
+        const int owner = psgOwner[3];
+        if (owner >= 0 && psgEnd[3] > static_cast<std::int64_t>(note.startSample)) {
+          notes[static_cast<std::size_t>(owner)].endSample = note.startSample;
         }
-      }
-      if (chosen < 0) {
-        chosen = preferred;
-        for (int c = 0; c < maxChannel; ++c) {
-          if (psgEnd[static_cast<std::size_t>(c)] < psgEnd[static_cast<std::size_t>(chosen)]) chosen = c;
+      } else {
+        const int poolCount = overlapsTone3Noise(note.startSample, note.endSample) ? 2 : 3;
+        int preferred = static_cast<int>(note.trackIndex) - 6;
+        if (note.row >= 0 && static_cast<std::size_t>(note.row) < bank.genesisPatches.size() &&
+            bank.genesisPatches[static_cast<std::size_t>(note.row)].sourceChannel >= 0) {
+          preferred = bank.genesisPatches[static_cast<std::size_t>(note.row)].sourceChannel;
         }
-        const int owner = psgOwner[static_cast<std::size_t>(chosen)];
-        if (owner >= 0) notes[static_cast<std::size_t>(owner)].endSample = note.startSample;
+        preferred = std::clamp(preferred, 0, poolCount - 1);
+        for (int offset = 0; offset < poolCount; ++offset) {
+          const int candidate = (preferred + offset) % poolCount;
+          if (psgEnd[static_cast<std::size_t>(candidate)] <= static_cast<std::int64_t>(note.startSample)) {
+            chosen = candidate;
+            break;
+          }
+        }
+        if (chosen < 0) {
+          chosen = 0;
+          for (int c = 1; c < poolCount; ++c) {
+            if (psgEnd[static_cast<std::size_t>(c)] < psgEnd[static_cast<std::size_t>(chosen)]) chosen = c;
+          }
+          const int owner = psgOwner[static_cast<std::size_t>(chosen)];
+          if (owner >= 0) notes[static_cast<std::size_t>(owner)].endSample = note.startSample;
+        }
       }
       note.voice = chosen;
       psgOwner[static_cast<std::size_t>(chosen)] = static_cast<int>(i);
@@ -926,6 +978,14 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
   std::size_t rfGateSerial = 0;
   int rfBadStep = 0;
   std::uint64_t dacMaxSample = 0;
+  std::vector<const OutNote*> dacNotesList;
+  std::array<std::vector<std::uint64_t>, 4> psgStartTimes{};
+  for (const OutNote& n : notes) {
+    if ((n.kind == config::GenesisVoiceKind::PsgTone || n.kind == config::GenesisVoiceKind::PsgNoise) &&
+        n.voice >= 0 && n.voice < 4) {
+      psgStartTimes[static_cast<std::size_t>(n.voice)].push_back(n.startSample);
+    }
+  }
   for (const OutNote& note : notes) {
     if (note.kind == config::GenesisVoiceKind::Fm) {
       const GainState gain = gainAt(controls[note.trackIndex], note.startTick);
@@ -1021,18 +1081,100 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
     } else if (note.kind == config::GenesisVoiceKind::PsgTone ||
                note.kind == config::GenesisVoiceKind::PsgNoise) {
       const GainState gain = gainAt(controls[note.trackIndex], note.startTick);
-      const double effective = gain.volume * gain.expression * note.velocity;
+      const double effective =
+          std::clamp(gain.volume * gain.expression * note.velocity * note.psgGain, 0.0, 2.0);
       if (effective <= 0.0001) continue;
       if (note.kind == config::GenesisVoiceKind::PsgNoise) {
+        // 2-channel PSG Noise: when rate=3, silently program Tone channel 3 (ch 2)
+        // as the programmable noise clock divider and mute Tone 3 (attenuation 15).
+        if ((note.noiseControl & 3u) == 3u) {
+          const double tone3Hz =
+              note.psgNoiseHz > 0.0
+                  ? (note.percussion
+                         ? note.psgNoiseHz
+                         : note.psgNoiseHz *
+                               std::pow(2.0, (note.pitch - static_cast<double>(note.rootKey)) / 12.0))
+                  : (midiToHz(note.pitch) * 4.0);
+          const int period = std::clamp(
+              static_cast<int>(std::lround(kPsgClock / (32.0 * std::clamp(tone3Hz, 109.3, 111860.0)))),
+              1, 1023);
+          emitPsgTone(body, note.startSample, 2, static_cast<std::uint16_t>(period), -2);
+          emitPsgVolume(body, note.startSample, 2, 15, -1);
+        }
         body.addPsg(note.startSample, 0,
                     static_cast<std::uint8_t>(0xE0u | (note.noiseControl & 7u)));
       } else {
-        const double hz = midiToHz(note.pitch);
+        const double hz =
+            midiToHz(note.pitch + static_cast<double>(note.psgPitchOffsetCents) / 100.0);
         const int period = std::clamp(static_cast<int>(std::lround(kPsgClock / (32.0 * hz))), 1, 1023);
         emitPsgTone(body, note.startSample, note.voice, static_cast<std::uint16_t>(period));
       }
-      emitPsgVolume(body, note.startSample, note.voice, psgAttenuation(effective));
-      emitPsgVolume(body, note.endSample, note.voice, 15);
+      if (note.psgEnvActive && note.voice >= 0 && note.voice < 4) {
+        constexpr std::uint64_t kTickSamples = 735;  // 60 Hz envelope stepping at 44.1 kHz
+        const double dtSec = static_cast<double>(kTickSamples) / 44100.0;
+        const auto& starts = psgStartTimes[static_cast<std::size_t>(note.voice)];
+        const auto nextIt = std::upper_bound(starts.begin(), starts.end(), note.startSample);
+        const std::uint64_t nextLimit =
+            nextIt != starts.end() ? *nextIt : std::numeric_limits<std::uint64_t>::max();
+        const std::uint64_t relSamples = static_cast<std::uint64_t>(
+            std::min<double>(44100.0 * 2.0, std::ceil(std::max(0.01, static_cast<double>(note.psgReleaseSec)) * 44100.0)));
+        const std::uint64_t endLimit = std::min(nextLimit, note.endSample + relSamples);
+        const double susLvl = std::clamp(static_cast<double>(note.psgSustainLevel), 0.0, 1.0);
+        int stage = 0;
+        double envGain = 1.0;
+        double atkInc = 1.0;
+        if (note.psgAttackSec > 0.002f) {
+          stage = 0;
+          envGain = 0.0;
+          atkInc = dtSec / std::max(0.002, static_cast<double>(note.psgAttackSec));
+        } else if (susLvl < 0.99 && note.psgDecaySec > 0.002f) {
+          stage = 1;
+          envGain = 1.0;
+        } else {
+          stage = 2;
+          envGain = susLvl < 0.99 ? susLvl : 1.0;
+        }
+        const double decMul = note.psgDecaySec > 0.0005f
+                                  ? std::exp(-6.907755 * dtSec / static_cast<double>(note.psgDecaySec))
+                                  : 0.0;
+        const double susMul = note.psgSustainDecaySec > 0.001f
+                                  ? std::exp(-6.907755 * dtSec / static_cast<double>(note.psgSustainDecaySec))
+                                  : 1.0;
+        const double relMul = std::exp(-6.907755 * dtSec /
+                                       std::max(0.005, static_cast<double>(note.psgReleaseSec)));
+        int lastAtten = -1;
+        for (std::uint64_t t = note.startSample; t < endLimit; t += kTickSamples) {
+          if (t >= note.endSample) stage = 3;
+          const int atten = psgAttenuation(effective * envGain);
+          if (atten != lastAtten) {
+            emitPsgVolume(body, t, note.voice, atten);
+            lastAtten = atten;
+          }
+          if (stage == 3 && atten >= 15) break;
+          switch (stage) {
+            case 0:
+              envGain += atkInc;
+              if (envGain >= 1.0) { envGain = 1.0; stage = susLvl < 0.99 ? 1 : 2; }
+              break;
+            case 1:
+              envGain = susLvl + (envGain - susLvl) * decMul;
+              if (envGain <= susLvl + 1.0e-3) { envGain = susLvl; stage = 2; }
+              break;
+            case 2:
+              envGain *= susMul;
+              break;
+            default:
+              envGain *= relMul;
+              break;
+          }
+        }
+        if (lastAtten != 15 && endLimit <= nextLimit) {
+          emitPsgVolume(body, endLimit, note.voice, 15);
+        }
+      } else {
+        emitPsgVolume(body, note.startSample, note.voice, psgAttenuation(effective));
+        emitPsgVolume(body, note.endSample, note.voice, 15);
+      }
       ++result.psgNotes;
     } else if (note.kind == config::GenesisVoiceKind::Rf5c164) {
       if (note.voice < 0 || note.row < 0 ||
@@ -1145,37 +1287,156 @@ base::Result<GenesisExportResult> exportGenesisVgm(const play::HubSchedule& plan
         result.diagnostics.push_back("VGM export: a YM2612 DAC note had no source PCM and was skipped");
         continue;
       }
-      const play::AkaoBank::SourcePcm& pcm = bank.sourcePcm[static_cast<std::size_t>(row)];
-      const double rate = pcm.sampleRate > 0 ? static_cast<double>(pcm.sampleRate) : 44100.0;
-      // 0x2B enable/disable is emitted once per merged DAC interval below so
-      // back-to-back or overlapping DAC clips never glitch 0x2B off mid-hit.
-      std::uint64_t clipEnd = note.startSample + 1;
-      for (std::size_t i = 0; i < pcm.pcm.size(); ++i) {
-        const std::uint64_t at = note.startSample + static_cast<std::uint64_t>(
-            std::llround(static_cast<double>(i) * 44100.0 / rate));
-        const int value = std::clamp(
-            static_cast<int>(std::lround(static_cast<double>(pcm.pcm[i]) / 256.0)) + 128, 0, 255);
-        body.addYm(at, 4000 + static_cast<int>(i & 0x0FFFFFFF), 0, 0x2A,
-                   static_cast<std::uint8_t>(value));
-        clipEnd = std::max(clipEnd, at + 1);
-      }
-      dacMaxSample = std::max(dacMaxSample, clipEnd + 1);
+      dacNotesList.push_back(&note);
       ++result.dacNotes;
     }
   }
-  if (!dacIntervals.empty()) {
-    std::sort(dacIntervals.begin(), dacIntervals.end());
+  // Multi-pitch YM2612 DAC: record one pitch-shifted clip per distinct (row, quarter-semitone pitch),
+  // then mix overlapping DAC hits cleanly inside each merged 0x2B interval and emit 0x2A writes.
+  if (!dacNotesList.empty()) {
+    struct RecordedDacClip {
+      std::vector<float> samples;
+      bool looped = false;
+      std::size_t loopStart = 0;
+      std::size_t loopEnd = 0;
+    };
+    double maxSrcRate = 8000.0;
+    std::set<int> distinctRows;
+    std::set<std::pair<int, int>> distinctRowPitches;
+    bool hasOverlap = false;
+    for (std::size_t i = 0; i < dacNotesList.size(); ++i) {
+      const OutNote& n = *dacNotesList[i];
+      const auto& pcm = bank.sourcePcm[static_cast<std::size_t>(n.row)];
+      maxSrcRate = std::max(maxSrcRate, pcm.sampleRate > 0 ? static_cast<double>(pcm.sampleRate) : 44100.0);
+      distinctRows.insert(n.row);
+      const double root = static_cast<double>(pcm.rootKey >= 0 ? pcm.rootKey : 60);
+      const int qKey = static_cast<int>(
+          std::lround((n.pitch - root + static_cast<double>(pcm.tuneCents) / 100.0) * 4.0));
+      distinctRowPitches.insert({n.row, qKey});
+      if (i > 0 && n.startSample < dacIntervals[i - 1].second) hasOverlap = true;
+    }
+    const bool singleUnityNoOverlap =
+        distinctRows.size() == 1 && distinctRowPitches.size() == 1 &&
+        distinctRowPitches.begin()->second == 0 && !hasOverlap;
+    const double dacStreamRate =
+        singleUnityNoOverlap ? std::clamp(maxSrcRate, 8000.0, 44100.0)
+                             : std::clamp(maxSrcRate, 11025.0, 22050.0);
+
+    std::map<std::pair<int, int>, RecordedDacClip> pitchedDacBank;
+    for (const OutNote* notePtr : dacNotesList) {
+      const OutNote& note = *notePtr;
+      const play::AkaoBank::SourcePcm& pcm = bank.sourcePcm[static_cast<std::size_t>(note.row)];
+      const double root = static_cast<double>(pcm.rootKey >= 0 ? pcm.rootKey : 60);
+      const double semitones = note.pitch - root + static_cast<double>(pcm.tuneCents) / 100.0;
+      const int qKey = static_cast<int>(std::lround(semitones * 4.0));
+      const std::pair<int, int> bankKey{note.row, qKey};
+      if (pitchedDacBank.count(bankKey) != 0) continue;
+      const double srcRate = pcm.sampleRate > 0 ? static_cast<double>(pcm.sampleRate) : 44100.0;
+      const double step = (srcRate / dacStreamRate) * std::pow(2.0, semitones / 12.0);
+      const std::size_t srcLen =
+          (pcm.looped && pcm.loopEnd > pcm.loopStart)
+              ? std::min<std::size_t>(pcm.loopEnd, pcm.pcm.size())
+              : pcm.pcm.size();
+      const std::size_t outLen = std::clamp<std::size_t>(
+          static_cast<std::size_t>(std::max(1.0, std::ceil(static_cast<double>(srcLen) / std::max(1.0e-4, step)))),
+          1u, static_cast<std::size_t>(dacStreamRate * 4.0));
+      RecordedDacClip clip;
+      clip.samples.resize(outLen);
+      for (std::size_t i = 0; i < outLen; ++i) {
+        const double pos = static_cast<double>(i) * step;
+        const std::size_t i0 = std::min(srcLen - 1, static_cast<std::size_t>(pos));
+        const std::size_t i1 = std::min(srcLen - 1, i0 + 1);
+        const double frac = pos - static_cast<double>(i0);
+        clip.samples[i] = static_cast<float>(
+            (static_cast<double>(pcm.pcm[i0]) * (1.0 - frac) +
+             static_cast<double>(pcm.pcm[i1]) * frac) /
+            32768.0);
+      }
+      if (pcm.looped && pcm.loopStart < srcLen) {
+        clip.looped = true;
+        clip.loopStart = std::min(outLen - 1,
+                                  static_cast<std::size_t>(std::llround(static_cast<double>(pcm.loopStart) / std::max(1.0e-4, step))));
+        clip.loopEnd = outLen;
+        if (clip.loopStart >= clip.loopEnd) clip.looped = false;
+      }
+      pitchedDacBank.emplace(bankKey, std::move(clip));
+    }
+    result.dacPitchedSamples = pitchedDacBank.size();
+    if (pitchedDacBank.size() > distinctRows.size()) {
+      result.diagnostics.push_back(
+          "VGM export: recorded " + std::to_string(pitchedDacBank.size()) +
+          " pitched YM2612 DAC sample(s) across " + std::to_string(distinctRows.size()) +
+          " bank row(s)");
+    }
+
+    // Build merged intervals covering every pitched DAC hit so 0x2B stays on cleanly.
     std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
-    for (const auto& iv : dacIntervals) {
-      if (merged.empty() || iv.first > merged.back().second) {
-        merged.push_back(iv);
-      } else {
-        merged.back().second = std::max(merged.back().second, iv.second);
+    if (!dacIntervals.empty()) {
+      std::sort(dacIntervals.begin(), dacIntervals.end());
+      for (const auto& iv : dacIntervals) {
+        if (merged.empty() || iv.first > merged.back().second) merged.push_back(iv);
+        else merged.back().second = std::max(merged.back().second, iv.second);
       }
     }
     for (const auto& iv : merged) {
+      const std::uint64_t spanSamples = iv.second > iv.first ? (iv.second - iv.first) : 1;
+      const std::size_t mixFrames = std::max<std::size_t>(
+          1u, static_cast<std::size_t>(std::ceil(static_cast<double>(spanSamples) * dacStreamRate / 44100.0)));
+      std::vector<float> mix(mixFrames, 0.0f);
+      for (const OutNote* notePtr : dacNotesList) {
+        const OutNote& note = *notePtr;
+        if (note.startSample >= iv.second || note.endSample < iv.first) continue;
+        const play::AkaoBank::SourcePcm& pcm = bank.sourcePcm[static_cast<std::size_t>(note.row)];
+        const double root = static_cast<double>(pcm.rootKey >= 0 ? pcm.rootKey : 60);
+        const int qKey = static_cast<int>(
+            std::lround((note.pitch - root + static_cast<double>(pcm.tuneCents) / 100.0) * 4.0));
+        const auto clipIt = pitchedDacBank.find({note.row, qKey});
+        if (clipIt == pitchedDacBank.end() || clipIt->second.samples.empty()) continue;
+        const RecordedDacClip& clip = clipIt->second;
+        const GainState gain = gainAt(controls[note.trackIndex], note.startTick);
+        const double effective =
+            singleUnityNoOverlap ? 1.0 : std::clamp(gain.volume * gain.expression * note.velocity, 0.0, 2.0);
+        if (effective <= 0.0001) continue;
+        const std::size_t fStart = note.startSample > iv.first
+                                       ? static_cast<std::size_t>(std::llround(
+                                             static_cast<double>(note.startSample - iv.first) * dacStreamRate / 44100.0))
+                                       : 0u;
+        const std::size_t fNoteEnd = note.endSample > iv.first
+                                         ? std::min(mixFrames, static_cast<std::size_t>(std::llround(
+                                                                   static_cast<double>(note.endSample - iv.first) * dacStreamRate / 44100.0)))
+                                         : 0u;
+        const std::size_t playLen = clip.looped
+                                        ? (fNoteEnd > fStart ? (fNoteEnd - fStart) : 0u)
+                                        : std::min(clip.samples.size(), mixFrames - std::min(mixFrames, fStart));
+        const std::size_t loopLen = (clip.looped && clip.loopEnd > clip.loopStart)
+                                        ? (clip.loopEnd - clip.loopStart)
+                                        : 0u;
+        for (std::size_t k = 0; k < playLen; ++k) {
+          const std::size_t dst = fStart + k;
+          if (dst >= mixFrames) break;
+          std::size_t src = k;
+          if (clip.looped && src >= clip.loopEnd && loopLen > 0) {
+            src = clip.loopStart + ((src - clip.loopStart) % loopLen);
+          } else if (src >= clip.samples.size()) {
+            break;
+          }
+          mix[dst] += static_cast<float>(clip.samples[src] * effective);
+        }
+      }
       body.addYm(iv.first, -20, 0, 0x2B, 0x80);
-      body.addYm(iv.second, 4001, 0, 0x2B, 0x00);
+      std::uint64_t clipEnd = iv.first + 1;
+      for (std::size_t f = 0; f < mixFrames; ++f) {
+        double s = static_cast<double>(mix[f]);
+        if (std::abs(s) > 0.92) s = std::tanh(s);
+        const int value = std::clamp(static_cast<int>(std::lround(s * 127.0)) + 128, 0, 255);
+        const std::uint64_t at = iv.first + static_cast<std::uint64_t>(
+            std::llround(static_cast<double>(f) * 44100.0 / dacStreamRate));
+        body.addYm(at, 4000 + static_cast<int>(f & 0x0FFFFFFF), 0, 0x2A,
+                   static_cast<std::uint8_t>(value));
+        clipEnd = std::max(clipEnd, at + 1);
+      }
+      body.addYm(std::max(iv.second, clipEnd), 4001, 0, 0x2B, 0x00);
+      dacMaxSample = std::max(dacMaxSample, std::max(iv.second, clipEnd) + 1);
     }
   }
   if (rfDynamicLoads > 0) {
