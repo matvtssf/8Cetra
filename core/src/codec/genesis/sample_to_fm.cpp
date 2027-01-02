@@ -702,12 +702,45 @@ void applyEnvelopeFit(config::FmPatch& patch, const EnvelopeFeatures& f, int key
           std::clamp(static_cast<int>(op.decayRate) + 6, 4, 31));
       op.sustainLevel = static_cast<std::uint8_t>(std::clamp(static_cast<int>(op.sustainLevel) + 2, 4, 12));
       op.sustainRate = static_cast<std::uint8_t>(std::clamp(static_cast<int>(op.sustainRate) + 4, 0, 31));
-    } else {
+    } else if (templateIndex == 4) {
       fitted(op);
       op.attackRate = 31;
       op.decayRate = static_cast<std::uint8_t>(std::clamp(static_cast<int>(op.decayRate) + 3, 2, 31));
       op.sustainLevel = static_cast<std::uint8_t>(std::min<int>(6, op.sustainLevel));
       op.sustainRate = static_cast<std::uint8_t>(std::clamp(static_cast<int>(op.sustainRate) + 2, 0, 31));
+    } else if (templateIndex == 5) {
+      // Bowed string / warm pad template: modulator rises at or slower than the carrier
+      // (avoiding the instant AR=31 buzz that makes FM strings sound like brass) and
+      // keeps warm low feedback with subtle chorus detune on multi-carrier algorithms.
+      fitted(op);
+      const int carAr = fitEnvelope
+                            ? std::clamp(nearestAttackRate(std::max(0.035, f.attackSeconds), keyCode), 8, 22)
+                            : 18;
+      op.attackRate = static_cast<std::uint8_t>(std::clamp(carAr - 2, 8, 20));
+      op.decayRate = static_cast<std::uint8_t>(std::min<int>(8, op.decayRate));
+      op.sustainLevel = static_cast<std::uint8_t>(std::min<int>(3, op.sustainLevel));
+      op.sustainRate = 0;
+      op.totalLevel = static_cast<std::uint8_t>(std::max<int>(22, op.totalLevel));
+    } else {
+      // Percussive melodic mallet-snap template (timpani / marimba / xylophone):
+      // crisp AR=31 modulator transient that decays rapidly to a deep sustain level,
+      // leaving the resonant fundamental carrier clean after the initial knock.
+      fitted(op);
+      op.attackRate = 31;
+      op.decayRate = static_cast<std::uint8_t>(std::clamp(static_cast<int>(op.decayRate) + 12, 18, 28));
+      op.sustainLevel = static_cast<std::uint8_t>(std::clamp(static_cast<int>(op.sustainLevel) + 6, 10, 15));
+      op.sustainRate = static_cast<std::uint8_t>(std::clamp(static_cast<int>(op.sustainRate) + 4, 0, 12));
+    }
+  }
+  if (templateIndex == 5) {
+    patch.feedback = std::min<std::uint8_t>(patch.feedback, 3u);
+    int carCount = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+      if ((carriers & (1u << i)) == 0u) continue;
+      if (carCount == 1) patch.operators[i].detune = 1u;
+      else if (carCount == 2) patch.operators[i].detune = 5u;
+      else if (carCount == 3) patch.operators[i].detune = 2u;
+      ++carCount;
     }
   }
 }
@@ -1456,6 +1489,22 @@ const char* sampleToFmDestinationName(SampleToFmDestination destination) noexcep
   return "YM2612 channel-6 DAC";
 }
 
+const char* sampleTimbreClassName(SampleTimbreClass timbre) noexcept {
+  switch (timbre) {
+    case SampleTimbreClass::Auto: return "Auto";
+    case SampleTimbreClass::GenericMelodic: return "Melodic";
+    case SampleTimbreClass::PercussiveMelodic: return "Percussive Melodic (Mallet/Timpani)";
+    case SampleTimbreClass::BowedString: return "Bowed String / Pad";
+    case SampleTimbreClass::BrassWind: return "Brass / Wind";
+    case SampleTimbreClass::PluckedKey: return "Plucked / Key";
+    case SampleTimbreClass::OrganPad: return "Organ / Sustained";
+    case SampleTimbreClass::SquareSynth: return "Square Synth";
+    case SampleTimbreClass::PercussionDrum: return "Drum / Percussion";
+    case SampleTimbreClass::NoiseEffect: return "Noise / FX";
+  }
+  return "Melodic";
+}
+
 std::size_t sampleToFmSourceCount(const play::AkaoBank& bank,
                                   std::span<const std::uint8_t> sourceImage) noexcept {
   std::size_t count = 0;
@@ -1657,6 +1706,68 @@ SampleToFmAnalysis analyzeSampleToFm(const SampleToFmSource& source, const Sampl
     a.recommendedMode = SampleToFmMode::PsgNoise;
   } else {
     a.recommendedMode = SampleToFmMode::FmRebuild;
+  }
+
+  // Early-attack transient ratio (first 20 ms vs 45..120 ms body) and DSP timbre family
+  // classification (timpani/marimba mallet snap vs slow bowed strings vs brass vs pluck).
+  {
+    const std::size_t nEarly = std::min<std::size_t>(
+        prep.fitTarget.size(), static_cast<std::size_t>(0.022 * kAnalysisRate));
+    const std::size_t bodyStartT = std::min<std::size_t>(
+        prep.fitTarget.size(), static_cast<std::size_t>(0.045 * kAnalysisRate));
+    const std::size_t bodyEndT = std::min<std::size_t>(
+        prep.fitTarget.size(), static_cast<std::size_t>(0.160 * kAnalysisRate));
+    auto rmsRange = [&](std::size_t lo, std::size_t hi) {
+      if (hi <= lo) return 0.0;
+      double s = 0.0;
+      for (std::size_t i = lo; i < hi; ++i) {
+        const double v = static_cast<double>(prep.fitTarget[i]);
+        s += v * v;
+      }
+      return std::sqrt(s / static_cast<double>(hi - lo));
+    };
+    auto diffEnergyRange = [&](std::size_t lo, std::size_t hi) {
+      if (hi <= lo + 1) return 0.0;
+      double s = 0.0;
+      for (std::size_t i = lo + 1; i < hi; ++i) {
+        const double d = static_cast<double>(prep.fitTarget[i]) - static_cast<double>(prep.fitTarget[i - 1]);
+        s += d * d;
+      }
+      return std::sqrt(s / static_cast<double>(hi - lo - 1));
+    };
+    const double earlyRms = rmsRange(0, nEarly);
+    const double bodyRms = rmsRange(bodyStartT, bodyEndT);
+    const double earlyHf = diffEnergyRange(0, nEarly) / std::max(1.0e-5, earlyRms);
+    const double bodyHf = diffEnergyRange(bodyStartT, bodyEndT) / std::max(1.0e-5, bodyRms);
+    const double ampRatio = earlyRms / std::max(1.0e-5, bodyRms);
+    const double hfRatio = earlyHf / std::max(1.0e-5, bodyHf);
+    a.attackTransientRatio = std::clamp(0.55 * ampRatio + 0.45 * hfRatio, 0.2, 12.0);
+
+    double upperHarm = 0.0;
+    for (std::size_t i = 4; i < a.harmonics.size(); ++i) {
+      upperHarm += static_cast<double>(a.harmonics[i]);
+    }
+    const double upperShare = upperHarm / std::max(1.0e-5, static_cast<double>(a.harmonics[0]));
+    if (a.isSquareWave) {
+      a.detectedTimbre = SampleTimbreClass::SquareSynth;
+    } else if (a.isDrumLike) {
+      a.detectedTimbre = SampleTimbreClass::PercussionDrum;
+    } else if (a.isNoiseLike) {
+      a.detectedTimbre = SampleTimbreClass::NoiseEffect;
+    } else if (a.attackMs <= 16.0 && ef.sustainRatio < 0.60 &&
+               (a.attackTransientRatio >= 1.55 || hfRatio >= 1.45)) {
+      a.detectedTimbre = SampleTimbreClass::PercussiveMelodic;
+    } else if (a.attackMs >= 32.0 && ef.sustainRatio >= 0.45) {
+      a.detectedTimbre = SampleTimbreClass::BowedString;
+    } else if (a.attackMs <= 28.0 && ef.sustainRatio >= 0.55 && upperShare >= 1.35) {
+      a.detectedTimbre = SampleTimbreClass::BrassWind;
+    } else if (a.attackMs <= 18.0 && ef.sustainRatio < 0.55) {
+      a.detectedTimbre = SampleTimbreClass::PluckedKey;
+    } else if (ef.sustainRatio >= 0.72) {
+      a.detectedTimbre = SampleTimbreClass::OrganPad;
+    } else {
+      a.detectedTimbre = SampleTimbreClass::GenericMelodic;
+    }
   }
 
   a.valid = true;
@@ -2145,6 +2256,16 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
   };
   const double attackBrightnessRatio = brightnessOf(atkHarmonics) / std::max(0.5, brightnessOf(susHarmonics));
   const bool brightAttack = attackBrightnessRatio > 1.18;
+  const SampleTimbreClass effectiveTimbre =
+      options.timbreHint != SampleTimbreClass::Auto ? options.timbreHint
+                                                    : result.analysis.detectedTimbre;
+  const bool isPercussiveMelodic = effectiveTimbre == SampleTimbreClass::PercussiveMelodic;
+  const bool isBowedString = effectiveTimbre == SampleTimbreClass::BowedString;
+  if (isPercussiveMelodic) {
+    evaluator.options.attackWeight = std::max(evaluator.options.attackWeight, 1.10);
+  } else if (isBowedString) {
+    evaluator.options.envelopeWeight = std::max(evaluator.options.envelopeWeight, 0.90);
+  }
 
   for (const CycleFitCandidate& cf : cycleFit.perAlgorithm) {
     if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
@@ -2155,7 +2276,8 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
     config::FmPatch baseCf = cf.patch;
     baseCf.pitchOffsetCents = prep.detectedPitchOffsetCents;
     config::FmPatch bestPatch = baseCf;
-    applyEnvelopeFit(bestPatch, tf.envelopeFeatures, tf.keyCode, 1, options.fitEnvelope);
+    applyEnvelopeFit(bestPatch, tf.envelopeFeatures, tf.keyCode,
+                     isBowedString ? 5 : (isPercussiveMelodic ? 6 : 1), options.fitEnvelope);
 
     if (options.fitAttackSustain) {
       const std::uint8_t carriers = kAlgorithmCarrierMask[algorithm];
@@ -2174,19 +2296,23 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
 
       // Modulator attack->sustain envelope: start brighter at TL_attack and decay by
       // SL * 3 dB (approx SL * 4 TL steps) to land on the fitted sustain-loop TL.
-      if (brightAttack && options.fitEnvelope) {
+      if (brightAttack && !isBowedString && options.fitEnvelope) {
         const int drAttack = std::clamp(
-            nearestDecayRate(std::max(0.015, tf.envelopeFeatures.decaySeconds * 0.65), 4, tf.keyCode),
-            4, 24);
+            nearestDecayRate(std::max(0.012, tf.envelopeFeatures.decaySeconds *
+                                                 (isPercussiveMelodic ? 0.35 : 0.65)),
+                             isPercussiveMelodic ? 10 : 4, tf.keyCode),
+            isPercussiveMelodic ? 16 : 4, 28);
         for (int op = 0; op < 4; ++op) {
           if ((carriers & (1u << op)) != 0) continue;
           auto& o = bestPatch.operators[static_cast<std::size_t>(op)];
           if (o.totalLevel >= 110) continue;
           const int tlSus = o.totalLevel;
           const int boostSteps =
-              std::clamp(static_cast<int>(std::lround((attackBrightnessRatio - 1.0) * 10.0)), 2, 14);
-          const int tlAtk = std::max(std::min(tlSus, 14), tlSus - boostSteps);
-          const int sl = std::clamp((tlSus - tlAtk + 2) / 4, 1, 12);
+              std::clamp(static_cast<int>(std::lround((attackBrightnessRatio - 1.0) *
+                                                      (isPercussiveMelodic ? 14.0 : 10.0))),
+                         2, isPercussiveMelodic ? 22 : 14);
+          const int tlAtk = std::max(std::min(tlSus, 10), tlSus - boostSteps);
+          const int sl = std::clamp((tlSus - tlAtk + 2) / 4, isPercussiveMelodic ? 6 : 1, 14);
           o.totalLevel = static_cast<std::uint8_t>(tlAtk);
           o.attackRate = 31;
           o.decayRate = static_cast<std::uint8_t>(drAttack);
@@ -2196,8 +2322,9 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
       }
 
       Score bestScore = evaluator.evaluate(bestPatch);
-      // Try alternative envelope templates (bright pluck, fast mod decay, matched carrier+mod).
-      for (int tmpl : {0, 2, 3, 4}) {
+      // Try alternative envelope templates (bright pluck, fast mod decay, bowed string, mallet snap).
+      for (int tmpl : {0, 1, 2, 3, 4, 5, 6}) {
+        if (isBowedString && (tmpl == 0 || tmpl == 2 || tmpl == 3 || tmpl == 6)) continue;
         config::FmPatch trial = baseCf;
         applyEnvelopeFit(trial, tf.envelopeFeatures, tf.keyCode, tmpl, options.fitEnvelope);
         const Score s = evaluator.evaluate(trial);
@@ -2206,12 +2333,45 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
           bestPatch = trial;
         }
       }
+      // For percussive melodic hits (timpani, marimba, xylophone, bells), explicitly search
+      // a short high-MUL mallet-knock transient on an available modulator so the initial wooden
+      // or beater snap pops cleanly before dropping out into the resonant fundamental body.
+      if (isPercussiveMelodic && options.fitEnvelope) {
+        for (int op = 0; op < 4; ++op) {
+          if ((carriers & (1u << op)) != 0) continue;
+          const int baseMul = bestPatch.operators[static_cast<std::size_t>(op)].mul;
+          for (int snapMul : {baseMul, 2, 3, 4, 5, 7}) {
+            for (int snapTl : {14, 22, 30}) {
+              for (int snapDr : {18, 22, 26}) {
+                config::FmPatch trial = bestPatch;
+                auto& o = trial.operators[static_cast<std::size_t>(op)];
+                o.mul = static_cast<std::uint8_t>(snapMul & 15);
+                o.totalLevel = static_cast<std::uint8_t>(snapTl);
+                o.attackRate = 31;
+                o.decayRate = static_cast<std::uint8_t>(snapDr);
+                o.sustainLevel = 14;
+                o.sustainRate = 8;
+                const Score s = evaluator.evaluate(trial);
+                if (s.total > bestScore.total + 1.0e-6) {
+                  bestScore = s;
+                  bestPatch = trial;
+                }
+              }
+            }
+          }
+        }
+      }
       // Feedback is part of the cadence, not only the steady-state timbre: it
       // sharpens the attack and shortens the audible decay on algorithms where
-      // operator 1 feeds back.  Sweep all eight values against the time-domain
-      // score after the envelope templates have been chosen.
+      // operator 1 feeds back.  For bowed strings, cap feedback <= 3 so strings
+      // stay warm and smooth instead of turning into brassy sawtooth buzz.
       if (options.fitFeedback) {
-        for (int fb = 0; fb < 8; ++fb) {
+        const int maxFb = isBowedString ? 3 : 7;
+        if (isBowedString && bestPatch.feedback > 3u) {
+          bestPatch.feedback = 2u;
+          bestScore = evaluator.evaluate(bestPatch);
+        }
+        for (int fb = 0; fb <= maxFb; ++fb) {
           if (fb == bestPatch.feedback) continue;
           config::FmPatch trial = bestPatch;
           trial.feedback = static_cast<std::uint8_t>(fb);
@@ -2259,7 +2419,9 @@ SampleToFmResult convertSampleToFm(const SampleToFmSource& source, const SampleT
           }
           // Modulator ADSR: let attack, sustain decay and release try to match
           // the sample's attack/decay cadence too, not just its total level.
+          // For bowed strings, avoid instant brassy AR >= 24 on modulators.
           for (int ar : {0, 4, 8, 12, 16, 20, 24, 28, 31}) {
+            if (isBowedString && ar >= 24) continue;
             config::FmPatch trial = bestPatch;
             trial.operators[static_cast<std::size_t>(op)].attackRate =
                 static_cast<std::uint8_t>(ar);

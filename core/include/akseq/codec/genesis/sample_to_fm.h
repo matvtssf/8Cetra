@@ -34,6 +34,24 @@ enum class SampleToFmMode : std::uint8_t {
   PsgNoise = 3,
 };
 
+// Broad instrument/timbre classification used to guide FM envelope & transient
+// fitting (e.g. mallet snap on timpani/marimba, gentle bowed onset on strings).
+// Kept explicit as an option hint so a future LLM classifier can override it.
+enum class SampleTimbreClass : std::uint8_t {
+  Auto = 0,
+  GenericMelodic = 1,
+  PercussiveMelodic = 2,  // timpani, marimba, xylophone, vibraphone, bells
+  BowedString = 3,        // strings, cello, violin, warm choir/pad
+  BrassWind = 4,          // trumpet, horn, brass, bright woodwind
+  PluckedKey = 5,         // piano, harp, guitar, harpsichord, bass pluck
+  OrganPad = 6,           // organ, sustained synth
+  SquareSynth = 7,
+  PercussionDrum = 8,
+  NoiseEffect = 9,
+};
+
+[[nodiscard]] const char* sampleTimbreClassName(SampleTimbreClass timbre) noexcept;
+
 enum class SampleToFmTarget : std::uint8_t {
   MegaDrive = 0,
   MegaDriveSegaCd = 1,
@@ -130,6 +148,10 @@ struct SampleToFmOptions {
 
   // PSG noise type override: 0 = auto, 1 = white (Tone 3), 2 = periodic (Tone 3).
   int psgNoiseTypeOverride = 0;
+
+  // Optional timbre class hint (Auto = infer from DSP analysis; future LLM classifiers
+  // can set a concrete class directly to guide attack/envelope/modulator templates).
+  SampleTimbreClass timbreHint = SampleTimbreClass::Auto;
 };
 
 struct SampleToFmAnalysis {
@@ -153,6 +175,8 @@ struct SampleToFmAnalysis {
   bool isNoiseLike = false;
   bool isDrumLike = false;
   double noiseCentroidHz = 0.0;
+  double attackTransientRatio = 1.0;
+  SampleTimbreClass detectedTimbre = SampleTimbreClass::GenericMelodic;
   SampleToFmMode recommendedMode = SampleToFmMode::FmRebuild;
   SampleToFmDestination recommendedDestination = SampleToFmDestination::Ym2612Dac;
   std::string summary;

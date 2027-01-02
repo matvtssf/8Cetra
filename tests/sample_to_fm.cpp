@@ -1657,6 +1657,136 @@ void testMultiPitchYmDac() {
   }
 }
 
+void testGenesisLiveBankSwapAndNoPlaceholder() {
+  using namespace akseq::codec::genesis;
+  akseq::play::AkaoBank unconverted = makeOneRowBank();
+  unconverted.genesisPatches.clear();  // no Genesis conversion yet
+
+  akseq::play::HubSchedule sched;
+  sched.ticksPerQuarter = 48;
+  sched.tempoMap.push_back({0, 120.0});
+  akseq::play::ScheduleTrack tr;
+  for (int i = 0; i < 4; ++i) {
+    akseq::play::ScheduleNote n;
+    n.startTick = i * 48;
+    n.durationTicks = 40;
+    n.pitch = 60.0 + i * 2.0;
+    n.velocity = 1.0;
+    n.program = 0;
+    tr.notes.push_back(n);
+  }
+  sched.tracks.push_back(tr);
+  sched.lengthTicks = 200;
+
+  // 1. allowPlaceholderFallback = false must stay silent instead of playing defaultFmPatch().
+  akseq::play::GenesisRendererConfig cfg;
+  cfg.sampleRate = 44100;
+  cfg.oversample = 2;
+  cfg.targetDriver = "genesis";
+  cfg.allowPlaceholderFallback = false;
+  akseq::play::GenesisRenderer renderer(cfg, unconverted);
+  std::string err;
+  check(renderer.configureFromPlan(sched, &err), "configure no-placeholder GenesisRenderer");
+  check(renderer.plannedNotesWithVoice() == 0,
+        "unconverted bank voices 0 notes when allowPlaceholderFallback=false");
+  std::vector<float> l(22050, 0.0f), r(22050, 0.0f);
+  renderer.render(l.data(), r.data(), l.size());
+  double peak0 = 0.0;
+  for (float s : l) peak0 = std::max(peak0, std::abs(static_cast<double>(s)));
+  check(peak0 == 0.0, "unconverted GenesisRenderer outputs pure silence instead of placeholder FM");
+
+  // 2. Live bank swap mid-playback voices upcoming notes WITHOUT resetting the playhead frame.
+  akseq::play::AkaoBank converted = makeOneRowBank();
+  converted.genesisPatches[0].kind = akseq::config::GenesisVoiceKind::Fm;
+  converted.genesisPatches[0].hasFm = true;
+  converted.genesisPatches[0].fm.algorithm = 7;
+  for (auto& op : converted.genesisPatches[0].fm.operators) {
+    op.mul = 1;
+    op.totalLevel = 16;
+    op.attackRate = 31;
+    op.releaseRate = 10;
+  }
+  const std::int32_t tickBefore = renderer.tickAtFrame(22050);
+  renderer.updateBankLive(converted);
+  check(renderer.plannedNotesWithVoice() == 4, "updateBankLive re-voices schedule with new FM patch");
+  std::fill(l.begin(), l.end(), 0.0f);
+  std::fill(r.begin(), r.end(), 0.0f);
+  renderer.render(l.data(), r.data(), l.size());  // renders frames 22050..44100 (note 2 starts at tick 48 = 22050!)
+  double peakAfter = 0.0;
+  for (float s : l) peakAfter = std::max(peakAfter, std::abs(static_cast<double>(s)));
+  check(peakAfter > 0.05, "updateBankLive makes newly converted FM voice audible immediately without restart");
+  check(renderer.tickAtFrame(44100) > tickBefore, "playhead advanced continuously across live bank swap");
+}
+
+void testTimbreClassificationPercussiveSnapAndSmoothStrings() {
+  using namespace akseq::codec::genesis;
+  // 1. Marimba / timpani percussive melodic hit: crisp 15 ms bright mallet snap + warm decaying body.
+  SampleToFmSource mallet;
+  mallet.sampleRate = 44100;
+  mallet.rootKey = 60;
+  mallet.pcm.resize(22050);
+  for (std::size_t i = 0; i < mallet.pcm.size(); ++i) {
+    const double t = static_cast<double>(i) / 44100.0;
+    const double body = std::sin(2.0 * kPi * 261.6256 * t) * std::exp(-t * 7.5);
+    const double snap = (0.55 * std::sin(2.0 * kPi * 261.6256 * 3.93 * t) +
+                         0.40 * std::sin(2.0 * kPi * 261.6256 * 6.8 * t)) *
+                        std::exp(-t * 95.0);
+    const double v = (0.72 * body + 0.65 * snap) * std::min(1.0, t / 0.0015);
+    mallet.pcm[i] = static_cast<std::int16_t>(std::clamp(std::lround(v * 24000.0), -32768L, 32767L));
+  }
+  SampleToFmOptions mOpts;
+  mOpts.mode = SampleToFmMode::FmRebuild;
+  mOpts.algorithmMask = 0x11;  // alg 0 and 4
+  mOpts.screenCandidates = 6;
+  mOpts.refineBudget = 12;
+  mOpts.refineRounds = 1;
+  const SampleToFmAnalysis mA = analyzeSampleToFm(mallet, mOpts);
+  std::cout << "  mallet timbre=" << sampleTimbreClassName(mA.detectedTimbre)
+            << " transientRatio=" << mA.attackTransientRatio << " atkMs=" << mA.attackMs << "\n";
+  check(mA.valid && mA.detectedTimbre == SampleTimbreClass::PercussiveMelodic,
+        "marimba/timpani mallet hit classifies as PercussiveMelodic");
+  const SampleToFmResult mRes = convertSampleToFm(mallet, mOpts);
+  check(mRes.ok && mRes.bestCandidate >= 0, "percussive melodic FM fit succeeds");
+  if (mRes.ok && mRes.bestCandidate >= 0) {
+    const auto& best = mRes.candidates[static_cast<std::size_t>(mRes.bestCandidate)];
+    std::cout << "  mallet fit: alg=" << static_cast<int>(best.algorithm)
+              << " score=" << best.score << " attack=" << best.attackScore << "\n";
+    check(best.attackScore >= 0.70, "percussive melodic fit captures crisp attack snap");
+  }
+
+  // 2. Bowed string: slow 90 ms soft ramp + warm sustained harmonics (must NOT turn brassy!).
+  SampleToFmSource strings;
+  strings.sampleRate = 44100;
+  strings.rootKey = 60;
+  strings.looped = true;
+  strings.loopStart = 8000;
+  strings.loopEnd = 22050;
+  strings.pcm.resize(26460);
+  for (std::size_t i = 0; i < strings.pcm.size(); ++i) {
+    const double t = static_cast<double>(i) / 44100.0;
+    const double env = std::min(1.0, t / 0.095);
+    const double v = 0.65 * std::sin(2.0 * kPi * 261.6256 * t) +
+                     0.26 * std::sin(2.0 * kPi * 523.2511 * t) +
+                     0.14 * std::sin(2.0 * kPi * 784.8767 * t) +
+                     0.07 * std::sin(2.0 * kPi * 1046.502 * t);
+    strings.pcm[i] = static_cast<std::int16_t>(std::clamp(std::lround(v * env * 20000.0), -32768L, 32767L));
+  }
+  const SampleToFmAnalysis sA = analyzeSampleToFm(strings, mOpts);
+  std::cout << "  string timbre=" << sampleTimbreClassName(sA.detectedTimbre)
+            << " atkMs=" << sA.attackMs << "\n";
+  check(sA.valid && sA.detectedTimbre == SampleTimbreClass::BowedString,
+        "slow-attack string pad classifies as BowedString");
+  const SampleToFmResult sRes = convertSampleToFm(strings, mOpts);
+  check(sRes.ok && sRes.bestCandidate >= 0, "bowed string FM fit succeeds");
+  if (sRes.ok && sRes.bestCandidate >= 0) {
+    const auto& best = sRes.candidates[static_cast<std::size_t>(sRes.bestCandidate)];
+    std::cout << "  string fit: alg=" << static_cast<int>(best.algorithm)
+              << " fb=" << static_cast<int>(best.patch.feedback)
+              << " score=" << best.score << "\n";
+    check(best.patch.feedback <= 3, "bowed string patch keeps low non-brassy feedback (<= 3)");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1673,6 +1803,8 @@ int main() {
   testCarrierAdsrAndLoudnessMatch();
   testDrumSquareNoiseClassificationAndPsg();
   testMultiPitchYmDac();
+  testGenesisLiveBankSwapAndNoPlaceholder();
+  testTimbreClassificationPercussiveSnapAndSmoothStrings();
   if (failures != 0) {
     std::cerr << failures << " check(s) failed\n";
     return 1;

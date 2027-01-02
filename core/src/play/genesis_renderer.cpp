@@ -1470,11 +1470,96 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
   impl_->schedule = schedule;
   impl_->buildTempo();
   impl_->configureControls();
+  rebuildNoteSchedule();
+  impl_->resetState();
+  impl_->report.clear();
+  impl_->report.push_back("genesis engine: " + std::to_string(impl_->plannedNotesWithVoice) + "/" +
+                          std::to_string(impl_->plannedNotes) +
+               " note(s) voiced; FM 6, PSG 4, RF5C164 8, PWM 4 cells; oversample " +
+                          std::to_string(impl_->config.oversample));
+  report_ = impl_->report;
+  plannedNotes_ = impl_->plannedNotes;
+  plannedNotesWithVoice_ = impl_->plannedNotesWithVoice;
+  return true;
+}
+
+void GenesisRenderer::updateBankLive(const AkaoBank& updatedBank) {
+  const std::uint64_t savedFrame = impl_->frame;
+  const std::uint64_t savedMuted = impl_->mutedMask;
+  const auto savedCounters = impl_->counters;
+  const double savedYmPhase = impl_->ymPhase;
+  const int savedYmEgDiv = impl_->ymEgDiv;
+  const std::uint32_t savedEgCounter = impl_->egCounter;
+  const std::array<SlotRuntime, kInternalSlots> savedRuntime = impl_->runtime;
+
+  bank_ = updatedBank;
+  impl_->bank = updatedBank;
+  rebuildNoteSchedule();
+
+  impl_->frame = savedFrame;
+  impl_->mutedMask = savedMuted;
+  impl_->counters = savedCounters;
+  impl_->ymPhase = savedYmPhase;
+  impl_->ymEgDiv = savedYmEgDiv;
+  impl_->egCounter = savedEgCounter;
+  impl_->runtime = savedRuntime;
+
+  // Fast-forward every slot cursor to the first note at or after the current playhead.
+  for (int slot = 0; slot < kInternalSlots; ++slot) {
+    const auto& slotNotes = impl_->notes[static_cast<std::size_t>(slot)];
+    std::size_t idx = 0;
+    while (idx < slotNotes.size() && slotNotes[idx].startFrame < savedFrame) ++idx;
+    impl_->cursor[static_cast<std::size_t>(slot)] = idx;
+  }
+
+  // Hot-swap currently sounding voices in-place (preserving phase & envelope) when their
+  // bank row's patch changed, or gracefully release if the row switched chip kind.
+  for (int slot = 0; slot < kInternalSlots; ++slot) {
+    SlotRuntime& rt = impl_->runtime[static_cast<std::size_t>(slot)];
+    if (!rt.active) continue;
+    const int row = rt.note.row;
+    const bool hasPatch =
+        row >= 0 && static_cast<std::size_t>(row) < impl_->bank.genesisPatches.size();
+    const config::GenesisPatch* patch =
+        hasPatch ? &impl_->bank.genesisPatches[static_cast<std::size_t>(row)] : nullptr;
+    if (rt.kindFm) {
+      if (patch != nullptr && patch->kind == config::GenesisVoiceKind::Fm && patch->hasFm) {
+        rt.fmPatch = patch->fm;
+        rt.fm.basePatch = patch->fm;
+        rt.fm.patch = patch->fm;
+        rt.note.fm = patch->fm;
+        impl_->setFmFrequency(rt.fm, rt.note.pitch +
+                                         static_cast<double>(rt.fm.patch.pitchOffsetCents) / 100.0);
+      } else if (patch != nullptr && patch->kind != config::GenesisVoiceKind::Fm) {
+        impl_->releaseRuntime(rt);
+      }
+    } else if (rt.note.kind == config::GenesisVoiceKind::PsgTone ||
+               rt.note.kind == config::GenesisVoiceKind::PsgNoise) {
+      if (patch != nullptr && patch->kind == rt.note.kind) {
+        rt.psg.gain = std::clamp(patch->psgGain, 0.0, 2.0);
+        if (rt.note.kind == config::GenesisVoiceKind::PsgTone) {
+          rt.note.psgPitchOffsetCents = patch->psgPitchOffsetCents;
+          rt.psg.frequency =
+              midiToHz(rt.note.pitch + static_cast<double>(patch->psgPitchOffsetCents) / 100.0);
+        }
+      } else if (patch != nullptr && patch->kind != rt.note.kind) {
+        impl_->releaseRuntime(rt);
+      }
+    } else if (patch != nullptr && patch->kind != rt.note.kind) {
+      impl_->releaseRuntime(rt);
+    }
+  }
+
+  plannedNotes_ = impl_->plannedNotes;
+  plannedNotesWithVoice_ = impl_->plannedNotesWithVoice;
+}
+
+void GenesisRenderer::rebuildNoteSchedule() {
+  const HubSchedule& schedule = schedule_;
   impl_->notes = {};
   impl_->cursor = {};
   impl_->runtime = {};
   impl_->busyUntil = {};
-  impl_->report.clear();
   impl_->plannedNotes = 0;
   impl_->plannedNotesWithVoice = 0;
 
@@ -1625,6 +1710,18 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
         slotNote.psgSustainDecaySec = patch.psgSustainDecaySec;
         slotNote.psgReleaseSec = patch.psgReleaseSec;
       } else {
+        // Check whether an explicit per-track PSG route applies even if the row has no patch.
+        const bool hasActiveTrackRoute =
+            sourceTrack >= 0 &&
+            static_cast<std::size_t>(sourceTrack) < impl_->bank.genesisTrackRoutes.size() &&
+            impl_->bank.genesisTrackRoutes[static_cast<std::size_t>(sourceTrack)].active &&
+            (impl_->bank.genesisTrackRoutes[static_cast<std::size_t>(sourceTrack)].kind ==
+                 config::GenesisVoiceKind::PsgTone ||
+             impl_->bank.genesisTrackRoutes[static_cast<std::size_t>(sourceTrack)].kind ==
+                 config::GenesisVoiceKind::PsgNoise);
+        if (!impl_->config.allowPlaceholderFallback && !hasActiveTrackRoute) {
+          continue;
+        }
         // A non-Genesis hub score can still be auditioned/exported through
         // this target.  The first six tracks play a default YM voice, the
         // next four a PSG tone; later tracks share the FM pool with stealing.
@@ -1862,15 +1959,6 @@ bool GenesisRenderer::configureFromPlan(const HubSchedule& schedule, std::string
     }
   }
   impl_->lengthTicks = std::max(impl_->lengthTicks, 1);
-  impl_->resetState();
-  impl_->report.push_back("genesis engine: " + std::to_string(impl_->plannedNotesWithVoice) + "/" +
-                          std::to_string(impl_->plannedNotes) +
-               " note(s) voiced; FM 6, PSG 4, RF5C164 8, PWM 4 cells; oversample " +
-                          std::to_string(impl_->config.oversample));
-  report_ = impl_->report;
-  plannedNotes_ = impl_->plannedNotes;
-  plannedNotesWithVoice_ = impl_->plannedNotesWithVoice;
-  return true;
 }
 
 void GenesisRenderer::reset() noexcept { impl_->resetState(); }

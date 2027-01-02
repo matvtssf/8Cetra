@@ -27,6 +27,9 @@ struct GenesisRendererConfig {
   // 1..4.  Two is the default; 4 is used by the offline quality checks.
   int oversample = 2;
   std::string targetDriver = "genesis";
+  // When false, unconverted rows without a GenesisPatch stay silent instead of
+  // falling back to defaultFmPatch() placeholder sounds.
+  bool allowPlaceholderFallback = true;
 };
 
 class GenesisRenderer final : public Renderer {
@@ -35,6 +38,10 @@ class GenesisRenderer final : public Renderer {
   ~GenesisRenderer() override;
 
   bool configureFromPlan(const HubSchedule& schedule, std::string* error) override;
+  // Hot-swap the voice bank while playback continues without restarting the song:
+  // updates active FM patches in place and re-schedules upcoming notes from the
+  // current playhead frame onward.
+  void updateBankLive(const AkaoBank& updatedBank);
   void reset() noexcept override;
   void releaseAll() noexcept override;
   void setMutedTracks(std::uint64_t mask) noexcept override;
@@ -59,6 +66,7 @@ class GenesisRenderer final : public Renderer {
   [[nodiscard]] const std::vector<std::string>& report() const noexcept { return report_; }
 
  private:
+  void rebuildNoteSchedule();
   struct Impl;
   GenesisRendererConfig config_{};
   AkaoBank bank_{};
